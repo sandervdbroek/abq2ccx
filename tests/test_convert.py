@@ -30087,6 +30087,35 @@ def test_viscoelastic_warning_names_the_moduli_kept():
     assert "ccx keeps the instantaneous moduli" in rep.text() and "DAMPING" not in rep.text()
 
 
+def test_viscoelastic_and_creep_time_flag_only_what_differs():
+    """PR #54 review: a dropped *VISCOELASTIC flagged reduced physics where the conversion is
+    exact: instantaneous moduli kept and only static steps, long-term ones kept and only
+    *STATIC, LONG TERM steps, and frequency-domain data in a deck without steady-state dynamics
+    (they act only there).  A note there; flagged where some step uses another stiffness.  And
+    creep time counts the transient *SOILS (CONSOLIDATION) only, as Abaqus' page says."""
+    prony = "*VISCOELASTIC, TIME=PRONY\n0.3, 0.1, 1.\n"
+    for mat, steps in (("*ELASTIC, MODULI=INSTANTANEOUS\n1000., 0.3\n" + prony, T190_STATIC),
+                       ("*ELASTIC\n1000., 0.3\n" + prony, T190_STATIC.replace("*STATIC\n", "*STATIC, LONG TERM\n")),
+                       ("*ELASTIC\n1000., 0.3\n*VISCOELASTIC, FREQUENCY=TABULAR\n0.1, 0.1, 0.1, 0.1, 10.\n",
+                        T190_STATIC)):
+        body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=steps))
+        assert not any("VISCOELASTIC" in x for x in conv.reduced_physics), (mat, conv.reduced_physics)
+        assert "\n** *VISCOELASTIC" in body
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat="*ELASTIC\n1000., 0.3\n*VISCOELASTIC, "
+                                                   "FREQUENCY=TABULAR\n0.1, 0.1, 0.1, 0.1, 10.\n", steps=T190_STATIC))
+    assert "frequency-domain data act only in steady-state dynamics steps" in rep.text()
+    # the long-term moduli kept, Abaqus' static step uses the instantaneous ones: flagged
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat="*ELASTIC\n1000., 0.3\n" + prony,
+                                                   steps=T190_STATIC))
+    assert "*VISCOELASTIC of material M (the long-term moduli kept)" in conv.reduced_physics
+    # a steady-state *SOILS step has no creep: creep time lags the total time after it
+    timed = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, TIME=CREEP\n1.E-9, 3., -0.5\n"
+    steps = ("*BOUNDARY\nBOT, 1, 3\n*STEP\n*SOILS\n1., 1.\n*CLOAD\nTOP, 3, 25.\n*END STEP\n"
+             "*STEP\n*VISCO, CETOL=1.E-6\n0.001, 10., 1.E-8, 0.05\n*END STEP\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed, steps=steps))
+    assert "*CREEP, TIME=CREEP run on the total time" in conv.reduced_physics, rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

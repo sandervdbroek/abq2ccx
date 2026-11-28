@@ -196,7 +196,8 @@ entries. The GitHub release notes use the same section.
   - Creep and hyperelastic data that depend on field variables: they are now read at the field's
     value, as other material data are.
 * **Honest flags for weaker physics.** A dropped `*VISCOELASTIC` now says which stiffness ccx
-  keeps and how much stiffer Abaqus' instantaneous response is. A time-hardening creep law that
+  keeps and how much stiffer Abaqus' instantaneous response is, and is flagged only where that
+  changes an answer. A time-hardening creep law that
   counts creep time (`TIME=CREEP`) after a step without creep is warned with the factor on the
   creep strain.
 
@@ -791,7 +792,9 @@ entries. The GitHub release notes use the same section.
   of period 1 before a `*VISCO` step of 10, m = −0.5) and flagged. A dropped `*VISCOELASTIC` says
   which moduli the material keeps (the `*ELASTIC` as given: long-term ones by default,
   `MODULI=LONG TERM`) and the factors 1/(1 − Σg_i), 1/(1 − Σk_i) of the instantaneous ones, and is
-  flagged. `validate_with_ccx.py conductivity_aniso_order`, `hyperelastic_parameter_order`,
+  flagged where a step of the deck uses another stiffness (Abaqus' static steps the instantaneous
+  moduli, `*STATIC, LONG TERM` the long-term ones, other mechanical steps the viscoelastic
+  response; frequency-domain data only in steady-state dynamics steps). `validate_with_ccx.py conductivity_aniso_order`, `hyperelastic_parameter_order`,
   `johnson_cook_material_names`.
 
 ## 1.7.0 (November 2026)

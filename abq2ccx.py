@@ -1181,7 +1181,8 @@ MULTIWORD_PARAMS = (
     "ELEMENT SHIFT", "EMBED NODES", "EXPONENTIAL DECAY", "EXTERIOR TOLERANCE",
     "FILLET RADIUS", "FIXED INTERVAL", "FREQUENCY DEPENDENCE", "FRICTION DAMPING", "HOST ELSET",
     "HYBRID FORMULATION", "IMPROVED DT METHOD", "INFLUENCE RADIUS", "INITIAL GAP OPENING",
-    "KINEMATIC SPLIT", "LAST ITERATIONS", "LAST MODE", "LENGTH RATIO", "LOAD CASE", "MAX DEGRADATION",
+    "KINEMATIC SPLIT", "LAST ITERATIONS", "LAST MODE", "LENGTH RATIO", "LOAD CASE", "LONG TERM",
+    "MAX DEGRADATION",
     "MEMBRANE THICKNESS", "MODE LIST", "NEO HOOKE", "NEW SET", "NO ROTATION", "NO SEPARATION",
     "NO THICKNESS", "NODAL THICKNESS", "NUMBER INTERVAL", "OLD SET", "OUTPUT ALL",
     "PARTIAL EMBED", "PARTICLE THICKNESS", "PIN NSET", "POSITION TOLERANCE", "PROJECT ORIENTATION",
@@ -22333,18 +22334,36 @@ class _Materials:
         self._reduces(f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below "
                       f"{low:g} by a Poisson's ratio of 0.475)")
 
+    # procedures that read no stiffness (a viscoelastic material changes nothing in them)
+    _NO_STRESS_PROCS = ("HEAT TRANSFER", "MASS DIFFUSION", "COUPLED THERMAL-ELECTRICAL", "ELECTROMAGNETIC")
+
     def handle_viscoelastic(self, b: Block) -> List[str]:
         """``*VISCOELASTIC`` commented out (ccx has no viscoelastic material), saying which
         moduli the converted material keeps all along: its *ELASTIC / *HYPERELASTIC /
         *HYPERFOAM card's as given, long-term ones by default (Keywords *ELASTIC: MODULI=LONG
-        TERM is the default) or instantaneous ones (MODULI=INSTANTANEOUS).  Abaqus uses the
-        instantaneous moduli in a static step ("Viscoelastic material response is always
-        ignored in a static analysis") and relaxes towards the long-term ones in a *VISCO
-        step: G_inf = G0 (1 - sum g_i), K_inf = K0 (1 - sum k_i) (2017 "Time domain
-        viscoelasticity"), the factors given from a TIME=PRONY card's terms (g_i, k_i,
-        tau_i).  Reduced physics."""
+        TERM is the default) or instantaneous ones (MODULI=INSTANTANEOUS).  Time domain:
+        Abaqus uses the instantaneous moduli in a static step ("Viscoelastic material response
+        is always ignored in a static analysis"), the long-term ones in one with LONG TERM, and
+        the viscoelastic response in the others (*VISCO, dynamics, ...): G_inf = G0 (1 - sum
+        g_i), K_inf = K0 (1 - sum k_i) (2017 "Time domain viscoelasticity"), the factors given
+        from a TIME=PRONY card's terms (g_i, k_i, tau_i).  Frequency domain (FREQUENCY=): the
+        data act only in steady-state dynamics steps.  Reduced physics only where some step of
+        the deck uses a stiffness other than the one kept (a note elsewhere)."""
         mat = self._card_material.get(id(b)) or "?"
         kw, moduli = self._mat_moduli.get(mat.upper(), ("ELASTIC", "LONG TERM"))
+        steps = [st for st in self._steps_now.steps if st.procedure is not None and
+                 st.procedure.keyword not in self._NO_STRESS_PROCS]
+        head = f"*VISCOELASTIC of material {mat} commented out (ccx has no viscoelasticity)"
+        if b.has("FREQUENCY"):
+            ssd = [st.no for st in steps if st.procedure.keyword == "STEADY STATE DYNAMICS"]
+            if ssd:
+                return self._commented(b, f"{head}: its frequency-domain data act in the steady-state "
+                                          f"dynamics step(s) {', '.join(map(str, ssd))}, which ccx runs "
+                                          f"with the *{kw} moduli alone.",
+                                       reduces=f"*VISCOELASTIC of material {mat} (frequency domain)")
+            return self._commented(b, f"{head}: frequency-domain data act only in steady-state "
+                                      f"dynamics steps, which this deck has none of, so its answers "
+                                      f"are not affected.", reduces=False)
         g = k = 0.0
         prony = " ".join((b.param("TIME") or "").split()).upper() == "PRONY"
         for r in merged_data_records(b) if prony else []:
@@ -22355,17 +22374,28 @@ class _Materials:
                 prony = False
                 break
         kept = "instantaneous" if moduli.startswith("I") else "long-term"
+        uses: "OrderedDict[str, List[int]]" = OrderedDict()   # what Abaqus uses -> its steps
+        for st in steps:
+            p = st.procedure.keyword
+            use = ("long-term" if st.procedure.has("LONG TERM") else "instantaneous") \
+                if p in ("STATIC", "GEOSTATIC") else "viscoelastic"
+            uses.setdefault(use, []).append(st.no)
         if prony and g < 1.0 and k < 1.0:
             ratio = (f"; the instantaneous shear modulus is {1.0 / (1.0 - g):.3g} times the "
                      f"long-term one, the bulk modulus {1.0 / (1.0 - k):.3g} times")
         else:
             ratio = ""
-        where = ("Abaqus relaxes from them towards the long-term ones in *VISCO steps" if kept[0] == "i"
-                 else "Abaqus uses the instantaneous ones in static steps and starts *VISCO steps from them")
-        return self._commented(b, f"*VISCOELASTIC of material {mat} commented out (ccx has no "
-                                  f"viscoelasticity): ccx keeps the {kept} moduli its *{kw} gives "
-                                  f"(MODULI={moduli}) all along, where {where}{ratio}.",
-                               reduces=f"*VISCOELASTIC of material {mat} (the {kept} moduli kept)")
+        same = (prony and g == 0.0 and k == 0.0) or all(u == kept for u in uses)
+        said = {"instantaneous": "the instantaneous moduli in its static step(s)",
+                "long-term": "the long-term moduli in its *STATIC, LONG TERM step(s)",
+                "viscoelastic": "the viscoelastic response in its other mechanical step(s)"}
+        what = "; ".join(f"{said[u]} {', '.join(map(str, nos))}" for u, nos in uses.items())
+        msg = (f"{head}: ccx keeps the {kept} moduli its *{kw} gives (MODULI={moduli}) all along; "
+               f"Abaqus uses {what or 'them in no step of this deck'}{ratio}")
+        if same:
+            return self._commented(b, msg + " — the same answers.", reduces=False)
+        return self._commented(b, msg + ".", reduces=f"*VISCOELASTIC of material {mat} (the {kept} "
+                                                    f"moduli kept)")
 
     def handle_hyperfoam(self, b: Block) -> List[str]:
         """``*HYPERFOAM``.  ccx 2.23 gives an N=1 one (the default) no stiffness: it stops
@@ -23849,9 +23879,14 @@ class _Materials:
                     break
         return [emit_keyword("CREEP", keep)] + list(b.data)
 
-    # the Abaqus procedures whose time is creep time (Keywords *CREEP: creep is active in them)
-    _CREEP_PROCS = ("VISCO", "COUPLED TEMPERATURE-DISPLACEMENT", "SOILS", "DIRECT CYCLIC",
-                    "STEADY STATE TRANSPORT")
+    # the Abaqus procedures in which creep is active, whose time is creep time (2017 "Rate-
+    # dependent plasticity: creep and swelling": the quasi-static (*VISCO), coupled
+    # temperature-displacement and transient soils consolidation procedures; the fully coupled
+    # thermal-electrical-structural one as a coupled temperature-displacement one; Keywords
+    # *CREEP adds direct cyclic and steady-state transport).  *SOILS counts only with
+    # CONSOLIDATION (the transient one): _creep_time
+    _CREEP_PROCS = ("VISCO", "COUPLED TEMPERATURE-DISPLACEMENT", "COUPLED THERMAL-ELECTRICAL-STRUCTURAL",
+                    "SOILS", "DIRECT CYCLIC", "STEADY STATE TRANSPORT")
 
     def _creep_time(self, b: Block, time: str) -> None:
         """*CREEP, LAW=TIME's TIME= (dropped: ccx has no such parameter).  TIME=TOTAL, Abaqus'
@@ -23881,7 +23916,8 @@ class _Materials:
                 continue
             proc = st.procedure.keyword if st.procedure is not None else ""
             active = proc in self._CREEP_PROCS and \
-                (st.procedure is None or st.procedure.uparam("CREEP") != "NONE")
+                (st.procedure is None or st.procedure.uparam("CREEP") != "NONE") and \
+                (proc != "SOILS" or st.procedure.has("CONSOLIDATION"))
             if active:
                 if total > creep + 1e-12 * max(1.0, total):
                     gap = (st.no, creep, total - creep, st.advance)
