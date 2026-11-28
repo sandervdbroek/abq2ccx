@@ -49,6 +49,11 @@ entries. The GitHub release notes use the same section.
   strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
   ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
   so the choice of ccx version is visible per deck.
+* **Writing for ccx 2.24 uses what it can do.** Accelerations are written in dynamic steps of
+  models with contact, and `*MPC LINK` under large deflections on beam and shell nodes is kept
+  (ccx 2.23 rejected both). Warned: dynamics on models made only of reduced-integration shells,
+  plane elements or B31R beams, whose results ccx 2.24 makes depend on unrelated memory; and,
+  for 2.23, Johnson-Cook plasticity on shells and beam normals, on which 2.23 stops.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -970,6 +975,19 @@ entries. The GitHub release notes use the same section.
     deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
+
+* **ccx 2.24's own defects and what it reads that 2.23 did not** (task 189, items 4 and 5):
+  - `_warn_224_dynamic_sizing` (A9 b): a 2.24 target, an implicit dynamic step and only
+    elements whose 2.24 `ipdyn` is below 8 with one of S4R, CPS4R, CPE4R, CAX4R, M3D4R, B31R
+    (`IPDYN_224`, from allocation.f): warned, reduced physics; no cure is written (an unconnected
+    held C3D8 makes 2.24 repeatable, but no reference tells 2.23's from 2.24's answer). Issue
+    draft in the task notes. A9 (c): unit test of the split DOF ranges; A9 (d): the converter
+    writes no `*COMPLEX FREQUENCY`.
+  - A10 for 2.24: `A` kept in `*NODE FILE` / `*NODE PRINT` of a `*DYNAMIC` step in a deck with a
+    non-tied contact pair (`_penalty_contact`); `*MPC LINK` under NLGEOM on rotating (beam or
+    shell) nodes -> `*MPC BEAM`, warned, marked "needs ccx 2.24" (`_link_mode`, `_link_224`).
+    For 2.23: `_warn_223_jc_sections`, the `*NORMAL` beam warning in `handle_normal`. `CF` on a
+    node-to-surface pair stays dropped (2.24 writes nothing there either, with a warning).
 
 ## 1.7.0 (November 2026)
 
