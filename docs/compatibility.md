@@ -217,7 +217,7 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   times larger), the hyperelastic D1 that ccx replaces (2.23 |D1| < 1e-10, 2.24 D1 < 1e-30), and
   `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state variables (2.23 reads the first line
   of a card only, so one card per integration point, values 7+ lost; 2.24 one card).
-* A deck written for 2.24 and run on 2.23: every card where the two targets' decks differ is
+* A deck written for 2.24 and run on 2.23: every card that 2.23 runs to other results is
   marked `** abq2ccx: needs ccx 2.24`, saying what 2.23 does with it, and the report names
   them (`--json`: `needs_ccx_224`; `--run` on an older ccx warns with them). Over the corpus
   and the examples the targets differ in two kinds of card: `*INITIAL CONDITIONS,

@@ -1073,6 +1073,32 @@ entries. The GitHub release notes use the same section.
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
 
+* **ccx 2.24 is the default target** (task 194) — `CCX_TARGET_DEFAULT = "2.24"`; a build that
+  says "Version DEVELOPMENT", or whose version cannot be read, gets it too (the git sources have
+  been 2.24 or later since its tag). A deck written for 2.24 and run on 2.23:
+  - every card of the 2.24 deck that 2.23 runs to other results carries "** abq2ccx: needs ccx
+    2.24", saying what 2.23 does with it: newly `*INITIAL CONDITIONS, TYPE=SOLUTION` in 2.24's one-card layout
+    where 2.23 would lose values (more than one point, or state variables after the 6th that
+    are not 0), and an explicit step's output `FREQUENCY` from 2.24's stable increment where
+    2.23's gives another (`_group_control`: C3D8R-based elements 1.5 times, C3D8I-based 7.2
+    times as many frames on 2.23; probed on a bar: 32 / 158 frames for 20); since task 189 the
+    explicit-step FIXED on a `*TRANSFORM` translation and a `*DAMAGE INITIATION` 2.23 gives to
+    the last material;
+  - `Report.needs_224` (`_needs_224_cards`) lists those cards; the report notes them once,
+    `--json` has `needs_ccx_224`, and `--run` on an older ccx warns once with them and
+    `--ccx-version 2.23` (on a ccx whose version cannot be read: if it is a 2.23); the
+    terminal's and the `.log`'s first line say the target.
+  - Unit tests convert for 2.23 unless they name a version (the harness' `Opt.ccx_version`);
+    `validate_with_ccx.py` (`TARGET`), `tests/test_corpus.py` (`gate_target()`, 2.23 without a
+    ccx) and `tools/corpus_census.py` (per binary) convert for the ccx they run.
+  - Corpus (1052 decks) and examples (76) against the 2.23 default: 0 errors; 85 decks change a
+    card, the same 85 as converting one abq2ccx.py for both targets (50 `TYPE=SOLUTION`, 35
+    explicit output `FREQUENCY`); 107 decks carry a mark: 78 of those 85 (in 7 the 2.24 form
+    adds a line of zeros to one point's card, which 2.23 skips: no mark) and 29 whose one-point
+    `TYPE=SOLUTION` card is the same for both targets, values 7+ not 0; 59 decks lose a 2.23-only flag (`TYPE=SOLUTION` 48, E3 7, E1
+    2, E2 1, E4 1), none gains a 2.24-only one, 2 keep the hyperelastic D1 flag under 2.24's
+    limit; no gated deck's flags change.
+
 ## 1.7.0 (November 2026)
 
 ### Overview
