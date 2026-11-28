@@ -551,7 +551,10 @@ entries. The GitHub release notes use the same section.
   diagonal ("Mesh tie constraints"); ccx's default, 2.5 % of a master triangle's centroid-to-edge
   distance, tied nothing across a gap of 0.01 to 0.02 on unit blocks (exit 0, displacements
   1e12, on 2.23 and 2.24). Where both surfaces are on solids, the slave nodes farther than the
-  tolerance from the master are counted in a note: neither code ties them. Cyclic symmetry ties
+  tolerance from the master are counted in a note: neither code ties them; and a master that has
+  faces slave nodes lie behind within the tolerance (both faces of a thin plate) is written
+  without them: ccx tied half the slave nodes of a block through a plate 0.05 thick onto its
+  fixed far face, Abaqus ties each to its nearest point. Cyclic symmetry ties
   keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance
   (Abaqus ties only the nodes in contact without one). The tie cascade (membrane node surface,
   shell form, shared nodes, trimmed slave) of `*TIE` and tied contact pairs is one helper now.
@@ -565,21 +568,25 @@ entries. The GitHub release notes use the same section.
   penalty contact); `WEIGHT=1` makes the first surface the master, `WEIGHT=0` the second; with
   kinematic contact a continuum surface the master of a shell or membrane one. A pair Abaqus
   weights both ways (balanced) is one-way in ccx, the master the rigid, driven, non-yielding or
-  coarser surface, else the first named (warned, reduced physics). `OP=DELETE` →
-  `*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` in that step, a pair defined again later →
-  `ADD` (both probed in explicit dynamics on 2.23 and 2.24); a delete of no active pair is
-  commented out. ccx reads every `*CONTACT PAIR` before the first step, so a pair first defined
+  coarser surface, else the first named (warned, reduced physics), each surface keeping one role
+  where the pairs allow it (ccx loses contact on a slave that is a master elsewhere). `OP=DELETE` →
+  `*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` in that step (probed in explicit dynamics on 2.23 and
+  2.24: the block springs back); a pair defined again later is left out, warned (after `*MODEL
+  CHANGE, ADD` ccx's explicit solver kept the elements' increment and blew up); a delete of no
+  active pair is commented out. ccx reads every `*CONTACT PAIR` before the first step, so a pair first defined
   in a later step is warned (active from step 1). `validate_with_ccx.py
   explicit_pair_rigid_first`: a rigid plate named first presses the block by 0.0984 as when named
   second (it passed through it: u3 = 0).
 * **Contact cards ccx stopped on** — `*SURFACE BEHAVIOR` without a pressure-overclosure law ccx
   reads (`PENALTY`, `PENALTY=LINEAR` with its data line, `AUGMENTED LAGRANGE`, `DIRECT`, `NO
   SEPARATION`, `PRESSURE-OVERCLOSURE=SCALE FACTOR`) → `PRESSURE-OVERCLOSURE=HARD`, Abaqus'
-  default; the enforcement is ccx's own. `NO SEPARATION` is dropped from any card (warned,
+  default; the enforcement is ccx's own (also dropped beside a law ccx reads). `NO SEPARATION` is
+  dropped from any card (warned,
   reduced physics; the message said ccx ignores it, where the card then stopped ccx). A `TYPE=
   SURFACE TO SURFACE` card whose slaves are node-based → `NODE TO SURFACE`, as Abaqus runs it
   (ccx: 'element slave surface does not exist'). Contact pairs of more than one type are warned
-  (reduced physics): ccx takes the last card's type for every pair.
+  (reduced physics): ccx takes the last card's type for every pair (counting only the lines
+  written).
 
 ## 1.7.0 (November 2026)
 

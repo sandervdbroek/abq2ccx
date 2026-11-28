@@ -13018,7 +13018,59 @@ def check_tie_default_tolerance(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (blocks 0.02 apart, Abaqus' default "
           f"tolerance): top nodes vs the merged mesh, max difference {err:.1e} of max |u| {scale:.4f}; "
           f"'no tied MPC' warnings {wa}")
-    return 0 if ok else 1
+    failures = 0 if ok else 1
+    # a master of both faces of a plate 0.05 thick (a block 0.01 above it, unlike meshes): the
+    # tolerance reaches the far face, where ccx tied half the slave nodes (they did not move);
+    # Abaqus ties each to its nearest point — the answer of the twin whose master is the top face
+    res = {}
+    for kind, faces in (("both", ("S2", "S1")), ("top", ("S2",))):
+        src = os.path.join(tmp, f"tie_thin_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(thin_plate_tie(faces, 0.01))
+        inp = os.path.join(tmp, f"tie_thin_{kind}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
+                     out.count("no tied MPC"))
+        shutil.rmtree(d, ignore_errors=True)
+    (a, wa), (b, wb) = res["both"], res["top"]
+    nodes = sorted(set(a) & set(b))
+    if len(nodes) != 16:
+        print(f"FAIL  tie_default_tolerance (thin master): did not solve ({len(a)} / {len(b)} nodes)")
+        return failures + 1
+    scale = max(abs(x) for n in nodes for x in b[n])
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
+    still = sum(1 for n in nodes if max(abs(x) for x in a[n]) < 1e-12)
+    ok = err < 1e-12 and still == 0 and wa == wb == 0
+    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (master on both faces of a thin plate): the "
+          f"16 slave nodes against the top-face master's twin, max difference {err:.1e} of max |u| "
+          f"{scale:.2e}; {still} unmoved")
+    return failures + (0 if ok else 1)
+
+
+def thin_plate_tie(master_faces, gap=0.0):
+    """A plate of 2 x 2 C3D8 0.05 thick, fixed at its bottom nodes, and a block of 3 x 3 C3D8 on it
+    ``gap`` above, its bottom tied (no tolerance given) to master surface MAS of the plate's
+    ``master_faces`` (S2 its top, S1 its bottom)."""
+    z = 0.05 + gap
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    nodes += [f"{101 + i + 4 * j + 16 * k}, {2.0 * i / 3}, {2.0 * j / 3}, {z + k}"
+              for k in range(2) for j in range(4) for i in range(4)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    up = [f"{11 + i + 3 * j}, " + ", ".join(str(n + 16 * k) for k in range(2) for n in
+                                            (101 + i + 4 * j, 102 + i + 4 * j, 106 + i + 4 * j, 105 + i + 4 * j))
+          for j in range(3) for i in range(3)]
+    return ("*HEADING\na block tied to a thin plate\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(up) + "\n*NSET, NSET=PB, GENERATE\n1, 9, 1\n"
+            "*NSET, NSET=TOP, GENERATE\n117, 132, 1\n*NSET, NSET=SL, GENERATE\n101, 116, 1\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" +
+            "".join(f"PLATE, {x}\n" for x in master_faces) + "*SURFACE, NAME=SLV\nUP, S1\n*TIE, NAME=T\n"
+            "SLV, MAS\n*BOUNDARY\nPB, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\n*NODE PRINT, NSET=SL\nU\n"
+            "*END STEP\n")
 
 
 EXPLICIT_RIGID_FIRST = (

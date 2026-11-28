@@ -409,7 +409,8 @@ TRANSLATED = {
     "*TIE": "Abaqus-only params (`TYPE=`) stripped; `ADJUST`/`POSITION TOLERANCE` kept; a line "
         "without a tolerance gets Abaqus' default, 10 % (surface-to-surface) or 5 % (node-to-surface) "
         "of the typical master facet diagonal (ccx's own, 10-20 times smaller, left slave nodes "
-        "across small gaps untied), and the slave nodes beyond it are counted. A line "
+        "across small gaps untied), and the slave nodes beyond it are counted; a master is written "
+        "without the faces slave nodes lie behind within the tolerance (a thin body's far side). A line "
         "whose master is a rigid surface (rigid elements' skins, a meshed analytical surface) is "
         "not written: the slave nodes Abaqus ties — `TIED NSET`, or those within the position "
         "tolerance, by default 10 % (surface-to-surface) or 5 % (node-to-surface: `TYPE=NODE TO "
@@ -584,7 +585,7 @@ TRANSLATED = {
         "card's type for all). In an Abaqus/Explicit deck each line is written slave, master by "
         "Abaqus' roles (a node-based surface the slave, a rigid one the master, `WEIGHT`, a "
         "continuum surface over a shell; balanced pairs one-way, reduced physics); `OP=DELETE` → "
-        "`*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` (added again: `ADD`). A line naming an "
+        "`*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` (a pair added again is left out, warned). A line naming an "
         "analytical surface that is not meshed is commented out, the card's other lines kept.",
     "*SURFACE INTERACTION": "2D out-of-plane thickness line dropped; `*SURFACE BEHAVIOR, "
         "PRESSURE-OVERCLOSURE=HARD` synthesized when missing (the Abaqus default).",
