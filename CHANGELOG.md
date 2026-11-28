@@ -40,7 +40,15 @@ entries. The GitHub release notes use the same section.
   missing start-of-increment stretch. `*DAMAGE INITIATION` is kept on each material for 2.24,
   which reads it there (2.23 gave every card to the last material). One case is newly flagged
   for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
-  refused and 2.24 runs without coupling anything. Results for 2.23 do not change.
+  refused and 2.24 runs without coupling it reliably. Results for 2.23 do not change.
+* **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
+  and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
+  that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
+  and C3D8I elements, heat conduction in C3D8R elements, surface-to-surface contact on
+  quadratic faces, two modal-step cases, user materials under a local orientation at large
+  strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
+  ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
+  so the choice of ccx version is visible per deck.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -1025,11 +1033,42 @@ entries. The GitHub release notes use the same section.
   - `*ELASTIC` types ccx has not (TRACTION, LAMINA, SHEAR): 2.24's "unknown type" stop; 2.23's
     "ccx will reject TYPE=LAMINA" now says that 2.23 reads it as isotropic.
   - A `*KINEMATIC` of some translations on a shell/beam reference node: ccx 2.23 stops, 2.24 runs
-    it and couples nothing; warned and flagged reduced physics for 2.24
+    it but does not couple it reliably; warned and flagged reduced physics for 2.24
     (`_warn_rigid_unsupported`).
   - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
     `inclined_shell_expansion` converts for the running ccx.
   - Corpus: unchanged for 2.23; for 2.24, 56 decks' reports change in wording, no flag.
+
+* **ccx 2.23 defects that 2.24 fixes, flagged for a 2.23 target** (task 189, item 3, section E
+  of the November review; nothing for 2.24), each with its rule in the docstring and probed on
+  both versions:
+  - E1 `_warn_223_dynamic_start`: a step ccx runs as implicit dynamics (`*DYNAMIC`, transient
+    coupled) after another general step or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
+    CPE4R, CAX4R, M3D4R or B31R (`E1_TYPES`; C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R,
+    CPE8R, CAX8R, M3D4 right on both);
+  - E2 `_warn_223_explicit_mass`: an explicit step with C3D8I, S4, B31 or B21 (SC8R written as
+    C3D8I);
+  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R elements and a step that solves for
+    temperatures (one element is exact; C3D8 is no exact cure, so nothing is rewritten);
+  - E4 `_warn_223_f2f_quadratic`: a pair ccx gets as face-to-face whose surface has midside
+    nodes;
+  - E5 `_warn_223_modal_steps`: a modal step's `*CLOAD` on an `*EQUATION`'s dependent DOF with
+    another MPC in the deck; a `*MODAL DYNAMIC` base motion or amplitude BC whose motion starts
+    with a velocity jump (an acceleration, `*BASE MOTION`'s default, has none);
+  - E6 `_warn_223_umat_orientation`: an ABAQUSNL material (`--abaqus-umat`) under an
+    `*ORIENTATION` (`*DEFORMATION PLASTICITY` is written without its orientation already);
+  - E7 `_warn_223_hyperfoam_temperature`, `_warn_223_temperature_op_new`.
+  - Item 6: `Converter._reduces_223` / `Report.reduced_223` record the flags 2.24 would not
+    have (also part 1's and PR 44's 2.23-only ones); the report's last line counts them,
+    `--json` has `reduced_physics_ccx_223`.
+  - `validate_with_ccx.py dynamic_from_stressed_state` (E1, converted for the running ccx).
+  - For a 2.24 target an explicit-step hold or a zero velocity on a `*TRANSFORM` node's
+    translation is written FIXED (`_holds_for_target`; 2.24 reads the local value), and cards
+    that rely on 2.24 (that FIXED, a `*DAMAGE INITIATION` 2.23 would give to the last material)
+    carry a "** abq2ccx: needs ccx 2.24" line; `--run` warns once when the ccx is older than the
+    deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
+  - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
+    decks with the `TYPE=SOLUTION` flag get the count line.
 
 ## 1.7.0 (November 2026)
 

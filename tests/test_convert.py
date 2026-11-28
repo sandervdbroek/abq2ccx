@@ -13321,7 +13321,7 @@ def test_hyperfoam_n1_written_as_n2():
 
     def conv(card, proc="Frequency\n2"):
         body, c, rep = convert_str(deck.format(card) + step(proc))
-        return body[body.index("*HYPERFOAM"):].split("*DENSITY")[0].strip().split("\n"), \
+        return body[body.index("\n*HYPERFOAM") + 1:].split("*DENSITY")[0].strip().split("\n"), \
             c.reduced_physics, rep.text()
 
     got, red, rep = conv("*Hyperfoam\n2.e6, 2., 0.1\n")
@@ -13329,7 +13329,9 @@ def test_hyperfoam_n1_written_as_n2():
     assert "*HYPERFOAM, N=1 -> N=2 with mu1 halved" in rep and "STATIC / *VISCO" not in rep
     got, red, rep = conv("*Hyperfoam, n=1\n2.e6, 2., 0.1, 20.\n1.e6, 2., 0.2, 120.\n")
     assert got[1:] == ["1000000., 2., 1000000., 2., 0.1, 0.1, 20.",
-                       "500000., 2., 500000., 2., 0.2, 0.2, 120."] and not red
+                       "500000., 2., 500000., 2., 0.2, 0.2, 120."]
+    # (task 189 E7: ccx 2.23 reads a hyperfoam row's temperature from the wrong field)
+    assert red == ["temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from the wrong field)"]
     # a static step converged on one element only in the probes (any N): warned
     got, red, rep = conv("*Hyperfoam\n2.e6, 2., 0.1\n", "Static")
     assert got[0] == "*HYPERFOAM, N=2" and "ccx 2.23 converged there on one element only" in rep
@@ -16860,7 +16862,8 @@ def test_beam_in_a_general_direction_knot_beam_where_no_transform_fits():
     # an explicit step: no exact form, warned
     body, conv, rep = convert_str(dyn.replace("*Dynamic\n", "*Dynamic, explicit\n").format("", "3, 4, 2.\n"))
     assert not conv._sect_axes and not conv._knots
-    assert conv.reduced_physics == ["rotational BCs / moments on beam nodes in general 3-D directions "
+    assert conv.reduced_physics == ["explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)",       # (task 189 E2: B31 in an explicit step, 2.23)
+                                    "rotational BCs / moments on beam nodes in general 3-D directions "
                                     "(ccx's mean rotation about the global axes)"]
     # NLGEOM with moments about several section axes: warned
     body, conv, rep = convert_str(TURNED.format(", nlgeom", "3, 4, 2.\n"))
@@ -23977,7 +23980,8 @@ def test_tie_of_shells_with_a_section_offset_knots_their_nodes():
     body, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SNEG", step=S4_SKIN_STEP.replace(
         "*Static", "*Dynamic, Explicit\n, 1e-4")))
     assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv._knots
-    assert conv.reduced_physics == ["*TIE on conventional shells: a shell section OFFSET at the master "
+    assert conv.reduced_physics == ["explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)",       # (task 189 E2: S4 in an explicit step, 2.23)
+                                    "*TIE on conventional shells: a shell section OFFSET at the master "
                                     "(Abaqus ties the reference surface, ccx's node its midsurface; the "
                                     "knot beams that would make it the reference point stop ccx's "
                                     "explicit solver)"]
@@ -31647,7 +31651,220 @@ def test_rigid_partial_coupling_on_shell_ref_flagged_for_224():
     assert "which ccx 2.23 rejects" in rep.text() and not conv.reduced_physics
     _, conv, rep = convert_str(deck, ccx_version="2.24")
     assert "ccx 2.24 accepts on such a node with a warning" in rep.text()
-    assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"]
+    assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 does not couple "
+                                    "it reliably)"]
+
+
+# --- task 189 part 2: ccx 2.23 defects that 2.24 fixes, flagged for a 2.23 target ----------
+
+def _flags_223(deck, **kw):
+    """(the 2.23-only flags, the report text) of ``deck`` converted for 2.23 and for 2.24."""
+    _, _, rep23 = convert_str(deck, **kw)
+    _, conv24, rep24 = convert_str(deck, ccx_version="2.24", **kw)
+    assert not rep24.reduced_223, rep24.reduced_223
+    return rep23.reduced_223, rep23.text(), conv24
+
+
+def test_223_dynamic_from_a_stressed_state_on_reduced_elements():
+    # E1: ccx 2.23 integrates a dynamic step's initial internal forces at the mass matrix's
+    # points on reduced elements (probed: a preloaded cantilever swings to 3-4 times its static
+    # tip; 2.24 holds it)
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n")
+    pre = "*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n"
+    dyn = "*Step\n*Dynamic\n0.01, 0.1\n*Cload\n7, 2, 1.\n*End Step\n"
+    flags, text, _ = _flags_223(model.replace("C3D8,", "C3D8R,") + pre + dyn)
+    assert flags == ["implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 "
+                     "loses the equilibrium)"] and "Step(s) 2, implicit dynamics starting" in text
+    assert "(an earlier step)" in text and "on C3D8R elements" in text
+    # full integration, a dynamic step from rest, an explicit step: nothing
+    for deck in (model + pre + dyn, model.replace("C3D8,", "C3D8R,") + dyn,
+                 model.replace("C3D8,", "C3D8R,") + pre + dyn.replace("*Dynamic\n", "*Dynamic, explicit\n")):
+        assert "implicit dynamics from a stressed state" not in " ".join(_flags_223(deck)[0])
+    # initial stresses: also the first step
+    ic = "*Initial Conditions, type=STRESS\nEALL, 1., 0., 0., 0., 0., 0.\n"
+    flags, text, _ = _flags_223(model.replace("C3D8,", "C3D8R,") + ic + dyn)
+    assert flags and "(initial stresses)" in text
+
+
+def test_223_explicit_mass_of_c3d8i_based_elements():
+    # E2: ccx 2.23 lumps 5/32 of a C3D8I brick's mass on its nodes in explicit dynamics (S4,
+    # B31, B21 run as such bricks; probed: free fall 6.4 times too far)
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n")
+    step = "*Step\n*Dynamic, explicit\n, 0.01\n*Dload\nEALL, GRAV, 10., 0., 0., -1.\n*End Step\n"
+    flags, text, _ = _flags_223(model.replace("C3D8,", "C3D8I,") + step)
+    assert flags == ["explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)"]
+    assert "Explicit dynamics on C3D8I elements" in text
+    assert not _flags_223(model.replace("C3D8,", "C3D8R,") + step)[0]
+    assert not _flags_223(model.replace("C3D8,", "C3D8I,") + step.replace(", explicit\n, 0.01", "\n0.001, 0.01"))[0]
+
+
+def test_223_heat_conduction_in_c3d8r():
+    # E3: ccx 2.23 has no thermal hourglass control on C3D8R (probed: a 2 x 2 x 2 block -8.6 ..
+    # 12.6 where 0 .. 2 is exact); one element is exact; C3D8 is no exact cure: nothing rewritten
+    two = HEX.replace("*ELEMENT, TYPE=C3D8, ELSET=EALL\n", "*NODE\n9, 0., 0., 2.\n10, 1., 0., 2.\n11, 1., 1., 2.\n"
+                      "12, 0., 1., 2.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n2, 5, 6, 7, 8, 9, 10, 11, 12\n")
+    heat = ("*Solid Section, elset=EALL, material=M\n*Material, name=M\n*Conductivity\n1.\n*Elastic\n1000., 0.3\n"
+            "*Expansion\n1e-5\n*Initial Conditions, type=TEMPERATURE\nEALL, 0.\n*Boundary\n1, 11, 11\n2, 11, 11\n"
+            "3, 11, 11\n4, 11, 11\n1, 1, 3\n2, 2, 3\n4, 3\n*Step\n*Coupled Temperature-displacement, steady state\n"
+            "1., 1.\n*Cflux\n9, 11, 1.\n*End Step\n")
+    body, _, _ = convert_str(two.replace("C3D8,", "C3D8RT,") + heat)
+    assert "\n*ELEMENT, TYPE=C3D8R" in body
+    flags, text, _ = _flags_223(two.replace("C3D8,", "C3D8RT,") + heat)
+    assert flags == ["heat conduction in C3D8R elements (ccx 2.23: no hourglass control)"]
+    assert not _flags_223(HEX.replace("C3D8,", "C3D8RT,") + heat.replace("9, 11, 1.", "5, 11, 1."))[0]
+    assert not _flags_223(two.replace("C3D8,", "C3D8T,") + heat)[0]
+
+
+def test_223_face_to_face_contact_on_quadratic_faces():
+    # E4: ccx 2.23 overruns its contact force array on faces with midside nodes (probed: two
+    # C3D20 blocks pressed: 4.72 at the base for 0.50 at the top); node-to-surface is right
+    def pair(typ, kind):
+        a = "*Node\n" + "".join(f"{i}, {x}., {y}., {z}.\n" for i, (x, y, z) in enumerate(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1))
+        quad = typ.startswith("C3D20")
+        mid = ("9, 0.5, 0., 0.\n10, 1., 0.5, 0.\n11, 0.5, 1., 0.\n12, 0., 0.5, 0.\n13, 0.5, 0., 1.\n"
+               "14, 1., 0.5, 1.\n15, 0.5, 1., 1.\n16, 0., 0.5, 1.\n17, 0., 0., 0.5\n18, 1., 0., 0.5\n"
+               "19, 1., 1., 0.5\n20, 0., 1., 0.5\n")
+        conn = "1, 2, 3, 4, 5, 6, 7, 8" + (", 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20" if quad else "")
+        up = "".join(f"{100 + int(l.split(',')[0])}, {l.split(',', 1)[1].split(',')[0]},{l.split(',')[2]}, "
+                     f"{float(l.split(',')[3]) + 1.}\n" for l in (a.split('\n', 1)[1] + (mid if quad else "")).strip().split("\n"))
+        conn2 = ", ".join(str(100 + int(x)) for x in conn.split(","))
+        return (a + (mid if quad else "") + "*Node\n" + up + f"*Element, type={typ}, elset=LOW\n1, {conn}\n"
+                f"*Element, type={typ}, elset=UP\n2, {conn2}\n*Surface, name=SL\nLOW, S2\n*Surface, name=SU\nUP, S1\n"
+                "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=LOW, material=M\n"
+                "*Solid Section, elset=UP, material=M\n*Surface Interaction, name=I\n*Surface Behavior, "
+                f"pressure-overclosure=HARD\n*Contact Pair, interaction=I, type={kind}\nSU, SL\n*Boundary\n"
+                "1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step, nlgeom\n*Static\n*Boundary\n105, 3, 3, -1e-3\n"
+                "106, 3, 3, -1e-3\n107, 3, 3, -1e-3\n108, 3, 3, -1e-3\n*End Step\n")
+    flags, text, _ = _flags_223(pair("C3D20R", "SURFACE TO SURFACE"))
+    assert flags == ["face-to-face contact on faces with midside nodes (ccx 2.23 overruns its force array)"]
+    assert "surface(s) SU (C3D20R), SL (C3D20R)" in text
+    assert not _flags_223(pair("C3D20R", "NODE TO SURFACE"))[0]
+    assert not _flags_223(pair("C3D8", "SURFACE TO SURFACE"))[0]
+
+
+def test_223_modal_step_defects():
+    # E5: in a modal step ccx 2.23 applies a *CLOAD on an *EQUATION's dependent DOF through
+    # another MPC (probed: a force in z moved the model in y), and halves the response to a
+    # base motion that starts with a velocity jump
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n").replace(
+        "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n", "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n")
+    eqs = "*Equation\n2\n8, 3, 1., 7, 3, -1.\n*Equation\n2\n6, 2, 1., 5, 2, -1.\n"
+    modal = "*Step\n*Frequency\n4\n*End Step\n*Step\n*Modal Dynamic\n0.001, 0.01\n*Modal Damping\n1, 4, 0.05\n{}*End Step\n"
+    flags, text, _ = _flags_223(model + eqs + modal.format("*Cload\n8, 3, 1.\n"))
+    assert flags == ["load on an MPC's dependent DOF in a modal step (ccx 2.23 applies it through another MPC)"]
+    assert not _flags_223(model + eqs + modal.format("*Cload\n7, 3, 1.\n"))[0]           # an independent DOF
+    assert not _flags_223(model + eqs.split("*Equation")[0] + "*Equation\n2\n8, 3, 1., 7, 3, -1.\n" +
+                          modal.format("*Cload\n8, 3, 1.\n"))[0]                       # one MPC: right
+    for amp, typ, hit in (("*Amplitude, name=A\n0., 0., 1., 1.\n", "displacement", True),
+                          ("*Amplitude, name=A, definition=SMOOTH STEP\n0., 0., 1., 1.\n", "displacement", False),
+                          ("*Amplitude, name=A\n0., 0., 1., 1.\n", "acceleration", False)):
+        flags, _, _ = _flags_223(model + amp + modal.format(f"*Base Motion, dof=2, amplitude=A, type={typ}\n"))
+        assert (flags == ["modal base motion with a velocity jump (ccx 2.23 halves the response)"]) == hit, (amp, typ)
+
+
+def test_223_abaqusnl_user_material_under_an_orientation():
+    # E6: ccx 2.23's ABAQUSNL interface turns the stress in the wrong order under an
+    # *ORIENTATION (probed with the example UMAT: 124 / -90 / 45 for 107 / -107 / 42)
+    deck = UMAT_CUBE.format(name="Mat", step=", NLGEOM").replace(
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=Mat", "*ORIENTATION, NAME=OR\n0.866, 0.5, 0., -0.5, 0.866, 0.\n"
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=Mat, ORIENTATION=OR")
+    assert "ORIENTATION=OR" in deck
+    flags, text, _ = _flags_223(deck, abaqus_umat=True)
+    assert flags == ["user material under an *ORIENTATION in ccx's ABAQUSNL interface (ccx 2.23 turns the "
+                     "stress wrongly)"]
+    assert not _flags_223(UMAT_CUBE.format(name="Mat", step=", NLGEOM"), abaqus_umat=True)[0]
+    assert not _flags_223(deck.replace(", NLGEOM", ""), abaqus_umat=True)[0]          # ABAQUS: small strain
+
+
+def test_223_temperature_op_new_keeps_an_amplitude():
+    # E7: ccx 2.23's *TEMPERATURE, OP=NEW keeps an earlier card's amplitude on the nodes it
+    # does not name (probed: 10 for the initial 20)
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Expansion\n1e-3\n") + \
+        "*Initial Conditions, type=TEMPERATURE\nEALL, 20.\n*Amplitude, name=A\n0., 0.5, 1., 0.5\n"
+    s1 = "*Step\n*Static\n*Temperature, amplitude=A\nEALL, 40.\n*End Step\n"
+    s2 = "*Step\n*Static\n*Temperature, op=NEW\n{}*End Step\n"
+    flags, text, _ = _flags_223(model.replace("EALL, 20.", "1, 20.\n2, 20.\n3, 20.\n4, 20.\n5, 20.\n6, 20.\n7, 20.\n8, 20.")
+                                .replace("*Temperature, amplitude=A\nEALL", "*Temperature, amplitude=A\nALLN")
+                                .replace("*Amplitude", "*Nset, nset=ALLN, generate\n1, 8, 1\n*Amplitude") + s1 +
+                                s2.format("1, 25.\n"))
+    assert flags == ["*TEMPERATURE, OP=NEW keeping an earlier amplitude (ccx 2.23)"]
+    assert "naming those nodes with their initial temperatures in the step cures it" in text
+    flags, _, _ = _flags_223(model.replace("*Amplitude", "*Nset, nset=ALLN, generate\n1, 8, 1\n*Amplitude") +
+                             s1.replace("EALL", "ALLN") + s2.format("ALLN, 20.\n"))
+    assert not flags                                       # the OP=NEW step names them again
+
+
+def test_223_hyperfoam_temperature_rows():
+    deck = (HEX + "*Material, name=F\n*Hyperfoam, n=2\n0.5, 2., 0.5, 2., 0.1, 0.1, 0.\n5., 2., 5., 2., 0.1, 0.1, 100.\n"
+            "*Density\n100.\n*Solid Section, elset=EALL, material=F\n*Boundary\n1, 1, 3\n*Step\n*Frequency\n2\n*End Step\n")
+    flags, _, _ = _flags_223(deck)
+    assert flags == ["temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from the wrong field)"]
+    assert not _flags_223(deck.replace("5., 2., 5., 2., 0.1, 0.1, 100.\n", "").replace(", 0.\n*Density", "\n*Density"))[0]
+
+
+def test_report_counts_the_flags_ccx_224_would_not_have():
+    # item 6: the report's last line says how many reduced-physics items are ccx 2.23 defects,
+    # --json lists them (reduced_physics_ccx_223)
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n")
+    deck = model.replace("C3D8,", "C3D8R,") + "*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n*Step\n*Dynamic\n" \
+        "0.01, 0.1\n*Cload\n7, 2, 1.\n*End Step\n"
+    _, conv, rep = convert_str(deck)
+    last = rep.entries[-1]
+    assert last[0] == "NOTE" and last[1].startswith("1 of these 1 reduced-physics item(s) are ccx 2.23 "
+                                                    "defects that ccx 2.24 does not have")
+    assert "the deck keeps none" in last[1]
+    import contextlib
+    import json
+    fd, src = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            A.main([src, "--check", "--json"])
+        doc = json.loads(out.getvalue())
+        assert doc["reduced_physics_ccx_223"] == ["implicit dynamics from a stressed state on reduced-integration "
+                                                  "elements (ccx 2.23 loses the equilibrium)"], doc
+    finally:
+        os.remove(src)
+    _, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert not rep.reduced_223 and not any("reduced-physics item" in m for _, m in rep.entries)
+
+
+def test_review_53_findings():
+    # PR 53's review: for a 2.24 target an explicit-step hold of a *TRANSFORM node's translation
+    # is FIXED (2.24 reads the local value; probed: held exactly, 2.23 off by 0.005), marked as
+    # needing ccx 2.24; 2.23 keeps it as given, flagged
+    deck = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic, explicit\n, 0.001\n" \
+        "*Boundary\n7, 2, 2\n*End Step\n"
+    body, conv, _ = convert_str(deck)
+    assert "explicit-step BC moved where Abaqus/Explicit holds it" in conv.reduced_physics
+    assert "*BOUNDARY, FIXED" not in _step(body, 2)
+    body, conv, _ = convert_str(deck, ccx_version="2.24")
+    assert not conv.reduced_physics and "** abq2ccx: needs ccx 2.24: *BOUNDARY, FIXED on a node with a " \
+        "*TRANSFORM" in _step(body, 2) and "*BOUNDARY, FIXED\n7, 2, 2\n" in _step(body, 2)
+    # a *DAMAGE INITIATION that only 2.24 reads where it is is marked so
+    other = "*Material, name=STEEL\n*Elastic\n210000., 0.3\n"
+    body, _, _ = convert_str(HEX + JC_MATERIAL + other + JC_STEP, ccx_version="2.24")
+    assert "** abq2ccx: needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material " \
+        "only\n*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body
+    body, _, _ = convert_str(HEX + other + JC_MATERIAL + JC_STEP, ccx_version="2.24")
+    assert "needs ccx 2.24" not in body                    # the last material: 2.23 reads it too
+    # --run with a ccx older than the target says so (once per executable)
+    import contextlib
+    A._ccx_warned.discard("ccx_old_probe")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_old_probe", "2.23", "2.24")
+        A._warn_ccx_version("ccx_old_probe", "2.23", "2.24")
+    assert err.getvalue().count("is ccx 2.23, but the deck was converted for ccx 2.24") == 1
+    A._ccx_warned.discard("ccx_new_probe")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_new_probe", "2.24", "2.23")
+    assert err.getvalue() == ""
 
 
 T187_COMPOSITE = """*NODE, NSET=NALL
