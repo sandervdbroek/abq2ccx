@@ -6112,7 +6112,7 @@ def test_material_and_procedure_options_ccx_lacks():
     # but OVERLAY, with which ccx 2.23 writes no restart file (task 182)
     assert "*SURFACE BEHAVIOR, NO SEPARATION\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
     assert "*STATIC\n" in body and "\n*DYNAMIC\n0.1, 1.\n" in body
-    assert "*STATIC STABILIZE dropped" in rep.text() and "OVERLAY dropped: ccx 2.23 then writes" in rep.text()
+    assert "*STATIC STABILIZE dropped" in rep.text() and "OVERLAY dropped: with it ccx 2.23 errors" in rep.text()
     assert conv.reduced_physics == ["*CREEP, LAW=HYPERBOLIC SINE", "*SURFACE BEHAVIOR, NO SEPARATION",
                                     "*STATIC automatic stabilization (STABILIZE) dropped in a nonlinear step",
                                     "adiabatic heating (*DYNAMIC, ADIABATIC)"]
@@ -28503,6 +28503,8 @@ def test_output_labels_exact():
     assert "*EL PRINT, ELSET=EALL\nS\n" in body, body
     for v in ("MAXECRT", "MAXSCRT", "PEEQMAX", "PEEQT"):
         assert f"Output variable {v} dropped" in rep.text(), v
+    assert "Output variable PEEQT dropped from *EL PRINT (not a ccx label there: ccx would read it " \
+        "as PEEQ, another variable)" in rep.text()
     assert A.ccx_label_ok("SDV12", A.CCX_FILE_LABELS) and not A.ccx_label_ok("PEEQT", A.CCX_FILE_LABELS)
 
 
@@ -28551,13 +28553,13 @@ def test_abaqus_section_print_planned():
 
 def test_restart_read_warned():
     """B20: *RESTART, READ passed without a word (ccx then wants <job>.rin from an earlier ccx
-    run); OVERLAY, which ccx reads, stays dropped, now saying why (2.23 writes no restart
-    file with it: illinois_cse_zappullabasictemplate)."""
+    run); OVERLAY, which ccx reads, stays dropped, now saying why (2.23 errors renaming its
+    restart file with it: illinois_cse_zappullabasictemplate)."""
     deck = T182_CUBE.format(model="*RESTART, READ, STEP=1\n", output="*RESTART, WRITE, OVERLAY\n")
     body, conv, rep = convert_str(deck)
     assert "*RESTART, WRITE\n" in body and "*RESTART, READ, STEP=1\n" in body
     assert "*RESTART, READ: ccx restarts from <job>.rin" in rep.text()
-    assert "OVERLAY dropped: ccx 2.23 then writes no restart file" in rep.text()
+    assert "OVERLAY dropped: with it ccx 2.23 errors renaming" in rep.text()
 
 
 def test_el_print_coord():
@@ -28617,6 +28619,12 @@ def test_beam_section_forces():
     body, conv, rep = convert_str(T182_BEAM.format(model=knot, nl="", more=""))
     if conv.geom.elsets.get(A.KNOT_SET):
         assert "SECTION FORCES" not in body and "knot beams share beam nodes" in rep.text()
+    # an L-frame: ccx averages the members' section forces at the corner, each in its own axes
+    # (PR #48 review: the column's mid-node N -7.5, V -2.5 for -10 and 0)
+    frame = T182_BEAM.replace("5, 1.5, 0., 0.\n", "5, 1.5, 0., 0.\n6, 2., 0., 0.5\n7, 2., 0., 1.\n").replace(
+        "2, 2, 5, 3\n", "2, 2, 5, 3\n3, 3, 6, 7\n").replace("*NSET, NSET=TIP\n3\n", "*NSET, NSET=TIP\n7\n")
+    body, conv, rep = convert_str(frame.format(model="", nl="", more=""))
+    assert "SECTION FORCES" not in body and "beams meet at an angle at node 3 (a frame)" in rep.text()
     two = "*STEP\n*STATIC\n*CLOAD\nTIP, 2, 20.\n*END STEP\n"
     body, conv, rep = convert_str(T182_BEAM.format(model="", nl="", more=two))
     assert "SECTION FORCES" not in body and "wrong in a step after the first" in rep.text()
@@ -28626,16 +28634,25 @@ def test_beam_section_forces():
 
 
 def test_output_notes():
-    """B20 notes: element tensors in a model with *ORIENTATION are written in its axes (*EL FILE,
-    GLOBAL=NO: probed, Abaqus' components); shells get a note on their axes; an all-integer
-    first line of *ELEMENT OUTPUT is section points, not variables; POSITION on *EL PRINT is not
-    'extrapolated to nodes'; a history *CONTACT OUTPUT and a *CONTACT PRINT of one pair no
-    longer print CFN twice."""
+    """B20 notes: element tensors in a model with an orientation on a solid section (also
+    beside unoriented elements) or with shells: one note that ccx writes global components
+    (GLOBAL=NO is not written: ccx averages each element's local values at a shared node, and
+    keeps the undeformed axes; PR #48 review); an all-integer first line of *ELEMENT OUTPUT is
+    section points, not variables; POSITION on *EL PRINT is not 'extrapolated to nodes'; a
+    history *CONTACT OUTPUT and a *CONTACT PRINT of one pair no longer print CFN twice."""
     ori = "*ORIENTATION, NAME=OR\n0.8660254, 0.5, 0., -0.5, 0.8660254, 0.\n"
     deck = T182_CUBE.format(model=ori, output="*EL FILE\nS, E\n").replace(
         "MATERIAL=M\n", "MATERIAL=M, ORIENTATION=OR\n", 1)
+    note = "Element tensors (S, E, ...) in the .frd: ccx writes their components in global axes"
     body, conv, rep = convert_str(deck)
-    assert "*EL FILE, GLOBAL=NO\nS, E\n" in body and "*EL FILE, GLOBAL=NO: Abaqus writes" in rep.text()
+    assert "*EL FILE\nS, E\n" in body and "GLOBAL=NO\n" not in body and note in rep.text()
+    mixed = deck.replace("*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n",
+                         "*NODE\n9, 1., 0., 2.\n10, 2., 0., 2.\n11, 2., 1., 2.\n12, 1., 1., 2.\n"
+                         "*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+                         "*ELEMENT, TYPE=C3D8, ELSET=E2\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+                         "*SOLID SECTION, ELSET=E2, MATERIAL=M\n")
+    body, conv, rep = convert_str(mixed)
+    assert note in rep.text() and "GLOBAL=NO\n" not in body
     out = "*OUTPUT, FIELD\n*ELEMENT OUTPUT\n1, 5\nS\n*EL PRINT, ELSET=EALL, POSITION=CENTROIDAL\nS\n"
     body, conv, rep = convert_str(T182_CUBE.format(model="", output=out))
     assert "Output variables 1" not in rep.text() and "line of section point numbers (1, 5)" in rep.text()

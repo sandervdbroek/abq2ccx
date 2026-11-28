@@ -43711,8 +43711,11 @@ class _Output:
                             "ccx writes the beams' section forces in place of their stresses, in "
                             "the beam's n1, n2, t axes: xx, yy the shear forces along n1 and n2, "
                             "zz the normal force, xy the torque, xz and yz the bending moments "
-                            "about n2 and n1; exact on 3-node beams, only approximate at the "
-                            "nodes of 2-node ones.", once=True)
+                            "about n2 and n1. ccx averages the members at a node: right on "
+                            "straight members (a change of section size at a node is no matter), "
+                            "the mean of both sides where a load acts at a node; exact on 3-node "
+                            "beams, approximate at the nodes of 2-node ones (a cantilever's root "
+                            "moment 14.45 for 20).", once=True)
                 params["SECTION FORCES"] = None
                 vu = "S"
             elif vu in ("SF", "SM") and self._sf_why:
@@ -43757,6 +43760,9 @@ class _Output:
         for v in outvars:
             if ccx_label_ok(v, allowed):
                 kept.append(v)
+            elif v.upper()[:4] in allowed:      # (ccx compares the first four letters)
+                report.note(f"Output variable {v} dropped from *{cc} (not a ccx label there: ccx "
+                            f"would read it as {v.upper()[:4]}, another variable).", once=True)
             else:
                 report.note(f"Output variable {v} dropped from *{cc} (not a ccx label there"
                             f"{'; ccx stops on an unknown *EL PRINT label' if cc == 'EL PRINT' else ''}).",
@@ -43775,9 +43781,6 @@ class _Output:
             outvars = ["U"] if cc == "NODE FILE" else ["S"]
             report.note(f"*{cc}: no explicit variables -> default '{outvars[0]}'.", once=True)
         final = dedup(outvars)
-        if cc == "EL FILE" and set(final) & {"S", "E", "ME"} and "SECTION FORCES" not in params \
-                and self._out_axes.get("solid") and "GLOBAL" not in params:
-            params["GLOBAL"] = "NO"             # (its note: _output_request)
         freq = next((v for k, v in b.params.items() if k in ("F", "FREQ", "FREQUENCY")), None)
         if cc == "EL PRINT" and final and (freq or "").strip() not in ("0", "0.") and \
                 self._b32r_rows.intersection(self.geom.elset((params.get("ELSET") or "").strip())):
@@ -43965,6 +43968,9 @@ class _Output:
         if self.geom.elsets.get(KNOT_SET):
             return ("the converter's knot beams share beam nodes, and ccx averages the section "
                     "forces of the elements at a node")
+        bent = self._beams_not_straight()
+        if bent:
+            return bent
         if any(st.no > 1 and any(c.keyword in ("EL FILE", "ELEMENT OUTPUT") and any(
                 re.fullmatch(r"S[FM]\d?", x.strip().upper()) for r in merged_data_records(c)
                 for x in r) for c in st.cards) for st in self.steps):
@@ -43979,6 +43985,41 @@ class _Output:
                for k, (st, w) in enumerate(zip(self.steps, why))):
             return ("ccx's section forces are wrong in a step after the first that it runs "
                     "linearly")
+        return ""
+
+    def _beams_not_straight(self) -> str:
+        """Why ccx's averaged section forces (_section_forces_why) are wrong at some node joining
+        two or more beams, or "": members that meet at an angle there (a frame: probed, an L of
+        B32 prints N -7.5 and V -2.5 along the column for -10 and 0, the averaging carried along
+        the member by the midside interpolation) or whose n1 differs there (each member's forces
+        are in its own axes).  A change of section size at a node is no matter: the forces are
+        the same on both sides."""
+        beams = {e: conn for e, (t, conn) in self.geom.elements.items()
+                 if ccx_type(t).startswith(("B2", "B3")) and conn}
+        at: Dict[int, List[int]] = {}
+        for e, conn in beams.items():
+            for n in dedup([conn[0], conn[-1]]):
+                at.setdefault(n, []).append(e)
+        for n, es in sorted(at.items()):
+            if len(es) < 2:
+                continue
+            axes = []
+            for e in es:
+                a, z = self.geom.nodes.get(beams[e][0]), self.geom.nodes.get(beams[e][-1])
+                if a is None or z is None or vnorm(vsub(z, a)) == 0.0:
+                    continue
+                t = vunit(vsub(z, a))
+                n1 = self._beam_n1.get(e)
+                p = vsub(n1, vscale(t, vdot(n1, t))) if n1 is not None else None
+                axes.append((t, vunit(p) if p is not None and vnorm(p) > 1e-9 else None))
+            t0, p0 = axes[0] if axes else (None, None)
+            for t, p in axes[1:]:
+                if vnorm(vcross(t0, t)) > 1e-6:
+                    return (f"beams meet at an angle at node {n} (a frame), and ccx averages the "
+                            f"members' section forces at a node, each in its own axes")
+                if (p is None) != (p0 is None) or p is not None and vdot(p, p0) < 1 - 1e-9:
+                    return (f"the beams' n1 direction changes at node {n}, and ccx averages the "
+                            f"members' section forces at a node, each in its own axes")
         return ""
 
     @staticmethod
@@ -44026,16 +44067,10 @@ class _Output:
         quiet = Report()
         self._sf_why = self._section_forces_why(blocks)
         types_all = {ccx_type(t) for t, _c in self.geom.elements.values()}
-        oriented: set = set()       # elements of solid sections that keep their orientation
-        for b in blocks:
-            if b.keyword == "SOLID SECTION" and b.param("ORIENTATION") and \
-                    self._dp_axes(b.param("MATERIAL"), b.param("ORIENTATION")) is not None:
-                oriented.update(self.geom.elset((b.param("ELSET") or "").strip()))
-        self._out_axes = {          # (_output_card: the axes of element tensor output)
-            # GLOBAL=NO only where every element has an orientation: ccx 2.24 writes NaN
-            # stresses for the others (probed; 2.23 global ones)
-            "solid": bool(oriented) and all(e in oriented for e in self.geom.elements),
-            "shell": any(t in SHELL_TYPES or t.startswith("M3D") for t in types_all)}
+        # (_output_request: the note on the axes of element tensor output)
+        self._out_axes = any(b.keyword == "SOLID SECTION" and b.param("ORIENTATION")
+                             for b in blocks) or \
+            any(t in SHELL_TYPES or t.startswith("M3D") for t in types_all)
         self._ios = {b.uparam("NAME"): b for b in blocks if b.keyword == "INTEGRATED OUTPUT SECTION"}
         self._out_user_tp = {b.uparam("NAME"): b
                              for b in blocks if b.keyword == "TIME POINTS"}
@@ -44790,15 +44825,14 @@ class _Output:
                           hist=ctx is not None and ctx.has("HISTORY"))
         r["card_entries"] = own.entries
         r["twins"] = [self._twin_request(b, cc, dedup(twin), ctl, default)] if twin else []
-        if cc == "EL FILE" and labels and set(labels) & {"S", "E", "ME"}:
-            if (params.get("GLOBAL") or "").upper() == "NO" and not b.param("GLOBAL"):
-                r["notes"].append("*EL FILE, GLOBAL=NO: Abaqus writes the stresses and strains of "
-                                  "elements with an *ORIENTATION in its axes, ccx then too (in "
-                                  "global axes otherwise).")
-            if self._out_axes.get("shell") and "SECTION FORCES" not in params:
-                r["notes"].append("Shell stresses and strains: Abaqus writes them in the shell's "
-                                  "local axes, ccx's .frd in global ones (with GLOBAL=NO: those "
-                                  "of the shell's *ORIENTATION, where it has one).")
+        if cc == "EL FILE" and labels and set(labels) & {"S", "E", "ME", "THE"} and \
+                self._out_axes and "SECTION FORCES" not in params:
+            r["notes"].append("Element tensors (S, E, ...) in the .frd: ccx writes their components "
+                              "in global axes, Abaqus in the material orientation's (or a shell's "
+                              "local) axes, so compare invariants or transform them. ccx's *EL "
+                              "FILE, GLOBAL=NO gives local components, right only where one "
+                              "orientation holds for every element at a node and the model does "
+                              "not rotate.")
         rot, why = self._rot_node_request(b, cc, params, ctl, default)
         if rot is not None:
             r["twins"].append(rot)
@@ -45415,9 +45449,10 @@ class _Output:
         return name
 
     def handle_restart(self, b: Block) -> List[str]:
-        """*RESTART: ccx reads READ, STEP, WRITE, FREQUENCY and OVERLAY (restarts.f), but 2.23
-        writes no restart file with OVERLAY ('*ERROR in restartwrite: Temporary restart file
-        ... cannot be renamed'; probed, 2.24 writes it): dropped, which keeps every restart
+        """*RESTART: ccx reads READ, STEP, WRITE, FREQUENCY and OVERLAY (restarts.f), but with
+        OVERLAY 2.23 writes the .rout and then errors renaming its temporary restart file
+        ('*ERROR in restartwrite: Temporary restart file ... cannot be renamed', which the run
+        reports as failed; probed, 2.24 does not): dropped, which keeps every restart
         increment.  A READ restarts from <job>.rin, the .rout an earlier ccx run of the base
         model wrote, while an Abaqus restart analysis reads its model from the base job's
         files: warned, with the steps to take."""
@@ -45426,9 +45461,9 @@ class _Output:
             if k in ("WRITE", "READ", "FREQUENCY", "STEP"):
                 keep[k] = v
             elif k == "OVERLAY":
-                self.report.note("*RESTART parameter OVERLAY dropped: ccx 2.23 then writes no "
-                                 "restart file (it cannot rename its temporary one); every "
-                                 "restart increment is kept instead.", once=True)
+                self.report.note("*RESTART parameter OVERLAY dropped: with it ccx 2.23 errors "
+                                 "renaming its temporary restart file ('*ERROR in restartwrite'); "
+                                 "every restart increment is kept instead.", once=True)
             else:
                 self.report.note(f"*RESTART parameter {k} dropped (unsupported by ccx).", once=True)
         if b.has("READ"):
@@ -48097,7 +48132,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
         self._rot_out_sets: Dict[tuple, str] = {}  # (set, its REF NODEs) -> the set of their ROT NODEs printed
         self._sf_why = ""                           # why SF / SM cannot be SECTION FORCES (_section_forces_why)
-        self._out_axes: Dict[str, bool] = {}        # solid orientations / shells in the model (_plan_output)
+        self._out_axes = False                      # solid orientations / shells in the model (_plan_output)
         self._linear_steps: Optional[List[bool]] = None   # _ccx_linear_steps, once per conversion
         # a rigid body's REF NODE that is one of its own nodes -> the free node that is the
         # body's REF NODE in ccx (see _plan_free_ref_nodes)

@@ -21673,7 +21673,21 @@ def check_beam_section_forces(ccx, env, tmp, shared):
         print(f"{'PASS' if ok else 'FAIL'}  beam_section_forces (a B32 cantilever, tip load 10, "
               f"SF / SM): shear -10 within {err_v:.1e}, moment 10 (2 - x) at the 5 beam nodes within "
               f"{err_m:.1e}, tip deflection {tip:.4g} (before: SF / SM dropped)")
-    return 0 if ok else 1
+    # an L-frame must NOT get the card: ccx averages the members' section forces at the corner,
+    # each in its own axes (PR #48 review: N -7.5, V -2.5 along the column for -10 and 0)
+    frame = deck.replace("5, 1.5, 0., 0.\n", "5, 1.5, 0., 0.\n6, 2., 0., 0.5\n7, 2., 0., 1.\n").replace(
+        "2, 2, 5, 3\n", "2, 2, 5, 3\n3, 3, 6, 7\n").replace("*NSET, NSET=TIP\n3\n", "*NSET, NSET=TIP\n7\n")
+    src, inp = os.path.join(tmp, "beam_section_forces_frame_src.inp"), os.path.join(tmp, "beam_section_forces_frame.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(frame)
+    rep, _conv = convert(src, inp)
+    with open(inp, encoding="utf-8") as fh:
+        text = fh.read()
+    framed = "SECTION FORCES" not in "\n".join(ln for ln in text.splitlines() if not ln.startswith("**")) \
+        and "beams meet at an angle" in rep.text()
+    print(f"{'PASS' if framed else 'FAIL'}  beam_section_forces_frame (an L-frame of B32, SF / SM): "
+          f"no SECTION FORCES card, the reason noted")
+    return (0 if ok else 1) + (0 if framed else 1)
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")
