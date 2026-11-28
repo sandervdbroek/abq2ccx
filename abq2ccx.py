@@ -43712,10 +43712,12 @@ class _Output:
                             "the beam's n1, n2, t axes: xx, yy the shear forces along n1 and n2, "
                             "zz the normal force, xy the torque, xz and yz the bending moments "
                             "about n2 and n1. ccx averages the members at a node: right on "
-                            "straight members (a change of section size at a node is no matter), "
-                            "the mean of both sides where a load acts at a node; exact on 3-node "
-                            "beams, approximate at the nodes of 2-node ones (a cantilever's root "
-                            "moment 14.45 for 20).", once=True)
+                            "straight members (a change of section size at a node is no matter). "
+                            "Where a load or a support acts at a node between two members, the "
+                            "value there is the mean of both sides and the midside nodes next "
+                            "to it are off as well (probed: 17.5 and 12.5 for 20 and 10). "
+                            "Otherwise exact on 3-node beams, approximate at the nodes of "
+                            "2-node ones (a cantilever's root moment 14.45 for 20).", once=True)
                 params["SECTION FORCES"] = None
                 vu = "S"
             elif vu in ("SF", "SM") and self._sf_why:
@@ -43991,9 +43993,11 @@ class _Output:
         """Why ccx's averaged section forces (_section_forces_why) are wrong at some node joining
         two or more beams, or "": members that meet at an angle there (a frame: probed, an L of
         B32 prints N -7.5 and V -2.5 along the column for -10 and 0, the averaging carried along
-        the member by the midside interpolation) or whose n1 differs there (each member's forces
-        are in its own axes).  A change of section size at a node is no matter: the forces are
-        the same on both sides."""
+        the member by the midside interpolation), that run in opposite directions there (t and
+        n2 = t x n1 turn round, so the shear along n1 and the moment about n1 cancel in the
+        mean: probed, a cantilever with one element's nodes reversed prints M1 0 for 10) or
+        whose n1 differs there (each member's forces are in its own axes).  A change of section
+        size at a node is no matter: the forces are the same on both sides."""
         beams = {e: conn for e, (t, conn) in self.geom.elements.items()
                  if ccx_type(t).startswith(("B2", "B3")) and conn}
         at: Dict[int, List[int]] = {}
@@ -44015,8 +44019,13 @@ class _Output:
             t0, p0 = axes[0] if axes else (None, None)
             for t, p in axes[1:]:
                 if vnorm(vcross(t0, t)) > 1e-6:
-                    return (f"beams meet at an angle at node {n} (a frame), and ccx averages the "
-                            f"members' section forces at a node, each in its own axes")
+                    return (f"beams meet at an angle at node {n} (a frame or a curved member), "
+                            f"and ccx averages the members' section forces at a node, each in "
+                            f"its own axes")
+                if vdot(t0, t) < 0.0:
+                    return (f"the beams at node {n} are numbered in opposite directions (one "
+                            f"from the node, one towards it), and ccx averages the members' "
+                            f"section forces at a node, each in its own axes")
                 if (p is None) != (p0 is None) or p is not None and vdot(p, p0) < 1 - 1e-9:
                     return (f"the beams' n1 direction changes at node {n}, and ccx averages the "
                             f"members' section forces at a node, each in its own axes")

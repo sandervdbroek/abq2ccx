@@ -28624,7 +28624,14 @@ def test_beam_section_forces():
     frame = T182_BEAM.replace("5, 1.5, 0., 0.\n", "5, 1.5, 0., 0.\n6, 2., 0., 0.5\n7, 2., 0., 1.\n").replace(
         "2, 2, 5, 3\n", "2, 2, 5, 3\n3, 3, 6, 7\n").replace("*NSET, NSET=TIP\n3\n", "*NSET, NSET=TIP\n7\n")
     body, conv, rep = convert_str(frame.format(model="", nl="", more=""))
-    assert "SECTION FORCES" not in body and "beams meet at an angle at node 3 (a frame)" in rep.text()
+    assert "SECTION FORCES" not in body and "beams meet at an angle at node 3 (a frame" in rep.text()
+    # a straight beam with one element's nodes the other way round: t and n2 turn round, so
+    # ccx's mean at the shared node cancels the shear along n1 and the moment about n1 (PR #48
+    # re-review: M1 0 for 10)
+    turned = T182_BEAM.replace("2, 2, 5, 3\n", "2, 3, 5, 2\n")
+    body, conv, rep = convert_str(turned.format(model="", nl="", more=""))
+    assert "SECTION FORCES" not in body and \
+        "the beams at node 2 are numbered in opposite directions" in rep.text(), rep.text()
     two = "*STEP\n*STATIC\n*CLOAD\nTIP, 2, 20.\n*END STEP\n"
     body, conv, rep = convert_str(T182_BEAM.format(model="", nl="", more=two))
     assert "SECTION FORCES" not in body and "wrong in a step after the first" in rep.text()

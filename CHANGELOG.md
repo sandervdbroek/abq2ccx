@@ -559,8 +559,9 @@ entries. The GitHub release notes use the same section.
     reads it, but 2.23 then errors renaming its temporary restart file).
   * `COORD` on `*EL PRINT` -> `COOR`.
   * Beam `SF` / `SM` -> `*EL FILE, SECTION FORCES, OUTPUT=2D` where ccx writes them right:
-    straight members only (ccx averages the members at a node, so a frame's corner and an n1
-    that changes at a node are wrong), beam models whose `.frd` element output is only that,
+    straight members only (ccx averages the members at a node, so a frame's corner, an n1
+    that changes at a node and two members numbered in opposite directions are wrong), beam
+    models whose `.frd` element output is only that,
     from the first step, no linear later step, no knot beams; a note gives ccx's component
     order. Elsewhere dropped with the reason. `validate_with_ccx.py beam_section_forces`.
   * A line of section point numbers on `*ELEMENT OUTPUT` is no longer reported as dropped
