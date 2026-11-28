@@ -41396,14 +41396,15 @@ class _Loads:
         upper = named.get("upper", "")
         if kind == "SUBSPACE" and upper:
             try:
-                upper = fmt_num(1.125 * pf(upper))
+                raised = 1.125 * pf(upper)
+                upper = fmt_num(raised) if math.isfinite(raised) else upper
             except ValueError:
                 pass
         count = f[0]
         try:                                    # ccx stops on a real count ('10.'; probed)
             if count and float(count) == int(float(count)) and not _INT_TOKEN(count):
                 count = str(int(float(count)))
-        except ValueError:
+        except (ValueError, OverflowError):     # (not a number, or not finite)
             pass
         if dropped or len(data) > 1 or kind == "SUBSPACE" and named.get("upper") or count != f[0]:
             vals = [count, named.get("lower", ""), upper]
