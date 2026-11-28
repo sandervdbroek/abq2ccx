@@ -14582,14 +14582,21 @@ class _Mesh:
                                  f"reads no TABULAR table).", once=True)
                 params["PRESSURE-OVERCLOSURE"] = "LINEAR"
                 return [emit_keyword("SURFACE BEHAVIOR", params), short_real(k, 12)]
+            # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
+            # upstream's 2.24 sources do not: probed, a contact force there only)
+            builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
+                      "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
             self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
-                             f"on a SURFACE TO SURFACE pair: ccx 2.23's face-to-face contact reads "
-                             f"no TABULAR table (probed: no contact force), so that pair transmits "
-                             f"no pressure. A NODE TO SURFACE pair reads it"
+                             f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
+                             f"contact force), so that pair transmits no pressure"
+                             + ("" if not self.ccx_at_least("2.24") else
+                                "; conda-forge's 2.24 build is fixed and reads it") +
+                             f". A NODE TO SURFACE pair reads it"
                              f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
                              once=True)
-            self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
-                          "(no contact pressure in ccx 2.23)")
+            if not self.ccx_at_least("2.24"):
+                self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
+                              "(no contact pressure in ccx 2.23)")
         # pressure at a clearance (soft contact from a negative overclosure on): up to the
         # point before the first positive pressure; ccx's node-to-surface springs reach less far
         first = next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)
@@ -37557,7 +37564,8 @@ class _Loads:
                              "have no rotations in Abaqus (their active DOFs are 1 and 2; Abaqus 2017 "
                              "two-dimensional solid element library), so such a BC constrains "
                              "nothing there, while ccx treats it as a rotational constraint, on "
-                             "which ccx 2.23 builds without a fix (CalculiX PR #200) crash or stop "
+                             "which ccx builds without a fix (CalculiX PR #200; 2.23, and 2.24 built "
+                             "from upstream's sources; conda-forge's 2.24 ignores it) crash or stop "
                              "in usermpc. Exact.", once=True)
         if self._n_inactive_rot_truss:
             self.report.warn("Rotational DOFs (4-6) prescribed on nodes that only belong to truss "
@@ -49223,6 +49231,60 @@ class _PostPasses:
                              f"ccx form avoids it: rerun a run that crashes, and compare two that finish.",
                              once=True)
 
+    def _warn_dynamic_knot_amplitude(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn of a *DYNAMIC step after another step whose *BOUNDARY holds a knot or a beam node
+        (any DOF) or a rotation of a shell node, in a deck with an amplitude (an *AMPLITUDE, or a
+        *STEP's AMPLITUDE=, which the converter writes for Abaqus' ramp).  ccx (2.23, and 2.24:
+        knotmpc.f is unchanged) adds SPCs for the knot without setting their amplitude numbers,
+        which from step 2 on are memory RENEW leaves uninitialised, and tempload.f reads
+        amname at them: a crash at the step's start (bus error / segmentation fault) wherever
+        the memory holds a positive number.  Probed: at random on macOS (2.23, 10-40 % of
+        runs); conda-forge's 2.24 builds on Linux and Windows every time in CI
+        (validate_with_ccx.py transform_knot_dynamic, its twin too).  No input form avoids it
+        (the knot and the ramp are the deck's): warned, not flagged (a run that finishes is
+        right)."""
+        if not self._mechanical or not self._rot_nodes or len(deck.steps) < 2 or not any(
+                c.keyword == "AMPLITUDE" or (c.keyword == "STEP" and c.has("AMPLITUDE")) for c in deck.cards):
+            return
+        sets = self._mesh_sets.read(deck)
+        known: List[Optional[Tuple[Dict[int, tuple], Dict[int, List[int]]]]] = [None]
+
+        def knot(n: int) -> bool:
+            """A knot in ccx, or a beam node (expanded through one in that step: probed)."""
+            if n in self._knots:
+                return True
+            if known[0] is None:
+                known[0] = (self._knot_sections(blocks), self._elements_at(self._rot_nodes))
+            if any(ccx_type(self.geom.elements[e][0]).startswith("B") for e in known[0][1].get(n, [])):
+                return True
+            return self._ccx_knot(n, *known[0]) is not False
+        for k in range(2, len(deck.steps) + 1):
+            cards = [c for c in deck.cards if c.step == k]
+            if not any(c.keyword == "DYNAMIC" for c in cards):
+                continue
+            for c in cards:
+                if c.keyword != "BOUNDARY":
+                    continue
+                for rec in c.records():
+                    if not rec or not rec[0]:
+                        continue
+                    try:
+                        first = pint(rec[1]) if len(rec) > 1 and rec[1] else 1
+                        last = pint(rec[2]) if len(rec) > 2 and rec[2] else first
+                    except ValueError:
+                        continue
+                    for n in sets.members("NSET", rec[0]) or []:
+                        if n in self._rot_nodes and (last >= 4 or knot(n)):
+                            self.report.warn(
+                                f"Step {k} (*DYNAMIC, after another step) prescribes a DOF of node "
+                                f"{n} (a knot, a beam node or a shell rotation) in a deck with an amplitude: "
+                                f"ccx (2.23 and 2.24) then reads amplitude numbers it never set at "
+                                f"the step's start and can crash there (bus error or segmentation "
+                                f"fault; at random on macOS, every time with conda-forge's 2.24 on "
+                                f"Linux and Windows in our tests). A run that finishes is right; "
+                                f"rerun one that crashes.", once=True)
+                            return
+
     # ccx 2.23's flag for a nonlinear calculation, iperturb(1), as it reads a deck
     # (_warn_strain_free_adds): a nonlinear material option sets 3
     _CCX_NONLINEAR_MATERIAL_CARDS = frozenset((
@@ -51371,6 +51433,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_modal_knot_mpcs(blocks, deck)
+        self._warn_dynamic_knot_amplitude(blocks, deck)
         self._warn_strain_free_adds(deck)       # (reads the cards as written)
         self._warn_truss_heat_mass(deck)
         deck = self._initial_gradients_back(deck)   # after the audit: the initial state is no load
