@@ -245,7 +245,7 @@ entries. The GitHub release notes use the same section.
   labels in a range that name nothing no longer reach the conversion: a `*TIE`, `*NFILL`,
   `*EQUATION` or initial condition on such a set acts on, and warns of, the existing ones only.
   `*ELCOPY` now copies its set once, as Abaqus: a copy whose number the set also named was
-  copied again.
+  copied again. Copies that replace existing elements are warned.
 * **More correct answers.** A load on a composite continuum shell (written as one solid per
   ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 * **More correct answers.** Some material data reached ccx in a form it reads differently,
@@ -1065,7 +1065,8 @@ entries. The GitHub release notes use the same section.
   `*INITIAL CONDITIONS` no longer warn of them. `*ELCOPY` copies the elements its old set holds
   when the card is read, each once (Abaqus: those "that belong to this set at the time this
   option is encountered"); a set that named a copy's label had it copied again (`*ELSET`
-  "5, 399999" shifted by 100: 16 000 elements for 4). New node and element
+  "5, 399999" shifted by 100: 16 000 elements for 4). A copy onto a label an element already has
+  replaces that element, as Abaqus uses the last definition, with a warning per card. New node and element
   labels come from one counter (1 600 grounded connectors on 32 000 elements: 13.6 s → 1.1 s;
   4 000 springs on transformed nodes: 2.7 s → 0.5 s). Converted loads are looked up by node DOF
   (16 000 beam line loads: 22 s → 0.8 s), the equation pass no longer rescans an equation's

@@ -31265,6 +31265,20 @@ def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
         assert sorted(conv.geom.elements) == [1, 2] and conv.geom.elset("EC") == [2], (members, conv.geom.elements)
 
 
+def test_elcopy_onto_existing_labels_copies_the_originals_and_warns():
+    # a copy onto a label of the set copies the original there (Abaqus: the set's elements when
+    # the card is read, and an element's last definition), said once per card
+    base = HEX + "*Element, type=C3D8\n3, 2,3,4,1,6,7,8,5\n5, 3,4,1,2,7,8,5,6\n7, 4,1,2,3,8,5,6,7\n"
+    deck = base + "*Elset, elset=EE\n1, 3, 5, 7\n*Elcopy, old set=EE, element shift=2, shift nodes=0, new set=EC\n"
+    _, conv, rep = convert_str(deck)
+    was = convert_str(base)[1].geom.elements
+    assert [conv.geom.elements[e][1] for e in (3, 5, 7, 9)] == [was[e][1] for e in (1, 3, 5, 7)]
+    text = " ".join(rep.text().split())
+    assert "*ELCOPY, OLD SET=EE: its copies take the labels of 3 existing element(s) (3, 5, 7)" in text, text
+    assert text.count("its copies take the labels of") == 1
+    assert "take the labels" not in convert_str(deck.replace("element shift=2", "element shift=100"))[2].text()
+
+
 def test_a_held_sets_order_is_the_written_out_lists():
     # whether a part's or an instance's set comes out from the lowest label (a run counting
     # down) was given up past a million labels; checked against the labels written out

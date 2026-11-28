@@ -5033,6 +5033,7 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     # the set itself or a copy takes the label of an element still to be copied
     source = {e: (geom.elements[e], geom.onodes.get(e)) for e in geom.elset(old)
               if e in geom.elements}
+    replaced: List[int] = []                    # copies onto labels elements already have
     for eid, ((typ, conn), onode) in source.items():
         conn = [c + nshift for c in conn]
         if reflect:
@@ -5045,12 +5046,19 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
             else:
                 kept[typ] = bool(dim)
         new_id = eid + eshift
+        if new_id in geom.elements:
+            replaced.append(new_id)
         geom.add_element(new_id, typ, conn)
         if onode is not None:                       # a beam's n1 node
             geom.onodes[new_id] = onode + nshift
         created.append(new_id)
         if new:
             geom.add_to_elset(new, [new_id])
+    if replaced:
+        report.warn(f"*ELCOPY, OLD SET={old}: its copies take the labels of {len(replaced)} existing "
+                    f"element(s) ({', '.join(map(str, replaced[:5]))}"
+                    f"{' ...' if len(replaced) > 5 else ''}) and replace them, as Abaqus uses an "
+                    f"element's last definition; check ELEMENT SHIFT.")
     if flipped:
         report.note("*ELCOPY, REFLECT: the copies' node order reversed about their first node "
                     "(1, 2, 3, 4 -> 1, 4, 3, 2, as Abaqus documents it; 1, 4, 3, 2, 5, 8, 7, 6 for "
