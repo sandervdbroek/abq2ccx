@@ -1,5 +1,7 @@
 name: CI
 
+# Actions are pinned by commit, the tag in a comment; .github/dependabot.yml proposes newer ones.
+
 on:
   push:
     branches: [main]
@@ -25,8 +27,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       # a CI tool, not a dependency of abq2ccx; pinned, as a new release can warn of more
@@ -47,8 +49,8 @@ jobs:
         os: [ubuntu-24.04, macos-latest, windows-latest]
         python: ["3.9", "3.x"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
           check-latest: true      # "3.x": the newest release, not the runner's cached one
@@ -74,18 +76,38 @@ jobs:
           abq2ccx examples/nle10_thickplate.inp --outdir ci-out --quiet
           test -s ci-out/nle10_thickplate_ccx.inp
 
+  # What a release uploads: build, check the metadata, install the wheel into a fresh environment
+  # and run the tests from the unpacked sdist (release.yml does the same before it uploads).  The
+  # build tools are pinned like pyflakes; setuptools is the oldest pyproject.toml allows
+  package:
+    name: sdist and wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: |
+          python -m pip install build==1.3.0 twine==6.2.0 setuptools==77.0.3 pytest==9.2.0
+          python -m build --no-isolation
+          python -m twine check --strict dist/*
+      - name: Install the wheel and run the tests from the sdist
+        run: python tools/check_dist.py dist
+
   validate:
     name: validate_with_ccx.py (${{ matrix.name }}, ccx ${{ matrix.ccx_version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    # a ccx 2.24 leg may fail without failing the run, until the checks' expectations are split
-    # by ccx version
-    continue-on-error: ${{ matrix.ccx_version == '2.24' }}
+    # a leg marked optional may fail without failing the run: the ccx 2.24 legs, until the
+    # checks' expectations are split by ccx version, and macOS, until it has run green for a while
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
-        # the "ccx 2.23" names are required checks of main: keep them.  calculix: the conda-forge
-        # spec after "calculix="
+        # the "ccx 2.23" names of Linux and Windows are required checks of main: keep them.
+        # calculix: the conda-forge spec after "calculix="
         include:
           - name: Linux
             os: ubuntu-24.04
@@ -108,23 +130,36 @@ jobs:
             ccx: bin/ccx
             ccx_version: "2.24"
             calculix: "2.24"
+            optional: true
           - name: Windows
             os: windows-latest
             python: "3.13"
             ccx: Library/bin/ccx.exe
             ccx_version: "2.24"
             calculix: "2.24"
+            optional: true
+          # arm64, the platform the checks are written on
+          - name: macOS
+            os: macos-latest
+            python: "3.x"
+            ccx: bin/ccx
+            ccx_version: "2.23"
+            calculix: "2.23=*_2"
+            optional: true
     env:
       OMP_NUM_THREADS: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       # conda-forge's calculix 2.23 build 2 is the ccx the converter is validated on (on
       # Windows built by MinGW GCC against the UCRT); 2.24 is conda-forge's newest build of it.
-      # OpenBLAS on both, where Windows would default to MKL
-      - uses: mamba-org/setup-micromamba@v3
+      # OpenBLAS on both, where Windows would default to MKL.  The environment is cached per leg
+      # (the action adds the architecture, the create-args and micromamba's own hash to the key),
+      # so a newer conda-forge build of the same spec is picked up only when the cache goes (after
+      # a week unused, or a new micromamba)
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         id: calculix
         with:
           environment-name: ccx
@@ -133,6 +168,8 @@ jobs:
             calculix=${{ matrix.calculix }}
             libblas=*=*openblas
           init-shell: none
+          cache-environment: true
+          cache-environment-key: calculix-${{ matrix.name }}-ccx-${{ matrix.ccx_version }}
       - name: ccx version
         env:
           CCX: ${{ steps.calculix.outputs.environment-path }}/${{ matrix.ccx }}
@@ -174,7 +211,7 @@ jobs:
       # the only record of what a leg's ccx did, a failed or timed-out leg's too
       - name: Keep validate.log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validate-log-${{ matrix.name }}-ccx-${{ matrix.ccx_version }}
           path: validate.log

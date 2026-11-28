@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -293,12 +294,12 @@ def test_mpc_tie_ties_rotations_between_knots():
     # ccx ignores DOFs 4-6 of a plain beam node in an *EQUATION (probed: a TIE'd joint
     # stays a hinge), so both nodes become knots and all six DOFs are tied
     body, conv, rep = convert_str(B2 + "*MPC\nTIE, 3, 2\n")
-    assert sorted(conv._knots) == [2, 3] and "ABQ2CCX_KNOT" in body
+    assert sorted(conv.summary().knot_beams) == [2, 3] and "ABQ2CCX_KNOT" in body
     assert _equations(body) == [f"3,{d},1.,2,{d},-1." for d in range(1, 7)]
     # a solid and a free node have no rotations; a thermal step ties the temperature too
     solid = HEX + "*Node\n9, 2., 0., 0.\n*MPC\nTIE, 9, 2\n"
     body, conv, _ = convert_str(solid)
-    assert _equations(body) == [f"9,{d},1.,2,{d},-1." for d in (1, 2, 3)] and not conv._knots
+    assert _equations(body) == [f"9,{d},1.,2,{d},-1." for d in (1, 2, 3)] and not conv.summary().knot_beams
     body, _, _ = convert_str(solid + "*Step\n*Coupled Temperature-Displacement\n1., 1.\n*End Step\n")
     assert _equations(body) == [f"9,{d},1.,2,{d},-1." for d in (1, 2, 3, 11)]
 
@@ -354,17 +355,17 @@ def test_mpc_beam_lines_become_rigid_bodies():
     deck = (S4 + "*Node\n200, 3., 0.5, 0.\n*MPC\nBEAM, R, REF\nBEAM, REF, 200\n"
             "*Boundary\n200, 4, 6\n")
     body, conv, rep = convert_str(deck)
-    rot = conv._rb_rot[200]
+    rot = conv.summary().rotation_nodes[200]
     assert f"*RIGID BODY, NSET=ABQ2CCX_MPCB1, REF NODE=200, ROT NODE={rot}" in body
     assert "*NSET, NSET=ABQ2CCX_MPCB1\n5, 6, 100\n" in body
-    assert sorted(conv._knots) == [5, 6]                               # shell members
+    assert sorted(conv.summary().knot_beams) == [5, 6]                               # shell members
     assert _equations(body) == [f"{n},{k},1.,{rot},{k - 3},-1." for n in (5, 6) for k in (4, 5, 6)]
     assert f"{rot}, 1, 3" in body and "200, 4, 6" not in body          # rotations -> ROT NODE
     assert "BEAM -> *RIGID BODY" in rep.text()
     # a shell node as the independent node: the ROT NODE follows its own rotation
     body, conv, _ = convert_str(S4 + "*MPC\nBEAM, 5, 2\nBEAM, 6, 2\n")
-    rot = conv._rb_rot_synth[2]
-    assert f"REF NODE=2, ROT NODE={rot}" in body and sorted(conv._knots) == [2, 5, 6]
+    rot = conv.summary().made_rotation_nodes[2]
+    assert f"REF NODE=2, ROT NODE={rot}" in body and sorted(conv.summary().knot_beams) == [2, 5, 6]
     eqs = _equations(body)
     assert eqs[:3] == [f"{rot},{k},1.,2,{k + 3},-1." for k in (1, 2, 3)]
     # a node that is dependent twice is invalid in Abaqus too: its first line is used
@@ -383,7 +384,7 @@ def test_rigid_member_bcs_the_body_implies_are_left_out():
     lines = _live(body)
     i = lines.index("*BOUNDARY")
     assert lines[i + 1:i + 5] == ["ABQ2CCX_BC1, 1, 1", "100, 1, 1", "100, 3, 3",
-                                  f"{conv._rb_rot[100]}, 1, 3"]      # SYM without 5 and 8
+                                  f"{conv.summary().rotation_nodes[100]}, 1, 3"]      # SYM without 5 and 8
     assert reparse(body).nsets["ABQ2CCX_BC1"] == [1, 4] and "taken off 2 DOF(s)" in rep.text()
     # not implied: the body may turn about y, or a BC is nonzero; one that OP=NEW releases
     # before any step keeps it is left alone (it cannot clash)
@@ -1011,7 +1012,7 @@ def test_rotation_tie_on_a_member_bc_makes_the_body_dependent():
     # tie is dropped (the BC governs it)
     rb = S4 + "*Rigid Body, ref node=REF, tie nset=R\n*Boundary\n5, 4, 4\n"
     body, conv, _ = convert_str(rb)
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert _bc_lines(body) == [f"{rot},1,1"] and f"5,4,1.,{rot},1,-1." in _equations(body)
     body, _, rep = convert_str(rb + "6, 4, 4, 0.01\n")
     assert _bc_lines(body) == ["5,4,4", "6,4,4,0.01"] and "differ between the body's nodes" in rep.text()
@@ -1354,24 +1355,24 @@ def test_offset_shell_nodes_on_solids_get_knot_beams():
             "*END STEP\n")
     for off in (", OFFSET=-0.5", ", OFFSET=SNEG", ", OFFSET=0.25"):
         body, conv, rep = convert_str(deck.format(off=off, step="*STATIC"))
-        assert sorted(conv._knots) == [5, 6, 7, 8], off
+        assert sorted(conv.summary().knot_beams) == [5, 6, 7, 8], off
         assert "ELSET=ABQ2CCX_KNOT" in body and "joins the solid at the node" in rep.text()
         assert "the drilling rotation of knot beams' knots on shell nodes held" in body
         assert all(f"\n{n}, 6, 6\n" in body for n in (5, 6, 7, 8))
         assert not conv.reduced_physics
     body, conv, rep = convert_str(deck.format(off="", step="*STATIC"))        # OFFSET 0: exact as it is
-    assert not conv._knots and "ABQ2CCX_KNOT" not in body
+    assert not conv.summary().knot_beams and "ABQ2CCX_KNOT" not in body
     body, conv, rep = convert_str(deck.format(off=", OFFSET=SPOS", step="*DYNAMIC, EXPLICIT\n, 1e-3"))
-    assert not conv._knots and "The knot beams that join it at the node were not added" in rep.text()
+    assert not conv.summary().knot_beams and "The knot beams that join it at the node were not added" in rep.text()
     assert "shell OFFSET at nodes shared with solids (ccx joins the midsurface)" in conv.reduced_physics
     # these knots turn linearly in a step ccx iterates without NLGEOM (a never-reached *PLASTIC:
     # probed equal to the layer twin at 0.1 rad), not in a *DYNAMIC step (7e-3 at 0.17 rad)
     turned = "shell/beam rotations turned with the finite rotation in a geometrically linear step"
     plastic = deck.replace("*ELASTIC\n100., 0.3\n", "*ELASTIC\n100., 0.3\n*PLASTIC\n1e9, 0.\n")
     body, conv, rep = convert_str(plastic.format(off=", OFFSET=-0.5", step="*STATIC"))
-    assert sorted(conv._knots) == [5, 6, 7, 8] and turned not in conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [5, 6, 7, 8] and turned not in conv.reduced_physics
     body, conv, rep = convert_str(deck.format(off=", OFFSET=-0.5", step="*DYNAMIC\n0.1, 1."))
-    assert sorted(conv._knots) == [5, 6, 7, 8] and turned in conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [5, 6, 7, 8] and turned in conv.reduced_physics
 
 
 def test_tie_slave_trimming_on_a_shell_master_with_a_section_thickness():
@@ -2315,7 +2316,7 @@ def test_free_reference_node_takes_the_transform_of_a_shell_reference_node():
     assert dict(conv._free_refs) == {2: 7}
     tr = next(l for l in lines if l.startswith("*TRANSFORM") and "TYPE=R" not in l).split("NSET=")[1]
     assert geom.nset(tr) == [7] and "not tied on a node with a *TRANSFORM" not in rep.text()
-    rot = conv._rb_rot[7]
+    rot = conv.summary().rotation_nodes[7]
     assert f"2, 4, 1., {rot}, 2, 1." in lines and f"2, 6, 1., {rot}, 3, -1." in lines
     assert "coupled rotation not tied on a *TRANSFORM node" not in conv.reduced_physics
 
@@ -2406,7 +2407,7 @@ def test_initial_rotational_velocity_of_a_rigid_body_goes_to_its_rot_node():
             "100, 1, 0.5\n*Step\n*Dynamic\n0.001, 0.01\n*End Step\n")
     body, conv, rep = convert_str(deck)
     ic = body.split("*INITIAL CONDITIONS, TYPE=velocity\n")[1].split("*")[0].splitlines()
-    assert ic == [f"{conv._rb_rot[100]}, 3, 1.", "100, 1, 0.5"] and conv.reduced_physics == []
+    assert ic == [f"{conv.summary().rotation_nodes[100]}, 3, 1.", "100, 1, 0.5"] and conv.reduced_physics == []
     # a solid node has no rotations (a note); a shell node's rotation would start at rest (warned)
     _, conv, rep = convert_str(deck.replace("100, 6, 1.\n", "100, 6, 1.\n1, 5, 2.\n"))
     assert "on DOFs 4-6 of 1 node(s) (e.g. node 1) dropped" in rep.text() and conv.reduced_physics == []
@@ -5220,7 +5221,7 @@ def test_rigid_coupling_on_shell_nodes_gets_knot_beams():
     deck = (S4 + "*Surface, type=node, name=RS\nR\n*Coupling, constraint name=C, ref node=100, "
             "surface=RS\n*Kinematic\n")
     body, conv, rep = convert_str(deck)
-    assert list(conv._knots) == [5, 6] and 100 not in conv._knots     # the free RP needs none
+    assert list(conv.summary().knot_beams) == [5, 6] and 100 not in conv.summary().knot_beams     # the free RP needs none
     g = reparse(body)
     assert g.elements[3] == ("B31", [5, 101]) and g.elements[4] == ("B31", [6, 102])
     assert g.elsets["ABQ2CCX_KNOT"] == [3, 4] and not dangling_refs(g), dangling_refs(g)
@@ -5249,11 +5250,11 @@ def test_rigid_body_shell_tie_and_pin_members():
     # TIE NSET (and ELSET) shell nodes follow the body's rotation (its ROT NODE DOFs 1-3);
     # PIN NSET nodes keep theirs free — the Abaqus distinction, which ccx's NSET lacks
     body, conv, rep = convert_str(S4 + "*Rigid Body, ref node=REF, tie nset=R\n")
-    rot = conv._rb_rot[100]
-    assert f"ROT NODE={rot}" in body and list(conv._knots) == [5, 6]
+    rot = conv.summary().rotation_nodes[100]
+    assert f"ROT NODE={rot}" in body and list(conv.summary().knot_beams) == [5, 6]
     assert _equations(body) == [f"{n},{k},1.,{rot},{k - 3},-1." for n in (5, 6) for k in (4, 5, 6)]
     body, conv, rep = convert_str(S4 + "*Rigid Body, ref node=REF, pin nset=R\n")
-    assert list(conv._knots) == [5, 6] and not _equations(body)
+    assert list(conv.summary().knot_beams) == [5, 6] and not _equations(body)
     assert "those of PIN nodes stay free" in rep.text()
 
 
@@ -5269,14 +5270,14 @@ def test_coupling_with_shell_reference_node_becomes_rigid_body():
     live = "\n".join(_live(body))
     assert "*COUPLING" not in live and "*KINEMATIC" not in live
     assert "*NSET, NSET=ABQ2CCX_RB1\n3, 5, 6\n*RIGID BODY, NSET=ABQ2CCX_RB1, REF NODE=2, ROT NODE=101" in body
-    assert list(conv._knots) == [2, 3, 5, 6]
+    assert list(conv.summary().knot_beams) == [2, 3, 5, 6]
     eqs = _equations(body)
     assert eqs[:3] == [f"101,{k},1.,2,{k + 3},-1." for k in (1, 2, 3)]
     assert eqs[3:] == [f"{n},{k},1.,101,{k - 3},-1." for n in (3, 5, 6) for k in (4, 5, 6)]
     assert "2, 5, 7." in body                                     # the moment stays on node 2
     # only some translations coupled: not repairable, warned (no knots)
     body, conv, rep = convert_str(deck.replace("*Kinematic\n", "*Kinematic\n2, 2\n"))
-    assert not conv._knots and "full-translation couplings" in rep.text()
+    assert not conv.summary().knot_beams and "full-translation couplings" in rep.text()
 
 
 def test_rigid_coupling_knots_on_edges_trusses_and_thermal_decks():
@@ -5284,12 +5285,12 @@ def test_rigid_coupling_knots_on_edges_trusses_and_thermal_decks():
     deck = (S4 + "*Elset, elset=E2S\n2\n*Surface, type=element, name=SE\nE2S, E2\n"
             "*Coupling, constraint name=C, ref node=100, surface=SE\n*Kinematic\n")
     _, conv, _ = convert_str(deck)
-    assert list(conv._knots) == [5, 6]
+    assert list(conv.summary().knot_beams) == [5, 6]
     # truss nodes get knots (ccx rejects RIGID MPCs on them too) but no rotation ties
     truss = ("*Node\n1,0,0,0\n2,1,0,0\n3,2,0,0\n*Element, type=T3D2, elset=T\n1, 1, 2\n"
              "*Nset, nset=M\n2\n*Rigid Body, ref node=3, tie nset=M\n")
     body, conv, _ = convert_str(truss)
-    assert list(conv._knots) == [2] and not _equations(body)
+    assert list(conv.summary().knot_beams) == [2] and not _equations(body)
     # a thermal step needs a conductivity on the knot material; a heat-transfer-only deck
     # gets no rotation ties (its knots have no rotations: '*ERROR in gen3dmpc')
     td = deck.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Conductivity\n45.\n")
@@ -5337,8 +5338,8 @@ def test_kinematic_rotation_only_lines_on_shell_nodes():
                    "surface=RS\n*Kinematic\n4, 6\n")
     for deck in (native, S4 + "*Kinematic Coupling, ref node=100\nR, 4, 6\n"):
         body, conv, rep = convert_str(deck + step)
-        rot = conv._rb_rot[100]
-        assert {5, 6} <= set(conv._knots) and not any(l.startswith("*COUPLING") for l in _live(body))
+        rot = conv.summary().rotation_nodes[100]
+        assert {5, 6} <= set(conv.summary().knot_beams) and not any(l.startswith("*COUPLING") for l in _live(body))
         assert sorted(_equations(body)) == sorted(f"{n},{k},1.,{rot},{k - 3},-1."
                                                   for n in (5, 6) for k in (4, 5, 6))
         assert f"*CLOAD\n{rot}, 2, 2." in body
@@ -5347,12 +5348,12 @@ def test_kinematic_rotation_only_lines_on_shell_nodes():
         assert not rep.reduced and "NOT coupled" not in rep.text()
     # the deck holding that rotation itself: no hold; a moment about the normal is lost (warned)
     body, conv, rep = convert_str(native + step.replace("4,1,6\n", "4,1,6\n100,6,6\n"))
-    assert _bc_lines(body).count(f"{conv._rb_rot[100]},3,3") == 1 and not rep.reduced
+    assert _bc_lines(body).count(f"{conv.summary().rotation_nodes[100]},3,3") == 1 and not rep.reduced
     _, _, rep = convert_str(native + step.replace("100,5,2.", "100,6,2."))
     assert rep.reduced == ["moment about the shell normal on a rotation-only coupling"]
     # one rotation: one tie per node; under NLGEOM some rotations (not all three) are reduced
     body, conv, rep = convert_str(native.replace("4, 6\n", "5, 5\n") + step)
-    assert sorted(_equations(body)) == [f"{n},5,1.,{conv._rb_rot[100]},2,-1." for n in (5, 6)]
+    assert sorted(_equations(body)) == [f"{n},5,1.,{conv.summary().rotation_nodes[100]},2,-1." for n in (5, 6)]
     assert not rep.reduced
     _, _, rep = convert_str(native.replace("4, 6\n", "5, 5\n") + step.replace("*Step", "*Step, nlgeom"))
     assert rep.reduced == ["kinematic coupling of some rotations under NLGEOM (axes not turned)"]
@@ -5375,7 +5376,7 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
              "*Coupling, constraint name=C2, ref node=100, surface=TS\n*Kinematic\n1, 3\n")
     for deck in (native + other, S4 + "*Kinematic Coupling, ref node=100\nR, 4, 6\n" + other):
         body, conv, rep = convert_str(deck + step)
-        assert 100 not in conv._rb_rot
+        assert 100 not in conv.summary().rotation_nodes
         assert sorted(_equations(body)) == sorted(f"{n},{k},1.,100,{k},-1." for n in (5, 6) for k in (4, 5, 6))
         assert [l for l in _live(body) if l.startswith("*COUPLING")] == \
             ["*COUPLING, CONSTRAINT NAME=C2, REF NODE=100, SURFACE=TS"]
@@ -5389,7 +5390,7 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
                        ("*Element, type=SPRING1, elset=SP\n70, 100\n*Spring, elset=SP\n5\n5.\n",
                         "a spring")):
         body, conv, rep = convert_str(native + extra + step)
-        assert 100 not in conv._rb_rot or not any(f",{conv._rb_rot[100]}," in e for e in _equations(body))
+        assert 100 not in conv.summary().rotation_nodes or not any(f",{conv.summary().rotation_nodes[100]}," in e for e in _equations(body))
         # (a spring on the node's rotation is then left out too: ccx carries no rotation there)
         left = ["SPRING1 / SPRING2 element left out"] if who == "a spring" else []
         assert rep.reduced == left + ["*KINEMATIC rotation-only coupling"] and f"rotation {who}" in rep.text()
@@ -5407,7 +5408,7 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
                   "*Connector Section, elset=CN\nHinge\n",
                   "*Element, type=ROTARYI, elset=PR\n51, 100\n*Rotary Inertia, elset=PR\n1e-3,1e-3,1e-3\n"):
         body, conv, rep = convert_str(native + extra + step)
-        rot = conv._rb_rot[100]
+        rot = conv.summary().rotation_nodes[100]
         assert f"5,4,1.,{rot},1,-1." in _equations(body) and "rotation-only coupling" not in rep.reduced
     # a *MODAL DYNAMIC step: the ties eliminate knot rotations, on which ccx crashes at random
     modal = native.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Density\n1e-6\n") + (
@@ -5446,7 +5447,7 @@ def test_coupled_member_bc_implied_by_reference_dropped():
     deck = (HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6,7,8\n*Nset,nset=SIDE\n1,2,5,6\n"
             "*Rigid Body, ref node=100, tie nset=TOP\n")
     body, conv, rep = convert_str(deck + "*Boundary\n100, 1, 6\nTOP, 1, 3\nSIDE, 2, 2\n")
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert _bc_lines(body) == ["100,1,3", f"{rot},1,3", "ABQ2CCX_BC1,2,2"]
     assert reparse(body).nsets["ABQ2CCX_BC1"] == [1, 2] and "Exact." in rep.text()
     assert "overconstraint" not in rep.text()
@@ -5524,7 +5525,7 @@ def test_coupled_member_bc_shell_and_planar():
     # the reference node's rotation free: R's u1 at two heights holds it, so the BC moves to
     # the reference node as Abaqus moves it — the rotation held at zero, on the ROT NODE
     body, conv, rep = convert_str(q + "*Boundary\n100, 1, 1\nR, 1, 1\n")
-    assert _bc_lines(body) == ["100,1,1", f"{conv._rb_rot[100]},3,3"] and "Exact." in rep.text()
+    assert _bc_lines(body) == ["100,1,1", f"{conv.summary().rotation_nodes[100]},3,3"] and "Exact." in rep.text()
     assert "overconstraint" not in rep.text()
 
 
@@ -5552,7 +5553,7 @@ def test_rigid_body_member_bc_moved_to_reference():
     # the BC, which keeps its step, OP, amplitude and type
     body, conv, rep = convert_str(RB_TOP + "*Amplitude, name=A\n0., 0., 1., 1.\n*Step\n*Static\n"
                                   "*Boundary, amplitude=A\nTOP, 3, 3, 0.25\n*End Step\n")
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert _bc_cards(body) == [("*BOUNDARY, AMPLITUDE=A", ["100,3,3,0.25", f"{rot},1,2"])]
     assert "*BOUNDARY on 4 DOF(s) of 4 *RIGID BODY node(s) moved" in rep.text() and "Exact." in rep.text()
     assert "overconstraint" not in rep.text()           # the manual's symmetry-face example
@@ -5572,7 +5573,7 @@ def test_rigid_body_member_bc_moved_to_reference():
          "*Boundary\n1, 2, 2\n2, 2, 2\nAXIS, XSYMM\n100, ENCASTRE\n*End Step\n*Step\n*Static\n"
          "*Boundary, op=NEW\n1, 2, 2\n2, 2, 2\nAXIS, XSYMM\n*Cload\n100, 2, -1.\n*End Step\n")
     body, conv, rep = convert_str(q)
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert _bc_cards(body) == [("*BOUNDARY", ["1,2,2", "2,2,2", "100,1,3", f"{rot},1,3"]),
                                ("*BOUNDARY, OP=NEW", ["1,2,2", "2,2,2", "100,1,1", f"{rot},3,3"])]
     assert "Exact." in rep.text() and "overconstraint" not in rep.text()
@@ -5580,7 +5581,7 @@ def test_rigid_body_member_bc_moved_to_reference():
     # rotation, which the knots' ties make theirs) hold the turn about it; once the BCs are on
     # the reference node, the edge rotations are tied to the body again
     body, conv, rep = convert_str(S4 + "*Rigid Body, ref node=100, tie nset=R\n*Boundary\nR, ENCASTRE\n")
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert _bc_lines(body) == ["100,1,3", f"{rot},1,3"] and "overconstraint" not in rep.text()
     assert _equations(body) == [f"{n},{k},1.,{rot},{k - 3},-1." for n in (5, 6) for k in (4, 5, 6)]
     body, _, _ = convert_str(S4 + "*Rigid Body, ref node=100, tie nset=R\n*Boundary\nR, 4, 4, 0.01\n")
@@ -5605,7 +5606,7 @@ def test_rigid_body_member_bc_move_inexact():
         assert "Possible overconstraint" in rep.text() and why in rep.text()
         assert "Rerun with --approximate" in rep.text() and "TOP" in "".join(_bc_lines(body))
         body, conv, rep = convert_str(deck, approximate=True)
-        assert _bc_lines(body) == [l.replace("ROT", str(conv._rb_rot[100])) for l in moved]
+        assert _bc_lines(body) == [l.replace("ROT", str(conv.summary().rotation_nodes[100])) for l in moved]
         assert "[APPROX] *BOUNDARY on" in rep.text() and why in rep.text()
     # against the reference node's own BCs (another value on the DOF; a turn, in a later step,
     # that the moved BC would hold at zero) or not comparable (FIXED): nothing moves
@@ -6965,7 +6966,7 @@ def test_rotational_springs_act_through_helper_nodes():
     assert [(h, 1, 1.0), (3, 5, -1.0)] in rows and [(h, 2, 1.0)] in rows and [(g, 3, 1.0)] in rows
     assert [(h2, 1, 1.0), (3, 5, -1.0), (13, 6, 1.0)] in rows        # (u_h = s (theta_3y - theta_13z))
     k1 = [float(x) for x in body.split("*SPRING, ELSET=K1\n")[1].split("\n")[:1]][0]
-    assert {3, 13} <= set(conv._knots) and abs(k1 * s * s - 1.0) < 1e-9
+    assert {3, 13} <= set(conv.summary().knot_beams) and abs(k1 * s * s - 1.0) < 1e-9
     assert A.Converter._scaled_spring_line("-100., -1., 20.", 0.5, True) == "-200.,-0.5, 20." and \
         A.Converter._scaled_spring_line("x, 1.", 0.5, True) == "x, 1."
     assert "on rotations (DOFs 4-6), which ccx 2.23's springs ignore" in rep.text() and not conv.reduced_physics
@@ -6978,7 +6979,7 @@ def test_rotational_springs_act_through_helper_nodes():
             "*Step\n*Static\n*Cload\n100, 6, 1.\n*End Step\n")
     body, conv, rep = convert_str(deck)
     h = conv.geom.elements[31][1][0]
-    rot = next(r for ref, r in conv._rb_rot.items())
+    rot = next(r for ref, r in conv.summary().rotation_nodes.items())
     s = conv._model_span() / A.Converter.SPRING_TURNS
     row = next(r for r in _equation_terms(body) if r[0] == (h, 1, 1.0))
     assert len(row) == 2 and row[1][:2] == (rot, 3) and abs(row[1][2] + s) < 1e-9 * s and not conv.reduced_physics
@@ -7181,14 +7182,14 @@ def test_pretension_truss_and_beam_cuts_as_equations():
     assert eqs.split("*EQUATION\n")[1:] == ["3\n100, 1, 1, 2, 1, -1, 99, 1, -1\n", "2\n100, 2, 1, 2, 2, -1\n",
                                             "2\n100, 3, 1, 2, 3, -1\n", "2\n100, 4, 1., 2, 4, -1.\n",
                                             "2\n100, 5, 1., 2, 5, -1.\n", "2\n100, 6, 1., 2, 6, -1.\n"]
-    assert set(conv._knots) == {100, 2}                     # their rotations are real DOFs
+    assert set(conv.summary().knot_beams) == {100, 2}                     # their rotations are real DOFs
     assert "*PRE-TENSION SECTION of a truss or beam cut (ELEMENT=) -> *EQUATIONs" in rep.text()
     assert not conv.reduced_physics
     # a truss: translations only, no knot beams; a given normal (made unit) over the default one
     body, conv, _ = convert_str(PT_BOLT.format(typ="T3D2", more="", normal="2., 0., 0.\n",
                                                section="*Solid Section, elset=BOLT, material=M\n1.\n"))
     eqs = body.split("u(100) = u(2) + n u(99, 1)\n")[1].split("*MATERIAL")[0]
-    assert eqs.count("*EQUATION") == 3 and "100, 1, 1, 2, 1, -1, 99, 1, -1" in eqs and not conv._knots
+    assert eqs.count("*EQUATION") == 3 and "100, 1, 1, 2, 1, -1, 99, 1, -1" in eqs and not conv.summary().knot_beams
     # a *NORMAL line of the cut element at that node names the copy
     body, _, _ = convert_str(PT_BOLT.format(typ="B31", more="*Normal\n1, 2, 0., 1., 0.\n2, 2, 0., 1., 0.\n",
                                             section=PT_RECT, normal=""))
@@ -7207,7 +7208,7 @@ def test_pretension_beam_cut_node_that_trusses_share():
     assert "u(100) = u(3) + n u(99, 1)" in body and "100, 4, 1., 3, 4, -1." in body
     assert conv._truss_copies == {3: 101} and "*ELEMENT, TYPE=T3D2\n5, 2, 101\n" in body
     assert [eq for eq in _equation_terms(body) if eq[0][0] == 101] == [[(101, k, 1.0), (3, k, -1.0)] for k in (1, 2, 3)]
-    assert set(conv._knots) == {3, 100} and not conv.reduced_physics
+    assert set(conv.summary().knot_beams) == {3, 100} and not conv.reduced_physics
 
 
 def test_pretension_cut_copy_takes_temperatures_and_u1_ties():
@@ -7219,7 +7220,7 @@ def test_pretension_cut_copy_takes_temperatures_and_u1_ties():
     # U1 beams (a *BEAM GENERAL SECTION) have rotations of their own: plain ties, no knot beams
     gen = "*Beam General Section, elset=BOLT, section=GENERAL\n1., 0.083, 0., 0.083, 0.14\n0., 0., 1.\n210000., 105000.\n"
     body, conv, _ = convert_str(PT_BOLT.format(typ="B31", more="", section=gen, normal=""))
-    assert "*ELEMENT, TYPE=U1\n1, 1, 100\n" in body and not conv._knots
+    assert "*ELEMENT, TYPE=U1\n1, 1, 100\n" in body and not conv.summary().knot_beams
     assert "\n100, 4, 1, 2, 4, -1\n" in body and "\n100, 6, 1, 2, 6, -1\n" in body
 
 
@@ -7233,11 +7234,11 @@ def test_pretension_cut_of_a_beams_last_element():
         "element=1, node=PT", "element=2, node=PT").replace("3, 1, 6\n", "3, 2, 2\n")
     body, conv, rep = convert_str(deck)
     assert "u(100) = u(3) + n u(99, 1)" in body and "2, 2, 100" in body
-    assert not conv._knots and not [eq for eq in _equation_terms(body) if eq[0][1] > 3]
+    assert not conv.summary().knot_beams and not [eq for eq in _equation_terms(body) if eq[0][1] > 3]
     assert "the cut element's end turns freely there" in rep.text() and not conv.reduced_physics
     # a moment (or a rotational BC, a coupling, ...) on the node: two knot beams there, ties
     body, conv, rep = convert_str(deck.replace("PT, 1, 1000.\n", "PT, 1, 1000.\n3, 6, 1.\n"))
-    assert set(conv._knots) == {3, 100} and "100, 6, 1., 3, 6, -1." in body
+    assert set(conv.summary().knot_beams) == {3, 100} and "100, 6, 1., 3, 6, -1." in body
     assert sum(1 for t, c in conv.geom.elements.values() if t == "B31" and c[0] == 3) == 2
     assert not conv.reduced_physics
     coupled = deck.replace("*Material", "*Node\n11, 2., -0.5, -0.5\n12, 2., 0.5, -0.5\n13, 2., 0.5, 0.5\n"
@@ -7246,7 +7247,7 @@ def test_pretension_cut_of_a_beams_last_element():
                            "*Solid Section, elset=CUBE, material=M\n*Surface, name=FACE\nCUBE, S1\n"
                            "*Coupling, constraint name=C, ref node=3, surface=FACE\n*Kinematic\n*Material", 1)
     body, conv, rep = convert_str(coupled)
-    assert "*RIGID BODY" in body and set(conv._knots) >= {3, 100} and not conv.reduced_physics
+    assert "*RIGID BODY" in body and set(conv.summary().knot_beams) >= {3, 100} and not conv.reduced_physics
     # U1 beams take no knot beam (ccx stops in gen3delem): the ties hold the end, warned
     gen = "*Beam General Section, elset=BOLT, section=GENERAL\n1., 0.083, 0., 0.083, 0.14\n0., 0., 1.\n210000., 105000.\n"
     u1 = deck.replace(PT_RECT, gen)
@@ -7255,7 +7256,7 @@ def test_pretension_cut_of_a_beams_last_element():
     assert "*ELEMENT, TYPE=U1\n1, 1, 2\n2, 2, 100\n" in body and "100, 4, 1, 3, 4, -1" not in body
     assert held not in conv.reduced_physics
     body, conv, rep = convert_str(u1.replace("PT, 1, 1000.\n", "PT, 1, 1000.\n3, 6, 1.\n"))
-    assert "\n100, 4, 1, 3, 4, -1\n" in body and not conv._knots and held in conv.reduced_physics
+    assert "\n100, 4, 1, 3, 4, -1\n" in body and not conv.summary().knot_beams and held in conv.reduced_physics
 
 
 TWO_CUBES = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
@@ -7276,7 +7277,7 @@ def test_distributing_coupling_on_a_shared_reference_node():
     # solved a mechanism (1e13, rc 0; code review 3 B26a); now another coupling uses it
     # (_rotation_users) (validate_with_ccx.py distributing_shared_ref)
     body, conv, rep = convert_str(TWO_CUBES.format(a="Distributing"))
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     plans = list(conv._dist_plans.values())
     assert [p["carrier"] for p in plans] == ["rot", "rot"] and all(p["rots"] == [4, 5, 6] for p in plans)
     assert sum(1 for eq in _equation_terms(body) if any(n == rot for n, _d, _c in eq)) == 6
@@ -7285,7 +7286,7 @@ def test_distributing_coupling_on_a_shared_reference_node():
     # distributing rows go (no ROT NODE)
     body, conv, rep = convert_str(TWO_CUBES.format(a="Kinematic"))
     (plan,) = conv._dist_plans.values()
-    assert plan["carrier"] == "kin" and 100 not in conv._rb_rot
+    assert plan["carrier"] == "kin" and 100 not in conv.summary().rotation_nodes
     assert {d for eq in _equation_terms(body) for n, d, _c in eq if n == 100} == {1, 2, 3, 4, 5, 6}
     assert "rotation rows are on the node's own DOFs 4-6" in rep.text() and not conv.reduced_physics
 
@@ -7490,8 +7491,8 @@ def test_rigid_body_and_kinematic_coupling_on_one_reference_node():
                              "*Nset, nset=RB\n12, 13, 16, 17\n*Rigid Body, ref node=100, tie nset=RB\n").format(a="Kinematic")
     deck = deck.replace("*Cload\n12, 2, 0.25\n", "100, 1, 3\n100, 6, 6, 0.01\n")
     body, conv, rep = convert_str(deck)
-    rot = conv._rb_rot_synth[100]
-    assert 100 in conv._rb_follow and 100 not in conv._rb_rot
+    rot = conv.summary().made_rotation_nodes[100]
+    assert 100 in conv._rb_follow and 100 not in conv.summary().rotation_nodes
     assert [[(rot, k, 1.0), (100, k + 3, -1.0)] for k in (1, 2, 3)] == \
         [eq for eq in _equation_terms(body) if eq[0][0] == rot]
     assert "\n100, 6, 6, 0.01\n" in body and "follows the reference node's DOFs 4-6" in rep.text()
@@ -7508,7 +7509,7 @@ def test_oriented_distributing_coupling_of_some_rotations_holds_the_others():
             "*Coupling, constraint name=C, ref node=100, surface=TOP, orientation=ORI\n*Distributing\n1, 4\n"
             "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n100, 4, 0.6\n100, 5, 0.8\n*End Step\n")
     body, conv, rep = convert_str(deck)
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     (plan,) = conv._dist_plans.values()
     assert plan["holds"] == 1 and [(rot, 1, 1.0), (rot, 2, -0.75)] in _equation_terms(body)
     assert "rotations of its ROT NODE that no row ties" in rep.text() and not conv.reduced_physics
@@ -9506,7 +9507,7 @@ def test_initial_temperatures_reach_knot_beam_nodes():
     heat = "*Step\n*Static\n*Temperature\nBEAM_N, 100.\n*End Step\n"
     deck = CIRC_BEAM + "*Nset, nset=BEAM_N\n1, 2, 3\n*Boundary\n1, 1, 4\n3, 2, 4\n"
     body, conv, _ = convert_str(deck + heat)
-    assert list(conv._knots) == [1, 3] and DEFAULT_IC in body
+    assert list(conv.summary().knot_beams) == [1, 3] and DEFAULT_IC in body
     assert sorted(reparse(body).nsets["ABQ2CCX_ALL_NODES"]) == list(range(1, 8))
     body, _, rep = convert_str(deck + "*Initial Conditions, type=temperature\nBEAM_N, 20.\n" + heat)
     assert "*INITIAL CONDITIONS, TYPE=temperature\nABQ2CCX_ALL_NODES, 0.\nBEAM_N, 20." in body
@@ -9518,7 +9519,7 @@ def test_thermal_no_initial_temperature_example():
     # free node of the knot beam at the circular-section beam's pinned end included
     body, conv, rep = convert(os.path.join(EXAMPLES, "thermal_no_initial_temperature.inp"))
     g = reparse(body)
-    assert DEFAULT_IC in body and list(conv._knots) == [11] and not dangling_refs(g)
+    assert DEFAULT_IC in body and list(conv.summary().knot_beams) == [11] and not dangling_refs(g)
     assert sorted(g.nsets["ABQ2CCX_ALL_NODES"]) == sorted(g.nodes) and len(g.nodes) == 14
 
 
@@ -10013,11 +10014,11 @@ def test_coupling_plate_examples():
     # coupled node and its rotations tied; the C3D20R reference needs neither
     body, conv, _ = convert(os.path.join(EXAMPLES, "coupling_shell_plate.inp"))
     g = reparse(body)
-    assert list(conv._knots) == list(range(21, 822, 100)) and len(g.elsets["ABQ2CCX_KNOT"]) == 9
+    assert list(conv.summary().knot_beams) == list(range(21, 822, 100)) and len(g.elsets["ABQ2CCX_KNOT"]) == 9
     assert len(_equations(body)) == 27 and not dangling_refs(g), dangling_refs(g)
     body, conv, _ = convert(os.path.join(EXAMPLES, "coupling_solid_plate.inp"))
     g = reparse(body)
-    assert not conv._knots and "ABQ2CCX_KNOT" not in body and not _equations(body)
+    assert not conv.summary().knot_beams and "ABQ2CCX_KNOT" not in body and not _equations(body)
     assert len(g.nodes) == 3 * 189 + 2 and len(g.elements) == 40      # + RP and its ROT NODE
     assert not dangling_refs(g), dangling_refs(g)
 
@@ -10112,9 +10113,9 @@ def test_planar_straight_beam_twist_held_at_one_node():
     # only the twist — no knot beam needed
     circ = "section=CIRC\n0.05"
     body, conv, _ = convert_str(clamped.replace("section=RECT\n0.1, 0.2", circ))
-    assert "ABQ2CCX_PLANAR, 3, 3\n4, 4, 5\n" in body and not conv._knots
+    assert "ABQ2CCX_PLANAR, 3, 3\n4, 4, 5\n" in body and not conv.summary().knot_beams
     body, conv, rep = convert_str(pinned.replace("section=RECT\n0.1, 0.2", circ))
-    assert "*BOUNDARY\nABQ2CCX_PLANAR, 3, 3\n5, 4, 5\n*BEAM SECTION" in body and not conv._knots
+    assert "*BOUNDARY\nABQ2CCX_PLANAR, 3, 3\n5, 4, 5\n*BEAM SECTION" in body and not conv.summary().knot_beams
     assert "DOFs 4-5 are fixed at node(s) 5" in rep.text() and "is unrestrained" not in rep.text()
     body, _, _ = convert_str(pinned.replace("section=RECT\n0.1, 0.2", circ).replace(
         "1, 1, 2\n4, 2, 2", "3, 2, 2\n4, 1, 2"))          # supports at nodes 3, 4: element 2, 6, 3
@@ -10170,7 +10171,7 @@ def test_planar_constraint_repeated_after_op_new():
     assert "ABQ2CCX_PLANAR" not in first
     assert "*BOUNDARY, OP=NEW\n1, 1, 6\n** abq2ccx: planar constraint re-applied (OP=NEW removed " \
            "it)\n*BOUNDARY\nABQ2CCX_PLANAR, 3, 3\n*CLOAD" in second
-    assert list(conv._knots) == [1]           # the clamp OP=NEW re-specifies (see below)
+    assert list(conv.summary().knot_beams) == [1]           # the clamp OP=NEW re-specifies (see below)
     # an OP=NEW that removes nothing is dropped: the constraint stays as it is
     body, _, _ = convert_str(PLANAR_BEAM.replace("*End Step\n", step2))
     second = body.split("*STEP")[2]
@@ -10206,7 +10207,7 @@ def test_circ_beam_partial_rotation_bc_gets_knot_beam():
     # node hands the BCs to the knot's rotation node; the BC lines stay as they are.
     body, conv, rep = convert_str(CIRC_BEAM + "*Boundary\n1, 1, 4\n3, 2, 4\n" + CIRC_STATIC)
     g = reparse(body)
-    assert list(conv._knots) == [1, 3] and g.elsets["ABQ2CCX_KNOT"] == [3, 4]
+    assert list(conv.summary().knot_beams) == [1, 3] and g.elsets["ABQ2CCX_KNOT"] == [3, 4]
     assert g.elements[3] == ("B31", [1, 6]) and g.elements[4] == ("B31", [3, 7])
     assert "*MATERIAL, NAME=ABQ2CCX_KNOT\n*ELASTIC\n0.21, 0.\n*DENSITY\n0.\n" in body
     assert "*BOUNDARY\n1, 1, 4\n3, 2, 4\n*STEP" in body and not dangling_refs(g)
@@ -10215,20 +10216,20 @@ def test_circ_beam_partial_rotation_bc_gets_knot_beam():
     # a symmetry plane (XSYMM = DOFs 1, 5, 6) holds some rotations too; a prescribed rotation
     # is locked even when all three are given
     _, conv, _ = convert_str(CIRC_BEAM + "*Boundary\n1, ENCASTRE\n3, XSYMM\n" + CIRC_STATIC)
-    assert list(conv._knots) == [3]
+    assert list(conv.summary().knot_beams) == [3]
     _, conv, _ = convert_str(CIRC_BEAM + "*Boundary\n1, ENCASTRE\n3, 4, 5\n3, 6, 6, 0.001\n"
                              + CIRC_STATIC)
-    assert list(conv._knots) == [3]
+    assert list(conv.summary().knot_beams) == [3]
     # full zero clamps are exact as they are; other sections need no knot
     body, conv, rep = convert_str(CIRC_BEAM + "*Boundary\n1, ENCASTRE\n3, 1, 6\n" + CIRC_STATIC)
-    assert not conv._knots and "ABQ2CCX_KNOT" not in body and "knot" not in rep.text()
+    assert not conv.summary().knot_beams and "ABQ2CCX_KNOT" not in body and "knot" not in rep.text()
     _, conv, _ = convert_str(CIRC_BEAM.replace("section=CIRC\n0.05", "section=RECT\n0.1, 0.1")
                              + "*Boundary\n1, 1, 4\n3, 2, 4\n" + CIRC_STATIC)
-    assert not conv._knots
+    assert not conv.summary().knot_beams
     # at a 3-node element's middle node the tied section nodes are unused: exact already
     b32 = CIRC_BEAM.replace("type=B31", "type=B32").replace("1, 1, 2\n2, 2, 3\n", "1, 1, 2, 3\n")
     _, conv, _ = convert_str(b32 + "*Boundary\n1, 1, 3\n3, 2, 3\n2, 4, 4\n" + CIRC_STATIC)
-    assert not conv._knots
+    assert not conv.summary().knot_beams
 
 
 def test_circ_beam_rotation_knots_follow_steps_and_skip_unsafe_nodes():
@@ -10236,51 +10237,51 @@ def test_circ_beam_rotation_knots_follow_steps_and_skip_unsafe_nodes():
     deck = CIRC_BEAM + "*Boundary\n1, ENCASTRE\n" + CIRC_STATIC + \
         "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 4\n3, 2, 4\n*End Step\n"
     _, conv, _ = convert_str(deck)
-    assert list(conv._knots) == [1, 3]
+    assert list(conv.summary().knot_beams) == [1, 3]
     # Abaqus/CAE writes OP=NEW on every *BOUNDARY of such a step: a later card keeps the ones
     # before it in the step (the knot depended on the order of the cards)
     for cards in ("3, 4, 4\n*Boundary, op=NEW\n1, 1, 6\n", "1, 1, 6\n*Boundary, op=NEW\n3, 4, 4\n"):
         _, conv, _ = convert_str(CIRC_BEAM + "*Step\n*Static\n*Boundary, op=NEW\n" + cards +
                                  "*Cload\n2, 2, -1.\n*End Step\n")
-        assert list(conv._knots) == [3], cards
+        assert list(conv.summary().knot_beams) == [3], cards
     # a node with a *TRANSFORM gets its knot from _plan_transformed_rotations, which writes the
     # local rotation in global components there (local 1 = y: DOF 5); none in a heat-transfer-
     # only deck
     body, conv, _ = convert_str(CIRC_BEAM + "*Nset, nset=TURN\n1\n*Transform, nset=TURN\n"
                                 "0., 1., 0., -1., 0., 0.\n*Boundary\n1, 1, 4\n3, 2, 4\n" + CIRC_STATIC)
-    assert list(conv._knots) == [3, 1] and conv._rot_mode == {1: "global"}
+    assert list(conv.summary().knot_beams) == [3, 1] and conv.summary().rotation_forms == {1: "global"}
     assert {"1,1,3", "1,5,5"} <= set(_bc_lines(body))
     _, conv, _ = convert_str(CIRC_BEAM + "*Boundary\n1, 1, 4\n*Step\n*Heat Transfer\n1., 1.\n"
                              "*End Step\n")
-    assert not conv._knots
+    assert not conv.summary().knot_beams
     # a rotation counts as prescribed nonzero by the value in force in the step: a later line
     # on the DOF replaces an earlier one (a full zero clamp, exact without a knot), in that step
     # only (a step that keeps the 0.001 needs it)
     deck = CIRC_BEAM + "*Boundary\n1, ENCASTRE\n*Step\n*Static\n*Boundary\n3, 4, 6, 0.001\n3, 4, 6, 0.\n" \
         "3, 1, 3\n*Cload\n2, 2, -1.\n*End Step\n"
     _, conv, _ = convert_str(deck)
-    assert not conv._knots
+    assert not conv.summary().knot_beams
     _, conv, _ = convert_str(deck.replace("3, 4, 6, 0.001\n3, 4, 6, 0.\n", "3, 4, 6, 0.\n3, 4, 6, 0.001\n"))
-    assert list(conv._knots) == [3]
+    assert list(conv.summary().knot_beams) == [3]
     _, conv, _ = convert_str(deck + "*Step\n*Static\n*Boundary\n3, 6, 6, 0.002\n*End Step\n")
-    assert list(conv._knots) == [3]
+    assert list(conv.summary().knot_beams) == [3]
     # a deck without procedures is mechanical (_mechanical), as everywhere else: its model data
     # get the knots a mechanical step needs (a model-only deck, included in one)
     _, conv, _ = convert_str(CIRC_BEAM + "*Boundary\n1, 1, 4\n3, 2, 4\n")
-    assert conv._mechanical and list(conv._knots) == [1, 3]
+    assert conv._mechanical and list(conv.summary().knot_beams) == [1, 3]
     # ccx's explicit solver stops on the density-free knot beams: warned instead
     _, conv, rep = convert_str(CIRC_BEAM + "*Density\n7.85e-9\n*Boundary\n1, 1, 4\n3, 2, 4\n"
                                "*Step\n*Dynamic, explicit\n, 0.001\n*Cload\n2, 2, -1.\n*End Step\n")
-    assert not conv._knots and "calcstabletimeincvol" in rep.text()
+    assert not conv.summary().knot_beams and "calcstabletimeincvol" in rep.text()
     # many knots: each rigid section stiffens the beam where it bends
     _, conv, rep = convert_str(CIRC_BEAM + "*Nset, nset=ALL\n1, 2, 3\n*Boundary\n1, 1, 3\n"
                                "3, 2, 3\nALL, 4, 4\n" + CIRC_STATIC)
-    assert list(conv._knots) == [1, 2, 3] and "3 of the 3 element end nodes" in rep.text()
+    assert list(conv.summary().knot_beams) == [1, 2, 3] and "3 of the 3 element end nodes" in rep.text()
     # a perturbation step's BCs end with it: step 3 holds only DOF 4 of node 1
     _, conv, rep = convert_str(CIRC_BEAM + "*Density\n7.85e-9\n*Boundary\n1, 1, 3\n3, 2, 3\n*Step\n"
                                "*Frequency\n3\n*Boundary\n1, 4, 6\n*End Step\n*Step\n*Static\n"
                                "*Boundary\n1, 4, 4\n*Cload\n2, 2, -1.\n*End Step\n")
-    assert list(conv._knots) == [1] and "Rotational BCs on circular-section beams" in rep.text()
+    assert list(conv.summary().knot_beams) == [1] and "Rotational BCs on circular-section beams" in rep.text()
 
 
 def test_circ_rotation_bc_examples():
@@ -10288,12 +10289,12 @@ def test_circ_rotation_bc_examples():
     # whose twist is held (1, 21) and at the turned tip (121), none at the clamp (101) ...
     body, conv, _ = convert(os.path.join(EXAMPLES, "beam_circ_rotation_bcs.inp"))
     g = reparse(body)
-    assert list(conv._knots) == [1, 21, 121] and len(g.elsets["ABQ2CCX_KNOT"]) == 3
+    assert list(conv.summary().knot_beams) == [1, 21, 121] and len(g.elsets["ABQ2CCX_KNOT"]) == 3
     assert {t for t, _ in g.elements.values()} == {"B32R", "B31"} and not dangling_refs(g)
     # ... and the planar circular beam's twist held at the first element's middle node
     body, conv, _ = convert(os.path.join(EXAMPLES, "planar_pinned_circ_beam.inp"))
     g = reparse(body)
-    assert g.elements[1] == ("B32R", [1, 22, 2]) and not conv._knots
+    assert g.elements[1] == ("B32R", [1, 22, 2]) and not conv.summary().knot_beams
     assert "*BOUNDARY\nABQ2CCX_PLANAR, 3, 3\n22, 4, 5\n" in body.split("*STEP")[0]
     assert g.nset("ABQ2CCX_PLANAR") == list(range(1, 42)) and not dangling_refs(g)
 
@@ -10766,7 +10767,7 @@ def test_op_new_that_removes_nothing_is_dropped():
                           "1, 4, 6\n*End Step\n"
     body, conv, rep = convert_str(deck)
     second = body.split("*STEP")[2]
-    assert "*BOUNDARY, OP=NEW" not in body and not conv._knots
+    assert "*BOUNDARY, OP=NEW" not in body and not conv.summary().knot_beams
     assert second.count("** abq2ccx: OP=NEW dropped") == 1 and "*BOUNDARY\n1, 4, 6\n" in second
     assert "OP=NEW dropped in step(s) 2" in rep.text()
     # on shells it would also zero unrelated BCs; a changed value is no removal
@@ -10786,7 +10787,7 @@ def test_op_new_that_removes_nothing_is_dropped():
     # ... and after *DYNAMIC steps (ccx makes knots of their rotational-BC nodes)
     body, conv, _ = convert_str(deck.replace("*Static", "*Dynamic\n0.01, 0.1").replace(
         "*Frequency\n4", "*Dynamic\n0.01, 0.1"))
-    assert body.count("*BOUNDARY, OP=NEW") == 2 and not conv._knots
+    assert body.count("*BOUNDARY, OP=NEW") == 2 and not conv.summary().knot_beams
 
 
 def test_op_new_that_removes_bcs_makes_knots():
@@ -10795,7 +10796,7 @@ def test_op_new_that_removes_bcs_makes_knots():
     deck = STEPPED_BEAM.replace("1, ENCASTRE\n", "1, ENCASTRE\n2, 3, 3\n") + \
         "*Step\n*Static\n*Boundary, op=NEW\n1, ENCASTRE\n*End Step\n"
     body, conv, rep = convert_str(deck)
-    assert "*BOUNDARY, OP=NEW\n1, 1, 6\n" in body and list(conv._knots) == [1]
+    assert "*BOUNDARY, OP=NEW\n1, 1, 6\n" in body and list(conv.summary().knot_beams) == [1]
     g = reparse(body)
     assert g.elsets["ABQ2CCX_KNOT"] == [3] and g.elements[3] == ("B31", [1, 4])
     assert "OP=NEW in step(s) 2 removes boundary conditions" in rep.text()
@@ -10804,15 +10805,15 @@ def test_op_new_that_removes_bcs_makes_knots():
     released = STEPPED_BEAM.replace("1, ENCASTRE\n", "1, ENCASTRE\n3, 3, 3\n") + \
         "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 3\n3, 3, 3\n*End Step\n"
     _, conv, _ = convert_str(released)
-    assert not conv._knots
+    assert not conv.summary().knot_beams
     # ... unless a later step fixes them again (ccx would not rebuild them either)
     _, conv, _ = convert_str(released + "*Step\n*Static\n*Boundary\n1, 4, 6\n*End Step\n")
-    assert list(conv._knots) == [1]
+    assert list(conv.summary().knot_beams) == [1]
     # shell nodes with rotational BCs before such a step always do: ccx's stale SPC
     # indices would zero unrelated BCs (probed: a prescribed displacement came out 0)
     plate = STEPPED_PLATE + "*Step\n*Static\n*Boundary, op=NEW\nROOT, 1, 3\n*End Step\n"
     body, conv, _ = convert_str(plate)
-    assert list(conv._knots) == [1, 4] and "*ELSET, ELSET=ABQ2CCX_KNOT\n3, 4\n" in body
+    assert list(conv.summary().knot_beams) == [1, 4] and "*ELSET, ELSET=ABQ2CCX_KNOT\n3, 4\n" in body
 
 
 def test_op_new_knots_skipped_with_explicit_steps():
@@ -10821,7 +10822,7 @@ def test_op_new_knots_skipped_with_explicit_steps():
     deck = STEPPED_PLATE + "*Step\n*Static\n*Boundary, op=NEW\nROOT, 1, 3\n*End Step\n" \
                            "*Step\n*Dynamic, Explicit\n1e-6, 1e-5\n*End Step\n"
     body, conv, rep = convert_str(deck)
-    assert not conv._knots and "ABQ2CCX_KNOT" not in body
+    assert not conv.summary().knot_beams and "ABQ2CCX_KNOT" not in body
     assert "stop ccx's explicit solver" in rep.text() and "from step 2 on" in rep.text()
 
 
@@ -10836,7 +10837,7 @@ def test_restored_step_whose_op_new_removes_nothing():
     body, conv, rep = convert_str(deck)
     steps = body.split("*STEP")
     assert "*BOUNDARY, OP=NEW" in steps[2] and "OP=NEW" not in steps[3] and conv._restore_new == {2}
-    assert sorted(conv._knots) == [1, 3, 4, 6] and "OP=NEW dropped" not in rep.text()
+    assert sorted(conv.summary().knot_beams) == [1, 3, 4, 6] and "OP=NEW dropped" not in rep.text()
     # without the static perturbation step the general step's restore removes them: OP=NEW
     body, conv, _ = convert_str(deck.replace("*Step, perturbation\n*Static\n*End Step\n", ""))
     assert "*BOUNDARY, OP=NEW" in body.split("*STEP")[2] and conv._restore_new == {2}
@@ -10846,11 +10847,11 @@ def test_op_new_examples():
     # the decks validate_with_ccx.py runs: step 2 re-specifies every BC (OP=NEW dropped) /
     # removes the beam's prop (OP=NEW kept, the beam root and plate root nodes are knots)
     body, conv, _ = convert(os.path.join(EXAMPLES, "op_new_respecify.inp"))
-    assert "*BOUNDARY, OP=NEW" not in body and not conv._knots
+    assert "*BOUNDARY, OP=NEW" not in body and not conv.summary().knot_beams
     assert not dangling_refs(reparse(body))
     body, conv, _ = convert(os.path.join(EXAMPLES, "op_new_remove.inp"))
     assert body.split("*STEP")[2].count("*BOUNDARY, OP=NEW") == 2
-    assert list(conv._knots) == [1, 1001, 1101, 1201, 1301, 1401]
+    assert list(conv.summary().knot_beams) == [1, 1001, 1101, 1201, 1301, 1401]
     assert not dangling_refs(reparse(body))
 
 
@@ -12667,7 +12668,7 @@ def test_base_state_after_a_first_perturbation_step_beams_and_couplings():
     # the restore's OP=NEW would break the clamp's rotations in ccx 2.23: it gets a knot
     deck = STEPPED_BEAM + "*Step\n*Frequency\n2\n*Boundary\n3, 2, 2\n*End Step\n*Step\n*Static\n*End Step\n"
     body, conv, rep = convert_str(deck)
-    assert "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n1, 1, 6\n" in body and list(conv._knots) == [1]
+    assert "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n1, 1, 6\n" in body and list(conv.summary().knot_beams) == [1]
     assert "OP=NEW in step(s) 3 removes boundary conditions" in rep.text()
     # a reference-node BC of the perturbation step does not impose step 3's member BC, nor
     # does its hold on the rotations make step 3 start unturned (_bc_states, _coupled_steps)
@@ -14049,7 +14050,7 @@ def test_rigid_body_bc_bars_example():
     body, conv, rep = convert(os.path.join(EXAMPLES, "rigid_body_bc_bars.inp"))
     g = reparse(body)
     assert not dangling_refs(g), dangling_refs(g)
-    ra, rb = conv._rb_rot[9001], conv._rb_rot[9002]
+    ra, rb = conv.summary().rotation_nodes[9001], conv.summary().rotation_nodes[9002]
     assert _bc_cards(body) == [
         ("*BOUNDARY", ["A_FIX,1,3", "B_FIX,1,3", "RP_A,1,3", f"{ra},1,3", "RP_B,1,3", f"{rb},1,3"]),
         ("*BOUNDARY, OP=NEW", ["A_FIX,1,3", "B_FIX,1,3", "9001,1,1", f"{ra},2,3", "RP_B,1,1",
@@ -14070,7 +14071,7 @@ def test_connector_hinge_between_reference_points():
     # rotations about the two axes normal to the hinge axis, on the reference points' ROT
     # NODEs (ccx carries a rigid body's rotation there); the element itself is not emitted
     body, conv, rep = convert_str(RP2)
-    r1, r3 = conv._rb_rot[1], conv._rb_rot[3]
+    r1, r3 = conv.summary().rotation_nodes[1], conv.summary().rotation_nodes[3]
     assert _equations(body) == [f"3,{k},1,1,{k},-1" for k in (1, 2, 3)] + \
         [f"{r3},{k},1,{r1},{k},-1" for k in (1, 2)]
     assert "CONN3D2" not in body and "ELSET=H" not in body and "undefined" not in rep.text()
@@ -14086,7 +14087,7 @@ def test_connector_hinge_between_reference_points():
     oblique = RP2.replace("3, 0.,0.,0.", "3, 0.,0.,2.").replace("0., 0., 1., 1., 0., 0.",
                                                                  "1., 0., 1., 0., 1., 0.")
     body, conv, _ = convert_str(oblique)
-    r1, r3 = conv._rb_rot[1], conv._rb_rot[3]
+    r1, r3 = conv.summary().rotation_nodes[1], conv.summary().rotation_nodes[3]
     lines = _live(body)
     eqs = [lines[i + 2] for i, l in enumerate(lines) if l == "*EQUATION"]
     assert eqs[:2] == [f"3, 1, 1, 1, 1, -1, {r1}, 2, -2", f"3, 2, 1, 1, 2, -1, {r1}, 1, 2"]
@@ -14130,12 +14131,12 @@ def test_connector_to_ground_and_held_nodes():
           "*Orientation, name=AX\n0., 0., 1., 1., 0., 0.\n")
     body, conv, _ = convert_str(rp + "*Element, type=CONN3D2, elset=H\n7, , 1\n"
                                 "*Connector Section, elset=H\nHinge,\nAX,\n")
-    r1 = conv._rb_rot[1]
+    r1 = conv.summary().rotation_nodes[1]
     assert _bc_lines(body) == ["1,1,1", "1,2,2", "1,3,3", f"{r1},1,1", f"{r1},2,2"]
     assert not _equations(body)
     body, conv, _ = convert_str(rp + "*Node\n2, 0.,0.,0.\n*Element, type=CONN3D2, elset=H\n7, 2, 1\n"
                                 "*Connector Section, elset=H\nHinge,\nAX,\n*Boundary\n2, ENCASTRE\n")
-    r1 = conv._rb_rot[1]
+    r1 = conv.summary().rotation_nodes[1]
     assert _bc_lines(body) == ["1,1,1", "1,2,2", "1,3,3", f"{r1},1,1", f"{r1},2,2",
                                "2,1,3"] and not _equations(body)
 
@@ -14146,13 +14147,13 @@ def test_connector_beam_weld_and_link():
     as_mpc, _, _ = convert_str(deck + "*MPC\nBEAM, 100, 2\n")
     body, conv, _ = convert_str(deck + "*Element, type=CONN3D2, elset=W\n9, 2, 100\n"
                                 "*Connector Section, elset=W\nBeam,\n")
-    assert "*RIGID BODY, NSET=ABQ2CCX_MPCB1, REF NODE=2" in body and sorted(conv._knots) == [2]
+    assert "*RIGID BODY, NSET=ABQ2CCX_MPCB1, REF NODE=2" in body and sorted(conv.summary().knot_beams) == [2]
     assert _equations(body) == _equations(as_mpc)
     # WELD between two nodes without rotations of their own: the rotations are
     # connector-only unknowns, so a coincident weld is a JOIN and an offset one a LINK
     body, conv, _ = convert_str(HEX + "*Node\n9, 1.,0.,0.\n*Element, type=CONN3D2, elset=W\n"
                                 "20, 2, 9\n*Connector Section, elset=W\nWeld,\n")
-    assert _equations(body) == [f"9,{k},1,2,{k},-1" for k in (1, 2, 3)] and not conv._rb_rot
+    assert _equations(body) == [f"9,{k},1,2,{k},-1" for k in (1, 2, 3)] and not conv.summary().rotation_nodes
     body, _, _ = convert_str(HEX + "*Node\n9, 3.,0.,0.\n*Element, type=CONN3D2, elset=W\n"
                              "20, 2, 9\n*Connector Section, elset=W\nWeld,\n")
     assert _equations(body) == ["9,1,1,2,1,-1"]
@@ -14225,7 +14226,7 @@ def test_connector_elasticity_as_springs_on_helper_nodes():
     beh = "".join(f"*Connector Elasticity, component={c}\n{10 * c}.\n" for c in range(1, 7))
     body, conv, rep = convert_str(BUSH.format(typ="Bushing", beh=beh))
     eqs = _all_equations(body)
-    rot = conv._rb_rot[2]
+    rot = conv.summary().rotation_nodes[2]
     assert len(eqs) == 6 and all(eq[0][1:] == (1, -1.0) for eq in eqs)
     helpers = [eq[0][0] for eq in eqs]
     assert {(n, d) for eq in eqs[:3] for n, d, _ in eq[1:]} <= {(2, 1), (2, 2), (2, 3)}
@@ -14465,14 +14466,14 @@ def test_jointc_springs_and_dashpots_on_beam_nodes():
     # beam's own DOFs 4-6 (no knot, and U1 is no longer refused for the connector)
     body, conv, rep = convert_str(JOINTC_BEAMS.format(sec=RECT_SEC))
     eqs = _all_equations(body)
-    assert len(eqs) == 3 and sorted(conv._knots) == [2, 3]
+    assert len(eqs) == 3 and sorted(conv.summary().knot_beams) == [2, 3]
     assert {(n, d) for n, d, _ in eqs[0][1:]} == {(2, 1), (2, 2), (3, 1), (3, 2)}
     assert {(n, d) for n, d, _ in eqs[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
     assert "** abq2ccx: *SPRING option of the *JOINT above: written" in body
     assert "JOINTC" not in "".join(l for l in _live(body) if l.startswith("*ELEMENT"))
     assert not rep.reduced, rep.text()
     body, conv, rep = convert_str(JOINTC_BEAMS.format(sec=GEN_SEC))
-    assert conv._u1 and not conv._knots and len(_all_equations(body)) == 3
+    assert conv._u1 and not conv.summary().knot_beams and len(_all_equations(body)) == 3
     assert {(n, d) for n, d, _ in _all_equations(body)[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
     # a nonlinear spring leaves the joint commented out, with its options
     body, conv, rep = convert_str(JOINTC_BEAMS.format(sec=RECT_SEC).replace("*Spring\n5\n", "*Spring, nonlinear\n5\n"))
@@ -14507,7 +14508,7 @@ def test_connector_nlgeom_exact_cases_only():
     # ... but a hinge to ground keeps its axis, so it is exact at any rotation
     ground = RP2.replace("7, 1, 3", "7, , 3")
     body, conv, rep = convert_str(ground + nl)
-    r3 = conv._rb_rot[3]
+    r3 = conv.summary().rotation_nodes[3]
     assert _bc_lines(body) == ["3,1,1", "3,2,2", "3,3,3", f"{r3},1,1", f"{r3},2,2"]
     assert not _equations(body) and "--approximate" not in rep.text()
     # oblique axis (x + z): an equation among the ROT NODE's own components — still exact
@@ -14527,16 +14528,16 @@ def test_connector_nlgeom_exact_cases_only():
         HEX + "*Node\n9, 1.,0.,0.\n*Orientation, name=AX\n1., 0., 1., 0., 1., 0.\n*Element, "
         "type=CONN3D2, elset=H\n30, 2, 9\n*Connector Section, elset=H\nHinge,\nAX,\n*Step, "
         "nlgeom=YES\n*Static\n*Cload\n2, 4, 1.\n9, 5, 1.\n*End Step\n")
-    assert sorted(conv._rb_rot) == [2, 9] and not _equations(body) and "--approximate" in rep.text()
+    assert sorted(conv.summary().rotation_nodes) == [2, 9] and not _equations(body) and "--approximate" in rep.text()
     # explicit dynamics: no knots (its solver stops on them), so a beam end's rotation
     # cannot be constrained — commented out rather than silently dropped
     beams = (B2 + "*Orientation, name=AX\n0., 0., 1., 1., 0., 0.\n*Element, type=CONN3D2, "
              "elset=H\n9, 2, 3\n*Connector Section, elset=H\nHinge,\nAX,\n")
     body, conv, rep = convert_str(beams + "*Step\n*Dynamic, Explicit\n, 1e-4\n*End Step\n")
-    assert not _equations(body) and not conv._knots and "explicit dynamics" in rep.text()
+    assert not _equations(body) and not conv.summary().knot_beams and "explicit dynamics" in rep.text()
     body, conv, _ = convert_str(beams)
     assert _equations(body) == [f"3,{k},1,2,{k},-1" for k in range(1, 6)] and \
-        sorted(conv._knots) == [2, 3]
+        sorted(conv.summary().knot_beams) == [2, 3]
 
 
 def test_connector_rotations_of_nodes_without_rotations():
@@ -14552,7 +14553,7 @@ def test_connector_rotations_of_nodes_without_rotations():
     # ... unless that rotation shows elsewhere (a moment on it): it then lives on a new
     # rotation node, which the moment moves to
     body, conv, _ = convert_str(deck + "*Step\n*Static\n*Cload\n2, 4, 1.\n*End Step\n")
-    rot = conv._rb_rot[2]
+    rot = conv.summary().rotation_nodes[2]
     assert _equations(body)[3:] == [f"{rot},1,1,20,4,-1", f"{rot},2,1,20,5,-1"]
     assert f"{rot}, 1, 1." in body and "2, 4, 1." not in body
 
@@ -14678,7 +14679,7 @@ def test_rigid_body_rot_node_gets_the_reference_node_axes():
     # reads them in the reference node's local axes, so the ROT NODE gets the same ones
     rect = _transformed(RB, "9", "0., 2., 0., -1., 1., 0.")         # 1 = y, 2 = -x, 3 = z
     body, conv, rep = convert_str(rect)
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     got = _emitted_transforms(body)
     assert got[rot] == ("R", [0., 1., 0., -1., 0., 0.]) and got[9] == ("R", [0., 2., 0., -1., 1., 0.])
     assert f"\n{rot}, 1, 2\n{rot}, 3, 3, 0.01\n" in body and _cloads(body) == [{(rot, 3): 2.0}]
@@ -14686,18 +14687,18 @@ def test_rigid_body_rot_node_gets_the_reference_node_axes():
     # cylindrical about the x axis: the axes at the reference node's position (0.5, 0.5, 2)
     body, conv, _ = convert_str(_transformed(RB, "9", "0., 0., 0., 1., 0., 0.", "C"))
     e1 = _unit([0., 0.5, 2.])
-    assert _close(_emitted_transforms(body)[conv._rb_rot[9]][1], e1 + _cross([1., 0., 0.], e1), 1e-14)
+    assert _close(_emitted_transforms(body)[conv.summary().rotation_nodes[9]][1], e1 + _cross([1., 0., 0.], e1), 1e-14)
     # spherical (centre 0, pole z): the ROT NODE takes the reference node's spherical axes
     body, conv, _ = convert_str(_transformed(RB, "9", "0., 0., 0., 0., 0., 1.", "S"))
     e1 = _unit([0.5, 0.5, 2.])
     got = _emitted_transforms(body)
-    assert _close(got[conv._rb_rot[9]][1], got[9][1], 0.) and \
+    assert _close(got[conv.summary().rotation_nodes[9]][1], got[9][1], 0.) and \
         _close(got[9][1], e1 + _unit(_cross([0., 0., 1.], e1)), 1e-14)
     # on the cylinder axis the local axes are undefined: no transform for the ROT NODE, and the
     # moved BCs and moments act about the global axes there — warned
     axis = _transformed(RB, "9", "0.5, 0.5, 0., 0.5, 0.5, 1.", "C")
     body, conv, rep = convert_str(axis)
-    assert conv._rb_rot[9] not in _emitted_transforms(body)
+    assert conv.summary().rotation_nodes[9] not in _emitted_transforms(body)
     assert ("Rotational BCs / moments on *RIGID BODY reference node 9, which has a *TRANSFORM, "
             "moved to DOFs 1-3 of its ROT NODE act about the global axes") in rep.text()
     held = axis.replace("RP, 4, 5\nRP, 6, 6, 0.01\n*Cload\nRP, 6, 2.\n", "RP, 4, 6\n")
@@ -14715,13 +14716,13 @@ def test_rotation_ties_to_a_transformed_rot_node_use_its_axes():
              "*Rigid Body, ref node=RP, tie nset=EDGE\n*Step\n*Static\n*Boundary\n1, 1, 6\n4, 1, 6\n"
              "RP, 4, 5\n*Cload\nRP, 6, 1.\n*End Step\n")
     body, conv, rep = convert_str(_transformed(plate, "9", "0., 2., 0., -1., 1., 0."))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     for n in (2, 3):
         for line in (f"{n}, 4, 1., {rot}, 2, 1.", f"{n}, 5, 1., {rot}, 1, -1.", f"{n}, 6, 1., {rot}, 3, -1."):
             assert f"*EQUATION\n2\n{line}\n" in body, line
     assert "Coupled rotation not tied" not in rep.text()
     body, conv, _ = convert_str(plate)                                  # no transform: as before
-    assert f"*EQUATION\n2\n2, 4, 1., {conv._rb_rot[9]}, 1, -1.\n" in body
+    assert f"*EQUATION\n2\n2, 4, 1., {conv.summary().rotation_nodes[9]}, 1, -1.\n" in body
 
 
 def _equation_terms(body):
@@ -14766,7 +14767,7 @@ def test_rot_node_with_connector_rows_gets_the_local_axes():
     # likewise on the ROT NODE (probed on 2.23: exact against the model without the transform)
     deck = RP2 + "*Nset, nset=R1\n1\n*Transform, nset=R1\n0., 1., 0., -1., 0., 0.\n"
     body, conv, rep = convert_str(deck)
-    r1, r3 = conv._rb_rot[1], conv._rb_rot[3]
+    r1, r3 = conv.summary().rotation_nodes[1], conv.summary().rotation_nodes[3]
     got = _emitted_transforms(body)
     assert got[1] == ("R", [0., 1., 0., -1., 0., 0.]) and got[r1][0] == "R"
     assert _close(got[r1][1], [0., 1., 0., -1., 0., 0.])
@@ -14777,7 +14778,7 @@ def test_rot_node_with_connector_rows_gets_the_local_axes():
     # a rotational BC on the reference point is moved to the ROT NODE in those axes, and the
     # hinge row it decides (theta_1x = -theta_1,2 = 0) holds theta_3x: no warning either
     body, conv, rep = convert_str(deck + "*Step\n*Static\n*Boundary\n1, 5, 5\n*End Step\n")
-    r1, r3 = conv._rb_rot[1], conv._rb_rot[3]
+    r1, r3 = conv.summary().rotation_nodes[1], conv.summary().rotation_nodes[3]
     assert f"{r1},2,2" in _bc_lines(body) and f"{r3},1,1" in _bc_lines(body)
     assert [(r3, 2, 1.), (r1, 1, -1.)] in _equation_terms(body) and rep.n_warnings == 0
 
@@ -14832,7 +14833,7 @@ def test_connector_refused_where_ccx_cannot_take_the_local_axes():
              "elset=H\n9, 2, 3\n*Connector Section, elset=H\nHinge,\nAX,\n*Nset, nset=T3\n3\n"
              "*Transform, nset=T3\n1., 2., 0.5, -1., 0.3, 1.\n")
     body, conv, rep = convert_str(beams)
-    assert not _equation_terms(body) and not conv._knots and "own DOFs 4-6" in rep.text()
+    assert not _equation_terms(body) and not conv.summary().knot_beams and "own DOFs 4-6" in rep.text()
     # ... unless the node's rotation is held: then only the JOIN part is left
     body, conv, rep = convert_str(beams + "*Boundary\n3, 4, 6\n")
     assert len(_equation_terms(body)) == 3 and "own DOFs 4-6" not in rep.text()
@@ -14848,7 +14849,7 @@ def test_connector_between_differently_transformed_nodes_uses_a_twin():
     deck = JOIN9 + "*Nset, nset=T2\n2\n*Transform, nset=T2\n1., 2., 0.5, -1., 0.3, 1.\n"
     for steps in (STEP, "*Step, nlgeom=YES\n*Static\n*End Step\n"):
         body, conv, rep = convert_str(deck + HEX_SEC + steps)
-        twin, eqs = conv._twins[2], _equation_terms(body)
+        twin, eqs = conv.summary().twin_nodes[2], _equation_terms(body)
         assert len(eqs) == 6 and not _ccx_expansion_repeats(body) and "** *CONNECTOR" not in body
         assert sum(1 for eq in eqs if {n for n, _, _ in eq} == {2, twin}) == 3
         assert all({n for n, _, _ in eq} == {9, twin} for eq in eqs if eq[0][0] == 9)
@@ -14866,9 +14867,9 @@ def test_connector_rows_ccx_merges_keep_their_local_terms_in_linear_steps():
             "elset=J\nJoin,\n*Nset, nset=T2\n2\n*Transform, nset=T2\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
             "*Nset, nset=T9\n9\n*Transform, nset=T9\n1., 2., 0.5, -1., 0.3, 1.\n")
     body, conv, _ = convert_str(deck + STEP)
-    assert len(_equation_terms(body)) == 3 and not conv._twins
+    assert len(_equation_terms(body)) == 3 and not conv.summary().twin_nodes
     body, conv, _ = convert_str(deck + "*Step, nlgeom=YES\n*Static\n*End Step\n")
-    assert len(_equation_terms(body)) == 6 and list(conv._twins) == [2]
+    assert len(_equation_terms(body)) == 6 and list(conv.summary().twin_nodes) == [2]
 
 
 def test_connector_dependents_on_a_transformed_node_in_an_order_ccx_takes():
@@ -14908,7 +14909,7 @@ def test_settle_dependents_follows_ccx_on_a_transformed_node_with_a_bc():
     body, conv, rep = convert_str(deck.replace(
         "0.6, 0.8, 0., -0.8, 0.6, 0.", "0.8775825618903728, 0.479425538604203, 0., "
         "-0.479425538604203, 0.8775825618903728, 0."))
-    twin = conv._twins[2]
+    twin = conv.summary().twin_nodes[2]
     eqs = _equation_terms(body)
     assert len(eqs) == 4 and not _ccx_expansion_repeats(body)
     link = next(eq for eq in eqs if any(n == 1 for n, _, _ in eq))
@@ -15008,7 +15009,7 @@ def test_mpc_pin_on_a_transformed_node_uses_its_local_dofs():
                       [-x for x in CYL9_AXES[j - 1] if abs(x) > 1e-12], 1e-11), eq
     assert _ccx_dependents(eqs, 9, CYL9_AXES) is not None
     assert _ccx_dependents(sorted(eqs, key=lambda eq: eq[0][1]), 9, CYL9_AXES) is None
-    assert not conv._twins and not _ccx_expansion_repeats(body) and rep.n_warnings == 0
+    assert not conv.summary().twin_nodes and not _ccx_expansion_repeats(body) and rep.n_warnings == 0
     assert "Abaqus makes the global displacements equal" in rep.text()
     # node 9 the independent node: e_j . u_2 = u_9,j, a different DOF of node 2 eliminated in each
     body, conv, rep = convert_str(CYL9 + "*MPC\nPIN, 2, 9\n")
@@ -15038,8 +15039,8 @@ def test_mpc_pin_between_differently_transformed_nodes_uses_a_twin():
             "*Transform, nset=T12\n0.3, -1., 0.2, 0.8, 0.5, -0.4\n*MPC\nPIN, 9, 10\nPIN, 11, 10\n"
             "*MPC\nPIN, 12, 10\n")
     body, conv, rep = convert_str(deck)
-    twin = conv._twins[10]
-    assert list(conv._twins) == [10] and conv.geom.nodes[twin] == conv.geom.nodes[10]
+    twin = conv.summary().twin_nodes[10]
+    assert list(conv.summary().twin_nodes) == [10] and conv.geom.nodes[twin] == conv.geom.nodes[10]
     eqs = _equation_terms(body)
     assert len(eqs) == 12 and not _ccx_expansion_repeats(body)
     assert all({n for n, _, _ in eq} == {12, twin} for eq in eqs if eq[0][0] == 12)
@@ -15057,14 +15058,14 @@ def test_mpc_pin_between_differently_transformed_nodes_uses_a_twin():
     same = (HEX + "*Node\n9, 2., 0.3, 0.2\n10, 2., 0.3, 0.2\n*Nset, nset=T\n9, 10\n"
             "*Transform, nset=T, type=C\n0.3, -0.2, 0.5, 0.9, 0.6, 0.5\n*MPC\nPIN, 9, 10\n")
     body, conv, _ = convert_str(same)
-    assert not conv._twins and sorted(_equation_terms(body)) == \
+    assert not conv.summary().twin_nodes and sorted(_equation_terms(body)) == \
         [[(9, j, 1.), (10, j, -1.)] for j in (1, 2, 3)]
     # axes along the global ones (local 1 = y, 2 = -x, 3 = z on node 10): its three local terms
     # in each equation share no global DOF, so no twin (probed: exact, also under NLGEOM)
     aligned = deck.replace("1., 2., 0.5, -1., 0.3, 1.", "0., 1., 0., -1., 0., 0.")
     body, conv, _ = convert_str(aligned.split("*MPC")[0] + "*MPC\nPIN, 9, 10\n")
     eqs = _equation_terms(body)
-    assert not conv._twins and max(sum(1 for n, _, _ in eq if n == 10) for eq in eqs) == 3
+    assert not conv.summary().twin_nodes and max(sum(1 for n, _, _ in eq if n == 10) for eq in eqs) == 3
     assert not _ccx_expansion_repeats(body)
 
 
@@ -15074,14 +15075,14 @@ def test_mpc_tie_rotations_on_a_transformed_shell_or_beam_node_are_refused():
     # ties other DOFs; probed): such a pair is commented out, and no knot beams are made for it
     tr3 = "*Nset, nset=T3\n3\n*Transform, nset=T3\n1., 2., 0.5, -1., 0.3, 1.\n"
     body, conv, rep = convert_str(B2 + tr3 + "*MPC\nTIE, 3, 2\n")
-    assert not _equation_terms(body) and not conv._knots and "** TIE, 3, 2" in body
+    assert not _equation_terms(body) and not conv.summary().knot_beams and "** TIE, 3, 2" in body
     assert "misreads *EQUATION terms on DOFs 4-6" in rep.text()
     # a node-set line: the other pair is converted (knots, all six DOFs)
     b3 = B2 + "*Node\n5,2,0,0\n6,3,0,0\n*Element,type=B31,elset=B\n3,5,6\n" \
         "*Nset, nset=A\n3, 5\n*Nset, nset=B\n2, 4\n"
     tr5 = "*Nset, nset=T5\n5\n*Transform, nset=T5\n1., 2., 0.5, -1., 0.3, 1.\n"
     body, conv, rep = convert_str(b3 + tr5 + "*MPC\nTIE, A, B\n")
-    assert sorted(conv._knots) == [2, 3] and _equations(body) == \
+    assert sorted(conv.summary().knot_beams) == [2, 3] and _equations(body) == \
         [f"3,{d},1.,2,{d},-1." for d in range(1, 7)]
     assert "node pair(s) (5, 4) of this line commented out" in rep.text() and "** TIE, A, B" in body
     # a heat-transfer-only deck ties the temperatures only: nothing to refuse
@@ -15101,7 +15102,7 @@ def test_mpc_on_a_node_without_local_axes_is_refused():
             "2., 0., 0., 2., 0., 1.\n")
     for line in ("PIN, 9, 2", "LINK, 9, 2"):
         body, conv, rep = convert_str(deck + f"*MPC\n{line}\n")
-        assert not _equation_terms(body) and f"** {line}" in body and not conv._twins
+        assert not _equation_terms(body) and f"** {line}" in body and not conv.summary().twin_nodes
         assert "on a node without defined local axes: a node lies on the axis" in rep.text()
     # ccx's distance MPC (*MPC BEAM, a LINK under NLGEOM) does not read the axes
     body, _, rep = convert_str(deck + "*MPC\nLINK, 9, 2\n*Step, nlgeom\n*Static\n*End Step\n")
@@ -15114,7 +15115,7 @@ def test_mpc_link_on_transformed_nodes_uses_one_local_term_per_node():
     # several, which ccx expands into repeated global DOFs and mis-assembles (probed: 74-144 %
     # of max |u| off) — so the LINK uses node 9's twin
     body, conv, rep = convert_str(CYL9 + "*MPC\nLINK, 9, 2\n*Step\n*Static\n*End Step\n")
-    twin = conv._twins[9]
+    twin = conv.summary().twin_nodes[9]
     eqs = _equation_terms(body)
     assert len(eqs) == 4 and not _ccx_expansion_repeats(body)
     link, = [eq for eq in eqs if any(n == 2 for n, _, _ in eq)]
@@ -15127,13 +15128,13 @@ def test_mpc_link_on_transformed_nodes_uses_one_local_term_per_node():
     radial = (HEX + "*Node\n9, 2., 0., 0.\n*Nset, nset=T9\n9\n*Transform, nset=T9, type=C\n"
               "0., 0., 0., 0., 0., 1.\n*MPC\nLINK, 9, 2\n*Step\n*Static\n*End Step\n")
     body, conv, _ = convert_str(radial)
-    assert not conv._twins and _equation_terms(body) == [[(2, 1, -1.), (9, 1, 1.)]]
+    assert not conv.summary().twin_nodes and _equation_terms(body) == [[(2, 1, -1.), (9, 1, 1.)]]
     # NLGEOM: ccx's *MPC BEAM keeps the distance whatever the transform (probed)
     body, conv, _ = convert_str(CYL9 + "*MPC\nLINK, 9, 2\n*Step, nlgeom\n*Static\n*End Step\n")
-    assert "*MPC\nBEAM, 9, 2" in body and not conv._twins and not _equation_terms(body)
+    assert "*MPC\nBEAM, 9, 2" in body and not conv.summary().twin_nodes and not _equation_terms(body)
     # a heat-transfer-only deck has no displacements: the LINK is left out, as a PIN is
     body, conv, rep = convert_str(CYL9 + "*MPC\nLINK, 9, 2\n*Step\n*Heat Transfer\n1., 1.\n*End Step\n")
-    assert not _equation_terms(body) and not conv._twins and "it was left out" in rep.text()
+    assert not _equation_terms(body) and not conv.summary().twin_nodes and "it was left out" in rep.text()
 
 
 def test_connector_rotation_node_of_a_transformed_solid_node_gets_its_axes():
@@ -15147,7 +15148,7 @@ def test_connector_rotation_node_of_a_transformed_solid_node_gets_its_axes():
             "*Nset, nset=T2\n2\n*Transform, nset=T2\n0., 1., 0., -1., 0., 0.\n"
             "*Step\n*Static\n*Cload\n2, 4, 1.\n*End Step\n")
     body, conv, rep = convert_str(deck)
-    rot = conv._rb_rot[2]
+    rot = conv.summary().rotation_nodes[2]
     assert rot in conv._conn_rot and rot in _emitted_transforms(body)
     assert _close(_emitted_transforms(body)[rot][1], [0., 1., 0., -1., 0., 0.])
     assert f"{rot}, 1, 1." in body and "local axes (a rectangular *TRANSFORM)" in rep.text()
@@ -15158,7 +15159,7 @@ def test_transform_spherical_rigid_example():
     # the deck validate_with_ccx.py runs against its global twin: nine spherical nodes on
     # nine rays (nine cards), the cylindrical reference point's ROT NODE (one more)
     body, conv, rep = convert(os.path.join(EXAMPLES, "transform_spherical_rigid.inp"))
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     got = _emitted_transforms(body)
     assert len(re.findall(r"(?m)^\*TRANSFORM, NSET=ABQ2CCX_TR\d+, TYPE=R$", body)) == 10
     assert sorted(got) == [32, 33, 34, 37, 38, 39, 42, 43, 44, 100, rot] and got[100][0] == "C"
@@ -15189,7 +15190,7 @@ def test_kinematic_reference_node_with_a_transform_becomes_a_rigid_body():
     # (probed: 34-253 % off).  As the *RIGID BODY it is in ccx, with a ROT NODE in the node's
     # axes, they are read locally, as in Abaqus (probed: exact, linear and NLGEOM)
     body, conv, rep = convert_str(_transformed(KIN9 + KIN9_STEP, "9", YX))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert "*COUPLING" not in body and "*KINEMATIC" not in body
     assert f"*RIGID BODY, NSET=ABQ2CCX_RB1, REF NODE=9, ROT NODE={rot}" in body
     assert _emitted_transforms(body)[rot] == ("R", [0., 1., 0., -1., 0., 0.])
@@ -15200,7 +15201,7 @@ def test_kinematic_reference_node_with_a_transform_becomes_a_rigid_body():
     # an *EQUATION term on the reference node's DOF 6 goes to the ROT NODE's DOF 3
     deck = _transformed(KIN9 + "*Equation\n2\nRP, 6, 1., 1, 1, -1.\n" + STEP, "9", YX)
     body, conv, rep = convert_str(deck)
-    assert sorted(_equation_terms(body)[0]) == [(1, 1, -1.), (conv._rb_rot[9], 3, 1.)]
+    assert sorted(_equation_terms(body)[0]) == [(1, 1, -1.), (conv.summary().rotation_nodes[9], 3, 1.)]
     # two couplings of the same DOFs on the reference node: one coupling of all their nodes
     # (_plan_shared_ref_couplings), one rigid body; with one of them coupling some
     # translations only, neither (that one cannot be a *RIGID BODY), warned
@@ -15208,16 +15209,16 @@ def test_kinematic_reference_node_with_a_transform_becomes_a_rigid_body():
                   "*Coupling, constraint name=C2, ref node=RP, surface=BOTS\n*Kinematic\n1, 6\n")
     body, conv, _ = convert_str(_transformed(two + KIN9_STEP.replace("1, 1, 3\n2, 1, 3\n3, 1, 3\n"
                                                                      "4, 1, 3\n", ""), "9", YX))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert body.count(f"REF NODE=9, ROT NODE={rot}") == 1 and "*COUPLING" not in body
     body, conv, rep = convert_str(_transformed(two.replace("*Kinematic\n1, 6\n*Nset", "*Kinematic\n"
                                                            "1, 2\n*Nset") + KIN9_STEP, "9", YX))
-    assert body.count("*COUPLING") == 2 and 9 not in conv._rb_rot and conv._rot_mode[9] == "global"
+    assert body.count("*COUPLING") == 2 and 9 not in conv.summary().rotation_nodes and conv.summary().rotation_forms[9] == "global"
     assert "Kinematic couplings of different DOFs (or axes) on one reference node" in rep.text()
     # all three rotations held at zero (the same in any axes) uses no axes: still a coupling
     held = KIN9 + "*Step\n*Static\n*Boundary\nRP, 4, 4\nRP, 5, 5\nRP, 6, 6\n*End Step\n"
     body, conv, rep = convert_str(_transformed(held, "9", YX))
-    assert "*COUPLING" in body and 9 not in conv._rb_rot and rep.n_warnings == 0
+    assert "*COUPLING" in body and 9 not in conv.summary().rotation_nodes and rep.n_warnings == 0
     # on its cylinder axis the reference node has no local axes: a coupling, warned
     body, conv, rep = convert_str(_transformed(KIN9 + KIN9_STEP, "9", "0.5, 0.5, 0., 0.5, 0.5, 1.", "C"))
     assert "*COUPLING" in body and "act about the global axes in ccx" in rep.text()
@@ -15233,7 +15234,7 @@ def test_connector_on_a_transformed_kinematic_reference_node_uses_its_rot_node()
     hinge = KIN9 + ("*Orientation, name=AX\n0., 1., 0., 0., 0., 1.\n*Element, type=CONN3D2, "
                     "elset=H\n20, 9\n*Connector Section, elset=H\nHinge,\nAX,\n" + STEP)
     body, conv, rep = convert_str(_transformed(hinge, "9", YX))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert f"REF NODE=9, ROT NODE={rot}" in body and "** *CONNECTOR SECTION" not in body
     # the hinge axis y is the point's local 1: its local 2 and 3 are held on the ROT NODE
     assert {f"{rot},2,2", f"{rot},3,3"} <= set(_bc_lines(body)) and f"{rot},1,1" not in _bc_lines(body)
@@ -15248,7 +15249,7 @@ def test_kinematic_reference_node_that_stays_a_coupling_gets_global_components()
     some = KIN9.replace("*Kinematic\n1, 6\n", "*Kinematic\n1, 2\n4, 6\n")
     deck = _transformed(some + KIN9_STEP, "9", YX)
     body, conv, rep = convert_str(deck)
-    assert "*COUPLING" in body and 9 not in conv._rb_rot and conv._rot_mode[9] == "global"
+    assert "*COUPLING" in body and 9 not in conv.summary().rotation_nodes and conv.summary().rotation_forms[9] == "global"
     assert {"9,4,4", "9,5,5,0.01"} <= set(_bc_lines(body))
     assert not any(l.startswith("RP,") and l.split(",")[1] in "456" for l in _bc_lines(body))
     assert _close(_cloads(body)[0], {(9, 4): 0., (9, 5): 0., (9, 6): 2.})
@@ -15268,7 +15269,7 @@ def test_kinematic_coupling_in_a_dynamic_deck():
     step = ("*Step{}\n*Dynamic\n0.01, 1.\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\nRP, 2, 6\n"
             "*Boundary\nRP, 1, 1, 0.1\n*End Step\n")
     body, conv, rep = convert_str(KIN9 + step.format(""))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert "*COUPLING" not in body and "*KINEMATIC" not in body and "*RIGID BODY" not in body
     eqs = _equation_terms(body)
     assert len(eqs) == 12        # node 5: d = (-0.5, -0.5, -1), (theta x d)_1 = -theta_2 + theta_3 / 2
@@ -15285,7 +15286,7 @@ def test_kinematic_coupling_in_a_dynamic_deck():
     for deck in (KIN9 + step.format(", nlgeom"), legacy + step.format(", nlgeom"),
                  KIN9 + step.format("").replace("*Dynamic\n", "*Dynamic, explicit\n")):
         body, conv, rep = convert_str(deck)
-        rot = conv._rb_rot[9]
+        rot = conv.summary().rotation_nodes[9]
         assert f"*RIGID BODY, NSET=ABQ2CCX_RB1, REF NODE=9, ROT NODE={rot}" in body
         assert not _equation_terms(body) and "*COUPLING" not in body and not conv.reduced_physics
     # some translations: linear equations without NLGEOM; under NLGEOM nothing exact
@@ -15296,21 +15297,21 @@ def test_kinematic_coupling_in_a_dynamic_deck():
     body, conv, rep = convert_str(some + step.format(", nlgeom"))
     assert "** *COUPLING" in body and "** *KINEMATIC\n** 1, 2" in body and not _equation_terms(body)
     assert conv.reduced_physics and "--approximate to write the linear equations" in rep.text()
-    assert 9 not in conv._rb_rot and "RP,2,6" in _bc_lines(body)     # no ROT NODE for it
+    assert 9 not in conv.summary().rotation_nodes and "RP,2,6" in _bc_lines(body)     # no ROT NODE for it
     body, conv, rep = convert_str(some + step.format(", nlgeom"), approximate=True)
     assert len(_equation_terms(body)) == 8 and "[APPROX] Kinematic coupling" in rep.text()
     # a reference node shared with a *RIGID BODY (linear equations too: see
     # test_rigid_constraints_in_a_linear_dynamic_deck): one ROT NODE, one rotation
     shared = KIN9 + "*Nset, nset=BOTN\n1, 2\n*Rigid Body, ref node=RP, tie nset=BOTN\n"
     body, conv, _ = convert_str(shared + step.format("").replace("1, 1, 3\n2, 1, 3\n", ""))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert "*RIGID BODY" not in "\n".join(_live(body))
     assert {t[0] for t in _equation_terms(body)[0]} == {5, 9, rot}
     assert {t[0] for row in _equation_terms(body) if row[0][0] in (1, 2) for t in row} == {1, 2, 9, rot}
     # unchanged: a deck without a *DYNAMIC step, and under NLGEOM the couplings ccx solves in
     # one (their knotted shell or 2-D members chain the MPCs; probed)
     body, conv, _ = convert_str(KIN9 + KIN9_STEP)
-    assert "*COUPLING" in body and "*KINEMATIC\n1, 3" in body and 9 not in conv._rb_rot
+    assert "*COUPLING" in body and "*KINEMATIC\n1, 3" in body and 9 not in conv.summary().rotation_nodes
     dyn = "*Step, nlgeom\n*Dynamic\n0.01, 1.\n*End Step\n"
     for deck in (S4 + "*Surface, type=node, name=RS\nR\n*Coupling, constraint name=C, ref node=100, "
                       "surface=RS\n*Kinematic\n1, 3\n" + dyn,
@@ -15403,7 +15404,7 @@ def test_kinematic_coupling_orientation():
     for card in (cpl, legacy):
         for dofs in ("1, 1", "2, 2", "1, 2", "2, 3"):
             body, conv, rep = convert_str(KIN_RP + ori + card.format(o="OR1", d=dofs) + step)
-            rot, (lo, hi) = conv._rb_rot[9], map(int, dofs.split(", "))
+            rot, (lo, hi) = conv.summary().rotation_nodes[9], map(int, dofs.split(", "))
             eqs = _equation_terms(body)
             # (a coupling along e1 alone leaves the rotation about e1 free: held, e1 . theta = 0)
             hold = [row for row in eqs if all(n == rot for n, _, _ in row)]
@@ -15497,7 +15498,7 @@ def test_coupling_influence_radius():
         assert "** *COUPLING, CONSTRAINT NAME=C" in body and "** *KINEMATIC" in body
         assert "*COUPLING" not in "\n".join(_live(body)) and "*KINEMATIC" not in "\n".join(_live(body))
         assert "has none to couple" in rep.text() and conv.reduced_physics
-        assert not _equation_terms(body) and 100 not in conv._rb_rot
+        assert not _equation_terms(body) and 100 not in conv.summary().rotation_nodes
     # an element surface: the facets the sphere reaches, a node within it or not (it cuts the
     # first facet's middle); none reached: the facet nearest the reference node, the two of an
     # edge it is nearest to (the converter commented it out)
@@ -15594,7 +15595,7 @@ def test_kinematic_coupling_rotations_along_its_orientation():
                          (S4 + ORI_MIX + legacy.format(d="1, 5") + stat.format(""), (100, 4)),
                          (dense + ORI_MIX + cpl.format(d="1, 5") + dyn, None)):
         body, conv, rep = convert_str(deck)
-        tgt, base = target or (conv._rb_rot[100], 1)          # the ROT NODE's DOFs 1-3 in a dynamic deck
+        tgt, base = target or (conv.summary().rotation_nodes[100], 1)          # the ROT NODE's DOFs 1-3 in a dynamic deck
         rows = ties(body)
         # (the dynamic deck's knots turn with the finite rotation: _warn_finite_rotations)
         assert len(rows) == 4 and conv.reduced_physics == ([] if target else [FINITE_ROT]), rows
@@ -15678,7 +15679,7 @@ def test_distributing_coupling_as_equations():
     w = {n: 0.25 * (1 if n in (10, 12, 16, 18) else 4 if n == 14 else 2) / 4.0 for n in range(10, 19)}
     body, conv, rep = convert_str(_radius_block(above, dist.format(s="TOPE", p="", d="")))
     rows = _equation_terms(body)
-    assert [row[0][:2] for row in rows] == [(100, 1), (100, 2), (100, 3)] and 100 not in conv._rb_rot
+    assert [row[0][:2] for row in rows] == [(100, 1), (100, 2), (100, 3)] and 100 not in conv.summary().rotation_nodes
     assert "*DISTRIBUTING" not in "\n".join(_live(body)) and "*COUPLING" not in "\n".join(_live(body))
     for k, row in enumerate(rows, 1):              # the translation rows: sum over the nodes of A_n = I
         for d in (1, 2, 3):
@@ -15689,7 +15690,7 @@ def test_distributing_coupling_as_equations():
     # there goes to a ROT NODE, tied to the face's least-squares rotation
     step = "*Step\n*Static\n*Boundary\n1, 1, 3\n100, 3, 3, 0.01\n100, 4, 4, 0.005\n*End Step\n"
     body, conv, rep = convert_str(_radius_block((1.3, 0.8, 1.5), dist.format(s="TOPE", p="", d=""), step))
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     rows = _equation_terms(body)
     heads = [r[0][:2] for r in rows]
     assert {(100, 1), (100, 2), (rot, 2), (rot, 3)} <= set(heads) and (100, 3) not in heads and (rot, 1) not in heads
@@ -15699,7 +15700,7 @@ def test_distributing_coupling_as_equations():
     # DOFs 1-3 only: no rotation, no ROT NODE, also with that BC; a node surface with weights and
     # WEIGHTING METHOD=LINEAR (1 - distance / the furthest node's), no warning that they are lost
     body, conv, _ = convert_str(_radius_block((1.3, 0.8, 1.5), dist.format(s="TOPE", p="", d="1, 3\n"), step))
-    assert len(_equation_terms(body)) == 3 and 100 not in conv._rb_rot
+    assert len(_equation_terms(body)) == 3 and 100 not in conv.summary().rotation_nodes
     over = (7 / 6, 7 / 6, 1.5)                           # over the weighted centroid of 10, 14, 18
     body, conv, rep = convert_str(_radius_block(over, "*Surface, type=node, name=TW\n10, 2.\n14, 1.\n18, 3.\n"
                                                 + dist.format(s="TW", p="", d="")))
@@ -15714,7 +15715,7 @@ def test_distributing_coupling_as_equations():
     beam = ("*Node\n101, 1., 1., 3.\n*Element, type=B31, elset=BM\n50, 100, 101\n"
             "*Beam Section, elset=BM, material=M, section=RECT\n0.3, 0.3\n1., 0., 0.\n")
     body, conv, _ = convert_str(_radius_block((1.3, 0.8, 1.5), beam + dist.format(s="TOPE", p="", d="")))
-    assert 100 in conv._knots and 100 not in conv._rb_rot
+    assert 100 in conv.summary().knot_beams and 100 not in conv.summary().rotation_nodes
     assert [r[0][:2] for r in _equation_terms(body)] == [(100, k) for k in range(1, 7)]
     # COUPLING=STRUCTURAL: the continuum coupling, warned; NLGEOM with a turn in the rows: kept as
     # ccx's card without --approximate (warned), the equations with it
@@ -15750,7 +15751,7 @@ def test_distributing_coupling_in_a_plane_model():
             "*Coupling, constraint name=C, ref node=100, surface=T\n*Distributing\n"
             "*Step\n*Static\n*Boundary\n1, 1, 2\n2, 2, 2\n3, 2, 2\n*Cload\n100, 6, 0.25\n*End Step\n")
     body, conv, _ = convert_str(deck)
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     rows = _equation_terms(body)
     assert [r[0][:2] for r in rows] == [(100, 1), (100, 2), (rot, 3)]
     assert all(d in (1, 2) for r in rows for n, d, _ in r[1:]) and f"\n{rot}, 3, 0.25\n" in body
@@ -15997,12 +15998,12 @@ def test_truss_below_beams_at_a_node_ends_at_a_copy():
                 "*Step\n*Static\n*Boundary\n1, 1, 6\n4, 1, 3\n2, 4, 6\n*Cload\n3, 2, 1.\n*End Step\n")
     body, conv, rep = convert_str(deck(1))
     copy = conv._truss_copies[2]
-    assert "*ELEMENT, TYPE=T3D2\n1, " + str(copy) + ", 4\n" in body and 2 in conv._knots
+    assert "*ELEMENT, TYPE=T3D2\n1, " + str(copy) + ", 4\n" in body and 2 in conv.summary().knot_beams
     assert [eq for eq in _equation_terms(body) if eq[0][0] == copy] == [[(copy, k, 1.0), (2, k, -1.0)] for k in (1, 2, 3)]
     assert "\n2, 4, 6\n" in body and "end at a copy of the node" in rep.text() and not conv.reduced_physics
     # numbered after the beams: unchanged
     body, conv, _ = convert_str(deck(3))
-    assert not conv._truss_copies and "*ELEMENT, TYPE=T3D2\n3, 2, 4\n" in body and 2 not in conv._knots
+    assert not conv._truss_copies and "*ELEMENT, TYPE=T3D2\n3, 2, 4\n" in body and 2 not in conv.summary().knot_beams
 
 
 
@@ -16022,9 +16023,9 @@ def test_truss_at_shell_node_ends_at_a_copy_through_a_hub():
         body, conv, rep = convert_str(deck(t=t))
         hub, copy = conv._truss_hubs[2]
         assert copy == hub + 1 and not conv._truss_copies
-        assert f"*ELEMENT, TYPE=T3D2\n{t}, {copy}, 9\n" in body and hub in conv._knots
+        assert f"*ELEMENT, TYPE=T3D2\n{t}, {copy}, 9\n" in body and hub in conv.summary().knot_beams
         knots = [c for e, (typ, c) in conv.geom.elements.items() if e in conv.geom.elset("ABQ2CCX_KNOT")]
-        assert sorted(c[0] for c in knots) == [hub, hub] and 2 not in conv._knots
+        assert sorted(c[0] for c in knots) == [hub, hub] and 2 not in conv.summary().knot_beams
         assert [eq for eq in _equation_terms(body) if eq[0][0] in (hub, copy)] == \
             [[(hub, k, 1.0), (2, k, -1.0)] for k in (1, 2, 3)] + [[(copy, k, 1.0), (hub, k, -1.0)] for k in (1, 2, 3)]
         assert f"*BOUNDARY\n{hub}, 4, 6\n" in body and "through a hub node with two knot beams" in rep.text()
@@ -16123,7 +16124,7 @@ def test_legacy_distributing_coupling_as_equations():
     body, conv, rep = convert_str(deck())
     rows = _equation_terms(body)
     heads = [row[0][:2] for row in rows]
-    rot = conv._rb_rot[10]                      # the moment acts: the rotation lives on a ROT NODE
+    rot = conv.summary().rotation_nodes[10]                      # the moment acts: the rotation lives on a ROT NODE
     assert (10, 1) in heads and (10, 2) in heads and (10, 3) in heads and {(rot, 1), (rot, 2), (rot, 3)} <= set(
         (n, d) for row in rows for n, d, _c in row[:3])
     x = dict(((n, d), c) for row in rows if row[0][:2] == (10, 1) for n, d, c in row[1:])
@@ -16226,7 +16227,7 @@ def test_rigid_constraints_in_a_linear_dynamic_deck():
         body, conv, rep = convert_str(rp + card + step.format(""))
         live = "\n".join(_live(body))
         assert "*RIGID BODY" not in live and "ABQ2CCX_MPCB" not in live
-        rot = conv._rb_rot[9]
+        rot = conv.summary().rotation_nodes[9]
         assert {"RP,2,3", f"{rot},1,3"} <= set(_bc_lines(body))
         if "R3D4" not in card:
             assert _equation_terms(body) == eqs
@@ -16247,7 +16248,7 @@ def test_rigid_constraints_in_a_linear_dynamic_deck():
     tr = "*Transform, nset=TOPN\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
     for card in cards[:3]:
         body, conv, rep = convert_str(rp + tr + card + step.format(""))
-        rot = conv._rb_rot[9]
+        rot = conv.summary().rotation_nodes[9]
         eqs = _equation_terms(body)
         assert "*RIGID BODY" not in "\n".join(_live(body)) and len(eqs) == 12
         assert [row[0] for row in eqs] == [(m, i, 1.) for m in (5, 6, 7, 8) for i in (1, 2, 3)]
@@ -16258,9 +16259,9 @@ def test_rigid_constraints_in_a_linear_dynamic_deck():
     # (_dir_terms; several local terms of one node in an equation ccx 2.23 mis-assembles).
     # It kept the *RIGID BODY, reduced (validate_with_ccx.py rigid_nonlinear_transformed_ref)
     body, conv, rep = convert_str(rp + tr.replace("TOPN", "RP") + cards[0] + step.format(""))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     eqs = _equation_terms(body)
-    assert "*RIGID BODY" not in "\n".join(_live(body)) and conv._twins == {9: rot + 1, rot: rot + 2}
+    assert "*RIGID BODY" not in "\n".join(_live(body)) and conv.summary().twin_nodes == {9: rot + 1, rot: rot + 2}
     assert len(eqs) == 18 and eqs[6] == [(5, 1, 1.), (rot + 1, 1, -1.), (rot + 2, 2, 1.), (rot + 2, 3, -0.5)]
     assert sorted(eqs[0]) == [(9, 1, 1.), (rot + 1, 1, -0.8), (rot + 1, 2, -0.6)]     # u_twin = u_9
     # (RP, 1 moves the node along its oblique local x in the *DYNAMIC step: flagged, ccx drives it
@@ -16278,7 +16279,7 @@ def test_rigid_constraints_in_a_linear_dynamic_deck():
         body, conv, rep = convert_str(S4 + card + sdyn)
         eqs = _equation_terms(body)
         # knot beams only where rotations are tied: no RIGID MPC needs one
-        assert sorted(conv._knots) == ([5, 6] if ties else []) and conv._rb_rot == {100: 101}
+        assert sorted(conv.summary().knot_beams) == ([5, 6] if ties else []) and conv.summary().rotation_nodes == {100: 101}
         assert "*RIGID BODY" not in "\n".join(_live(body)) and "*COUPLING" not in body
         assert eqs[:3] == [[(5, 1, 1.), (100, 1, -1.), (101, 3, -0.5)],      # d = (-0.5, -0.5, 0)
                            [(5, 2, 1.), (100, 2, -1.), (101, 3, 0.5)],
@@ -16303,7 +16304,7 @@ def test_rigid_constraints_in_a_linear_dynamic_deck():
             "material=M, section=RECT\n1., 1.\n1., 0., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n")
     body, conv, _ = convert_str(rp + beam + cards[0] + step.format(""))
     eqs = _equation_terms(body)
-    new, rot = conv._free_refs[9], conv._rb_rot[conv._free_refs[9]]
+    new, rot = conv._free_refs[9], conv.summary().rotation_nodes[conv._free_refs[9]]
     assert len(eqs) == 18 and eqs[12:15] == [[(9, k, 1.), (new, k, -1.)] for k in (1, 2, 3)]
     assert eqs[15:] == [[(9, k + 3, 1.), (rot, k, -1.)] for k in (1, 2, 3)]
     assert "*RIGID BODY" not in "\n".join(_live(body))
@@ -16342,7 +16343,7 @@ def test_member_bcs_on_linear_rigid_constraints():
     assert conv.reduced_physics == ["*BOUNDARY on *RIGID BODY nodes kept as written"]
     # ... the whole face held: the same constraint, moved (DOF 3 and the rotations about x, y)
     body, conv, rep = convert_str(rb + TOP9_DYN.format("TOPN, 3, 3\n"))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert {"9,3,3", f"{rot},1,2"} <= set(_bc_lines(body)) and "TOPN,3,3" not in _bc_lines(body)
     assert "moved to the reference node" in rep.text() and "ccx stops on" not in rep.text()
     assert rep.n_warnings == 0 and not conv.reduced_physics
@@ -16369,7 +16370,7 @@ def test_linear_rigid_notes_name_what_is_written():
     assert "*RIGID BODY" not in "\n".join(_live(body))
     # the results digest reads the ROT NODE from the comment: its DOFs are rotations
     body, conv, _ = convert_str(rb + TOP9_DYN.format("RP, 4, 6\n"))
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     assert f"** abq2ccx: linear rigid constraint, REF NODE=9, ROT NODE={rot}" in body
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "job.inp"), "w") as fh:
@@ -16440,7 +16441,7 @@ def test_rigid_constraints_ccx_turns_in_a_linear_dynamic_step_are_reduced():
              "REF, 2, 1.\n*End Step\n")
     body, conv, rep = convert_str(shell)
     eqs = _equation_terms(body)
-    assert "*KINEMATIC" not in "\n".join(_live(body)) and conv._twins == {5: 102, 6: 103}
+    assert "*KINEMATIC" not in "\n".join(_live(body)) and conv.summary().twin_nodes == {5: 102, 6: 103}
     assert [(5, 1, 1.), (102, 1, -0.8), (102, 2, -0.6)] in eqs and \
         [(102, 1, 1.), (100, 1, -1.), (101, 3, -0.5)] in eqs and len(eqs) == 10
     assert not conv.reduced_physics and "has a line without linear equations" not in rep.text()
@@ -16597,7 +16598,7 @@ def test_equation_terms_on_rigid_body_reference_rotations_move_to_the_rot_node()
     for deck in (RB.replace("*Step", eq + "*Step", 1),
                  _transformed(RB.replace("*Step", eq + "*Step", 1), "9", YX)):
         body, conv, rep = convert_str(deck)
-        rot = conv._rb_rot[9]
+        rot = conv.summary().rotation_nodes[9]
         assert sorted(_equation_terms(body)[0]) == [(1, 1, -0.5), (rot, 2, 1.)]
         assert "moved to DOFs 1-3 of its ROT NODE, which carries the body's rotation" in rep.text()
     # translations of the reference node stay where they are
@@ -16633,7 +16634,7 @@ def test_equation_terms_on_one_dof_are_summed():
     assert _equation_terms(body) == [[(2, 1, 1.), (1, 1, -1.)], [(2, 2, 1.), (1, 2, -1.), (4, 3, 2.)]]
     assert "2, 2, 1., 1, 2, -1., 4, 3, 2." in body
     assert "*EQUATION terms on the same node and DOF summed into one" in rep.text()
-    assert not conv._twins and rep.n_warnings == 0
+    assert not conv.summary().twin_nodes and rep.n_warnings == 0
     # an equation whose terms all cancel is 0 = 0
     body, _, _ = convert_str(HEX + HEX_SEC + "*Equation\n2\n2, 1, 1., 2, 1, -1.\n" + STEP)
     assert not _equation_terms(body) and "*EQUATION left out: its terms cancel (0 = 0)" in body
@@ -16649,7 +16650,7 @@ def test_equation_local_translations_sharing_a_global_dof_use_a_twin():
     # 108-130 % of max |u| off).  They go through node 9's twin, in global components (exact).
     terms = ", ".join(f"9, {j + 1}, {-CYL9_AXES[j][0]!r}" for j in range(3))
     body, conv, rep = convert_str(CYL9 + HEX_SEC + f"*Equation\n4\n1, 1, 1., {terms}\n" + STEP)
-    twin = conv._twins[9]
+    twin = conv.summary().twin_nodes[9]
     eqs = _equation_terms(body)
     assert [(1, 1, 1.), (twin, 1, -1.)] in [[(n, d, round(c, 12)) for n, d, c in eq] for eq in eqs]
     assert len(eqs) == 4 and not _ccx_expansion_repeats(body)
@@ -16658,7 +16659,7 @@ def test_equation_local_translations_sharing_a_global_dof_use_a_twin():
     # local axes that share no global component (local 1 = y, 2 = -x): written as they are
     body, conv, rep = convert_str(_transformed(HEX + HEX_SEC + "*Node\n9, 2., 0., 0.\n*Equation\n3\n"
                                                "1, 1, 1., 9, 1, 0.5, 9, 2, 0.5\n" + STEP, "9", YX))
-    assert not conv._twins and _equation_terms(body) == [[(1, 1, 1.), (9, 1, .5), (9, 2, .5)]]
+    assert not conv.summary().twin_nodes and _equation_terms(body) == [[(1, 1, 1.), (9, 1, .5), (9, 2, .5)]]
 
 
 # a B31 cantilever 1-2-3 (section axes oblique), clamped at 1, a *TRANSFORM on the tip 3
@@ -16682,14 +16683,14 @@ def test_transformed_beam_node_keeps_a_single_local_rotation():
     for steps in ("*Boundary\n3, 5, 5, 0.01\n", "*Cload\n3, 6, 2.\n",
                   "*Boundary\n3, 5, 5\n*End Step\n*Step\n*Static\n*Cload\n3, 5, 1.\n"):
         body, conv, rep = convert_str(_tip(steps, section))
-        assert conv._rot_mode == {3: "keep"} and not conv._knots, steps
+        assert conv.summary().rotation_forms == {3: "keep"} and not conv.summary().knot_beams, steps
         assert rep.n_warnings == 0
     assert "3,5,5,0.01" in _bc_lines(convert_str(_tip("*Boundary\n3, 5, 5, 0.01\n", section))[0])
     # about another axis the corners' angles read the other rotations too (probed: a tip
     # moment about a local axis 30 deg off n1, 4x off): a knot, global components
     for steps in ("*Boundary\n3, 5, 5, 0.01\n", "*Cload\n3, 6, 2.\n"):
         body, conv, rep = convert_str(_tip(steps))
-        assert conv._rot_mode == {3: "global"} and list(conv._knots) == [3], steps
+        assert conv.summary().rotation_forms == {3: "global"} and list(conv.summary().knot_beams) == [3], steps
 
 
 def test_transformed_beam_node_rotations_in_global_components_on_a_knot():
@@ -16699,14 +16700,14 @@ def test_transformed_beam_node_rotations_in_global_components_on_a_knot():
     # written in global components (probed: exact, linear, NLGEOM, *DYNAMIC)
     e = _axes_rect(*TIP_AB)
     body, conv, rep = convert_str(_tip("*Cload\n3, 4, 1.\n3, 6, 2.\n"))
-    assert 3 in conv._knots and conv._rot_mode[3] == "global"
+    assert 3 in conv.summary().knot_beams and conv.summary().rotation_forms[3] == "global"
     want = {(3, 4 + k): e[0][k] + 2. * e[2][k] for k in range(3)}
     assert _close(_cloads(body)[0], want, 1e-10)
     assert "got a force-free knot beam" in rep.text() and rep.n_warnings == 0
     # DOF +6 or 06 is DOF 6, as ccx reads it (both moments were kept local, no knot)
     for dof in ("+6", "06"):
         body, conv, _ = convert_str(_tip(f"*Cload\n3, 4, 1.\n3, {dof}, 2.\n"))
-        assert 3 in conv._knots and _close(_cloads(body)[0], want, 1e-10), dof
+        assert 3 in conv.summary().knot_beams and _close(_cloads(body)[0], want, 1e-10), dof
     # three local rotations prescribed: their global values
     body, _, _ = convert_str(_tip("*Boundary\n3, 4, 4, 0.01\n3, 5, 6, 0.02\n"))
     rows = {l.split(",")[1]: float(l.split(",")[3]) for l in _bc_lines(body) if l.startswith("3,")}
@@ -16784,7 +16785,7 @@ def test_beam_in_a_general_direction_gets_a_transform_along_its_section():
     # 6-92 % off, a tip moment 2x); about them (a *TRANSFORM, the cards in its components)
     # the axis-aligned answer to 1e-7 (validate_with_ccx.py turned_cantilever)
     body, conv, rep = convert_str(TURNED.format("", "3, 4, 2.\n"))
-    assert set(conv._sect_axes) == {1, 3} and not conv._knots
+    assert set(conv._sect_axes) == {1, 3} and not conv.summary().knot_beams
     assert all(_close(conv._sect_axes[1][k], TURNED_AXES[k], 1e-12) for k in range(3))
     tr = [l for l in body.splitlines() if l.startswith("*TRANSFORM")]
     assert len(tr) == 1 and body.split(tr[0] + "\n")[1].split("\n")[0] == \
@@ -16829,12 +16830,12 @@ def test_beam_in_a_general_direction_knot_beam_where_no_transform_fits():
     # global axes, the same in any frame (probed 1e-7; it holds the section rigid)
     # a BC on a global axis that is no section axis
     body, conv, rep = convert_str(TURNED.format("", "*Boundary\n3, 4, 4\n"))
-    assert set(conv._sect_axes) == {1} and set(conv._knots) == {3}
+    assert set(conv._sect_axes) == {1} and set(conv.summary().knot_beams) == {3}
     assert "got a force-free knot beam" in rep.text() and "the local axes held are not a set" in rep.text()
     # cards that tie DOFs
     eq = TURNED.replace("*Step", "*Node\n7, 9., 9., 9.\n8, 9., 9., 10.\n*Equation\n2\n7, 1, 1., 8, 1, -1.\n*Step", 1)
     body, conv, rep = convert_str(eq.format("", "3, 4, 2.\n"))
-    assert not conv._sect_axes and set(conv._knots) == {1, 3} and "the deck has *EQUATION cards" in rep.text()
+    assert not conv._sect_axes and set(conv.summary().knot_beams) == {1, 3} and "the deck has *EQUATION cards" in rep.text()
     # ... with a moment there and a *BUCKLE step, where a knot's moment preload stiffens otherwise
     _, _, rep = convert_str((eq + "*Step, perturbation\n*Buckle\n2\n*Cload\n3, 3, -1.\n*End Step\n").format("", "3, 4, 2.\n"))
     assert "*BUCKLE with moments on 1 knot beam node(s)" in rep.text()
@@ -16842,11 +16843,11 @@ def test_beam_in_a_general_direction_knot_beam_where_no_transform_fits():
     dyn = TURNED.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n") + \
         "*Step\n*Dynamic\n0.01, 0.1\n*End Step\n"
     body, conv, rep = convert_str(dyn.format("", ""))
-    assert not conv._sect_axes and set(conv._knots) == {1} and conv._still_knots == {1}
+    assert not conv._sect_axes and set(conv.summary().knot_beams) == {1} and conv._still_knots == {1}
     assert "the deck has a *DYNAMIC step" in rep.text() and conv.reduced_physics == []
     # an explicit step: no exact form, warned
     body, conv, rep = convert_str(dyn.replace("*Dynamic\n", "*Dynamic, explicit\n").format("", "3, 4, 2.\n"))
-    assert not conv._sect_axes and not conv._knots
+    assert not conv._sect_axes and not conv.summary().knot_beams
     assert conv.reduced_physics == ["rotational BCs / moments on beam nodes in general 3-D directions "
                                     "(ccx's mean rotation about the global axes)"]
     # NLGEOM with moments about several section axes: warned
@@ -16881,7 +16882,7 @@ def test_transformed_rotations_on_a_frame_joint_and_in_dynamic_decks():
     deck = frame.format("0., 1., 0., -1., 0., 0.5", "*Cload\n3, 5, 1.\n")
     body, conv, rep = convert_str(deck)
     e = _axes_rect(*TIP_AB)
-    assert conv._rot_mode[3] == "global" and not conv._knots
+    assert conv.summary().rotation_forms[3] == "global" and not conv.summary().knot_beams
     assert _close(_cloads(body)[0], {(3, 4 + k): e[1][k] for k in range(3)}, 1e-10)
     # one local rotation held on a knot: about local 1 = y it is global DOF 5; about the
     # oblique local 2 it has no global form — commented out
@@ -16893,14 +16894,14 @@ def test_transformed_rotations_on_a_frame_joint_and_in_dynamic_decks():
     # 0.7-380 % off), so even one local rotation goes onto a knot beam in global components
     dyn = _tip("*Cload\n3, 6, 2.\n").replace("*Static", "*Dynamic\n0.1, 1.")
     body, conv, rep = convert_str(dyn)
-    assert 3 in conv._knots and conv._rot_mode[3] == "global"
+    assert 3 in conv.summary().knot_beams and conv.summary().rotation_forms[3] == "global"
     assert _close(_cloads(body)[0], {(3, 4 + k): 2. * e[2][k] for k in range(3)}, 1e-10)
     # an explicit step stops on knot beams: refused, unless all three are held at zero
     exp = _tip("*Cload\n3, 6, 2.\n").replace("*Static", "*Dynamic, explicit\n, 1.")
     body, conv, rep = convert_str(exp)
-    assert not conv._knots and "ccx's explicit solver stops on the knot beam" in rep.text()
+    assert not conv.summary().knot_beams and "ccx's explicit solver stops on the knot beam" in rep.text()
     body, conv, rep = convert_str(exp.replace("*Cload\n3, 6, 2.\n", "*Boundary\n3, 4, 6\n"))
-    assert conv._rot_mode[3] == "keep" and "3,4,6" in _bc_lines(body)
+    assert conv.summary().rotation_forms[3] == "keep" and "3,4,6" in _bc_lines(body)
 
 
 def test_transformed_rotations_on_a_card_the_step_ramp_splits():
@@ -16921,7 +16922,7 @@ def test_transformed_rotations_on_a_card_the_step_ramp_splits():
         "*Static", "*Dynamic\n0.1, 1.")
     body, conv, _ = convert_str(dyn)
     # (its prescribed rotation turns the knot with the finite rotation: _warn_finite_rotations)
-    assert 3 in conv._knots and conv._rot_mode[3] == "global" and conv.reduced_physics == [FINITE_ROT]
+    assert 3 in conv.summary().knot_beams and conv.summary().rotation_forms[3] == "global" and conv.reduced_physics == [FINITE_ROT]
     assert f"{RAMP}\n3, 4, 4\n3, 5, 5\n3, 6, 6, 0.01\n*BOUNDARY\n2, 2, 2\n" in _step(body, 1)
     # a velocity BC's pieces: left out once, for the velocity BC's reason
     body, _, _ = convert_str(dyn.replace("*Boundary\n3, 6, 6, 0.01\n3, 4, 5\n2, 2, 2\n",
@@ -16933,7 +16934,7 @@ def test_transformed_rotations_on_a_card_the_step_ramp_splits():
     # step stops on)
     exp = _tip("*Boundary\n3, 4, 6, 0.01\n").replace("*Static", "*Dynamic, explicit\n, 1.")
     body, conv, _ = convert_str(exp)
-    assert conv._rot_mode[3] == "keep" and "3,4,6" in _bc_lines(body) and "left out" not in body
+    assert conv.summary().rotation_forms[3] == "keep" and "3,4,6" in _bc_lines(body) and "left out" not in body
     # a late OP=NEW on a split card is dropped from its first piece
     late = _tip("*Boundary\n3, 6, 6, 0.01\n*End Step\n*Step\n*Dynamic\n0.1, 1.\n*Boundary\n"
                 "1, 1, 3\n*Boundary, op=NEW\n2, 2, 2, 0.01\n", about_z).replace(
@@ -16953,7 +16954,7 @@ def test_transformed_rotations_on_an_upgraded_beams_midside_node():
     deck = _transformed(CIRC_BEAM + "*Boundary\n1, 1, 6\n*Step\n*Static\n*Boundary\n2, 4, 5, 0.01\n"
                         "3, 4, 4, 0.02\n3, 5, 5, 0.01\n*End Step\n", "2, 3", about_z)
     body, conv, rep = convert_str(deck)
-    assert conv._rot_mode == {2: "global", 3: "global", 5: "global"} and list(conv._knots) == [2, 3, 5]
+    assert conv.summary().rotation_forms == {2: "global", 3: "global", 5: "global"} and list(conv.summary().knot_beams) == [2, 3, 5]
     mid = {int(l.split(",")[1]): float(l.split(",")[3]) for l in _bc_lines(body) if l.startswith("5,")}
     assert _close(mid, {4 + k: 0.015 * e[0][k] + 0.01 * e[1][k] for k in range(2)}, 1e-10)
     # a card the step ramp splits: the midside node's lines go with the ramped piece, once
@@ -16969,11 +16970,11 @@ def test_transformed_rotations_on_an_upgraded_beams_midside_node():
     pipe = deck.replace("section=CIRC\n0.05", "section=PIPE\n0.05, 0.01").replace(
         "2, 4, 5, 0.01\n3, 4, 4, 0.02\n3, 5, 5, 0.01\n", "2, 4, 4, 0.01\n3, 4, 4, 0.02\n")
     body, conv, _ = convert_str(pipe.replace(about_z, "1., 0., 0., 0., 0.8660254, 0.5"))
-    assert conv._rot_mode == {2: "keep", 3: "keep", 5: "keep"} and not conv._knots
+    assert conv.summary().rotation_forms == {2: "keep", 3: "keep", 5: "keep"} and not conv.summary().knot_beams
     assert "5,4,4,0.015" in _bc_lines(body)
     # about an axis off the section's (the transform about z): the global form on knots
     body, conv, _ = convert_str(pipe)
-    assert conv._rot_mode == {2: "global", 3: "global", 5: "global"} and list(conv._knots) == [2, 3, 5]
+    assert conv.summary().rotation_forms == {2: "global", 3: "global", 5: "global"} and list(conv.summary().knot_beams) == [2, 3, 5]
     # a composite shell edge's midside node (S4 -> S8R) on a fold, a ccx knot: global too
     # (before: local, which ccx reads about the global axes there; probed: 37 % off)
     fold = _transformed("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
@@ -16984,7 +16985,7 @@ def test_transformed_rotations_on_an_upgraded_beams_midside_node():
                         "*End Step\n", "2, 3", about_z)
     body, conv, _ = convert_str(fold)
     m = next(m for a, c, m, _ in conv._between() if {a, c} == {2, 3})
-    assert conv._rot_mode == {2: "global", 3: "global", m: "global"}
+    assert conv.summary().rotation_forms == {2: "global", 3: "global", m: "global"}
     mid = {int(l.split(",")[1]): float(l.split(",")[3]) for l in _bc_lines(body) if l.startswith(f"{m},")}
     assert _close(mid, {4 + k: 0.01 * (e[0][k] + e[1][k]) for k in range(2)}, 1e-10)
 
@@ -17032,7 +17033,7 @@ def test_midside_node_bcs_on_a_curved_transformed_edge():
                                               "3, 1, 1, 0.02\n3, 2, 2\n3, 3, 3, 0.006\n",
                                               "*Boundary\n2, 4, 6, 0.01\n3, 4, 4, 0.02\n3, 5, 6\n"))
     # (node 4, between the clamped node 1 and node 2, follows them too: _plan_held_bcs)
-    assert conv._rot_mode == {2: "global", 3: "global", 4: "sect", 5: "global"}
+    assert conv.summary().rotation_forms == {2: "global", 3: "global", 4: "sect", 5: "global"}
     g = [0.5 * sum(v[j] * e[j][k] for v, e in zip(((0.01,) * 3, (0.02, 0., 0.)), ends) for j in range(3))
          for k in range(3)]
     assert _close(mid(body), {4 + k: g[k] for k in range(3)}, 1e-11)
@@ -17089,17 +17090,17 @@ def test_transformed_shell_node_rotations():
     shell = _transformed(S4 + "*Boundary\n1, 1, 6\n4, 1, 6\n*Step\n*Static\n*Boundary\n5, 4, 5\n"
                               "*Cload\n6, 4, 0.1\n*End Step\n", "5, 6", "1., 1., 0.3, -1., 1., 0.")
     body, conv, rep = convert_str(shell)
-    assert conv._rot_mode == {5: "keep", 6: "keep"} and not conv._knots
+    assert conv.summary().rotation_forms == {5: "keep", 6: "keep"} and not conv.summary().knot_beams
     assert "5,4,5" in _bc_lines(body) and _cloads(body) == [{(6, 4): 0.1}]
     # ... also in the other steps ccx runs nonlinear, where it makes no knot (gen3dboun: only
     # in a dynamic step): exact against the rigidly rotated model there (validate_with_ccx)
     for deck in (shell.replace("*Step\n", "*Step, nlgeom\n"),
                  shell.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Plastic\n1e6, 0.\n")):
         body, conv, rep = convert_str(deck)
-        assert conv._rot_mode == {5: "keep", 6: "keep"} and "5,4,5" in _bc_lines(body)
+        assert conv.summary().rotation_forms == {5: "keep", 6: "keep"} and "5,4,5" in _bc_lines(body)
     # in a deck with a *DYNAMIC step ccx makes the node a knot itself (probed: 28-90 % off)
     body, conv, rep = convert_str(shell.replace("*Static", "*Dynamic\n0.1, 1."))
-    assert conv._rot_mode[5] == "refuse" and "a *DYNAMIC step ccx makes the shell node a knot" in rep.text()
+    assert conv.summary().rotation_forms[5] == "refuse" and "a *DYNAMIC step ccx makes the shell node a knot" in rep.text()
 
 
 def test_transformed_shell_rotation_pairs_off_the_normal():
@@ -17124,13 +17125,13 @@ def test_transformed_shell_rotation_pairs_off_the_normal():
                        ("4, 3, 6\n6, 3, 6\n", False),    # all three
                        ("4, 5, 5\n6, 5, 5\n", False)):   # one
         body, conv, rep = convert_str(panel(bc))
-        assert conv._rot_mode[4] == conv._rot_mode[6] == "keep"
+        assert conv.summary().rotation_forms[4] == conv.summary().rotation_forms[6] == "keep"
         assert any(held in r for r in conv.reduced_physics) == warned, bc
         assert ("hold two rotations about axes off the shell normal" in rep.text()) == warned
     # radial, tangential: the axial one, in the facets' plane, free -> the tangential line alone
     # (|a . q| 0.97 against 0.26 for the radial one, q = n x z), at v4 a4.q / a5.q + v5
     body, conv, rep = convert_str(panel("4, 3, 5, 0.01\n6, 3, 5\n"))
-    assert conv._rot_mode[4] == conv._rot_mode[6] == "pair"
+    assert conv.summary().rotation_forms[4] == conv.summary().rotation_forms[6] == "pair"
     assert not any(held in r for r in conv.reduced_physics)
     step = body[body.index("*STEP"):].splitlines()
     assert "4, 3, 3, 0.01" in step and "6, 3, 3" in step and "6, 5, 5" in step
@@ -17167,7 +17168,7 @@ def test_shell_finite_rotations_nlgeom():
     assert [ln.rsplit(",", 1)[0] if ln.count(",") == 3 else ln for ln in got] == \
         ["3, 4, 4", "3, 5, 5", "3, 6, 6", "6, 4, 4", "6, 5, 5", "6, 6, 6"], got
     assert abs(float(got[0].split(",")[3]) - a1) < 1e-11 and abs(float(got[1].split(",")[3]) - a2) < 1e-11
-    assert abs(a1 - 0.10135221746694) < 1e-12 and conv._rot_mode.get(3) == "finite"
+    assert abs(a1 - 0.10135221746694) < 1e-12 and conv.summary().rotation_forms.get(3) == "finite"
     assert "about two axes at once in an NLGEOM step: written as the angles" in rep.text()
     assert not conv.reduced_physics
     # the two in-plane ones, the drilling one free: the same values
@@ -17178,14 +17179,14 @@ def test_shell_finite_rotations_nlgeom():
     for deck in (strip(step="*Step\n"), strip("*Boundary\nTIP, 4, 4, 0.3\nTIP, 5, 6\n"),
                  strip("*Boundary\nTIP, 4, 4, 0.3\nTIP, 6, 6, 0.2\n")):
         body, conv, rep = convert_str(deck)
-        assert all(ln.startswith("TIP") for ln in rot_lines(body)) and conv._rot_mode.get(3) is None
+        assert all(ln.startswith("TIP") for ln in rot_lines(body)) and conv.summary().rotation_forms.get(3) is None
         assert "about two axes at once" not in rep.text() and not conv.reduced_physics
     # model data's BCs act in step 1; zero rotations (ENCASTRE) are left alone
     body, conv, rep = convert_str(strip("").replace("*Step", "*Boundary\nTIP, 4, 4, 0.1\nTIP, 5, 5, 0.2\n"
                                                     "TIP, 6, 6, 0.\n*Step"))
-    assert conv._rot_mode.get(3) == "finite" and not conv.reduced_physics
+    assert conv.summary().rotation_forms.get(3) == "finite" and not conv.reduced_physics
     body, conv, rep = convert_str(strip("*Boundary\nTIP, ENCASTRE\n"))
-    assert conv._rot_mode.get(3) is None and not conv.reduced_physics
+    assert conv.summary().rotation_forms.get(3) is None and not conv.reduced_physics
     # no form: on an amplitude, with a *DYNAMIC step, carried on from a linear step
     flag = "finite shell rotation BCs about two axes read as projected angles"
     amp = strip().replace("*Boundary\nTIP", "*Boundary, amplitude=A\nTIP").replace(
@@ -17197,11 +17198,11 @@ def test_shell_finite_rotations_nlgeom():
                  strip("*Boundary\nTIP, 4, 4, 0.1\nTIP, 5, 5, 0.2\nTIP, 6, 6, 0.\n*End Step\n*Step, nlgeom\n"
                        "*Static\n0.1, 1.\n*Boundary\nTIP, 4, 4, 0.2\n").replace("*Static\n", "*Dynamic\n", 1)):
         body, conv, rep = convert_str(deck)
-        assert conv._rot_mode.get(3) is None and not conv.reduced_physics, conv.reduced_physics
+        assert conv.summary().rotation_forms.get(3) is None and not conv.reduced_physics, conv.reduced_physics
     # a *DYNAMIC step that reads no rotation of the node: ccx makes it no knot, rewritten after
     body, conv, rep = convert_str(strip().replace("*Step, nlgeom\n*Static", "*Step, nlgeom\n*Dynamic\n0.1, 1.\n"
                                                   "*End Step\n*Step, nlgeom\n*Static"))
-    assert conv._rot_mode.get(3) == "finite" and not conv.reduced_physics, conv.reduced_physics
+    assert conv.summary().rotation_forms.get(3) == "finite" and not conv.reduced_physics, conv.reduced_physics
     for deck, why in ((amp, "a card on an amplitude"), (dyn, "a *DYNAMIC step follows"),
                       (carry, "carries on into an NLGEOM one")):
         body, conv, rep = convert_str(deck)
@@ -17233,7 +17234,7 @@ def test_shell_rotation_pairs_without_transform():
     # ZSYMM (z free, in the facets' plane): node 6 on DOF 4 (|x . q| = sin 47.5), 4 and 5 on DOF 5
     body, conv, rep = convert_str(panel("TOP, ZSYMM\n"))
     assert rot_lines(body) == ["4, 5, 5", "5, 5, 5", "6, 4, 4"], rot_lines(body)
-    assert {n: conv._rot_mode.get(n) for n in (4, 5, 6)} == {4: "pair", 5: "pair", 6: "pair"}
+    assert {n: conv.summary().rotation_forms.get(n) for n in (4, 5, 6)} == {4: "pair", 5: "pair", 6: "pair"}
     assert one in rep.text() and not conv.reduced_physics
     # values: theta = v4 x + v5 y + free z -> theta . q, q = n x z, on DOF 5 at node 5 (40 deg)
     body, conv, rep = convert_str(panel(step="*Boundary\n5, 3, 3\n5, 4, 4, 0.01\n5, 5, 5, 0.02\n"))
@@ -17254,13 +17255,13 @@ def test_shell_rotation_pairs_without_transform():
     assert not conv.reduced_physics
     body, conv, rep = convert_str(panel("TOP, 4, 4\n", steps="*Step\n*Static\n*Boundary\nTOP, 5, 5\n"
                                         "*End Step\n"))
-    assert conv._rot_mode.get(6) == "pair" and 4 not in conv._rot_mode and 5 not in conv._rot_mode
+    assert conv.summary().rotation_forms.get(6) == "pair" and 4 not in conv.summary().rotation_forms and 5 not in conv.summary().rotation_forms
     assert any(held in r for r in conv.reduced_physics) and one in rep.text()
     # a nonzero value held on from model data, the step's line on an amplitude: the one line
     # would restart it -> warned
     body, conv, rep = convert_str(panel("6, 4, 4, 0.01\n", step="*Boundary, amplitude=A\n6, 5, 5, 0.02\n")
                                   .replace("*Step", "*Amplitude, name=A\n0., 0., 1., 1.\n*Step", 1))
-    assert 6 not in conv._rot_mode and any(held in r for r in conv.reduced_physics)
+    assert 6 not in conv.summary().rotation_forms and any(held in r for r in conv.reduced_physics)
     # *DYNAMIC: ccx makes the nodes knots, which hold the rotations as given -> as they are;
     # a *STATIC step before it holds the pair through mean-rotation MPCs: warned
     body, conv, rep = convert_str(panel("TOP, ZSYMM\n", proc="*Dynamic\n0.1, 1."))
@@ -17381,7 +17382,7 @@ def test_ccx_knot_prediction():
                          "*Static\n*Boundary\n3, 4, 4, 0.01\n*End Step\n", "3",
                          "0., 1., 0., -1., 0., 0.")
     body, conv, _ = convert_str(plate)
-    assert conv._rot_mode == {3: "keep"} and "3,4,4,0.01" in _bc_lines(body)
+    assert conv.summary().rotation_forms == {3: "keep"} and "3,4,4,0.01" in _bc_lines(body)
 
 
 # --- *BOUNDARY, TYPE=VELOCITY / ACCELERATION ------------------------------------------
@@ -17852,7 +17853,7 @@ def test_default_amplitude_explicit_hold_limits():
     body, conv, rep = convert_str(VEL_HEX + "*Node\n100, 0.5, 0.5, 1.\n*Nset, nset=RP\n100\n"
                                             "*Rigid Body, ref node=100, tie nset=TOP\n" +
                                   later.format("RP", "RP, 4, 6"))
-    assert f"*BOUNDARY, FIXED\n{conv._rb_rot[100]}, 1, 3\n" in body and "Kept as given" not in rep.text()
+    assert f"*BOUNDARY, FIXED\n{conv.summary().rotation_nodes[100]}, 1, 3\n" in body and "Kept as given" not in rep.text()
     body, _, rep = convert_str(VEL_HEX + "*Transform, nset=TOP\n0., 1., 0., -1., 0., 0.\n" +
                                later.format("TOP", "TOP, 1, 1, 0.5"))
     assert "*BOUNDARY\nTOP, 1, 1, 0.5\n" in _without_output(_step(body, 2)) and \
@@ -18298,7 +18299,7 @@ def test_buckle_load_case_two_cards_are_no_bcs():
             "*BOUNDARY, OP=NEW, LOAD CASE=2\n1, 1, 6\n5, 1, 1\n*CLOAD\n5, 3, -1.\n*END STEP\n")
     body, conv, _ = convert_str(deck)
     assert "*BOUNDARY, OP=NEW\n1, 1, 6" in _step(body, 2) and "OP=NEW dropped" not in body, body
-    assert set(conv._knots) == {1}
+    assert set(conv.summary().knot_beams) == {1}
     assert conv.reduced_physics == ["*BUCKLE buckling-mode BCs (*BOUNDARY, LOAD CASE=2)"]
     # a circular-section beam whose LOAD CASE=2 card alone holds an end node's twist: no knot
     circ = beam.replace("SECTION=RECT\n0.1, 0.1", "SECTION=CIRC\n0.05").replace("B31", "B32") \
@@ -18306,7 +18307,7 @@ def test_buckle_load_case_two_cards_are_no_bcs():
     deck = (circ + "*STEP\n*BUCKLE\n2\n*BOUNDARY, LOAD CASE=1\n1, 1, 6\n"
             "*BOUNDARY, LOAD CASE=2\n1, 1, 6\n5, 4, 4\n*CLOAD\n5, 3, -1.\n*END STEP\n")
     body, conv, _ = convert_str(deck)
-    assert conv._knots == {} and "ABQ2CCX_KNOT" not in body, body
+    assert conv.summary().knot_beams == {} and "ABQ2CCX_KNOT" not in body, body
     # nor do the step-insensitive unions (_boundary_dofs, _bc_dofs_by_node, ...): a B21 column
     # whose LOAD CASE=2 card alone holds the foot's twist gets the planar constraint's hold
     # there (ccx buckled the free twist: factors 0.96, 1.04; validate: lc2_planar)
@@ -18615,7 +18616,7 @@ def test_coupled_inertia_masses_scaled_away():
                                                 "EALL, GRAV, 9810., 0., 0., -1.\n"
                                                 "PM, GRAV, 9810., 0., 0., -1.\n"
                                                 "EALL, CENTRIF, 100., 0., 0., 0., 0., 0., 1.\n*END STEP\n")
-    assert conv._mass_scale == 1e30
+    assert conv.summary().mass_scale == 1e30
     assert _card(body, "*DENSITY") == ["7.8e-39, 20.", "7.7e-39, 520."]
     assert _card(body, "*SPECIFIC HEAT") == ["4.6e+38, 20.", "5.2e+38, 520."]
     assert _card(body, "*MASS, ELSET=PM") == ["2e-33"]
@@ -18644,7 +18645,7 @@ def test_coupled_inertia_only_in_transient_coupled_steps():
                         "*COUPLED TEMPERATURE-DISPLACEMENT")):
         body, conv, rep = convert_str(deck + f"*STEP\n{proc}\n0.1, 1.\n*DLOAD\nEALL, GRAV, 9810., 0., "
                                              f"0., -1.\n*END STEP\n")
-        assert conv._mass_scale is None, proc
+        assert conv.summary().mass_scale is None, proc
         assert "EALL, GRAV, 9810., 0., 0., -1.\n" in body and "e+30" not in body, proc
         assert "inertia" not in rep.text() and "jumps at the start" not in rep.text(), proc
 
@@ -18655,7 +18656,7 @@ def test_coupled_inertia_kept_where_a_step_needs_the_mass():
     # when a value cannot be read
     for other in ("*STEP\n*FREQUENCY\n5\n*END STEP\n", "*STEP\n*DYNAMIC\n0.1, 1.\n*END STEP\n"):
         body, conv, rep = convert_str(COUPLED_HEX + COUPLED_STEP + other)
-        assert conv._mass_scale is None
+        assert conv.summary().mass_scale is None
         assert _card(body, "*DENSITY") == ["7.8e-9, 20.", "7.7e-9, 520."]
         assert "(step 1): Abaqus/Standard neglects inertia" in rep.text()
         assert "need them (ccx has one density per material for all steps)" in rep.text()
@@ -18665,7 +18666,7 @@ def test_coupled_inertia_kept_where_a_step_needs_the_mass():
                            ("*DENSITY\n7.8e-9, 20.\n7.7e-9, 520.", "*DENSITY, DEPENDENCIES=1\n7.8e-9, 20., F1",
                             "*DENSITY value 'F1'")):
         body, conv, rep = convert_str(COUPLED_HEX.replace(old, new) + COUPLED_STEP)
-        assert conv._mass_scale is None and "e+30" not in body
+        assert conv.summary().mass_scale is None and "e+30" not in body
         assert f"not scaled away because the converter cannot read {what}" in rep.text(), what
 
 
@@ -18688,7 +18689,7 @@ def test_coupled_inertia_load_jump_warned():
                                 ("*STEP", "*BOUNDARY\nTOP, 11, 11, 100.\n*DFLUX\nEALL, BF, 1.\n", False)):
         body, conv, rep = convert_str(COUPLED_HEX + f"{step}\n*COUPLED TEMPERATURE-DISPLACEMENT\n"
                                                     f"0.1, 1.\n{loads}*END STEP\n")
-        assert conv._mass_scale == 1e30, (step, loads)
+        assert conv.summary().mass_scale == 1e30, (step, loads)
         assert ("(step 1): a mechanical load without AMPLITUDE" in rep.text() and
                 "jumps at the start of the step" in rep.text()) == warned, (step, loads)
     # only the steps where it jumps are named
@@ -18717,7 +18718,7 @@ def test_coupled_inertia_load_jump_warned():
     for again, warned in (("BOT, 1, 2\n", False), ("BOT, 1, 1\n", True)):
         body, conv, rep = convert_str(plane + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                               f"*BOUNDARY, OP=NEW\n{again}*END STEP\n")
-        assert conv._mass_scale == 1e30, again
+        assert conv.summary().mass_scale == 1e30, again
         assert ("(step 1): a mechanical load without AMPLITUDE" in rep.text()) == warned, again
     # ... and a point mass leaves the model 2-D: DOF 3 of its node bears nothing either
     body, conv, rep = convert_str(plane.replace("*NSET, NSET=BOT", "*ELEMENT, TYPE=MASS, ELSET=PM\n9, 4\n"
@@ -18725,7 +18726,7 @@ def test_coupled_inertia_load_jump_warned():
                                   "*MASS, ELSET=PM\n1.\n*BOUNDARY\n4, 3, 3\n*STEP\n"
                                   "*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n*BOUNDARY, OP=NEW\n"
                                   "BOT, 1, 3\n*END STEP\n")
-    assert conv._mass_scale == 1e30 and "a mechanical load without AMPLITUDE" not in rep.text()
+    assert conv.summary().mass_scale == 1e30 and "a mechanical load without AMPLITUDE" not in rep.text()
 
 
 def test_coupled_inertia_release_after_a_perturbation_step():
@@ -18738,7 +18739,7 @@ def test_coupled_inertia_release_after_a_perturbation_step():
                                ("TOP, 3, 3\n", ", OP=NEW\nBOT, 1, 3", True)):
         body, conv, rep = convert_str(COUPLED_HEX + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                       f"*BOUNDARY\n{held}*END STEP\n" + pert.format(card) + last)
-        assert conv._mass_scale == 1e30, held
+        assert conv.summary().mass_scale == 1e30, held
         assert ("(step 3): a mechanical load without AMPLITUDE" in rep.text()) == warned, held
 
 
@@ -18748,7 +18749,7 @@ def test_coupled_inertia_dependencies_rows():
     deck = COUPLED_HEX.replace("*DENSITY\n7.8e-9, 20.\n7.7e-9, 520.\n",
                                "*DENSITY, DEPENDENCIES=1\n7.8e-9, 20., 0.\n7.0e-9, 20., 1.\n")
     body, conv, _ = convert_str(deck + COUPLED_STEP)
-    assert conv._mass_scale == 1e30 and _card(body, "*DENSITY") == ["7.8e-39, 20."]
+    assert conv.summary().mass_scale == 1e30 and _card(body, "*DENSITY") == ["7.8e-39, 20."]
 
 
 def test_coupled_inertia_example():
@@ -18770,22 +18771,22 @@ def test_coupled_inertia_scales_the_converter_made_masses():
             "*BEAM GENERAL SECTION, ELSET=EB, SECTION=RECT, DENSITY=7.8e-9\n0.1, 0.1\n0., 1., 0.\n"
             "210000., 80769.\n")
     body, conv, rep = convert_str(COUPLED_HEX + beam + COUPLED_STEP)
-    assert conv._mass_scale == 1e30
+    assert conv.summary().mass_scale == 1e30
     assert _card_at(body.split("*MATERIAL, NAME=ABQ2CCX_RECT_MATERIAL")[1], "*DENSITY") == ["7.8e-39"]
     stars = ("*NODE\n100, 0.5, 0.5, 2.\n*ELEMENT, TYPE=MASS, ELSET=EM\n30, 100\n"
              "*ELEMENT, TYPE=ROTARYI, ELSET=ER\n31, 100\n*NSET, NSET=RP\n100\n"
              "*RIGID BODY, REF NODE=RP, TIE NSET=TOP\n*MASS, ELSET=EM\n0.01\n*ROTARY INERTIA, ELSET=ER\n1., 2., 3.\n")
     body, conv, _ = convert_str(COUPLED_HEX + stars + COUPLED_STEP)
     star = [float(m) for m in re.findall(r"\*MASS, ELSET=ABQ2CCX_STAR\d+\n(\S+)\n", body)]
-    assert conv._mass_scale == 1e30 and len(star) == 5
+    assert conv.summary().mass_scale == 1e30 and len(star) == 5
     assert max(abs(m) for m in star) < 1e-32 and abs(sum(star)) < 1e-42 and min(star) == -5e-33
     # a section density alone makes the deck's mass; one that does not read stops the scaling
     light = COUPLED_HEX.replace("*DENSITY\n7.8e-9, 20.\n7.7e-9, 520.\n", "*DENSITY\n0.\n").replace(
         "*MASS, ELSET=PM\n0.002\n", "*MASS, ELSET=PM\n0.\n")
-    assert convert_str(light + COUPLED_STEP)[1]._mass_scale is None
-    assert convert_str(light + beam + COUPLED_STEP)[1]._mass_scale == 1e30
+    assert convert_str(light + COUPLED_STEP)[1].summary().mass_scale is None
+    assert convert_str(light + beam + COUPLED_STEP)[1].summary().mass_scale == 1e30
     _, conv, rep = convert_str(COUPLED_HEX + beam.replace("DENSITY=7.8e-9", "DENSITY=RHO") + COUPLED_STEP)
-    assert conv._mass_scale is None and "cannot read *BEAM GENERAL SECTION, DENSITY=RHO" in rep.text()
+    assert conv.summary().mass_scale is None and "cannot read *BEAM GENERAL SECTION, DENSITY=RHO" in rep.text()
 
 EXPLICIT_HEX = HEX + """*ELEMENT, TYPE=MASS, ELSET=PM
 9, 8
@@ -18820,7 +18821,7 @@ def test_explicit_mass_scaling_factor_scales_the_masses():
     # scaling"): the densities and *MASS values go out f times larger, the specific heats and
     # GRAV magnitudes f times smaller; the card is commented out, the deck's physics kept
     body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps("*FIXED MASS SCALING, FACTOR=100.\n"))
-    assert conv._mass_scale == 0.01 and not conv.reduced_physics
+    assert conv.summary().mass_scale == 0.01 and not conv.reduced_physics
     assert _card(body, "*DENSITY") == ["7.8e-07, 20.", "7.7e-07, 520."]
     assert _card(body, "*SPECIFIC HEAT") == ["4600000"] and _card(body, "*MASS, ELSET=PM") == ["0.2"]
     st = _step(body, 1)
@@ -18869,7 +18870,7 @@ def test_explicit_mass_scaling_over_steps():
     for steps, ok in (((fms, ""), True), ((fms, fms), True), ((fms, "*FIXED MASS SCALING\n"), False),
                       (("", fms), False), ((fms, "*FIXED MASS SCALING, FACTOR=10.\n"), False)):
         body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps(*steps))
-        assert (conv._mass_scale == 0.01) == ok, steps
+        assert (conv.summary().mass_scale == 0.01) == ok, steps
         assert ("7.8e-07, 20." in body) == ok and ("98.1" in body) == ok, steps
         assert ("the factor changes between steps" in rep.text()) != ok, steps
         assert not conv.reduced_physics
@@ -18877,9 +18878,9 @@ def test_explicit_mass_scaling_over_steps():
         .replace("10 in step 2", "1 in step 2")
     # outside an explicit step the card is not Abaqus/Explicit's: dropped with the reason
     body, conv, rep = convert_str(EXPLICIT_HEX + fms + _explicit_steps(""))
-    assert conv._mass_scale is None and "outside a step" in rep.text()
+    assert conv.summary().mass_scale is None and "outside a step" in rep.text()
     body, conv, rep = convert_str(EXPLICIT_HEX + f"*STEP\n*DYNAMIC\n0.001, 0.01\n{fms}*END STEP\n")
-    assert conv._mass_scale is None and "which is no *DYNAMIC, EXPLICIT step" in rep.text()
+    assert conv.summary().mass_scale is None and "which is no *DYNAMIC, EXPLICIT step" in rep.text()
     assert "so ccx runs the true mass" in rep.text()
 
 
@@ -18889,19 +18890,19 @@ def test_explicit_mass_scaling_element_set():
     # (test_explicit_mass_scaling_part_of_the_model)
     sets = "*ELSET, ELSET=ALL\n1, 9\n*ELSET, ELSET=SOME\n1\n"
     body, conv, rep = convert_str(EXPLICIT_HEX + sets + _explicit_steps("*FIXED MASS SCALING, FACTOR=4., ELSET=ALL\n"))
-    assert conv._mass_scale == 0.25 and _card(body, "*MASS, ELSET=PM") == ["0.008"]
+    assert conv.summary().mass_scale == 0.25 and _card(body, "*MASS, ELSET=PM") == ["0.008"]
     body, conv, rep = convert_str(EXPLICIT_HEX + sets + _explicit_steps("*FIXED MASS SCALING, FACTOR=4., ELSET=SOME\n"))
-    assert conv._mass_scale is None and _card(body, "*MASS, ELSET=PM") == ["0.002"]
+    assert conv.summary().mass_scale is None and _card(body, "*MASS, ELSET=PM") == ["0.002"]
     assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M_MASS_SCALED" in body
     # a *VARIABLE MASS SCALING on part of the model keeps only its own DT from converting
     body, conv, rep = convert_str(EXPLICIT_HEX + sets + _explicit_steps(
         "*FIXED MASS SCALING, FACTOR=4.\n*VARIABLE MASS SCALING, DT=1e-4, FREQUENCY=1, ELSET=SOME\n"),
         approximate=True)
-    assert conv._mass_scale == 0.25 and not conv._sms_target
+    assert conv.summary().mass_scale == 0.25 and not conv._sms_target
     assert "*VARIABLE MASS SCALING: explicit mass scaling (artificial mass) not converted: ELSET=SOME" in rep.text()
     for bad, why in (("FACTOR=<F>", "FACTOR=<F> does not read as a number"), ("FACTOR=0.", "FACTOR=0. is not positive")):
         _, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps(f"*FIXED MASS SCALING, {bad}\n"))
-        assert conv._mass_scale is None and why in rep.text(), bad
+        assert conv.summary().mass_scale is None and why in rep.text(), bad
 
 
 def test_explicit_mass_scaling_part_of_the_model():
@@ -18915,7 +18916,7 @@ def test_explicit_mass_scaling_part_of_the_model():
              "*FIXED MASS SCALING, FACTOR=4., ELSET=SOME\n*DLOAD\nALL, GRAV, 9810., 0., 0., -1.\n"
              "PM, GRAV, 9810., 0., 0., -1.\n*END STEP\n")
     body, conv, rep = convert_str(EXPLICIT_HEX + sets + steps)
-    assert conv._mass_scale is None and not conv.reduced_physics
+    assert conv.summary().mass_scale is None and not conv.reduced_physics
     assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M_MASS_SCALED" in body
     copy = body.split("*MATERIAL, NAME=M_MASS_SCALED\n")[1]
     assert _card_at(copy, "*DENSITY") == ["3.12e-08, 20.", "3.08e-08, 520."]
@@ -19002,7 +19003,7 @@ def test_explicit_mass_scaling_target_increment():
     # (3rd field), [APPROX]; TYPE=UNIFORM / SET EQUAL DT with DT and DIRECT USER CONTROL not
     dt = "*FIXED MASS SCALING, DT=1e-4\n"
     body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps(dt))
-    assert conv._mass_scale is None and not conv._sms_target and "*DYNAMIC, EXPLICIT\n, 0.01\n" in body
+    assert conv.summary().mass_scale is None and not conv._sms_target and "*DYNAMIC, EXPLICIT\n, 0.01\n" in body
     assert "(--approximate: ccx's selective mass scaling); commented out, so ccx runs the true mass" in rep.text()
     body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps(dt, ""), approximate=True)
     assert conv._sms_target == {1: 1e-4, 2: 1e-4}
@@ -19014,9 +19015,9 @@ def test_explicit_mass_scaling_target_increment():
     var = "*VARIABLE MASS SCALING, DT=2e-4, TYPE=BELOW MIN, FREQUENCY=10\n"
     body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps(
         "*FIXED MASS SCALING, FACTOR=100.\n" + var, "*VARIABLE MASS SCALING\n"), approximate=True)
-    assert conv._mass_scale == 0.01 and conv._sms_target == {1: 2e-4, 2: 2e-4}
+    assert conv.summary().mass_scale == 0.01 and conv._sms_target == {1: 2e-4, 2: 2e-4}
     body, conv, rep = convert_str(EXPLICIT_HEX + _explicit_steps("*FIXED MASS SCALING, FACTOR=100.\n" + var))
-    assert conv._mass_scale == 0.01 and not conv._sms_target
+    assert conv.summary().mass_scale == 0.01 and not conv._sms_target
     assert "*VARIABLE MASS SCALING: explicit mass scaling (artificial mass) not converted" in rep.text()
     assert "so ccx runs the masses scaled by FACTOR=100." in rep.text()
     for card, why in (("*FIXED MASS SCALING, DT=1e-4, TYPE=UNIFORM\n", "TYPE=UNIFORM scales every element"),
@@ -19084,7 +19085,7 @@ def test_explicit_coupled_step_approximate():
     s = conv.steps.steps[0]
     assert (s.proc, s.explicit, s.abaqus_explicit, s.nlgeom) == ("COUPLED TEMPERATURE-DISPLACEMENT", False, True, True)
     assert s.defaults["DISPLACEMENT"] == "FIXED" and conv._explicit_deck and not conv.steps.explicit
-    assert conv.steps.inertia == {"DYNAMIC TEMPERATURE-DISPLACEMENT"} and conv._mass_scale is None
+    assert conv.steps.inertia == {"DYNAMIC TEMPERATURE-DISPLACEMENT"} and conv.summary().mass_scale is None
     warn = next(m for k, m in rep.entries if m.startswith("[APPROX] *DYNAMIC TEMPERATURE-DISPLACEMENT"))
     assert "Lost: explicit time integration" in warn and "ELEMENT BY ELEMENT dropped" in warn
     assert "heat of plastic work" in warn
@@ -19277,7 +19278,7 @@ def test_plane_and_axisymmetric_rigid_segments():
     pts = _face_points(g, 5, "S5")
     assert sorted({round(p[2], 9) for p in pts}) == [-2.0, 2.0] and all(abs(p[1] - 1) < 1e-12 for p in pts)
     assert abs(_outward(g, 5, "S5")[1] + 1.0) < 1e-12               # SPOS of 11 -> 12 is -y
-    rot = conv._rb_rot[9]
+    rot = conv.summary().rotation_nodes[9]
     holds = f"*BOUNDARY\n9, 3, 3\n{rot}, 1, 2\n"
     assert body.count(holds) == 2                                  # model data + after OP=NEW
     # REFNODE= (no blank) is the same parameter: the same deck (it lost the holds)
@@ -20002,11 +20003,17 @@ def test_ccx_runner_stops_at_its_output_and_time_limits_with_bounded_memory():
         assert r.stopped == "output" and len(r.stdout) < 2 << 20 and r.stdout.endswith("x\n"), \
             (r.stopped, len(r.stdout), r.stdout[-50:])
         # the time limit: ccx and the process it started are killed (cmd.exe's child on Windows,
-        # the shell's here), and the run says "timeout"
+        # the shell's here), and the run says "timeout".  The fake ccx says it started by writing
+        # its pid; on a loaded machine that takes longer than 1 s, and the run is made again with
+        # a longer limit (it failed there, opening a pid file nobody had written yet)
         pid = os.path.join(d, "pid")
-        ccx = _fake_ccx(d, _CCX_START, f"import os, time\nopen({pid!r}, 'w').write(str(os.getpid()))\n"
-                                       f"time.sleep(120)", child=True)
-        r = A.run_ccx_job([ccx, "job"], d, None, log, 1)
+        ccx = _fake_ccx(d, _CCX_START, f"import os, time\nwith open({pid + '.new'!r}, 'w') as fh:\n"
+                                       f"    fh.write(str(os.getpid()))\n"
+                                       f"os.replace({pid + '.new'!r}, {pid!r})\ntime.sleep(120)", child=True)
+        for limit in (1, 4, 16):
+            r = A.run_ccx_job([ccx, "job"], d, None, log, limit)
+            if os.path.exists(pid):
+                break
         assert (r.stopped, r.timed_out, r.status()) == ("time", True, "timeout") and \
             r.seconds < 30, (r.stopped, r.timed_out, r.status(), r.seconds)
         assert r.stdout == _CCX_START.decode() and not r.log_cut, (r.stdout, r.stderr, r.log_cut)
@@ -23923,21 +23930,21 @@ def test_tie_of_shells_with_a_section_offset_knots_their_nodes():
         body, conv, rep = convert_str(_skin(face=", SNEG", off=off))
         assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3", "6", "5"], off
         assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"]
-        assert sorted(conv._knots) == [2, 3, 5, 6] and conv._offset_knots == {2, 3, 5, 6}
+        assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and conv._offset_knots == {2, 3, 5, 6}
         assert "ELSET=ABQ2CCX_KNOT" in body and "nodes of shells with a section OFFSET knotted" in rep.text()
         assert not conv.reduced_physics
     # a TIED contact pair too; the master's own node stays out (merged: _plan_offset_solid_knots)
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", tie="*Surface Interaction, name=SI\n*Contact Pair, "
                                                                 "interaction=SI, tied\nSKIN, TOP\n"))
     assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.025") == ["SKIN_NODES, TOP"]
-    assert sorted(conv._knots) == [2, 3, 5, 6] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and not conv.reduced_physics
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", n2="15"))
     assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
-    assert sorted(conv._knots) == [3, 5, 6, 15] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [3, 5, 6, 15] and not conv.reduced_physics
     # no knot beams in an explicit deck (they stop its solver): the deck's surface, warned
     body, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SNEG", step=S4_SKIN_STEP.replace(
         "*Static", "*Dynamic, Explicit\n, 1e-4")))
-    assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv._knots
+    assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv.summary().knot_beams
     assert conv.reduced_physics == ["*TIE on conventional shells: a shell section OFFSET at the master "
                                     "(Abaqus ties the reference surface, ccx's node its midsurface; the "
                                     "knot beams that would make it the reference point stop ccx's "
@@ -27055,7 +27062,7 @@ def test_embedded_element_on_transformed_nodes_ties_global_translations():
                                    "*STEP")
     body, conv, rep = convert_str(deck)
     rows = _emb_rows(body)
-    twin = conv._twins[2]                                       # u_twin = u_2: node 2's DOFs eliminated
+    twin = conv.summary().twin_nodes[2]                                       # u_twin = u_2: node 2's DOFs eliminated
     assert sorted(rows) == [(2, 1), (2, 2), (2, 3), (101, 1), (101, 2), (101, 3), (102, 1), (102, 2), (102, 3)]
     assert twin in rows[(101, 1)] and 2 not in rows[(101, 1)]      # host node 2 through its twin
     # node 102 has node 2's axes: its rows along them take node 2's local DOFs as they are
@@ -27944,7 +27951,7 @@ def test_knot_drilling_rotation_held_on_shell_nodes():
                 f"*End Step\n*Step\n{last}\n*Cload\n3, 3, 1.\n{extra}*End Step\n")
     hold = "held (no stiffness acts on it)\n"
     body, conv, rep = convert_str(strip())
-    assert 3 in conv._knots and hold + "*BOUNDARY\n3, 6, 6\n*STEP" in body
+    assert 3 in conv.summary().knot_beams and hold + "*BOUNDARY\n3, 6, 6\n*STEP" in body
     assert "rotation about the shell normal held (by a *BOUNDARY)" in rep.text()
     # given again after a *BOUNDARY, OP=NEW ccx acts on (it removes the model data's BCs too;
     # this one releases node 10's clamp)
@@ -28157,7 +28164,7 @@ def test_knot_drilling_held_where_op_new_releases_a_clamp():
                 "*Step, nlgeom\n*Static\n0.1, 1.\n*Boundary, op=NEW\n1, 1, 6\n10, 1, 6\n*Cload\n"
                 "9, 3, 0.05\n18, 3, 0.05\n*End Step\n")
     body, conv, rep = convert_str(strip())
-    assert {9, 18} <= set(conv._knots) and "held (no stiffness acts on it)" not in body
+    assert {9, 18} <= set(conv.summary().knot_beams) and "held (no stiffness acts on it)" not in body
     assert ("*BOUNDARY, OP=NEW\n1, 1, 6\n10, 1, 6\n** abq2ccx: the knots' drilling rotations held again\n"
             "*BOUNDARY\n9, 6, 6\n18, 6, 6\n") in _step(body, 2)
     assert "rotation about the shell normal held (by a *BOUNDARY) where no BC holds it" in rep.text()
@@ -28174,7 +28181,7 @@ def test_knot_drilling_held_where_op_new_releases_a_clamp():
         "*Step, nlgeom", "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 6\n10, 1, 6\n9, 6, 6\n18, 6, 6\n"
         "*End Step\n*Step, nlgeom")
     body, conv, rep = convert_str(s)
-    assert {9, 18} <= set(conv._knots) and "drilling rotations held" not in body
+    assert {9, 18} <= set(conv.summary().knot_beams) and "drilling rotations held" not in body
     assert "held about different axes from step to step" in rep.text()
     assert "knot drilling rotations without stiffness (rotational BCs in some steps only)" in conv.reduced_physics
 
@@ -28189,13 +28196,13 @@ def test_modal_dynamic_deck_with_mpcs_on_knots_warned():
             "*Step\n*Frequency\n3\n*End Step\n*Step\n*{proc}\n*Cload\n100, 3, 1.\n*End Step\n")
     for dofs in ("", "1, 3\n"):
         _, conv, rep = convert_str(deck.format(dofs=dofs, proc="Modal Dynamic\n1e-4, 0.01"))
-        assert {5, 6} <= set(conv._knots) and why in rep.text() and not other_reduced(conv), dofs
+        assert {5, 6} <= set(conv.summary().knot_beams) and why in rep.text() and not other_reduced(conv), dofs
     _, conv, rep = convert_str(deck.format(dofs="", proc="Steady State Dynamics\n1., 10., 3"))
-    assert {5, 6} <= set(conv._knots) and why not in rep.text()
+    assert {5, 6} <= set(conv.summary().knot_beams) and why not in rep.text()
     # knots the modal step's force makes, held by SPCs only: none
     _, conv, rep = convert_str(S4 + "*Density\n1e-3\n*Boundary\n1, 1, 6\n4, 1, 6\n*Step\n*Frequency\n3\n"
                                "*End Step\n*Step\n*Modal Dynamic\n1e-4, 0.01\n*Cload\n5, 3, 1.\n*End Step\n")
-    assert 5 in conv._knots and why not in rep.text()
+    assert 5 in conv.summary().knot_beams and why not in rep.text()
 
 
 CREEP_SHELL_FLAG = ("creeping *SHELL SECTION (ccx 2.23 integrates it through the thickness at its "
@@ -29291,6 +29298,354 @@ def test_equation_on_sets_whose_names_look_numeric():
     body, _, rep = convert_str(deck)
     assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
     assert "set-name terms resolved to node numbers" in rep.text()
+
+
+def test_converter_summary_gives_plain_copies():
+    # what a conversion planned, read without the converter's private attributes
+    empty = A.Converter(A.Report(), A.Options()).summary()
+    assert not any(empty), empty
+    deck = S4 + "*MPC\nBEAM, 5, 2\nBEAM, 6, 2\n"
+    _, conv, _ = convert_str(deck)
+    got = conv.summary()
+    rot = got.made_rotation_nodes[2]            # (2's rotations drive it: not in rotation_nodes)
+    assert got.rotation_nodes == {} and set(got.knot_beams) == {2, 5, 6}
+    assert got.added_nodes == tuple(sorted([rot, *got.knot_beams.values()])), got.added_nodes
+    assert len(got.added_elements) == len(got.knot_beams) and not set(got.added_elements) & {1, 2}
+    assert got.reduced_physics == conv.reduced_physics == [] and got.mass_scale is None
+    got.knot_beams.clear()                      # a copy: the converter keeps its own
+    got.reduced_physics.append("x")
+    assert set(conv.summary().knot_beams) == {2, 5, 6} and conv.summary().reduced_physics == []
+    # a rigid body's rotation node, and a midside node of an upgraded beam
+    _, conv, _ = convert_str(S4 + "*Rigid Body, ref node=100, tie nset=R\n")
+    got = conv.summary()
+    assert list(got.rotation_nodes) == [100] and got.rotation_nodes == got.made_rotation_nodes
+    assert got.rotation_nodes[100] in got.added_nodes
+    _, conv, _ = convert(os.path.join(EXAMPLES, "beam_circ_cantilever.inp"))
+    got = conv.summary()
+    assert got.midside_nodes and all(mid in got.added_nodes for _, _, mid in got.midside_nodes.values())
+
+
+# test_every_table_keyword: a card for the keywords whose meaning needs parameters or its own
+# data (the others get "*NAME" and a data line of numbers), and where each goes
+_TABLE_DECK = ("*Node\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n"
+               "9,0.5,0.5,2\n*Element, type=C3D8, elset=EALL\n1,1,2,3,4,5,6,7,8\n*Nset, nset=BOT\n1,2,3,4\n"
+               "*Nset, nset=TOP\n5,6,7,8\n*Surface, name=S1\nEALL, S2\n*Surface, name=S2\nEALL, S1\n"
+               "{model}*Material, name=M\n*Elastic\n210000., 0.3\n*Density\n7.8e-9\n{material}"
+               "*Solid Section, elset=EALL, material=M\n*Boundary\nBOT, 1, 3\n*Step\n{proc}{history}*End Step\n")
+_TABLE_HISTORY = ("BOUNDARY CLOAD DLOAD DSLOAD CFLUX DFLUX DSFLUX FILM RADIATE SFILM SRADIATE TEMPERATURE "
+                  "MASS_FLOW MODEL_CHANGE MODAL_DAMPING CONTROLS RESTART CONNECTOR_LOAD CONNECTOR_MOTION "
+                  "INERTIA_RELIEF CHANGE_CONTACT_TYPE CHANGE_FRICTION CHANGE_MATERIAL CHANGE_PLASTIC "
+                  "CHANGE_SOLID_SECTION CHANGE_SURFACE_BEHAVIOR BASE_MOTION LOAD_CASE SECTION_PRINT "
+                  "SECTION_FILE FACE_PRINT FIXED_MASS_SCALING VARIABLE_MASS_SCALING MATRIX_OUTPUT "
+                  "BULK_VISCOSITY SOLUTION_TECHNIQUE SOLVER_CONTROLS CONTACT_CONTROLS STEP_CYCLING "
+                  "INTEGRATED_OUTPUT FIELD IMPERFECTION")
+_TABLE_CARDS = {
+    "GASKET SECTION": "*Gasket Section, elset=EALL, behavior=GB\n, ,\n",
+    "COHESIVE SECTION": "*Cohesive Section, elset=EALL, material=M, response=TRACTION SEPARATION\n\n",
+    "MOHR COULOMB": "*Mohr Coulomb\n30., 0.\n",
+    "MOHR COULOMB HARDENING": "*Mohr Coulomb Hardening\n10., 0.\n",
+    "CONNECTOR LOAD": "*Connector Load\nCE, 1, 5.\n",
+    "CONNECTOR MOTION": "*Connector Motion\nCE, 1, 0.1\n",
+    **{k: "*Beam General Section, elset=EALL, section=GENERAL\n1., 1., 0., 1., 1.\n0., 0., -1.\n"
+          f"210000., 80000.\n*{k}\n0.5, 0.5\n"
+       for k in ("CENTROID", "SHEAR CENTER", "SECTION POINTS", "TRANSVERSE SHEAR STIFFNESS")},
+    "MATERIAL": "*Material, name=M2\n",
+    "ELEMENT": "*Element, type=C3D8, elset=E2\n2,1,2,3,4,5,6,7,8\n",
+    "NODE": "*Node\n10, 2., 0., 0.\n",
+    "NSET": "*Nset, nset=N2\n1, 2\n",
+    "ELSET": "*Elset, elset=E2\n1\n",
+    "STEP": "*Step\n*Static\n*End Step\n",
+    "END STEP": "*End Step\n*Step\n*Static\n",
+    "INCLUDE": "*Include, input=no_such_file.inp\n",
+    "SURFACE": "*Surface, name=S3, type=NODE\nTOP\n",
+    "TIE": "*Tie, name=T\nS1, S2\n",
+    "CONTACT PAIR": "*Surface Interaction, name=I\n*Contact Pair, interaction=I\nS1, S2\n",
+    "SURFACE INTERACTION": "*Surface Interaction, name=I\n",
+    "SURFACE BEHAVIOR": "*Surface Interaction, name=I\n*Surface Behavior, pressure-overclosure=HARD\n",
+    "FRICTION": "*Surface Interaction, name=I\n*Friction\n0.1\n",
+    "GAP CONDUCTANCE": "*Surface Interaction, name=I\n*Gap Conductance\n1., 0.\n0., 1.\n",
+    "CONNECTOR SECTION": "*Element, type=CONN3D2, elset=CE\n2,5,9\n*Connector Section, elset=CE\nCartesian,\n",
+    "JOINT": "*Joint, elset=EALL\n",
+    "CONNECTOR BEHAVIOR": "*Connector Behavior, name=CB\n",
+    "CONNECTOR ELASTICITY": "*Connector Behavior, name=CB\n*Connector Elasticity, component=1\n100.\n",
+    "CONNECTOR DAMPING": "*Connector Behavior, name=CB\n*Connector Damping, component=1\n1.\n",
+    "DISTRIBUTION": "*Distribution Table, name=DT\nLENGTH\n*Distribution, name=D, location=ELEMENT, table=DT\n"
+                    ", 1.\n1, 1.\n",
+    "DISTRIBUTION TABLE": "*Distribution Table, name=DT\nLENGTH\n",
+    "ORIENTATION": "*Orientation, name=O\n1., 0., 0., 0., 1., 0.\n",
+    "TRANSFORM": "*Transform, nset=TOP\n1., 0., 0., 0., 1., 0.\n",
+    "AMPLITUDE": "*Amplitude, name=AM\n0., 0., 1., 1.\n",
+    "SHELL SECTION": "*Shell Section, elset=EALL, material=M\n0.1\n",
+    "SHELL GENERAL SECTION": "*Shell General Section, elset=EALL, material=M\n0.1\n",
+    "MEMBRANE SECTION": "*Membrane Section, elset=EALL, material=M\n0.1\n",
+    "BEAM SECTION": "*Beam Section, elset=EALL, material=M, section=RECT\n1., 1.\n0., 0., -1.\n",
+    "BEAM GENERAL SECTION": "*Beam General Section, elset=EALL, section=GENERAL\n1., 1., 0., 1., 1.\n"
+                            "0., 0., -1.\n210000., 80000.\n",
+    "RIGID BODY": "*Rigid Body, ref node=9, tie nset=TOP\n",
+    "COUPLING": "*Coupling, constraint name=C, ref node=9, surface=S1\n*Kinematic\n",
+    "KINEMATIC": "*Coupling, constraint name=C, ref node=9, surface=S1\n*Kinematic\n1, 3\n",
+    "DISTRIBUTING": "*Coupling, constraint name=C, ref node=9, surface=S1\n*Distributing\n",
+    "DISTRIBUTING COUPLING": "*Distributing Coupling, elset=EALL\nTOP, 1.\n",
+    "KINEMATIC COUPLING": "*Kinematic Coupling, ref node=9\nTOP, 1, 3\n",
+    "MPC": "*MPC\nPIN, 9, 5\n",
+    "EQUATION": "*Equation\n2\n5, 1, 1., 6, 1, -1.\n",
+    "MASS": "*Element, type=MASS, elset=PM\n2,9\n*Mass, elset=PM\n1.\n",
+    "SPRING": "*Element, type=SPRINGA, elset=SP\n2,5,9\n*Spring, elset=SP\n\n100.\n",
+    "DASHPOT": "*Element, type=DASHPOTA, elset=DP\n2,5,9\n*Dashpot, elset=DP\n\n1.\n",
+    "GAP": "*Element, type=GAPUNI, elset=GP\n2,5,9\n*Gap, elset=GP\n0.1, 0., 0., 1.\n",
+    "INITIAL CONDITIONS": "*Initial Conditions, type=TEMPERATURE\nTOP, 20.\n",
+    "BOUNDARY": "*Boundary\nTOP, 1, 1\n", "CLOAD": "*Cload\nTOP, 3, -1.\n", "DLOAD": "*Dload\nEALL, P1, 1.\n",
+    "DSLOAD": "*Dsload\nS1, P, 1.\n", "CFLUX": "*Cflux\nTOP, 11, 1.\n", "DFLUX": "*Dflux\nEALL, S1, 1.\n",
+    "DSFLUX": "*Dsflux\nS1, S, 1.\n", "FILM": "*Film\nEALL, F1, 20., 1.\n", "SFILM": "*Sfilm\nS1, F, 20., 1.\n",
+    "FILM PROPERTY": "*Film Property, name=FP\n1., 0.\n2., 100.\n",
+    "RADIATE": "*Radiate\nEALL, R1, 20., 1.\n", "SRADIATE": "*Sradiate\nS1, R, 20., 1.\n",
+    "TEMPERATURE": "*Temperature\nTOP, 50.\n", "NODE FILE": "*Node File\nU\n",
+    "NODE OUTPUT": "*Output, field\n*Node Output\nU\n", "NODE PRINT": "*Node Print, nset=TOP\nU\n",
+    "EL FILE": "*El File\nS\n", "ELEMENT OUTPUT": "*Output, field\n*Element Output\nS\n",
+    "EL PRINT": "*El Print, elset=EALL\nS\n", "CONTACT FILE": "*Contact File\nCDIS\n",
+    "CONTACT OUTPUT": "*Output, field\n*Contact Output\nCSTRESS\n", "CONTACT PRINT": "*Contact Print\nCDIS\n",
+    "ENERGY OUTPUT": "*Output, history\n*Energy Output\nALLKE\n", "ENERGY PRINT": "*Energy Print\n",
+    "ENERGY FILE": "*Energy File\n", "OUTPUT": "*Output, field, variable=PRESELECT\n",
+    "INTEGRATED OUTPUT SECTION": "*Integrated Output Section, name=IS, surface=S1\n",
+    "INTEGRATED OUTPUT": "*Output, history\n*Integrated Output, section=IS\nSOF\n",
+    "SECTION PRINT": "*Section Print, name=SP, surface=S1\nSOF, SOM\n",
+    "RESTART": "*Restart, write\n", "MODEL CHANGE": "*Model Change, remove\nEALL\n",
+    "MODAL DAMPING": "*Modal Damping\n1, 2, 0.02\n", "SECTION CONTROLS": "*Section Controls, name=SC\n",
+    "PRE-TENSION SECTION": "*Pre-tension Section, surface=S1, node=9\n",
+    "SUBMODEL": "*Submodel, type=NODE, input=global.frd\nTOP\n",
+    "IMPERFECTION": "*Imperfection, file=other, step=1\n1, 0.1\n",
+    "EMBEDDED ELEMENT": "*Embedded Element, host elset=EALL\nEALL\n",
+    "CREEP": "*Creep, law=STRAIN\n1e-20, 3., 0.\n", "PLASTIC": "*Plastic\n200., 0.\n",
+    "HYPERELASTIC": "*Hyperelastic, neo hooke\n1., 0.001\n", "HYPERFOAM": "*Hyperfoam, n=1\n1., 2., 0.1\n",
+    "DAMPING": "*Damping, alpha=1.\n", "DEPVAR": "*Depvar\n1\n",
+    "USER MATERIAL": "*User Material, constants=1\n1.\n",
+    "DAMAGE INITIATION": "*Damage Initiation, criterion=DUCTILE\n0.1, 0., 0.\n",
+    "STATIC": "*Static\n1., 1.\n", "FREQUENCY": "*Frequency\n2\n", "BUCKLE": "*Buckle\n1\n",
+    "DYNAMIC": "*Dynamic\n0.1, 1.\n", "VISCO": "*Visco, cetol=1e-4\n0.1, 1.\n",
+    "HEAT TRANSFER": "*Heat Transfer, steady state\n1., 1.\n",
+    "COUPLED TEMPERATURE-DISPLACEMENT": "*Coupled Temperature-Displacement, steady state\n1., 1.\n",
+    "UNCOUPLED TEMPERATURE-DISPLACEMENT": "*Uncoupled Temperature-Displacement, steady state\n1., 1.\n",
+    "COMPLEX FREQUENCY": "*Complex Frequency\n2\n", "MODAL DYNAMIC": "*Modal Dynamic\n0.1, 1.\n",
+    "STEADY STATE DYNAMICS": "*Steady State Dynamics\n1., 100., 5\n",
+}
+# wrong messages the test found; each is the converter's, to be fixed there (task 188 listed them)
+_KNOWN_TABLE_FINDINGS = {
+    # "*GASKET SECTION has no ELSET/MATERIAL" though it has ELSET and BEHAVIOR; its elements
+    # get no section
+    "GASKET SECTION",
+    # a *DISTRIBUTION TABLE or *FILM PROPERTY that nothing uses is flagged as reduced physics
+    "DISTRIBUTION TABLE", "FILM PROPERTY",
+}
+
+
+def test_every_table_keyword_converts_and_says_what_it_drops():
+    # every key of the keyword tables through a small deck: no exception, and a card that is
+    # dropped (no CalculiX equivalent) is named in a warning; output requests and numerical
+    # controls in a note, without reduced physics
+    tables = (A.Converter._HANDLERS, A.CCX_KEYWORDS, A.SPECIAL_UNSUPPORTED, A.OUTPUT_ONLY_KEYWORDS,
+              A.NUMERICAL_KEYWORDS, A.MATERIAL_OPTION_CARDS, A.Converter._U1_OPTIONS)
+    keys = sorted(set().union(*map(set, tables)))
+    ccx = set(A.CCX_KEYWORDS) | set(A.Converter._HANDLERS)
+    history = {k.replace("_", " ") for k in _TABLE_HISTORY.split()} | set(A.OUTPUT_CARDS) \
+        | set(A.ENERGY_CARDS) | (set(A.OUTPUT_ONLY_KEYWORDS) - {"FILE FORMAT", "USER OUTPUT VARIABLES"})
+    base = _TABLE_DECK.format(model="", material="", proc="*Static\n", history="")
+    assert convert_str(base)[2].n_warnings == 0
+    bad = []
+    for kw in keys:
+        card = _TABLE_CARDS.get(kw) or f"*{kw.title()}\n1., 1.\n"
+        where = dict(model="", material="", proc="*Static\n", history="")
+        slot = ("proc" if kw in A.PROC_KW else "history" if kw in history else
+                "material" if kw in A.MATERIAL_OPTION_CARDS else "model")
+        where[slot] = card
+        for text in (_TABLE_DECK.format(**where),
+                     _TABLE_DECK.format(**dict(where, **{slot: f"*{kw.title()}\n"}))):
+            try:
+                body, conv, rep = convert_str(text)
+            except Exception as exc:  # noqa: BLE001
+                bad.append(f"*{kw}: {type(exc).__name__}: {exc}")
+                continue
+            if kw in ccx:
+                continue                            # (converted, or ccx's own card)
+            numeric = kw in A.OUTPUT_ONLY_KEYWORDS or kw in A.NUMERICAL_KEYWORDS
+            said = [lv for lv, m in rep.entries if f"*{kw}" in m]
+            live = any(ln.upper().split(",")[0].strip() == f"*{kw}" for ln in body.splitlines())
+            if live or ("NOTE" not in said if numeric else "WARNING" not in said):
+                bad.append(f"*{kw}: dropped card {'left in the deck' if live else 'not reported'} "
+                           f"({said})")
+            if numeric and conv.reduced_physics:
+                bad.append(f"*{kw}: {conv.reduced_physics}")
+    assert not bad, "\n".join(bad)
+    # the converter's own words on the cards of the known findings, to notice a fix
+    wrong = {}
+    for kw in sorted(_KNOWN_TABLE_FINDINGS):
+        where = dict(model=_TABLE_CARDS[kw], material="", proc="*Static\n", history="")
+        _, conv, rep = convert_str(_TABLE_DECK.format(**where))
+        wrong[kw] = conv.reduced_physics == [f"*{kw}"]
+    assert all(wrong.values()), f"fixed? take it off _KNOWN_TABLE_FINDINGS: {wrong}"
+    assert any("*GASKET SECTION has no ELSET/MATERIAL" in m for _, m in
+               convert_str(_TABLE_DECK.format(model=_TABLE_CARDS["GASKET SECTION"], material="",
+                                              proc="*Static\n", history=""))[2].entries)
+
+
+def _fake_checks(V, fn):
+    """Run ``fn`` with validate's registry holding only what it registers, and restore it."""
+    real = list(V.CHECKS), list(V.SKIPPED), list(V.OBSERVED), V.find_ccx, V.ccx_header
+    del V.CHECKS[:]
+    try:
+        fn()
+    finally:
+        V.CHECKS[:], V.SKIPPED[:], V.OBSERVED[:], V.find_ccx, V.ccx_header = real
+
+
+def test_validate_goes_on_after_a_check_that_raises():
+    # an exception in a check ended the whole run; all checks shared one folder
+    import contextlib
+    import io
+    import validate_with_ccx as V
+
+    def body():
+        folders = []
+
+        @V.check("t_raises", "raises")
+        def t_raises(ccx, env, tmp, shared):
+            folders.append(tmp)
+            shared["passed_on"] = 7
+            open(os.path.join(tmp, "same_name.inp"), "w").close()
+            return 1 // 0
+
+        @V.check("t_exits", "exits")
+        def t_exits(ccx, env, tmp, shared):
+            raise SystemExit("a check that exits")
+
+        @V.check("t_next", "runs after them", needs=("t_raises",))
+        def t_next(ccx, env, tmp, shared):
+            folders.append(tmp)
+            assert os.listdir(tmp) == [] and shared["passed_on"] == 7 and "review_run" in shared
+            print("PASS  t_next")
+            return 0
+        d = tempfile.mkdtemp()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                failures, took = V.run_checks(list(V.CHECKS), "ccx", {}, d, times=True)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        text = out.getvalue()
+        assert failures == 2 and [n for n, _ in took] == ["t_raises", "t_exits", "t_next"], text
+        assert "FAIL  t_raises: the check raised ZeroDivisionError" in text and "return 1 // 0" in text
+        assert "FAIL  t_exits: the check raised SystemExit: a check that exits" in text
+        assert "PASS  t_next\nTIME  t_next: " in text and folders[0] != folders[1], text
+    _fake_checks(V, body)
+
+
+def test_validate_jobs_print_the_checks_in_order():
+    # --jobs N: worker processes, the checks that need one another in one, the output (and
+    # what a child process writes) check by check in the registered order
+    import contextlib
+    import io
+    import multiprocessing
+    import time
+    import validate_with_ccx as V
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return                      # (the fake checks reach a worker by fork only)
+
+    def body():
+        @V.check("t_slow", "the first to start, the last to end")
+        def t_slow(ccx, env, tmp, shared):
+            time.sleep(0.4)
+            shared["slow"] = "from t_slow"
+            print("PASS  t_slow")
+            V.SKIPPED.append("t_slow")
+            return 0
+
+        @V.check("t_child", "a child process's output", bug="umat_dfgrd")
+        def t_child(ccx, env, tmp, shared):
+            print("before the child", flush=True)
+            subprocess.run([sys.executable, "-c", "print('from the child')"], check=True)
+            print("after the child")
+            print("to stderr", file=sys.stderr)
+            V.bug_seen("umat_dfgrd", True)
+            return 2
+
+        @V.check("t_needs", "needs the first", needs=("t_slow",))
+        def t_needs(ccx, env, tmp, shared):
+            print(f"PASS  t_needs: {shared['slow']}")
+            return 0
+
+        @V.check("t_dies", "ends its worker process")
+        def t_dies(ccx, env, tmp, shared):
+            os._exit(3)
+        checks = list(V.CHECKS)
+        assert [[c.name for c in g] for g in V.needs_groups(checks)] == \
+            [["t_slow", "t_needs"], ["t_child"], ["t_dies"]]
+        d = tempfile.mkdtemp()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                failures, took = V.run_checks(checks[:3], "ccx", {}, d, jobs=3,
+                                              context=multiprocessing.get_context("fork"))
+                died = V.run_checks(checks[3:], "ccx", {}, d, jobs=2,
+                                    context=multiprocessing.get_context("fork"))[0]
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        lines = out.getvalue().splitlines()
+        assert lines[:5] == ["PASS  t_slow", "before the child", "from the child", "after the child",
+                             "PASS  t_needs: from t_slow"], lines
+        assert (failures, [n for n, _ in took]) == (2, ["t_slow", "t_child", "t_needs"])
+        assert err.getvalue() == "to stderr\n" and V.SKIPPED[-1] == "t_slow"
+        assert V.OBSERVED[-1] == ("umat_dfgrd", True, "t_child")
+        assert died == 1 and "FAIL  t_dies: no result from its worker process" in lines[5], lines
+    _fake_checks(V, body)
+
+
+def test_validate_bugs_says_which_defects_this_ccx_still_has():
+    # --bugs runs the checks that measure a ccx defect and prints still there / gone for each,
+    # whatever the checks find; --only takes a group
+    import contextlib
+    import io
+    import validate_with_ccx as V
+    got = [c.name for c in V.select_checks(["--only", "review1"])]
+    assert got[0] == "review1" and len(got) > 5 and all(n.startswith("review1") for n in got)
+    assert [c.name for c in V.select_checks(["--only", "review1_damping"])] == ["review1_damping"]
+    marked = V.select_checks(["--bugs"])
+    assert marked and all(c.bugs or any(c.name in m.needs for m in marked) for c in marked)
+    assert {b for c in marked for b in c.bugs} == set(V.CCX_BUGS), "a defect no check measures"
+    for argv in (["--bugs", "--only", "review1_damping"], ["--jobs", "0"]):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                V.select_checks(argv)
+        except SystemExit as exc:
+            assert exc.code == 2, argv
+        else:
+            raise AssertionError(f"{argv} selected checks")
+
+    def body():
+        @V.check("t_both", "two measurements", bug=("s4_gradient", "explicit_beam"))
+        def t_both(ccx, env, tmp, shared):
+            V.bug_seen("s4_gradient", True)
+            V.bug_seen("s4_gradient", False)
+            V.bug_seen("explicit_beam", None)
+            return 1                                    # (a fixed ccx fails such a check)
+
+        @V.check("t_gone", "gone", bug="turned_expansion")
+        def t_gone(ccx, env, tmp, shared):
+            V.bug_seen("turned_expansion", False)
+            return 0
+        for bad in (lambda: V.bug_seen("no_such", True), lambda: V.check("t_x", "x", bug="no_such")(t_gone)):
+            try:
+                bad()
+            except ValueError:
+                continue
+            raise AssertionError("an unknown defect was taken")
+        V.find_ccx, V.ccx_header = (lambda: ("ccx", {})), (lambda ccx, env: ["Using ccx: fake"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert V.main(["--bugs"]) == 0
+        table = out.getvalue().split("Using ccx: fake\nccx defects the checks measure:\n")[1]
+        states = dict(re.split(r"\s{2,}", ln.strip())[:2] for ln in table.splitlines())
+        assert states == {"s4_gradient": "1 of 2 still there", "turned_expansion": "gone",
+                          "explicit_beam": "not measured"}, table
+    _fake_checks(V, body)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,14 @@
     python corpus/fetch.py               # the decks and the files they read
     python corpus/fetch.py --companions  # only the files the decks already here read
     python corpus/fetch.py --umat        # only the UMAT tier's sources (manifest.UMAT_SOURCES)
+    python corpus/fetch.py --verify      # check the decks here against the manifest (offline)
 
-Files land in ``corpus/files/`` (gitignored). Re-run any time; existing files are
-overwritten. Any other argument (``--help`` too) prints this usage and downloads nothing. Requires network access (uses urllib from the standard library).
+Files land in ``corpus/files/`` (gitignored), the bytes as fetched. Re-run any time; existing
+files are overwritten, and a deck whose bytes differ from the manifest's sha256 is named (its
+source changed, or the sha256 was taken of a re-encoded copy: docs/testing.md).  ``--verify``
+reads only what is here and fails where a deck is missing or differs.  Any other argument
+(``--help`` too) prints this usage and downloads nothing. Downloading needs network access
+(urllib from the standard library).
 
 A deck's companions, the files its cards read with ``INPUT=`` (``*INCLUDE`` and data cards
 such as ``*NODE`` or ``*DISTRIBUTION``, nested ones too), are fetched from next to it and
@@ -141,11 +146,37 @@ def umat_files(repo, src, dest):
     return fetched, failed
 
 
+def verify(corpus, dest):
+    """Check each deck of ``corpus`` in ``dest`` against its sha256; the messages for those
+    that are missing, differ or have no sha256."""
+    problems = []
+    for entry in corpus:
+        path = os.path.join(dest, entry["name"] + ".inp")
+        try:
+            with open(path, "rb") as fh:
+                found = hashlib.sha256(fh.read()).hexdigest()
+        except OSError as exc:
+            problems.append(f"MISSING  {entry['name']} ({exc.strerror or exc})")
+            continue
+        if "sha256" not in entry:
+            problems.append(f"NO SHA   {entry['name']}: the manifest has no sha256 for it")
+        elif found != entry["sha256"]:
+            problems.append(f"DIFFERS  {entry['name']}: sha256 {found[:16]}..., the manifest "
+                            f"has {entry['sha256'][:16]}...")
+    return problems
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if args not in ([], ["--companions"], ["--umat"]):  # --help or a typo: no full download
+    # --help or a typo: no full download
+    if args not in ([], ["--companions"], ["--umat"], ["--verify"]):
         print("usage:\n" + __doc__.split("\n\n")[1], file=sys.stderr)
         return 2
+    if args == ["--verify"]:
+        problems = verify(CORPUS, DEST)
+        print("".join(f"  {p}\n" for p in problems)
+              + f"{len(CORPUS) - len(problems)} of {len(CORPUS)} decks in {DEST} match the manifest")
+        return 1 if problems else 0
     if args == ["--umat"]:
         fail = 0
         for repo, src in sorted(UMAT_SOURCES.items()):
@@ -160,7 +191,7 @@ def main(argv=None):
         return 1 if fail else 0
     only = args == ["--companions"]
     os.makedirs(DEST, exist_ok=True)
-    ok = fail = 0
+    ok = fail = changed = 0
     written, conflicts = {}, set()
     reserved = {os.path.join(DEST, e["name"] + ".inp") for e in CORPUS}
     for entry in CORPUS:
@@ -169,16 +200,20 @@ def main(argv=None):
             if only:
                 if not os.path.exists(path):
                     continue
-                with open(path, encoding="utf-8", errors="replace", newline="") as fh:
-                    data = fh.read()
+                with open(path, "rb") as fh:
+                    data = fh.read().decode("utf-8", "replace")
             else:
-                data = download(entry["url"]).decode("utf-8", "replace")
-                if "*" not in data:
+                raw = download(entry["url"])
+                if b"*" not in raw:
                     raise ValueError("downloaded content does not look like an .inp deck")
-                with open(path, "w", encoding="utf-8", newline="") as fh:  # line ends as fetched
-                    fh.write(data)
+                with open(path, "wb") as fh:                    # bytes as fetched
+                    fh.write(raw)
+                data = raw.decode("utf-8", "replace")           # (to find its INPUT= files)
                 print(f"  ok   {entry['name']:28s} ({len(data.splitlines())} lines)  [{entry['license']}]")
                 ok += 1
+                if entry.get("sha256") not in (None, hashlib.sha256(raw).hexdigest()):
+                    print(f"       ! {entry['name']}: differs from the manifest's sha256")
+                    changed += 1
         except Exception as exc:  # noqa: BLE001
             print(f"  FAIL {entry['name']:28s} {exc}")
             fail += 1
@@ -195,7 +230,7 @@ def main(argv=None):
         print(f"  CONFLICT {os.path.relpath(local, DEST)}: decks need different files of this "
               f"name; left out")
     if not only:
-        print(f"\n{ok} downloaded, {fail} failed -> {DEST}")
+        print(f"\n{ok} downloaded ({changed} differing from the manifest), {fail} failed -> {DEST}")
     return 1 if fail else 0
 
 

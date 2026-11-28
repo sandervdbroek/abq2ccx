@@ -32,13 +32,15 @@ Two layers of checking:
 Usage:
     python corpus/fetch.py          # first, download the decks (network)
     python tests/test_corpus.py     # convert + (if ccx present) solve
-    pytest tests/test_corpus.py
+    pytest tests/test_corpus.py     # convert; ccx runs only with ABQ2CCX_CORPUS_SOLVE=1
 
 If ``corpus/files/`` is empty the corpus checks skip cleanly, so this file is safe to
 run without network. The bundled ``examples/`` are exercised by ``test_convert.py``.
 """
 
+import base64
 import contextlib
+import fnmatch
 import hashlib
 import io
 import json
@@ -58,6 +60,22 @@ import validate_with_ccx as V  # noqa: E402  (reuse find_ccx, ccx_job)
 from manifest import CORPUS, UMAT_SOURCES  # noqa: E402
 
 FILES = os.path.join(ROOT, "corpus", "files")
+
+try:
+    import pytest
+except ImportError:                     # "python tests/test_corpus.py" needs none
+    pytest = None
+
+
+def corpus_solve_gate(test):
+    """Under pytest, ``test`` (which runs ccx on corpus decks: long, up to about 7 GB for one
+    deck) runs only with ABQ2CCX_CORPUS_SOLVE=1, so that "pytest tests/" does not start it
+    by accident.  A plain call and "python tests/test_corpus.py" are not affected."""
+    if pytest is None:
+        return test
+    return pytest.mark.skipif(os.environ.get("ABQ2CCX_CORPUS_SOLVE") != "1",
+                              reason="set ABQ2CCX_CORPUS_SOLVE=1 to run ccx on the corpus "
+                                     "decks")(test)
 
 
 def _opt(abaqus_umat=False):
@@ -524,6 +542,7 @@ def test_classify_ccx_run():
         assert A.ccx_matrices(job) is None and classify_ccx_run(0, freq, "", job) == "failed"
 
 
+@corpus_solve_gate
 def test_corpus_solves():
     """expect_solve decks must solve and parse_only decks must be accepted by ccx
     (if ccx is available).  Every deck runs; the failure names all that did not."""
@@ -566,6 +585,7 @@ def eigenvalues(dat_path):
     return vals
 
 
+@corpus_solve_gate
 def test_corpus_references():
     """expect_solve decks with a ``reference`` (Abaqus' benchmark decks: NAFEMS LE, T, FV, NL)
     give their published answer in ccx (reference_check)."""
@@ -585,6 +605,7 @@ def test_corpus_references():
     assert not misses, f"published answers missed ({header}):\n" + "\n".join(misses)
 
 
+@corpus_solve_gate
 def test_hood_hinge_keeps_one_mechanism_mode():
     """marcello_gori_hood_hinge_mechanism, a free-free *FREQUENCY of two hinge brackets
     joined by a CONN3D2 HINGE: 6 rigid-body modes and the hinge's mechanism mode, then
@@ -983,6 +1004,136 @@ def test_corpus_census_resumes_and_compares():
     a, b = {"S": [2, 1e-13, 1.0], "eig": [1.0, 2.0]}, {"S": [2, 3e-13, 1.1], "eig": [1.0, 2.1]}
     assert [t.split(":")[0].split()[:2] for _, t in C.differences(a, b, 1e-4, 1e-12)] == \
         [["S", "time"], ["eig", "2"]]
+
+
+def test_corpus_solve_tests_need_asking_under_pytest():
+    """pytest tests/ started the whole corpus solve gate wherever the corpus and ccx were
+    (docs/testing.md offered that command)."""
+    if pytest is None:
+        return
+    asked = os.environ.get("ABQ2CCX_CORPUS_SOLVE") == "1"
+    for test in (test_corpus_solves, test_corpus_references,
+                 test_hood_hinge_keeps_one_mechanism_mode):
+        marks = [m for m in getattr(test, "pytestmark", []) if m.name == "skipif"]
+        assert [m.args[0] for m in marks] == [not asked], (test.__name__, marks)
+
+
+def test_manifest_in_puts_what_the_tests_read_in_the_sdist():
+    """The sdist lacked validate_with_ccx.py, the examples, the fixtures and the corpus
+    manifest, so its tests could not run (tools/check_dist.py runs them from a built one)."""
+    with open(os.path.join(ROOT, "MANIFEST.in"), encoding="utf-8") as fh:
+        rules = [ln.split() for ln in fh if ln.strip() and not ln.startswith("#")]
+
+    def covered(path):
+        return any((cmd == "include" and path in args) or
+                   (cmd == "recursive-include" and path.startswith(args[0] + "/") and
+                    any(fnmatch.fnmatch(path.rsplit("/", 1)[-1], a) for a in args[1:]))
+                   for cmd, *args in rules)
+    needed = ["validate_with_ccx.py", "corpus/manifest.py", "corpus/fetch.py", "CHANGELOG.md",
+              "docs/testing.md", "docs/keyword-reference.md", "docs/generate_reference.py"]
+    for folder in ("examples", "tests", "tools"):
+        for root, dirs, files in os.walk(os.path.join(ROOT, folder)):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".pytest_cache")]
+            needed += [os.path.relpath(os.path.join(root, f), ROOT).replace(os.sep, "/")
+                       for f in files if not f.endswith((".pyc", ".out", ".DS_Store"))]
+    missing = [p for p in needed if not covered(p)]
+    assert not missing, f"not in the sdist: {missing}"
+    assert not covered("corpus/files/deck.inp")          # third-party decks stay out
+
+
+def test_check_dist_wants_one_wheel_and_one_sdist():
+    """tools/check_dist.py checks exactly what a release uploads."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import check_dist as C
+    err = io.StringIO()
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(err):
+        assert C.main([d]) == 1
+        for name in ("a-1-py3-none-any.whl", "a-2-py3-none-any.whl", "a-1.tar.gz"):
+            open(os.path.join(d, name), "w").close()
+        assert C.main([d]) == 1
+    assert "0 files match *.whl" in err.getvalue() and "2 files match *.whl" in err.getvalue()
+
+
+def test_manifest_has_a_checksum_per_deck():
+    bad = [e["name"] for e in CORPUS if not (len(e.get("sha256", "")) == 64
+                                             and set(e["sha256"]) <= set("0123456789abcdef"))]
+    assert not bad, bad
+
+
+def test_fetch_writes_the_bytes_fetched_and_verifies_them():
+    """corpus/fetch.py re-encoded what it downloaded (a byte that is no UTF-8 became U+FFFD),
+    and nothing checked the local decks against what the corpus was gated on (offline: a fake
+    download and manifest)."""
+    import fetch as F
+    raw = b"*Heading\r\n** caf\xe9\r\n*Node\r\n1, 0., 0., 0.\r\n"
+    entry = dict(name="deck", url="https://example.invalid/deck.inp", license="x",
+                 sha256=hashlib.sha256(raw).hexdigest())
+    other = dict(entry, name="other", sha256="0" * 64)
+    with tempfile.TemporaryDirectory() as d, \
+            replaced((F, "CORPUS", [entry, other]), (F, "DEST", d), (F, "download", lambda u: raw)):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert F.main([]) == 0
+        with open(os.path.join(d, "deck.inp"), "rb") as fh:
+            assert fh.read() == raw
+        assert "other: differs from the manifest's sha256" in out.getvalue(), out.getvalue()
+        assert "1 differing from the manifest" in out.getvalue()
+        assert F.verify([entry], d) == []
+        os.remove(os.path.join(d, "other.inp"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert F.main(["--verify"]) == 1
+        assert "MISSING  other" in out.getvalue() and "1 of 2 decks" in out.getvalue()
+        with open(os.path.join(d, "other.inp"), "wb") as fh:
+            fh.write(raw)
+        assert [p.split()[0] for p in F.verify([other, dict(name="deck")], d)] == ["DIFFERS", "NO"]
+
+
+def test_pin_corpus_urls():
+    """tools/pin_corpus_urls.py: a branch URL becomes the URL of the commit whose file is the
+    local deck, by git's blob id or an LFS pointer's sha256 (offline: a fake gh)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import pin_corpus_urls as P
+    data = b"*Heading\n"
+    assert P.blob_id(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's empty file
+    raw = "https://raw.githubusercontent.com/o/r/main/a%20b/deck.inp"
+    lfs = "https://media.githubusercontent.com/media/o/r/refs/heads/dev/deck.inp"
+    pointer = f"version x\noid sha256:{hashlib.sha256(data).hexdigest()}\n".encode()
+    asked = []
+
+    def api(endpoint):
+        asked.append(endpoint)
+        if "/commits?" in endpoint:
+            return [{"sha": "2" * 40}, {"sha": "1" * 40}]
+        if "deck.inp" in endpoint and "a%20b" not in endpoint:
+            return {"sha": "x", "content": base64.b64encode(pointer).decode()}
+        return {"sha": P.blob_id(data) if endpoint.endswith("1" * 40) else "0" * 40}
+    assert P.resolve(raw, data, api=api) == (
+        "pinned (1 commits back)",
+        "https://raw.githubusercontent.com/o/r/" + "1" * 40 + "/a%20b/deck.inp")
+    assert asked[0] == "repos/o/r/commits?sha=main&path=a%20b/deck.inp&per_page=10", asked
+    assert P.resolve(lfs, data, api=api) == (
+        "pinned", "https://media.githubusercontent.com/media/o/r/" + "2" * 40 + "/deck.inp")
+    assert P.resolve(raw, b"other", api=api) == ("no match in 2 commit(s)", None)
+    assert P.resolve("https://example.invalid/x.inp", data, api=api)[0] == "not on GitHub"
+    assert P.resolve(raw.replace("main", "3" * 40), data, api=api)[0] == "already pinned"
+    with tempfile.TemporaryDirectory() as d:
+        manifest = os.path.join(d, "manifest.py")
+        text = (f"CORPUS = [\n    dict(name='deck', url='{raw}',\n         sha256='x'),\n"
+                f"    dict(name='two', url='https://example.invalid/'\n         'two.inp')]\n")
+        with open(manifest, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        for name in ("deck", "two"):
+            with open(os.path.join(d, name + ".inp"), "wb") as fh:
+                fh.write(data)
+        with replaced((P, "MANIFEST", manifest), (P, "FILES", d)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            assert P.main([], api=api) == 0
+            assert open(manifest, encoding="utf-8").read() == text           # no --write
+            assert P.main(["--write"], api=api) == 0
+        new = open(manifest, encoding="utf-8").read()
+        assert new == text.replace("/main/", "/" + "1" * 40 + "/"), new
+        assert P.rewrite(new.encode(), {"two": "u"}).decode().endswith("url='u')]\n")
 
 
 def test_corpus_umat():

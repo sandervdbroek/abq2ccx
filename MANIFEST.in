@@ -1,0 +1,9 @@
+# What the sdist holds besides setuptools' defaults: everything the tests read, so that they run
+# from the unpacked sdist (tools/check_dist.py checks it in CI and before a release).  The corpus
+# decks (corpus/files) are third-party files and are never included.
+include CHANGELOG.md validate_with_ccx.py
+include corpus/fetch.py corpus/manifest.py
+recursive-include docs *.md *.py
+recursive-include examples *.inp
+recursive-include tests *.py *.inp *.frd *.dat
+recursive-include tools *.py
