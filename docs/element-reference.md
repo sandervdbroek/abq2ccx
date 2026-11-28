@@ -4,7 +4,7 @@
 
 Every Abaqus element type the converter recognises, its node count, and how it is emitted for CalculiX. **Substitutions preserve the node count** so connectivity stays valid. Solid/shell node *ordering* is identical between the two codes, so connectivity is passed through unchanged. A substitution is exact only where noted; any other replaces Abaqus' element formulation, which the converter records as reduced physics (`Converter.reduced_physics`, a header warning): ccx then solves a different discretization than Abaqus.
 
-Direct CalculiX types: **67**. Total recognised: **176**.
+Direct CalculiX types: **67**. Total recognised: **185**.
 
 ## 3D continuum
 
@@ -13,6 +13,7 @@ Direct CalculiX types: **67**. Total recognised: **176**.
 | `C3D10` | 10 | direct |
 | `C3D10H` | 10 | → `C3D10` (substituted: reduced physics) |
 | `C3D10HS` | 10 | → `C3D10` (substituted: reduced physics) |
+| `C3D10I` | 10 | → `C3D10` (substituted: reduced physics) |
 | `C3D10M` | 10 | → `C3D10` (substituted: reduced physics) |
 | `C3D10MH` | 10 | → `C3D10` (substituted: reduced physics) |
 | `C3D10T` | 10 | direct |
@@ -29,10 +30,12 @@ Direct CalculiX types: **67**. Total recognised: **176**.
 | `C3D6H` | 6 | → `C3D6` (substituted: reduced physics) |
 | `C3D8` | 8 | direct — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `C3D8I` |
 | `C3D8H` | 8 | → `C3D8` (substituted: reduced physics) — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `C3D8I` |
+| `C3D8HS` | 8 | → `C3D8` (substituted: reduced physics) — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `C3D8I` |
 | `C3D8I` | 8 | direct |
 | `C3D8IH` | 8 | → `C3D8I` (substituted: reduced physics) |
 | `C3D8R` | 8 | direct |
 | `C3D8RH` | 8 | → `C3D8R` (substituted: reduced physics) |
+| `C3D8S` | 8 | → `C3D8` (substituted: reduced physics) — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `C3D8I` |
 
 ## 3D fluid (CFD)
 
@@ -52,6 +55,7 @@ Direct CalculiX types: **67**. Total recognised: **176**.
 | `CAX3` | 3 | direct |
 | `CAX4` | 4 | direct — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `CAX8R` |
 | `CAX4H` | 4 | → `CAX4` (substituted: reduced physics) — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `CAX8R` |
+| `CAX4I` | 4 | → `CAX4` (substituted: reduced physics) — locks where the material keeps its volume (ccx 2.23 has no selectively reduced volume terms): reduced physics with a plastic, creeping or nearly incompressible (ν ≥ 0.475) material; `--approximate` → `CAX8R` |
 | `CAX4R` | 4 | direct — in ccx 2.23 one `C3D8R` brick whose hourglass stiffness alone bends it: reduced physics where its elements are over 3 depths wide (1.5 if plastic); `--approximate` → `CAX4` |
 | `CAX6` | 6 | direct |
 | `CAX6M` | 6 | → `CAX6` (substituted: reduced physics) |
@@ -69,9 +73,11 @@ Direct CalculiX types: **67**. Total recognised: **176**.
 | `B23` | 2 | → `B31` (substituted: reduced physics) |
 | `B31` | 2 | direct |
 | `B31H` | 2 | → `B31` (substituted: reduced physics) |
+| `B31OS` | 2 | → `B31` (substituted: reduced physics) |
 | `B31R` | 2 | direct — in ccx 2.23 one `C3D8R` brick whose hourglass stiffness alone bends it: reduced physics; `--approximate` → `B31` |
 | `B32` | 3 | → `B32R` (exact) |
 | `B32H` | 3 | → `B32R` (substituted: reduced physics) |
+| `B32OS` | 3 | → `B32R` (substituted: reduced physics) |
 | `B32R` | 3 | direct |
 | `B33` | 2 | → `B31` (substituted: reduced physics) |
 | `B33H` | 2 | → `B31` (substituted: reduced physics) |
@@ -90,7 +96,7 @@ Under a `*BEAM SECTION, SECTION=CIRC`, `PIPE`, `BOX` or `THICK PIPE` (emitted as
 
 ccx has no planar beam or truss — it runs `B21` as `B31` and `T2D2` as `T3D2` — so the out-of-plane DOFs of `B21`, `B22`, `B23`, `PIPE21`, `PIPE22`, `T2D2`, `T2D3` (and their `H`/`T` variants) are free in ccx. In a planar model (no 3-D elements, all their nodes at one z) the converter fixes DOF 3 on their nodes, midside nodes included (node set `ABQ2CCX_PLANAR`, model data, repeated after `*BOUNDARY, OP=NEW`), and DOFs 4-5 at one node of a straight beam whose twist nothing restrains (on a circular section, an element's middle node: at an end node ccx 2.23 would lock the bending rotation too). The rotations are not fixed on every node (that stiffens ccx's expanded beams), so `*FREQUENCY` results include twist modes that Abaqus' planar beams do not have (warned).
 
-Beams under a section only ccx's `U1` element carries (`*BEAM GENERAL SECTION`, `SECTION=I`) — `B21`, `B21H`, `B23`, `B23H`, `B31`, `B31H`, `B33`, `B33H` — are written as `U1`, all of the deck's or none (see the keyword reference). `U1` is a cubic Euler–Bernoulli beam: exact for `B23`/`B33` in statics; the shear-flexible ones lose their shear deformation, and its mass matrix differs from Abaqus' cubic beams' (reduced physics). In a 2-D model DOFs 3–5 are held at every `U1` node.
+Beams under a section only ccx's `U1` element carries (`*BEAM GENERAL SECTION`, `SECTION=I`) — `B21`, `B21H`, `B23`, `B23H`, `B31`, `B31H`, `B31OS`, `B33`, `B33H` — are written as `U1`, all of the deck's or none (see the keyword reference). `U1` is a cubic Euler–Bernoulli beam: exact for `B23`/`B33` in statics; the shear-flexible ones lose their shear deformation, and its mass matrix differs from Abaqus' cubic beams' (reduced physics). In a 2-D model DOFs 3–5 are held at every `U1` node.
 
 ## cohesive
 
@@ -251,15 +257,18 @@ ccx has no rigid element, and its `*RIGID BODY` refuses shell/beam nodes, so eac
 
 | Abaqus type | Nodes | CalculiX |
 | --- | --- | --- |
-| `DS3` | 3 | passed through (verify) |
-| `DS4` | 4 | passed through (verify) |
-| `DS6` | 6 | passed through (verify) |
-| `DS8` | 8 | passed through (verify) |
+| `DS3` | 3 | → `S3` (substituted: reduced physics); under a composite section → `S6` with midside nodes (reduced physics) — in ccx 2.23 one `C3D6` wedge, which locks in bending: reduced physics; `--approximate` → `S6` |
+| `DS4` | 4 | → `S4` (substituted: reduced physics); under a composite section → `S8R` with midside nodes (reduced physics) |
+| `DS6` | 6 | → `S6` (substituted: reduced physics) |
+| `DS8` | 8 | → `S8` (substituted: reduced physics) |
 | `S3` | 3 | direct; under a composite section → `S6` with midside nodes (reduced physics) — in ccx 2.23 one `C3D6` wedge, which locks in bending: reduced physics; `--approximate` → `S6` |
 | `S3R` | 3 | → `S3` (exact); under a composite section → `S6` with midside nodes (reduced physics) — in ccx 2.23 one `C3D6` wedge, which locks in bending: reduced physics; `--approximate` → `S6` |
+| `S3RS` | 3 | → `S3` (substituted: reduced physics); under a composite section → `S6` with midside nodes (reduced physics) — in ccx 2.23 one `C3D6` wedge, which locks in bending: reduced physics; `--approximate` → `S6` |
 | `S4` | 4 | direct; under a composite section → `S8R` with midside nodes (reduced physics) |
 | `S4R` | 4 | direct — in ccx 2.23 bends only through its `C3D8R`'s hourglass stiffness (reduced physics; `--approximate` → `S4`, `S8R` where coarse); under a composite section → `S8R` with midside nodes (reduced physics) |
 | `S4R5` | 4 | → `S4R` (substituted: reduced physics) — in ccx 2.23 bends only through its `C3D8R`'s hourglass stiffness (reduced physics; `--approximate` → `S4`, `S8R` where coarse); under a composite section → `S8R` with midside nodes (reduced physics) |
+| `S4RS` | 4 | → `S4R` (substituted: reduced physics) — in ccx 2.23 bends only through its `C3D8R`'s hourglass stiffness (reduced physics; `--approximate` → `S4`, `S8R` where coarse); under a composite section → `S8R` with midside nodes (reduced physics) |
+| `S4RSW` | 4 | → `S4R` (substituted: reduced physics) — in ccx 2.23 bends only through its `C3D8R`'s hourglass stiffness (reduced physics; `--approximate` → `S4`, `S8R` where coarse); under a composite section → `S8R` with midside nodes (reduced physics) |
 | `S6` | 6 | direct |
 | `S8` | 8 | direct |
 | `S8R` | 8 | direct |
