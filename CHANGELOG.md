@@ -189,7 +189,9 @@ entries. The GitHub release notes use the same section.
   springs, dashpots or connectors, many distributed load lines, large coupling constraints and
   many materials now convert in about a second or less where they took up to half a minute, and
   wide ranges no longer need gigabytes of memory. A Python program that converts many decks no
-  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning.
+  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning, and
+  labels in a range that name nothing no longer reach the conversion: a `*TIE`, `*NFILL`,
+  `*EQUATION` or initial condition on such a set acts on, and warns of, the existing ones only.
 * **More correct answers.** A load on a composite continuum shell (written as one solid per
   ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 
@@ -768,10 +770,15 @@ entries. The GitHub release notes use the same section.
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
 
 * **Speed and memory on large models** — the converted deck is unchanged except where said.
-  A `*NSET` / `*ELSET, GENERATE` range longer than 100 000 and than the mesh takes the labels
-  there are in it instead of being written out (1e7 on 8 nodes: 7.6 s and 2.1 GB, now under
-  0.01 s; 1e9 converts), and the labels of a range that name nothing are a note naming their
-  number (labels listed one by one that name nothing are still a warning). New node and element
+  A set whose `*NSET` / `*ELSET, GENERATE` ranges name labels the mesh lacks is not written
+  out: each time it is read it holds the labels its ranges name then, in the places they would
+  have written out (the converter's own nodes and elements too), so a range's length changes
+  nothing (1e7 on 8 nodes: 7.6 s and 2.1 GB, now under 0.01 s; 1e9 converts). The labels of
+  its ranges that name nothing are a note naming their number, each counted once (labels
+  listed one by one that name nothing are still a warning); no planner sees them any more, so
+  a `*TIE` slave surface on such a set is trimmed as on any other, `*NFILL` bounding sets no
+  longer put nodes at the origin for them, no `*EQUATION` is written for them, and
+  `*INITIAL CONDITIONS` no longer warn of them. New node and element
   labels come from one counter (1 600 grounded connectors on 32 000 elements: 13.6 s → 1.1 s;
   4 000 springs on transformed nodes: 2.7 s → 0.5 s). Converted loads are looked up by node DOF
   (16 000 beam line loads: 22 s → 0.8 s), the equation pass no longer rescans an equation's

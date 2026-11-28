@@ -15,6 +15,7 @@ import gc
 import io
 import math
 import os
+import random
 import re
 import shutil
 import sys
@@ -1813,7 +1814,8 @@ def test_generate_lines_read_by_position():
         except ValueError:
             pass
     # the handler: the blank last member was compacted away (1, , 4 read as 1 to 4)
-    _, conv, rep = convert_str("*NODE\n1, 0., 0., 0.\n*NSET, NSET=A, GENERATE\n1, , 4\n9, 1, -4\n")
+    _, conv, rep = convert_str("*NODE\n1, 0., 0., 0.\n5, 1., 0., 0.\n9, 2., 0., 0.\n"
+                               "*NSET, NSET=A, GENERATE\n1, , 4\n9, 1, -4\n")
     assert conv.geom.nset("A") == [9, 5, 1]
     assert "Skipped a *NSET, GENERATE line (set A) with a blank first or last member" in rep.text()
     assert conv.reduced_physics == ["*NSET, GENERATE line (set A) with a blank first or last member skipped"]
@@ -29983,7 +29985,7 @@ def test_a_long_generate_range_holds_later_labels_and_passes_to_the_sets_that_na
             "*Nset, nset=BOTH\nEARLY, 5000000\n*Nset, nset=SHORT, generate\n7, 20\n"
             "*Step\n*Static\n*Node print, nset=BOTH\nU\n*End Step\n")
     body, conv, rep = convert_str(deck)
-    assert conv.geom.nset("EARLY") == list(range(1, 9)) and conv.geom.nset("SHORT") == list(range(7, 21))
+    assert conv.geom.nset("EARLY") == list(range(1, 9)) and conv.geom.nset("SHORT") == [7, 8]
     assert conv.geom.nset("MIX") == [3, 4, 5, 6, 7, 8, 1, 2]       # as written out
     assert "*NSET, NSET=BOTH, GENERATE\n1, 8, 1" in body and "*NSET, NSET=SHORT\n7, 8\n" in body
     text = rep.text()
@@ -30015,6 +30017,109 @@ def test_long_generate_ranges_of_parts_and_instances():
     assert body == short
     assert conv.geom.nset("AN") == list(range(9, 17))
     assert f"*NSET AN: {10 ** 8 - 8} label(s)" in rep.text() and f"*NSET I2_PN: {10 ** 7 - 8} label(s)" in rep.text()
+
+
+def test_a_generate_range_converts_alike_whatever_its_length():
+    # a range past the mesh (99 999 or 100 001) must give one conversion, for node and
+    # element sets of the deck, a part, an instance and the assembly, before the mesh or after
+    nodes, elements = HEX.split("*ELEMENT", 1)
+    elements = "*ELEMENT" + elements
+
+    def sets(last, kind="", extra=""):
+        return (f"*Nset, nset={kind}NN, generate{extra}\n1, {last}\n"
+                f"*Elset, elset={kind}EE, generate{extra}\n{last}, 1, -1\n"
+                f"*Nset, nset={kind}NEST\n3, {kind}NN\n")
+
+    def tail(names):
+        return ("*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1.\n*Step\n*Static\n*Boundary\n"
+                f"{names[0]}, 1, 3\n*Dload\n{names[1]}, GRAV, 9.81, 0., 0., -1.\n*Node print, "
+                f"nset={names[2]}\nU\n*End Step\n")
+    flat = lambda mesh: lambda last: (mesh(last) + "*Solid Section, elset=EALL, material=M\n" +  # noqa: E731
+                                      tail(("NN", "EE", "NEST")))
+    part = lambda body, asm="": lambda last: (  # noqa: E731
+        "*Part, name=P\n" + body(last) + "*Solid Section, elset=EALL, material=M\n*End Part\n"
+        "*Assembly, name=A\n*Instance, name=I, part=P\n*End Instance\n*Instance, name=J, part=P\n"
+        "2., 0., 0.\n*End Instance\n" + asm.format(last=last) + "*End Assembly\n")
+    decks = {
+        "before the mesh": flat(lambda n: nodes + sets(n) + elements),
+        "before the nodes": flat(lambda n: sets(n) + HEX),
+        "after the mesh": flat(lambda n: HEX + sets(n)),
+        "part": lambda n: part(lambda m: HEX + sets(m))(n) + tail(("I.NN", "J.EE", "I.NEST")),
+        "part, before": lambda n: part(lambda m: sets(m) + HEX)(n) + tail(("I.NN", "J.EE", "I.NEST")),
+        "instance": lambda n: ("*Part, name=P\n*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n" +
+                               sets(n) + HEX + "*Solid Section, elset=EALL, material=M\n*End Instance\n"
+                               "*End Assembly\n" + tail(("I.NN", "I.EE", "I.NEST"))),
+        "assembly": lambda n: part(lambda m: HEX, sets("{last}", "A", ", instance=J"))(n) +
+        tail(("ANN", "AEE", "ANEST")),
+    }
+    for how, deck in decks.items():
+        got = [convert_str(deck(n)) for n in (99999, 100001, 10 ** 7)]
+        assert got[0][0] == got[1][0] == got[2][0], how
+        texts = [re.sub(r"\d+ label\(s\) of its", "N label(s) of its", r[2].text()) for r in got]
+        texts = [re.sub(r"tmp\w+\.inp", "deck.inp", t) for t in texts]
+        assert texts[0] == texts[1] == texts[2], (how, texts[0], texts[1])
+
+
+def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
+    # before the mesh was read, a set with a long range was empty: *NCOPY copied none of its
+    # nodes, *ELCOPY none of its elements, *NSET, ELSET= took none
+    nodes, elements = HEX.split("*ELEMENT", 1)
+    elements = "*ELEMENT" + elements
+    for last in (399, 399999):
+        _, conv, _ = convert_str(f"*Nset, nset=EARLY, generate\n5, {last}\n" + HEX +
+                                 "*Ncopy, old set=EARLY, change number=1000, shift, new set=COP\n0., 0., 5.\n")
+        assert sorted(conv.geom.nset("COP")) == [1005, 1006, 1007, 1008]
+        _, conv, _ = convert_str(f"*Elset, elset=EE, generate\n1, {last}\n" + HEX + "*Nset, nset=FROM, elset=EE\n")
+        assert sorted(conv.geom.nset("FROM")) == list(range(1, 9))
+    # *ELCOPY walks its old set as it goes (as before, and as written out): copies whose
+    # labels the set's range holds are copied again
+    _, conv, _ = convert_str("*Elset, elset=EE, generate\n1, 301\n" + HEX +
+                             "*Elcopy, old set=EE, element shift=100, shift nodes=0, new set=EC\n")
+    assert sorted(conv.geom.elements) == [1, 101, 201, 301, 401] and conv.geom.elset("EC") == [101, 201, 301, 401]
+
+
+def test_the_gap_note_counts_each_label_once():
+    deck = (HEX_MODEL + "*Nset, nset=MIX, generate\n27, 1, -1\n1, 200001, 2\n5, 5, 1\n0, 150000, 7\n"
+            "-5, 150000, 1\n*Step\n*Static\n*Node print, nset=MIX\nU\n*End Step\n")
+    labels = set()
+    for a, b, c in ((27, 1, -1), (1, 200001, 2), (5, 5, 1), (0, 150000, 7), (-5, 150000, 1)):
+        labels.update(range(a, b + (1 if c > 0 else -1), c))
+    rep = convert_str(deck)[2]
+    assert f"*NSET MIX: {len(labels - set(range(1, 9)))} label(s) of its GENERATE range" in rep.text(), rep.text()
+    for trial in range(200):                    # against the labels written out
+        rng = random.Random(trial)
+        ranges = [range(a, a + rng.randrange(-60, 61), rng.choice((-7, -3, -1, 1, 2, 4, 6, 11)))
+                  for a in (rng.randrange(-40, 90) for _ in range(rng.randrange(1, 6)))]
+        assert A.distinct_labels(ranges) == len({i for r in ranges for i in r}), ranges
+    assert A.distinct_labels([range(1, 10 ** 9, 2), range(2, 10 ** 9, 2), range(1, 10 ** 9, 3)]) == 10 ** 9 - 1
+
+
+def test_a_long_set_takes_the_labels_the_converter_makes():
+    # a range past the mesh holds the nodes and elements made while converting, in their
+    # places, as the range written out would (a circular beam's midside nodes)
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
+            "*Nset, nset=PAST, generate\n{a}, {b}, {c}\n*Nset, nset=PAIR, generate\n{a}, {b}, {c}\n*Nset, nset=PAIR\n1,\n"
+            "*Beam Section, section=CIRC, elset=B, material=M\n0.1\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "*Step\n*Static\n*Boundary\nPAST, 1, 3\n*Node print, nset=PAIR\nU\n*End Step\n")
+    for a, b, c, want in ((1, 100, 1, [1, 2, 3, 4, 5]), (1, 10 ** 7, 1, [1, 2, 3, 4, 5]),
+                          (100, 1, -1, [1, 2, 3, 4, 5]), (10 ** 7, 1, -1, [1, 2, 3, 4, 5])):
+        body, conv, _ = convert_str(deck.format(a=a, b=b, c=c))
+        assert conv.geom.nset("PAST") == (want if c > 0 else want[::-1]), (a, b, conv.geom.nset("PAST"))
+        assert "*NSET, NSET=PAST, GENERATE\n1, 5, 1" in body, body
+    # a held set keeps what the converter takes out of it, and gets what it adds
+    g = A.Geometry()
+    for e in (1, 2, 3):
+        g.add_element(e, "C3D8", [])
+    g.elsets.hold("S", [range(1, 10 ** 9)])
+    g.elsets.discard("S", {2})
+    g.elsets.add("S", [1])
+    g.add_element(4, "MASS", [])
+    assert g.elset("S") == [1, 3, 4, 1]
+    g.remove_element(3)
+    assert g.elset("S") == [1, 4, 1]
+    g.elsets["S"] = [4]
+    g.add_element(5, "MASS", [])
+    assert g.elset("S") == [4]
 
 
 def test_new_labels_come_from_one_counter():

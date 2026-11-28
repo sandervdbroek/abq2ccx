@@ -64,8 +64,8 @@ import traceback
 import unicodedata
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import (Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar,
-                    Union)
+from typing import (Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple,
+                    TypeVar, Union)
 
 __version__ = "1.7.1.dev0"
 
@@ -1140,10 +1140,9 @@ class Block:
     # directory) and its line; "" and 0 for a card the converter made (but see placed)
     file: str = field(default="", compare=False, repr=False)
     line: int = field(default=0, compare=False, repr=False)
-    # a set card made from an instance's or the assembly's sets, in the model's labels: the
-    # GENERATE ranges its ids came from, and for a set with a long one its parts (Geometry)
-    ranges: Tuple[range, ...] = field(default=(), compare=False, repr=False)
-    parts: tuple = field(default=(), compare=False, repr=False)
+    # a set card made from an instance's or the assembly's sets that holds GENERATE ranges:
+    # its members as segments (MeshLabels.members), in the model's labels, instead of data
+    members: tuple = field(default=(), compare=False, repr=False)
 
     @property
     def where(self) -> str:
@@ -2945,6 +2944,195 @@ def temperature_dependent(block: Block) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class Members(NamedTuple):
+    """A part's or assembly set card's members as one segment (MeshLabels.members): its
+    segments' labels, each once (set_block's order: ``backward``, from the lowest up)."""
+    segments: tuple
+    backward: bool
+
+
+class SetTable(dict):
+    """A mesh's node or element sets, name -> members.
+
+    A set whose GENERATE ranges name labels the mesh has not (Geometry.settle) is held: it
+    keeps the segments its cards gave (MeshLabels.members) and, read, has the labels they hold
+    then, in their places, with the converter's own changes (add, edit) applied: what its
+    ranges written out would hold of the mesh, however long they are.  Assigning a name a new
+    list ends that."""
+
+    def __init__(self, labels: "MeshLabels", kind: str) -> None:
+        super().__init__()
+        self.labels, self.kind = labels, kind   # (not the Geometry: no reference cycle)
+        self.held: Dict[str, list] = {}         # name -> segments
+        self.changes: Dict[str, list] = {}      # name -> [(True, [labels]) | (False, edit)]
+        self._read_at: Dict[str, tuple] = {}    # name -> the MeshLabels.state its members are of
+
+    def _read(self, name: str) -> None:
+        if name in self.held:
+            state = self.labels.state(self.kind)
+            if self._read_at.get(name) != state:
+                ids = self.labels.members(self.kind, self.held[name])
+                for added, change in self.changes[name]:
+                    ids = ids + change if added else change(ids)
+                dict.__setitem__(self, name, ids)
+                self._read_at[name] = state
+
+    def _release(self, name: str) -> None:
+        self.held.pop(name, None)
+        self.changes.pop(name, None)
+        self._read_at.pop(name, None)
+
+    def __getitem__(self, name):
+        self._read(name)
+        return dict.__getitem__(self, name)
+
+    def get(self, name, default=None):
+        self._read(name)
+        return dict.get(self, name, default)
+
+    def items(self):
+        for name in list(self.held):
+            self._read(name)
+        return dict.items(self)
+
+    def values(self):
+        for name in list(self.held):
+            self._read(name)
+        return dict.values(self)
+
+    def __setitem__(self, name, ids) -> None:
+        self._release(name)
+        dict.__setitem__(self, name, ids)
+
+    def __delitem__(self, name) -> None:
+        self._release(name)
+        dict.__delitem__(self, name)
+
+    def pop(self, name, *default):
+        self._read(name)
+        self._release(name)
+        return dict.pop(self, name, *default)
+
+    def setdefault(self, name, default=None):
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def update(self, other=()) -> None:
+        for name, ids in dict(other).items():
+            self[name] = ids
+
+    def hold(self, name: str, segments: list) -> None:
+        """Set ``name`` gets the members ``segments`` after those it has, and is held."""
+        if name not in self.held:
+            self.held[name] = [list(dict.get(self, name, ()))]
+            self.changes[name] = []
+            if name not in self:
+                dict.__setitem__(self, name, [])
+        if self.changes[name]:
+            self.add(name, self.labels.members(self.kind, segments))
+        else:                                   # (its own lists: add extends them)
+            self.held[name].extend(list(p) if isinstance(p, list) else p for p in segments)
+            self._read_at.pop(name, None)
+
+    def add(self, name: str, ids: Sequence[int]) -> None:
+        """Set ``name`` (new: empty) gets the labels ``ids`` after its members."""
+        if name not in self.held:
+            self.setdefault(name, []).extend(ids)
+            return
+        changes, held = self.changes[name], self.held[name]
+        if changes and changes[-1][0]:
+            changes[-1][1].extend(ids)
+        elif changes:
+            changes.append((True, list(ids)))
+        elif held and isinstance(held[-1], list):    # (no change yet: one more of its labels)
+            held[-1].extend(ids)
+        else:
+            held.append(list(ids))
+        self._read_at.pop(name, None)           # (read again: the labels may be new ones)
+
+    def edit(self, name: str, change: Callable[[List[int]], List[int]]) -> None:
+        """Set ``name``'s members become ``change(members)``; a held set's later members go
+        through ``change`` too (it must keep what it was made with)."""
+        if name not in self.held:
+            self[name] = change(self[name])
+            return
+        dict.__setitem__(self, name, change(self[name]))
+        self.changes[name].append((False, change))
+
+    def discard(self, name: str, gone) -> None:
+        """Set ``name`` without the labels ``gone``."""
+        gone = gone if isinstance(gone, frozenset) else frozenset(gone)
+        self.edit(name, lambda ids: [i for i in ids if i not in gone])
+
+
+class MeshLabels:
+    """The node and element labels in use in a mesh (Geometry's dicts, never replaced), and
+    what a held set's segments (SetTable) hold of them: a list's labels as written, a GENERATE
+    range's those in use, a Members segment's each once."""
+
+    def __init__(self, nodes: dict, elements: dict, aside: set) -> None:
+        self.nodes, self.elements, self.aside = nodes, elements, aside
+        # kind -> (state, the labels in use in order) for within
+        self._ordered: Dict[str, Tuple[tuple, List[int]]] = {}
+
+    def state(self, kind: str) -> tuple:
+        """What differs once other node (``N``) or element (``E``) labels are in use (a new
+        one comes last in its dict)."""
+        mesh = self.nodes if kind == "N" else self.elements
+        return len(mesh), next(reversed(mesh), None), len(self.aside) if kind == "E" else 0
+
+    def in_use(self, kind: str, label: int) -> bool:
+        return label in self.nodes if kind == "N" else label in self.elements or label in self.aside
+
+    def within(self, kind: str, rng: range) -> List[int]:
+        """The labels in use that the range ``rng`` holds, in its order: found through the
+        range or, one longer than the mesh, through the mesh's labels in order."""
+        if len(rng) <= len(self.nodes if kind == "N" else self.elements):
+            if kind == "N":
+                return list(filter(self.nodes.__contains__, rng))
+            return [i for i in rng if i in self.elements or i in self.aside]
+        state = self.state(kind)
+        if self._ordered.get(kind, (None,))[0] != state:
+            mesh = self.nodes if kind == "N" else self.elements
+            self._ordered[kind] = (state, sorted(itertools.chain(
+                mesh, (i for i in (self.aside if kind == "E" else ()) if i not in mesh))))
+        ordered = self._ordered[kind][1]
+        if not rng:
+            return []
+        low, high = sorted((rng[0], rng[-1]))
+        found = ordered[bisect.bisect_left(ordered, low):bisect.bisect_right(ordered, high)]
+        if abs(rng.step) != 1:
+            found = [i for i in found if i in rng]
+        if rng.step < 0:
+            found.reverse()
+        return found
+
+    def members(self, kind: str, segments: Sequence) -> List[int]:
+        """The labels a held set's ``segments`` hold now."""
+        ids: List[int] = []
+        for part in segments:
+            if isinstance(part, range):
+                ids += self.within(kind, part)
+            elif isinstance(part, Members):
+                inner = dedup(self.members(kind, part.segments))
+                ids += inner[::-1] if part.backward else inner
+            else:
+                ids += part
+        return ids
+
+    def complete(self, kind: str, segments: Sequence) -> bool:
+        """Whether every label of the segments' ranges is in use."""
+        count = len(self.nodes) if kind == "N" else len(self.elements) + len(self.aside)
+        for part in segments:
+            if isinstance(part, range):
+                if len(part) > count or not all(self.in_use(kind, i) for i in part):
+                    return False
+            elif isinstance(part, Members) and not self.complete(kind, part.segments):
+                return False
+        return True
+
+
 class Geometry:
     """Live registry of nodes / elements / sets while processing a part."""
 
@@ -2952,24 +3140,22 @@ class Geometry:
         # (plain dicts keep their order too, at 45 bytes an entry less than an OrderedDict)
         self.nodes: Dict[int, Tuple[float, float, float]] = {}
         self.elements: Dict[int, Tuple[str, List[int]]] = {}
-        self.nsets: Dict[str, List[int]] = {}
-        self.elsets: Dict[str, List[int]] = {}
         self.unsorted: set = set()          # node sets declared UNSORTED (keep listing order)
         # a beam in space -> the extra node on its element line, which gives its n1 direction
         # (Converter._onode_n1); not in its connectivity
         self.onodes: Dict[int, int] = {}
         # element labels in use that are no element of the mesh: connectors, load carriers
         self.aside: set = set()
+        # element labels the converter took out of the mesh (remove_element)
+        self.removed: set = set()
+        self.labels = MeshLabels(self.nodes, self.elements, self.aside)
+        self.nsets: SetTable = SetTable(self.labels, "N")
+        self.elsets: SetTable = SetTable(self.labels, "E")
         # the highest node / element label in use (top_node, top_element; None: not known)
         self._top_node: Optional[int] = None
         self._top_element: Optional[int] = None
-        # ("N" / "E", set name) -> the ranges of its *NSET / *ELSET GENERATE lines.  And for a
-        # set with a range too long to write out, of which it takes only the labels there
-        # are, its parts in order: labels, and those ranges as they are (fill_long_ranges)
+        # ("N" / "E", set name) -> the ranges of its *NSET / *ELSET GENERATE lines
         self.generated: Dict[Tuple[str, str], List[range]] = {}
-        self.long_sets: Dict[Tuple[str, str], list] = {}
-        # the highest node / element label of the deck's own mesh (build_geometry)
-        self.deck_top: Dict[str, int] = {"N": 0, "E": 0}
 
     # -- nodes / elements ---------------------------------------------------
     def add_node(self, nid: int, xyz: Tuple[float, float, float]) -> None:
@@ -2985,7 +3171,8 @@ class Geometry:
             self.onodes.pop(eid, None)
 
     def remove_element(self, eid: int) -> None:
-        self.elements.pop(eid, None)
+        if self.elements.pop(eid, None) is not None:
+            self.removed.add(eid)
         if eid == self._top_element:
             self._top_element = None
 
@@ -3018,21 +3205,11 @@ class Geometry:
         self._top_node = self._top_element = None
 
     # -- sets ---------------------------------------------------------------
-    def add_to_nset(self, name: str, ids: Sequence[int], parts: Optional[Sequence] = None) -> None:
-        self._add_members("N", self.nsets, name.upper(), ids, parts)
+    def add_to_nset(self, name: str, ids: Sequence[int]) -> None:
+        self.nsets.add(name.upper(), ids)
 
-    def add_to_elset(self, name: str, ids: Sequence[int], parts: Optional[Sequence] = None) -> None:
-        self._add_members("E", self.elsets, name.upper(), ids, parts)
-
-    def _add_members(self, kind: str, table: Dict[str, List[int]], name: str, ids: Sequence[int],
-                     parts: Optional[Sequence]) -> None:
-        """Set ``name`` gets the labels ``ids``; ``parts``, where a long range is among what
-        gave them: the same with each such range in place of its labels."""
-        if parts is not None and (kind, name) not in self.long_sets:
-            self.long_sets[kind, name] = list(table.get(name, ()))
-        if (kind, name) in self.long_sets:
-            self.long_sets[kind, name].extend(ids if parts is None else parts)
-        table.setdefault(name, []).extend(ids)
+    def add_to_elset(self, name: str, ids: Sequence[int]) -> None:
+        self.elsets.add(name.upper(), ids)
 
     def nset(self, name: str) -> List[int]:
         return self.nsets.get(name.upper(), [])
@@ -3040,42 +3217,22 @@ class Geometry:
     def elset(self, name: str) -> List[int]:
         return self.elsets.get(name.upper(), [])
 
-    def labels(self, kind: str) -> Iterable[int]:
-        """The node (``N``) or element (``E``) labels in use."""
-        return self.nodes if kind == "N" else itertools.chain(self.elements, self.aside)
+    def written_out(self, name: str) -> List[int]:
+        """Element set ``name``'s labels as its cards give them, those of its ranges that no
+        element has among them (a held set of up to ten million; else those in use):
+        *ELCOPY walks its old set as it goes, so a copy whose label the set's ranges hold is
+        copied again."""
+        held = self.elsets.held.get(name)
+        if held is not None and sum(map(len, _pieces(held))) <= 10 ** 7:
+            return list(itertools.chain.from_iterable(_pieces(held)))
+        return list(self.elsets.get(name, []))
 
-    def label_count(self, kind: str) -> int:
-        return len(self.nodes) if kind == "N" else len(self.elements) + len(self.aside)
-
-    def labels_in(self, kind: str, rng: range) -> List[int]:
-        """The labels in use that the range ``rng`` holds, in its order: what an Abaqus set
-        takes of a GENERATE range (found from the mesh's side, for a range longer than it)."""
-        return sorted(filter(rng.__contains__, self.labels(kind)), reverse=rng.step < 0)
-
-    def fill_long_ranges(self, above: Optional[Dict[str, int]] = None) -> None:
-        """Gives every set with a long range the labels its ranges hold now, in its parts'
-        order, as if they had been written out: labels that came after the set's card too.
-        ``above`` (after the planners, which may have taken labels out of a set): of those,
-        only the ones above these labels, by kind (the converter's own nodes and elements)."""
-        new = {kind for kind in "NE" if above is None or
-               any(i > above[kind] for i in self.labels(kind))}
-        for (kind, name), parts in self.long_sets.items():
-            table = self.nsets if kind == "N" else self.elsets
-            if kind not in new or name not in table:
-                continue
-            all_parts: List[int] = []
-            for p in parts:
-                all_parts += self.labels_in(kind, p) if isinstance(p, range) else (p,)
-            if above is not None:
-                have = set(table[name])
-                all_parts = [i for i in all_parts if i in have or i > above[kind]]
-            there = set(all_parts)
-            table[name] = all_parts + [i for i in table[name] if i not in there]
-
-
-# a *NSET / *ELSET GENERATE range longer than this, and than the mesh, is not written out:
-# the set takes the labels of the mesh that it holds
-LONG_RANGE = 100_000
+    def settle(self) -> None:
+        """The mesh is read: a held set whose ranges name only labels it has is written out
+        (no later label is one of theirs); the others stay held."""
+        for kind, table in (("N", self.nsets), ("E", self.elsets)):
+            for name in [n for n, parts in table.held.items() if self.labels.complete(kind, parts)]:
+                table[name] = table[name]       # (the members now, held no longer)
 
 
 def generate_range(fields: Sequence[str]) -> range:
@@ -3100,6 +3257,89 @@ def generate_range(fields: Sequence[str]) -> range:
 def expand_generate(fields: Sequence[str]) -> List[int]:
     """generate_range's ids as a list."""
     return list(generate_range(fields))
+
+
+def _pieces(segments: Sequence) -> Iterator[Sequence[int]]:
+    """The ranges and label lists of a held set's ``segments`` (MeshLabels.members)."""
+    for part in segments:
+        if isinstance(part, Members):
+            yield from _pieces(part.segments)
+        else:
+            yield part
+
+
+def _stand_ins(ids: List[int], stand: Dict[int, int], beside: bool) -> List[int]:
+    """``ids`` with each node that has a stand-in swapped for it, or ``beside`` it."""
+    return dedup(ids + [stand[n] for n in ids if n in stand] if beside else
+                 [stand.get(n, n) for n in ids])
+
+
+def _with_plies(ids: List[int], plies_of: Dict[int, List[int]]) -> List[int]:
+    """``ids`` with the other plies of each split element after it."""
+    new: List[int] = []
+    for i in ids:
+        new.append(i)
+        if i in plies_of:
+            new.extend(plies_of[i][1:])
+    return new
+
+
+def _ranges_of(segments: Sequence) -> List[range]:
+    return [p for p in _pieces(segments) if isinstance(p, range)]
+
+
+def _counts_down(segments: Sequence) -> bool:
+    """Whether set_block would turn the labels of ``segments``, each once, around: a run
+    counting down (written as GENERATE from the lowest).  A list of more than a million
+    labels in several pieces stays as it is."""
+    pieces = [p for p in _pieces(segments) if len(p)]
+    if len(pieces) == 1 and isinstance(pieces[0], range):
+        return pieces[0].step < 0 and len(pieces[0]) >= 3
+    if sum(map(len, pieces)) > 10 ** 6:
+        return False
+    ids = dedup(list(itertools.chain.from_iterable(pieces)))
+    return len(ids) >= 3 and ids[1] < ids[0] and \
+        all(b - a == ids[1] - ids[0] for a, b in zip(ids, ids[1:]))
+
+
+def distinct_labels(ranges: Sequence[range]) -> int:
+    """How many different labels the ranges hold (overlapping ones counted once)."""
+    spans = sorted({(min(r[0], r[-1]), max(r[0], r[-1]), abs(r.step) if len(r) > 1 else 1)
+                    for r in ranges if r})
+    total = k = 0
+    while k < len(spans):                       # a cluster of spans that overlap at a time
+        top, j = spans[k][1], k + 1
+        while j < len(spans) and spans[j][0] <= top:
+            top, j = max(top, spans[j][1]), j + 1
+        total += _distinct_in(spans[k:j])
+        k = j
+    return total
+
+
+def _distinct_in(spans: Sequence[Tuple[int, int, int]]) -> int:
+    """distinct_labels of overlapping (first, last, step) ``spans``: between two of their
+    ends the labels repeat with the steps' least common multiple."""
+    if len(spans) == 1:
+        return (spans[0][1] - spans[0][0]) // spans[0][2] + 1
+    cuts = sorted({x for a, b, _ in spans for x in (a, b + 1)})
+    total = 0
+    for x, y in zip(cuts, cuts[1:]):
+        on = [(a, step) for a, b, step in spans if a <= x and b >= y - 1]
+        if not on:
+            continue
+        period = 1
+        for _, step in on:
+            period = period * step // math.gcd(period, step)
+        if any(step == 1 for _, step in on):
+            total += y - x
+        elif period <= 100_000 or y - x <= 1_000_000:
+            period = min(period, y - x)
+            found = {r for a, step in on for r in range((a - x) % step, period, step)}
+            whole, rest = divmod(y - x, period)
+            total += whole * len(found) + sum(1 for r in found if r < rest)
+        else:                                   # (long strides without a short period)
+            total += sum(len(range((a - x) % step, y - x, step)) for a, step in on)
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -4591,7 +4831,7 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     created: List[int] = []
     kept: Dict[str, bool] = {}                  # type -> a continuum element (else not one)
     flipped = 0
-    for eid in list(geom.elset(old)):
+    for eid in geom.written_out(old.upper()):
         if eid not in geom.elements:
             continue
         typ, conn = geom.elements[eid]
@@ -8703,8 +8943,7 @@ class _Mesh:
                 self._register_orientation(b)
         self.report.card = outer
         self.geom.forget_tops()                 # (the mesh cards write nodes and elements at once)
-        self.geom.fill_long_ranges()            # labels defined after their set's card
-        self.geom.deck_top = {"N": self.geom.top_node(), "E": self.geom.top_element()}
+        self.geom.settle()                      # sets whose ranges the mesh fills
 
     def _apply_imperfections(self, blocks: List[Block]) -> None:
         """*IMPERFECTION cards before the first *STEP (model data), as node shifts in global
@@ -9278,11 +9517,13 @@ class _Mesh:
                              f"left out.", once=True)
             return
         gen = b.has("GENERATE")
-        ids: List[int] = []
-        # where a long range, or a set that has one, gave ids[start:end]: (start, end, parts)
-        longs: List[Tuple[int, int, list]] = []
+        table = self.geom.nsets if kind == "N" else self.geom.elsets
+        parts: list = []                    # the members before ids, where a range or a held
+        ids: List[int] = []                 # set is among them (SetTable.hold)
         key = (kind, name.upper())
-        self.geom.generated.setdefault(key, []).extend(b.ranges)   # (an instance's set)
+        if b.members:                       # (an instance's or the assembly's set)
+            parts.extend(b.members)
+            self.geom.generated.setdefault(key, []).extend(_ranges_of(b.members))
         # Abaqus *NSET, ELSET=... (collect the nodes of an element set) has no ccx
         # equivalent -> expand it to an explicit node list here.
         if kind == "N" and b.has("ELSET") and not b.param("ELSET"):
@@ -9307,43 +9548,37 @@ class _Mesh:
                                      "non-numeric data" if len(rec) > 1 and rec[0] and rec[1]
                                      else "a blank first or last member", at=b)
                     continue
-                self.geom.generated[key].append(rng)
-                if len(rng) > max(LONG_RANGE, self.geom.label_count(kind)):
-                    there = self.geom.labels_in(kind, rng)
-                    longs.append((len(ids), len(ids) + len(there), [rng]))
-                    ids.extend(there)
-                else:
-                    ids.extend(rng)
+                self.geom.generated.setdefault(key, []).append(rng)
+                parts += [ids, rng]
+                ids = []
             else:
                 for tok in f:
                     if _INT_TOKEN(tok):
                         ids.append(int(tok))
                     else:
-                        nested = self.geom.nset(tok) if kind == "N" else self.geom.elset(tok)
                         inner = (kind, tok.upper())
-                        if inner != key:       # (the gaps of its ranges are this set's too)
-                            self.geom.generated[key].extend(self.geom.generated.get(inner, ()))
-                        long = self.geom.long_sets.get(inner)
-                        if long is not None:
-                            longs.append((len(ids), len(ids) + len(nested), list(long)))
-                        if nested or long is not None:
-                            ids.extend(nested)
+                        if inner != key and inner in self.geom.generated:
+                            # (the gaps of its ranges are this set's too)
+                            self.geom.generated.setdefault(key, []).extend(self.geom.generated[inner])
+                        held = table.held.get(tok.upper())
+                        if held is not None:            # its members, whenever they are read
+                            parts.append(ids)
+                            parts.extend(list(x) if isinstance(x, list) else x for x in held)
+                            ids = []
+                            defined = any(len(x) for x in held)
                         else:
+                            nested = table.get(tok.upper(), [])
+                            ids.extend(nested)
+                            defined = bool(nested)
+                        if not defined:
                             self.report.warn(f"Set {name}: member set '{tok}' undefined when used; "
                                              f"verify ordering.", once=True)
-        parts: Optional[list] = list(b.parts) if b.parts else None
-        if longs:
-            parts, at = [], 0
-            for start, end, given in longs:
-                parts += ids[at:start] + given
-                at = end
-            parts += ids[at:]
-        if kind == "N":
-            self.geom.add_to_nset(name, ids, parts)
-            if b.has("UNSORTED"):
-                self.geom.unsorted.add(name.upper())
+        if parts:
+            table.hold(name.upper(), parts + [ids])
         else:
-            self.geom.add_to_elset(name, ids, parts)
+            table.add(name.upper(), ids)
+        if kind == "N" and b.has("UNSORTED"):
+            self.geom.unsorted.add(name.upper())
 
     def _register_film_property(self, b: Block) -> None:
         """*FILM PROPERTY ``b``: its film coefficient where every row gives the same one (the
@@ -9455,7 +9690,7 @@ class _Mesh:
         dropped = len(raw) - len(ids)
         ranges = self.geom.generated.get((kw[0], name.upper()))
         if ranges:
-            gaps = self._range_gaps(kw[0], name.upper(), raw, ids, ranges)
+            gaps = self._range_gaps(kw[0], raw, ids, ranges)
             dropped -= gaps[0]
             if gaps[0] + gaps[1]:
                 self.report.note(f"*{kw} {name}: {gaps[0] + gaps[1]} label(s) of its GENERATE range "
@@ -9481,11 +9716,11 @@ class _Mesh:
             if record is not None:
                 record.record(out[-1 - len(lines)], list(ids))
 
-    def _range_gaps(self, kind: str, name: str, raw: List[int], ids: List[int],
+    def _range_gaps(self, kind: str, raw: List[int], ids: List[int],
                     ranges: List[range]) -> Tuple[int, int]:
-        """The labels of set ``name``'s GENERATE ``ranges`` that name nothing: those among its
-        members ``raw`` that are not written (``ids`` are), and those a long range never put
-        there (labels_in)."""
+        """The labels of a set's GENERATE ``ranges`` that name nothing: those among its
+        members ``raw`` that are not written (``ids`` are), and those that never named a
+        node or element of the mesh (the converter's removals aside)."""
         pool = self.geom.nodes if kind == "N" else self.geom.elements
         gone = [i for i in raw if i not in pool] if len(raw) > len(ids) else []
         left = set(gone)
@@ -9494,13 +9729,15 @@ class _Mesh:
                 break
             left.difference_update([i for i in left if i in rng] if len(left) < len(rng) else
                                    [i for i in rng if i in left])
-        never = 0
-        for rng in dedup([p for p in self.geom.long_sets.get((kind, name), ()) if isinstance(p, range)]):
-            there = sum(1 for i in itertools.chain(ids, gone) if i in rng)
-            if kind == "E":                  # (connectors, surface elements: no gap)
-                there += sum(1 for i in self.geom.aside if i in rng)
-            never += max(0, len(rng) - there)
-        return len(gone) - len(left), never
+        among = [i for i in gone if i not in left]
+        there = set(among)
+        removed = self.geom.removed if kind == "E" else set()
+        for rng in ranges:                       # (connectors, surface elements: no gap)
+            there.update(self.geom.labels.within(kind, rng))
+            if removed:                          # (through the shorter of the two)
+                few, many = (removed, rng) if len(removed) < len(rng) else (rng, removed)
+                there.update(i for i in few if i in many)
+        return len(among), distinct_labels(ranges) - len(there)
 
     def handle_mass(self, b: Block) -> List[str]:
         """``*MASS``: passed through, its values scaled with the deck's other masses where
@@ -11530,12 +11767,12 @@ class _Mesh:
                              f"the converter writes it as a DASHPOTA to a new node along its "
                              f"displacement DOF).", once=True)
             self._reduces(f"{typ} element left out")
-            gone = set(es)
+            gone = frozenset(es)
             for e in es:
                 self.geom.remove_element(e)
             for sname, ids in self.geom.elsets.items():
                 if not gone.isdisjoint(ids):
-                    self.geom.elsets[sname] = [i for i in ids if i not in gone]
+                    self.geom.elsets.discard(sname, gone)
         if made.get("DASHPOT1"):
             self.report.note(f"{made['DASHPOT1']} DASHPOT1 element(s) (a node's DOF to ground; ccx has "
                              f"none) -> DASHPOTA from the node to a new node a model span away along "
@@ -11786,10 +12023,10 @@ class _Mesh:
                     if self._mpc_thermal:
                         self._spring_rows.append([(x, 11, 1.0), (n, 11, -1.0)])
                 rots += 1
-        gone = {e for es in dropped.values() for e in es} | set(loose)
+        gone = frozenset(e for es in dropped.values() for e in es) | frozenset(loose)
         for sname, ids in self.geom.elsets.items() if gone else ():
             if any(e in gone for e in ids):
-                self.geom.elsets[sname] = [i for i in ids if i not in gone]
+                self.geom.elsets.discard(sname, gone)
         for why, es in dropped.items():
             self.report.warn(f"SPRING1 / SPRING2 element(s) {', '.join(map(str, es[:5]))}"
                              f"{' ...' if len(es) > 5 else ''} left out: {why}.", once=True)
@@ -11961,7 +12198,7 @@ class _Mesh:
                     self.geom.add_element(eid, "MASS", [g])
                     ids.append(eid)
                     for s in owners[e]:
-                        self.geom.elsets[s].append(eid)
+                        self.geom.elsets.add(s, [eid])
                     rows = [[(g, k + 1, f[k]) for k in range(3) if abs(f[k]) > 1e-12] for f in frame]
                     rows[0] += self._dir_terms(n, vscale(vn, -1.0), plan=True)
                     for j, rw in enumerate(rows):
@@ -14766,10 +15003,11 @@ class _Mesh:
         for e in found:
             self.geom.set_aside(e)
         self._carriers = found
+        carried = frozenset(found)
         for name, ids in self.geom.elsets.items():
             if any(i in found for i in ids):
                 self._carrier_sets[name] = list(ids)
-                self.geom.elsets[name] = [i for i in ids if i not in found]
+                self.geom.elsets.discard(name, carried)
         self.report.note(f"{len(found)} surface element(s) ({kinds}) left out of the ccx mesh: they "
                          f"have no stiffness and ccx has no such element. The loads they carry "
                          f"(TRVEC, TRSHR, P, BX / BY / BZ) become consistent nodal forces on their nodes; element "
@@ -15395,7 +15633,7 @@ class _Mesh:
             if name in counted or name in self.geom.unsorted:
                 skipped[name] = dedup(add)
             else:
-                ids.extend(add)
+                self.geom.nsets.add(name, add)
         isint = re.compile(r"[-+]?\d+").fullmatch
         copies: Dict[str, str] = {}
         for b in blocks:
@@ -17103,12 +17341,7 @@ class _Mesh:
         for name, ids in list(self.geom.elsets.items()):
             if name in face_sets or not any(i in plies_of for i in ids):
                 continue
-            new: List[int] = []
-            for i in ids:
-                new.append(i)
-                if i in plies_of:
-                    new.extend(plies_of[i][1:])
-            self.geom.elsets[name] = new
+            self.geom.elsets.edit(name, lambda ids: _with_plies(ids, plies_of))
         # the plies of each section, grouped by material and layer orientation field
         for p in plans:
             groups: "OrderedDict[Tuple[str, str], List[int]]" = OrderedDict()
@@ -19872,10 +20105,10 @@ class _Rigid:
         self._plan_rigid_ties(blocks, faces_of, skin_body, members_of, pins_of)
         self._rigid_faces = dict(faces_of)
         self._rewrite_rigid_bodies(bodies, rigid, members_of, pins_of)
-        links = {e for e, (t, _) in rigid.items() if t == "RB3D2"}
+        links = frozenset(e for e, (t, _) in rigid.items() if t == "RB3D2")
         for name, ids in self.geom.elsets.items():
             if any(i in links for i in ids):          # RB3D2: no element in ccx
-                self.geom.elsets[name] = [i for i in ids if i not in links]
+                self.geom.elsets.discard(name, links)
         orphans = [e for e in rigid if e not in body_of]
         if orphans:
             self.report.warn(f"{len(orphans)} rigid element(s) belong to no *RIGID BODY (Abaqus "
@@ -20826,11 +21059,12 @@ class _Rigid:
             if b.keyword == "ROTARY INERTIA" and any(e in done for e in self.geom.elset(
                     (b.param("ELSET") or "").strip())):
                 self._rotary_done.add(id(b))
+        rotaryi = frozenset(done | left)
         for name, ids in self.geom.elsets.items():
             if any(i in done or i in left for i in ids):
                 if any(i in done for i in ids):
                     self._rotaryi_members.setdefault(name, []).extend(i for i in ids if i in done)
-                self.geom.elsets[name] = [i for i in ids if i not in done and i not in left]
+                self.geom.elsets.discard(name, rotaryi)
 
     def _add_rigid_members(self, body: Block, nodes: List[int]) -> None:
         """Make ``nodes`` TIE members of deck *RIGID BODY ``body``: a new TIE NSET with its tie
@@ -21032,13 +21266,13 @@ class _Rigid:
         for s, ways in sorted(named.items()):
             old = self.geom.nset(s)
             for beside in sorted(ways):
-                ids = dedup(old + [stand[n] for n in old if n in stand] if beside else
-                            [stand.get(n, n) for n in old])
+                ids = _stand_ins(old, stand, beside)
                 if s in other or len(ways) > 1:
                     copies[(s, beside)] = self._fresh_name(f"{s}_REF")
                     self.geom.nsets[copies[(s, beside)]] = ids
                 else:
-                    self.geom.nsets[s] = ids
+                    self.geom.nsets.edit(s, lambda old, stand=dict(stand), beside=beside:
+                                         _stand_ins(old, stand, beside))
 
         def spec(tok: str, beside: bool = False) -> str:
             t = tok.strip()
@@ -30207,12 +30441,12 @@ class _Constraints:
             if any("why" in p for p in plans):
                 continue
             todo += plans
-            gone = {p["legacy"] for p in plans}       # (the elements become the *EQUATIONs)
+            gone = frozenset(p["legacy"] for p in plans)    # (the elements become the *EQUATIONs)
             for e in gone:
                 self.geom.remove_element(e)
             for name, ids in self.geom.elsets.items():
                 if any(i in gone for i in ids):
-                    self.geom.elsets[name] = [i for i in ids if i not in gone]
+                    self.geom.elsets.discard(name, gone)
         for plan in todo:
             if "why" in plan:
                 continue
@@ -50421,9 +50655,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 out.extend(b.data)
                 break
         self._uel_cards = [b for b in blocks if b.keyword == "USER ELEMENT"]
-        # (a range past the mesh also holds the nodes and elements made here, as it would
-        # written out)
-        self.geom.fill_long_ranges(above=self.geom.deck_top)
         out.extend(self.emit_geometry())
         mesh = len(out)                         # (the post-passes leave its cards unread)
         out.extend(self._knot_section())
@@ -51651,13 +51882,19 @@ def mkblock(keyword: str, params=None, data=None) -> Block:
     return Block(keyword=keyword, params=p, data=list(data or []))
 
 
-def shifted(rng: range, by: int) -> range:
-    return range(rng.start + by, rng.stop + by, rng.step)
+def _shifted_segments(segments: Sequence, by: int) -> list:
+    """A held set's ``segments`` (MeshLabels.members) with every label ``by`` higher."""
+    return [Members(tuple(_shifted_segments(p.segments, by)), p.backward) if isinstance(p, Members)
+            else range(p.start + by, p.stop + by, p.step) if isinstance(p, range)
+            else [i + by for i in p] for p in segments]
 
 
-def ascending(rng: range) -> range:
-    """``rng``'s labels from the lowest up."""
-    return rng if rng.step > 0 or not rng else range(rng[-1], rng.start + 1, -rng.step)
+def held_set_block(kw: str, name: str, segments: Sequence) -> Block:
+    """The card of a set made of ``segments`` that hold ranges (Block.members): as
+    set_block writes their labels, but for the mesh to say which they are."""
+    block = mkblock(kw, [(kw, name)])
+    block.members = (Members(tuple(segments), _counts_down(segments)),)
+    return block
 
 
 def set_block(kw: str, name: str, ids: Sequence[int]) -> Block:
@@ -52390,15 +52627,14 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             out[-1].placed(elem_card[typ.upper()])
 
     renamed: "OrderedDict[str, str]" = OrderedDict()       # Abaqus set/surface -> ccx name
-    for kw, kind, sets, off in (("NSET", "N", geo.nsets, node_off), ("ELSET", "E", geo.elsets, elem_off)):
+    for kw, sets, off in (("NSET", geo.nsets, node_off), ("ELSET", geo.elsets, elem_off)):
         for sname, ids in sets.items():
             renamed[sname] = namer(inst["name"], sname)
-            out.append(set_block(kw, renamed[sname], [i + off for i in ids]))
-            out[-1].ranges = tuple(shifted(r, off) for r in geo.generated.get((kind, sname), ()))
-            long = geo.long_sets.get((kind, sname), ())
-            out[-1].parts = tuple(shifted(p, off) if isinstance(p, range) else p + off for p in long)
-            if len(long) == 1 and isinstance(long[0], range):
-                out[-1].parts = (ascending(shifted(long[0], off)),)     # (as set_block writes it)
+            if sname in sets.held:      # (a range past the part's mesh: the flat mesh says)
+                out.append(held_set_block(kw, renamed[sname],
+                                          _shifted_segments(sets.held[sname], off)))
+            else:
+                out.append(set_block(kw, renamed[sname], [i + off for i in ids]))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
     # build_geometry call above does): an independent instance can carry its own mesh while
@@ -52631,9 +52867,8 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                         out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)],
                                            [", ".join(rec)]).placed(b))
                         continue
-                    base = shifted(base, off or 0)
                     if base:
-                        spans.append(base)
+                        spans += _shifted_segments([base], off or 0)
                 else:
                     for tok in f:
                         if re.fullmatch(r"[-+]?\d+", tok) and off is not None:
@@ -52641,18 +52876,10 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                         else:
                             kind, val = resolve(tok, "node" if kw == "NSET" else "elem")
                             (ids if kind == "id" else names).append(val)
-            if any(len(r) > LONG_RANGE for r in spans):
-                # kept as ranges, for _register_set to take the mesh's labels of them
-                if len(spans) == 1:                     # (as set_block writes one range)
-                    spans = [ascending(spans[0])]
-                out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)],
-                                   [f"{r.start}, {r[-1]}, {r.step}" for r in spans]).placed(b))
-            else:
-                for r in spans:
-                    ids.extend(r)
-                if ids:
-                    out.append(set_block(kw, name.upper(), ids).placed(b))
-                    out[-1].ranges = tuple(spans)
+            if spans:                       # (a GENERATE card: the mesh says which labels)
+                out.append(held_set_block(kw, name.upper(), spans).placed(b))
+            if ids:
+                out.append(set_block(kw, name.upper(), ids).placed(b))
             if names:
                 out.append(mkblock(kw, [(kw, name.upper())], [", ".join(str(n) for n in names)]).placed(b))
         elif kw == "SURFACE":
