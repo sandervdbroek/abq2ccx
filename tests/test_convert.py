@@ -6117,9 +6117,10 @@ def test_material_and_procedure_options_ccx_lacks():
     # a creep law ccx has no built-in form of: its user law (creep.f)
     assert "*CREEP, LAW=USER\n1e-3, 0.1, 2., 1e4, 8.314\n" in body
     # NO SEPARATION is kept, though ccx ignores it; *RESTART keeps the parameters ccx reads
+    # but OVERLAY, with which ccx 2.23 writes no restart file (task 182)
     assert "*SURFACE BEHAVIOR, NO SEPARATION\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
     assert "*STATIC\n" in body and "\n*DYNAMIC\n0.1, 1.\n" in body
-    assert "*STATIC STABILIZE dropped" in rep.text() and "*RESTART parameter OVERLAY dropped" in rep.text()
+    assert "*STATIC STABILIZE dropped" in rep.text() and "OVERLAY dropped: with it ccx 2.23 errors" in rep.text()
     assert conv.reduced_physics == ["*CREEP, LAW=HYPERBOLIC SINE", "*SURFACE BEHAVIOR, NO SEPARATION",
                                     "*STATIC automatic stabilization (STABILIZE) dropped in a nonlinear step",
                                     "adiabatic heating (*DYNAMIC, ADIABATIC)"]
@@ -28550,6 +28551,305 @@ def test_s8r_strips_written_as_s8_under_approximate():
     body, conv, rep = convert_str(rigid, approximate=True)
     assert "TYPE=S8R" in body and "S8R strips" not in rep.text()
 
+
+# --- task 182: output requests that came out wrong or were dropped needlessly ---
+
+T182_CUBE = """*NODE, NSET=NALL
+1, 1., 0., 0.
+2, 2., 0., 0.
+3, 2., 1., 0.
+4, 1., 1., 0.
+5, 1., 0., 1.
+6, 2., 0., 1.
+7, 2., 1., 1.
+8, 1., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*NSET, NSET=MON
+7
+{model}*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 1, 1.
+{output}*END STEP
+"""
+
+
+def test_history_node_output_global_axes():
+    """B4: history *NODE OUTPUT became *NODE PRINT, which prints a *TRANSFORM node in local
+    axes (Abaqus: global).  GLOBAL=YES is written where the set holds a transformed node, on
+    the history card and on the .dat twin of a field request, unless the card says
+    GLOBAL=NO (validate_with_ccx.py history_output_global_axes)."""
+    tr = "*TRANSFORM, NSET=TOP, TYPE=C\n0., 0., 0., 0., 0., 1.\n"
+    hist = "*OUTPUT, HISTORY\n*NODE OUTPUT, NSET=MON{g}\nU1, U2, U3\n"
+    body, conv, rep = convert_str(T182_CUBE.format(model=tr, output=hist.format(g="")))
+    assert "*NODE PRINT, NSET=MON, GLOBAL=YES\nU\n" in body, body
+    body, conv, rep = convert_str(T182_CUBE.format(model=tr, output=hist.format(g=", GLOBAL=NO")))
+    assert "*NODE PRINT, NSET=MON\nU\n" in body, body
+    body, conv, rep = convert_str(T182_CUBE.format(model="", output=hist.format(g="")))
+    assert "*NODE PRINT, NSET=MON\nU\n" in body, body           # (no transform: as before)
+    beam = """*NODE
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+*ELEMENT, TYPE=B31, ELSET=BEAM
+1, 1, 2
+2, 2, 3
+*NSET, NSET=TIP
+3
+*BEAM SECTION, ELSET=BEAM, MATERIAL=M, SECTION=RECT
+0.1, 0.1
+0., 0., 1.
+*MATERIAL, NAME=M
+*ELASTIC
+210000., 0.3
+*TRANSFORM, NSET=TIP, TYPE=R
+0.70710678, 0.70710678, 0., -0.70710678, 0.70710678, 0.
+*BOUNDARY
+1, 1, 6
+*STEP
+*STATIC
+*CLOAD
+TIP, 1, 10.
+*OUTPUT, FIELD
+*NODE OUTPUT, NSET=TIP
+U
+*ELEMENT OUTPUT
+S
+*END STEP
+"""
+    body, conv, rep = convert_str(beam)
+    assert "*NODE PRINT, NSET=TIP, GLOBAL=YES\nU\n" in body, body
+
+
+def test_reaction_flux_label():
+    """B20: RFL11, the reaction-flux identifier CAE writes, was dropped ('none of its variables
+    exists in ccx') though ccx has RFL."""
+    deck = T182_CUBE.format(model="", output="").replace("C3D8", "DC3D8").replace(
+        "*ELASTIC\n1000., 0.3\n", "*CONDUCTIVITY\n50.\n").replace(
+        "*STATIC\n*CLOAD\nTOP, 1, 1.\n", "*HEAT TRANSFER, STEADY STATE\n*BOUNDARY\nTOP, 11, 11, 100.\n"
+        "*OUTPUT, HISTORY\n*NODE OUTPUT, NSET=BOT\nNT11, RFL11\n*NODE PRINT, NSET=BOT, TOTALS=YES\n"
+        "RFL11\n").replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 11, 11, 0.\n")
+    body, conv, rep = convert_str(deck)
+    assert "*NODE PRINT, NSET=BOT\nNT, RFL\n" in body, body
+    assert "*NODE PRINT, NSET=BOT, TOTALS=YES\nRFL\n" in body, body
+    assert "none of its variables exists in ccx" not in rep.text()
+
+
+def test_output_labels_exact():
+    """B20: MAXECRT, MAXSCRT, PEEQMAX and PEEQT passed because ccx reads only the first four
+    letters of a label, and printed MAXE / MAXS / PEEQ instead; only exact ccx labels (and
+    SDVn, CDISP / CSTRESS) are kept now."""
+    out = ("*OUTPUT, FIELD\n*ELEMENT OUTPUT\nS, E, MAXECRT, MAXSCRT, PEEQMAX, SDV3\n"
+           "*EL PRINT, ELSET=EALL\nS, PEEQT\n")
+    body, conv, rep = convert_str(T182_CUBE.format(model="", output=out))
+    assert "*EL FILE\nS, E, SDV\n" in body, body
+    assert "*EL PRINT, ELSET=EALL\nS\n" in body, body
+    for v in ("MAXECRT", "MAXSCRT", "PEEQMAX", "PEEQT"):
+        assert f"Output variable {v} dropped" in rep.text(), v
+    assert "Output variable PEEQT dropped from *EL PRINT (not a ccx label there: ccx would read it " \
+        "as PEEQ, another variable)" in rep.text()
+    assert A.ccx_label_ok("SDV12", A.CCX_FILE_LABELS) and not A.ccx_label_ok("PEEQT", A.CCX_FILE_LABELS)
+
+
+def test_rotation_output_at_rigid_body_reference_node():
+    """B20: UR / RM on a rigid body's reference node became U / RF of that node (no rotations, no
+    moments), while ccx carries the body's rotation on its ROT NODE: a *NODE PRINT of that node
+    is added (on both versions it prints the deck's 0.01 rotation and the torque).  A kinematic
+    coupling's reference node: a note that ccx keeps its rotation on an internal node."""
+    rigid = ("*NODE\n11, 1., 0., 1.\n12, 2., 0., 1.\n13, 2., 1., 1.\n14, 1., 1., 1.\n"
+             "*ELEMENT, TYPE=R3D4, ELSET=RIG\n2, 11, 12, 13, 14\n*NODE, NSET=RP\n100, 1.5, 0.5, 1.5\n"
+             "*RIGID BODY, REF NODE=RP, ELSET=RIG, TIE NSET=TOP\n")
+    out = "*OUTPUT, HISTORY\n*NODE OUTPUT, NSET=RP\nRF3, RM3, U3, UR3\n"
+    deck = T182_CUBE.format(model=rigid, output=out).replace(
+        "*CLOAD\nTOP, 1, 1.\n", "*BOUNDARY\nRP, 1, 2\nRP, 4, 5\nRP, 6, 6, 0.01\n")
+    body, conv, rep = convert_str(deck)
+    rot = conv._rb_rot[100]
+    assert "*NODE PRINT, NSET=RP_ROT\nU, RF\n" in body, body
+    assert conv.geom.nsets["RP_ROT"] == [rot]
+    assert "of their rotation node(s): ccx carries the body's rotation there" in rep.text()
+    coupling = ("*NODE, NSET=RP\n100, 1.5, 0.5, 1.5\n*SURFACE, TYPE=NODE, NAME=TOPS\nTOP, 1.\n"
+                "*COUPLING, CONSTRAINT NAME=C1, REF NODE=RP, SURFACE=TOPS\n*KINEMATIC\n")
+    body, conv, rep = convert_str(T182_CUBE.format(model=coupling, output=out))
+    assert "RP_ROT" not in body
+    assert "UR / RM at the reference node of a coupling" in rep.text()
+
+
+def test_abaqus_section_print_planned():
+    """B20: Abaqus' *SECTION PRINT (NAME=, SURFACE=, AXES=LOCAL, FREQUENCY=, UPDATE=, anchor line,
+    SOF, SOM, SOAREA, SOCF) went to ccx raw (warnings on every parameter and line, global forces
+    every increment).  It is planned as *INTEGRATED OUTPUT is; SOH -> FLUX in heat transfer."""
+    sp = ("*SURFACE, NAME=STOP\n1, S2\n", "*SECTION PRINT, NAME=SEC1, SURFACE=STOP, AXES=LOCAL, "
+          "FREQUENCY=2, UPDATE=YES\n5, 6, 7\nSOF, SOM, SOAREA, SOCF\n")
+    deck = T182_CUBE.format(model=sp[0], output=sp[1])
+    body, conv, rep = convert_str(deck)
+    assert "*SECTION PRINT, SURFACE=STOP, NAME=SEC1\nSOF, SOM, SOAREA\n" in body, body
+    assert "AXES" not in body.split("*SECTION PRINT, SURFACE")[1].split("\n")[0]
+    text = rep.text()
+    assert "no ccx counterpart for SOCF" in text and "in the section's local axes" in text
+    heat = T182_CUBE.format(model=sp[0], output="*SECTION PRINT, NAME=H1, SURFACE=STOP\nSOH\n").replace(
+        "C3D8", "DC3D8").replace("*ELASTIC\n1000., 0.3\n", "*CONDUCTIVITY\n50.\n").replace(
+        "*STATIC\n*CLOAD\nTOP, 1, 1.\n", "*HEAT TRANSFER, STEADY STATE\n*BOUNDARY\nTOP, 11, 11, 100.\n").replace(
+        "*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 11, 11, 0.\n")
+    body, conv, rep = convert_str(heat)
+    assert "*SECTION PRINT, SURFACE=STOP, NAME=H1\nFLUX\n" in body, body
+
+
+def test_restart_read_warned():
+    """B20: *RESTART, READ passed without a word (ccx then wants <job>.rin from an earlier ccx
+    run); OVERLAY, which ccx reads, stays dropped, now saying why (2.23 errors renaming its
+    restart file with it: illinois_cse_zappullabasictemplate)."""
+    deck = T182_CUBE.format(model="*RESTART, READ, STEP=1\n", output="*RESTART, WRITE, OVERLAY\n")
+    body, conv, rep = convert_str(deck)
+    assert "*RESTART, WRITE\n" in body and "*RESTART, READ, STEP=1\n" in body
+    assert "*RESTART, READ: ccx restarts from <job>.rin" in rep.text()
+    assert "OVERLAY dropped: with it ccx 2.23 errors renaming" in rep.text()
+
+
+def test_el_print_coord():
+    """K12: COORD on *EL PRINT was dropped though ccx prints COOR there."""
+    out = "*EL PRINT, ELSET=EALL\nS, COORD\n*EL FILE\nS, COORD\n"
+    body, conv, rep = convert_str(T182_CUBE.format(model="", output=out))
+    assert "*EL PRINT, ELSET=EALL\nS, COOR\n" in body and "*EL FILE\nS\n" in body, body
+
+
+T182_BEAM = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0.5, 0., 0.
+5, 1.5, 0., 0.
+*ELEMENT, TYPE=B32, ELSET=BEAM
+1, 1, 4, 2
+2, 2, 5, 3
+*NSET, NSET=TIP
+3
+*BEAM SECTION, ELSET=BEAM, MATERIAL=M, SECTION=RECT
+0.1, 0.1
+0., 0., 1.
+{model}*MATERIAL, NAME=M
+*ELASTIC
+210000., 0.3
+*BOUNDARY
+1, 1, 6
+*STEP{nl}
+*STATIC
+*CLOAD
+TIP, 2, 10.
+*OUTPUT, FIELD
+*NODE OUTPUT, NSET=TIP
+U
+*ELEMENT OUTPUT
+SF, SM
+*END STEP
+{more}"""
+
+
+def test_beam_section_forces():
+    """F13: SF / SM on beams were dropped; ccx's *EL FILE, SECTION FORCES with OUTPUT=2D writes
+    them (validate_with_ccx.py beam_section_forces).  Kept dropped, with the reason, where it
+    would not be right: other expanded elements, the converter's knot beams, a linear step
+    after the first."""
+    body, conv, rep = convert_str(T182_BEAM.format(model="", nl="", more=""))
+    assert "*EL FILE, SECTION FORCES, OUTPUT=2D\nS\n" in body, body
+    assert "*NODE FILE, NSET=TIP\nU\n" in body and "*NODE PRINT" not in body
+    assert "xx, yy the shear forces along n1 and n2" in rep.text()
+    shell = ("*NODE\n10, 0., 1., 0.\n11, 1., 1., 0.\n*ELEMENT, TYPE=S4, ELSET=SH\n9, 1, 2, 11, 10\n"
+             "*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n")
+    body, conv, rep = convert_str(T182_BEAM.format(model=shell, nl="", more=""))
+    assert "SECTION FORCES" not in body and "changes the .frd output of the model's S4" in rep.text()
+    knot = ("*NODE, NSET=RP\n100, 2.5, 0., 0.\n*SURFACE, TYPE=NODE, NAME=TS\nTIP, 1.\n"
+            "*COUPLING, CONSTRAINT NAME=C1, REF NODE=RP, SURFACE=TS\n*KINEMATIC\n")
+    body, conv, rep = convert_str(T182_BEAM.format(model=knot, nl="", more=""))
+    if conv.geom.elsets.get(A.KNOT_SET):
+        assert "SECTION FORCES" not in body and "knot beams share beam nodes" in rep.text()
+    # an L-frame: ccx averages the members' section forces at the corner, each in its own axes
+    # (PR #48 review: the column's mid-node N -7.5, V -2.5 for -10 and 0)
+    frame = T182_BEAM.replace("5, 1.5, 0., 0.\n", "5, 1.5, 0., 0.\n6, 2., 0., 0.5\n7, 2., 0., 1.\n").replace(
+        "2, 2, 5, 3\n", "2, 2, 5, 3\n3, 3, 6, 7\n").replace("*NSET, NSET=TIP\n3\n", "*NSET, NSET=TIP\n7\n")
+    body, conv, rep = convert_str(frame.format(model="", nl="", more=""))
+    assert "SECTION FORCES" not in body and "beams meet at an angle at node 3 (a frame" in rep.text()
+    # a straight beam with one element's nodes the other way round: t and n2 turn round, so
+    # ccx's mean at the shared node cancels the shear along n1 and the moment about n1 (PR #48
+    # re-review: M1 0 for 10)
+    turned = T182_BEAM.replace("2, 2, 5, 3\n", "2, 3, 5, 2\n")
+    body, conv, rep = convert_str(turned.format(model="", nl="", more=""))
+    assert "SECTION FORCES" not in body and \
+        "the beams at node 2 are numbered in opposite directions" in rep.text(), rep.text()
+    two = "*STEP\n*STATIC\n*CLOAD\nTIP, 2, 20.\n*END STEP\n"
+    body, conv, rep = convert_str(T182_BEAM.format(model="", nl="", more=two))
+    assert "SECTION FORCES" not in body and "wrong in a step after the first" in rep.text()
+    body, conv, rep = convert_str(T182_BEAM.format(model="", nl=", NLGEOM", more=two.replace(
+        "*STEP\n", "*STEP, NLGEOM\n")))
+    assert "*EL FILE, SECTION FORCES, OUTPUT=2D\nS\n" in body, body
+
+
+def test_output_notes():
+    """B20 notes: element tensors in a model with an orientation on a solid section (also
+    beside unoriented elements) or with shells: one note that ccx writes global components
+    (GLOBAL=NO is not written: ccx averages each element's local values at a shared node, and
+    keeps the undeformed axes; PR #48 review); an all-integer first line of *ELEMENT OUTPUT is
+    section points, not variables; POSITION on *EL PRINT is not 'extrapolated to nodes'; a
+    history *CONTACT OUTPUT and a *CONTACT PRINT of one pair no longer print CFN twice."""
+    ori = "*ORIENTATION, NAME=OR\n0.8660254, 0.5, 0., -0.5, 0.8660254, 0.\n"
+    deck = T182_CUBE.format(model=ori, output="*EL FILE\nS, E\n").replace(
+        "MATERIAL=M\n", "MATERIAL=M, ORIENTATION=OR\n", 1)
+    note = "Element tensors (S, E, ...) in the .frd: ccx writes their components in global axes"
+    body, conv, rep = convert_str(deck)
+    assert "*EL FILE\nS, E\n" in body and "GLOBAL=NO\n" not in body and note in rep.text()
+    mixed = deck.replace("*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n",
+                         "*NODE\n9, 1., 0., 2.\n10, 2., 0., 2.\n11, 2., 1., 2.\n12, 1., 1., 2.\n"
+                         "*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+                         "*ELEMENT, TYPE=C3D8, ELSET=E2\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+                         "*SOLID SECTION, ELSET=E2, MATERIAL=M\n")
+    body, conv, rep = convert_str(mixed)
+    assert note in rep.text() and "GLOBAL=NO\n" not in body
+    out = "*OUTPUT, FIELD\n*ELEMENT OUTPUT\n1, 5\nS\n*EL PRINT, ELSET=EALL, POSITION=CENTROIDAL\nS\n"
+    body, conv, rep = convert_str(T182_CUBE.format(model="", output=out))
+    assert "Output variables 1" not in rep.text() and "line of section point numbers (1, 5)" in rep.text()
+    assert "ccx's *EL PRINT prints the values at the integration points" in rep.text()
+    assert "*EL FILE\nS\n" in body
+    cards = [("CONTACT PRINT", {"SLAVE": "SS", "MASTER": "SM"}, ["CFN", "CFS"]),
+             ("CONTACT PRINT", {"SLAVE": "SS", "MASTER": "SM"}, ["CFN"]),
+             ("CONTACT PRINT", {}, ["CSTR"])]
+    pairs = {}
+    got = A.Converter._once_per_pair(cards, pairs)
+    assert got == [cards[0], cards[2]], got
+
+
+def test_output_planning_once():
+    """R06 #16: _ccx_linear_steps ran four times per conversion and handle_output ran the card
+    builders a second time for their notes; computed once, the notes kept from the planning."""
+    calls = {"iter": 0, "card": 0}
+    real_iter, real_card = A.Converter._ccx_iterated_steps, A.Converter._output_card
+
+    def count_iter(self, *a, **k):
+        calls["iter"] += 1
+        return real_iter(self, *a, **k)
+
+    def count_card(self, *a, **k):
+        calls["card"] += 1
+        return real_card(self, *a, **k)
+    A.Converter._ccx_iterated_steps, A.Converter._output_card = count_iter, count_card
+    try:
+        out = "*EL PRINT, ELSET=EALL\nS, ELKE\n*EL FILE\nS, ELSE\n*NODE PRINT, NSET=MON\nU\n"
+        body, conv, rep = convert_str(T182_CUBE.format(model="", output=out))
+    finally:
+        A.Converter._ccx_iterated_steps, A.Converter._output_card = real_iter, real_card
+    # (one card-builder run per request planned, none again at emission; the iterated-step
+    # reasons once for the output planning, once for the solver facts)
+    assert calls["card"] <= 5 and calls["iter"] <= 2, calls
+    assert "*NODE PRINT, NSET=MON\nU\n" in body
 
 
 # --- task 177: ccx 2.24 ---------------------------------------------------------------------
