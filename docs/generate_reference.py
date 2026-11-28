@@ -742,8 +742,8 @@ TRANSLATED = {
         "filtered against ccx's label list for that card (an unknown `*EL PRINT` label stops ccx); "
         "a print card without a set gets a whole-model set (Abaqus prints everything, ccx "
         "nothing).",
-    "*INTEGRATED OUTPUT / *INTEGRATED OUTPUT SECTION": "→ `*SECTION PRINT` on the surface "
-        "(.dat): ccx prints the total force and its moment about the origin in global axes (SOF, "
+    "*INTEGRATED OUTPUT / *INTEGRATED OUTPUT SECTION / *SECTION PRINT": "→ ccx's `*SECTION "
+        "PRINT` on the surface (.dat), for Abaqus' own `*SECTION PRINT` too: ccx prints the total force and its moment about the origin in global axes (SOF, "
         "SOM), the area (SOAREA), the centroid and the moment about it, for any of the three. A "
         "reference node's SOM, an orientation's axes and SOCF are noted (ccx has none); the "
         "section card is commented.",

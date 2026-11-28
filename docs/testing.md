@@ -395,6 +395,8 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 - `static_then_heat`: a \*STATIC step, then \*HEAT TRANSFER, no initial temperatures
 - `shell_finite_rotation`: shell-node rotations about two axes under NLGEOM: the rotation vector as ccx's mean-rotation angles
 - `table_temperatures`: temperature-dependent material data without initial temperatures
+- `history_output_global_axes`: history \*NODE OUTPUT on a \*TRANSFORM node: printed in global axes, as the .frd
+- `beam_section_forces`: beam SF / SM as ccx's \*EL FILE, SECTION FORCES: a cantilever against beam theory
 - `friction_stick_slope`: a block pushed sideways under pressure: the friction force mu N (ccx 2.24 has no default stick slope)
 - `hyperelastic_zero_higher_d`: a Yeoh cube with D2 = D3 = 0 in confined compression: the stresses against the closed form (ccx 2.24 stops on a zero D2)
 - `explicit_increment_by_version`: explicit C3D8R and C3D8I bars: ccx's stable increment against the converter's estimate for the ccx that runs (2.24 changed both elements' factors), and the C3D8R bar's 20 output frames against 1-D wave theory

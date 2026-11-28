@@ -28681,7 +28681,7 @@ def test_rotation_output_at_rigid_body_reference_node():
     deck = T182_CUBE.format(model=rigid, output=out).replace(
         "*CLOAD\nTOP, 1, 1.\n", "*BOUNDARY\nRP, 1, 2\nRP, 4, 5\nRP, 6, 6, 0.01\n")
     body, conv, rep = convert_str(deck)
-    rot = conv._rb_rot[100]
+    rot = conv.summary().rotation_nodes[100]
     assert "*NODE PRINT, NSET=RP_ROT\nU, RF\n" in body, body
     assert conv.geom.nsets["RP_ROT"] == [rot]
     assert "of their rotation node(s): ccx carries the body's rotation there" in rep.text()
