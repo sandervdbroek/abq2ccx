@@ -23090,8 +23090,12 @@ class _Materials:
             self._reduces("BCs released at once by *BOUNDARY, OP=NEW (Abaqus takes their reactions "
                           "off over the step)")
         else:
+            # (a user material can depend on the path without state variables: the converter
+            # cannot tell, so the note says so)
+            umat = (" (a user material that depends on the path without state variables would "
+                    "change that)" if "USER MATERIAL" in self._deck_kws else "")
             self.report.note(f"{text}; the end state is the same here (no plasticity, creep, "
-                             f"stateful user material or contact), the increments in between "
+                             f"stateful user material or contact){umat}, the increments in between "
                              f"differ.", once=True)
 
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
@@ -41809,8 +41813,10 @@ class _Loads:
                 st.proc not in ("HEAT TRANSFER", "") for st in self.steps.steps[self.emit.no:]):
             self.report.note("*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE kept in a heat transfer "
                              "step: ccx keeps field controls for the later steps too, where they act on "
-                             "the displacements (Abaqus: the temperatures only); give those steps a "
-                             "*CONTROLS, RESET to restore the defaults.", once=True)
+                             "the displacements (Abaqus: the temperatures only). A *CONTROLS, RESET "
+                             "in those steps restores ccx's defaults, but it resets the "
+                             "time-incrementation controls as well: repeat the deck's other "
+                             "*CONTROLS cards after it.", once=True)
         if b.uparam("ANALYSIS") != "DISCONTINUOUS" or b.has("PARAMETERS") or b.has("RESET"):
             return self.passthrough(b)
         self.report.note("*CONTROLS, ANALYSIS=DISCONTINUOUS -> *CONTROLS, PARAMETERS=TIME "

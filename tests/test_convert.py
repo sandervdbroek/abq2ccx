@@ -29046,7 +29046,12 @@ def test_bc_released_in_a_static_step():
     assert "With a user material with state variables the path matters" in rep.text() and \
         any(r.startswith("BCs released at once") for r in conv.reduced_physics)
     _, conv, rep = convert_str(deck.format(umat.replace("*Depvar\n{}\n", "")))
-    assert "the end state is the same here" in rep.text()
+    # (the converter cannot tell a path-dependent user material without state variables: the
+    # note says so; PR #50 re-review)
+    assert "the end state is the same here" in rep.text() and \
+        "a user material that depends on the path without state variables" in rep.text()
+    _, conv, rep = convert_str(deck.format(unused))
+    assert "a user material that depends on the path" not in rep.text()
 
 
 def test_resolved_base_flagged_where_not_one_static_solve():
