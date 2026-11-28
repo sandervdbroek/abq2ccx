@@ -48,6 +48,7 @@ import difflib
 import functools
 import gc
 import glob
+import heapq
 import itertools
 import json
 import math
@@ -3260,15 +3261,27 @@ class Geometry:
     def elset(self, name: str) -> List[int]:
         return self.elsets.get(name.upper(), [])
 
-    def written_out(self, name: str) -> List[int]:
-        """Element set ``name``'s labels as its cards give them, those of its ranges that no
-        element has among them (a held set of up to ten million; else those in use):
-        *ELCOPY walks its old set as it goes, so a copy whose label the set's ranges hold is
-        copied again."""
+    def walk_elset(self, name: str) -> Iterator[int]:
+        """Element set ``name``'s members in a walk of its list written out: an element made
+        during the walk whose label a range of the set holds further on is walked too
+        (*ELCOPY, which walks its old set as it makes the copies, copies those again)."""
         held = self.elsets.held.get(name)
-        if held is not None and sum(map(len, _pieces(held))) <= 10 ** 7:
-            return list(itertools.chain.from_iterable(_pieces(held)))
-        return list(self.elsets.get(name, []))
+        if held is None:
+            yield from list(self.elsets.get(name, []))
+            return
+        for piece in _pieces(held):
+            if not isinstance(piece, range):
+                yield from piece
+                continue
+            way = 1 if piece.step > 0 else -1
+            ahead = [way * i for i in self.labels.within("E", piece)]       # (a heap: sorted)
+            while ahead:
+                eid = way * heapq.heappop(ahead)
+                count = len(self.elements)
+                yield eid
+                for new in itertools.islice(reversed(self.elements), len(self.elements) - count):
+                    if new in piece and way * new > way * eid:
+                        heapq.heappush(ahead, way * new)
 
     def settle(self) -> None:
         """The mesh is read: a held set whose ranges name only labels it has is written out
@@ -4874,7 +4887,7 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     created: List[int] = []
     kept: Dict[str, bool] = {}                  # type -> a continuum element (else not one)
     flipped = 0
-    for eid in geom.written_out(old.upper()):
+    for eid in geom.walk_elset(old.upper()):
         if eid not in geom.elements:
             continue
         typ, conn = geom.elements[eid]

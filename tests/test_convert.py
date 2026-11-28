@@ -30878,6 +30878,11 @@ def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
     _, conv, _ = convert_str("*Elset, elset=EE, generate\n1, 301\n" + HEX +
                              "*Elcopy, old set=EE, element shift=100, shift nodes=0, new set=EC\n")
     assert sorted(conv.geom.elements) == [1, 101, 201, 301, 401] and conv.geom.elset("EC") == [101, 201, 301, 401]
+    for line, shift, copies in (("1, 20000001", 10000000, [10000001, 20000001, 30000001]),
+                                ("20000001, 1, -1", 100, [101])):      # (a copy behind the walk)
+        _, conv, _ = convert_str(f"*Elset, elset=EE, generate\n{line}\n" + HEX +
+                                 f"*Elcopy, old set=EE, element shift={shift}, shift nodes=0, new set=EC\n")
+        assert conv.geom.elset("EC") == copies, (line, conv.geom.elset("EC"))
 
 
 def test_the_gap_note_counts_each_label_once():
