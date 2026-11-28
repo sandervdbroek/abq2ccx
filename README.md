@@ -18,7 +18,7 @@ command (`abq2ccx model.inp`, same options):
 ```bash
 pipx install abq2ccx                                       # from PyPI
 pipx install git+https://github.com/sandervdbroek/abq2ccx  # the latest main
-conda install -c conda-forge calculix=2.23                 # CalculiX 2.23, to run the decks
+conda install -c conda-forge calculix                      # CalculiX, to run the decks
 ```
 
 ```bash
@@ -173,7 +173,9 @@ The [architecture guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs
 * The converter checks structure, and physics on its benchmarks — not on your model. Run ccx
   and sanity-check the results.
 
-Validated on CalculiX 2.23 (conda-forge's `calculix` 2.23 build 2); written for 2.22–2.23.
+Validated on CalculiX 2.23 (conda-forge's `calculix` 2.23 build 2) and 2.24 (built from its
+sources). The converter writes for 2.23 unless told otherwise: `--ccx-version 2.24`, or
+`--run` with a 2.24 ccx.
 
 ## Examples
 

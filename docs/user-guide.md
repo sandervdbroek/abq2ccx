@@ -6,13 +6,16 @@
   anywhere or run it from the repository, or install it as the `abq2ccx` command with
   `pipx install abq2ccx`, or the latest main with
   `pipx install git+https://github.com/sandervdbroek/abq2ccx` (`pip install .` in a clone).
-* CalculiX (`ccx`) 2.23 only to run the result: `conda install -c conda-forge calculix=2.23`
+* CalculiX (`ccx`) 2.23 or 2.24 only to run the result: `conda install -c conda-forge calculix`
   installs it on Linux, macOS and Windows. `--run` and `validate_with_ccx.py` take `$CCX`
   (`--run` also `--ccx PATH`), else look on `PATH`, then in the install folders of programs
   that ship ccx (PrePoMax and bConverged on Windows) and Homebrew/MacPorts. A conda
   environment's ccx on Windows needs no `conda activate`: it runs with the folders activation
-  would put on `PATH`. `--run` prints the version it runs and warns if it is not 2.22 or 2.23,
-  the versions the converter targets.
+  would put on `PATH` (`ccx` first, then upstream's `ccx_2.24`, `ccx_2.23`, ...). `--run` prints
+  the ccx and version it runs, converts for that version, and warns if it is not 2.23 or 2.24,
+  the versions the converter targets. Without `--run` it converts for 2.23 unless
+  `--ccx-version 2.24` says otherwise; a few cards differ between them
+  ([compatibility](compatibility.md#version-notes)).
 
 ## Command line
 
@@ -37,6 +40,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--solid-dof` | expand `ENCASTRE`/`PINNED`/`*SYMM` to DOFs 1–3 only (solid-only models) |
 | `--approximate` | allow the physics approximations [below](#--approximate), each flagged `[APPROX]` |
 | `--abaqus-umat` | write `*USER MATERIAL` materials for ccx's Abaqus-UMAT interface, to run a ccx built with the deck's UMAT ([below](#--abaqus-umat)) |
+| `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.23; with `--run`, the version of the ccx that runs) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
 | `--check` | parse, convert and report; write nothing |
 | `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
@@ -389,7 +393,7 @@ Edit the Abaqus deck and convert again rather than editing these by hand.
 import abq2ccx
 
 result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False,
-                              max_ply_elements=1000000)
+                              ccx_version=None, max_ply_elements=1000000)
 # or: abq2ccx.convert_text(deck_string, base_dir=".")  — *INCLUDE paths relative to base_dir,
 #     the report names the text "<text>" (name=...); no file is written
 
@@ -405,7 +409,7 @@ result.ok             # False if nothing could be converted
 
 The lower-level pieces are `read_blocks(path, report)` (parse, follow `*INCLUDE`;
 `text=` and `base_dir=` read a string) and
-`Converter(report, Options(solid_dof, approximate, abaqus_umat, max_ply_elements)).convert(blocks)`
+`Converter(report, Options(solid_dof, approximate, abaqus_umat, ccx_version, max_ply_elements)).convert(blocks)`
 (one deck per `Converter`); the [architecture guide](architecture.md) describes them. `classify_ccx_run(returncode, stdout,
 stderr, job)` is the solve judge that `--run`, `validate_with_ccx.py` and the corpus tests
 share; `ccx_results_digest(job)` is the digest `--run` prints, and `frd_index`, `frd_rows`

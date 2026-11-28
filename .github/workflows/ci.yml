@@ -2,8 +2,15 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A newer push to a pull request cancels the older run.  Every other run (a push to main, a manual
+# one) has a group of its own: none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -45,8 +52,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           check-latest: true      # "3.x": the newest release, not the runner's cached one
+      # the documented way, without pytest
       - name: Unit tests
         run: python tests/test_convert.py
+      # pytest: a CI tool like pyflakes, pinned (8.4 is the last for Python 3.9).  The corpus
+      # tests that need no corpus run only here; the others return at once without corpus/files
+      - name: Unit tests and offline corpus tests under pytest
+        run: |
+          python -m pip install "pytest==8.4.2; python_version < '3.10'" "pytest==9.2.0; python_version >= '3.10'"
+          python -m pytest tests/test_convert.py -q
+          python -m pytest tests/test_corpus.py -q
       - name: Generated references match the code
         run: |
           python docs/generate_reference.py
@@ -60,17 +75,24 @@ jobs:
           test -s ci-out/nle10_thickplate_ccx.inp
 
   validate:
-    name: validate_with_ccx.py (${{ matrix.name }}, ccx 2.23)
+    name: validate_with_ccx.py (${{ matrix.name }}, ccx ${{ matrix.ccx_version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # a ccx 2.24 leg may fail without failing the run, until the checks' expectations are split
+    # by ccx version
+    continue-on-error: ${{ matrix.ccx_version == '2.24' }}
     strategy:
       fail-fast: false
       matrix:
+        # the "ccx 2.23" names are required checks of main: keep them.  calculix: the conda-forge
+        # spec after "calculix="
         include:
           - name: Linux
             os: ubuntu-24.04
             python: "3.x"
             ccx: bin/ccx
+            ccx_version: "2.23"
+            calculix: "2.23=*_2"
           # Python 3.13 reads and writes files in the code page (cp1252) unless told otherwise,
           # as Pythons before 3.15 do, and the runner image has it (3.9 takes 35 s to install);
           # conda installs Windows programs under Library\bin
@@ -78,6 +100,20 @@ jobs:
             os: windows-latest
             python: "3.13"
             ccx: Library/bin/ccx.exe
+            ccx_version: "2.23"
+            calculix: "2.23=*_2"
+          - name: Linux
+            os: ubuntu-24.04
+            python: "3.x"
+            ccx: bin/ccx
+            ccx_version: "2.24"
+            calculix: "2.24"
+          - name: Windows
+            os: windows-latest
+            python: "3.13"
+            ccx: Library/bin/ccx.exe
+            ccx_version: "2.24"
+            calculix: "2.24"
     env:
       OMP_NUM_THREADS: "1"
     steps:
@@ -86,20 +122,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       # conda-forge's calculix 2.23 build 2 is the ccx the converter is validated on (on
-      # Windows built by MinGW GCC against the UCRT); OpenBLAS
-      # on both, where Windows would default to MKL
+      # Windows built by MinGW GCC against the UCRT); 2.24 is conda-forge's newest build of it.
+      # OpenBLAS on both, where Windows would default to MKL
       - uses: mamba-org/setup-micromamba@v3
         id: calculix
         with:
           environment-name: ccx
           create-args: >-
             --channel conda-forge
-            calculix=2.23=*_2
+            calculix=${{ matrix.calculix }}
             libblas=*=*openblas
           init-shell: none
-      - name: validate_with_ccx.py
+      - name: ccx version
         env:
           CCX: ${{ steps.calculix.outputs.environment-path }}/${{ matrix.ccx }}
+          CCX_VERSION: ${{ matrix.ccx_version }}
         run: |
           # $CCX as --run finds it: on Windows with its conda environment's folders on PATH,
           # where conda's Windows ccx finds its ARPACK DLL (Library\mingw-w64\bin)
@@ -113,10 +150,16 @@ jobs:
           print("ccx", version, "at", exe)
           for d in abq2ccx._conda_dll_dirs(exe) or [os.path.dirname(exe)]:
               print(" ", d, sorted(f for f in os.listdir(d) if f.lower().endswith(".dll")))
-          if version != "2.23":
+          if version != os.environ["CCX_VERSION"]:
               p = subprocess.run([exe, "-v"], env=env, capture_output=True)
               sys.exit(f"{abq2ccx._exit_code_text(p.returncode)}: {p.stdout!r} {p.stderr!r}")
           EOF
+      # after a wrong version too: validate.log then shows what that ccx does
+      - name: validate_with_ccx.py
+        if: ${{ !cancelled() && steps.calculix.outcome == 'success' }}
+        env:
+          CCX: ${{ steps.calculix.outputs.environment-path }}/${{ matrix.ccx }}
+        run: |
           [ "$RUNNER_OS" = Windows ] || ulimit -f 4194304      # Windows has no file-size limit
           python validate_with_ccx.py | tee validate.log    # fails on a SKIP not on its expected list
           python -c "import os, sys; sys.exit('Using ccx: ' + os.path.abspath(os.environ['CCX']) not in open('validate.log', errors='replace').read())"
@@ -128,6 +171,15 @@ jobs:
           if not re.search(rf"^SKIP total: {n}\b", log, re.M):
               sys.exit(f"{n} SKIP lines in validate.log, but its SKIP total differs")
           EOF
+      # the only record of what a leg's ccx did, a failed or timed-out leg's too
+      - name: Keep validate.log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: validate-log-${{ matrix.name }}-ccx-${{ matrix.ccx_version }}
+          path: validate.log
+          if-no-files-found: warn
+          overwrite: true                    # a re-run of the job writes it again
       - name: abq2ccx --run
         env:
           CCX: ${{ steps.calculix.outputs.environment-path }}/${{ matrix.ccx }}
