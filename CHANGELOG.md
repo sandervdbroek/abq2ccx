@@ -185,6 +185,13 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **Faster on large models.** Very wide set ranges (`1, 9999999` for "all nodes"), thousands of
+  springs, dashpots or connectors, many distributed load lines, large coupling constraints and
+  many materials now convert in about a second or less where they took up to half a minute, and
+  wide ranges no longer need gigabytes of memory. A Python program that converts many decks no
+  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning.
+* **More correct answers.** A load on a composite continuum shell (written as one solid per
+  ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 
 ### Details
 
@@ -759,6 +766,24 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+
+* **Speed and memory on large models** — the converted deck is unchanged except where said.
+  A `*NSET` / `*ELSET, GENERATE` range longer than 100 000 and than the mesh takes the labels
+  there are in it instead of being written out (1e7 on 8 nodes: 7.6 s and 2.1 GB, now under
+  0.01 s; 1e9 converts), and the labels of a range that name nothing are a note naming their
+  number (labels listed one by one that name nothing are still a warning). New node and element
+  labels come from one counter (1 600 grounded connectors on 32 000 elements: 13.6 s → 1.1 s;
+  4 000 springs on transformed nodes: 2.7 s → 0.5 s). Converted loads are looked up by node DOF
+  (16 000 beam line loads: 22 s → 0.8 s), the equation pass no longer rescans an equation's
+  terms or every later `*BOUNDARY` (a distributing coupling on 10 000 nodes: 11 s → 0.6 s), the
+  material planners apply their card changes in one pass (2 000 materials: 4 s → 0.3 s), and the
+  deck reader leaves no reference cycle (a conversion of a 35 000-node deck kept 6 MB).
+* **Ply faces** — a surface or face load line naming a split continuum shell or composite solid
+  by element number now names its ply solids by their numbers, and a set's face gets one element
+  set, where each line made a set of its own (a 19 600-element deck: 3 `*ELSET` cards instead
+  of 19 603). Loads and boundary faces are the same (same results on ccx 2.23 and 2.24); but a load
+  a later step gave again on such a face or element, which went to ccx beside the earlier one,
+  now replaces it (a two-step strip: step 2 was 48 % off).
 
 ## 1.7.0 (November 2026)
 

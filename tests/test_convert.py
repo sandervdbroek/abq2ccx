@@ -11,6 +11,7 @@ expectations.
 """
 
 import dataclasses
+import gc
 import io
 import math
 import os
@@ -18,6 +19,8 @@ import re
 import shutil
 import sys
 import tempfile
+import tracemalloc
+import weakref
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -22081,7 +22084,7 @@ def test_continuum_shell_plies_split_with_shared_interface_nodes():
     # faces: the top on the last ply, the bottom on the first, a side face on every ply
     assert _card_at(body, "*SURFACE, NAME=TOP") == ["PLATE_S2_PLIES, S2"] and g.elset("PLATE_S2_PLIES") == [4, 6]
     assert g.elset("PLATE_S1_PLIES") == [1, 2] and g.elset("E2_S4_PLIES") == [2, 5, 6]
-    assert "ABQ2CCX_E2_S4_PLIES, P4, 1." in body and "ABQ2CCX_PLIES_2, BZ, -1." in body
+    assert "2, P4, 1.\n5, P4, 1.\n6, P4, 1." in body and "ABQ2CCX_PLIES_2, BZ, -1." in body
     assert g.elset("ABQ2CCX_PLIES_2") == [2, 5, 6]
     assert "PLATE_S2_PLIES, P2, 0.1" in body                     # *DSLOAD on the top face
     # one solid section per material and layer angle, with the ply axes; ENCASTRE on solids
@@ -29919,6 +29922,252 @@ def test_equation_on_sets_whose_names_look_numeric():
     body, _, rep = convert_str(deck)
     assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
     assert "set-name terms resolved to node numbers" in rep.text()
+
+
+def _events(deck):
+    """The trace events (lines, calls) inside abq2ccx while ``deck`` converts: a loop over the
+    whole model for each of its cards shows as events that grow faster than the deck."""
+    count = [0]
+
+    def inside(frame, event, arg):
+        count[0] += 1
+        return inside
+
+    def entry(frame, event, arg):
+        return inside(frame, event, arg) if frame.f_code.co_filename == A.__file__ else None
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    old = sys.gettrace()
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        sys.settrace(entry)
+        try:
+            convert(path)
+        finally:
+            sys.settrace(old)
+    finally:
+        os.unlink(path)
+    return count[0]
+
+
+def _grows_with_the_deck(deck, n):
+    one, two = _events(deck(n)), _events(deck(2 * n))
+    assert two < 2.4 * one, f"{n}: {one} events, {2 * n}: {two}"
+
+
+def test_a_long_generate_range_takes_the_labels_there_are():
+    # "1, 9999999" for "all nodes" was written out in full before it was cut to the mesh
+    # (1e7: 1.8 GB, 1e9: not to be held), and the labels naming nothing were warned
+    for last in (10 ** 7, 10 ** 9):
+        deck = (HEX_MODEL + f"*Nset, nset=EVERY, generate\n1, {last}\n*Elset, elset=ALL_E, generate\n"
+                f"{last}, 1, -1\n*Step\n*Static\n*Dload\nALL_E, P2, 1.\n*Node print, nset=EVERY\nU\n*End Step\n")
+        tracemalloc.start()
+        try:
+            body, conv, rep = convert_str(deck)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 5e7, (last, peak)
+        assert conv.geom.nset("EVERY") == list(range(1, 9)) and "*NSET, NSET=EVERY, GENERATE\n1, 8, 1" in body
+        assert conv.geom.elset("ALL_E") == [1] and "*ELSET, ELSET=ALL_E\n1\n" in body
+        assert f"*NSET EVERY: {last - 8} label(s) of its GENERATE range name no node" in rep.text()
+        assert f"*ELSET ALL_E: {last - 1} label(s) of its GENERATE range name no element" in rep.text()
+        assert "reference undefined" not in rep.text()
+
+
+def test_a_long_generate_range_holds_later_labels_and_passes_to_the_sets_that_name_it():
+    # a set given before its nodes keeps them, a set naming it has its labels and gaps, and a
+    # label given on its own that names nothing is still warned
+    deck = ("*Nset, nset=EARLY, generate\n1, 300000\n*Nset, nset=MIX, generate\n3, 300000\n1, 2\n" + HEX_MODEL +
+            "*Nset, nset=BOTH\nEARLY, 5000000\n*Nset, nset=SHORT, generate\n7, 20\n"
+            "*Step\n*Static\n*Node print, nset=BOTH\nU\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert conv.geom.nset("EARLY") == list(range(1, 9)) and conv.geom.nset("SHORT") == list(range(7, 21))
+    assert conv.geom.nset("MIX") == [3, 4, 5, 6, 7, 8, 1, 2]       # as written out
+    assert "*NSET, NSET=BOTH, GENERATE\n1, 8, 1" in body and "*NSET, NSET=SHORT\n7, 8\n" in body
+    text = rep.text()
+    assert "*NSET EARLY: 299992 label(s)" in text and "*NSET BOTH: 299992 label(s)" in text
+    assert "*NSET BOTH: 1 member(s) reference undefined nodes" in text, text
+    assert "*NSET SHORT: 12 label(s) of its GENERATE range name no node" in text
+
+
+def test_long_generate_ranges_of_parts_and_instances():
+    cube = "".join(f"{i}, {x}, {y}, {z}\n" for i, (x, y, z) in enumerate(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1))
+
+    def deck(part, asm):
+        return ("*Part, name=P\n*Node\n" + cube + "*Element, type=C3D8, elset=EALL\n1, 1,2,3,4,5,6,7,8\n"
+                f"*Nset, nset=PN, generate\n1, {part}\n*Solid Section, elset=EALL, material=M\n*End Part\n"
+                "*Assembly, name=A\n*Instance, name=I1, part=P\n*End Instance\n"
+                "*Instance, name=I2, part=P\n2., 0., 0.\n*End Instance\n"
+                f"*Nset, nset=AN, instance=I2, generate\n1, {asm}\n*End Assembly\n"
+                "*Material, name=M\n*Elastic\n1000., 0.3\n*Step\n*Static\n*Node print, nset=AN\nU\n*End Step\n")
+    # as the same sets written with ranges short enough to write out
+    short, _, _ = convert_str(deck(50000, 60000))
+    tracemalloc.start()
+    try:
+        body, conv, rep = convert_str(deck(10 ** 7, 10 ** 8))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5e7, peak
+    assert body == short
+    assert conv.geom.nset("AN") == list(range(9, 17))
+    assert f"*NSET AN: {10 ** 8 - 8} label(s)" in rep.text() and f"*NSET I2_PN: {10 ** 7 - 8} label(s)" in rep.text()
+
+
+def test_new_labels_come_from_one_counter():
+    # every node and element the converter makes took a pass over the whole mesh for its label
+    g = A.Geometry()
+    for n in (1, 9, 5):
+        g.add_node(n, (0.0, 0.0, 0.0))
+    for e in (7, 2):
+        g.add_element(e, "C3D8", [])
+    assert (g.top_node(), g.top_element()) == (9, 7)
+    for _ in range(3):                          # two users in turn get distinct labels
+        g.add_node(g.top_node() + 1, (0.0, 0.0, 0.0))
+        g.add_element(g.top_element() + 1, "MASS", [1])
+    assert (g.top_node(), g.top_element()) == (12, 10) and len(g.nodes) == 6 and len(g.elements) == 5
+    for e in (10, 9, 8):                        # a freed label is given again, as before
+        g.remove_element(e)
+    assert g.top_element() == 7
+    g.set_aside(7)                              # a connector keeps its label
+    assert g.top_element() == 7 and 7 not in g.elements
+    g.add_node(3, (0.0, 0.0, 0.0))
+    assert g.top_node() == 12
+    g.nodes[13] = (0.0, 0.0, 0.0)               # a write past add_node onto the next label
+    assert g.top_node() == 13
+    # springs, dashpots and point masses on one mesh: no label twice
+    deck = (HEX_MODEL + "*Transform, nset=TOP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+            "*Element, type=SPRING1, elset=SP\n2, 5\n3, 6\n*Element, type=DASHPOT1, elset=DA\n4, 7\n"
+            "*Spring, elset=SP\n1\n100.\n*Dashpot, elset=DA\n2\n10.\n*Step\n*Dynamic\n0.1, 1.\n*End Step\n")
+    deck = deck.replace("*Transform", "*Nset, nset=TOP\n5, 6, 7, 8\n*Transform")
+    body, conv, rep = convert_str(deck)
+    labels = [int(ln.split(",")[0]) for card in ("\n" + body.split("*STEP")[0]).split("\n*NODE\n")[1:]
+              for ln in card.split("\n*", 1)[0].split("\n") if ln[:1].isdigit()]
+    assert labels == list(range(1, 12)), labels
+
+
+def test_converted_loads_meet_their_clashes_through_an_index():
+    # each converted load looked at every other one (16 000 *DLOAD lines on beams: 23 s)
+    def deck(n, extra=""):
+        return ("*Node\n" + "".join(f"{i}, {i - 1}.0, 0., 0.\n" for i in range(1, n + 2)) +
+                "*Element, type=B31, elset=BM\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, n + 1)) +
+                "*Elset, elset=THREE\n3\n*Beam Section, section=RECT, elset=BM, material=M\n0.1, 0.1\n0., 1., 0.\n*Material, name=M\n"
+                "*Elastic\n210000., 0.3\n*Amplitude, name=A\n0., 0., 1., 1.\n*Boundary\n1, 1, 6\n*Step\n*Static\n"
+                "*Dload\n" + "".join(f"{i}, PZ, 1.\n" for i in range(1, n + 1)) + extra + "*End Step\n")
+    _grows_with_the_deck(deck, 600)
+    body, conv, rep = convert_str(deck(6, "*Dload, amplitude=A\nTHREE, PZ, 1.\n"))
+    assert "shares nodes with another converted load (PZ on 2)" in " ".join(rep.text().split()), rep.text()
+    emit = A.EmitState()
+    for k, nodes in enumerate(((1, 2), (3, 4), (2, 3))):
+        key, forces = ("DLOAD", str(k), "PZ"), {(n, 3): 1.0 for n in nodes}
+        emit.nodal_loads[key] = (forces, None)
+    assert [k[1] for k in emit.loads_sharing({(3, 3): 0.0})] == ["1", "2"]
+    emit.nodal_loads[("DLOAD", "0", "PZ")][0][(4, 3)] = 1.0          # forces added to a load
+    emit.index_load(("DLOAD", "0", "PZ"), [(4, 3)], new=False)
+    del emit.nodal_loads[("DLOAD", "2", "PZ")]
+    assert [k[1] for k in emit.loads_sharing({(4, 3): 0.0})] == ["0", "1"]
+
+
+def test_constraint_settling_grows_with_the_deck():
+    # a pass over every later *BOUNDARY for each *EQUATION on a node with a *TRANSFORM, and
+    # over an equation's terms for each term (a distributing coupling on 10 000 nodes: 10 s)
+    def deck(n):
+        nodes = "".join(f"{2 * i + k + 1}, {i}., {k}., 0.\n" for i in range(n) for k in (0, 1))
+        elems = "".join(f"{i + 1}, {2 * i + 1}, {2 * i + 3}, {2 * i + 4}, {2 * i + 2}\n" for i in range(n - 1))
+        return ("*Node, nset=NALL\n" + nodes + "*Element, type=CPS4, elset=E\n" + elems +
+                "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+                "*Transform, nset=NALL\n0.8, 0.6, 0., -0.6, 0.8, 0.\n*Equation\n" +
+                "".join(f"2\n{2 * i + 2}, 2, 1., {2 * i + 1}, 2, -1.\n" for i in range(n)) +
+                "*Boundary\n" + "".join(f"{2 * i + 1}, 1, 1\n" for i in range(n)) + "*Step\n*Static\n*End Step\n")
+    _grows_with_the_deck(deck, 500)
+    assert A.repeated([(1, 1), (2, 1), (1, 1), (1, 2)]) == {(1, 1)} and A.repeated([(1, 1), (1, 2)]) == set()
+
+
+def test_material_planners_grow_with_the_deck():
+    # the planners that add or order material cards went through every card for each material
+    # (2000 materials: 5 s)
+    def deck(n):
+        nodes = "".join(f"{4 * i + j + 1}, {i}., {j % 2}., {j // 2}.\n" for i in range(n + 1) for j in range(4))
+        out = "*Node\n" + nodes
+        for e in range(n):
+            a, b = 4 * e, 4 * e + 4
+            out += (f"*Element, type=C3D8, elset=E{e}\n{e + 1}, {a + 1}, {b + 1}, {b + 2}, {a + 2}, "
+                    f"{a + 3}, {b + 3}, {b + 4}, {a + 4}\n*Solid Section, elset=E{e}, material=M{e}\n"
+                    f"*Material, name=M{e}\n*Creep, law=TIME\n1e-12, 3., 0.\n*Elastic\n1000., 0.3\n")
+        return out + ("*Initial Conditions, type=TEMPERATURE\n1, 20.\n*Step\n*Visco\n0.1, 1.\n*End Step\n"
+                      "*Step\n*Heat Transfer, steady state\n1., 1.\n*End Step\n")
+    _grows_with_the_deck(deck, 300)
+    body = convert_str(deck(3))[0]
+    for m in range(3):
+        cards = body.split(f"*MATERIAL, NAME=M{m}\n")[1].split("*MATERIAL")[0].split("*SOLID")[0]
+        assert re.findall(r"(?m)^\*([A-Z ]+)", cards)[:4] == ["ELASTIC", "CREEP", "CONDUCTIVITY",
+                                                               "SPECIFIC HEAT"], cards
+    blocks = [A.Block("A", {}, []), A.Block("B", {}, []), A.Block("C", {}, [])]
+    a, b, c = blocks
+    edits = A.BlockEdits()
+    edits.insert_after(a, [A.Block("A1", {}, [])])
+    edits.insert_after(a, [A.Block("A0", {}, [])])
+    edits.gone.add(id(b))
+    edits.insert_after(b, [A.Block("B1", {}, [])])
+    edits.instead[id(c)] = [A.Block("C1", {}, []), A.Block("C2", {}, [])]
+    edits.apply(blocks)
+    assert [x.keyword for x in blocks] == ["A", "A0", "A1", "B1", "C1", "C2"]
+
+
+def test_loads_on_numbered_split_elements_name_the_plies_and_replace_earlier_ones():
+    # every face line of a split element made an element set of its own, so a later step's load
+    # on the same face was a second load: the earlier one was given again beside it (ccx: step 2
+    # 48 % off on this deck's shape)
+    nodes = "".join(f"{3 * (2 * k + j) + i + 1}, {i}., {j}., {0.2 * k}\n" for k in (0, 1) for j in (0, 1)
+                    for i in (0, 1, 2))
+    deck = ("*Node\n" + nodes + "*Element, type=SC8R, elset=LAM\n1, 1,2,5,4,7,8,11,10\n2, 2,3,6,5,8,9,12,11\n"
+            "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n2.\n*Shell Section, elset=LAM, composite\n"
+            "0.1, 3, M, 0.\n0.1, 3, M, 90.\n*Surface, name=TOP\n1, S2\n2, S2\n*Surface, name=SIDE\n2, S4\n"
+            "*Boundary\n1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n")
+    for p in (1.0, 2.0):
+        deck += (f"*Step\n*Static\n*Dload\n1, P2, {p}\n2, P4, {p}\n2, GRAV, {p}, 0., 0., -1.\n*Dsload\n"
+                 f"TOP, P, {p / 10}\nSIDE, P, {p / 5}\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert _card_at(body, "*SURFACE, NAME=TOP") == ["3, S2", "4, S2"], body
+    assert _card_at(body, "*SURFACE, NAME=SIDE") == ["2, S4", "4, S4"]
+    assert "given again" not in body
+    second = body.split("*STEP")[2]
+    for line in ("3, P2, 2.0", "2, P4, 2.0", "4, P4, 2.0", "ABQ2CCX_PLIES_2, GRAV, 2.0, 0., 0., -1.",
+                 "3, P2, 0.2", "4, P2, 0.2", "2, P4, 0.4", "4, P4, 0.4"):
+        assert line in second, (line, second)
+    assert "1.0" not in second and body.count("*ELSET, ELSET=ABQ2CCX_PLIES_2") == 1
+    assert not any(name.startswith(("ABQ2CCX_E1_S", "ABQ2CCX_E2_S")) for name in conv.geom.elsets)
+    # one set a set and face, however often the face is named
+    deck = deck.replace("2, S4\n", "LAM, S4\n").replace("2, P4, ", "LAM, P4, ")
+    body, conv, _ = convert_str(deck)
+    assert [n for n in conv.geom.elsets if n.startswith("LAM_S4")] == ["LAM_S4_PLIES"]
+
+
+def test_reading_a_deck_leaves_nothing_for_the_cyclic_collector():
+    # the reader's own recursion held the deck's lines in a cycle, which a conversion (the
+    # collector off) does not free: up to 20 MB kept per conversion in a long-running process
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(HEX_MODEL + "*Step\n*Static\n*End Step\n")
+    gc.collect()
+    gc.disable()
+    try:
+        report = A.Report()
+        gone = weakref.ref(report)
+        blocks = A.read_blocks(path, report)
+        del report, blocks
+        assert gone() is None
+        result = A.convert_file(path)
+        held = [weakref.ref(result.report), weakref.ref(result.geometry)]
+        del result
+        assert [r() for r in held] == [None, None]
+    finally:
+        gc.enable()
+        os.unlink(path)
 
 
 if __name__ == "__main__":
