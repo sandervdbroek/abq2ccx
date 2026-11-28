@@ -92,7 +92,8 @@ those checks and the ones they `need`. `shared` holds `shared_helpers()` (`revie
 `same`, ...) and the results a check leaves for later ones.
 
 The run opens with ccx's path and version, and a warning when the version is not one of
-`abq2ccx.CCX_VERSIONS`. A check that expects another result of a newer ccx asks
+`abq2ccx.CCX_VERSIONS`. Every check converts for the ccx that runs (`TARGET`, as `--run`
+converts: `abq2ccx.ccx_target_for` of its version) unless it names a version. A check that expects another result of a newer ccx asks
 `ccx_since(ccx, env, "2.24")` (a build whose version cannot be read, `Version DEVELOPMENT`,
 counts as the newest). ccx gets one thread, whatever the shell sets, unless a check sets
 `OMP_NUM_THREADS`; eigenvalues and buckling factors of two decks are compared to 1e-6
@@ -255,6 +256,10 @@ Each entry has its URL, license, what it exercises, and:
 
 The tests:
 
+Every test converts for the ccx the gate runs (`gate_target()`: `abq2ccx.ccx_target_for` of
+its version, as `--run` converts), for 2.23 without one: the manifest's flags are those of the
+2.23 conversion.
+
 * `test_corpus_converts` — every deck converts without a crash and with no dangling
   reference. Always runs.
 * `test_corpus_loads` — every step an `expect_solve` deck loads in Abaqus still carries a
@@ -325,8 +330,9 @@ cost.
 
 ### Census: what changes between two ccx binaries
 
-[`tools/corpus_census.py`](../tools/corpus_census.py) converts each gated deck once (`--all`:
-every deck; `--only NAME,...`) and runs it in each `--ccx` as the gate does, `--jobs` decks at
+[`tools/corpus_census.py`](../tools/corpus_census.py) converts each gated deck once per
+target (`--all`: every deck; `--only NAME,...`), for each `--ccx` its own version as `--run`
+converts, and runs it in each `--ccx` as the gate does, `--jobs` decks at
 once (3). Each binary gets a JSON-lines file with every deck's verdict, first `*ERROR`, seconds
 and a fingerprint of its results; a stopped run goes on where it was. `--compare` prints the
 verdicts that changed and the results more than 1e-4 apart. A deck's ccx run can take about
