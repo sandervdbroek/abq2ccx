@@ -155,6 +155,23 @@ entries. The GitHub release notes use the same section.
 * **More correct answers.** A model whose elastic, density or expansion data depend on
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
+* **More correct answers.** A `*FREQUENCY` data line written for the subspace eigensolver
+  (number of vectors, iterations) gave wrong frequencies (0.01 Hz for 62,776 Hz), and a Lanczos
+  shift point stopped ccx: ccx reads other fields there. Only the fields ccx reads are written
+  now. A lower frequency bound, which makes ccx list fewer modes than Abaqus, is warned.
+* **More correct answers.** In a coupled temperature-displacement analysis, changing a
+  concentrated load with `*CLOAD, OP=NEW` (what Abaqus/CAE writes) also removed the
+  concentrated heat fluxes in ccx, and a step after a frequency or buckling step lost the heat
+  loads: the temperatures fell to their boundary values without a message. They are now given
+  again.
+* **New warnings.** Initial velocities with a modal dynamic step (ccx starts it at rest when the
+  frequency step is in the same deck); `*STATIC, LONG TERM` with viscoelasticity (and ADIABATIC,
+  FULLY PLASTIC where they act); `*CONTACT DAMPING` given as a fraction of critical damping
+  (commented out: ccx would read it as a coefficient); a BC released in a step whose amplitude
+  Abaqus ramps, in a model whose answer depends on the path (plasticity, creep, a user material
+  with state variables, contact, inertia; Abaqus ramps its reaction off, ccx frees it at once); a
+  base state solved again in one static step after a base step that is not static, or with such a
+  material.
 
 * **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
   ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
@@ -669,6 +686,50 @@ entries. The GitHub release notes use the same section.
   (they were read as user MPC type 0); two `*RIGID BODY` cards on one REF NODE and a `*COUPLING`
   without `*KINEMATIC` / `*DISTRIBUTING` (now commented out: ccx stops on it) are warned.
 
+* **Step cards and loads ccx reads differently** (task 184).
+  - `*FREQUENCY`: the data line holds number, lower and upper frequency (`_frequency_line`): ccx
+    takes a 4th field as a selective mass scaling increment. Abaqus' fields per eigensolver
+    (Keywords *FREQUENCY, `_FREQ_FIELDS`): LANCZOS's shift point, block size and steps, AMS's
+    cut-off multipliers and residual-mode lines, SUBSPACE's shift point, vectors and iterations
+    are dropped (noted); SUBSPACE's maximum frequency, raised by 12.5 % as Abaqus does, is ccx's
+    upper bound (it was blanked). A positive shift point (Abaqus: the eigenvalues nearest it) and
+    a positive lower bound (Abaqus: the number asked for above it; ccx: that many lowest, listed
+    above the bound) are warned, reduced physics.
+  - `*CLOAD, OP=NEW` zeroes every concentrated entry in ccx, fluxes too (`cloads.f`): after the
+    deck's own one the `*CFLUX` lines in force (the step's own before it too) are given again at
+    the end of the step (`_flush_heat`, `EmitState.flux_wiped`). The base-state restore after
+    perturbation steps gives back the heat loads ccx lost (`_heat_again`): all of them after a
+    `*BUCKLE` (or modal dynamic / steady-state dynamics), the `*CFLUX` ones after `*STEP,
+    PERTURBATION` or under its own `*CLOAD, OP=NEW`.
+  - Initial velocities with a `*MODAL DYNAMIC` step: warned, reduced physics (ccx removes them
+    during the deck's `*FREQUENCY` step; its 2.24 manual says to run that step in a deck of its
+    own).
+  - `*CONTROLS, PARAMETERS=FIELD` with a FIELD other than DISPLACEMENT or GLOBAL (TEMPERATURE in a
+    heat transfer step) commented out: ccx has one set and the last card wins.
+    `*CONTACT DAMPING, DEFINITION=CRITICAL DAMPING FRACTION` commented out, reduced physics.
+    `*STATIC, LONG TERM` / `ADIABATIC` / `FULLY PLASTIC` warned with reduced physics where the deck
+    has `*VISCOELASTIC` / `*INELASTIC HEAT FRACTION` / `*DEFORMATION PLASTICITY`. A transient
+    `*COUPLED TEMPERATURE-DISPLACEMENT` without DELTMX and CETOL gets DIRECT (Abaqus: fixed
+    increments), as `*HEAT TRANSFER` did.
+  - `*BOUNDARY, OP=NEW` that releases DOFs in a general step after the first whose amplitude
+    Abaqus ramps (its default per procedure, Analysis 6.1.2, or `*STEP, AMPLITUDE=RAMP`: static,
+    steady-state coupled, quasi-static dynamic): noted (Abaqus replaces a removed BC by its
+    reaction and takes that off over the step; ccx frees the DOF at once), warned with reduced
+    physics with plasticity, creep or a user material with state variables (`*DEPVAR`) in a
+    material a section uses, contact, friction or a `*DYNAMIC` step. DOFs a node lacks in Abaqus
+    (3-6 in a plane model) carry no reaction and are not counted.
+  - The ccx step that solves the base state again before a load case is flagged as reduced
+    physics after a base step that is not static (a linear `*GEOSTATIC` one counts as static) or
+    with plasticity, creep or a user material with state variables in a material a section uses.
+  - A static perturbation step before a general step: the warning and the "base value is added"
+    note say that ccx's results there are the base state plus the perturbation.
+  - `validate_with_ccx.py`: `frequency_card_fields` (SUBSPACE and LANCZOS lines against the plain
+    card's eigenfrequencies; SUBSPACE's maximum as the upper bound) and `heat_loads_kept` (the top
+    temperature of a heated cube across a `*CLOAD, OP=NEW`, a `*FREQUENCY` and a `*BUCKLE` step:
+    1.0, was 0).
+  - Corpus: 4 Abaqus verification decks lose a negative LANCZOS shift point from the data line;
+    7 decks get `*CONTROLS` of other fields commented out; 7 decks get the released-BC message (5
+    of them, parse-only, the warning and its flag).
 * **Output requests (task 182)** — each was wrong in ccx or dropped needlessly:
   * History `*NODE OUTPUT` (and a `.frd` set printed to the `.dat`) at `*TRANSFORM` nodes: `*NODE
     PRINT, GLOBAL=YES`, Abaqus' global axes (ccx printed local ones, without a word from the converter),

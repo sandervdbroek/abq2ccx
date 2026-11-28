@@ -183,7 +183,9 @@ TRANSLATED = {
         "earlier steps gave such loads, which ccx 2.23 applies there too); `*END STEP` ensured.",
     "*STATIC": "`RIKS` commented out by default, with `*NO ANALYSIS` in its place: ccx stops at "
         "that step (it would silently run it as plain static; reduced physics; `--approximate` "
-        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned).",
+        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM`, "
+        "`ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
+        "each acts on.",
     "*DYNAMIC TEMPERATURE-DISPLACEMENT": "commented out, with `*NO ANALYSIS` in its place: ccx 2.23 "
         "has no explicit coupled step (reduced physics). `--approximate` → ccx's transient `*COUPLED "
         "TEMPERATURE-DISPLACEMENT`, which keeps the mass: the deck's period, increments from 1/100 of it "
@@ -229,8 +231,11 @@ TRANSLATED = {
         "GRAV set holds several. Otherwise (a section of two factors, a user material, a factor "
         "that changes between steps, `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
         "with `DT`, `ROLLING`) a numerical control: ccx runs the true mass.",
-    "*FREQUENCY": "Abaqus-only params dropped; `EIGENSOLVER=SUBSPACE` max-frequency field blanked "
-        "(ccx reads it as the lower bound); `NORMALIZATION=DISPLACEMENT` noted (ccx mass-normalizes). "
+    "*FREQUENCY": "Abaqus-only params dropped; the data line holds the number of eigenvalues and the "
+        "lower and upper frequency (ccx reads a 4th field as a mass-scaling increment): shift points, "
+        "block sizes, vectors, iterations, AMS cut-offs dropped, `SUBSPACE`'s maximum (+12.5 %, as Abaqus) "
+        "as the upper bound; a positive lower bound or shift point warned (reduced physics). "
+        "`NORMALIZATION=DISPLACEMENT` noted (ccx mass-normalizes). "
         "The step's `*CLOAD` / `*DLOAD` / `*DSLOAD` are commented out: Abaqus ignores them. On "
         "`CPE8R` / `CPS8R` / `CAX8R` / `CPE6` / `CPS6` / `CAX6` warned: ccx 2.23 integrates their "
         "mass at 2 x 2 / 3 points, Abaqus fully (frequencies up to a few % high on coarse meshes).",
@@ -260,7 +265,8 @@ TRANSLATED = {
         "capacity (density × specific heat) and the body forces as they were — unless a dynamic or "
         "eigenvalue step needs the mass (then warned). A mechanical load that jumps at the start of "
         "such a step (no `AMPLITUDE`), or a BC that `*BOUNDARY, OP=NEW` releases there, is warned: "
-        "ccx's HHT integration overshoots the jump by 5 % at the first increment.",
+        "ccx's HHT integration overshoots the jump by 5 % at the first increment. A transient step "
+        "without `DELTMX` and `CETOL` gets `DIRECT` (Abaqus: fixed increments of the initial one).",
     "*MASS": "passed through; in a deck with a transient `*COUPLED TEMPERATURE-DISPLACEMENT` step "
         "divided by 10³⁰ with the densities (see there), times an explicit `*FIXED MASS SCALING` "
         "factor (see there). `TYPE=ANISOTROPIC` (ccx 2.23 has none) → "
@@ -676,7 +682,11 @@ TRANSLATED = {
         "accepted.)",
     "*RESTART": "keeps `WRITE`/`READ`/`FREQUENCY`/`STEP`; other params dropped.",
     "*CONTROLS": "`ANALYSIS=DISCONTINUOUS` → `PARAMETERS=TIME INCREMENTATION` with I0 = 8, IR = 10, "
-        "the values Abaqus sets (numerical only); otherwise emitted as-is.",
+        "the values Abaqus sets (numerical only); `PARAMETERS=FIELD` for a field other than the "
+        "displacements (temperatures in a heat transfer step) commented out: ccx has one set; "
+        "otherwise emitted as-is.",
+    "*CONTACT DAMPING": "`DEFINITION=CRITICAL DAMPING FRACTION` (Abaqus/Explicit) commented out, "
+        "reduced physics: ccx would read the fraction as a damping coefficient; otherwise emitted as-is.",
     "*MODEL CHANGE": "`TYPE=ELEMENT` (Abaqus' default) written where none is given: ccx 2.23 stops "
         "without `TYPE`. Beam, truss, shell, membrane and plane elements the first step removes never "
         "come back in ccx (it expands its elements after that step): an `ADD` of them is warned, "
