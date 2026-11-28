@@ -881,6 +881,7 @@ class Report:
         # what the ccx model drops or replaces of the Abaqus model (Converter._reduces;
         # kept here so deck reading, mesh generation and assembly flattening record it too)
         self.reduced: List[str] = []
+        self.reduced_223: List[str] = []    # those ccx 2.24 would not have (Converter._reduces_223)
         # the instances of a flattened assembly (flatten_assembly): name, part, ccx label
         # ranges, offsets and renamed sets and surfaces
         self.instances: List[dict] = []
@@ -894,11 +895,14 @@ class Report:
         # the ccx version the conversion targets (Converter.ccx_target), for the header
         self.ccx_target: Optional[str] = None
 
-    def reduce(self, what: str) -> None:
+    def reduce(self, what: str, ccx_223: bool = False) -> None:
         """Record reduced physics: ``what`` part of the Abaqus model the ccx model drops or
-        replaces (see Converter.reduced_physics)."""
+        replaces (see Converter.reduced_physics); ``ccx_223``: a ccx 2.23 defect that ccx
+        2.24 does not have (``reduced_223``, the report's last line and --json)."""
         if what not in self.reduced:
             self.reduced.append(what)
+        if ccx_223 and what not in self.reduced_223:
+            self.reduced_223.append(what)
 
     def warn(self, msg: str, once: bool = False, at: Union["Block", str, None] = None) -> None:
         """Report warning ``msg`` (``once``: unless reported already) about card ``at`` (a
@@ -22282,8 +22286,9 @@ class _Materials:
                              f"beam theory). " + ("Rescale the deck's units (e.g. to MPa and mm) "
                                                   "so D1 is at least 1e-10." if d else "Verify."),
                              once=True)
-        self._reduces(f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below "
-                      f"{low:g} by a Poisson's ratio of 0.475)")
+        (self._reduces_223 if not new and d >= HYPER_D_MIN["2.24"] else self._reduces)(
+            f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below {low:g} by a "
+            f"Poisson's ratio of 0.475)")
 
     def handle_hyperfoam(self, b: Block) -> List[str]:
         """``*HYPERFOAM``.  ccx 2.23 gives an N=1 one (the default) no stiffness: it stops
@@ -22339,7 +22344,7 @@ class _Materials:
                                  "not read as numbers): ccx 2.23 gives it no stiffness, "
                                  "stopping without a message in a static or buckling step (probed).",
                                  once=True)
-                self._reduces("*HYPERFOAM, N=1 (no stiffness in ccx 2.23)")
+                self._reduces_223("*HYPERFOAM, N=1 (no stiffness in ccx 2.23)")
         elif rows and used and self._deck_procs & {"FREQUENCY", "BUCKLE"}:
             for r in rows:
                 try:
@@ -22737,7 +22742,7 @@ class _Materials:
                              f"uses a wrong stiffness for this combination in linear steps of a "
                              f"deck with temperatures — give the elastic constants as "
                              f"TYPE={target}.", once=True)
-            self._reduces(f"*ELASTIC of material {mat} beside *EXPANSION, TYPE={kind} (ccx 2.23 misreads it)")
+            self._reduces_223(f"*ELASTIC of material {mat} beside *EXPANSION, TYPE={kind} (ccx 2.23 misreads it)")
             return out
         added, worst = 0, 0.0
         try:
@@ -22956,7 +22961,7 @@ class _Materials:
                              f"the deck avoids this in ccx 2.23: check the thermal strains against "
                              f"a hand calculation.",
                              once=True)
-            self._reduces("thermal shear of a turned ORTHO *EXPANSION under NLGEOM (ccx 2.23 drops it)")
+            self._reduces_223("thermal shear of a turned ORTHO *EXPANSION under NLGEOM (ccx 2.23 drops it)")
         if aniso:
             self.report.warn(f"{names(aniso)}: *EXPANSION, TYPE=ANISO in a deck with NLGEOM steps "
                              f"and temperatures. ccx 2.23 builds the thermal deformation gradient of "
@@ -22968,6 +22973,154 @@ class _Materials:
                              f"ccx 2.23 computes right, except where an *ORIENTATION, a composite "
                              f"ply angle or a shell's plane turns it so that it has shear in global "
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
+
+    # ccx types whose implicit dynamic step start ccx 2.23 integrates at the mass matrix's points
+    # (_warn_223_dynamic_start); S8R / CPS8R / CPE8R / CAX8R (C3D20R bricks too) were right
+    E1_TYPES = frozenset({"C3D8R", "C3D20R", "S4R", "CPS4R", "CPE4R", "CAX4R", "M3D4R", "B31R"})
+
+    def _warn_223_dynamic_start(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target) at the start of a step it runs as implicit dynamics (*DYNAMIC
+        without EXPLICIT, a transient *COUPLED TEMPERATURE-DISPLACEMENT: nmethod 4) computes
+        the internal forces for the initial accelerations with intscheme=1, the mass matrix's
+        integration, on reduced-integration elements into arrays sized for their own points
+        (nonlingeo.c; moved after that call on 13 Apr 2026, ccx 2.24): a model that starts the
+        step stressed leaves its equilibrium.  Rule: such a step after another general step,
+        or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
+        Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
+        step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
+        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, C3D20R 1e4
+        (diverges), CAX4R 0.14, M3D4R 0.026, two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
+        on both: C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R, CPE8R, CAX8R, M3D4.  A transient
+        coupled step after the preload (C3D8RT) drifts on 2.23 alike; a balanced initial
+        stress shifts a first *DYNAMIC step's C3D8R answer by 5 % (C3D8 the same on both).  A
+        step from an unstressed state is right on both.  An earlier step that loads nothing
+        is flagged too (rare)."""
+        if self.ccx_at_least("2.24"):
+            return
+        hit = sorted({ccx_type(t) for t, _c in self.geom.elements.values()} & self.E1_TYPES)
+        if not hit:
+            return
+        stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
+        at: List[int] = []
+        before = after = False                  # a general step before; one flagged after one
+        for st in self.steps.steps:
+            p = st.procedure
+            if p is None or st.perturbation:
+                continue
+            dyn = (st.proc == "DYNAMIC" and not st.explicit) or \
+                (st.proc == "COUPLED TEMPERATURE-DISPLACEMENT" and not p.has("STEADY STATE"))
+            if dyn and (before or stressed):
+                at.append(st.no)
+                after = after or before
+            before = True
+        if not at:
+            return
+        why = " or ".join(w for w, has in (("an earlier step", after), ("initial stresses", stressed)) if has)
+        self.report.warn(f"Step(s) {', '.join(map(str, at))}, implicit dynamics starting from a stressed "
+                         f"state ({why}), on {', '.join(hit)} elements: ccx 2.23 computes a dynamic "
+                         f"step's initial accelerations from internal forces integrated at the wrong "
+                         f"points on these elements, so the model leaves its equilibrium (probed: a "
+                         f"cantilever preloaded statically, then held in *DYNAMIC, swings to 3-4 times "
+                         f"its static deflection; on C3D20R it diverges). ccx 2.24 computes it right "
+                         f"(--ccx-version 2.24).", once=True)
+        self._reduces_223("implicit dynamics from a stressed state on reduced-integration elements "
+                          "(ccx 2.23 loses the equilibrium)")
+
+    def _deck_ccx_types(self) -> Dict[str, int]:
+        """{ccx type: element count} of the model's elements, the converter's knot beams left
+        out (they carry no mass or load)."""
+        knots = set(self.geom.elset(KNOT_SET)) if KNOT_SET in self.geom.elsets else set()
+        out: Dict[str, int] = {}
+        for e, (t, _c) in self.geom.elements.items():
+            if e not in knots:
+                k = ccx_type(t)
+                out[k] = out.get(k, 0) + 1
+        return out
+
+    # ccx types whose explicit lumped mass ccx 2.23 puts 5/32 of on the nodes (_warn_223_explicit_mass)
+    E2_TYPES = frozenset({"C3D8I", "S4", "B31", "B21"})
+
+    def _warn_223_explicit_mass(self) -> None:
+        """ccx 2.23 (target) lumps a C3D8I brick in explicit dynamics as a quadratic element:
+        its corner nodes get 5/32 of the mass, the rest goes to the incompatible modes
+        (e_c3d.f; fixed 16 Oct 2026, ccx 2.24), and S4, B31 and B21 run as C3D8I bricks.
+        Probed on both versions, one element (two beams) falling freely under GRAV in a
+        *DYNAMIC, EXPLICIT step: 6.40 times 0.5 g t^2 on 2.23 for C3D8I, SC8R (written as
+        C3D8I), S4, B31 and B21, 1.000 on 2.24; 1.000 on both for C3D8, C3D8R, S4R, B31R, CPS4
+        and CPS4I.  Rule: an explicit step (ccx's explicit solver) and an element of E2_TYPES
+        as ccx_type writes it."""
+        if self.ccx_at_least("2.24") or not any(st.explicit for st in self.steps.steps):
+            return
+        hit = sorted(set(self._deck_ccx_types()) & self.E2_TYPES)
+        if not hit:
+            return
+        self.report.warn(f"Explicit dynamics on {', '.join(hit)} elements: ccx 2.23 lumps the mass of "
+                         f"these elements (C3D8I bricks in ccx) wrongly, its nodes get 5/32 of it, so "
+                         f"inertia is 6.4 times too small (probed: a free element falls 6.4 times too "
+                         f"far). ccx 2.24 lumps it right (--ccx-version 2.24); the reduced types "
+                         f"(C3D8R, S4R, B31R) are right on both.", once=True)
+        self._reduces_223("explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)")
+
+    def _warn_223_c3d8r_conduction(self) -> None:
+        """ccx 2.23 (target) integrates the heat conduction of a C3D8R brick (C3D8RT, C3D8RHT)
+        at its one point without hourglass control (e_c3d_th.f, resultstherm.f; shape8hr and a
+        thermal hourglass term since 26 Oct 2026, ccx 2.24): the temperatures of a mesh of more
+        than one such element oscillate.  Probed on both versions, steady conduction, T = 0 at
+        the bottom, a uniform flux on top: a 2 x 2 x 2 block -8.6 .. 12.6 where 0 .. 2 is exact,
+        a column of three -3.7 .. 9.7 (0 .. 3), 2 x 2 x 1 0 .. 1.56 (0 .. 1), one element
+        exact; 2.24 exact in all; a point flux stops 2.23 ('too many cutbacks').  C3D8 is no
+        exact cure: under the point flux C3D8 gives 3.37, 2.24's C3D8R 6.17 (the deck's
+        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  Not
+        flagged: 2-D and shell reduced elements, exact on both versions under a uniform
+        in-plane flux (S4R, CPS4R; under a lumped one 2.23 and 2.24 differ by 10 %, with no
+        reference to tell).  Rule: two or more C3D8R elements and a step that solves for
+        temperatures (Step.temp_dof)."""
+        if self.ccx_at_least("2.24") or self._deck_ccx_types().get("C3D8R", 0) < 2 or \
+                not any(st.temp_dof for st in self.steps.steps):
+            return
+        self.report.warn("Heat conduction in C3D8R elements (C3D8RT and the like): ccx 2.23 integrates "
+                         "it at the element's one point without hourglass control, so the "
+                         "temperatures of a mesh of such elements oscillate (probed: a 2 x 2 x 2 block "
+                         "under a uniform flux -8.6 to 12.6 where 0 to 2 is exact), and the thermal "
+                         "strains with them. ccx 2.24 controls it (--ccx-version 2.24).", once=True)
+        self._reduces_223("heat conduction in C3D8R elements (ccx 2.23: no hourglass control)")
+
+    # ccx types with midside nodes on their faces (as ccx expands them: 2-D and shell ones too)
+    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?")
+
+    def _warn_223_f2f_quadratic(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target): face-to-face (SURFACE TO SURFACE) contact on faces with midside
+        nodes writes past its force array (resultsmech.f fnl(3,10): a contact element has up to
+        8 + 8 + 1 nodes; fnl(3,17) since 16 Sep 2026, ccx 2.24), a stack overrun whose effect
+        depends on the build.  Probed on both versions, two 2 x 2 x 1 blocks pressed together
+        (NLGEOM, 1e-3): C3D20 base 4.722 / top +0.497 (no equilibrium; C3D20R alike) on 2.23,
+        2.142 / -2.142 on 2.24; node-to-surface on C3D20 and face-to-face on C3D8 balanced on
+        both.  Rule: a *CONTACT PAIR ccx gets as face-to-face (_ccx_f2f) whose slave or master
+        surface lies on an element type with midside nodes (_QUADRATIC_FACES, by ccx_type)."""
+        if self.ccx_at_least("2.24"):
+            return
+        found: Dict[str, List[str]] = {}            # surface -> its quadratic types
+        for b in blocks:
+            if b.keyword != "CONTACT PAIR" or b.has("TIED") or not self._ccx_f2f(b):
+                continue
+            for rec in merged_data_records(b):
+                for name in [x.strip() for x in rec[:2] if x.strip()]:
+                    types = {ccx_type(self.geom.elements[e][0]) for e in self._surface_elements(name)}
+                    quad = sorted(t for t in types if self._QUADRATIC_FACES.fullmatch(t))
+                    if quad:
+                        found.setdefault(name, quad)
+        hit = [f"{n} ({', '.join(q)})" for n, q in found.items()]
+        if not hit:
+            return
+        self.report.warn(f"Face-to-face (SURFACE TO SURFACE) contact on faces with midside nodes "
+                         f"(surface(s) {', '.join(hit[:4])}{', ...' if len(hit) > 4 else ''}): ccx 2.23 "
+                         f"overruns an array there, the contact forces are wrong and the reactions out "
+                         f"of balance, by an amount that depends on the build (probed: two C3D20 "
+                         f"blocks pressed together: 4.72 at the base for 0.50 at the top). ccx 2.24 "
+                         f"computes it right (--ccx-version 2.24); node-to-surface contact is right on "
+                         f"both.", once=True)
+        self._reduces_223("face-to-face contact on faces with midside nodes (ccx 2.23 overruns its "
+                          "force array)")
 
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
         """Abaqus/Standard's transient *COUPLED TEMPERATURE-DISPLACEMENT neglects inertia
@@ -47110,8 +47263,8 @@ class _PostPasses:
                                  f"state variables of a point (it skips the further lines with a "
                                  f"warning), so state variables 7-{count} start at 0 there; ccx 2.24 "
                                  f"reads them all (--ccx-version 2.24).", once=True, at=card)
-                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
-                              "(ccx 2.23)")
+                self._reduces_223("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
+                                  "(ccx 2.23)")
         return res
 
     def _friction_slopes(self, out: List[str]) -> List[str]:
@@ -48738,8 +48891,8 @@ class _PostPasses:
                              f"value (probed), not where Abaqus holds it. The exact form (a helper "
                              f"node tied to the DOF, FIXED on it) does not apply there: {first}. Give "
                              f"the DOF its value as a BC.", once=True)
-            self._reduces("*BOUNDARY, FIXED on *TRANSFORM translations held at the global component "
-                          "(ccx 2.23)")
+            self._reduces_223("*BOUNDARY, FIXED on *TRANSFORM translations held at the global "
+                              "component (ccx 2.23)")
         if not loose:
             return
         bug = ("ccx 2.23 writes such a BC as an equation, substitutes it into the node's other "
@@ -50177,6 +50330,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_expansion_as_ortho(blocks)
         self._plan_elastic_expansion(blocks)
         self._check_nlgeom_expansion(blocks)
+        self._warn_223_dynamic_start(blocks)
+        self._warn_223_explicit_mass()
+        self._warn_223_c3d8r_conduction()
         self._plan_coupled_inertia(blocks)
         self._plan_explicit_mass_scaling(blocks)    # after it: the deck's masses scaled once
         self._plan_load_facts(blocks)           # after the mesh planners: the final element types
@@ -50233,6 +50389,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_dashpot_steps(blocks)            # after _plan_dashpots: its rows
         self._plan_circ_explicit_increment(blocks)
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
+        self._warn_223_f2f_quadratic(blocks)    # (the pairs ccx gets face-to-face)
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
         self._plan_output(blocks)               # last: it reads the final mesh (knot beams too)
@@ -50318,6 +50475,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
                              "own solution (see the warnings above).")
+        if self.report.reduced_223:
+            k, n = len(self.report.reduced_223), len(self.reduced_physics)
+            self.report.note(f"{k} of these {n} reduced-physics item(s) are ccx 2.23 defects that ccx "
+                             f"2.24 does not have: converted with --ccx-version 2.24, for ccx 2.24, "
+                             f"the deck {'keeps none' if k == n else f'keeps {n - k}'}.")
         return out
 
     def _comma_free_names(self, blocks: List[Block]) -> List[Block]:
@@ -51385,6 +51547,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         not the deck's own solution (``reduced_physics``; the corpus keeps such decks out of
         its count of faithful solves)."""
         self.report.reduce(what)
+
+    def _reduces_223(self, what: str) -> None:
+        """_reduces for a ccx 2.23 defect that ccx 2.24 does not have (written for a 2.23
+        target only): the report's summary counts them (task 189 item 6)."""
+        self.report.reduce(what, ccx_223=True)
 
     @property
     def reduced_physics(self) -> List[str]:
@@ -54574,6 +54741,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
+        "reduced_physics_ccx_223": [] if error else list(report.reduced_223),
         "instances": report.instances, "ccx_target": report.ccx_target,
     }
     if error:
