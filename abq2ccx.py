@@ -1686,10 +1686,27 @@ SOURCE_CARDS = frozenset({"USER SUBROUTINE", "USER SUBROUTINES"})
 
 def _ends_source(line: str) -> bool:
     """Whether ``line``, which begins with "*" after any blanks, is the next keyword line where
-    it stands among the Fortran of a *USER SUBROUTINE: one with a keyword known, in column 1.
+    it stands among the Fortran of a *USER SUBROUTINE: a known keyword right after the "*" in
+    column 1, whose parameters, if it gives any, include one it takes or one with a value.
     Else it is a line of the source: a continuation has its "*" in column 6, and a "*" in
-    column 1 also starts a Fortran comment."""
-    return line.startswith("*") and known_keyword(parse_keyword_line(line, {})[0])
+    column 1 also starts a Fortran comment ("*     NODE, element numbers", "*STEP, uses")."""
+    if not line.startswith("*") or not line[1:2].isalpha():
+        return False
+    keyword = parse_keyword_line(line, {})[0]
+    if not known_keyword(keyword):
+        return False
+    given = [t.strip() for t in _split_commas(line)[1:] if t.strip()]
+    takes = ABAQUS_PARAMS.get(keyword)
+    return not given or takes is None or any("=" in t or _abbreviation(t, tuple(takes))[0]
+                                             for t in given)
+
+
+def _named_in_source(line: str) -> bool:
+    """Whether ``line``, read as a line of a *USER SUBROUTINE's source, begins with a keyword
+    right after its "*" (_ends_source's: "*STEP, uses", or a card with a misspelled
+    parameter)."""
+    return line.startswith("*") and line[1:2].isalpha() and \
+        known_keyword(parse_keyword_line(line, {})[0])
 
 
 def known_keyword(keyword: str) -> bool:
@@ -2241,6 +2258,8 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
                 line = joined[at]
                 s = line.strip()
                 if not s.startswith("*") or s.startswith("**") or source and not _ends_source(line):
+                    if source and _named_in_source(line):   # (its place, for the warning)
+                        places[len(raw_lines) + at - done] = (name, at + 1)
                     continue
                 raw_lines.extend(joined[done:at])
                 done = at + 1
@@ -2317,6 +2336,7 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
         elif run and current is not None and current.keyword == "SURFACE" and not current.data:
             blank = current
     done = 0
+    in_source: List[Tuple[str, int]] = []       # (line, place) read as Fortran (_named_in_source)
     for at in [at for at, raw in enumerate(raw_lines) if "*" in raw]:
         data_lines(raw_lines[done:at])
         done = at + 1
@@ -2331,6 +2351,8 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
         if current is not None and current.keyword in SOURCE_CARDS and not _ends_source(raw):
             blank = None
             current.data.append(stripped)       # a line of the Fortran source
+            if _named_in_source(raw):
+                in_source.append((stripped, at))
             continue
         if stripped.startswith("*") and blank is not None and not blank.data:
             blank.data.append("")
@@ -2371,6 +2393,14 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
     places.clear()          # (expand's closure is a cycle, freed only by the cyclic collector)
     if blank is not None and not blank.data:
         blank.data.append("")
+    if in_source:
+        line, at = in_source[0]
+        where = places.get(at)
+        report.warn(f"*USER SUBROUTINE: '{line[:60]}' is read as a Fortran comment of the source, "
+                    f"as its parameters are none that card takes"
+                    + (f" (and {len(in_source) - 1} more such lines)" if len(in_source) > 1 else "")
+                    + ". If it is a card, correct it: the cards after the source start at the next "
+                    "keyword line.", at=f"{where[0]}:{where[1]}" if where else "")
     if orphans:
         report.warn(f"Data line before any keyword ignored: {orphans[0]!r}"
                     + (f" (and {len(orphans) - 1} more)." if len(orphans) > 1 else ""))
@@ -54379,10 +54409,12 @@ class _CcxLog:
     (``path`` None, ``error`` why)."""
 
     def __init__(self, path: Optional[str], limit: int, echo,
-                 on_full: Optional[Callable[[], None]] = None) -> None:
+                 on_full: Optional[Callable[[], None]] = None, head: bytes = b"") -> None:
         self.error: Optional[OSError] = None
         try:
             self.fh = open(path, "wb") if path else None
+            if self.fh:
+                self.fh.write(head)
         except OSError as exc:              # (read-only; held open by another program)
             self.fh, path, self.error = None, None, exc
         self.path, self.limit, self.echo, self.on_full = path, limit, echo, on_full
@@ -54621,12 +54653,13 @@ class CcxRun:
 def run_ccx_job(cmd: Sequence[str], cwd: Optional[str] = None,
                 env: Optional[Dict[str, str]] = None, log: Optional[str] = None,
                 timeout: Optional[float] = None, echo=None, log_limit: int = CCX_LOG_LIMIT,
-                stop_at_limit: bool = False, fsize: Optional[int] = None) -> CcxRun:
+                stop_at_limit: bool = False, fsize: Optional[int] = None,
+                head: bytes = b"") -> CcxRun:
     """Run ccx (``cmd``: the executable and the job name) in ``cwd`` with bounded memory, as
     --run, validate_with_ccx.py and the corpus test do (and probes should): its stdout and
     stderr are read from pipes (ccx's Fortran output comes in the order the solve judge reads,
-    as with ``capture_output``), shown on ``echo`` as they come, written to ``log`` up to
-    ``log_limit`` bytes and kept in memory only in part (CcxRun).  ccx and every process it
+    as with ``capture_output``), shown on ``echo`` as they come, written to ``log`` (after
+    ``head``) up to ``log_limit`` bytes and kept in memory only in part (CcxRun).  ccx and every process it
     started are killed after ``timeout`` seconds of wall-clock time (None or inf: no limit),
     at the log limit with ``stop_at_limit``, and when the caller is interrupted; the run ends
     a few seconds after ccx has, the processes it left holding its output killed
@@ -54643,7 +54676,7 @@ def run_ccx_job(cmd: Sequence[str], cwd: Optional[str] = None,
         hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
         limit = (fsize if hard == resource.RLIM_INFINITY else min(fsize, hard), hard)
         cap = functools.partial(resource.setrlimit, resource.RLIMIT_FSIZE, limit)
-    sink = _CcxLog(log, log_limit, echo, stop if stop_at_limit else None)
+    sink = _CcxLog(log, log_limit, echo, stop if stop_at_limit else None, head)
     streams = (_CcxStream("stdout"), _CcxStream("stderr"))
     t0 = time.monotonic()
     try:
@@ -55463,13 +55496,18 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     stem = os.path.splitext(os.path.basename(out_path))[0]
     cwd = os.path.dirname(os.path.abspath(out_path))
     log: Optional[str] = os.path.join(cwd, stem + ".ccx.log")
-    try:                                        # (a convenience: ccx runs without it)
-        with open(log, "ab"):
-            pass
-    except OSError as exc:
-        sys.stderr.write(f"abq2ccx: cannot write {log} ({exc.strerror or exc}); ccx runs without "
-                         f"it.\n")
+    why = _ccx_log_problem(log)
+    if why:
+        sys.stderr.write(f"abq2ccx: {log} {why}: ccx runs without a log.\n")
         log = None
+    else:
+        try:                                    # (a convenience: ccx runs without it)
+            with open(log, "ab"):
+                pass
+        except OSError as exc:
+            sys.stderr.write(f"abq2ccx: cannot write {log} ({exc.strerror or exc}); ccx runs "
+                             f"without it.\n")
+            log = None
     if not quiet:
         others = [] if given else [p for p in _path_ccx_candidates() if p != exe]
         sys.stderr.write(f"abq2ccx: running {exe} {stem}" + (f" (ccx {version})" if version else "")
@@ -55482,7 +55520,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
             sys.stderr.write(f"abq2ccx: warning: the deck was converted for ccx {target} (--ccx-version), "
                              f"but {exe} is ccx {version}.\n")
     try:                                        # (it echoes UTF-8 deck lines)
-        r = run_ccx_job([exe, stem], cwd, env, log, timeout, None if quiet else sys.stderr)
+        r = run_ccx_job([exe, stem], cwd, env, log, timeout, None if quiet else sys.stderr,
+                        head=f"{CCX_LOG_HEAD}{stem}\n".encode("utf-8", "backslashreplace"))
     except OSError as exc:
         sys.stderr.write(f"abq2ccx: could not run ccx: {exc}\n")
         run["status"] = "failed"
@@ -55669,10 +55708,11 @@ def _imperfection_run(path: str, args, job: str, step: int, group: List[dict], p
     why = _output_problem(p1, [path, src])
     if why:
         return f"cannot write {p1}: it {why}"
+    own_deck = _converted_deck(p1)
     try:
         with open(p1, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as fh:
             fh.write("\n".join(lines) + "\n")
-        if not args.no_log:
+        if not args.no_log and not _log_problem(os.path.splitext(p1)[0] + ".log", own_deck):
             with open(os.path.splitext(p1)[0] + ".log", "w", encoding="utf-8",
                       errors="backslashreplace", newline="\n") as fh:
                 fh.write(rep.text())
@@ -55787,6 +55827,57 @@ def _output_problem(out: str, inputs: Sequence[str]) -> Optional[str]:
     return None
 
 
+# the first line of a .log abq2ccx writes (from 1.7) and of its crash log
+_LOG_HEAD = re.compile(
+    r"abq2ccx \d+(?:\.\w+)+(?:: .+ -> .+ \(\d+ nodes, \d+ elements, \d+ warning\(s\), \d+ note\(s\), "
+    r"\d+ commented card\(s\)\)| \(Python [\w.+]+\) failed converting .+)")
+# each line of a .log before 1.7, the report alone (Report.text): an entry or the instance map
+_OLD_LOG_LINE = re.compile(r"\[(?:NOTE|WARNING)\] .*|No conversion issues were flagged\.|"
+                           r"Instances \(ccx label = .*|  .*|")
+
+
+def _own_log(text: str, own_deck: bool) -> bool:
+    """Whether ``text`` is a .log abq2ccx wrote; one from before 1.7 (the report alone, which
+    another program's log can look like) only beside a deck abq2ccx wrote (``own_deck``)."""
+    if _LOG_HEAD.fullmatch(text.split("\n", 1)[0].rstrip("\r")):
+        return True
+    return own_deck and text.startswith(("[NOTE] ", "[WARNING] ", "No conversion issues")) and \
+        all(map(_OLD_LOG_LINE.fullmatch, text.splitlines()))
+
+
+def _log_problem(path: str, own_deck: bool = False) -> Optional[str]:
+    """Why the report must not be written to the .log file ``path``, or None: it holds
+    something abq2ccx did not write (_own_log)."""
+    if not os.path.isfile(path) or not os.path.getsize(path):
+        return None                             # (new or empty; a folder: said when written)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(1 << 24)
+    except OSError:
+        text = ""
+    return None if _own_log(text, own_deck) else \
+        "exists and is no log abq2ccx wrote, so it is not overwritten"
+
+
+# the first line of a <job>.ccx.log --run writes, and ccx's banner (the logs written before)
+CCX_LOG_HEAD = "abq2ccx --run: ccx's output of "
+_CCX_BANNER = re.compile(rb"(?m)^CalculiX Version [\w.]+, Copyright\(C\) \d{4}")
+
+
+def _ccx_log_problem(path: str) -> Optional[str]:
+    """Why --run must not write ccx's output to ``path``, or None: it holds something else
+    than a log of ccx's output."""
+    if not os.path.isfile(path) or not os.path.getsize(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        head = b""
+    return None if head.startswith(CCX_LOG_HEAD.encode()) or _CCX_BANNER.search(head) else \
+        "exists and is no ccx log, so it is not overwritten"
+
+
 def _unreadable(path: str) -> Optional[str]:
     """Why the deck ``path`` holds no text to read keywords from, or None: it is not there,
     cannot be read, or is binary (a pipe or device is left to the reader)."""
@@ -55851,7 +55942,8 @@ def _run_error(run: dict, args) -> str:
                             break
         except OSError:
             pass
-    return " | ".join(errors) or "ccx did not finish cleanly (see run.log)"
+    return " | ".join(errors) or "ccx did not finish cleanly" + (
+        " (see run.log)" if run.get("log") else "")
 
 
 def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = None,
@@ -55924,8 +56016,10 @@ def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict
     trace = traceback.format_exc()
     place = _crash_place(exc, report)
     log = None
-    if not (args.check or args.no_log):
-        log = os.path.splitext(_output_path(path, args))[0] + ".log"
+    out_path = _output_path(path, args)
+    if not (args.check or args.no_log) and \
+            not _log_problem(os.path.splitext(out_path)[0] + ".log", _converted_deck(out_path)):
+        log = os.path.splitext(out_path)[0] + ".log"
         try:
             if args.outdir and not args.output:
                 os.makedirs(args.outdir, exist_ok=True)
@@ -56017,7 +56111,8 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             return _crashed(path, args, report, exc)
     text = "\n".join(report.header_comment_lines() + body) + "\n"
 
-    wrote = False
+    wrote = logged = False
+    own_deck = _converted_deck(out_path)        # (before this run's deck replaces it)
     if not args.check:
         try:
             with open(out_path, "w", encoding="utf-8", errors="backslashreplace",
@@ -56026,14 +56121,18 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             wrote = True
         except OSError as exc:
             return _failed(path, args, report, 1, f"cannot write {out_path}: {exc}")
-        if not args.no_log:
-            log_path = os.path.splitext(out_path)[0] + ".log"
+        log_path = os.path.splitext(out_path)[0] + ".log"
+        why = None if args.no_log else _log_problem(log_path, own_deck)
+        if why:
+            sys.stderr.write(f"abq2ccx: {log_path} {why}; the report is at the top of {out_path}.\n")
+        elif not args.no_log:
             try:
                 with open(log_path, "w", encoding="utf-8", errors="backslashreplace",
                           newline="\n") as fh:
                     fh.write(f"abq2ccx {__version__}: {path} -> {out_path} ({len(conv.geom.nodes)} "
                              f"nodes, {len(conv.geom.elements)} elements, {report.summary()})\n\n")
                     fh.write(report.text())
+                logged = True
             except OSError as exc:
                 sys.stderr.write(f"abq2ccx: cannot write {log_path}: {exc}\n")
 
@@ -56041,7 +56140,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         verb = "checked" if args.check else f"wrote {out_path} from"
         where = ([] if args.check else
                  [f"  Full report: {os.path.splitext(out_path)[0]}.log (and at the top of the "
-                  f"converted deck)"] if not args.no_log else
+                  f"converted deck)"] if logged else
                  ["  Full report: at the top of the converted deck"])
         width = report_width()
         head = [f"abq2ccx {__version__}: {verb} {path}",
@@ -56306,6 +56405,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     continue
                 seen.add(_path_key(p))
             inputs.append(p)
+    if args.output == "-":
+        ap.error("-o - (stdout) is not taken: the converted deck goes to a file, which ccx reads "
+                 "as <job>.inp, with its .log beside it; name the output file")
     if args.output and len(inputs) - len(done) > 1:
         ap.error("-o/--output is only valid with a single input; use --outdir for batches")
     if args.run and args.output and not args.output.endswith(".inp"):
