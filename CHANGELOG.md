@@ -40,7 +40,7 @@ entries. The GitHub release notes use the same section.
   missing start-of-increment stretch. `*DAMAGE INITIATION` is kept on each material for 2.24,
   which reads it there (2.23 gave every card to the last material). One case is newly flagged
   for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
-  refused and 2.24 runs without coupling anything. Results for 2.23 do not change.
+  refused and 2.24 runs without coupling it reliably. Results for 2.23 do not change.
 * **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
   and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
   that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
@@ -934,7 +934,7 @@ entries. The GitHub release notes use the same section.
   - `*ELASTIC` types ccx has not (TRACTION, LAMINA, SHEAR): 2.24's "unknown type" stop; 2.23's
     "ccx will reject TYPE=LAMINA" now says that 2.23 reads it as isotropic.
   - A `*KINEMATIC` of some translations on a shell/beam reference node: ccx 2.23 stops, 2.24 runs
-    it and couples nothing; warned and flagged reduced physics for 2.24
+    it but does not couple it reliably; warned and flagged reduced physics for 2.24
     (`_warn_rigid_unsupported`).
   - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
     `inclined_shell_expansion` converts for the running ccx.

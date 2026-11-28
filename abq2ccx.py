@@ -21357,6 +21357,7 @@ class _Materials:
         self._card_material = {}
         self._used_materials = {m for m, _ in self._material_uses(blocks)}
         self._damage_plan = {}
+        self._damage_224_only: set = set()          # cards kept that only ccx 2.24 reads
         materials: List[str] = []
         plastic: set = set()
         cards: List[Tuple[Block, Optional[str], bool]] = []
@@ -21398,7 +21399,8 @@ class _Materials:
                 why = ("ccx 2.24 keeps one *DAMAGE INITIATION card per material (a later one "
                        "overwrites it), and a later Johnson-Cook card of this material is kept")
             elif new:
-                pass
+                if m.upper() != last or after or kept:      # (2.23 would not read it there)
+                    self._damage_224_only.add(id(b))
             elif m.upper() != last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the deck's last "
                        f"*MATERIAL ({last}), not to the one it follows (probed), so it cannot "
@@ -22036,8 +22038,10 @@ class _Materials:
                             "initiation the material keeps its undamaged response, unlike in "
                             "Abaqus." if evolution else
                             ", as Abaqus does without a *DAMAGE EVOLUTION."), once=True)
-        return [emit_keyword("DAMAGE INITIATION", OrderedDict([("CRITERION", "JOHNSON COOK")])),
-                ", ".join(self._jc_damage_data(b) or []), "1.E30"]
+        needs = (["** abq2ccx: needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last "
+                  "material only"] if id(b) in self._damage_224_only else [])
+        return needs + [emit_keyword("DAMAGE INITIATION", OrderedDict([("CRITERION", "JOHNSON COOK")])),
+                        ", ".join(self._jc_damage_data(b) or []), "1.E30"]
 
     def handle_cyclic_hardening(self, b: Block) -> List[str]:
         """``*CYCLIC HARDENING``: ccx reads it only after a *PLASTIC, HARDENING=COMBINED of
@@ -29687,19 +29691,22 @@ class _Constraints:
         """The one rigid-coupling form the knot beams cannot repair (see
         _plan_rigid_couplings): a shell/beam reference node with only some translations
         coupled, or in a legacy *KINEMATIC COUPLING card.  ccx 2.23 stops on it; ccx 2.24 only
-        warns ('*WARNING in gen3dmpc ... It may work or not', gen3dmpc.f) and couples nothing
-        (probed: an S4 cantilever's tip edge coupled in DOF 3 to a shell node, tip 0.6008, the
-        same as without the coupling; 2.23 exit 201): reduced physics for that target."""
+        warns ('*WARNING in gen3dmpc ... It may work or not', gen3dmpc.f) and does not couple
+        it reliably: probed, an S4 cantilever's tip edge coupled in DOF 3 to a shell node, tip
+        0.6008, the same as without the coupling (2.23 exit 201); PR 53's review: with C3D8
+        members it stops (exit 255; 2.23 201), with a beam at the reference node it couples
+        something (tip 0.343 for 0.601 uncoupled).  Reduced physics for that target."""
         if self.ccx_at_least("2.24"):
             self.report.warn("Rigid coupling (*KINEMATIC) whose reference node is a shell/beam node, "
                              "with only some translations coupled (or in a *KINEMATIC COUPLING card): "
                              "ccx implements it with RIGID MPCs, which ccx 2.24 accepts on such a "
                              "node with a warning ('*WARNING in gen3dmpc: ... It may work or not') "
-                             "but then couples nothing (probed: the model without the coupling), "
-                             "and the converter can only repair full-translation couplings of such "
-                             "a node. Couple DOFs 1-3, or use a separate reference point tied to "
-                             "the node.", once=True)
-            self._reduces("rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)")
+                             "but does not couple reliably (probed: an S4 edge ran as without the "
+                             "coupling; with solid members ccx stops), and the converter can only "
+                             "repair full-translation couplings of such a node. Couple DOFs 1-3, or "
+                             "use a separate reference point tied to the node.", once=True)
+            self._reduces("rigid coupling on a shell/beam reference node (ccx 2.24 does not "
+                          "couple it reliably)")
             return
         self.report.warn("Rigid coupling (*KINEMATIC) whose reference node is a shell/beam node, "
                          "with only some translations coupled (or in a *KINEMATIC COUPLING card): "
@@ -38102,8 +38109,10 @@ class _Loads:
                             continue
                         # a zero rate holds the DOF where the step finds it: FIXED, where ccx
                         # can (_holdable); a solid node has no DOFs 4-6 to hold
-                        fix = [(n, d) for n, d in members if self._holdable(n, d)]
-                        rotating = [(n, d) for n, d in members if self._holdable(n, d) is False]
+                        fix = [(n, d) for n, d in members if self._holds_for_target(n, d)]
+                        rotating = [(n, d) for n, d in members if self._holds_for_target(n, d) is False]
+                        if any(self._needs_224_fixed(n, d) for n, d in fix):
+                            entries.append(("#", self.NEEDS_224_FIXED))
                         if fix:
                             entries += [("FIXED", ln) for ln in self._rate_bc_lines(spec, dofs, fix, "")]
                         if rotating:
@@ -38461,7 +38470,9 @@ class _Loads:
                         "** abq2ccx: displacement BC without AMPLITUDE in an explicit step: "
                         "Abaqus/Explicit ignores its value and holds the DOF where it is (zero "
                         "velocity)")
-                self._amp_cards[id(b)] = self._bc_pieces(b, entries, [note])
+                needs = any(c == "fix" and self._needs_224_fixed(n, d)
+                            for ln, cs in zip(lines, cls) for d, c in zip(ln["dofs"], cs) for n in ln["nodes"])
+                self._amp_cards[id(b)] = self._bc_pieces(b, entries, [note] + ([self.NEEDS_224_FIXED] if needs else []))
                 if "ramp" in done:
                     self._ramp_steps.add(s)
         if "ramp" in seen:
@@ -38503,10 +38514,9 @@ class _Loads:
                              "rotation of a shell/beam or coupling node, or a node with a "
                              "*TRANSFORM, that may have moved before it: Abaqus/Explicit holds it "
                              "where it is (zero velocity), which ccx's *BOUNDARY, FIXED cannot do "
-                             "there (it takes no rotations, and ccx 2.23 reads a transformed "
-                             "node's global component as the local value" +
-                             ("; the converter writes it for neither version" if self.ccx_at_least("2.24")
-                              else "") + "). Kept as given: ccx "
+                             "there (" + ("it takes no rotations" if self.ccx_at_least("2.24") else
+                                          "it takes no rotations, and ccx 2.23 reads a transformed "
+                                          "node's global component as the local value") + "). Kept as given: ccx "
                              "moves the DOF to that value at once.", once=True)
             self._reduces("explicit-step BC moved where Abaqus/Explicit holds it")
 
@@ -38793,12 +38803,26 @@ class _Loads:
             return "keep" if ln["num"] == 0.0 and known else "ramp"
         if known:
             return "keep" if ln["num"] == 0.0 else "zero"
-        holds = [self._holdable(n, d) for n in ln["nodes"]]
+        holds = [self._holds_for_target(n, d) for n in ln["nodes"]]
         if all(h is None for h in holds):
             return "keep"                     # no rotations at these nodes: nothing to hold
         # all or nothing: a line mixing them keeps its rotations on all its nodes
         # (_active_dof_lines), and FIXED stops ccx on a rotation
         return "fix" if all(holds) else "keep!"
+
+    def _holds_for_target(self, n: int, d: int) -> Optional[bool]:
+        """_holdable for the explicit-step hold and the zero-rate BC (_default_amp_class,
+        _plan_velocity_bcs): there a translation of a node with a *TRANSFORM can be held by FIXED
+        for a 2.24 target, whose bounadd.f reads the local value (PR 53's review probed it:
+        local u2 held at -6.8e-11 on 2.24, 2.67e-6 on 2.23); such a card needs ccx 2.24
+        (_needs_224_fixed)."""
+        h = self._holdable(n, d)
+        return True if h is False and self._needs_224_fixed(n, d) else h
+
+    def _needs_224_fixed(self, n: int, d: int) -> bool:
+        """Whether FIXED on DOF ``d`` of node ``n`` holds it only on ccx 2.24 (a 2.24 target):
+        a translation of a node with a *TRANSFORM."""
+        return d <= 3 and self.ccx_at_least("2.24") and self._local_node(n, d) == n
 
     def _holdable(self, n: int, d: int) -> Optional[bool]:
         """Whether *BOUNDARY, FIXED can hold DOF ``d`` (1-6) of node ``n`` where the previous
@@ -38867,6 +38891,9 @@ class _Loads:
                     elif ms & ramped and not ms & bad and cs[i] == "keep" and 1 <= d <= 6:
                         cs[i] = "ramp"
                         seen.setdefault("transform", proc)
+
+    NEEDS_224_FIXED = ("** abq2ccx: needs ccx 2.24: *BOUNDARY, FIXED on a node with a *TRANSFORM (ccx 2.23 "
+                       "holds the global component)")
 
     def _default_amp_entries(self, ln: dict, cs: List[str]) -> List[Tuple[Optional[str], str]]:
         """(signature, text) of the lines that replace line ``ln`` whose DOFs got classes
@@ -50053,6 +50080,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._composite_damping = False
         self._copied_materials: set = set()      # the originals _material_copy copied (upper case)
         self._damage_plan: Dict[int, Tuple[Optional[str], bool, Optional[str]]] = {}
+        self._damage_224_only: set = set()
         self._jc_damage_kept = False
         # id(*EXPANSION, TYPE=ANISO) written as TYPE=ORTHO -> its material's name
         self._expansion_as_ortho: Dict[int, str] = {}
@@ -55226,7 +55254,16 @@ def _exit_code_text(code: int) -> str:
 def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = None) -> None:
     """Say once per executable that ``exe`` is not a ccx version the converter targets, or
     that its version is unknown; ``target``: the version the deck was converted for."""
-    if version in CCX_VERSIONS or exe in _ccx_warned:
+    if exe in _ccx_warned:
+        return
+    if version in CCX_VERSIONS:
+        if target and _version_key(version) < _version_key(target):
+            _ccx_warned.add(exe)
+            sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, but the deck was converted "
+                             f"for ccx {target} (--ccx-version): where ccx {target} reads a card "
+                             f"right that {version} does not (the deck's '** abq2ccx: needs ccx "
+                             f"{target}' lines), ccx {version} gives other results without an error. "
+                             f"Convert for {version}, or run a ccx {target}.\n")
         return
     _ccx_warned.add(exe)
     known = f"abq2ccx targets ccx {CCX_VERSIONS[0]}-{CCX_VERSIONS[-1]}"

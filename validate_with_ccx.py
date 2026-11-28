@@ -22193,7 +22193,7 @@ U
 
 @check("rigid_partial_shell_ref", "a *KINEMATIC coupling of DOF 3 only on a shell reference "
        "node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs "
-       "them and couples nothing (the converter flags reduced physics for 2.24)")
+       "them without coupling it (the converter flags reduced physics for 2.24)")
 def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
     # An S4 cantilever's tip edge coupled in DOF 3 to shell node 5 (review R07 #3): the knot
     # beams cannot repair a coupling of some translations on a shell/beam reference node
@@ -22201,7 +22201,7 @@ def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
     # RIGID MPC"; 2.24 a *WARNING and the tip of the model without the coupling (0.6008).
     new = ccx_since(ccx, env, "2.24")
     version = "2.24" if new else "2.23"
-    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"
+    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 does not couple it reliably)"
     res = {}
     for tag, coupling in (("coupled", "*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
                                       "*Kinematic\n3, 3\n"), ("free", "")):

@@ -30891,7 +30891,8 @@ def test_rigid_partial_coupling_on_shell_ref_flagged_for_224():
     assert "which ccx 2.23 rejects" in rep.text() and not conv.reduced_physics
     _, conv, rep = convert_str(deck, ccx_version="2.24")
     assert "ccx 2.24 accepts on such a node with a warning" in rep.text()
-    assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"]
+    assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 does not couple "
+                                    "it reliably)"]
 
 
 # --- task 189 part 2: ccx 2.23 defects that 2.24 fixes, flagged for a 2.23 target ----------
@@ -31070,6 +31071,40 @@ def test_report_counts_the_flags_ccx_224_would_not_have():
         os.remove(src)
     _, conv, rep = convert_str(deck, ccx_version="2.24")
     assert not rep.reduced_223 and not any("reduced-physics item" in m for _, m in rep.entries)
+
+
+def test_review_53_findings():
+    # PR 53's review: for a 2.24 target an explicit-step hold of a *TRANSFORM node's translation
+    # is FIXED (2.24 reads the local value; probed: held exactly, 2.23 off by 0.005), marked as
+    # needing ccx 2.24; 2.23 keeps it as given, flagged
+    deck = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic, explicit\n, 0.001\n" \
+        "*Boundary\n7, 2, 2\n*End Step\n"
+    body, conv, _ = convert_str(deck)
+    assert "explicit-step BC moved where Abaqus/Explicit holds it" in conv.reduced_physics
+    assert "*BOUNDARY, FIXED" not in _step(body, 2)
+    body, conv, _ = convert_str(deck, ccx_version="2.24")
+    assert not conv.reduced_physics and "** abq2ccx: needs ccx 2.24: *BOUNDARY, FIXED on a node with a " \
+        "*TRANSFORM" in _step(body, 2) and "*BOUNDARY, FIXED\n7, 2, 2\n" in _step(body, 2)
+    # a *DAMAGE INITIATION that only 2.24 reads where it is is marked so
+    other = "*Material, name=STEEL\n*Elastic\n210000., 0.3\n"
+    body, _, _ = convert_str(HEX + JC_MATERIAL + other + JC_STEP, ccx_version="2.24")
+    assert "** abq2ccx: needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material " \
+        "only\n*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body
+    body, _, _ = convert_str(HEX + other + JC_MATERIAL + JC_STEP, ccx_version="2.24")
+    assert "needs ccx 2.24" not in body                    # the last material: 2.23 reads it too
+    # --run with a ccx older than the target says so (once per executable)
+    import contextlib
+    A._ccx_warned.discard("ccx_old_probe")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_old_probe", "2.23", "2.24")
+        A._warn_ccx_version("ccx_old_probe", "2.23", "2.24")
+    assert err.getvalue().count("is ccx 2.23, but the deck was converted for ccx 2.24") == 1
+    A._ccx_warned.discard("ccx_new_probe")
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_new_probe", "2.24", "2.23")
+    assert err.getvalue() == ""
 
 
 if __name__ == "__main__":
