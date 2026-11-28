@@ -407,6 +407,9 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 - `rigid_partial_shell_ref`: a \*KINEMATIC coupling of DOF 3 only on a shell reference node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs them without coupling it (the converter flags reduced physics for 2.24)
 - `dynamic_from_stressed_state`: a cantilever loaded at its tip in a \*STATIC step, then held in an implicit \*DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)
 - `surface_combine_union`: \*SURFACE, COMBINE=UNION of two surfaces that share a face: a pressure on it reacts once
+- `conductivity_aniso_order`: \*CONDUCTIVITY, TYPE=ANISO (Abaqus' constant order) on a cube under a uniform temperature gradient, plain and turned, against the closed form
+- `hyperelastic_parameter_order`: \*HYPERELASTIC, N=2, OGDEN (N before the model keyword) against the card written in ccx's order by hand
+- `johnson_cook_material_names`: two Johnson-Cook materials named alike in 9 characters (CAE's Material-1, Material-2) against the same deck with distinct names
 - `z_rectangular_orientation`: \*ORIENTATION, SYSTEM=Z RECTANGULAR on an orthotropic block vs the rectangular card of the same axes
 - `spherical_orientation_solid`: spherical and turned cylindrical \*ORIENTATION on orthotropic solids vs one hand-written orientation per element
 - `other_decks`: other decks: confirm they are accepted and solve

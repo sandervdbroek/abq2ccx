@@ -627,7 +627,10 @@ TRANSLATED = {
         "DEPENDENT, TYPE=JOHNSON COOK` card ccx needs to switch it on (C = 0 if the deck has "
         "none); `HARDENING=USER` and `DATATYPE=PARAMETERS` commented (ccx would silently skip "
         "them; reduced physics: ccx 2.23 has no user hardening, and its tabulated hardening cannot "
-        "reproduce Chaboche back-stresses); `DEPENDENCIES` as on `*ELASTIC`.",
+        "reproduce Chaboche back-stresses); `DEPENDENCIES` as on `*ELASTIC`. Johnson-Cook "
+        "materials whose names agree in their first 9 characters (CAE's `Material-1`, "
+        "`Material-2`) are renamed `M<k>_<name>` but the first, on every card that names them: "
+        "ccx finds such a material by those 9 characters.",
     "*CYCLIC HARDENING": "kept in tabular form after a kept `*PLASTIC, HARDENING=COMBINED` of its "
         "material; the `PARAMETERS` form (Q_inf, b) is commented out (reduced physics), and so is "
         "a card without that `*PLASTIC` (an error in ccx).",
@@ -645,7 +648,9 @@ TRANSLATED = {
         "warned with one (the evolution is dropped anyway).",
     "*ELASTIC / *DENSITY / *SPECIFIC HEAT / *CONDUCTIVITY / *EXPANSION / *MOHR COULOMB / "
     "*MOHR COULOMB HARDENING": "`TYPE` "
-        "token translated (`ORTHOTROPIC`→`ORTHO`, `ANISOTROPIC`→`ANISO`, same constant order); an "
+        "token translated (`ORTHOTROPIC`→`ORTHO`, `ANISOTROPIC`→`ANISO`, the same constant order, "
+        "but `*CONDUCTIVITY, TYPE=ANISO`'s k11, k12, k22, k13, k23, k33 written in ccx's order k11, "
+        "k22, k33, k12, k13, k23); `MODULI` dropped (it only qualifies a `*VISCOELASTIC`); an "
         "isotropic `*ELASTIC` line with E alone gets ν = 0 (Abaqus' value for the blank field; ccx "
         "stops on the line); a cohesive `TYPE=TRACTION` in a material no section uses is "
         "commented (ccx would read it as E, ν); `DEPENDENCIES=n` (field variables, which ccx ignores) collapsed to the "
@@ -671,7 +676,9 @@ TRANSLATED = {
         "every row: Abaqus' are engineering (γ12 = α12 ΔT), ccx reads tensor components "
         "(ε12 = α12 ΔT). In a deck with a transient `*COUPLED TEMPERATURE-DISPLACEMENT` step the "
         "densities are divided and the specific heats multiplied by 10³⁰ (see there).",
-    "*HYPERELASTIC": "no model keyword → `POLYNOMIAL` (Abaqus default); `TEST DATA INPUT` commented.",
+    "*HYPERELASTIC": "no model keyword → `POLYNOMIAL` (Abaqus default); the model keyword written "
+        "before `N` (ccx applies the parameters in order, a model keyword resetting N to 1); "
+        "`MODULI` dropped; `DEPENDENCIES` collapsed as on `*ELASTIC`; `TEST DATA INPUT` commented.",
     "*DEFORMATION PLASTICITY": "passed through. Reading it, ccx 2.23 runs the whole model under "
         "NLGEOM, the law in the logarithmic strain and the Cauchy stress, so a small-strain step "
         "(no `NLGEOM`) with it is reduced physics: Abaqus takes the small strain. An explicit "
@@ -698,8 +705,15 @@ TRANSLATED = {
         "in eigenvalue steps; `TEST DATA INPUT` commented out (ccx reads no test data).",
     "*RATE DEPENDENT": "`TYPE=JOHNSON COOK` written in ccx's spelling; any other type (`POWER LAW`, `YIELD "
         "RATIO`) commented out: the yield stress is then rate independent (reduced physics).",
+    "*VISCOELASTIC": "commented out (ccx has no viscoelastic material), saying which moduli the "
+        "converted material keeps (long-term ones, or instantaneous with `MODULI=INSTANTANEOUS`) "
+        "and the Prony factors; reduced physics where a step of the deck uses another stiffness "
+        "(frequency-domain data: where it has a steady-state dynamics step).",
     "*CREEP": "Abaqus `LAW=STRAIN/TIME` → ccx Norton (default, time hardening — warned for "
-        "strain hardening with m ≠ 0); other laws → `LAW=USER`.",
+        "strain hardening with m ≠ 0); other laws → `LAW=USER`. `DEPENDENCIES` collapsed as on "
+        "`*ELASTIC`; `TIME` dropped (ccx's law uses the total time, Abaqus' default `TIME=TOTAL`); "
+        "`TIME=CREEP` warned with the factor, and flagged, where a step without creep runs before a "
+        "creep step.",
     "*VISCO": "without `CETOL` → `DIRECT, CETOL=1.E30` (Abaqus' fixed increments; ccx needs a "
         "`CETOL`); where a creep increment would stop ccx its increments are capped; "
         "stabilization parameters dropped (warned).",

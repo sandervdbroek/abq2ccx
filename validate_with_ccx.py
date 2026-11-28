@@ -22519,6 +22519,132 @@ def check_surface_combine_union(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def _dat_totals(dat):
+    """The values of the 'total ...' blocks of a .dat (*NODE PRINT, TOTALS=ONLY), in order."""
+    out, take = [], False
+    with open(dat, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            f = ln.split()
+            if "total" in f:
+                take = True
+            elif take and f:
+                try:
+                    out.append([float(x) for x in f])
+                except ValueError:
+                    pass
+                take = False
+    return out
+
+
+@check("conductivity_aniso_order", "*CONDUCTIVITY, TYPE=ANISO (Abaqus' constant order) on a cube "
+       "under a uniform temperature gradient, plain and turned, against the closed form")
+def check_conductivity_aniso_order(ccx, env, tmp, shared):
+    # Abaqus gives k11, k12, k22, k13, k23, k33, ccx reads k11, k22, k33, k12, k13, k23 (task
+    # 190: a cube with k22 = 20 conducted nothing along y).  Every node of a unit DC3D8 cube at
+    # T = g.x, g = (1, 2, 3): the heat flows through the faces x, y, z = 1 are (K g)_i, with K
+    # in global axes (Q K Q^T under an orientation turning local 1 onto global y)
+    review_run = shared["review_run"]
+    xyz = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    g = (1.0, 2.0, 3.0)
+    k = [[10.0, 2.0, 3.0], [2.0, 20.0, 4.0], [3.0, 4.0, 30.0]]
+    failures = 0
+    for tag, ori, q in (("plain", "", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+                        ("turned", "*ORIENTATION, NAME=OR\n0., 1., 0., -1., 0., 0.\n",
+                         [[0, -1, 0], [1, 0, 0], [0, 0, 1]])):
+        kg = [[sum(q[i][a] * k[a][b] * q[j][b] for a in range(3) for b in range(3)) for j in range(3)]
+              for i in range(3)]
+        want = [sum(kg[i][j] * g[j] for j in range(3)) for i in range(3)]
+        deck = ("*NODE\n" + "".join(f"{i + 1}, {x}., {y}., {z}.\n" for i, (x, y, z) in enumerate(xyz)) +
+                "*ELEMENT, TYPE=DC3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=X1\n2, 3, 6, 7\n"
+                "*NSET, NSET=Y1\n3, 4, 7, 8\n*NSET, NSET=Z1\n5, 6, 7, 8\n" + ori +
+                "*SOLID SECTION, ELSET=EALL, MATERIAL=M" + (", ORIENTATION=OR" if ori else "") +
+                "\n*MATERIAL, NAME=M\n*CONDUCTIVITY, TYPE=ANISO\n10., 2., 20., 3., 4., 30.\n*STEP\n"
+                "*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n" +
+                "".join(f"{i + 1}, 11, 11, {g[0] * x + g[1] * y + g[2] * z}\n" for i, (x, y, z) in enumerate(xyz)) +
+                "".join(f"*NODE PRINT, NSET={s}, TOTALS=ONLY\nRFL\n" for s in ("X1", "Y1", "Z1")) + "*END STEP\n")
+        got = review_run(deck, f"conductivity_aniso_{tag}", _dat_totals)
+        ok = bool(got) and len(got) == 3
+        if ok:
+            flows = [abs(r[0]) for r in got]
+            err = max(abs(a - b) for a, b in zip(flows, want)) / max(want)
+            ok = err < 1e-6
+            print(f"{'PASS' if ok else 'FAIL'}  conductivity_aniso_order ({tag}: heat flows "
+                  f"{', '.join('%.6g' % x for x in flows)} through x, y, z = 1; closed form "
+                  f"{', '.join('%.6g' % x for x in want)}; before: 28, 97, 124 plain)")
+        failures += 0 if ok else 1
+    return failures
+
+
+@check("hyperelastic_parameter_order", "*HYPERELASTIC, N=2, OGDEN (N before the model keyword) "
+       "against the card written in ccx's order by hand")
+def check_hyperelastic_parameter_order(ccx, env, tmp, shared):
+    # ccx applies *HYPERELASTIC's parameters in order, a model keyword resetting N to 1, so
+    # 'N=2, OGDEN' ran as a one-term Ogden (task 190: stress 0.463 for 0.585).  A cube stretched
+    # 20 % under NLGEOM: the deck's card against 'OGDEN, N=2' written by hand
+    review_run, same = shared["review_run"], shared["same"]
+    cube = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+            "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=X0\n1, 4, 5, 8\n*NSET, NSET=X1\n2, 3, 6, 7\n"
+            "*NSET, NSET=Y0\n1, 2, 5, 6\n*NSET, NSET=Z0\n1, 2, 3, 4\n*SOLID SECTION, ELSET=EALL, "
+            "MATERIAL=M\n*MATERIAL, NAME=M\n*HYPERELASTIC, {params}\n0.8, 2., 0.2, -2., 0.01, 0.01\n"
+            "*BOUNDARY\nX0, 1, 1\nY0, 2, 2\nZ0, 3, 3\n*STEP, NLGEOM\n*STATIC\n0.1, 1.\n*BOUNDARY\n"
+            "X1, 1, 1, 0.2\n*NODE PRINT, NSET=NALL\nU\n*EL PRINT, ELSET=EALL\nS\n*END STEP\n")
+
+    def read(dat):
+        rows = [r for rows in dat_tables(dat, "stresses") for r in rows if len(r) == 8]
+        return (rows[-1][2], dat_node_blocks(dat)) if rows else None
+    got = review_run(cube.format(params="N=2, OGDEN"), "hyperelastic_order", read)
+    ref = review_run(cube.format(params="OGDEN, N=2"), "hyperelastic_order_ref", read)
+    ok = bool(got and ref)
+    if ok:
+        err, moved = same([got[1], ref[1]])
+        ok = abs(got[0] - ref[0]) <= 1e-9 * abs(ref[0]) and err <= 1e-9 * moved and abs(ref[0]) > 1e-3
+        print(f"{'PASS' if ok else 'FAIL'}  hyperelastic_parameter_order (a two-term Ogden cube "
+              f"stretched 20 %): stress {got[0]:.7g} as 'N=2, OGDEN', {ref[0]:.7g} as 'OGDEN, N=2' "
+              f"(before: 0.463 for 0.585)")
+    return 0 if ok else 1
+
+
+@check("johnson_cook_material_names", "two Johnson-Cook materials named alike in 9 characters "
+       "(CAE's Material-1, Material-2) against the same deck with distinct names")
+def check_johnson_cook_material_names(ccx, env, tmp, shared):
+    # ccx finds a Johnson-Cook material (stored JOHNSONCOOK<name>) for a section by the first 9
+    # characters of its name: CAE's Material-1 and Material-2 shared Material-1's data (task
+    # 190: both blocks yielded at 241 where one should at 838).  Two cubes pressed 2 % under
+    # NLGEOM, A = 200 and 800: the stresses must equal those with names PLATE_A, PLATE_B
+    review_run = shared["review_run"]
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 3., 0., 0.\n12, 4., 0., 0.\n13, 4., 1., 0.\n14, 3., 1., 0.\n"
+            "15, 3., 0., 1.\n16, 4., 0., 1.\n17, 4., 1., 1.\n18, 3., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EA\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*ELEMENT, TYPE=C3D8, ELSET=EB\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+            "*NSET, NSET=NTOP\n5, 6, 7, 8, 15, 16, 17, 18\n"
+            "*MATERIAL, NAME={a}\n*ELASTIC\n210000., 0.3\n*PLASTIC, HARDENING=JOHNSON COOK\n"
+            "200., 300., 0.5, 1., 1500., 20.\n*MATERIAL, NAME={b}\n*ELASTIC\n210000., 0.3\n"
+            "*PLASTIC, HARDENING=JOHNSON COOK\n800., 300., 0.5, 1., 1500., 20.\n"
+            "*SOLID SECTION, ELSET=EA, MATERIAL={a}\n*SOLID SECTION, ELSET=EB, MATERIAL={b}\n"
+            "*BOUNDARY\n1, 1, 3\n2, 2, 3\n3, 3, 3\n4, 3, 3\n11, 1, 3\n12, 2, 3\n13, 3, 3\n14, 3, 3\n"
+            "*STEP, NLGEOM, INC=100\n*STATIC\n0.1, 1.\n*BOUNDARY\nNTOP, 3, 3, 0.02\n"
+            "*EL PRINT, ELSET=EA\nS\n*EL PRINT, ELSET=EB\nS\n*END STEP\n")
+
+    def read(dat):
+        s = {}
+        for rows in dat_tables(dat, "stresses"):
+            for r in rows:
+                if len(r) == 8:
+                    s[int(r[0])] = r[4]
+        return s if len(s) == 2 else None
+    got = review_run(deck.format(a="Material-1", b="Material-2"), "jc_names", read)
+    ref = review_run(deck.format(a="PLATE_A", b="PLATE_B"), "jc_names_ref", read)
+    ok = bool(got and ref)
+    if ok:
+        ok = all(abs(got[e] - ref[e]) <= 1e-6 * abs(ref[e]) for e in (1, 2)) and \
+            ref[2] > 2.0 * ref[1] > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  johnson_cook_material_names (two Johnson-Cook cubes, A 200 "
+              f"and 800): S33 {got[1]:.6g} / {got[2]:.6g} as Material-1 / Material-2, {ref[1]:.6g} / "
+              f"{ref[2]:.6g} as PLATE_A / PLATE_B (before: the second as the first)")
+    return 0 if ok else 1
+
+
 def orientation_block_deck(ori, shape=(2, 2, 2), origin=(0., 0., 0.), per_element=None, extra=("", "")):
     """An orthotropic C3D8 block of unit cubes (``shape`` along x, y, z from ``origin``),
     clamped at its bottom, its top pulled along x and z, every node's displacement printed.
