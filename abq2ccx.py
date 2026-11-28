@@ -10777,6 +10777,7 @@ class _Mesh:
                                            for k in range(3)]):
                 grid.setdefault(key, []).append(j)
         fronts: Dict[int, set] = {}                 # slave node -> the faces it faces (or has nearest)
+        homes: Dict[int, set] = {}                  # ... the sheets of its nearest faces
         behinds: Dict[int, set] = {}                # ... the faces it lies behind
         for n in nodes:
             p = xyz[n]
@@ -10795,7 +10796,7 @@ class _Mesh:
                 # wedge's other face at any angle) or where it faces the nearest one across the
                 # slave (through the slave: a tongue between two walls)
                 base = {j for d, j, _s in near if d <= min(near)[0] + 1e-6 * tol}
-                own_sheets = {home(j) for j in base}
+                own_sheets = homes[n] = {home(j) for j in base}
                 behinds[n] = {j for _d, j, side in near if j not in base and home(j) not in own_sheets
                               and (side < -1e-6 * tol or any(vdot(facets[j][5], facets[g][5]) < -0.5
                                                              for g in base))}
@@ -10834,19 +10835,23 @@ class _Mesh:
         # (in turn) that lie behind no face another of them faces and face no face another lies
         # behind, each part to the master without the faces its nodes lie behind (and ``drop``):
         # every node keeps every face it faces, so no node can be tied through
-        parts: List[Tuple[List[int], set, set]] = []
+        # (a part takes the nodes nearest to its sheets: one whose nodes lie on two sides of a
+        # wedge, though compatible, left a 20-degree wedge 1e-3 off its per-side twin)
+        parts: List[Tuple[List[int], set, set, set]] = []
         for n in sorted(fronts):
-            part = next((q for q in parts if not (q[1] & fronts[n]) and not (behinds[n] & q[2])), None)
+            part = next((q for q in parts if q[3] & homes[n] and not (q[1] & fronts[n]) and
+                         not (behinds[n] & q[2])), None)
             if part is None:
-                parts.append(([n], set(behinds[n]), set(fronts[n])))
+                parts.append(([n], set(behinds[n]), set(fronts[n]), set(homes[n])))
             else:
                 part[0].append(n)
                 part[1].update(behinds[n])
                 part[2].update(fronts[n])
+                part[3].update(homes[n])
         cards: List[str] = []
         pairs: List[Tuple[str, str]] = []
         self._reserve_names()
-        for k, (ns, back, face) in enumerate(parts, 1):
+        for k, (ns, back, face, _sh) in enumerate(parts, 1):
             # (nor the faces of the sheets only the other parts face: ccx walks from the nearest
             # face centre, and such a face just past the tolerance stopped its search, the node
             # left untied)
