@@ -22195,7 +22195,7 @@ U
 
 @check("rigid_partial_shell_ref", "a *KINEMATIC coupling of DOF 3 only on a shell reference "
        "node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs "
-       "them and couples nothing (the converter flags reduced physics for 2.24)")
+       "them without coupling it (the converter flags reduced physics for 2.24)")
 def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
     # An S4 cantilever's tip edge coupled in DOF 3 to shell node 5 (review R07 #3): the knot
     # beams cannot repair a coupling of some translations on a shell/beam reference node
@@ -22203,7 +22203,7 @@ def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
     # RIGID MPC"; 2.24 a *WARNING and the tip of the model without the coupling (0.6008).
     new = ccx_since(ccx, env, "2.24")
     version = "2.24" if new else "2.23"
-    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"
+    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 does not couple it reliably)"
     res = {}
     for tag, coupling in (("coupled", "*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
                                       "*Kinematic\n3, 3\n"), ("free", "")):
@@ -22232,6 +22232,54 @@ def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
               f"{'flagged' if flagged else 'not flagged'}, warned of the stop: "
               f"{'which ccx 2.23 rejects' in text}")
     return 0 if ok else 1
+
+
+DYNAMIC_HOLD = ("*Node, nset=ALL\n" + "".join(f"{1 + 4 * i + 2 * j + k}, {float(i)}, {float(j)}, {float(k)}\n"
+                                            for i in range(5) for j in range(2) for k in range(2)) +
+                "*Element, type={typ}, elset=E\n" +
+                "".join(f"{i + 1}, {1 + 4 * i}, {5 + 4 * i}, {7 + 4 * i}, {3 + 4 * i}, {2 + 4 * i}, {6 + 4 * i}, "
+                        f"{8 + 4 * i}, {4 + 4 * i}\n" for i in range(4)) +
+                "*Nset, nset=LEFT\n1, 2, 3, 4\n*Nset, nset=TIP\n17, 18, 19, 20\n*Solid Section, elset=E, "
+                "material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1.e-3\n*Boundary\nLEFT, 1, 3\n"
+                "*Step\n*Static\n*Cload\nTIP, 2, 0.0125\n*Node Print, nset=TIP\nU\n*End Step\n*Step, inc=100\n"
+                "*Dynamic, direct\n0.05, 0.5\n*Node Print, nset=TIP\nU\n*End Step\n")
+
+
+@check("dynamic_from_stressed_state", "a cantilever loaded at its tip in a *STATIC step, then held "
+       "in an implicit *DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 "
+       "loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)")
+def check_dynamic_from_stressed_state(ccx, env, tmp, shared):
+    # ccx 2.23 computes a dynamic step's initial internal forces at the mass matrix's points on
+    # reduced-integration elements (nonlingeo.c intscheme; fixed in 2.24): the preloaded C3D8R
+    # cantilever swings to 3-4 times its static tip.  Converted for the running ccx.
+    new = ccx_since(ccx, env, "2.24")
+    version = "2.24" if new else "2.23"
+    flag = "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the equilibrium)"
+    failures = 0
+    for typ in ("C3D8R", "C3D8"):
+        src = os.path.join(tmp, f"dynamic_hold_{typ}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(DYNAMIC_HOLD.format(typ=typ))
+        out_inp = os.path.join(tmp, f"dynamic_hold_{typ}.inp")
+        _rep, conv = convert(src, out_inp, ccx_version=version)
+        d, status, out = run_ccx(ccx, env, out_inp)
+        hist = dat_displacement_history(os.path.join(d, "job.dat"), 17) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        flagged = flag in conv.reduced_physics
+        if len(hist) < 2:
+            print(f"FAIL  dynamic_from_stressed_state ({typ}, ccx {version}): {status}, {len(hist)} prints")
+            failures += 1
+            continue
+        u0 = hist[0][1]
+        drift = max(abs(u[1] - u0) for u in hist[1:]) / abs(u0)
+        bad = typ == "C3D8R" and not new
+        ok = (drift > 0.5 if bad else drift < 1e-6) and flagged == bad
+        print(f"{'PASS' if ok else 'FAIL'}  dynamic_from_stressed_state ({typ}, ccx {version}): static tip "
+              f"{u0:.6g}, largest drift in the *DYNAMIC step {drift:.3g} of it "
+              f"({'expected: ccx 2.23 loses the equilibrium' if bad else 'held'}); "
+              f"{'flagged' if flagged else 'not flagged'} reduced physics")
+        failures += 0 if ok else 1
+    return failures
 
 @check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
        "pressure on it reacts once")
