@@ -138,6 +138,18 @@ entries. The GitHub release notes use the same section.
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
 
+* **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
+  ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
+  if hinged (deflection 40 instead of 8.75), two shell strips as a mechanism. Two legacy
+  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) now move their
+  nodes as one rigid body, as in Abaqus; they were 35 % off.
+* **Clearer reports.** Rotation lines of a kinematic coupling on solid nodes (what Abaqus/CAE
+  writes for a partial DOF selection) no longer raise a false "rotations are NOT coupled"
+  warning. Connectors without a section, sections without connectors, an undefined connector
+  behaviour and a behaviour on a `LINK` connector's rotations are now warned instead of
+  dropped silently. A spring connector between nodes without rotations under NLGEOM is now
+  written instead of commented out.
+
 ### Details
 
 * **Terminal report wrapping** — lines are wrapped one column short of the terminal's width: a
@@ -529,6 +541,24 @@ entries. The GitHub release notes use the same section.
   Without the option the warning names it. `validate_with_ccx.py contact_property_tables
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
+* **Equations on rotations, legacy couplings, connector leftovers** — `*EQUATION` terms on DOFs
+  4-6 of shell/beam nodes: ccx takes them only at knots, so those nodes get force-free knot
+  beams, as `*MPC TIE` nodes do (`validate_with_ccx.py equation_rotation_joint`: -8.775 as the
+  `*MPC TIE` twin and beam theory's -8.75, was -40.0 on 2.23 and 2.24); in an explicit deck
+  warned, reduced physics. Legacy `*KINEMATIC COUPLING` cards on one reference node become one
+  card, and with a `*COUPLING` + `*KINEMATIC` of the same DOFs one coupling of all their nodes
+  (`kinematic_coupling_cards_merged`: the one-card answer exactly, was 35 % off). Rotation lines
+  on members without rotations: a note, no warning or flag. Connectors: a behaviour, motion or
+  load on the rotation components of a `LINK` or rigid `AXIAL` connector is warned (reduced
+  physics; the notes said it was written); connector elements without a section, a section on
+  a set without connectors and `BEHAVIOR=` naming no behaviour are warned and flagged; under
+  NLGEOM a component in local directions of a node without rotations is written with those
+  directions fixed (Abaqus gives the node connector-only rotations and asks for BCs on them),
+  warned, where it was commented out; knot beams of connectors that are left out are noted as
+  such; the springs note only for connectors with springs or dashpots; springs on
+  connector-only rotations are noted. `*MPC` lines starting with 0 continue the line before
+  (they were read as user MPC type 0); two `*RIGID BODY` cards on one REF NODE and a `*COUPLING`
+  without `*KINEMATIC` / `*DISTRIBUTING` (now commented out: ccx stops on it) are warned.
 
 ## 1.7.0 (November 2026)
 
