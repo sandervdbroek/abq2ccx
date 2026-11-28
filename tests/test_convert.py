@@ -24304,6 +24304,9 @@ def test_tie_without_a_tolerance_gets_abaqus_default():
                                       "*TIE, NAME=GLUE\nSL, MN\n"))
     assert "*TIE, NAME=GLUE\nSL, MN\n" in body
     assert "*TIE GLUE: master surface MN is node-based; ccx accepts only an element-based master" in rep.text()
+    # a cyclic-symmetry tie keeps ccx's own pairing tolerance: said so
+    _, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=C, CYCLIC SYMMETRY\nSL, MA\n", **up))
+    assert "*TIE, CYCLIC SYMMETRY without POSITION TOLERANCE: ccx pairs the sector faces' nodes" in rep.text()
 
 
 def test_tie_cascade_is_one_helper():
@@ -24490,6 +24493,35 @@ def thin_plate_tie(master_faces, gap=0.0):
             "*END STEP\n")
 
 
+def thin_clamp_tie(two=False):
+    """The plate of thin_plate_tie with a block of 3 x 3 C3D8 on its top and another under its
+    bottom, both faces of the plate the master: one slave surface of both blocks' faces on the
+    plate (a clamp; ``two``: one tie per block instead)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    for base, z0 in ((101, 0.05), (201, -1.0)):
+        nodes += [f"{base + i + 4 * j + 16 * k}, {2.0 * i / 3}, {2.0 * j / 3}, {z0 + k}"
+                  for k in range(2) for j in range(4) for i in range(4)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    blocks = []
+    for base, eb, name in ((101, 11, "UP"), (201, 21, "LO")):
+        blocks.append(f"*ELEMENT, TYPE=C3D8, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, " + ", ".join(str(n + 16 * k) for k in range(2) for n in
+                                              (base + i + 4 * j, base + 1 + i + 4 * j, base + 5 + i + 4 * j,
+                                               base + 4 + i + 4 * j)) for j in range(3) for i in range(3)))
+    tie = ("*SURFACE, NAME=UPS\nUP, S1\n*SURFACE, NAME=LOS\nLO, S2\n*TIE, NAME=T1\nUPS, MAS\n*TIE, NAME=T2\n"
+           "LOS, MAS\n" if two else "*SURFACE, NAME=BOTHS\nUP, S1\nLO, S2\n*TIE, NAME=T1\nBOTHS, MAS\n")
+    return ("*HEADING\na plate clamped between two blocks\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" + "\n".join(blocks) +
+            "\n*NSET, NSET=BOTN, GENERATE\n201, 216, 1\n*NSET, NSET=TOPN, GENERATE\n117, 132, 1\n"
+            "*NSET, NSET=SL, GENERATE\n101, 116, 1\n"
+            "*NSET, NSET=SL2, GENERATE\n217, 232, 1\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=LO, MATERIAL=M\n*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\n" + tie +
+            "*BOUNDARY\nBOTN, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOPN, 3, 0.01\n*NODE PRINT, NSET=SL\nU\n"
+            "*NODE PRINT, NSET=SL2\nU\n*END STEP\n")
+
 def test_tie_master_without_the_far_side_of_a_thin_body():
     # a master surface of both faces of a plate 0.05 thick, under the default tolerance of 0.141:
     # ccx tied half the slave nodes through the plate onto its fixed bottom face (they did not
@@ -24503,6 +24535,14 @@ def test_tie_master_without_the_far_side_of_a_thin_body():
     # the top face alone: nothing to leave out
     body, _, rep = convert_str(thin_plate_tie(("S2",)))
     assert "FACING" not in body and "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS\n" in body
+    # one slave surface on both faces (a clamp): both master faces are faced, and ccx tied 2 of 9
+    # nodes on each side through to the far face; one tie per side, each to the faces it faces
+    body, conv, rep = convert_str(thin_clamp_tie())
+    assert "*TIE, NAME=T1, POSITION TOLERANCE=0.141421\nBOTHS_SIDE1, MAS_FACING1\n" in body
+    assert "*TIE, NAME=T1_SIDE2, POSITION TOLERANCE=0.141421\nBOTHS_SIDE2, MAS_FACING2\n" in body
+    assert "*SURFACE, NAME=BOTHS_SIDE1, TYPE=NODE\n" + "".join(f"{n}\n" for n in range(101, 117)) in body
+    assert "*SURFACE, NAME=MAS_FACING1, TYPE=ELEMENT\n1, S2\n2, S2\n3, S2\n4, S2\n" in body
+    assert "lies on 2 sides of master surface MAS" in rep.text() and not conv.reduced_physics
 
 
 def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
@@ -24518,6 +24558,18 @@ def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
     deck = (blocks + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*SURFACE INTERACTION, NAME=I\n"
             "*STEP\n*DYNAMIC, EXPLICIT\n, 1e-4\n*CONTACT PAIR, INTERACTION=I\nS2, S1\nS3, S2\n*END STEP\n")
     assert re.search(r"\*CONTACT PAIR[^\n]*\nS2, S1\nS2, S3\n", convert_str(deck)[0])
+    # an odd cycle: one surface keeps both roles, warned and flagged
+    tri = deck.replace("S2, S1\nS3, S2\n", "S1, S2\nS2, S3\nS3, S1\n")
+    _, conv, rep = convert_str(tri)
+    assert "are the slave of one pair and the master of another" in rep.text()
+    assert "*CONTACT PAIR surface that is the slave of one pair and the master of another" in conv.reduced_physics
+    # a rigid surface stays the master of a balanced penalty pair (as the slave, the other body's
+    # nodes passed through it), whatever the colouring of the other pairs
+    side = EXPLICIT_PAIR.format(line="Surf-slave, Surf-side\nSurf-master, Surf-slave",
+                                params=", MECHANICAL CONSTRAINT=PENALTY", **EXPLICIT_RIGID)
+    body, _, _ = convert_str(side.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\nBLOCK, S3\n"
+                                                                   "*SURFACE INTERACTION"))
+    assert re.search(r"\nSurf-slave, Surf-side\nSurf-slave, Surf-master\n", body)
     # WEIGHT=0 under penalty contact makes an element-based rigid surface named first the slave
     # (only an analytical one must be the master there)
     body, _, _ = explicit_pair(params=", MECHANICAL CONSTRAINT=PENALTY, WEIGHT=0.")

@@ -9798,6 +9798,10 @@ class _Mesh:
                 pass                                # (below: _tied_nset_slave)
             else:
                 self.report.note(f"*TIE parameter {k} dropped (unsupported by ccx).", once=True)
+        if b.has("CYCLIC SYMMETRY") and not (b.param("POSITION TOLERANCE") or "").strip():
+            self.report.note("*TIE, CYCLIC SYMMETRY without POSITION TOLERANCE: ccx pairs the sector "
+                             "faces' nodes within its own default, 1e-10 of their mean spacing (Abaqus' "
+                             "is larger); give a tolerance where those nodes do not coincide.", once=True)
         lines = [ln for ln in b.data if ln.strip()]
         if len(lines) > 1:
             self.report.note("*TIE with several slave / master lines -> one *TIE per line: ccx reads "
@@ -9839,7 +9843,7 @@ class _Mesh:
             name, cards, tol, facing = self._tie_slave_form(f[0], master, card, False, label,
                                                             tied is not None) \
                 if plain else (None, [], None, master)
-            if facing != master:                    # (a master without its far faces: _facing_master)
+            if isinstance(facing, str) and facing != master:     # (without far faces: _facing_master)
                 f[1] = facing
                 line = ", ".join(f)
             if name == "?":
@@ -9863,6 +9867,14 @@ class _Mesh:
                 self.report.note(f"{label}: master surface {master} is node-based; ccx accepts only an "
                                  f"element-based master (the second surface of the line) and stops "
                                  f"('master surface does not exist').", once=True)
+            if isinstance(facing, list):            # (one tie per side of a thin master)
+                out += cards
+                for k, (sl, ms) in enumerate(facing):
+                    side = OrderedDict(params)
+                    if k:
+                        side["NAME"] = self._fresh_name(f"{(params.get('NAME') or 'TIE').strip()}_SIDE{k + 1}")
+                    out += [emit_keyword("TIE", side), f"{sl}, {ms}"]
+                continue
             out += cards + [emit_keyword("TIE", params), line]
         if b.has("NO ROTATION") and rotation_free < len(lines):
             self.report.warn("*TIE, NO ROTATION dropped: ccx ties the surfaces' expanded faces, "
@@ -10062,14 +10074,16 @@ class _Mesh:
                     not self.geom.elements[e][0].upper().startswith(("T2D", "T3D"))) for e in es)
 
     def _tie_slave_form(self, slave: str, master: str, b: Block, pair: bool, label: str,
-                        tied: bool = False) -> Tuple[Optional[str], List[str], Optional[float], str]:
+                        tied: bool = False) -> Tuple[Optional[str], List[str], Optional[float],
+                                                     Union[str, List[Tuple[str, str]]]]:
         """The slave surface ccx gets for line ``slave, master`` of tie ``b`` (a *TIE; with
         ``pair`` a TIED *CONTACT PAIR, which the converter writes as a *TIE; ``label`` names it)
         and the POSITION TOLERANCE to write: (name, its *SURFACE cards, tolerance).  Name None:
         the line's own slave; "": no slave node left to tie; "?": a slave sharing nodes with its
         master on an element family the converter has no node form for (the caller comments the
         line out, _tie_shared_text).  Tolerance None: the card's own, if any.  Fourth: the master
-        surface to write (_facing_master: without far faces of a thin body).  In turn: a slave
+        surface to write (_facing_master: without far faces of a thin body), or the (slave,
+        master) lines of one tie per side of a thin master.  In turn: a slave
         on membranes, plane or axisymmetric elements -> its nodes (_membrane_node_surface); on
         conventional shells (_shell_tie_slave); sharing nodes with the master
         (_shared_tie_slave); reaching far beyond it (_trimmed_tie_slave; not for ``tied``, a
@@ -10118,7 +10132,8 @@ class _Mesh:
                 cards = cards + more
         return name, cards, reach, facing
 
-    def _facing_master(self, slave: str, master: str, tol: float, label: str) -> Tuple[str, List[str]]:
+    def _facing_master(self, slave: str, master: str, tol: float, label: str
+                       ) -> Tuple[Union[str, List[Tuple[str, str]]], List[str]]:
         """Master surface ``master`` of a tie on solids without the faces that slave nodes of
         ``slave`` lie behind within the position tolerance ``tol`` and that none faces or has
         nearest — the far side of a thin body whose whole surface is the master: (its name,
@@ -10127,7 +10142,11 @@ class _Mesh:
         centroid and ties the node to the first face within the tolerance, which can be the far
         one (a block on a plate 0.05 thick, both plate faces the master, tolerance 0.141: half
         the slave nodes moved through the plate onto its fixed bottom face, on 2.23 and 2.24).
-        Exact: no slave node's tie can use the faces left out."""
+        Exact: no slave node's tie can use the faces left out.  Where slave nodes lie on both
+        sides of a thin master (a clamp: one slave surface on its top and bottom faces), each
+        side becomes a tie of its own, its slave nodes (a node surface) to the master without the
+        faces they lie behind: ([(slave, master), ...], cards); where the sides cannot be told
+        apart, warned, reduced physics."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if not sd or not md or md[0].startswith("NODE") or not tol > 0.0:
             return master, []
@@ -10169,8 +10188,8 @@ class _Mesh:
             for key in itertools.product(*[range(math.floor(lo[k] / size), math.floor(hi[k] / size) + 1)
                                            for k in range(3)]):
                 grid.setdefault(key, []).append(j)
-        front: set = set()
-        behind: set = set()
+        fronts: Dict[int, set] = {}                 # slave node -> the faces it faces (or has nearest)
+        behinds: Dict[int, set] = {}                # ... the faces it lies behind
         for n in nodes:
             p = xyz[n]
             near: List[Tuple[float, int, float]] = []
@@ -10181,24 +10200,81 @@ class _Mesh:
                     if d is not None and d <= tol:
                         near.append((d, j, vdot(vsub(p, facets[j][4]), facets[j][5])))
             if near:
-                front.add(min(near)[1])                 # (its nearest face)
-            for _d, j, side in near:
-                (front if side >= -1e-6 * tol else behind).add(j)
-        drop = behind - front
-        if not drop:
+                fronts[n] = {min(near)[1]} | {j for _d, j, side in near if side >= -1e-6 * tol}
+                behinds[n] = {j for _d, j, side in near if j not in fronts[n]}
+        front = set().union(*fronts.values()) if fronts else set()
+        drop = set().union(*behinds.values()) - front if behinds else set()
+        clash = [n for n in fronts if behinds[n] - drop]    # (behind a face another node faces)
+        if not drop and not clash:
             return master, []
-        key = ("FACING", slave.upper(), master.upper(), tol)
-        if key in self._mem_surfaces:
-            return self._mem_surfaces[key], []
+
+        def surface(drop: set, tag: str = "") -> Tuple[str, List[str]]:
+            key = ("FACING", slave.upper(), master.upper(), tol, tuple(sorted(drop)))
+            if key in self._mem_surfaces:
+                return self._mem_surfaces[key], []
+            self._reserve_names()
+            name = self._fresh_name(f"{master}_FACING{tag}")
+            self._mem_surfaces[key] = name
+            return name, [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + [
+                f"{e}, {lab}" for j, (e, lab, *_r) in enumerate(facets) if j not in drop]
+        if not clash:
+            name, cards = surface(drop)
+            self.report.note(f"{label}: master surface {master} -> {name}, without the {len(drop)} "
+                             f"face(s) that slave nodes of {slave} lie behind within the position "
+                             f"tolerance (the far side of a thin body): ccx ties a node to the first "
+                             f"face it finds within the tolerance, Abaqus to its nearest point. Exact.")
+            return name, cards
+        # slave nodes on both sides of a thin master (a clamp): one tie per side, each of the
+        # nodes that face the same faces, to the master without the faces they lie behind
+        parent: Dict[int, int] = {}
+
+        def find(x: int) -> int:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        owner: Dict[int, int] = {}
+        for n, fs in fronts.items():
+            for j in fs:
+                if j in owner:
+                    parent[find(n)] = find(owner[j])
+                else:
+                    owner[j] = n
+        groups: "OrderedDict[int, List[int]]" = OrderedDict()
+        for n in fronts:
+            groups.setdefault(find(n), []).append(n)
+        parts: List[Tuple[List[int], set, set]] = []
+        for ns in groups.values():
+            back = set().union(*(behinds[n] for n in ns))
+            face = set().union(*(fronts[n] for n in ns))
+            if back & face:
+                self.report.warn(f"{label}: slave nodes of {slave} lie within the position tolerance "
+                                 f"behind faces of master surface {master} that other slave nodes face "
+                                 f"(a folded or very thin master): ccx may tie them through to the far "
+                                 f"face, Abaqus ties each to its nearest point.", once=True)
+                self._reduces("*TIE whose slave nodes lie behind master faces within its tolerance")
+                return master, []
+            # (one side's nodes, joined where no node lies behind a face another faces)
+            same = next((q for q in parts if not ((q[1] | back) & (q[2] | face))), None)
+            if same is None:
+                parts.append((list(ns), back, face))
+            else:
+                same[0].extend(ns)
+                same[1].update(back)
+                same[2].update(face)
+        cards: List[str] = []
+        pairs: List[Tuple[str, str]] = []
         self._reserve_names()
-        name = self._fresh_name(f"{master}_FACING")
-        self._mem_surfaces[key] = name
-        self.report.note(f"{label}: master surface {master} -> {name}, without the {len(drop)} face(s) "
-                         f"that slave nodes of {slave} lie behind within the position tolerance (the "
-                         f"far side of a thin body): ccx ties a node to the first face it finds within "
-                         f"the tolerance, Abaqus to its nearest point. Exact.")
-        return name, [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + [
-            f"{e}, {lab}" for j, (e, lab, *_r) in enumerate(facets) if j not in drop]
+        for k, (ns, back, _face) in enumerate(parts, 1):
+            name, more = surface(back, str(k))
+            sname = self._fresh_name(f"{slave}_SIDE{k}")
+            cards += more + [f"*SURFACE, NAME={sname}, TYPE=NODE"] + [str(n) for n in sorted(ns)]
+            pairs.append((sname, name))
+        self.report.note(f"{label}: slave surface {slave} lies on {len(parts)} sides of master surface "
+                         f"{master} (a clamp on a thin body): written as {len(parts)} ties, each of the "
+                         f"slave nodes on one side to the master faces they face — ccx tied some through "
+                         f"to the far face; Abaqus ties each node to its nearest point. Exact.")
+        return pairs, cards
 
     def _note_untied(self, slave: str, master: str, tol: float, label: str) -> None:
         """Note how many slave nodes of a tie lie farther than its position tolerance ``tol``
@@ -13442,6 +13518,15 @@ class _Mesh:
                     continue
                 if tol is not None:
                     params["POSITION TOLERANCE"] = short_real(tol, 6)
+                if isinstance(facing, list):        # (one tie per side of a thin master)
+                    out += cards
+                    for k, (sl, ms) in enumerate(facing):
+                        side = OrderedDict(params)
+                        if k:
+                            self._synth_counter += 1
+                            side["NAME"] = f"ABQ2CCX_TIED{self._synth_counter}"
+                        out += [emit_keyword("TIE", side), f"{sl}, {ms}"]
+                    continue
                 out += cards + [emit_keyword("TIE", params), f"{slave or f[0]}, {facing}"]
             if out:
                 self.report.note("*CONTACT PAIR, TIED -> *TIE (same slave/master surfaces; ccx "
@@ -13913,7 +13998,7 @@ class _Mesh:
         if not cards or not self._explicit_deck:
             return
         step, facts = 0, None
-        # pair -> [slave, master, active, why, first, second, card]: the roles are final once the
+        # pair -> [slave, master, active, why, first, second, card, pinned]: the roles are final once the
         # balanced pairs are coloured (below), so the lines are written from these entries then
         active: Dict[frozenset, List] = {}
         entries: List[List] = []
@@ -13958,8 +14043,8 @@ class _Mesh:
                         continue
                     if facts is None:
                         facts = self._explicit_pair_facts(blocks)
-                    slave, master, why = self._explicit_pair_roles(b, f[0], f[1], facts)
-                    entry = [slave, master, True, why, f[0], f[1], b]
+                    slave, master, why, pinned = self._explicit_pair_roles(b, f[0], f[1], facts)
+                    entry = [slave, master, True, why, f[0], f[1], b, pinned]
                     active[pair] = entry
                     entries.append(entry)
                     roles[record_key(rec)] = entry
@@ -13973,13 +14058,23 @@ class _Mesh:
         swapped: Dict[str, List[str]] = OrderedDict()
         balanced: List[str] = []
         where: Dict[str, Block] = {}                # (the first card of each message)
-        for slave, master, _on, why, first, second, b in entries:
+        for slave, master, _on, why, first, second, b, _pinned in entries:
             if why == "balanced":
                 balanced.append(f"{slave}, {master}")
                 where.setdefault(why, b)
             elif slave != first:
                 swapped.setdefault(why, []).append(f"{first}, {second}")
                 where.setdefault(why, b)
+        slaves = {e[0].upper(): e for e in entries}
+        both = dedup(e[1] for e in entries if e[1].upper() in slaves)
+        if both:
+            with self.report.about(slaves[both[0].upper()][6]):
+                self.report.warn(f"Abaqus/Explicit *CONTACT PAIR: surface(s) {', '.join(both[:3])}"
+                                 f"{', ...' if len(both) > 3 else ''} are the slave of one pair and the "
+                                 f"master of another (the pairs' roles leave no other choice): ccx may "
+                                 f"lose those pairs' contact or diverge (probed with whole-body "
+                                 f"surfaces). Give each surface one role, or split it.", once=True)
+            self._reduces("*CONTACT PAIR surface that is the slave of one pair and the master of another")
         for b, roles, used, changes in per_card:
             self._pair_roles[id(b)] = {k: f"{e[0]}, {e[1]}" for k, e in roles.items()}
             if used or b.uparam("OP") == "DELETE":
@@ -14006,15 +14101,17 @@ class _Mesh:
         _plan_contact_pairs), changed in place so that a surface is the slave of every pair or
         the master of every pair, where that can be: ccx loses the contact on a surface that is
         a slave in one pair and a master in another (probed with whole-body surfaces).  A
-        2-colouring of the pairs' graph, from the roles the other pairs fix (their first) and,
-        in a part none fixes, from the rank of its first pair (_explicit_pair_rank); a pair
-        whose surfaces get one colour (an odd cycle, two fixed roles) keeps its ranked roles."""
+        2-colouring of the pairs' graph, from the roles the other pairs fix (their first; a
+        rigid surface's: master) and, in a part none fixes, from the rank of its first pair
+        (_explicit_pair_rank); a pair whose surfaces get one colour (an odd cycle, two fixed
+        roles) keeps its ranked roles, and _plan_contact_pairs warns of the surfaces that then
+        have both."""
         colour: Dict[str, str] = {}
         for e in entries:
-            if e[3] != "balanced":
+            if e[7]:
                 colour.setdefault(e[0].upper(), "S")
                 colour.setdefault(e[1].upper(), "M")
-        bal = [e for e in entries if e[3] == "balanced"]
+        bal = [e for e in entries if not e[7]]
         adj: Dict[str, List[str]] = {}
         for e in bal:
             a, c = e[0].upper(), e[1].upper()
@@ -14063,9 +14160,12 @@ class _Mesh:
         return {"rigid": rigid_el, "soft": soft, "find": find, "driven": driven}
 
     def _explicit_pair_roles(self, b: Block, first: str, second: str, facts: dict
-                             ) -> Tuple[str, str, str]:
-        """(slave, master, why) of Abaqus/Explicit contact-pair line ``first, second`` of card
-        ``b`` (_plan_contact_pairs); why "balanced" where Abaqus weights the pair both ways."""
+                             ) -> Tuple[str, str, str, bool]:
+        """(slave, master, why, pinned) of Abaqus/Explicit contact-pair line ``first, second`` of
+        card ``b`` (_plan_contact_pairs); why "balanced" where Abaqus weights the pair both ways;
+        pinned where the roles stay as they are: every pair but a balanced one of two deformable
+        surfaces — a rigid surface stays the master of a balanced penalty pair too (as ccx's
+        slave it let the other body's nodes pass through it)."""
         penalty = b.uparam("MECHANICAL CONSTRAINT") == "PENALTY"
 
         def kind(s: str) -> Tuple[bool, bool, bool, bool]:
@@ -14095,11 +14195,12 @@ class _Mesh:
                 first_master, why = s2, "a continuum surface is the master of a shell or membrane one"
         if first_master is None:
             if n1 or (r1 and r2):
-                return first, second, ""            # (no Abaqus input: left as given)
+                return first, second, "", True      # (no Abaqus input: left as given)
             first_master = self._explicit_pair_rank(first, r1, facts) >= \
                 self._explicit_pair_rank(second, r2, facts)
             why = "balanced"
-        return (second, first, why) if first_master else (first, second, why)
+        pinned = why != "balanced" or r1 != r2
+        return (second, first, why, pinned) if first_master else (first, second, why, pinned)
 
     def _explicit_pair_rank(self, s: str, rigid: bool, facts: dict) -> Tuple[bool, bool, bool, float]:
         """How fit surface ``s`` is to be the master of a balanced Abaqus/Explicit contact pair,

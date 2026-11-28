@@ -13045,6 +13045,31 @@ def check_tie_default_tolerance(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (master on both faces of a thin plate): the "
           f"16 slave nodes against the top-face master's twin, max difference {err:.1e} of max |u| "
           f"{scale:.2e}; {still} unmoved")
+    failures += 0 if ok else 1
+    # one slave surface on both faces of that plate (a clamp): ccx tied some nodes on each side
+    # through to the far face; against the twin that ties each block on its own
+    res = {}
+    for kind, two in (("clamp", False), ("twin", True)):
+        src = os.path.join(tmp, f"tie_clamp_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(thin_clamp_tie(two))
+        inp = os.path.join(tmp, f"tie_clamp_{kind}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
+                     out.count("no tied MPC"))
+        shutil.rmtree(d, ignore_errors=True)
+    (a, wa), (b, wb) = res["clamp"], res["twin"]
+    nodes = sorted(set(a) & set(b))
+    if len(nodes) != 32:
+        print(f"FAIL  tie_default_tolerance (clamp): did not solve ({len(a)} / {len(b)} nodes)")
+        return failures + 1
+    scale = max(abs(x) for n in nodes for x in b[n])
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
+    ok = err < 1e-12 and scale > 1e-5 and wa == wb == 0
+    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (one slave surface on both faces of a thin "
+          f"plate): the 32 slave nodes against the twin of one tie per block, max difference {err:.1e} "
+          f"of max |u| {scale:.2e}")
     return failures + (0 if ok else 1)
 
 
@@ -13072,6 +13097,35 @@ def thin_plate_tie(master_faces, gap=0.0):
             "SLV, MAS\n*BOUNDARY\nPB, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\n*NODE PRINT, NSET=SL\nU\n"
             "*END STEP\n")
 
+
+def thin_clamp_tie(two=False):
+    """The plate of thin_plate_tie with a block of 3 x 3 C3D8 on its top and another under its
+    bottom, both faces of the plate the master: one slave surface of both blocks' faces on the
+    plate (a clamp; ``two``: one tie per block instead)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    for base, z0 in ((101, 0.05), (201, -1.0)):
+        nodes += [f"{base + i + 4 * j + 16 * k}, {2.0 * i / 3}, {2.0 * j / 3}, {z0 + k}"
+                  for k in range(2) for j in range(4) for i in range(4)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    blocks = []
+    for base, eb, name in ((101, 11, "UP"), (201, 21, "LO")):
+        blocks.append(f"*ELEMENT, TYPE=C3D8, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, " + ", ".join(str(n + 16 * k) for k in range(2) for n in
+                                              (base + i + 4 * j, base + 1 + i + 4 * j, base + 5 + i + 4 * j,
+                                               base + 4 + i + 4 * j)) for j in range(3) for i in range(3)))
+    tie = ("*SURFACE, NAME=UPS\nUP, S1\n*SURFACE, NAME=LOS\nLO, S2\n*TIE, NAME=T1\nUPS, MAS\n*TIE, NAME=T2\n"
+           "LOS, MAS\n" if two else "*SURFACE, NAME=BOTHS\nUP, S1\nLO, S2\n*TIE, NAME=T1\nBOTHS, MAS\n")
+    return ("*HEADING\na plate clamped between two blocks\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" + "\n".join(blocks) +
+            "\n*NSET, NSET=BOTN, GENERATE\n201, 216, 1\n*NSET, NSET=TOPN, GENERATE\n117, 132, 1\n"
+            "*NSET, NSET=SL, GENERATE\n101, 116, 1\n"
+            "*NSET, NSET=SL2, GENERATE\n217, 232, 1\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=LO, MATERIAL=M\n*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\n" + tie +
+            "*BOUNDARY\nBOTN, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOPN, 3, 0.01\n*NODE PRINT, NSET=SL\nU\n"
+            "*NODE PRINT, NSET=SL2\nU\n*END STEP\n")
 
 EXPLICIT_RIGID_FIRST = (
     "*HEADING\nan Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (master) first\n"
