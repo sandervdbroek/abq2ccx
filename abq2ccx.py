@@ -1741,6 +1741,9 @@ FREE_TEXT_DATA_CARDS = frozenset({"HEADING", "PARAMETER", "PARAMETER TABLE", "PA
                                   "PROPERTY TABLE", "PROPERTY TABLE TYPE", "USER SUBROUTINE",
                                   "USER SUBROUTINES", "DEPVAR"})
 FILE_NAME_PARAMS = frozenset({"INPUT", "INP", "FILE"})
+# the cards whose INPUT= ccx reads itself, a file of its own (submodels.f, crackpropagations.f,
+# hcfs.f, viewfactors.f): left as they are, not inlined (read_blocks)
+CCX_INPUT_FILE_CARDS = frozenset({"SUBMODEL", "CRACK PROPAGATION", "HCF", "VIEWFACTOR"})
 
 
 def ccx_name_key(name: str) -> str:
@@ -2266,11 +2269,11 @@ def read_blocks(path: str, report: Report) -> List[Block]:
             current = Block(keyword=keyword, params=params, file=fname, line=fline)
             blocks.append(current)
             src = params.get("INPUT")
-            if src and "INPUT" in ABAQUS_PARAMS.get(keyword, ("INPUT",)):
+            if src and keyword not in CCX_INPUT_FILE_CARDS:
                 # Abaqus INPUT= on a data card (*NODE, *ELEMENT, *AMPLITUDE, ...) reads the
                 # card's data lines from that file; ccx has no such parameter, so inline it
-                # here — dropped, the card would silently be empty.  Not on a card whose
-                # Abaqus form has no INPUT= (ccx's *SUBMODEL, INPUT=<global .frd>).
+                # here — dropped, the card would silently be empty.  Not on the cards whose
+                # INPUT= ccx reads itself (*SUBMODEL, INPUT=<global .frd>).
                 src = src.strip().strip('"')
                 src_path = src if os.path.isabs(src) else os.path.join(job_dir, src)
                 try:
@@ -13698,8 +13701,8 @@ class _Mesh:
         """(TYPE, entries, why not) of *SURFACE, COMBINE card ``b``, from the surfaces
         registered (self.surfaces).  Abaqus (Keywords Reference *SURFACE): UNION of two or
         more surfaces of one type, INTERSECTION of two, DIFFERENCE the second subtracted from
-        the first; a set entry expands to its members for the last two.  ``why``: why the
-        surface cannot be built ('' when it can)."""
+        the first; a set entry expands to its members, so a face two sources share is one.
+        ``why``: why the surface cannot be built ('' when it can)."""
         op = " ".join(b.uparam("COMBINE").split())
         names = [x for rec in merged_data_records(b) for x in rec if x]
         keys = [self._surface_key(n) for n in names]
@@ -13714,15 +13717,16 @@ class _Mesh:
         if len(types) != 1 or not types <= {"ELEMENT", "NODE"}:
             return "", [], "its surfaces are not all element faces or all nodes"
         typ = types.pop()
-        if op == "UNION":
-            return typ, dedup([e for k in keys for e in self.surfaces[k][1]]), ""
-        first, second = ([(int(ref), None if typ == "NODE" else face)
-                          for ref, face in self.surfaces[k][1]
-                          for ref in ([ref] if _INT_TOKEN(ref) else
-                                      map(str, self.geom.nset(ref) if typ == "NODE"
-                                          else self.geom.elset(ref)))] for k in keys)
-        other = set(second)
-        keep = dedup([x for x in first if (x in other) == (op == "INTERSECTION")])
+        members = [[(int(ref), None if typ == "NODE" else face)
+                    for ref, face in self.surfaces[k][1]
+                    for ref in ([ref] if _INT_TOKEN(ref) else
+                                map(str, self.geom.nset(ref) if typ == "NODE"
+                                    else self.geom.elset(ref)))] for k in keys]
+        if op == "UNION":       # (a face of two sources once: a load on it would act twice)
+            keep = dedup([x for m in members for x in m])
+        else:
+            other = set(members[1])
+            keep = dedup([x for x in members[0] if (x in other) == (op == "INTERSECTION")])
         return typ, [(str(i), face) for i, face in keep], ""
 
     def _plan_surface_forms(self, blocks: List[Block]) -> List[Block]:
@@ -20300,7 +20304,8 @@ class _Rigid:
         # the ROTARYI left, which ccx stops on ('*ERROR reading *ELEMENT'): where no step uses
         # inertia (and no rotary body load acts) every one, else those off a rigid body, are
         # left out with their *ROTARY INERTIA (handle_rotary_inertia says why)
-        rotating = inertial or any(b.keyword == "DLOAD" and any(
+        rotating = inertial or any(b.keyword in INERTIA_PROCS or id(b) in self._td_steps or
+                                   b.keyword == "DLOAD" and any(
             len(r) > 1 and r[1].upper().startswith(("CENT", "ROTA", "CORIO", "ROTDYNF"))
             for r in merged_data_records(b)) for b in blocks)
         left = {e for e, n in rot_elems.items() if e not in done and

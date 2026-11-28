@@ -550,8 +550,9 @@ entries. The GitHub release notes use the same section.
   * `*NORMAL` lines naming an element set and a node set (Abaqus allows both) become one line per
     element and node, for ccx and for the converter's own readers (node normals, midside nodes);
     a line naming nothing is left out, warned.
-  * `*SURFACE, COMBINE=UNION / INTERSECTION / DIFFERENCE` is the faces or nodes it combines (it
-    was commented out, its line read as a set and a face); TYPE=CUTTING SURFACE is commented out
+  * `*SURFACE, COMBINE=UNION / INTERSECTION / DIFFERENCE` is the faces or nodes it combines, a
+    face two sources share once (it was commented out, its line read as a set and a face;
+    `validate_with_ccx.py surface_combine_union`); TYPE=CUTTING SURFACE is commented out
     under its own message (reduced physics where a card other than an output request uses it);
     beam-end labels END1 / END2 become a node surface of the end nodes; any other face label ccx
     does not read (S1-S6, SPOS, SNEG) is left out, warned.
@@ -582,8 +583,9 @@ entries. The GitHub release notes use the same section.
     with one reason in both forms (the element-based line stopped ccx).
   * A quoted name that needs no quotes ("O1", "NALL") is written without them in every card:
     Abaqus reads it as the unquoted name, ccx did not ('nonexistent orientation').
-  * INPUT= is inlined only on the cards whose Abaqus form takes it (a data file); ccx's own
-    `*SUBMODEL, INPUT=<global .frd>` keeps it, so the submodel runs.
+  * INPUT= is no longer inlined on the cards whose INPUT= ccx reads itself (`*SUBMODEL`,
+    `*CRACK PROPAGATION`, `*HCF`, `*VIEWFACTOR`): `*SUBMODEL, INPUT=<global .frd>` keeps it, so
+    the submodel runs; every other card's INPUT= file is inlined as before.
 
 ## 1.7.0 (November 2026)
 

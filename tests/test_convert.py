@@ -6151,7 +6151,7 @@ def test_step_and_procedure_options_ccx_lacks():
     assert "*SYSTEM" not in live and "*UNIT SYSTEM" not in live and "*PARAMETER" not in live
     # *SURFACE: COMBINE is written as the faces it combines (task 180), analytical surfaces
     # have no ccx form, PROPERTY is not ccx's
-    assert "*SURFACE, NAME=SC, TYPE=ELEMENT\nEALL, S1\nEALL, S2\n" in live and "** *SURFACE, NAME=AR" in body
+    assert "*SURFACE, NAME=SC, TYPE=ELEMENT\n1, S1\n1, S2\n" in live and "** *SURFACE, NAME=AR" in body
     assert "*SURFACE, NAME=SP\nEALL, S3\n" in live
     # ccx's surface-to-surface contact has no SMALL SLIDING
     assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS1, S2\n" in live
@@ -28578,12 +28578,12 @@ BOTH, P, 1.
 *END STEP
 """
     body, conv, rep = convert_str(deck.format(op="UNION", names="TOPA, SIDE"))
-    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\nE2, S2\n1, S3\n2, S3\n" in body, body
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n2, S2\n1, S3\n2, S3\n" in body, body
     assert "face 'SIDE'" not in rep.text() and "references element set 'TOPA'" not in rep.text()
     assert "** *SURFACE, NAME=CUT, TYPE=CUTTING SURFACE" in body
     assert "TYPE=CUTTING SURFACE (an interior surface" in rep.text()
     assert "*SURFACE, TYPE=CUTTING SURFACE" not in conv.reduced_physics     # (no card uses it)
-    assert "*DLOAD\nE2, P2, 1.\n1, P3, 1.\n2, P3, 1." in body, body
+    assert "*DLOAD\n2, P2, 1.\n1, P3, 1.\n2, P3, 1." in body, body
     body, conv, rep = convert_str(deck.format(op="INTERSECTION", names="SIDE, TOPA"))
     assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n" not in body and "COMBINE: not built" in rep.text()
     assert "*SURFACE, COMBINE not built" in conv.reduced_physics           # (the *DSLOAD uses it)
@@ -28592,6 +28592,13 @@ BOTH, P, 1.
     body, conv, rep = convert_str(deck.format(op="DIFFERENCE", names="SIDE\n*SURFACE, NAME=S1\n1, S3\n"
                                               "*SURFACE, NAME=BOTH2, COMBINE=INTERSECTION\nSIDE, S1"))
     assert "*SURFACE, NAME=BOTH2, TYPE=ELEMENT\n1, S3\n" in body, body
+    # a face two sources share (here through CAE's internal sets) is written once: a load on
+    # the union acted twice (PR #43 review; validate_with_ccx.py surface_combine_union)
+    shared = deck.format(op="UNION", names="SA, SB").replace(
+        "*SURFACE, NAME=TOPA\n", "*ELSET, ELSET=_SA_S2\n2\n*ELSET, ELSET=_SB_S2\n1, 2\n"
+        "*SURFACE, NAME=SA\n_SA_S2, S2\n*SURFACE, NAME=SB\n_SB_S2, S2\n*SURFACE, NAME=TOPA\n")
+    body, conv, rep = convert_str(shared)
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n2, S2\n1, S2\n*" in body, body
     beam = """*NODE, NSET=NALL
 1, 0., 0., 0.
 2, 0.5, 0., 0.
@@ -28700,6 +28707,15 @@ def test_rotaryi_off_rigid_body_left_out():
     body, conv, rep = convert_str(deck.replace("*STATIC\n", "*DYNAMIC\n0.01, 0.1\n"))
     assert "TYPE=ROTARYI" not in body and "** *ROTARY INERTIA, ELSET=EROT" in body
     assert "*ROTARY INERTIA (ROTARYI elements off a rigid body)" in conv.reduced_physics
+    # an explicit coupled step is dynamic too, also as --approximate's implicit coupled step
+    # (PR #43 review)
+    td = deck.replace("*STATIC\n", "*DYNAMIC TEMPERATURE-DISPLACEMENT, EXPLICIT\n, 0.1\n").replace(
+        "*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*CONDUCTIVITY\n1.\n"
+        "*SPECIFIC HEAT\n1.\n")
+    for approximate in (False, True):
+        body, conv, rep = convert_str(td, approximate=approximate)
+        assert "*ROTARY INERTIA (ROTARYI elements off a rigid body)" in conv.reduced_physics, approximate
+        assert "rotary inertia acts nowhere" not in rep.text()
 
 
 def test_step_only_cards_before_first_step():
@@ -28850,6 +28866,14 @@ def test_submodel_input_kept():
     assert "*SUBMODEL, TYPE=NODE, INPUT=glob.frd\nNALL\n" in body, body
     assert "data file missing" not in rep.text() and not conv.reduced_physics
     assert "INPUT=glob.frd kept" in rep.text()
+    # any other card's INPUT= file is inlined, as before (PR #43 review)
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "ns.txt"), "w") as fh:
+            fh.write("1, 2\n")
+        with open(os.path.join(d, "m.inp"), "w") as fh:
+            fh.write(deck.replace("*SUBMODEL", "*NSET, NSET=FROMFILE, INPUT=ns.txt\n*SUBMODEL"))
+        body, conv, rep = convert(os.path.join(d, "m.inp"))
+    assert "*NSET, NSET=FROMFILE\n1, 2\n" in body, body
 
 
 if __name__ == "__main__":
