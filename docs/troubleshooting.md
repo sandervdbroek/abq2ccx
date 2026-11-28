@@ -83,7 +83,7 @@ converter comments `*TEMPERATURE` out there.
   thin-shell elements run as ccx's plain ones; `CPS4I`/`CPE4I` outside small-strain linear
   elasticity), a section control, an interaction (general contact), a load or the geometry
   (an imperfection). ccx runs, but not the deck's own problem; the warnings above say what is
-  missing and how to remodel it. The list is `Converter.reduced_physics` in the API.
+  missing and how to remodel it. The list is `result.reduced_physics` in the API.
 * **A step solves to zero.** The report says "Step N is loaded in the Abaqus deck …, but no
   load survives the conversion": its loads were all commented out — a user-subroutine load,
   an NLGEOM follower traction (`--approximate` applies it as fixed forces), a load on an

@@ -44,6 +44,7 @@ import ast
 import bisect
 import contextlib
 import csv
+import difflib
 import functools
 import gc
 import glob
@@ -884,6 +885,8 @@ class Report:
         # the instances of a flattened assembly (flatten_assembly): name, part, ccx label
         # ranges, offsets and renamed sets and surfaces
         self.instances: List[dict] = []
+        # the deck's keywords that are none the converter knows (Converter._check_keywords)
+        self.unknown_keywords: List[str] = []
         # data lines (stripped) holding a *PARAMETER substituted as its expression text, which
         # did not evaluate (apply_parameters; Converter._undefined_parameter_data)
         self.unevaluated: set = set()
@@ -1665,12 +1668,37 @@ def canonical_keyword(keyword: str) -> str:
                  PERTURBATION_PROCS | Converter._OTHER_PROCEDURES |
                  {"PARAMETER", "BEAM SECTION OFFSET", "FLUID CAVITY", "REBAR LAYER",
                   "EULERIAN SECTION", "SUBSPACE DYNAMIC", "ELEMENT OPERATOR",
-                  "COUPLED THERMAL-ELECTRICAL-STRUCTURAL"})
+                  "COUPLED THERMAL-ELECTRICAL-STRUCTURAL"} | SOURCE_CARDS)
         for k in known:
             _KEYWORD_BY_COMPACT.setdefault(k.replace(" ", ""), k)
     if " " in keyword:
         return keyword
     return _KEYWORD_BY_COMPACT.get(keyword, keyword)
+
+
+# the cards whose data lines are Fortran source in the deck
+SOURCE_CARDS = frozenset({"USER SUBROUTINE", "USER SUBROUTINES"})
+
+
+def _ends_source(line: str) -> bool:
+    """Whether ``line``, which begins with "*" after any blanks, is the next keyword line where
+    it stands among the Fortran of a *USER SUBROUTINE: one with a keyword known, in column 1.
+    Else it is a line of the source: a continuation has its "*" in column 6, and a "*" in
+    column 1 also starts a Fortran comment."""
+    return line.startswith("*") and known_keyword(parse_keyword_line(line, {})[0])
+
+
+def known_keyword(keyword: str) -> bool:
+    """Whether ``keyword`` is one of Abaqus' or ccx's, or one the converter reads."""
+    canonical_keyword(keyword)                  # (fills the table)
+    return keyword.replace(" ", "") in _KEYWORD_BY_COMPACT
+
+
+def similar_keywords(keyword: str) -> List[str]:
+    """The one or two Abaqus or ccx keywords spelled most like the unknown ``keyword``."""
+    names = {k.replace(" ", ""): k for k in sorted(ABAQUS_KEYWORDS | set(CCX_KEYWORDS))}
+    return [names[c] for c in difflib.get_close_matches(keyword.replace(" ", ""), list(names),
+                                                        n=2, cutoff=0.8)]
 
 
 def _param_name(key: str) -> str:
@@ -2083,19 +2111,21 @@ def join_keyword_continuations(lines: List[str], pad: bool = False) -> List[str]
     out: List[str] = []
     n = len(lines)
     done = 0                    # lines before this one are in out (or merged into a keyword)
+    source = False              # among the Fortran of a *USER SUBROUTINE (SOURCE_CARDS)
     # (only a line with a '*' can be a keyword line: the others are copied a run at a time)
     for k in [k for k, line in enumerate(lines) if "*" in line]:
         if k < done:
             continue
         line = lines[k]
         s = line.strip()
-        if not s.startswith("*") or s.startswith("**"):
+        if not s.startswith("*") or s.startswith("**") or source and not _ends_source(line):
             continue
         out.extend(lines[done:k])
         i = k
         acc = line.rstrip()
-        keyword = " ".join(s.split(",")[0].lstrip("*").split()).upper() if acc.endswith(",") else ""
+        keyword = " ".join(s.split(",")[0].lstrip("*").split()).upper()
         keyword = canonical_keyword(KEYWORD_ALIASES.get(keyword, keyword))
+        source = keyword in SOURCE_CARDS
         while acc.endswith(","):
             j = i + 1                            # skip blank / comment lines
             while j < n and (not lines[j].strip() or lines[j].strip().startswith("**")):
@@ -2157,20 +2187,24 @@ def _input_path(name: str, job_dir: str, here: str) -> str:
     return paths[0]
 
 
-def read_blocks(path: str, report: Report) -> List[Block]:
+def read_blocks(path: str, report: Report, text: Optional[str] = None,
+                base_dir: Optional[str] = None) -> List[Block]:
     """Read a file into Blocks.  Abaqus inserts an ``*INCLUDE`` file's text at the
     *INCLUDE line (a file of data lines continues the card above it), so the files are
     expanded first; ``*PARAMETER`` is then resolved over the whole text, and it is parsed.
-    Each Block is at its keyword line's place (Block.file, Block.line)."""
-    job_dir = os.path.dirname(path)
+    Each Block is at its keyword line's place (Block.file, Block.line).  With ``text`` the
+    deck is read from it, not from a file: ``path`` is only the name the report gives it,
+    and its *INCLUDE and INPUT= files are named from ``base_dir``."""
+    job_dir = os.path.dirname(path) if text is None else base_dir or ""
     raw_lines: List[str] = []
     places: Dict[int, Tuple[str, int]] = {}     # index of a keyword line -> its file and line
     seen: Dict[str, "OrderedDict[str, object]"] = {}    # abbreviations (parse_keyword_line)
     stack: List[str] = []   # the files being read: only a file that includes itself is a
     reads = [0]             # cycle, not one included twice (two parts sharing a mesh file)
 
-    def expand(fpath: str, by: str = "") -> None:
-        """Read file ``fpath`` into raw_lines (named by the *INCLUDE line at ``by``)."""
+    def expand(fpath: str, by: str = "", own: Optional[str] = None) -> None:
+        """Read file ``fpath`` (its text ``own``, where given) into raw_lines (named by the
+        *INCLUDE line at ``by``)."""
         realpath = os.path.realpath(fpath)
         if realpath in stack:
             report.warn(f"*INCLUDE cycle detected for {fpath}; skipped.", at=by)
@@ -2182,27 +2216,32 @@ def read_blocks(path: str, report: Report) -> List[Block]:
             report.reduce("an *INCLUDE file could not be read")
             return
         try:
-            with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
+            if own is None:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                    lines = fh.read().splitlines()
+            else:
+                lines = own.splitlines()
         except OSError as exc:
             report.warn(f"Could not read {fpath}: {exc}", at=by)
             report.reduce("an *INCLUDE file could not be read")
             return
-        here = os.path.dirname(fpath)
-        name = _shown_path(fpath, job_dir)
+        here = os.path.dirname(fpath) if own is None else job_dir
+        name = _shown_path(fpath, job_dir) if own is None else _text_name(fpath)
         stack.append(realpath)
         try:
             joined = join_keyword_continuations(lines, pad=True)
             done = 0                    # lines before this one are in raw_lines (or read here)
+            source = False              # among the Fortran of a *USER SUBROUTINE
             # (only a line with a '*' can be a keyword line: the others go a run at a time)
             for at in [at for at, line in enumerate(joined) if "*" in line]:
                 line = joined[at]
                 s = line.strip()
-                if not s.startswith("*") or s.startswith("**"):
+                if not s.startswith("*") or s.startswith("**") or source and not _ends_source(line):
                     continue
                 raw_lines.extend(joined[done:at])
                 done = at + 1
                 keyword, params = parse_keyword_line(line, seen)
+                source = keyword in SOURCE_CARDS
                 if keyword == "INCLUDE":
                     inc = (params.get("INPUT") or params.get("INP") or "").strip().strip('"')
                     where = f"{name}:{at + 1}"
@@ -2243,7 +2282,7 @@ def read_blocks(path: str, report: Report) -> List[Block]:
         finally:
             stack.pop()
 
-    expand(path)
+    expand(path, own=text)
     values: Dict[str, object] = {}
     raw_lines = apply_parameters(raw_lines, report, values, places=places)
     blocks: List[Block] = []
@@ -2284,6 +2323,10 @@ def read_blocks(path: str, report: Report) -> List[Block]:
             (orphans if current is None else current.data).append(stripped)
             continue
         if stripped.startswith("**"):          # comment line
+            continue
+        if current is not None and current.keyword in SOURCE_CARDS and not _ends_source(raw):
+            blank = None
+            current.data.append(stripped)       # a line of the Fortran source
             continue
         if stripped.startswith("*") and blank is not None and not blank.data:
             blank.data.append("")
@@ -49489,6 +49532,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
     def __init__(self, report: Report, options) -> None:
         self.report = report
         self.opt = options
+        self._converted = False          # convert() ran
+        self._bare_end: Optional[Block] = None   # a *END that ends the deck (_check_keywords)
         self._approx = bool(getattr(options, "approximate", False))
         self._abaqus_umat = bool(getattr(options, "abaqus_umat", False))
         # the ccx version the deck is for (ccx_at_least)
@@ -50352,6 +50397,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         if kw in DROP_KEYWORDS:
             self.report.note(f"*{kw} dropped (Abaqus-only organisational card; no ccx meaning).", once=True)
             return []
+        if b is self._bare_end:
+            self.report.note("*END at the end of the deck dropped (it is no Abaqus keyword; nothing "
+                             "follows it).", once=True)
+            return []
         if kw in DROP_WARN_KEYWORDS:
             self.report.warn(DROP_WARN_KEYWORDS[kw], once=True)
             return []
@@ -50383,6 +50432,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         elif kw in PASS_WITH_NOTE:
             self.report.note(PASS_WITH_NOTE[kw], once=True)
         elif kw not in CCX_KEYWORDS:
+            if not known_keyword(kw):                   # (warned: _check_keywords)
+                self.report.n_commented += 1
+                return [f"** abq2ccx: unknown keyword *{kw}: commented out"] + \
+                    ["** " + x for x in [emit_keyword(kw, b.params)] + list(b.data)]
             if kw in OUTPUT_ONLY_KEYWORDS:
                 return self._commented(b, f"*{kw}: an output / diagnostics request ccx has no "
                                           f"counterpart for; commented out — the solution is the "
@@ -50504,7 +50557,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         """The ccx deck of Abaqus ``blocks`` (_convert).  Python's cyclic garbage collector is
         off meanwhile: a conversion makes next to no cyclic garbage (a few hundred objects on a
         deck of 300 000 nodes), and the collector's passes over the millions of objects a big
-        model keeps alive took up to half the conversion time."""
+        model keeps alive took up to half the conversion time.  Once only: the converter holds
+        the mesh and plans of its deck, and a second deck would come out another."""
+        if self._converted:
+            raise RuntimeError("Converter.convert() converts one deck: make a new Converter (and "
+                               "Report) for each")
+        self._converted = True
         enabled = gc.isenabled()
         gc.disable()
         try:
@@ -50513,7 +50571,28 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             if enabled:
                 gc.enable()
 
+    def _check_keywords(self, blocks: List[Block]) -> None:
+        """Warn of each keyword that is none of Abaqus' or ccx's (a misspelled *BOUNDRY), flag
+        it (reduced physics; Report.unknown_keywords) and leave it to passthrough
+        to comment out.  A bare *END that ends the deck, as some mesh writers leave one, takes
+        nothing from the model: dropped with a note."""
+        for b in blocks:
+            if known_keyword(b.keyword):
+                continue
+            if b is blocks[-1] and b.keyword == "END" and not b.params and not b.data:
+                self._bare_end = b
+                continue
+            ambiguous = _abbreviation(b.keyword, _ABAQUS_KEYWORD_LIST)[1]    # (warned as such)
+            like = [] if ambiguous else similar_keywords(b.keyword)
+            hint = f" (did you mean {' or '.join('*' + k for k in like)}?)" if like else ""
+            self.report.warn(f"*{b.keyword}: unknown keyword{hint}; commented out, so ccx solves "
+                             f"the model without it. Abaqus stops on it.", once=True, at=b)
+            self._reduces(f"unknown keyword *{b.keyword}")
+            if b.keyword not in self.report.unknown_keywords:
+                self.report.unknown_keywords.append(b.keyword)
+
     def _convert(self, blocks: List[Block]) -> List[str]:
+        self._check_keywords(blocks)                # the deck's own cards, all of them
         blocks = self._comma_free_names(blocks)    # first: every reader sees the names ccx will
         blocks = close_open_steps(blocks, self.report)     # (read_blocks' decks: none open)
         blocks = self._bc_dofs_in_range(self._cartesian_nodes(blocks))
@@ -50767,7 +50846,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._friction_slopes(out)            # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
-        if self.reduced_physics:
+        # (an unknown keyword's own warning says it, so alone it gets no summary besides)
+        if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
                              "own solution (see the warnings above).")
@@ -53272,11 +53352,13 @@ class Options:
     """Conversion options (the CLI argparse namespace also satisfies this contract)."""
 
     def __init__(self, solid_dof: bool = False, approximate: bool = False,
-                 abaqus_umat: bool = False, ccx_version: Optional[str] = None) -> None:
+                 abaqus_umat: bool = False, ccx_version: Optional[str] = None,
+                 max_ply_elements: int = PLY_SPLIT_LIMIT) -> None:
         self.solid_dof = solid_dof
         self.approximate = approximate
         self.abaqus_umat = abaqus_umat
         self.ccx_version = ccx_version      # the ccx the deck is for (CCX_VERSIONS; None: the default)
+        self.max_ply_elements = max_ply_elements     # (0: no limit)
 
 
 class Result:
@@ -53292,14 +53374,15 @@ class Result:
     def ok(self) -> bool:
         return bool(self.body)
 
+    @property
+    def reduced_physics(self) -> List[str]:
+        """What ccx's model drops or replaces of the deck's (empty: it keeps the physics), as
+        report.reduced and the CLI's JSON key list it."""
+        return list(self.report.reduced)
 
-def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
-                 abaqus_umat: bool = False, ccx_version: Optional[str] = None) -> Result:
-    """One-call module API: convert an Abaqus deck file to CalculiX text (for ccx
-    ``ccx_version``, one of CCX_VERSIONS; None: CCX_TARGET_DEFAULT)."""
-    report = Report()
-    blocks = read_blocks(path, report)
-    conv = Converter(report, Options(solid_dof, approximate, abaqus_umat, ccx_version))
+
+def _result(blocks: List[Block], report: Report, options: Options) -> Result:
+    conv = Converter(report, options)
     try:
         body = conv.convert(blocks) if blocks else []
     except DeckError as exc:                # an error in the deck: no deck, ``ok`` False
@@ -53309,18 +53392,27 @@ def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
     return Result(text, body, report, conv.geom)
 
 
+def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
+                 abaqus_umat: bool = False, ccx_version: Optional[str] = None,
+                 max_ply_elements: int = PLY_SPLIT_LIMIT) -> Result:
+    """One-call module API: convert an Abaqus deck file to CalculiX text (for ccx
+    ``ccx_version``, one of CCX_VERSIONS; None: CCX_TARGET_DEFAULT)."""
+    report = Report()
+    blocks = read_blocks(path, report)
+    return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
+                                           max_ply_elements))
+
+
 def convert_text(text: str, solid_dof: bool = False, base_dir: str = ".",
                  approximate: bool = False, abaqus_umat: bool = False,
-                 ccx_version: Optional[str] = None) -> Result:
-    """Convert Abaqus deck text; ``*INCLUDE`` paths resolve relative to ``base_dir``."""
-    import tempfile
-    fd, p = tempfile.mkstemp(suffix=".inp", dir=base_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        return convert_file(p, solid_dof, approximate, abaqus_umat, ccx_version)
-    finally:
-        os.unlink(p)
+                 ccx_version: Optional[str] = None, max_ply_elements: int = PLY_SPLIT_LIMIT,
+                 name: str = "<text>") -> Result:
+    """Convert Abaqus deck text (for ccx ``ccx_version``, as convert_file); ``*INCLUDE`` paths
+    resolve relative to ``base_dir``, and the report names the text ``name``.  Writes no file."""
+    report = Report()
+    blocks = read_blocks(name, report, text=text, base_dir=base_dir)
+    return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
+                                           max_ply_elements))
 
 
 def _newest_first(paths: List[str]) -> List[str]:
@@ -54971,6 +55063,9 @@ def _imperfection_run(path: str, args, job: str, step: int, group: List[dict], p
              + [f"*NSET, NSET={IMPERFECTION_NSET}"] + reflow([str(n) for n in own], 16)
              + body[heads[0]:at] + [f"*NODE PRINT, NSET={IMPERFECTION_NSET}, GLOBAL=YES", "U"]
              + body[at:])
+    why = _output_problem(p1, [path, src])
+    if why:
+        return f"cannot write {p1}: it {why}"
     try:
         with open(p1, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -55033,14 +55128,139 @@ def _output_path(path: str, args) -> str:
     return os.path.join(args.outdir, os.path.basename(out)) if args.outdir else out
 
 
+def _converted_deck(path: str) -> bool:
+    """Whether the file ``path`` is a deck abq2ccx wrote: its first lines hold CONVERTED_MARK."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096).split("\n")[:3]    # (a binary file may hold no line break)
+    except OSError:                                 # a folder, unreadable, none
+        return False
+    return any(line.startswith(CONVERTED_MARK) for line in head)
+
+
+@functools.lru_cache(maxsize=1024)
+def _case_blind(folder: str) -> bool:
+    """Whether the file system of ``folder`` takes names that differ only in case for one, as
+    Windows' and macOS' usually do (a macOS volume can be formatted not to): asked of it, by
+    looking a file of the folder up under its name with the cases swapped (for an empty or a
+    new folder, one of the nearest folder above that has such a name)."""
+    while True:
+        try:
+            names = set(os.listdir(folder))
+        except OSError:
+            names = set()
+        for name in names:
+            other = name.swapcase()
+            if other != name:
+                return other not in names and os.path.lexists(os.path.join(folder, other))
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return False
+        folder = parent
+
+
+def _path_key(path: str) -> str:
+    """``path`` as its file system tells files apart, for comparing paths."""
+    key = os.path.normcase(os.path.realpath(path))
+    return key.lower() if _case_blind(os.path.dirname(key)) else key
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):                   # one of them is new
+        return _path_key(a) == _path_key(b)
+
+
+def _output_problem(out: str, inputs: Sequence[str]) -> Optional[str]:
+    """Why a converted deck must not be written to ``out``, or None: it is one of the
+    ``inputs``, or a file that holds something abq2ccx did not write (an Abaqus deck, any
+    other text)."""
+    if any(_same_file(p, out) for p in inputs):
+        return "is an input deck: name another output"
+    if os.path.isfile(out) and os.path.getsize(out) and not _converted_deck(out):
+        return ("exists and is no deck abq2ccx wrote, so it is not overwritten: name another "
+                "output, or remove the file first")
+    return None
+
+
+def _unreadable(path: str) -> Optional[str]:
+    """Why the deck ``path`` holds no text to read keywords from, or None: it is not there,
+    cannot be read, or is binary (a pipe or device is left to the reader)."""
+    try:
+        mode = os.stat(path).st_mode
+        if stat.S_ISDIR(mode):
+            return "it is a folder"
+        if not stat.S_ISREG(mode):
+            return None
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except FileNotFoundError:
+        return "no such file"
+    except (OSError, ValueError) as exc:
+        return getattr(exc, "strerror", None) or str(exc)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "it is UTF-16 text; save it as UTF-8"
+    if b"\0" in head:
+        return "it is a binary file, not an Abaqus .inp text deck"
+    return None
+
+
+def _is_stdout(path: str) -> bool:
+    """Whether ``path`` writes to what stdout writes to (/dev/stdout, the file or pipe stdout
+    is redirected to), the null device aside."""
+    try:
+        if _path_key(path) == _path_key(os.devnull):
+            return False
+        # (opened, for what it is: macOS' stat of /dev/stdout is the descriptor's node's)
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            return os.path.samestat(os.fstat(fd), os.fstat(sys.stdout.fileno()))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, AttributeError):   # new; no reader; stdout closed or none
+        return False
+
+
+def _run_error(run: dict, args) -> str:
+    """Why --run failed, which run_ccx says on stderr, for --json's run.error."""
+    given = args.ccx or os.environ.get("CCX")
+    if run.get("ccx") is None:
+        return (f"{'--ccx' if args.ccx else '$CCX'} {given} is neither an executable file nor a "
+                f"command on PATH" if given else "no CalculiX executable found")
+    status = run.get("status")
+    if status == "timeout":
+        return f"ccx did not finish within --timeout {args.timeout:g} s and was stopped"
+    if status == "unsolved":
+        return "a step set up no system of equations, so ccx solved nothing there"
+    if status == "nonfinite":
+        return "the results hold NaN/Inf values (the solution diverged)"
+    if run.get("free_rotations"):
+        return "ccx left rotations the deck holds free (run.free_rotations)"
+    errors: List[str] = []
+    if run.get("log"):
+        try:
+            with open(run["log"], encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "*ERROR" in line:
+                        errors.append(line.strip())
+                        if len(errors) == 3:
+                            break
+        except OSError:
+            pass
+    return " | ".join(errors) or "ccx did not finish cleanly (see run.log)"
+
+
 def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = None,
               out_path: Optional[str] = None, error: Optional[str] = None) -> dict:
     """The --json object (one line) and --summary row of a deck: its counts, report and
-    ``status`` — "failed" (``error``: nothing converted), "reduced" (ccx solves another model
-    than the deck's: ``reduced_physics``), "commented" (cards commented out, the physics kept)
-    or "converted"."""
-    status = ("failed" if error else "reduced" if report.reduced else
-              "commented" if report.n_commented else "converted")
+    ``status`` — "failed" (``error``: nothing converted), "empty" (a model without a node),
+    "reduced" (ccx solves another model than the deck's: ``reduced_physics``), "commented"
+    (cards commented out, the physics kept) or "converted"; main adds "skipped" and
+    ``exit_code``, _convert_one ``run`` and ``results``."""
+    status = ("failed" if error else "empty" if conv and not conv.geom.nodes else
+              "reduced" if report.reduced else "commented" if report.n_commented else
+              "converted")
     doc = {
         "tool": "abq2ccx", "version": __version__, "input": path, "output": out_path,
         "check_only": bool(args.check),
@@ -55052,6 +55272,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
+        "unknown_keywords": list(report.unknown_keywords),
         "instances": report.instances, "ccx_target": report.ccx_target,
     }
     if error:
@@ -55142,8 +55363,18 @@ def _target_options(args):
 
 
 def _convert_one(path: str, args) -> Tuple[int, dict]:
-    """Convert (and with --run solve) one deck: its exit code and _deck_doc."""
+    """Convert (and with --run solve) one deck: its exit code and _deck_doc.  The codes: 0;
+    1 nothing converted, or a model without a node; 3 --strict findings or an unknown keyword;
+    4 a bug (_crashed); 5 --run failed."""
     report = Report()
+    why = _unreadable(path)
+    if why:
+        report.warn(f"Could not read {path}: {why}.", at="")
+        return _failed(path, args, report, 1, f"cannot read {path}: {why}")
+    out_path = _output_path(path, args)
+    why = None if args.check else _output_problem(out_path, [path])
+    if why:
+        return _failed(path, args, report, 1, f"cannot write {out_path}: it {why}")
     args = _target_options(args)
     try:
         blocks = read_blocks(path, report)
@@ -55158,8 +55389,6 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
     except Exception as exc:                # a clean message, the traceback in the .log
         return _crashed(path, args, report, exc)
     if not blocks:
-        if not os.path.exists(path):
-            return _failed(path, args, report, 1, f"cannot read {path}: no such file")
         msg = report.text().strip()
         code, doc = _failed(path, args, report, 1, f"no Abaqus keywords found in {path} (is it an "
                                                    f"Abaqus .inp deck?)")
@@ -55167,7 +55396,6 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             sys.stderr.write(msg + "\n")
         return code, doc
 
-    out_path = _output_path(path, args)
     if args.outdir and not args.output:
         try:
             os.makedirs(args.outdir, exist_ok=True)
@@ -55219,13 +55447,25 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             line.strip(), width, line[:len(line) - len(line.lstrip())], "    ")) + "\n\n")
         sys.stderr.write(report.console())
 
+    empty = not conv.geom.nodes
+    if empty:
+        sys.stderr.write(f"abq2ccx: {path}: the converted model has no node, so there is nothing "
+                         f"to solve (is it an Abaqus deck with its mesh? a *PART is in the model "
+                         f"only through an *INSTANCE of it).\n")
     strict = args.strict and (report.n_warnings > 0 or report.n_commented > 0)
+    if strict and args.run and wrote:
+        sys.stderr.write(f"abq2ccx: ccx not run on {out_path}: --strict findings (exit 3).\n")
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds, target=conv.ccx_target) if args.run and wrote and not strict else None
+                  holds=conv.rotation_holds, target=conv.ccx_target) \
+        if args.run and wrote and not strict and not empty else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
+    code = 1 if empty else 3 if strict else 5 if run and run["code"] else 0
+    doc["ok"] = doc["ok"] and code == 0
     if run is not None:
         doc["run"] = {k: run.get(k) for k in ("ccx", "ccx_version", "status", "log")}
+        if run["code"]:
+            doc["run"]["error"] = _run_error(run, args)
         if run.get("free_rotations"):
             doc["run"]["free_rotations"] = run["free_rotations"]
         if shapes:
@@ -55235,9 +55475,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
                  "deck": got["deck"] if isinstance(got, dict) else None,
                  "error": None if isinstance(got, dict) else got} for key, got in shapes.items()]
         doc["results"] = run["results"]
-    if strict:
-        return 3, doc
-    return (run["code"] if run else 0), doc
+    return code, doc
 
 
 SUMMARY_COLUMNS = ("deck", "status", "nodes", "elements", "warnings", "commented_cards",
@@ -55306,6 +55544,38 @@ def _summary_problem(path: str, inputs: Sequence[str]) -> Optional[str]:
     return None
 
 
+# what a terminal is not given as it is: control characters (line breaks and tabs aside) and
+# the stand-in for a byte that is no UTF-8
+_UNPRINTABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]")
+
+
+class _Terminal:
+    """``stream`` as the command line writes to it: what _UNPRINTABLE names as escapes.  A
+    deck's bytes reach messages (a keyword, a name, an ignored line) and ccx's output, and
+    could act on the terminal."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(_UNPRINTABLE.sub(
+            lambda m: m.group().encode("unicode_escape").decode("ascii"), text))
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def _printable_stderr(command: Callable[..., int]) -> Callable[..., int]:
+    """``command`` with what it writes to stderr going through _Terminal."""
+    @functools.wraps(command)
+    def run(*args, **kwargs) -> int:
+        if sys.stderr is None:                      # (pythonw: nothing to write to)
+            return command(*args, **kwargs)
+        with contextlib.redirect_stderr(_Terminal(sys.stderr)):
+            return command(*args, **kwargs)
+    return run
+
+
 def _tolerant_stdio() -> None:
     """Write what stdout and stderr cannot encode (a deck's U+FFFD or a report's arrow on a
     cp1252 console or redirect on Windows) as backslash escapes instead of raising
@@ -55324,24 +55594,41 @@ def _output_argument(deck: str, out: str) -> bool:
     same = os.path.normcase(os.path.abspath(deck)) == os.path.normcase(os.path.abspath(out))
     if same or any(ch in deck + out for ch in "*?[") or not out.lower().endswith(".inp"):
         return False
-    if not os.path.exists(out):
-        return True
-    try:
-        with open(out, encoding="utf-8", errors="replace") as fh:
-            return any(next(fh, "").startswith(CONVERTED_MARK) for _ in range(3))
-    except OSError:                                 # a directory, unreadable
-        return False
+    return not os.path.exists(out) or _converted_deck(out)
 
 
+# a batch's exit code is its decks' most serious one, in this order
+BATCH_ORDER = (4, 1, 5, 3, 0)
+# --help's exit codes and --json keys (docs/user-guide.md says the same)
+EXIT_HELP = f"""exit codes (of a batch the most serious of its decks': 4, else 1, else 5, else 3):
+  0  converted
+  1  nothing converted (a file that cannot be read or written, no deck matching a
+     pattern, an element on an undefined node, a model without a node, a single input
+     that is already converted)
+  2  usage error
+  3  --strict findings: a warning (an unknown keyword's too) or a commented-out card;
+     ccx is then not run
+  4  internal conversion error, a bug: please report it at
+     {ISSUES_URL}
+  5  --run: ccx could not be run, or did not solve the deck with finite results
+
+--json keys, per deck: tool, version, input, output, check_only, nodes, elements,
+counts (warnings, notes, commented_cards), entries (level, message, location), ok (no
+finding, no failure), status (converted, reduced, commented, empty, skipped, failed),
+reduced_physics, unknown_keywords, instances, exit_code; error when failed (log after
+a bug); with --run: run (ccx, ccx_version, status, log; error when it failed;
+free_rotations, imperfection) and results.
+
+The output is a starting point: always review the [WARNING]/[NOTE] lines."""
+
+
+@_printable_stderr
 def main(argv: Optional[List[str]] = None) -> int:
     _tolerant_stdio()
     ap = argparse.ArgumentParser(
         prog="abq2ccx",
         description="Convert Abaqus .inp file(s) to CalculiX (ccx) .inp files.",
-        epilog="Exit codes: 0 converted; 1 cannot read, convert or write a deck, or --run failed; "
-               "2 usage error; 3 --strict findings; 4 internal conversion error (a bug: please "
-               f"report it at {ISSUES_URL}). "
-               "The output is a starting point: always review the [WARNING]/[NOTE] lines.")
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EXIT_HELP)
     ap.add_argument("input", nargs="+",
                     help="Abaqus input deck(s) (.inp); glob patterns allowed. With two, "
                          "DECK.inp OUT.inp, the second is the output when it is new or "
@@ -55373,11 +55660,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--check", action="store_true",
                     help="dry run: parse + convert + report, write nothing")
     ap.add_argument("--strict", action="store_true",
-                    help="exit 3 if the conversion produced warnings or commented-out cards")
+                    help="exit 3 if the conversion produced warnings or commented-out cards, and "
+                         "do not run ccx then")
     ap.add_argument("--json", dest="json_out", action="store_true",
                     help="print a machine-readable report to stdout: one JSON object per deck per "
-                         "line (JSON Lines), with its status (converted / reduced / commented / "
-                         "failed) and reduced_physics")
+                         "line (JSON Lines), with its status and exit_code (keys below)")
     ap.add_argument("--summary", metavar="FILE.csv",
                     help="write one CSV row per deck: deck, status, nodes, elements, warnings, "
                          "commented cards, reduced physics, and with --run ccx's status and the "
@@ -55398,19 +55685,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.output = args.input.pop()             # abq2ccx deck.inp out.inp
 
     inputs: List[str] = []
+    # the inputs that are not converted: index -> (exit code, status, why)
+    done: Dict[int, Tuple[int, str, str]] = {}
+    seen: set = set()
     for pat in args.input:
+        matches = [pat]
         if any(ch in pat for ch in "*?[") and not os.path.exists(pat):
             matches = sorted(glob.glob(pat))         # Windows shells do not expand globs
-            if matches:
-                inputs.extend(matches)
-            else:
-                sys.stderr.write(f"abq2ccx: no files match {pat}\n")
-        else:
-            inputs.append(pat)
-    if not inputs:
-        sys.stderr.write("abq2ccx: nothing to convert\n")
-        return 1
-    if args.output and len(inputs) > 1:
+            if not matches:
+                done[len(inputs)] = (1, "failed", f"no files match {pat}")
+                inputs.append(pat)
+        for p in matches:
+            if os.path.isfile(p):
+                if _path_key(p) in seen:
+                    sys.stderr.write(f"abq2ccx: {p} is given twice; converted once.\n")
+                    continue
+                seen.add(_path_key(p))
+            inputs.append(p)
+    if args.output and len(inputs) - len(done) > 1:
         ap.error("-o/--output is only valid with a single input; use --outdir for batches")
     if args.run and args.output and not args.output.endswith(".inp"):
         ap.error("--run needs an -o/--output name ending in .inp (ccx reads <job>.inp)")
@@ -55418,6 +55710,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("--timeout needs --run and a number of seconds above 0")
     if args.timeout is not None and not math.isfinite(args.timeout):
         ap.error("--timeout needs a finite number of seconds (leave it out for no limit)")
+    if args.max_ply_elements < 0:
+        ap.error("--max-ply-elements needs 0 (no limit) or a positive number")
+    if args.json_out and args.summary and _is_stdout(args.summary):
+        ap.error(f"--summary {args.summary} writes to stdout, where --json prints its lines: "
+                 f"name a file")
+    for ignored, why in ((args.run and args.check, "--run does nothing with --check, which "
+                                                   "writes no deck to run"),
+                         (args.output and args.outdir, "--outdir does nothing with -o, which "
+                                                       "names the output"),
+                         (args.ccx and not args.run, "--ccx does nothing without --run")):
+        if ignored:
+            sys.stderr.write(f"abq2ccx: {why}.\n")
+    for i, p in enumerate(inputs):
+        if i not in done and os.path.isfile(p) and _converted_deck(p):
+            why = f"{p} is a deck abq2ccx wrote (CalculiX input already): not converted"
+            done[i] = (1, "failed", why) if len(inputs) == 1 else (0, "skipped", why)
+    todo = [p for i, p in enumerate(inputs) if i not in done]
+    if not args.check and todo:
+        why = _output_problem(args.output, inputs) if args.output else None
+        if why:
+            ap.error(f"-o {args.output} {why}")
+        taken: Dict[str, str] = {}
+        for p in todo:
+            out = _output_path(p, args)
+            other = taken.setdefault(_path_key(out), p)
+            if other != p:
+                ap.error(f"{other} and {p} would both be written to {out}: convert them into "
+                         f"separate folders (--outdir), one at a time")
 
     summary = part = None
     if args.summary:
@@ -55439,15 +55759,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         except OSError as exc:
             sys.stderr.write(f"abq2ccx: cannot write --summary {args.summary}: {exc}\n")
             return 1
-    codes = []
+    codes: List[int] = []
+    docs: List[dict] = []
     rows = csv.writer(summary) if summary else None
     ended = False
     try:
         if rows:
             rows.writerow(SUMMARY_COLUMNS)
-        for p in inputs:
-            code, doc = _convert_one(p, args)
+        for i, p in enumerate(inputs):
+            if i in done:
+                code, status, why = done[i]
+                sys.stderr.write(f"abq2ccx: {why}\n")
+                skipped = Report()
+                if status == "skipped":
+                    skipped.note(why)
+                doc = _deck_doc(p, args, skipped, error=why if status == "failed" else None)
+                doc.update(status=status, ok=False)
+            else:
+                code, doc = _convert_one(p, args)
+            doc["exit_code"] = code
             codes.append(code)
+            docs.append(doc)
             if args.json_out:
                 print(json.dumps(doc), flush=True)
             if rows:
@@ -55469,12 +55801,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.write(f"abq2ccx: --summary {args.summary} not written ({lost}); the rows "
                                  f"are in {part}\n")
                 codes.append(1)
+    if not todo:
+        sys.stderr.write("abq2ccx: nothing to convert\n")
+        codes.append(1)
     if len(inputs) > 1 and not args.quiet and not args.json_out:
-        ok = sum(1 for c in codes if c == 0)
-        sys.stderr.write(f"abq2ccx: converted {ok}/{len(inputs)} deck(s)"
-                         + (f", {len(inputs) - ok} with findings/failures" if ok != len(inputs) else "")
-                         + "\n")
-    return max(codes)
+        states = [d["status"] for d in docs]
+        failed, skips = sum(s in ("failed", "empty") for s in states), states.count("skipped")
+        counts = [text for n, text in ((failed, f"{failed} failed"), (skips, f"{skips} skipped"),
+                                       (codes.count(5), f"ccx failed on {codes.count(5)}"),
+                                       (codes.count(3), f"{codes.count(3)} with findings"))
+                  if n]
+        sys.stderr.write(f"abq2ccx: converted {len(states) - failed - skips}/{len(states)} deck(s)"
+                         + (f"; {', '.join(counts)}" if counts else "") + "\n")
+    return min(codes, key=BATCH_ORDER.index)
 
 
 if __name__ == "__main__":
