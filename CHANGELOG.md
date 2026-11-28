@@ -185,6 +185,20 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **More correct answers.** Some material data reached ccx in a form it reads differently,
+  without a message; they are now written as ccx reads them:
+  - An anisotropic heat conductivity (`*CONDUCTIVITY, TYPE=ANISO`): ccx reads its constants in
+    another order, so heat flowed along the wrong directions.
+  - A two-term Ogden or polynomial rubber written `N=2, OGDEN`: ccx ran it as a one-term one.
+  - Johnson-Cook materials whose names agree in their first nine characters, such as Abaqus/CAE's
+    `Material-1` and `Material-2`: ccx gave them all the first one's data, so all but the first
+    are renamed.
+  - Creep and hyperelastic data that depend on field variables: they are now read at the field's
+    value, as other material data are.
+* **Honest flags for weaker physics.** A dropped `*VISCOELASTIC` now says which stiffness ccx
+  keeps and how much stiffer Abaqus' instantaneous response is. A time-hardening creep law that
+  counts creep time (`TIME=CREEP`) after a step without creep is warned with the factor on the
+  creep strain.
 
 ### Details
 
@@ -759,6 +773,26 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **Material cards ccx reads differently** — `*CONDUCTIVITY, TYPE=ANISO` is written in ccx's
+  constant order (k11, k22, k33, k12, k13, k23; Abaqus gives k11, k12, k22, k13, k23, k33): a cube
+  under a uniform gradient conducted 28, 97, 124 where the closed form is 23, 54, 101, on 2.23 and
+  2.24 alike. `*ELASTIC` (`ANISOTROPIC`, `ORTHOTROPIC`, `ENGINEERING CONSTANTS`), `*EXPANSION`
+  (`ORTHO`, `ANISO`) and `*CONDUCTIVITY, TYPE=ORTHO` were checked the same way and were right.
+  `*HYPERELASTIC` gets its model keyword before `N` (ccx applies the parameters in order, a model
+  keyword resetting N to 1: 0.463 for 0.585 on a two-term Ogden cube); `MODULI` is dropped from
+  `*ELASTIC`, `*HYPERELASTIC` and `*HYPERFOAM`. Materials ccx stores under a prefixed name
+  (Johnson-Cook: `JOHNSONCOOK<name>`; orthotropic with a user creep law: `ANISO_CREEP<name>`) and
+  finds for a section by 9 characters of the name are renamed `M<k>_<name>`, all but the first of
+  those that agree in 9 characters, after the converter's own material copies (two Johnson-Cook
+  cubes yielded at 241 where one should at 838). `*CREEP`, `*HYPERELASTIC` and `*HYPERFOAM` with
+  `DEPENDENCIES` are collapsed to the field's value as the other material cards (a creep law at
+  field 0: CEEQ 0.1 for 1e-3). `*CREEP`'s `TIME` is dropped: Abaqus' default `TIME=TOTAL` is ccx's
+  law; `TIME=CREEP` after a step without creep is warned with the factor (0.733 after a static step
+  of period 1 before a `*VISCO` step of 10, m = −0.5) and flagged. A dropped `*VISCOELASTIC` says
+  which moduli the material keeps (the `*ELASTIC` as given: long-term ones by default,
+  `MODULI=LONG TERM`) and the factors 1/(1 − Σg_i), 1/(1 − Σk_i) of the instantaneous ones, and is
+  flagged. `validate_with_ccx.py conductivity_aniso_order`, `hyperelastic_parameter_order`,
+  `johnson_cook_material_names`.
 
 ## 1.7.0 (November 2026)
 

@@ -13338,8 +13338,9 @@ def test_hyperfoam_n1_written_as_n2():
     assert got == ["*HYPERFOAM", "mu, 2., 0.1"] and red == ["*HYPERFOAM, N=1 (no stiffness in ccx 2.23)"]
     got, red, rep = conv("*Hyperfoam, n=1, dependencies=0\n2.e6, 2., 0.1\n")
     assert got == ["*HYPERFOAM, N=2", "1000000., 2., 1000000., 2., 0.1, 0.1"] and not red
+    # DEPENDENCIES=1 is collapsed to the field's state first (task 190), then rewritten alike
     got, red, rep = conv("*Hyperfoam, n=1, dependencies=1\n2.e6, 2., 0.1, , 1.\n")
-    assert got[0] == "*HYPERFOAM, N=1" and "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" in red
+    assert got == ["*HYPERFOAM, N=2", "1000000., 2., 1000000., 2., 0.1, 0.1"] and not red, (got, red)
     # TEST DATA INPUT: ccx reads no test data, and reads the card as an N=1 one without
     # coefficients (probed: a singular matrix): commented out, as *HYPERELASTIC's
     body, c, rep = convert_str(deck.format("*Hyperfoam, test data input, poisson=0.\n*Uniaxial Test "
@@ -29919,6 +29920,171 @@ def test_equation_on_sets_whose_names_look_numeric():
     body, _, rep = convert_str(deck)
     assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
     assert "set-name terms resolved to node numbers" in rep.text()
+
+
+T190_CUBE = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*ELEMENT, TYPE={etype}, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+{mat}{steps}"""
+
+T190_STATIC = "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\n*END STEP\n"
+T190_HEAT = "*STEP\n*HEAT TRANSFER, STEADY STATE\n*BOUNDARY\nBOT, 11, 11, 0.\nTOP, 11, 11, 1.\n*END STEP\n"
+
+
+def _t190_card(body, head):
+    """The data lines of the live card whose keyword line is ``head``."""
+    rest = body.split("\n" + head + "\n", 1)[1]
+    return [ln for ln in rest.split("\n*", 1)[0].split("\n") if ln and not ln.startswith("**")]
+
+
+def _t190_nums(line):
+    return [float(x) if x.strip() else 0.0 for x in line.split(",")]
+
+
+def test_anisotropic_conductivity_written_in_ccx_order():
+    """B6: *CONDUCTIVITY, TYPE=ANISO passed in Abaqus' order (k11, k12, k22, k13, k23, k33);
+    ccx reads k11, k22, k33, k12, k13, k23 (heat flow along y 0 for 20).  Written in ccx's
+    order, after a DEPENDENCIES collapse too; ORTHO keeps its order, which is ccx's
+    (validate_with_ccx.py conductivity_aniso_order)."""
+    deck = T190_CUBE.format(etype="DC3D8", mat="*CONDUCTIVITY, TYPE=ANISO\n10., 2., 20., 3., 4., 30.\n",
+                            steps=T190_HEAT)
+    body, conv, rep = convert_str(deck)
+    assert _t190_nums(_t190_card(body, "*CONDUCTIVITY, TYPE=ANISO")[0])[:6] == [10., 20., 30., 2., 3., 4.], body
+    assert "constants written in ccx's order" in rep.text()
+    dep = ("*CONDUCTIVITY, TYPE=ANISO, DEPENDENCIES=1\n10., 2., 20., 3., 4., 30., , 0.\n"
+           "99., 98., 97., 96., 95., 94., , 1.\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="DC3D8", mat=dep, steps=T190_HEAT))
+    rows = _t190_card(body, "*CONDUCTIVITY, TYPE=ANISO")
+    assert len(rows) == 1 and _t190_nums(rows[0])[:6] == [10., 20., 30., 2., 3., 4.], rows
+    body, conv, rep = convert_str(T190_CUBE.format(etype="DC3D8", mat="*CONDUCTIVITY, TYPE=ORTHO\n10., 20., 30.\n",
+                                                   steps=T190_HEAT))
+    assert _t190_card(body, "*CONDUCTIVITY, TYPE=ORTHO") == ["10., 20., 30."], body
+
+
+def test_hyperelastic_model_keyword_written_before_n():
+    """B7: ccx applies *HYPERELASTIC's parameters in order, a model keyword resetting N to 1,
+    so 'N=2, OGDEN' ran as a one-term Ogden (stress 0.463 for 0.585 at 20 % stretch): the model keyword is
+    written first.  MODULI (how a *VISCOELASTIC card's moduli are given) is dropped, as on
+    *ELASTIC and *HYPERFOAM (validate_with_ccx.py hyperelastic_parameter_order)."""
+    mat = "*HYPERELASTIC, N=2, MODULI=LONG TERM, OGDEN\n0.8, 2., 0.2, -2., 0.01, 0.01\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+    assert "\n*HYPERELASTIC, OGDEN, N=2\n0.8, 2., 0.2, -2., 0.01, 0.01\n" in body, body
+    assert "model keyword written before N=" in rep.text() and "MODULI=LONG TERM dropped" in rep.text()
+    for mat, head in (("*ELASTIC, MODULI=INSTANTANEOUS\n1000., 0.3\n", "\n*ELASTIC\n1000., 0.3\n"),
+                      ("*HYPERFOAM, N=2, MODULI=LONG TERM\n1., 2., 1., -2., 0., 0.\n", "\n*HYPERFOAM, N=2\n")):
+        body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+        assert head in body and "MODULI" not in body.split("*MATERIAL, NAME=M")[1], body
+
+
+def test_johnson_cook_materials_named_apart_in_9_characters():
+    """B10: ccx stores a Johnson-Cook material as JOHNSONCOOK<name> and finds it for a section
+    by the first 9 characters of the name, so CAE's 'Material-1' and 'Material-2' shared the
+    first one's data (probed: 241 / 241 where 241 / 838 is right).  The second is renamed on
+    its *MATERIAL card and on every card that names it, a composite layer line too
+    (validate_with_ccx.py johnson_cook_material_names); a material without Johnson-Cook keeps
+    its name, as does an orthotropic one with a user creep law unless it clashes too."""
+    two = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+11, 2., 0., 0.
+12, 2., 1., 0.
+13, 2., 0., 1.
+14, 2., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EA
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=EB
+2, 2, 11, 12, 3, 6, 13, 14, 7
+*SOLID SECTION, ELSET=EA, MATERIAL=Material-1
+*SOLID SECTION, ELSET=EB, MATERIAL=Material-2
+*MATERIAL, NAME=Material-1
+*ELASTIC
+210000., 0.3
+*PLASTIC, HARDENING=JOHNSON COOK
+200., 300., 0.5, 1., 1500., 20.
+*MATERIAL, NAME=Material-2
+*ELASTIC
+210000., 0.3
+*PLASTIC, HARDENING=JOHNSON COOK
+800., 300., 0.5, 1., 1500., 20.
+*BOUNDARY
+1, 1, 3
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+7, 3, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(two)
+    assert "*MATERIAL, NAME=M1_Material-2\n" in body and "*MATERIAL, NAME=Material-1\n" in body, body
+    assert "*SOLID SECTION, ELSET=EB, MATERIAL=M1_Material-2" in body
+    assert "*SOLID SECTION, ELSET=EA, MATERIAL=Material-1" in body
+    assert "Material-2 -> M1_Material-2" in rep.text()
+    # the first without Johnson-Cook: no clash (ccx finds it by its whole name)
+    body, conv, rep = convert_str(two.replace("*PLASTIC, HARDENING=JOHNSON COOK\n200., 300., 0.5, 1., 1500., 20.\n", ""))
+    assert "M1_" not in body
+    # a composite shell layer naming the renamed material
+    shell = two.replace("*SOLID SECTION, ELSET=EB, MATERIAL=Material-2\n",
+                        "*ELEMENT, TYPE=S4, ELSET=SH\n9, 11, 12, 14, 13\n*SHELL SECTION, ELSET=SH, COMPOSITE\n"
+                        "0.1, 3, Material-2\n0.1, 3, Material-1\n*SOLID SECTION, ELSET=EB, MATERIAL=Material-2\n")
+    body, conv, rep = convert_str(shell)
+    assert "M1_Material-2" in body.split("*SHELL SECTION")[1].split("\n*")[0], body
+
+
+def test_creep_dependencies_and_creep_time():
+    """B14: *CREEP with DEPENDENCIES went to ccx as written, which reads the field rows as
+    temperature rows (CEEQ 0.1 where Abaqus at field 0 gives 1e-3): collapsed as other
+    material cards.  TIME= went to ccx unread: dropped; with TIME=CREEP (not Abaqus'
+    default, TOTAL) after a step without creep, warned with the factor and flagged."""
+    creep = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, DEPENDENCIES=1\n1.E-10, 3., 0., , 0.\n1.E-8, 3., 0., , 1.\n"
+    steps = ("*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n1., 1.\n*CLOAD\nTOP, 3, 25.\n*END STEP\n"
+             "*STEP\n*VISCO, CETOL=1.E-6\n0.001, 10., 1.E-8, 0.05\n*END STEP\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=creep, steps=steps))
+    assert "\n*CREEP\n1.E-10, 3., 0.\n" in body or "\n*CREEP\n1.E-10, 3., 0.," in body, body
+    assert "DEPENDENCIES" not in body.split("*MATERIAL, NAME=M")[1]
+    timed = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, TIME=CREEP\n1.E-9, 3., -0.5\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed, steps=steps))
+    assert "TIME=" not in body.split("*MATERIAL, NAME=M")[1].split("*STEP")[0], body
+    assert "creep strain in step 2 is 0.733 times Abaqus'" in rep.text(), rep.text()
+    assert "*CREEP, TIME=CREEP run on the total time" in conv.reduced_physics
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed.replace("TIME=CREEP", "TIME=TOTAL"),
+                                                   steps=steps))
+    assert not any("TIME=CREEP" in x for x in conv.reduced_physics) and "TIME=TOTAL dropped" in rep.text()
+
+
+def test_viscoelastic_warning_names_the_moduli_kept():
+    """R05 #18: *VISCOELASTIC was dropped advising *DAMPING, whatever MODULI= said.  The
+    warning says which moduli ccx keeps (the *ELASTIC as given: long-term by default,
+    MODULI=LONG TERM) and by what factor the instantaneous ones differ (1 / (1 - sum g_i),
+    bulk 1 / (1 - sum k_i)); reduced physics."""
+    mat = "*ELASTIC\n1000., 0.3\n*VISCOELASTIC, TIME=PRONY\n0.3, 0.1, 1.\n0.3, 0.1, 10.\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+    text = rep.text()
+    assert "ccx keeps the long-term moduli its *ELASTIC gives (MODULI=LONG TERM)" in text, text
+    assert "shear modulus is 2.5 times the long-term one, the bulk modulus 1.25 times" in text
+    assert "*VISCOELASTIC of material M (the long-term moduli kept)" in conv.reduced_physics
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat.replace("*ELASTIC\n", "*ELASTIC, MODULI=INSTANTANEOUS\n"),
+                                                   steps=T190_STATIC))
+    assert "ccx keeps the instantaneous moduli" in rep.text() and "DAMPING" not in rep.text()
 
 
 if __name__ == "__main__":
