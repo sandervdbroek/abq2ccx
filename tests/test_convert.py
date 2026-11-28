@@ -52,6 +52,15 @@ def convert_str(text, **overrides):
         os.unlink(path)
 
 
+def deck_error(text, **overrides):
+    """The message of the DeckError ``text``'s conversion stops with."""
+    try:
+        convert_str(text, **overrides)
+    except A.DeckError as exc:
+        return str(exc)
+    raise AssertionError("converted, where an error in the deck should stop it")
+
+
 S4R_FLAG = "element S4R (ccx 2.23 bends it only through its C3D8R's hourglass stiffness)"
 
 
@@ -1208,13 +1217,11 @@ def test_tie_slave_surface_trimmed_to_the_faces_near_its_master():
     assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
     assert "PLATETOP, BLOCKBASE" in body
 
-    # an undefined node on a slave face leaves the original surface and does not raise KeyError
+    # an undefined node on a slave face stops the conversion, as Abaqus stops on it (and does not
+    # raise KeyError)
     undefined = text.replace("1, 1, 2, 13, 12, 122, 123, 134, 133\n",
                              "1, 1, 2, 13, 12, 999999, 123, 134, 133\n")
-    body, conv, rep = convert_str(undefined)
-    assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
-    assert "PLATETOP, BLOCKBASE" in body
-    assert "undefined node" in rep.text()
+    assert deck_error(undefined).startswith("element 1 (C3D8) names node 999999,")
 
 
 def test_tied_contact_pair_slave_surface_trimmed_as_a_ties():
@@ -1420,8 +1427,9 @@ def test_quoted_names_with_commas_written_with_underscores():
     deck2 = ('*NODE, NSET="A, B"\n1, 0., 0., 0.\n*NSET, NSET="A_B"\n1\n*NSET, NSET="a ,b"\n1\n'
              '*ELEMENT, TYPE=MASS, ELSET=M\n2, 1\n*MASS, ELSET=M\n1.\n')
     body2, _, _ = convert_str(deck2)
-    # ("A, B" and "a ,b" are one name to ccx and to the converter: one set, A_B_2)
-    assert '*NSET, NSET="A_B_2"\n1\n' in body2 and '*NSET, NSET="A_B"\n1\n' in body2, body2
+    # ("A, B" and "a ,b" are one name to ccx and to the converter: one set, A_B_2; a quoted
+    # name that needs no quotes is written without them, task 180)
+    assert '*NSET, NSET="A_B_2"\n1\n' in body2 and '*NSET, NSET=A_B\n1\n' in body2, body2
     blocks = [A.mkblock("INCLUDE", [("INPUT", '"model, part 1.inp"')], []),
               A.mkblock("NSET", [("NSET", '"X, Y"')], ["1"])]
     out = A.Converter(A.Report(), Opt())._comma_free_names(blocks)
@@ -3456,7 +3464,7 @@ def test_static_direct_with_contact_gets_automatic_increments():
     # and under DIRECT ccx then stops (lcharleux_indentation_berko, at the start of
     # unloading): with a contact pair the step gets automatic increments, the fixed one as the
     # initial and the maximum increment, and its time-based output TIME POINTS
-    blocks = (HEX + "9, 0.,0.,1.\n10, 1.,0.,1.\n11, 1.,1.,1.\n12, 0.,1.,1.\n13, 0.,0.,2.\n"
+    blocks = (HEX + "*Node\n9, 0.,0.,1.\n10, 1.,0.,1.\n11, 1.,1.,1.\n12, 0.,1.,1.\n13, 0.,0.,2.\n"
               "14, 1.,0.,2.\n15, 1.,1.,2.\n16, 0.,1.,2.\n*Element, type=C3D8, elset=EALL\n"
               "2, 9,10,11,12,13,14,15,16\n*Material, name=M\n*Elastic\n1., 0.3\n"
               "*Solid Section, elset=EALL, material=M\n*Surface, name=TOP\n1, S2\n"
@@ -4954,13 +4962,13 @@ def test_u1_refused_beside_a_join_align_connector():
     assert conv._u1
 
 def test_u1_beam_on_an_undefined_node():
-    # an element on an undefined node (Abaqus stops on it: warned) gives the U1 plan no n1
-    # direction, where it raised KeyError; the other beams are U1 still
-    body, _, rep = convert_str(
+    # an element on an undefined node stops the conversion, as Abaqus stops on it (the U1 plan
+    # raised KeyError on it once)
+    message = deck_error(
         "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=EB\n1, 1, 2\n2, 2, 3\n"
         "*Beam General Section, elset=EB, section=GENERAL\n0.01, 1e-5, 0., 4e-5, 6e-5\n0., 1., 0.\n"
         "2.1e5, 8.1e4\n*Boundary\n1, 1, 6\n*Step\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
-    assert "name an undefined node (element 2: node 3)" in rep.text() and "TYPE=U1" in body
+    assert message.startswith("element 2 (B31) names node 3, which the deck does not define;"), message
 
 
 def test_u1_refused_where_the_deck_acts_on_beam_nodes_or_breaks_its_form():
@@ -6151,8 +6159,9 @@ def test_step_and_procedure_options_ccx_lacks():
     live = "\n".join(_live(body)) + "\n"
     # a bare *SYSTEM, *UNIT SYSTEM and *PARAMETER (already substituted) are dropped
     assert "*SYSTEM" not in live and "*UNIT SYSTEM" not in live and "*PARAMETER" not in live
-    # *SURFACE: COMBINE and analytical surfaces have no ccx form, PROPERTY is not ccx's
-    assert "** *SURFACE, NAME=SC, COMBINE=UNION\n** S1, S2\n" in body and "** *SURFACE, NAME=AR" in body
+    # *SURFACE: COMBINE is written as the faces it combines (task 180), analytical surfaces
+    # have no ccx form, PROPERTY is not ccx's
+    assert "*SURFACE, NAME=SC, TYPE=ELEMENT\n1, S1\n1, S2\n" in live and "** *SURFACE, NAME=AR" in body
     assert "*SURFACE, NAME=SP\nEALL, S3\n" in live
     # ccx's surface-to-surface contact has no SMALL SLIDING
     assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS1, S2\n" in live
@@ -6180,9 +6189,11 @@ def test_rigid_body_pin_and_tie_sets_united():
 def test_initial_solution_continuation_lines():
     deck = HEX + ("*Material,name=M2\n*Depvar\n10,\n*Initial Conditions, type=solution\n"
                   "EALL, 1., 2., 3., 4., 5., 6., 7.\n8., 9., 10.\n")
-    body, _, _ = convert_str(deck)
-    assert "1, 1, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10." in body
+    body, _, _ = convert_str(deck)          # (ccx's layout: 6 values, then 8 a line; a card a point for 2.23)
+    assert "*INITIAL CONDITIONS, TYPE=solution\n1, 1, 1., 2., 3., 4., 5., 6.\n7., 8., 9., 10.\n" in body
     assert "8, 1, 9., 10." not in body                                  # no phantom record
+    body, _, _ = convert_str(deck, ccx_version="2.24")
+    assert "\n1, 1, 1., 2., 3., 4., 5., 6.\n7., 8., 9., 10.\n1, 2, 1., 2., 3., 4., 5., 6.\n" in body
 
 
 def test_blank_fields_read_as_zero_by_position():
@@ -6215,7 +6226,7 @@ def test_blank_fields_read_as_zero_by_position():
         assert "\n1, 1, 100., 0., 50.\n" in body and "1, 1, 100., 50." not in body, typ
     body, _, _ = convert_str(HEX + "*Material,name=M2\n*Depvar\n10,\n*Initial Conditions, type=solution\n"
                              "EALL, 1., , 3., 4., 5., 6., 7.\n8., , 10.\n")
-    assert "1, 1, 1., 0., 3., 4., 5., 6., 7., 8., 0., 10." in body
+    assert "1, 1, 1., 0., 3., 4., 5., 6.\n7., 8., 0., 10." in body
 
 
 def test_keyword_continuation_with_bare_flag():
@@ -6432,7 +6443,7 @@ def test_crash_writes_its_traceback_to_the_log_and_with_debug_to_stderr():
     finally:
         A.Converter.convert = real
         shutil.rmtree(d, ignore_errors=True)
-    msg = f"conversion failed for {deck} (KeyError: 'lost-set')"
+    msg = f"conversion failed for {deck} in boom (KeyError: 'lost-set')"
     assert not wrote and "Traceback (most recent call last)" in text and "KeyError: 'lost-set'" in text
     assert A.ISSUES_URL in text and text.endswith("[WARNING] said before the crash\n"), text
     for key, (code, err, out) in runs.items():
@@ -13740,18 +13751,15 @@ def test_dsload_on_undefined_surface_says_so():
 
 
 def test_loads_on_elements_with_an_undefined_node():
-    # an element on an undefined node is warned (Abaqus stops on it); a traction or beam line
-    # load on it, which becomes nodal forces, is commented out (this crashed)
+    # an element on an undefined node stops the conversion, as Abaqus stops on it (a traction or
+    # beam line load on it, which becomes nodal forces, once crashed)
     deck = HEX.replace("5, 0.,0.,1.\n", "") + ("*Surface, name=S\nEALL, S2\n*Step\n*Static\n"
                                                "*Dsload\nS, TRVEC, 1., 0., 0., 1.\n*End Step\n")
-    body, _, rep = convert_str(deck)
-    assert "1 element(s) name an undefined node (element 1: node 5)" in rep.text()
-    assert "** abq2ccx: *DSLOAD TRVEC on 'S' not converted: element 1 has an undefined node" in body
+    assert deck_error(deck).startswith("element 1 (C3D8) names node 5,")
     beam = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
             "*Material, name=M\n*Elastic\n1000., 0.3\n*Beam Section, elset=B, material=M, section=RECT\n"
             "0.1, 0.1\n0., 0., -1.\n*Step\n*Static\n*Boundary\n1, 1, 6\n*Dload\nB, PY, 1.\n*End Step\n")
-    _, _, rep = convert_str(beam)
-    assert "*DLOAD PY on 'B' not converted: beam 2 has an undefined node" in rep.text()
+    assert deck_error(beam).startswith("element 2 (B31) names node 3,")
 
 
 def test_distributed_load_examples():
@@ -18460,19 +18468,17 @@ def test_node_normals_blank_fields_trusses_knots_and_undefined_nodes():
     body, conv, _ = convert_str(shell + "*Node\n100, 0.5, 0.5, 1.\n*Nset, nset=TIPN\n1, 2\n"
                                 "*Kinematic Coupling, ref node=100\nTIPN, 1, 6\n")
     assert "ABQ2CCX_KNOT" in body and not any("normals" in r for r in conv.reduced_physics)
-    # an element on an undefined node does not stop the conversion
-    body, conv, _ = convert_str(shell.replace("7,1,2,3,4", "7,1,2,3,99"))
-    assert "*ELEMENT, TYPE=S4" in body
+    # an element on an undefined node stops the conversion, as Abaqus stops on it
+    assert deck_error(shell.replace("7,1,2,3,4", "7,1,2,3,99")).startswith("element 7 (S4) names node 99,")
 
 
 def test_node_system_empty_record_and_cps4i_slab_guards():
     body, conv, _ = convert_str("*Node, system=C\n1, 10., 0., 0.\n,\n2, 10., 90., 0.\n")
     assert abs(conv.geom.nodes[2][1] - 10.) < 1e-12 and abs(conv.geom.nodes[2][0]) < 1e-12
-    # an element on an undefined node, or a step the slab is not probed for, keeps the
-    # plain element (reduced physics) instead of stopping the conversion
+    # a step the slab is not probed for keeps the plain element (reduced physics) instead of
+    # stopping the conversion; an element on an undefined node stops it, as it stops Abaqus
     load = "*Step\n*Static\n*Cload\n6, 2, -1.\n*End Step\n"
-    body, conv, _ = convert_str(PLANE2.replace("2,2,3,6,5", "2,2,3,99,5") + load)
-    assert "C3D8I" not in body and conv.reduced_physics
+    assert deck_error(PLANE2.replace("2,2,3,6,5", "2,2,3,99,5") + load).startswith("element 2 (CPS4I) names node 99,")
     body, conv, _ = convert_str(PLANE2 + "*Step\n*Frequency\n3\n*End Step\n")
     assert "C3D8I" not in body and conv.reduced_physics == ["element CPS4I -> CPS4 (incompatible modes dropped)"]
     # a planar beam beside the slabs is still held in its plane
@@ -20565,8 +20571,9 @@ def test_json_has_the_instances_and_the_run():
     seen = {}
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None):
-        seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds)
+                 holds=None, target=None):
+        seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds,
+                    target=target)
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved",
                 "log": "x.ccx.log", "results": [{"step": 1, "time": 1.0}], **extra}
     real = A.run_ccx
@@ -20583,6 +20590,7 @@ def test_json_has_the_instances_and_the_run():
     finally:
         A.run_ccx = real
     assert doc["results"] == [{"step": 1, "time": 1.0}]
+    assert seen.pop("target") in A.CCX_VERSIONS         # (the ccx found here: _target_options)
     assert seen == {"digest": False, "instances": doc["instances"], "model": (16, 2), "timeout": None,
                     "holds": {}}
 
@@ -20608,7 +20616,7 @@ def test_batch_triage_json_lines_and_summary_csv():
     summary = os.path.join(d, "new", "summary.csv")             # (its folder made)
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None):
+                 holds=None, target=None):
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved", "log": "x.ccx.log",
                 "results": [{"step": 1, "procedure": "STATIC", "time": 1.0},
                             {"step": 2, "procedure": "FREQUENCY", "frequencies": [1.5, 2.5]}]}
@@ -20656,9 +20664,28 @@ def test_run_without_ccx_says_how_to_install_it():
             os.environ["CCX"] = ccx
     assert run["code"] == 1 and run["ccx"] is None and "FreeCAD" not in err.getvalue()
     assert "no CalculiX executable found" in err.getvalue() and \
-        "(conda install -c conda-forge calculix=2.23)" in err.getvalue(), err.getvalue()
+        "install ccx 2.23 or 2.24 (conda install -c conda-forge calculix)" in err.getvalue(), err.getvalue()
 
 
+def _keeps_ccx_caches(test):
+    """``test`` leaving abq2ccx's caches of ccx versions and warnings as it found them: its
+    fake executables stayed there, and it failed when run twice in one process."""
+    import functools
+
+    @functools.wraps(test)
+    def run():
+        versions, warned = dict(A._ccx_versions), set(A._ccx_warned)
+        try:
+            test()
+        finally:
+            A._ccx_versions.clear()
+            A._ccx_versions.update(versions)
+            A._ccx_warned.clear()
+            A._ccx_warned.update(warned)
+    return run
+
+
+@_keeps_ccx_caches
 def test_ccx_version_is_read_and_checked():
     import contextlib
 
@@ -20680,10 +20707,22 @@ def test_ccx_version_is_read_and_checked():
         A._warn_ccx_version("/fake/ccx_221", "2.21")
         A._warn_ccx_version("/fake/ccx_221", "2.21")             # once per executable
         A._warn_ccx_version("/fake/ccx_223", "2.23")
+        A._warn_ccx_version("/fake/ccx_224", "2.24")
         A._warn_ccx_version("/fake/ccx_unknown", None)
+        A._warn_ccx_version("/fake/ccx_dev", A.CCX_DEVELOPMENT, "2.23")
+        A._warn_ccx_version("/fake/ccx_225", "2.25")
     lines = err.getvalue().splitlines()
-    assert len(lines) == 2 and "/fake/ccx_221 is ccx 2.21; abq2ccx targets ccx 2.22-2.23" in lines[0]
+    assert len(lines) == 4 and "/fake/ccx_221 is ccx 2.21; abq2ccx targets ccx 2.23-2.24" in lines[0]
     assert "could not tell which ccx version /fake/ccx_unknown is" in lines[1]
+    assert "/fake/ccx_dev says it is 'Version DEVELOPMENT' (a build of CalculiX's git sources), so " \
+        "abq2ccx cannot tell which ccx it is; the deck was converted for ccx 2.23 (--ccx-version " \
+        "names it: 2.23, 2.24)" in lines[2] and "install" not in lines[2]
+    assert "/fake/ccx_225 is ccx 2.25, newer than the versions" in lines[3] and "install" not in lines[3]
+    A.run_ccx_job = lambda cmd, **kw: Done("\nThis is Version DEVELOPMENT\n\n")
+    try:
+        assert A.ccx_version("/fake/ccx_dev") == A.CCX_DEVELOPMENT
+    finally:
+        A.run_ccx_job = real
     assert A.run_ccx_job is real
 
 
@@ -21054,13 +21093,14 @@ def test_validate_excuses_only_ccx_s_own_crash_and_a_ccx_that_cannot_start():
     # *DYNAMIC step's start on Windows (tempload; CI runs 39494002953, 39678123103,
     # 39744773600: no *ERROR, no "Job finished", the step's start its last lines), and ccx
     # failing to start (the system's: no memory, no process left)
+    import contextlib
     import validate_with_ccx as V
     start = _CCX_START.decode()
     crash = (start + " STEP            2\n\n Selective mass scaling is activated.\n\n"
              " Dynamic analysis was selected\n\n Newton-Raphson iterative procedure is active\n\n")
     assert V.ccx_fault("failed", crash, windows=True)
     assert V.ccx_fault("failed", "failed to launch ccx: [Errno 12] Cannot allocate memory", windows=False)
-    for status, out, windows in (("failed", crash, False),           # not seen elsewhere: FAIL
+    for status, out, windows in (("failed", crash, False),           # 2.23 elsewhere: FAIL
                                  ("solved", crash, True), ("unsolved", crash, True),
                                  ("failed", crash + " *ERROR in e_c3d: nonpositive jacobian\n", True),
                                  ("failed", crash + " increment 1 attempt 1\n", True),
@@ -21068,6 +21108,37 @@ def test_validate_excuses_only_ccx_s_own_crash_and_a_ccx_that_cannot_start():
                                  ("timeout", crash, True),
                                  ("failed", "ccx run failed in validate_with_ccx: ValueError: x", True)):
         assert not V.ccx_fault(status, out, windows=windows), (status, out[-80:], windows)
+        if windows:                                             # still the deck's from 2.24 on
+            assert not V.ccx_fault(status, out, windows=False, from_224=True), (status, out[-80:])
+    # from ccx 2.24 on the crash is excused on every system (conda-forge's 2.24: 5 of 5 tries,
+    # deck and twin, on Linux and Windows, CI run 46174613222), and the check gives ccx_fault
+    # the version of the ccx it runs: it SKIPs, saying why.  The real check on a fake ccx run
+    for windows in (False, True):
+        assert V.ccx_fault("failed", crash, windows=windows, from_224=True) == \
+            "ccx crashed at the *DYNAMIC step's start"
+    real, skipped = V.run_ccx, list(V.SKIPPED)
+    fakes = {"/fake/crashes_223": "2.23", "/fake/crashes_224": "2.24"}
+    V.run_ccx = lambda ccx, env, inp: (tempfile.mkdtemp(), "failed", crash)
+    A._ccx_versions.update(fakes)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for ccx, version in fakes.items():
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    failures = V.check_s8r_corner_transform_bcs(ccx, {}, tmp, {})
+                skip = version == "2.24" or os.name == "nt"
+                said = [ln.split(" (")[0] for ln in out.getvalue().splitlines()]
+                names = ("transform_shell_corner_plate", "transform_shell_corner_panel",
+                         "transform_knot_dynamic")
+                assert said == [f"{'SKIP' if skip else 'FAIL'}  {n}" for n in names], out.getvalue()
+                assert failures == (0 if skip else 3)
+                assert not skip or out.getvalue().count(
+                    ": ccx crashed at the *DYNAMIC step's start on the twin and the deck at every try") == 3
+    finally:
+        V.run_ccx = real
+        V.SKIPPED[:] = skipped
+        for name in fakes:
+            A._ccx_versions.pop(name, None)
     # corner_twin's SKIP: ccx's fault on the twin (deck solved or faulted alike), or on the deck
     # alone only when ccx solved the very same input as the twin (CI run 39904709873: Windows'
     # build crashed on transform_knot_dynamic's deck at every try, not on its twin)
@@ -24186,6 +24257,88 @@ def test_validate_checks_are_listed_and_selected_by_name_or_glob():
             raise AssertionError(f"{argv} selected checks")
 
 
+def test_validate_names_its_ccx_and_gives_it_one_thread():
+    # validate_with_ccx.py ran any ccx without naming its version, and with the shell's
+    # OMP_NUM_THREADS (4 failed a buckling check).  A build whose version cannot be read counts
+    # as the newest in what a check expects
+    import validate_with_ccx as V
+    fakes = {"/fake/v_old": "2.21", "/fake/v_target": A.CCX_VERSIONS[-1], "/fake/v_new": "2.30",
+             "/fake/v_unknown": None, "/fake/v_dev": "DEVELOPMENT"}
+    seen = []
+    real, threads = A.run_ccx_job, os.environ.get("OMP_NUM_THREADS")
+    A._ccx_versions.update(fakes)
+    A.run_ccx_job = lambda cmd, cwd, env, *a, **kw: seen.append(env.get("OMP_NUM_THREADS"))
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        assert V.ccx_header("/fake/v_target", {}) == \
+            [f"Using ccx: /fake/v_target (ccx {A.CCX_VERSIONS[-1]})"]
+        old, unknown = V.ccx_header("/fake/v_old", {}), V.ccx_header("/fake/v_unknown", {})
+        assert old[0] == "Using ccx: /fake/v_old (ccx 2.21)" and "ccx 2.21 is not one of" in old[1]
+        assert unknown[0].endswith("(ccx version unknown)") and unknown[1].startswith("WARNING: ")
+        since = {name: V.ccx_since(name, {}, "2.24") for name in fakes}
+        assert since["/fake/v_old"] is False and since["/fake/v_new"] is True
+        assert since["/fake/v_unknown"] is True and since["/fake/v_dev"] is True
+        assert V.ccx_header("/fake/v_dev", {})[0].endswith("(ccx version unknown)")
+        assert V.ccx_since("/fake/v_old", {}, "2.9") is True
+        V.ccx_job("ccx", {}, "d")
+        V.ccx_job("ccx", {"OMP_NUM_THREADS": "2"}, "d")          # the caller's setting stays
+        assert seen == ["1", "2"], seen
+        assert V.eigen_apart([1.0, 100.0], [1.0 + 5e-7, 100.0]) < 1e-6 < V.eigen_apart([1.0], [1.00001])
+        assert V.eigen_apart([1.0], [1.0, 2.0]) == V.eigen_apart([], []) == math.inf
+    finally:
+        A.run_ccx_job = real
+        for name in fakes:
+            A._ccx_versions.pop(name, None)
+        if threads is None:
+            del os.environ["OMP_NUM_THREADS"]
+        else:
+            os.environ["OMP_NUM_THREADS"] = threads
+
+
+def test_version_check_test_leaves_no_state_behind():
+    # (it left its fake executables in the caches, and failed when run twice in one process)
+    before = dict(A._ccx_versions), set(A._ccx_warned)
+    test_ccx_version_is_read_and_checked()
+    test_ccx_version_is_read_and_checked()
+    assert (dict(A._ccx_versions), set(A._ccx_warned)) == before
+
+
+def test_script_runner_shows_every_failure_and_runs_the_rest():
+    # run as a script, this file printed "FAIL  name:" without a line for an assert without a
+    # message, and any other exception ended the run: its last block, run on four stand-ins
+    import contextlib
+    with open(__file__, encoding="utf-8") as fh:
+        source = fh.read()
+    block = source[source.rindex('\nif __name__ == "__main__":'):]
+
+    def test_a():
+        assert 1 == 2
+
+    def test_b():
+        raise TypeError("a type error")
+
+    def test_c():
+        sys.exit(0)
+
+    def test_d():
+        pass
+    scope = {"__name__": "__main__", "sys": sys, "test_a": test_a, "test_b": test_b, "test_c": test_c,
+             "test_d": test_d}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(compile(block, "runner", "exec"), scope)
+        except SystemExit as exc:
+            code = exc.code
+    text = out.getvalue()
+    assert code == 1 and "PASS  test_d\n" in text and "\n1/4 passed\n" in text, text
+    assert "3 failed: test_a, test_b, test_c\n" in text, text
+    for name, kind in (("test_a", "AssertionError"), ("test_b", "TypeError"), ("test_c", "SystemExit")):
+        assert f"FAIL  {name} ({kind})\nTraceback (most recent call last):\n" in text, text
+    # the failing lines are shown, the assert's too
+    assert "    assert 1 == 2\n" in text and "TypeError: a type error\n" in text, text
+
+
 def test_material_ends_at_a_gasket_or_connector_behavior():
     # the cards after *GASKET BEHAVIOR / *CONNECTOR BEHAVIOR are that behaviour's, not the
     # material's before it: every material walker ends a material there (_material_groups)
@@ -26453,8 +26606,9 @@ def test_elcopy_reflect_reverses_the_copies():
                                   "reflect\n")
     assert conv.geom.elements[101][1] == [101, 104, 103, 102, 105, 108, 107, 106]
     assert "node order reversed about their first node" in rep.text()
-    quad = "*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS8R, elset=Q\n" \
-        "1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+    quad = "*Node, nset=QN\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, .5, 0.\n6, 1., .5\n" \
+        "7, .5, 1.\n8, 0., .5\n*Element, type=CPS8R, elset=Q\n1, 1, 2, 3, 4, 5, 6, 7, 8\n" \
+        "*Ncopy, old set=QN, change number=10, shift\n2., 0., 0.\n"
     _, conv, rep = convert_str(quad + "*Elcopy, old set=Q, element shift=10, shift nodes=10, reflect\n")
     assert conv.geom.elements[11][1] == [11, 14, 13, 12, 18, 17, 16, 15]
     # Abaqus reverses continuum elements only
@@ -27441,7 +27595,7 @@ def test_imperfection_two_pass_run():
     runs = []
 
     def fake_run(out_path, override, quiet, digest=True, instances=(), model=None, expanded=None,
-                 timeout=None, holds=None):
+                 timeout=None, holds=None, target=None):
         runs.append(os.path.basename(out_path))
         if out_path.endswith("_imperfection.inp"):
             text = open(out_path, encoding="utf-8").read()
@@ -28571,21 +28725,1096 @@ def test_s8r_strips_written_as_s8_under_approximate():
     assert "TYPE=S8R" in body and "S8R strips" not in rep.text()
 
 
+
+# --- task 177: ccx 2.24 ---------------------------------------------------------------------
+
+def test_ccx_first_material_matches_the_default_ccx_223_printed():
+    # ccx 2.23's *FRICTION default stick slope is elcon(1,1,1) / 2: half the first constant of
+    # material 1, the deck's first *MATERIAL; the values ccx 2.23 printed for each first material
+    # ahead of a steel one (probed, "the following default will be used")
+    steel = ["*MATERIAL, NAME=STEEL", "*ELASTIC", "210000., 0.3"]
+    firsts = {"*DENSITY\n7.8e-9": 0.0,
+              "*ELASTIC, TYPE=ORTHO\n1000.,200.,900.,300.,250.,800.,100.,110.\n120.,20.\n*DENSITY\n1.": 500.0,
+              "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n1000.,500.,400.,0.3,0.2,0.25,100.,110.\n120.,20.":
+                  541.61915621436731,
+              "*HYPERELASTIC, MOONEY-RIVLIN\n7.5, 2.5, 0.01": 3.75,
+              "*ELASTIC\n3000., 0.3, 20.\n1000., 0.3, 100.": 1500.0,
+              "*USER MATERIAL, CONSTANTS=2\n4321., 0.3": 2160.5,
+              "*ELASTIC\n3000., 0.3\n*ELASTIC\n5000., 0.3": 2500.0,
+              "*ELASTIC\n3000., 0.3\n*CREEP\n1e-10, 3., 0.": 1500.0,
+              "*ELASTIC\n3000., 0.3\n*PLASTIC\n10.,0.\n20.,1.": 1500.0,
+              "*ELASTIC, TYPE=ANISO\n1500.,200.,900.,300.,250.,800.,0.,0.\n0.,100.,0.,0.,0.,0.,110.,0."
+              "\n0.,0.,0.,0.,120.,20.": 750.0,
+              # a thermal user material is ccx's cocon, not elcon (usermaterials.f; PR 44 review)
+              "*HYPERELASTIC, NEO HOOKE\n80., 0.001\n*USER MATERIAL, TYPE=THERMAL, CONSTANTS=1\n45.": 40.0}
+    for cards, half in firsts.items():
+        lines = ["*NODE", "1, 0., 0., 0.", "** a comment", "*MATERIAL, NAME=AAA"] + cards.split("\n") + steel
+        name, e = A.ccx_first_material(lines)
+        assert name == "AAA" and abs(e / 2 - half) <= 1e-12 * max(half, 1.0), (cards, e)
+    assert A.ccx_first_material(steel) == ("STEEL", 210000.0)
+    assert A.ccx_first_material(["*NODE", "1, 0., 0., 0."]) == (None, 0.0)
+
+
+def test_friction_gets_ccx_223s_default_stick_slope():
+    # ccx 2.24 applies no default stick slope (*FRICTION is read before *CONTACT PAIR): friction
+    # was lost without a message.  The slope is written: half the first material's first constant
+    deck = HEX + STEEL + "*Surface Interaction, name=SI\n*Friction\n0.3\n*Step\n*Static\n*End Step\n"
+    body, conv, rep = convert_str(deck)
+    assert "*FRICTION\n0.3, 105000.0\n" in body, body
+    assert "stick slope 105000.0 written" in rep.text() and not other_reduced(conv)
+    # a first material without elastic constants: ccx's default is 0, frictionless in both
+    first = deck.replace("*Material, name=M\n", "*Material, name=A\n*Density\n1.\n*Material, name=M\n")
+    body, conv, rep = convert_str(first)
+    assert "*FRICTION\n0.3,\n" in body and "*FRICTION (no stick slope: frictionless in ccx)" in \
+        conv.reduced_physics and "ccx 2.23 takes half the first constant of its first material (A, " \
+        "which is 0 here)" in rep.text(), rep.text()
+    _, _, rep = convert_str(first, ccx_version="2.24")
+    assert "ccx 2.24 takes none (ccx 2.23 took half the first constant" in rep.text(), rep.text()
+    # a slope given in Abaqus' second field is a slip rate etc.: never passed on (handle_friction)
+    body, _, _ = convert_str(deck.replace("0.3\n*Step", "0.3, 0.1\n*Step"))
+    assert "*FRICTION\n0.3, 105000.0\n" in body
+
+
+def test_hyperelastic_zero_higher_d_written_as_1e30():
+    # ccx 2.24 stops on a D2 / D3 below 1e-30; ccx 2.23 put (0.1 / mu0)^i in its place.  A zero
+    # (or blank) one is written as 1.E30: its term vanishes, as in Abaqus
+    def hyper(card, data, **kw):
+        body, conv, rep = convert_str(HEX + f"*Material, name=M\n{card}\n{data}\n*Solid Section, "
+                                            f"elset=EALL, material=M\n*Step\n*Static\n*End Step\n", **kw)
+        return body.split(card.upper() + "\n")[1].split("\n*")[0].split("\n"), conv, rep
+    rows, _, rep = hyper("*Hyperelastic, yeoh", "0.5, -0.01, 0.001, 0.02, 0., 0.")
+    assert rows == ["0.5, -0.01, 0.001, 0.02, 1.E30, 1.E30"] and "written as 1.E30" in rep.text()
+    rows, _, _ = hyper("*Hyperelastic, yeoh", "0.5, -0.01, 0.001, 0.02, , 0.001, 20.\n0.4, 0., 0., 0.02,,,80.")
+    assert rows == ["0.5, -0.01, 0.001, 0.02, 1.E30, 0.001, 20.", "0.4, 0., 0., 0.02, 1.E30, 1.E30, 80."], rows
+    rows, _, _ = hyper("*Hyperelastic, ogden, n=2", "1., 2., 0.5, -2., 0.01")
+    assert rows == ["1., 2., 0.5, -2., 0.01, 1.E30"], rows
+    rows, _, _ = hyper("*Hyperelastic, polynomial, n=3", "1., 0.1, 0.01, 0., 0., 0.001, 0., 0.\n0., 0.01, 0., 0.")
+    assert rows == ["1., 0.1, 0.01, 0., 0., 0.001, 0., 0.", "0., 0.01, 1.E30, 1.E30"], rows
+    rows, _, _ = hyper("*Hyperelastic, reduced polynomial, n=2", "1., 0.1, 0.01")
+    assert rows == ["1., 0.1, 0.01, 1.E30"], rows
+    for card, data in (("*Hyperelastic, neo hooke", "1., 0."), ("*Hyperelastic, yeoh", "1., 0., 0., 0.01, 0.1, 0.2"),
+                       ("*Hyperelastic, ogden", "1., 2., 0.")):
+        rows, _, rep = hyper(card, data)
+        assert rows == [data] and "1.E30" not in rep.text(), (card, rows)
+    # a negative (or tiny) D2: an input error, warned per target, not rewritten
+    for v, what in (("2.23", "takes a larger negative one as given"), ("2.24", "ccx 2.24 stops on a D2 / D3")):
+        rows, _, rep = hyper("*Hyperelastic, yeoh", "0.5, -0.01, 0.001, 0.02, -1e-3, 0.", ccx_version=v)
+        assert rows == ["0.5, -0.01, 0.001, 0.02, -1e-3, 1.E30"] and "D2 = -1e-3: a compressibility " \
+            "coefficient must be positive" in rep.text() and what in rep.text(), (v, rep.text())
+
+
+def test_hyperelastic_d1_warning_follows_the_target():
+    # ccx 2.23 replaces |D1| < 1e-10, ccx 2.24 D1 < 1e-30 (negative ones too)
+    deck = HEX + ("*Material, name=M\n*Hyperelastic, neo hooke\n1e10, {}\n*Solid Section, elset=EALL, "
+                  "material=M\n*Step\n*Static\n*End Step\n")
+    _, conv, rep = convert_str(deck.format("1.e-11"))
+    assert "ccx 2.23 replaces a compressibility coefficient below 1e-10" in rep.text() and \
+        HYPER_FLAG in conv.reduced_physics
+    _, conv, rep = convert_str(deck.format("1.e-11"), ccx_version="2.24")
+    assert "replaces" not in rep.text() and not conv.reduced_physics
+    _, conv, rep = convert_str(deck.format("0."), ccx_version="2.24")
+    assert "ccx 2.24 replaces a D1 below 1e-30" in rep.text() and "*HYPERELASTIC compressibility (ccx " \
+        "2.24 replaces a D1 below 1e-30 by a Poisson's ratio of 0.475)" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.format("-1.e-3"), ccx_version="2.24")
+    assert "a negative bulk modulus" in rep.text()
+    _, conv, rep = convert_str(deck.format("-1.e-3"))
+    assert "replaces" not in rep.text()
+
+
+def test_ccx_target_version_option_header_and_json():
+    import argparse
+    import json
+    body, conv, rep = convert_str(HEX + STEEL)
+    assert conv.ccx_target == "2.23" and conv.ccx_at_least("2.23") and not conv.ccx_at_least("2.24")
+    assert rep.header_comment_lines()[1].endswith(" for CalculiX 2.23")
+    _, conv, rep = convert_str(HEX + STEEL, ccx_version="2.24")
+    assert conv.ccx_at_least("2.24") and rep.header_comment_lines()[1].endswith(" for CalculiX 2.24")
+    try:
+        A.Converter(A.Report(), A.Options(ccx_version="2.22"))
+        raise AssertionError("2.22 accepted")
+    except ValueError as exc:
+        assert "abq2ccx converts for 2.23, 2.24" in str(exc)
+    r = A.convert_text(HEX + STEEL, ccx_version="2.24", base_dir=tempfile.gettempdir())
+    assert "for CalculiX 2.24" in r.text.splitlines()[1]
+    assert A.ccx_target_for("2.24") == "2.24" and A.ccx_target_for("2.21") == "2.23" and \
+        A.ccx_target_for("2.30") == "2.24" and A.ccx_target_for(A.CCX_DEVELOPMENT) == "2.23" and \
+        A.ccx_target_for(None) == "2.23"
+    d = tempfile.mkdtemp()
+    try:
+        deck = os.path.join(d, "deck.inp")
+        with open(deck, "w", encoding="utf-8") as fh:
+            fh.write(HEX + STEEL)
+        out = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = A.main([deck, "--check", "--json", "--ccx-version", "2.24"])
+        doc = json.loads(out.getvalue())
+        assert code == 0 and doc["ccx_target"] == "2.24", doc
+        code, err = _main_code([deck, "--check", "--ccx-version", "2.22"])
+        assert code == 2 and "invalid choice" in err
+        # --run: the version of the ccx that will run, unless --ccx-version gives one
+        saved = A.find_ccx, A.ccx_version
+        A.find_ccx = lambda override=None: ("/fake/ccx", {})
+        A.ccx_version = lambda exe, env=None: "2.24"
+        try:
+            args = argparse.Namespace(run=True, check=False, ccx=None, ccx_version=None)
+            assert A._target_options(args).ccx_version == "2.24" and args.ccx_version is None
+            args.ccx_version = "2.23"
+            assert A._target_options(args) is args
+            A.ccx_version = lambda exe, env=None: A.CCX_DEVELOPMENT
+            assert A._target_options(argparse.Namespace(run=True, check=False, ccx=None,
+                                                        ccx_version=None)).ccx_version == "2.23"
+        finally:
+            A.find_ccx, A.ccx_version = saved
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_courant_factors_follow_the_target():
+    # ccx 2.24 raised C3D8R's factor from 0.625 to 0.938 and C3D8I's from 0.125 to 0.9
+    # (calcstabletimeincvol.f): elements expanded to them follow, the others keep theirs
+    box = [(0, 0, 0), (1, 0, 0), (1, 2, 0), (0, 2, 0), (0, 0, 3), (1, 0, 3), (1, 2, 3), (0, 2, 3)]
+    quad = [(0, 0, 0), (2, 0, 0), (2, 3, 0), (0, 3, 0)]
+    line2, rect = [(0, 0, 0), (1, 0, 0)], {"rect": (0.2, 0.3)}
+    for typ, pts, sec, ratio in (("C3D8R", box, {}, 0.938 / 0.625), ("C3D8I", box, {}, 0.9 / 0.125),
+                                 ("C3D8", box, {}, 1.0), ("S4R", quad, {"t": 0.5}, 0.938 / 0.625),
+                                 ("S4", quad, {"t": 0.5}, 0.9 / 0.125), ("B31", line2, rect, 0.9 / 0.125),
+                                 ("B31R", line2, rect, 0.938 / 0.625), ("CPS4R", quad, {"t": 0.5}, 0.938 / 0.625),
+                                 ("M3D4", quad, {"t": 0.5}, 1.0)):
+        got = A.courant_length(typ, pts, sec, "2.24") / A.courant_length(typ, pts, sec)
+        assert abs(got / ratio - 1) < 1e-12, (typ, got, ratio)
+    deck = HEX.replace("C3D8,", "C3D8R,") + STEEL + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n"
+    dts = [convert_str(deck, ccx_version=v)[1]._explicit_stable_increment([], None) for v in ("2.23", "2.24")]
+    assert abs(dts[1] / dts[0] - 0.938 / 0.625) < 1e-12, dts
+
+
+def test_lines_on_nodes_the_deck_lacks_are_dropped():
+    # ccx 2.23 skipped *INITIAL CONDITIONS / *TEMPERATURE / *CLOAD lines on a node that does
+    # not exist with a warning; ccx 2.24 stops on them
+    deck = (HEX + STEEL.replace("*Density", "*Expansion\n1e-5\n*Density") +
+            "*Nset, nset=NALL\n1, 2, 3, 4, 5, 6, 7, 8\n*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n"
+            "*Initial Conditions, type=TEMPERATURE\nNALL, 20.\n99, 30.\n"
+            "*Initial Conditions, type=VELOCITY\n99, 1, 10.\n6, 1, 10.\n*Step\n*Static\n"
+            "*Temperature\nNALL, 50.\n99, 60.\n*Cload\n98, 1, 5.\n7, 1, 5.\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    lines = body.split("\n")
+    assert not [ln for ln in lines if ln.split(",")[0] in ("98", "99")], body
+    assert "NALL, 20." in lines and "6, 1, 10." in lines and "NALL, 50." in lines and "7, 1, 5." in lines
+    assert "4 line(s) of *INITIAL CONDITIONS, *TEMPERATURE, *CLOAD on nodes the converted deck does " \
+        "not have (node 99, ...) left out" in rep.text(), rep.text()
+    assert not conv.reduced_physics
+    body, _, rep = convert_str(deck.replace("99", "7").replace("98", "7"))
+    assert "left out" not in rep.text()
+
+
+def test_expansion_of_a_type_ccx_lacks_is_commented_out():
+    # ccx 2.24 stops on an *EXPANSION TYPE it does not know (2.23 read it as ISO)
+    deck = HEX + STEEL.replace("*Density", "*Expansion, type={}\n1e-5\n*Density") + \
+        "*Step\n*Static\n*End Step\n"
+    body, conv, rep = convert_str(deck.format("SHORT FIBER"))
+    assert "** *EXPANSION, TYPE=SHORT FIBER" in body and "has no ccx form" in rep.text() and \
+        "*EXPANSION" in conv.reduced_physics, body
+    for typ in ("ISO", "ISOTROPIC", "ORTHO"):
+        body, _, rep = convert_str(deck.format(typ).replace("1e-5\n", "1e-5, 2e-5, 3e-5\n" if typ == "ORTHO"
+                                                            else "1e-5\n"))
+        assert f"*EXPANSION, TYPE={typ}\n" in body and "has no ccx form" not in rep.text(), typ
+
+
+def test_initial_solution_written_in_ccxs_layout():
+    # ccx reads element, point, 6 values, then 8 per line up to the *DEPVAR count; Abaqus
+    # writes label + 7, then 8 per line, a blank field a 0 also at the end of a line
+    deck = HEX + ("*Material, name=M\n*User Material, constants=2\n210000., 0.3\n*Depvar\n10\n*Solid "
+                  "Section, elset=EALL, material=M\n*Initial Conditions, type=SOLUTION\n{}\n*Step\n"
+                  "*Static\n*End Step\n")
+    rec = "EALL, 1., 2., , , , , ,\n8., 9., 10."
+    body, conv, rep = convert_str(deck.format(rec), ccx_version="2.24")
+    ic = body.split("*INITIAL CONDITIONS, TYPE=SOLUTION\n")[1].split("\n*")[0].split("\n")
+    assert ic[:2] == ["1, 1, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."] and len(ic) == 16 and \
+        ic[14:] == ["1, 8, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."], ic
+    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION") == 1 and "ccx 2.23 reads 6" not in rep.text()
+    # ccx 2.23 reads a point's first line and then stops reading the card: a card per point; its
+    # second line kept only where it holds a value (2.24 reads it, 2.23 skips it: warned)
+    body, conv, rep = convert_str(deck.format(rec))
+    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION\n1, ") == 8 and \
+        "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 3, 1., 2., 0., 0., 0., 0.\n0., 8., 9., 10.\n" in body
+    assert "ccx 2.23 reads 6 of the 10 state variables" in rep.text() and \
+        "*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th (ccx 2.23)" in conv.reduced_physics
+    body, conv, rep = convert_str(deck.format("EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."))
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 5, 1., 2., 3., 4., 5., 6.\n*INITIAL" in body and \
+        "ccx 2.23 reads 6" not in rep.text()
+    # up to 6 state variables: one line per point, as before
+    body, _, _ = convert_str(deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3."))
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3.\n1, 2, 1., 2., 3.\n" in body
+    # ccx reads as many as its state variable count, which *FRICTION raises to 9 (PR 44 review:
+    # 2.24 took the next point's line as the continuation)
+    fric = deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3.").replace(
+        "*Step", "*Surface Interaction, name=SI\n*Friction\n0.2\n*Step")
+    body, _, rep = convert_str(fric, ccx_version="2.24")
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 0., 0., 0.\n0., 0., 0.\n1, 2, " in body, body
+    # ... and ccx sizes the array from *DEPVAR, widening it later with zeros (round 2 of the PR
+    # 44 review: SDV all 0, a heap overrun with 10 elements): *DEPVAR written as that count
+    assert "*DEPVAR\n9,\n" in body and "*DEPVAR\n3," not in body and \
+        "*DEPVAR of material M written as 9" in rep.text()
+    # no *DEPVAR at all: one goes into the first material
+    body, _, _ = convert_str(fric.replace("*Depvar\n3\n", ""), ccx_version="2.24")
+    assert "*MATERIAL, NAME=M\n*DEPVAR\n9,\n" in body, body
+    # *MOHR COULOMB raises the count only after ccx read the initial conditions: the *DEPVAR at
+    # its 7 makes the reading and the final size agree
+    mohr = deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3.").replace(
+        "*Depvar\n3\n", "*Depvar\n3\n*Mohr Coulomb\n30., 10.\n*Mohr Coulomb Hardening\n1.e6, 0.\n")
+    body, _, _ = convert_str(mohr, ccx_version="2.24")
+    assert "*DEPVAR\n7,\n" in body and \
+        "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 0., 0., 0.\n0.\n1, 2, " in body, body
+    # a *DEPVAR at the count already: left as it is
+    body, _, rep = convert_str(deck.format(rec), ccx_version="2.24")
+    assert "*DEPVAR\n10,\n" in body and "written as" not in rep.text()
+
+
+def test_ccx_state_count_follows_the_cards_that_raise_it():
+    # ccx's nstate_ when it reads *INITIAL CONDITIONS, TYPE=SOLUTION: the largest *DEPVAR, and
+    # what material and interaction cards raise it to (the same in 2.23 and 2.24)
+    def count(*cards):
+        return A.ccx_state_count(["*NODE", "1, 0., 0., 0.", "*MATERIAL, NAME=M", *cards, "*STEP",
+                                  "*DEPVAR", "99"])
+    assert count() == 0 and count("*DEPVAR", "4,") == 4 and count("*DEFORMATION PLASTICITY", "1., 2.") == 1
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC", "1., 0.") == 13
+    assert count("*ELASTIC, TYPE=ORTHO", "1.,1.,1.,1.,1.,1.,1.,1.", "1.", "*PLASTIC", "1., 0.") == 20
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC, HARDENING=JOHNSON COOK", "1., 1., 1., 1., 1., 1.") == 9
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC, HARDENING=USER") == 0
+    assert count("*ELASTIC", "1., 0.3", "*CREEP", "1e-9, 3., 0.") == 14
+    assert count("*ELASTIC, TYPE=ENGINEERING CONSTANTS", "1.,1.,1.,0.,0.,0.,1.,1.", "1.", "*CREEP",
+                 "1e-9, 3., 0.") == 20
+    assert count("*ELASTIC, TYPE=ORTHO", "1.,1.,1.,1.,1.,1.,1.,1.", "1.", "*CREEP, LAW=USER") == 7
+    assert count("*ELASTIC, TYPE=ANISO", "1.", "*CREEP", "1e-9, 3., 0.") == 0
+    assert count("*SURFACE INTERACTION, NAME=I", "*FRICTION", "0.2,") == 9
+    assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED", "1e6") == 9
+    assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1e6") == 0
+    assert count("*ELASTIC", "1., 0.3", "*RATE DEPENDENT, TYPE=JOHNSON COOK", "1., 1.") == 9
+    # read after *INITIAL CONDITIONS (readinput.c's last group): only the final count
+    mohr = ["*NODE", "1, 0., 0., 0.", "*MATERIAL, NAME=M", "*DEPVAR", "4", "*MOHR COULOMB", "30., 10.",
+            "*STEP", "*SURFACE INTERACTION, NAME=I", "*FRICTION", "0.2,"]
+    assert A.ccx_state_count(mohr) == 4 and A.ccx_state_count(mohr[:-3], final=True) == 7 and \
+        A.ccx_state_count(mohr, final=True) == 9
+    assert count("*DEPVAR", "25", "*ELASTIC", "1., 0.3", "*PLASTIC", "1., 0.") == 25
+
+
+def test_run_names_a_divergence_without_error_line():
+    # ccx 2.24 ends a diverging step of fixed increments with " Divergence due to exceedance of
+    # CETOL" and exit code 201, no *ERROR
+    from contextlib import redirect_stderr
+    d, path = tempfile.mkdtemp(), os.environ.get("PATH", "")
+    try:
+        exe = _fake_ccx(d, _CCX_START + b" Divergence due to exceedance of CETOL \n\n",
+                        "sys.exit(201)")
+        with open(os.path.join(d, "deck.inp"), "w", encoding="utf-8") as fh:
+            fh.write("*NODE\n1, 0., 0., 0.\n")
+        with redirect_stderr(io.StringIO()) as err:
+            run = A.run_ccx(os.path.join(d, "deck.inp"), exe, False, digest=False)
+        assert run["status"] == "failed" and "ccx did NOT finish cleanly: 'Divergence due to " \
+            "exceedance of CETOL' in a step of fixed increments (DIRECT), exit code 201" in \
+            err.getvalue(), err.getvalue()
+    finally:
+        os.environ["PATH"] = path
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_find_ccx_takes_upstream_versioned_names_newest_first():
+    d, saved = tempfile.mkdtemp(), dict(os.environ)
+    try:
+        exes = {}
+        for name in ("ccx_2.23", "ccx_2.24_MT", "ccx_2.24", "ccx_2.24.txt", "ccx_old"):
+            exes[name] = _touch(d, name)
+            os.chmod(exes[name], 0o755)
+        os.environ["PATH"] = d
+        os.environ.pop("CCX", None)
+        if os.name != "nt":
+            got = A._path_ccx_candidates()
+            assert got == [exes["ccx_2.24"], exes["ccx_2.24_MT"], exes["ccx_2.23"]], got
+            assert A.find_ccx() == (exes["ccx_2.24"], {})
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# --- task 180: cards that stopped ccx without a word from the converter ---
+
+T180_BRICK = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=E
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*SOLID SECTION, ELSET=E, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+{mat}*BOUNDARY
+1, 1, 3
+2, 2, 3
+3, 3, 3
+4, 1, 1
+4, 3, 3
+*STEP
+*STATIC
+*CLOAD
+6, 1, 10.
+*END STEP
+"""
+
+
+def test_rate_dependent_types_ccx_lacks():
+    """C2: *RATE DEPENDENT other than JOHNSON COOK (POWER LAW is Abaqus' default) stopped ccx
+    ('TYPE=JOHNSON COOK is lacking'): commented out, rate-independent yield flagged.  The
+    Johnson-Cook spellings are one (HARDENING=JOHNSON-COOK no longer gets a second card)."""
+    plastic = "*PLASTIC\n10., 0.\n20., 0.1\n"
+    for rate in ("*RATE DEPENDENT, TYPE=POWER LAW\n40., 5.\n", "*RATE DEPENDENT\n40., 5.\n",
+                 "*RATE DEPENDENT, TYPE=YIELD RATIO\n1., 0.\n1.2, 10.\n"):
+        body, conv, rep = convert_str(T180_BRICK.format(mat=plastic + rate))
+        assert "\n*RATE DEPENDENT" not in body and "** *RATE DEPENDENT" in body, body
+        assert any(r.startswith("*RATE DEPENDENT, TYPE=") and "rate-independent yield" in r
+                   for r in conv.reduced_physics), conv.reduced_physics
+    jc = ("*PLASTIC, HARDENING=JOHNSON-COOK\n300., 500., 0.3, 1.\n"
+          "*RATE DEPENDENT, TYPE=JOHNSON COOK\n0.01, 1.\n")
+    body, conv, rep = convert_str(T180_BRICK.format(mat=jc))
+    assert body.count("\n*RATE DEPENDENT, TYPE=JOHNSON COOK\n0.01, 1.") == 1, body
+    assert body.count("\n*RATE DEPENDENT") == 1, body
+    # a power law under Johnson-Cook hardening: commented out, the rate-independent card added
+    jc_pl = jc.replace("TYPE=JOHNSON COOK", "TYPE=POWER LAW")
+    body, conv, rep = convert_str(T180_BRICK.format(mat=jc_pl))
+    assert "\n*RATE DEPENDENT, TYPE=JOHNSON COOK\n0., 1." in body, body
+    assert "** *RATE DEPENDENT, TYPE=POWER LAW" in body, body
+
+
+def test_truss_solid_section_default_area():
+    """C3: *SOLID SECTION on trusses without a data line or with a blank area is Abaqus' area
+    1.0; ccx stopped ('first thickness ... is zero')."""
+    deck = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+*ELEMENT, TYPE=T3D2, ELSET=T
+1, 1, 2
+*SOLID SECTION, ELSET=T, MATERIAL=M
+{line}*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*BOUNDARY
+1, 1, 3
+2, 2, 3
+*STEP
+*STATIC
+*CLOAD
+2, 1, 10.
+*END STEP
+"""
+    for line in ("", ",\n"):
+        body, conv, rep = convert_str(deck.format(line=line))
+        assert "*SOLID SECTION, ELSET=T, MATERIAL=M\n1.\n" in body, body
+        assert "*SOLID SECTION on truss elements without an area -> 1." in rep.text()
+
+
+def test_normal_set_labels():
+    """C4: a *NORMAL line naming an element set and a node set (Abaqus allows both) passed
+    through and ccx stopped ('*ERROR reading *NORMAL'): one line per element and node, and the
+    *NODE normals that card overrides are not written as well."""
+    deck = """*NODE
+1, 0,0,0, 0.,0.,1.
+2, 1,0,0, 0.,0.,1.
+3, 1,1,0, 0.,0.,1.
+4, 0,1,0, 0.,0.,1.
+5, 2,0,0.3
+6, 2,1,0.3
+*ELEMENT, TYPE=S4, ELSET=PA
+1, 1,2,3,4
+*ELEMENT, TYPE=S4, ELSET=PB
+2, 2,5,6,3
+*NSET, NSET=MID
+2,3
+*NSET, NSET=LEFT
+1,4
+*NORMAL
+PB, MID, -0.287348, 0., 0.957826
+PA, 3, 0., 0., 1.
+*SHELL SECTION, ELSET=PA, MATERIAL=M
+0.1
+*SHELL SECTION, ELSET=PB, MATERIAL=M
+0.1
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*STEP
+*STATIC
+*BOUNDARY
+LEFT, 1, 6
+*CLOAD
+5, 3, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(deck)
+    assert "PB, MID" not in body and "PA, 3" not in body, body
+    assert "2, 2, -0.287348, 0., 0.957826\n2, 3, -0.287348, 0., 0.957826\n1, 3, 0., 0., 1." in body, body
+    # the *NODE normals: element 1 at nodes 1, 2, 4 (node 3 is the card's), none of element 2
+    node_card = body.split("*NORMAL\n")[1].split("*")[0].split("\n")
+    assert [ln.split(",")[:2] for ln in node_card if ln] == [["1", " 1"], ["1", " 2"], ["1", " 4"]], node_card
+    # a set label that names nothing: left out, warned
+    body, conv, rep = convert_str(deck.replace("PA, 3,", "PA, NOPE,"))
+    assert "NOPE" not in body.split("** ")[-1] and "\nPA, NOPE" not in body
+    assert "no element of the set has a node of the line" in rep.text()
+
+
+def test_surface_combine_cutting_and_beam_ends():
+    """C5: *SURFACE, COMBINE was commented out with a note and its line registered as an
+    element set and a face; it is now the faces it combines (UNION; INTERSECTION and
+    DIFFERENCE of two).  TYPE=CUTTING SURFACE and beam-end labels END1 / END2 stopped ccx:
+    the first is commented out under its own message, the second is a node surface of the end
+    nodes.  Any other label ccx does not read is left out, warned."""
+    deck = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+9, 0., 0., 2.
+10, 1., 0., 2.
+11, 1., 1., 2.
+12, 0., 1., 2.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 5, 6, 7, 8, 9, 10, 11, 12
+*ELSET, ELSET=E2
+2
+*NSET, NSET=BOT
+1, 2, 3, 4
+*SURFACE, NAME=TOPA
+E2, S2
+*SURFACE, NAME=SIDE
+1, S3
+2, S3
+*SURFACE, NAME=BOTH, COMBINE={op}
+{names}
+*SURFACE, NAME=CUT, TYPE=CUTTING SURFACE
+0., 0., 1., 0., 0., 1.
+EALL
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+210000., 0.3
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*DSLOAD
+BOTH, P, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(deck.format(op="UNION", names="TOPA, SIDE"))
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n2, S2\n1, S3\n2, S3\n" in body, body
+    assert "face 'SIDE'" not in rep.text() and "references element set 'TOPA'" not in rep.text()
+    assert "** *SURFACE, NAME=CUT, TYPE=CUTTING SURFACE" in body
+    assert "TYPE=CUTTING SURFACE (an interior surface" in rep.text()
+    assert "*SURFACE, TYPE=CUTTING SURFACE" not in conv.reduced_physics     # (no card uses it)
+    assert "*DLOAD\n2, P2, 1.\n1, P3, 1.\n2, P3, 1." in body, body
+    body, conv, rep = convert_str(deck.format(op="INTERSECTION", names="SIDE, TOPA"))
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n" not in body and "COMBINE: not built" in rep.text()
+    assert "*SURFACE, COMBINE not built" in conv.reduced_physics           # (the *DSLOAD uses it)
+    body, conv, rep = convert_str(deck.format(op="DIFFERENCE", names="SIDE, TOPA"))
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n1, S3\n2, S3\n" in body, body
+    body, conv, rep = convert_str(deck.format(op="DIFFERENCE", names="SIDE\n*SURFACE, NAME=S1\n1, S3\n"
+                                              "*SURFACE, NAME=BOTH2, COMBINE=INTERSECTION\nSIDE, S1"))
+    assert "*SURFACE, NAME=BOTH2, TYPE=ELEMENT\n1, S3\n" in body, body
+    # a face two sources share (here through CAE's internal sets) is written once: a load on
+    # the union acted twice (PR #43 review; validate_with_ccx.py surface_combine_union)
+    shared = deck.format(op="UNION", names="SA, SB").replace(
+        "*SURFACE, NAME=TOPA\n", "*ELSET, ELSET=_SA_S2\n2\n*ELSET, ELSET=_SB_S2\n1, 2\n"
+        "*SURFACE, NAME=SA\n_SA_S2, S2\n*SURFACE, NAME=SB\n_SB_S2, S2\n*SURFACE, NAME=TOPA\n")
+    body, conv, rep = convert_str(shared)
+    assert "*SURFACE, NAME=BOTH, TYPE=ELEMENT\n2, S2\n1, S2\n*" in body, body
+    beam = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 0.5, 0., 0.
+3, 1., 0., 0.
+*ELEMENT, TYPE=B31, ELSET=BEAMS
+1, 1, 2
+2, 2, 3
+*BEAM SECTION, ELSET=BEAMS, MATERIAL=M, SECTION=RECT
+0.1, 0.05
+0., 0., -1.
+*SURFACE, NAME=TIPSURF
+2, END2
+1, END1
+*SURFACE, NAME=ODD
+1, S9
+*MATERIAL, NAME=M
+*ELASTIC
+210000., 0.3
+*BOUNDARY
+1, 1, 6
+*STEP
+*STATIC
+*CLOAD
+3, 2, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(beam)
+    assert "*SURFACE, NAME=TIPSURF, TYPE=NODE\n3\n1\n" in body, body
+    assert "\n1, S9" not in body and "face label 'S9' is not one ccx reads" in rep.text()
+
+
+def test_surface_combine_keeps_node_areas():
+    """A COMBINE of node surfaces keeps each node's area (the second field of its line), which
+    weights a distributing coupling: the union gives the equations of the surface listed
+    directly (review of PR 43: the areas were dropped, every node weighted alike)."""
+    deck = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+99, 0.5, 0.5, 2.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SURFACE, NAME=NA, TYPE=NODE
+5, 3.
+6, 1.
+*SURFACE, NAME=NB, TYPE=NODE
+7, 1.
+8, 1.
+{surface}
+*COUPLING, REF NODE=99, SURFACE=NU
+*DISTRIBUTING
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+99, 3, 1.
+*END STEP
+"""
+
+    def equations(surface):
+        body = convert_str(deck.format(surface=surface))[0].split("\n")
+        at = [i for i, ln in enumerate(body) if ln.startswith("*EQUATION")]
+        assert at, "no *EQUATION written"
+        return [ln for ln in body[at[0]:] if not ln.startswith("**")]
+
+    direct = equations("*SURFACE, NAME=NU, TYPE=NODE\n5, 3.\n6, 1.\n7, 1.\n8, 1.")
+    even = equations("*SURFACE, NAME=NU, TYPE=NODE\n5\n6\n7\n8")
+    assert direct != even, "the areas weight the coupling"
+    assert equations("*SURFACE, NAME=NU, COMBINE=UNION\nNA, NB") == direct
+    # a node of both sources once, with the area its first source gives
+    assert equations("*SURFACE, NAME=NU, COMBINE=UNION\nNA, NB, NA") == direct
+    # DIFFERENCE and INTERSECTION keep the first surface's areas too
+    whole = "*SURFACE, NAME=NW, TYPE=NODE\n5, 3.\n6, 1.\n7, 1.\n8, 1.\n1, 9.\n"
+    none = "*SURFACE, NAME=N1, TYPE=NODE\n1\n"
+    assert equations(whole + none + "*SURFACE, NAME=NU, COMBINE=DIFFERENCE\nNW, N1") == direct
+    most = "*SURFACE, NAME=NM, TYPE=NODE\n5\n6\n7\n8\n"
+    assert equations(whole + most + "*SURFACE, NAME=NU, COMBINE=INTERSECTION\nNW, NM") == direct
+
+
+def test_step_nlgeom_before_perturbation():
+    """C6: '*STEP, PERTURBATION, NLGEOM' was written in that order and ccx stops ('PERTURBATION
+    and NLGEOM are mutually exclusive'); CAE's order, NLGEOM first, runs (the same eigenvalues
+    as it, probed on both versions)."""
+    deck = T180_BRICK.format(mat="*DENSITY\n1.E-6\n").replace(
+        "*STEP\n*STATIC\n*CLOAD\n6, 1, 10.\n*END STEP\n",
+        "*STEP, NLGEOM\n*STATIC\n0.5, 1.\n*CLOAD\n6, 1, 10.\n*END STEP\n"
+        "*STEP, PERTURBATION, NLGEOM\n*FREQUENCY\n3\n*END STEP\n")
+    body, conv, rep = convert_str(deck)
+    assert "*STEP, NLGEOM, PERTURBATION\n*FREQUENCY" in body, body
+    assert "PERTURBATION, NLGEOM" not in body
+
+
+def test_planar_rigid_connector_nodes_not_held():
+    """C7: a CONN2D2 WELD (or BEAM) between B21 nodes becomes a *RIGID BODY, but its nodes
+    stayed in the converter's planar set (DOF 3 held): ccx stopped ('dependent side of a MPC
+    and a SPC').  Its nodes are left out of the set as an *MPC BEAM's are (the same joint
+    then solves alike: 0.0659 on both versions)."""
+    nodes = "\n".join(f"{i}, {x}., 0." for i, x in [(1, 0), (2, 5), (11, 10), (21, 10), (22, 15), (31, 20)])
+    deck = f"""*NODE
+{nodes}
+*ELEMENT, TYPE=B21, ELSET=BEAMS
+1, 1, 2
+2, 2, 11
+21, 21, 22
+22, 22, 31
+*BEAM SECTION, ELSET=BEAMS, MATERIAL=STEEL, SECTION=RECT
+0.5, 0.5
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210000., 0.3
+*ELEMENT, TYPE=CONN2D2, ELSET=CH
+101, 11, 21
+*CONNECTOR SECTION, ELSET=CH
+WELD,
+*BOUNDARY
+1, 1, 2
+1, 6, 6
+31, 2, 2
+*STEP
+*STATIC
+*CLOAD
+21, 2, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(deck)
+    planar = body.split("*NSET, NSET=ABQ2CCX_PLANAR\n")[1].split("*")[0]
+    held = {int(x) for x in planar.replace("\n", ",").split(",") if x.strip()}
+    assert held == {1, 2, 22, 31}, planar
+    assert "Possible overconstraint" not in rep.text()
+
+
+def test_hyperelastic_marlow_user_commented_out():
+    """C8: *HYPERELASTIC, MARLOW and USER were written as models ccx has (singular matrix or
+    'no elastic constants', no converter message): commented out with the reason."""
+    for model, why in (("MARLOW", "ccx has no such model"), ("USER", "UHYPER subroutine")):
+        mat = f"*HYPERELASTIC, {model}\n" + ("*UNIAXIAL TEST DATA\n0.1, 0.1\n0.2, 0.2\n" if model == "MARLOW" else "")
+        deck = T180_BRICK.format(mat="").replace("*ELASTIC\n1000., 0.3\n", mat)
+        body, conv, rep = convert_str(deck)
+        assert f"** *HYPERELASTIC, {model}" in body and "\n*HYPERELASTIC" not in body, body
+        assert why in rep.text() and "*HYPERELASTIC" in conv.reduced_physics
+
+
+def test_rotaryi_off_rigid_body_left_out():
+    """C9: a ROTARYI element off a rigid body was written unchanged and ccx stopped ('*ERROR
+    reading *ELEMENT').  Where no step uses inertia it goes with a note, else with a warning
+    and a flag; its *ROTARY INERTIA is commented out either way."""
+    rot = ("*ELEMENT, TYPE=ROTARYI, ELSET=EROT\n10, 7\n*ROTARY INERTIA, ELSET=EROT\n1., 1., 1.\n"
+           "*ELEMENT, TYPE=MASS, ELSET=EM\n11, 7\n*MASS, ELSET=EM\n2.\n")
+    deck = T180_BRICK.format(mat=rot)
+    body, conv, rep = convert_str(deck)
+    assert "TYPE=ROTARYI" not in body and "** *ROTARY INERTIA, ELSET=EROT" in body, body
+    assert "rotary inertia acts nowhere" in rep.text()
+    assert not any("ROTARY" in r for r in conv.reduced_physics), conv.reduced_physics
+    body, conv, rep = convert_str(deck.replace("*STATIC\n", "*DYNAMIC\n0.01, 0.1\n"))
+    assert "TYPE=ROTARYI" not in body and "** *ROTARY INERTIA, ELSET=EROT" in body
+    assert "*ROTARY INERTIA (ROTARYI elements off a rigid body)" in conv.reduced_physics
+    # an explicit coupled step is dynamic too, also as --approximate's implicit coupled step
+    # (PR #43 review)
+    td = deck.replace("*STATIC\n", "*DYNAMIC TEMPERATURE-DISPLACEMENT, EXPLICIT\n, 0.1\n").replace(
+        "*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*CONDUCTIVITY\n1.\n"
+        "*SPECIFIC HEAT\n1.\n")
+    for approximate in (False, True):
+        body, conv, rep = convert_str(td, approximate=approximate)
+        assert "*ROTARY INERTIA (ROTARYI elements off a rigid body)" in conv.reduced_physics, approximate
+        assert "rotary inertia acts nowhere" not in rep.text()
+
+
+def test_step_only_cards_before_first_step():
+    """C11: step-only cards before the first *STEP were written into the model data without a
+    note; ccx stops on *MODEL CHANGE and *BASE MOTION there.  Commented out as other step data
+    there are; *RESTART and *CONNECTOR MOTION are model data in Abaqus too and stay."""
+    cards = {"MODEL CHANGE, REMOVE": "E", "BASE MOTION, DOF=1, AMPLITUDE=A": "",
+             "CONTROLS, PARAMETERS=TIME INCREMENTATION": "4, 8", "FIELD, VARIABLE=1": "NALL, 1.",
+             "INERTIA RELIEF": "", "SELECT EIGENMODES, GENERATE": "1, 3, 1"}
+    for card, data in cards.items():
+        deck = T180_BRICK.format(mat="*AMPLITUDE, NAME=A\n0., 0., 1., 1.\n").replace(
+            "*BOUNDARY\n", f"*{card}\n" + (data + "\n" if data else "") + "*BOUNDARY\n", 1)
+        body, conv, rep = convert_str(deck)
+        kw = card.split(",")[0]
+        assert f"** abq2ccx: *{kw} is step (history) data but appears before the first *STEP" in body, (card, body)
+        assert f"\n*{card}" not in body.split("*STEP")[0], body
+    deck = T180_BRICK.format(mat="").replace("*BOUNDARY\n", "*RESTART, WRITE, FREQUENCY=1\n*BOUNDARY\n", 1)
+    body, conv, rep = convert_str(deck)
+    assert "*RESTART is step (history) data" not in body
+
+
+def test_collapsed_membranes():
+    """C15: a collapsed M3D4 / M3D4R (one node repeated) was written without a word and ccx
+    stops ('*ERROR in gen3dnor'): warned by default, M3D3 under --approximate (a degenerated
+    bilinear quadrilateral is no constant-strain triangle)."""
+    for typ in ("M3D4", "M3D4R"):
+        deck = f"""*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 2,0.5,0
+*ELEMENT, TYPE={typ}, ELSET=PLATE
+1, 1,2,3,4
+2, 2,5,3,3
+*NSET, NSET=LEFT
+1,4
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*MEMBRANE SECTION, ELSET=PLATE, MATERIAL=M
+0.05
+*STEP
+*STATIC
+*BOUNDARY
+LEFT, 1, 6
+5, 3, 3
+*CLOAD
+5, 1, 1.
+*END STEP
+"""
+        body, conv, rep = convert_str(deck)
+        assert "M3D3" not in body and f"e.g. element 2, {typ}) left as they are" in rep.text(), rep.text()
+        body, conv, rep = convert_str(deck, approximate=True)
+        assert "*ELEMENT, TYPE=M3D3\n2, 2, 5, 3" in body, body
+        assert f"[APPROX] Collapsed {typ} membranes written as M3D3" in rep.text()
+
+
+def test_element_types_missing_from_tables():
+    """C16 / C20: C3D10I, S4RS, S3RS, S4RSW, CAX4I, C3D8S, C3D8HS, B31OS, B32OS were unknown
+    (C3D10I read as 8 nodes from its first line, two lost) and DS3-DS8 written as they are (ccx
+    segfaults; S4 gives the exact temperatures): mapped, with what each loses.  An unknown
+    type takes its node count from its name before its first line."""
+    want = {"C3D10I": "C3D10", "S4RS": "S4R", "S3RS": "S3", "S4RSW": "S4R", "CAX4I": "CAX4",
+            "C3D8S": "C3D8", "C3D8HS": "C3D8", "B31OS": "B31", "B32OS": "B32R", "DS3": "S3",
+            "DS4": "S4", "DS6": "S6", "DS8": "S8"}
+    for typ, sub in want.items():
+        rep = A.Report()
+        assert A.ccx_element_type(typ, rep) == sub, typ
+        assert A.element_node_count(typ) == A.element_node_count(sub), typ
+        assert any(f"Element {typ} -> {sub}" in m for _, m in rep.entries), rep.entries
+        assert A.substitution_loss(typ) == f"element {typ} -> {sub}"
+    assert "warping DOF 7" in A.SUBSTITUTION_LOSS["B31OS"]
+    nodes = "\n".join(f"{i}, {i % 3}., {(i // 3) % 3}., {i // 9}." for i in range(1, 28))
+    for typ, n in (("C3D10I", 10), ("C3D27", 27)):
+        conn = ", ".join(str(i) for i in range(1, n + 1))
+        deck = f"*NODE\n{nodes}\n*ELEMENT, TYPE={typ}, ELSET=E\n1, {conn[:conn.index(', 9,') + 1]}\n" \
+               f"{conn[conn.index(', 9,') + 2:]}\n*STEP\n*STATIC\n*END STEP\n"
+        body, conv, rep = convert_str(deck)
+        assert conv.geom.elements[1][1] == list(range(1, n + 1)), (typ, conv.geom.elements[1])
+        assert "inferred" not in rep.text()
+    assert A.element_node_count("B31OS") == 2 and A.element_node_count("SAX1") is None
+
+
+def test_film_property_names():
+    """C17: an element-based *FILM line naming a *FILM PROPERTY passed through and ccx stopped
+    ('*ERROR reading *FILM').  A property whose rows give one coefficient is written in
+    (both forms; ccx then gives the closed-form tip temperature 88.97); any other drops the
+    line with one reason in both forms."""
+    nodes = "\n".join(f"{4 * i + j + 1}, {i}., {j // 2}., {j % 2}." for i in range(3) for j in range(4))
+    deck = f"""*NODE
+{nodes}
+*ELEMENT, TYPE=DC3D8, ELSET=EALL
+1, 1, 5, 7, 3, 2, 6, 8, 4
+2, 5, 9, 11, 7, 6, 10, 12, 8
+*NSET, NSET=FIX
+1, 2, 3, 4
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+*CONDUCTIVITY
+50.
+*SURFACE, NAME=ENDX
+2, S4
+*FILM PROPERTY, NAME=HPROP
+2.0, 0.
+{{h2}}, 1000.
+*STEP
+*HEAT TRANSFER, STEADY STATE
+*BOUNDARY
+FIX, 11, 11, 100.
+{{load}}
+*END STEP
+"""
+    for load in ("*FILM\n2, F4, 20., HPROP", "*SFILM\nENDX, F, 20., HPROP"):
+        body, conv, rep = convert_str(deck.format(h2="2.0", load=load))
+        assert "*FILM\n2, F4, 20., 2.0\n" in body, body
+        assert not conv.reduced_physics, conv.reduced_physics
+        body, conv, rep = convert_str(deck.format(h2="3.0", load=load))
+        assert "\n*FILM\n" not in body
+        assert "its film coefficient is *FILM PROPERTY HPROP, which varies" in rep.text()
+        assert any(r.startswith(("*FILM F4", "*SFILM F")) and "load dropped" in r
+                   for r in conv.reduced_physics), conv.reduced_physics
+
+
+def test_quoted_names_one_name():
+    """C18: a name quoted in one place only ('*ORIENTATION, NAME="O1"', 'ORIENTATION=O1'; a set
+    defined unquoted and named "NALL" in a *BOUNDARY) is one name in Abaqus; ccx found no such
+    orientation.  A quoted name that needs no quotes is written without them; one with blanks
+    keeps them."""
+    deck = T180_BRICK.format(mat="*ORIENTATION, NAME=\"O1\"\n0., 1., 0., -1., 0., 0.\n").replace(
+        "MATERIAL=M\n", "MATERIAL=M, ORIENTATION=O1\n", 1).replace(
+        "*BOUNDARY\n1, 1, 3\n", "*NSET, NSET=\"Fix 1\"\n1\n*BOUNDARY\n\"NALL\", 3, 3\n\"Fix 1\", 1, 3\n", 1)
+    body, conv, rep = convert_str(deck)
+    assert "*ORIENTATION, NAME=O1\n" in body and "ORIENTATION=O1\n" in body, body
+    assert "\nNALL, 3, 3\n" in body and '"NALL"' not in body
+    assert '*NSET, NSET="FIX 1"' in body and '"Fix 1", 1, 3' in body
+    assert "never defines" not in rep.text() and "not defined" not in rep.text(), rep.text()
+
+
+def test_submodel_input_kept():
+    """C19: INPUT= was inlined on every card, ccx's own '*SUBMODEL, INPUT=<global .frd>' too,
+    whose file then landed as data lines (or was reported missing).  Only the cards whose
+    Abaqus form takes INPUT= (a data file) are inlined; the submodel then runs on both versions
+    from the global model's .frd."""
+    deck = T180_BRICK.format(mat="").replace(
+        "*BOUNDARY\n", "*SUBMODEL, TYPE=NODE, INPUT=glob.frd\nNALL\n*BOUNDARY\n", 1)
+    body, conv, rep = convert_str(deck)
+    assert "*SUBMODEL, TYPE=NODE, INPUT=glob.frd\nNALL\n" in body, body
+    assert "data file missing" not in rep.text() and not conv.reduced_physics
+    assert "INPUT=glob.frd kept" in rep.text()
+    # any other card's INPUT= file is inlined, as before (PR #43 review)
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "ns.txt"), "w") as fh:
+            fh.write("1, 2\n")
+        with open(os.path.join(d, "m.inp"), "w") as fh:
+            fh.write(deck.replace("*SUBMODEL", "*NSET, NSET=FROMFILE, INPUT=ns.txt\n*SUBMODEL"))
+        body, conv, rep = convert(os.path.join(d, "m.inp"))
+    assert "*NSET, NSET=FROMFILE\n1, 2\n" in body, body
+
+
+# -- inputs that crashed the converter ------------------------------------------------
+def two_blocks_deck(first, second):
+    """Two C3D8 blocks half a unit apart, joined by two pairs of connectors of types ``first``
+    and ``second`` (each a *CONNECTOR SECTION with a behaviour, which CARTESIAN needs to act)."""
+    xy = ((0, 0), (1, 0), (1, 1), (0, 1))
+    nodes = "".join(f"{n + k}, {x}., {y}., {z}\n" for n, z in ((1, 0.), (5, 1.), (11, 1.5), (15, 2.5))
+                    for k, (x, y) in enumerate(xy))
+    sections = "".join(f"*Connector Section, elset={s}, behavior=CB\n{t},\n" if t == "CARTESIAN" else
+                       f"*Connector Section, elset={s}\n{t},\n" for s, t in (("C1", first), ("C2", second)))
+    return ("*Node\n" + nodes + "*Element, type=C3D8, elset=B\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "2, 11, 12, 13, 14, 15, 16, 17, 18\n*Material, name=M\n*Elastic\n210000., 0.3\n"
+            "*Solid Section, elset=B, material=M\n*Element, type=CONN3D2, elset=C1\n101, 5, 11\n"
+            "102, 6, 12\n*Element, type=CONN3D2, elset=C2\n103, 7, 13\n104, 8, 14\n"
+            "*Connector Behavior, name=CB\n*Connector Elasticity, component=1\n100.,\n" + sections +
+            "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n15, 1, 10.\n"
+            "*End Step\n")
+
+
+def test_connector_before_a_beam_connector_on_solid_nodes():
+    # a JOIN, HINGE or CARTESIAN *CONNECTOR SECTION before a BEAM or WELD one on plain nodes
+    # raised AttributeError ('set' object has no attribute 'get'): _plan_connectors rebound the
+    # dict its closure turns() reads; either order of the sections gives the same constraints
+    def constraints(body):
+        return sorted(re.findall(r"\*EQUATION\n(?:[^*\n][^\n]*\n)+", body)) + \
+            sorted(re.findall(r"\*RIGID BODY[^\n]*", body))
+    for first in ("JOIN", "HINGE", "CARTESIAN"):
+        for second in ("BEAM", "WELD"):
+            got = convert_str(two_blocks_deck(first, second))[0]
+            other = two_blocks_deck(first, second)
+            swapped = other.replace("*Connector Section, elset=C1", "*Connector Section, elset=CX").replace(
+                "*Element, type=CONN3D2, elset=C1", "*Element, type=CONN3D2, elset=CX")
+            # the second section first: its elements and card ahead of the first's
+            head, tail = swapped.split("*Boundary\n")
+            blocks = re.split(r"(?=\*Connector Section)", head)
+            reordered = blocks[0] + blocks[2] + blocks[1] + "*Boundary\n" + tail
+            assert "*RIGID BODY" in got or "*EQUATION" in got, (first, second)
+            assert constraints(got) == constraints(convert_str(reordered)[0]), (first, second)
+
+
+def test_equation_term_with_a_zero_coefficient():
+    # a zero coefficient raised ZeroDivisionError where BCs held the equation's other terms; ccx
+    # stops (exit 255) on one on the first, eliminated term and on an equation of zeros, and
+    # takes one on a later term (left as written)
+    def equations(text, nterm):
+        body, _, rep = convert_str(HEX_MODEL + f"*Equation\n{nterm}\n{text}\n*Step\n*Static\n*Cload\n"
+                                   "7, 3, 1.\n*End Step\n")
+        return body[:body.index("*STEP")], rep.text()
+    body, rep = equations("1, 1, 1., 2, 2, -1., 5, 1, 0.", 3)       # (1 and 2 held by BCs)
+    assert "*EQUATION" not in body and "redundant equation(s) dropped" in rep
+    body, rep = equations("6, 1, 1., 7, 1, -1., 5, 1, 0.", 3)       # (as written)
+    assert "*EQUATION\n3\n6, 1, 1., 7, 1, -1., 5, 1, 0." in body and "zero coefficient" not in rep
+    body, rep = equations("5, 1, 0., 6, 1, 1., 7, 1, -1.", 3)       # (first term: ccx stops on it)
+    assert "*EQUATION\n2\n6, 1, 1., 7, 1, -1.\n" in body and "5, 1, 0." not in body
+    body, rep = equations("5, 1, , 6, 1, 1., 7, 1, -1.", 3)         # (a blank one is 0 too)
+    assert "*EQUATION\n2\n6, 1, 1., 7, 1, -1.\n" in body
+    body, rep = equations("5, 1, 0., 6, 1, 0.", 2)
+    assert "*EQUATION" not in body and "1 redundant equation(s) with only zero coefficients dropped" in rep
+
+
+def test_element_on_an_undefined_node_stops_the_conversion():
+    # beam, shell and solid decks alike stop (several planners raised KeyError on it), with the
+    # element and the node named; Abaqus stops on them too
+    for typ, conn, section in (("B31", "1, 9", "*Beam Section, elset=E, material=M, section=RECT\n.1, .1\n0., 0., 1.\n"),
+                               ("S4", "1, 2, 3, 9", "*Shell Section, elset=E, material=M\n0.1\n"),
+                               ("C3D4", "1, 2, 3, 9", "*Solid Section, elset=E, material=M\n")):
+        deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n"
+                f"*Element, type={typ}, elset=E\n5, {conn}\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+                + section + "*Step\n*Static\n*End Step\n")
+        assert deck_error(deck) == (f"element 5 ({typ}) names node 9, which the deck does not define; "
+                                    "Abaqus stops on such a deck. Define the node (check *INCLUDE files "
+                                    "and generated nodes) or remove the element.")
+    # in a flattened assembly the instance's labels
+    asm = _instanced("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=E\n3, 1, 7\n")
+    assert deck_error(asm).startswith("element I.3 (B31) names node 7,"), deck_error(asm)
+    # the command line: exit 1, a message, no deck and no traceback; convert_text: no deck
+    import contextlib
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.inp")
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("*Node\n1, 0., 0., 0.\n*Element, type=B31, elset=E\n5, 1, 9\n*Include, input=missing.inp\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = A.main([path])
+        out = err.getvalue()
+        assert code == 1 and os.listdir(d) == ["a.inp"], (code, out)
+        assert "cannot convert" in out and "element 5 (B31) names node 9" in out and "missing.inp" in out, out
+        assert "Traceback" not in out and "bug in abq2ccx" not in out, out
+        result = A.convert_file(path)
+        assert not result.ok and result.text == "" and "names node 9" in result.report.text()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # records the converter cannot read for certain (a C3D27 with its optional midface nodes
+    # written 0, an unknown node count; *ELEMENT, OFFSET=) are warned and converted as before
+    nodes = "".join(f"{n}, {n}., 0., 0.\n" for n in range(1, 22))
+    for card in ("*Element, type=C3D27, elset=E\n1, " + ", ".join(map(str, list(range(1, 22)) + [0] * 6)),
+                 "*Element, type=GK3D8, elset=E, offset=100\n1, 1, 2, 3, 4, 101, 102, 103, 104"):
+        body, _, rep = convert_str("*Node\n" + nodes + card + "\n")
+        assert "*ELEMENT, TYPE=" in body and "cannot read this card's records for certain" in rep.text()
+
+
+def test_overflow_periodic_nan_and_unreadable_nonlinear_spring_are_reported():
+    # 1e400 in a mesh-generation card (OverflowError), a PERIODIC amplitude of N = nan
+    # (ValueError), a nonlinear spring with no readable point (ValueError: max() of nothing)
+    nodes = "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+    quad = nodes + "*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n"
+    for card in ("*Elgen, elset=E\n1, 1e400, 1, 1\n", "*Ngen\n1, 2, inf\n", "*Nfill\nA, B, 1e400, 1\n",
+                 "*Ncopy, old set=A, change number=1e400, shift\n1., 0., 0.\n",
+                 "*Elcopy, old set=E, element shift=inf, shift nodes=1\n",
+                 "*Nmap, nset=A, type=RECTANGULAR, definition=nodes\n1e400, 2\n",
+                 "*Nset, nset=A, generate\n1, 1e400, 1\n", "*Nset, nset=A, generate\n1, 1e11, 1\n",
+                 "*Elset, elset=A, generate\n1, 1e308, 1\n"):
+        _, _, rep = convert_str(quad + card)
+        assert rep.n_warnings, card
+    step = "*Step\n*Dynamic\n0.1, 1.\n*Cload, amplitude=A\n2, 1, 1.\n*End Step\n"
+    for n in ("nan", "inf"):
+        body, _, rep = convert_str(quad + f"*Amplitude, name=A, definition=PERIODIC\n{n}, 1., 0., 0.\n1., 1.\n" + step)
+        assert "*AMPLITUDE DEFINITION=PERIODIC could not be sampled" in rep.text() and f"** {n}, 1." in body
+    spring = (nodes + "*Element, type=SPRINGA, elset=S\n1, 1, 2\n*Spring, elset=S, nonlinear\n\n0.\n1.\n"
+              "*Step\n*Static\n*End Step\n")
+    _, _, rep = convert_str(spring)
+    assert "*SPRING, NONLINEAR (ELSET=S): no data line gives both a force and a relative displacement" in rep.text()
+    _, _, rep = convert_str(spring.replace("0.\n1.\n", "0., 0.\n10., 1.\n"))
+    assert "no data line gives both" not in rep.text()
+
+
+def test_non_finite_numbers_are_reported_not_raised():
+    # one-line mutants of the examples (a number made inf, nan, 1e400 or 1e308) that raised:
+    # each converts, or stops on the deck's own error, and says what it left out
+    def edit(name, line, old, new):
+        lines = open(os.path.join(EXAMPLES, name + ".inp"), encoding="utf-8").read().split("\n")
+        assert lines[line - 1].strip() == old, (name, line, lines[line - 1])
+        lines[line - 1] = new
+        return "\n".join(lines)
+    cases = (
+        ("rigid_punch_cylinder", 95, "92, 0.25, 0.75, 0.75", "92, 0.25, 0.75, inf", None),
+        ("shaker_assembly", 128, "114, 0., 80., 0.", "114, -1e308, 80., 0.", None),
+        ("mpc_transform", 55, "110, 1.0, 0.7, 0.0", "110, 1.0, -inf, 0.0", None),
+        ("rigid_punch_cylinder", 206, "0., -1., 1.", "0., nan, 1.", "its coordinate line"),
+        ("distribution_shell_plate_explicit", 334, "5., -2., 0., 5., -2., 1., 30.", "5., -2., 0., 5., -inf, 1., 30.",
+         "could not fully parse the transform"),
+        ("distribution_solid_plate", 107, "0., 4., 1., 1., 5., 2., 30.", "0., 4., 1., 1e400, 5., 2., 30.",
+         "could not fully parse the transform"),
+        ("distribution_solid_plate", 92, "3, 10.", "3, 1e400", "angle '1e400' is not a finite number"),
+        ("rigid_body_inertia", 29, "1.5, 2, 1, 0., 0., 0.", "1.5, 2, 1, 1e400, 0., 0.", "ROTARY INERTIA"),
+        ("beam_u1_ibeam", 50, "4", " -inf", None),
+        ("beam_u1_unsymmetric_i", 18, "1.0428572, 2.4, 3., 2., .2, .2, .2",
+         "1.0428572, 2.4, 3., 1e400, .2, .2, .2", "not finite numbers"),
+        ("nle10_surface_elements", 130, "4801,4813,1", " 4801, 1e308,4813,1", "GENERATE"),
+        ("velocity_bc_column", 72, "*Node Print, nset=TOP, frequency=1", "*Node Print, nset=TOP, frequency=inf", None),
+        ("velocity_bc_bar", 524, "1.", " inf", None),
+    )
+    for name, line, old, new, said in cases:
+        text = edit(name, line, old, new)
+        try:
+            _, _, rep = convert_str(text)
+            report = rep.text()
+        except A.DeckError as exc:                  # (a node left out, which an element names)
+            report = str(exc)
+        assert said is None or said in report, (name, new, report[-600:])
+
+
+def test_a_crash_names_the_card_and_the_pass():
+    # a bug in the converter: the message says on which card, at which line, and in which pass
+    # it happened, so that the deck can be cut down; the traceback stays in the .log
+    import contextlib
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.inp")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(HEX_MODEL + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n")
+    line = open(path, encoding="utf-8").read().split("\n").index("*Cload") + 1
+
+    got = {}
+    for name in ("handle_cload", "_plan_connectors"):
+        def boom(self, *args):
+            raise ZeroDivisionError("boom")
+        boom.__code__ = boom.__code__.replace(co_name=name)     # (the frame's name, as theirs)
+        real = getattr(A.Converter, name)
+        setattr(A.Converter, name, boom)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = A.main([path])
+            got[name] = (code, err.getvalue(), open(os.path.join(d, "a_ccx.log"), encoding="utf-8").read())
+        finally:
+            setattr(A.Converter, name, real)
+    shutil.rmtree(d, ignore_errors=True)
+    code, err, log = got["handle_cload"]
+    where = f" on *CLOAD at a.inp:{line} in pass emit_other"
+    assert code == 4 and f"conversion failed for {path}{where} (ZeroDivisionError: boom)" in err, err
+    assert where in log.splitlines()[0] and "Traceback (most recent call last)" in log
+    code, err, log = got["_plan_connectors"]
+    assert code == 4 and f"conversion failed for {path} in pass _plan_connectors (ZeroDivisionError: boom)" in err, err
+
+
+def test_tied_point_mass_gets_an_initial_temperature():
+    # the spring node of a point mass tied by *EQUATION (a post-pass) had none, after the
+    # temperature fill was planned: ccx stopped ('no initial temperature defined in node 10')
+    deck = (HEX_MODEL + "*Node\n9, 1., 1., 1.5\n*Element, type=MASS, elset=PM\n2, 9\n*Mass, elset=PM\n0.5\n"
+            "*Equation\n2\n9, 1, 1., 7, 1, -1.\n2\n9, 2, 1., 7, 2, -1.\n2\n9, 3, 1., 7, 3, -1.\n{}"
+            "*Step\n*Static\n{}*Dload\nPM, GRAV, 10., 0., 0., -1.\n*End Step\n")
+    body = convert_str(deck.format("*Initial Conditions, type=TEMPERATURE\n1, 20.\n",
+                                   "*Temperature\n1, 120.\n"))[0]
+    springs = body[body.index("zero springs to held nodes"):body.index("*STEP")]
+    assert "*NODE\n10, " in springs and "*INITIAL CONDITIONS, TYPE=TEMPERATURE\n10, 0.\n" in springs, springs
+    # a deck with temperatures only in its steps has the default for the new nodes too
+    body = convert_str(deck.format("", "*Temperature\n1, 120.\n"))[0]
+    assert "*INITIAL CONDITIONS, TYPE=TEMPERATURE\n10, 0.\n" in body
+    body = convert_str(deck.format("", ""))[0]
+    assert "zero springs to held nodes" in body and "TYPE=TEMPERATURE" not in body
+
+
+def test_equation_on_sets_whose_names_look_numeric():
+    # node sets named E1 and E2 (digits, ".", "e", "+", "-") passed for node numbers: the card
+    # went to ccx with set names in every term, which takes one in the first only and stops
+    deck = HEX_MODEL + "*Nset, nset=E1\n5, 6\n*Nset, nset=E2\n7, 8\n*Equation\n2\nE1, 1, 1., E2, 1, -1.\n"
+    body, _, rep = convert_str(deck)
+    assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
+    assert "set-name terms resolved to node numbers" in rep.text()
+
+
 if __name__ == "__main__":
     import inspect
+    import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = 0
+    failed = []
     for fn in tests:
         try:
             need = [n for n, p in inspect.signature(fn).parameters.items()
                     if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
-            if need:                # pytest fixtures: CI runs this file as a script, passing none
+            if need:                # pytest fixtures: CI also runs this file as a script
                 raise AssertionError(f"takes {', '.join(need)} (no pytest fixtures here: CI runs "
                                      "this file as a script)")
             fn()
             print(f"PASS  {fn.__name__}")
-        except AssertionError as exc:
-            failed += 1
-            print(f"FAIL  {fn.__name__}: {exc}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+        except (Exception, SystemExit) as exc:       # any failure: the next test still runs
+            failed.append(fn.__name__)
+            encoding = sys.stdout.encoding or "utf-8"       # (a cp1252 console or redirect)
+            text = f"FAIL  {fn.__name__} ({type(exc).__name__})\n{traceback.format_exc()}"
+            print(text.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
+    print(f"\n{len(tests) - len(failed)}/{len(tests)} passed")
+    if failed:
+        print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
