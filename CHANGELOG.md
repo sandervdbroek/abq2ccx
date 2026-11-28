@@ -12,6 +12,27 @@ entries. The GitHub release notes use the same section.
 
 ### Overview
 
+* **CalculiX 2.24.** ccx 2.24 (what `conda install calculix` gives since November 2026) is now a
+  supported version, and the converter can write for it: `--ccx-version 2.24`, or `--run` with a
+  2.24 ccx, which the converter now asks for its version before converting. It writes for 2.23
+  otherwise. `--run` also finds upstream's `ccx_2.24` / `ccx_2.23` on `PATH`, says which ccx it
+  runs, and no longer tells a 2.24 user to install 2.23. The deck's header and `--json` say
+  which version the deck was written for.
+* **Friction was lost on ccx 2.24.** With earlier versions of abq2ccx, every contact with
+  `*FRICTION` ran frictionless on ccx 2.24, without a message: the converter left the stick
+  slope to ccx, and 2.24 no longer fills one in. The slope is now written, the value ccx 2.23
+  used, so results on 2.23 do not change and 2.24 gives the same.
+* **Hyperelastic materials with a zero D2 or D3** (the usual Abaqus Yeoh card, and Ogden or
+  polynomial forms of order 2 or 3) stopped ccx 2.24. Such a D is now written as 1e30, so its
+  term vanishes as in Abaqus. On ccx 2.23 this changes results: 2.23 put a stiffer default in
+  its place (a Yeoh cube squeezed 20 % without lateral room: stress -68.9 before, -40.7 now,
+  the closed form's value).
+* **More ccx 2.24 fixes.** Loads, temperatures and initial conditions on nodes the model lacks
+  are left out with a warning (ccx 2.24 stops on them); `*EXPANSION, TYPE=SHORT FIBER` is
+  commented out (2.24 stops on it); `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state
+  variables is written in the layout ccx reads (no ccx read the old one; ccx 2.23 still reads
+  only 6 per point, warned); explicit output intervals use 2.24's stable increments when
+  writing for 2.24; `--run` names a diverged step that ccx 2.24 ends without an error line.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -108,9 +129,6 @@ entries. The GitHub release notes use the same section.
   at the shell and beam joints and without the ties it builds those elements with. A heat
   transfer step is no longer taken for one that turns those joints, so such models are no
   longer flagged for it.
-  or a rotation constraint: ccx set such a run up as heat transfer alone, with no rotations at
-  the shell and beam joints. A heat transfer step is no longer taken for one that turns those
-  joints, so such models are no longer flagged for it.
 * **More correct answers.** A nonlinear dashpot (`*DASHPOT, NONLINEAR`), which ccx does not
   have, damped with the table's last force as its coefficient (twice too much for a table of
   slope 2 ending at a velocity of 2). It is now a linear dashpot of the table's slope at zero
@@ -144,8 +162,90 @@ entries. The GitHub release notes use the same section.
   body's reference point are printed from the node that carries them. Abaqus variables that only
   share their first four letters with a ccx label (`PEEQT`, `MAXECRT`) are no longer printed as
   that other quantity, and `*RESTART, READ` says what it needs.
+* **Testing on ccx 2.23 and 2.24.** The validation suite now also runs on ccx 2.24 and says
+  which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
+  which test decks change their outcome or results between two ccx binaries.
+
+* **Fewer ccx failures.** Fourteen kinds of Abaqus input on which ccx stopped or crashed, with
+  no word from the converter, now convert or are commented out with the reason: rate-dependent
+  yield other than Johnson-Cook, trusses without an area, `*NORMAL` lines naming sets, combined
+  and cutting-plane surfaces and beam-end surface labels, `*STEP, PERTURBATION, NLGEOM`, welded
+  or beam connectors between B21 beams, Marlow and user hyperelasticity, rotary inertia off a
+  rigid body, step data before the first step, collapsed M3D4 membranes, element types such as
+  C3D10I, S4RS and DS4, a film coefficient given as a `*FILM PROPERTY`, a name quoted in one
+  place only, and ccx's own `*SUBMODEL, INPUT=`.
+
+* **No more crashes on faulty input.** Inputs that ended the converter in an internal error now
+  give a deck or a message: a `JOIN`, `HINGE` or `CARTESIAN` connector section before a `BEAM`
+  or `WELD` one, an `*EQUATION` with a zero coefficient, and numbers such as `1e400` or `nan`
+  where a count, coordinate or angle is expected. A deck whose elements name a node it does not
+  define is no longer converted (exit code 1): Abaqus stops on it too, and the message names the
+  element and the node. If the converter still fails, the message now names the card and line, or
+  the pass, so that the deck can be cut down.
+* **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
+  `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
+  no longer stop ccx.
 
 ### Details
+
+* **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
+  2.23|2.24` (default 2.23, `CCX_TARGET_DEFAULT`); with `--run` and no `--ccx-version` the
+  binary's `-v` decides before the conversion (`ccx_target_for`: an unknown or `Version
+  DEVELOPMENT` build gets the default, an older one 2.23, a newer one 2.24).
+  `Converter.ccx_at_least` asks it. The header's first line ends "for CalculiX <version>",
+  `--json` has `ccx_target`. `CCX_VERSIONS` is ("2.23", "2.24") (2.22 dropped: nothing runs it);
+  `CCX_INSTALL` is unpinned. `find_ccx` takes `ccx`, then `ccx_<version>[_MT]` on `PATH` newest
+  first, then `CalculiX`; `--run` names the others it found. The version warning tells a newer
+  or unknown ccx apart from an older one and gives install advice only for an older one.
+* **`*FRICTION` stick slope** — `_friction_slopes`, a pass over the written deck: a `*FRICTION`
+  line without a stick slope gets ccx 2.23's default, `elcon(1,1,1) / 2` (frictions.f): half the
+  first constant of the deck's first `*MATERIAL` (`ccx_first_material`: the first value of its
+  last `*ELASTIC`, `*HYPERELASTIC`, `*HYPERFOAM`, `*USER MATERIAL` (not `TYPE=THERMAL`) or
+  `*DEFORMATION PLASTICITY` card; D1111 for ENGINEERING CONSTANTS; 0 without one), which can be
+  a material the converter writes first (the knot beams'). ccx 2.24 applies the default only
+  once the contact type is known, and reads `*FRICTION` before `*CONTACT PAIR`: the slope stayed
+  0 and the friction force 0. Checked against the default 2.23 printed for ten first materials.
+  Where that constant is not positive (a first material with no elastic card), 2.23's slope was
+  0 too: warned, reduced physics. Corpus: 31 decks gain the slope (the three Marcello Gori
+  contact decks now give 2.23's numbers on 2.24: peak contact pressure 103.627, and `job_1_4`
+  solves), 1 is flagged.
+* **`*HYPERELASTIC` D2 / D3** — a zero or blank D2 / D3 of YEOH and of OGDEN, POLYNOMIAL and
+  REDUCED POLYNOMIAL with N 2 or 3 is written as `1.E30` (`hyper_higher_ds`): ccx 2.24 stops on a
+  D_i below 1e-30 ("compressibility coefficient D2 is smaller than 1.e-30"); ccx 2.23 replaced it
+  by (0.1 / mu0)^i. The D1 warning follows the target: 2.23 replaces |D1| < 1e-10, 2.24 D1 < 1e-30
+  (negative ones too) (`HYPER_D_MIN`). A negative D2 / D3 (an input error) is warned, as given.
+* **Explicit stable increment** — `COURANT_FACTORS` per version: 2.24 raised C3D8R's factor from
+  0.625 to 0.938 and C3D8I's from 0.125 to 0.9 (calcstabletimeincvol.f), so for 2.24 the output
+  FREQUENCY of explicit steps is set from increments 1.5 (C3D8R, S4R, CPS4R, CPE4R, CAX4R,
+  B31R) and 7.2 (C3D8I, S4, B31, B21, trusses) times larger. The CIRC-beam and rigid-contact
+  caps and the mass-scaling plan do not use the factors.
+* **Lines on nodes the deck lacks** — `_orphan_node_lines`: `*CLOAD`, `*TEMPERATURE` and
+  node-based `*INITIAL CONDITIONS` lines on a node number no `*NODE` card of the written deck
+  defines are left out, warned (ccx 2.23 skipped them with a warning, 2.24 stops: "does not
+  exist"). `*EXPANSION` with a TYPE other than ISO / ORTHO / ANISO (SHORT FIBER) is commented out.
+* **`*INITIAL CONDITIONS, TYPE=SOLUTION`** — written as ccx reads it (`_solution_layout`, a pass
+  over the written deck): element, point, 6 values, then 8 a line up to ccx's number of state
+  variables (`ccx_state_count`: the largest `*DEPVAR`, raised to 9 by `*FRICTION`, to 13 or 20
+  by `*PLASTIC`, to 14 or 20 by `*CREEP`, and by a few other cards). The converter wrote all
+  values on one line, 16 to a line, which ccx 2.24 read as values of the next record and 2.23 as
+  nothing after point 1's sixth value. Where those cards raise the count above the deck's
+  `*DEPVAR`, the largest `*DEPVAR` is written as that count (`_state_depvar`): ccx sizes the
+  state array from `*DEPVAR` and widens it with zeros afterwards, which lost the values (one
+  count for all materials, so nothing else changes). Abaqus' continuation lines keep their blank
+  fields (a trimmed one shifted the values after it). For 2.23, whose reader stops reading the
+  card after a point's first line, each point gets its own card, its further lines only where
+  they hold a value: 2.23 then has the first 6 at every point (warned, reduced physics, where
+  later values are not 0), 2.24 all. Corpus: 79 parse-only decks (UMAT) change layout, 48 of
+  them gain that flag.
+* **`--run` and a diverged step** — ccx 2.24 ends a diverging step of fixed increments with
+  " Divergence due to exceedance of CETOL" and exit code 201, no `*ERROR`: `--run` names that line.
+* **Validation** — `friction_stick_slope` (a block pushed sideways under pressure: tangential
+  reaction mu N), `hyperelastic_zero_higher_d` (a Yeoh cube with D2 = D3 = 0 in confined
+  compression against the closed form) and `explicit_increment_by_version` (ccx's printed
+  increment for C3D8R and C3D8I bars against the converter's for the binary's version, and the
+  C3D8R bar's 20 frames against wave theory); all pass on ccx 2.23 and 2.24. Every corpus deck's
+  header now names the target version.
+* **CHANGELOG** — the Unreleased overview's heat-transfer entry had its last sentences twice.
 
 * **Terminal report wrapping** — lines are wrapped one column short of the terminal's width: a
   line that fills the last column wraps there by itself, and Windows Terminal (120 columns by
@@ -569,6 +669,96 @@ entries. The GitHub release notes use the same section.
     `*CONTACT OUTPUT` and a `*CONTACT PRINT` of one pair no longer print `CFN` twice.
   * The output planning computes ccx's linear steps once and keeps the card notes it makes
     (no converted deck changes from that).
+* **Test tooling for two ccx versions** — CI runs `validate_with_ccx.py` and `--run` on
+  conda-forge's calculix 2.24 too (legs that may fail without failing the workflow; every
+  validate leg keeps its `validate.log`), runs the unit tests also under pytest and the offline
+  corpus tests, runs on pull requests and pushes to `main` only, and cancels a pull request's
+  older run. `validate_with_ccx.py` and `tests/test_corpus.py` print ccx's version and warn
+  outside `CCX_VERSIONS`; `inclined_shell_expansion` expects the full stretch under NLGEOM from
+  ccx 2.24 on (or an unreadable version); ccx runs with one thread (a shell's
+  `OMP_NUM_THREADS=4` failed a buckling check) and eigenvalues of two decks are compared to
+  1e-6. The unit-test script shows every failure's traceback and runs the other tests;
+  `test_corpus_solves` names every failing deck. `tools/corpus_census.py` runs the gated decks
+  in each given ccx, one result file each, and compares verdicts and result fingerprints.
+  `corpus/fetch.py` fetches a deck's companion files from subfolders on Windows too (it asked
+  for `sub%5Cmesh.inp`).
+* **Cards that stopped ccx without a word (task 180)** — each now converts, or is commented
+  out with a warning and a reduced-physics flag:
+  * `*RATE DEPENDENT` other than TYPE=JOHNSON COOK (POWER LAW, Abaqus' default, and YIELD RATIO;
+    ccx: 'TYPE=JOHNSON COOK is lacking') is commented out, the yield then rate independent. The
+    Johnson-Cook spellings (JOHNSON COOK, JOHNSON-COOK, JOHNSONCOOK) are read by one helper, so
+    `HARDENING=JOHNSON-COOK` with its own `*RATE DEPENDENT` no longer gets a second one.
+  * `*SOLID SECTION` on trusses without a data line or with a blank area gets Abaqus' area 1.0,
+    as plane elements get thickness 1.0 (ccx: 'first thickness ... is zero').
+  * `*NORMAL` lines naming an element set and a node set (Abaqus allows both) become one line per
+    element and node, for ccx and for the converter's own readers (node normals, midside nodes);
+    a line naming nothing is left out, warned.
+  * `*SURFACE, COMBINE=UNION / INTERSECTION / DIFFERENCE` is the faces or nodes it combines, a
+    face two sources share once (it was commented out, its line read as a set and a face;
+    `validate_with_ccx.py surface_combine_union`); TYPE=CUTTING SURFACE is commented out
+    under its own message (reduced physics where a card other than an output request uses it);
+    beam-end labels END1 / END2 become a node surface of the end nodes; any other face label ccx
+    does not read (S1-S6, SPOS, SNEG) is left out, warned.
+  * `*STEP, PERTURBATION, NLGEOM` is written with NLGEOM first, CAE's order: ccx stopped on the
+    other ('mutually exclusive'); both orders gave the same frequencies and buckling factors.
+  * A CONN2D2 BEAM / WELD connector between B21 nodes (a `*RIGID BODY` in ccx) keeps its nodes
+    out of the converter's planar node set, as an `*MPC BEAM` does: ccx stopped on the
+    converter's own BC, and the same joint now solves alike (0.0659).
+  * `*HYPERELASTIC, MARLOW` and `USER` are commented out with the reason (ccx ran a material
+    without stiffness, or stopped: 'no elastic constants').
+  * ROTARYI elements off a rigid body ('*ERROR reading *ELEMENT') are left out with their
+    `*ROTARY INERTIA`: with a note where no step is dynamic or a frequency step and no rotary
+    body load acts, else warned and flagged.
+  * Step-only cards before the first `*STEP` — `*MODEL CHANGE`, `*BASE MOTION`, and the history
+    data ccx reads anywhere or not at all (`*CONTROLS`, `*FIELD`, `*CONNECTOR LOAD`, `*INERTIA
+    RELIEF`, `*SELECT EIGENMODES`) — are commented out as other step data there are; `*RESTART`
+    and `*CONNECTOR MOTION`, model data in Abaqus too, stay.
+  * Collapsed M3D4 / M3D4R membranes are warned, and written as M3D3 under `--approximate`; the
+    collapsed-shell table goes by ccx type for types it does not list, and any other collapsed
+    4-node shell or membrane is warned (ccx: '*ERROR in gen3dnor').
+  * Element types C3D10I, C3D8S, C3D8HS -> C3D10 / C3D8; S4RS, S4RSW, S3RS -> S4R / S3; CAX4I ->
+    CAX4; B31OS, B32OS -> B31 / B32R (warping DOF dropped; B31OS may be ccx's U1 beam like B31);
+    DS3, DS4, DS6, DS8 -> S3 ... S8 (ccx segfaulted on DSn; the S4 form gives the exact
+    temperatures), each with what it loses. An unknown type takes its node count from its name
+    (C3D27: 27) before its first line, which read C3D10I's two-line elements as 8 nodes.
+  * An element-based `*FILM` or a `*SFILM` whose film coefficient names a `*FILM PROPERTY` gets
+    the property's coefficient where every row gives the same one; else the line is left out
+    with one reason in both forms (the element-based line stopped ccx).
+  * A quoted name that needs no quotes ("O1", "NALL") is written without them in every card:
+    Abaqus reads it as the unquoted name, ccx did not ('nonexistent orientation').
+  * INPUT= is no longer inlined on the cards whose INPUT= ccx reads itself (`*SUBMODEL`,
+    `*CRACK PROPAGATION`, `*HCF`, `*VIEWFACTOR`): `*SUBMODEL, INPUT=<global .frd>` keeps it, so
+    the submodel runs; every other card's INPUT= file is inlined as before.
+* **Connector sections in either order** — `_plan_connectors` reused the name of the dict that
+  counts a node's rotating connectors for a connector's components, so a `JOIN`, `HINGE` or
+  `CARTESIAN` section before a `BEAM` or `WELD` one on solid nodes raised `AttributeError`.
+  Either order gives the same constraints.
+* **Zero coefficients in `*EQUATION`** — the converter raised `ZeroDivisionError` on a zero
+  coefficient where `*BOUNDARY` cards held the equation's other terms; a term whose coefficient
+  vanishes is never chosen as the eliminated one now. ccx 2.23 and 2.24 stop (exit 255, no
+  message) on a zero coefficient on the first term (a blank one too) and on an equation of
+  zeros (which, before another equation, they take instead and hold its first DOF at 0): the
+  first is written without its zero terms, the second dropped (both noted). A zero on
+  a later term, which ccx takes, stays as written.
+* **Elements on undefined nodes stop the conversion** — a beam or shell deck with one raised
+  `KeyError` in a planner after a warning. Every deck with one now stops with exit 1 and no
+  deck, naming the element and node (the instance's labels in an assembly), as Abaqus stops;
+  `convert_file` / `convert_text` return a result that is not `ok`. Where the converter cannot
+  read the records for certain (an element type whose node count it does not know, a gasket or
+  cohesive element's `*ELEMENT, OFFSET=`), it warns and goes on.
+* **Non-finite and oversized numbers** — `inf`, `nan` and `1e400` in mesh-generation cards
+  (`OverflowError`), a `PERIODIC` amplitude's N, a `*SPRING, NONLINEAR` with no line holding both
+  a force and a displacement, node coordinates (1e100 or more included), `*TRANSFORM`,
+  `*INSTANCE` placements, orientation angles, distribution and rotary-inertia values, analytical
+  surfaces, output frequencies and a `*NSET` / `*ELSET` `GENERATE` range of a billion members are
+  now reported or left out with a warning, not raised.
+* **Crash reports name their place** — the message and the `.log` of an internal error name the
+  card (`*KEYWORD at file:line`) and the pass.
+* **Initial temperature of the tied point mass's spring node** — added after the temperature fill,
+  it had none and ccx stopped in `checktemp`; it now gets the default 0 (on a point mass tied to
+  a cube corner, the same displacements as the load on that corner).
+* **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
+  node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
 
 ## 1.7.0 (November 2026)
 

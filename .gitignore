@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 *_ccx.inp
 *_ccx.log
+spooles.out
+ccx-census/
 .DS_Store
 corpus/files/
 build/
