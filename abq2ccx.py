@@ -9219,17 +9219,19 @@ class _Mesh:
             ids = eids
         elif nn > 0:
             # element records ("Element definition"): a line, and the next one while the line
-            # ends with a comma and the element is not complete; a spatial beam's one node
-            # more, on the line or alone on the next, is its n1 direction (onodes); several
-            # whole elements on a line are read as such
+            # ends with a comma (or holds 16 entries, as reflow and ccx's decks split long
+            # elements) and the element is not complete; a spatial beam's one node more, on
+            # the line or alone on the next, is its n1 direction (onodes); several whole
+            # elements on a line are read as such
             lines = [(r, ln.rstrip().endswith(",")) for ln in b.data
                      for r in [[t for t in map(str.strip, ln.split(",")) if t != ""]] if r]
             cur: List[str] = []
             short: List[str] = []               # elements with too few nodes
             for k, (r, comma) in enumerate(lines):
                 cur.extend(r)
-                if comma and (len(cur) < step or len(cur) == step and typ in ORIENTATION_NODE_BEAMS
-                              and k + 1 < len(lines) and len(lines[k + 1][0]) == 1):
+                if len(cur) < step and (comma or len(r) >= MAX_ENTRIES_PER_LINE) or \
+                        comma and len(cur) == step and typ in ORIENTATION_NODE_BEAMS and \
+                        k + 1 < len(lines) and len(lines[k + 1][0]) == 1:
                     continue
                 if len(cur) < step:
                     short.append(cur[0])
@@ -9247,8 +9249,8 @@ class _Mesh:
             if short:
                 self.report.warn(f"*ELEMENT TYPE={typ}: element(s) {', '.join(short[:5])}"
                                  f"{' ...' if len(short) > 5 else ''} with too few nodes (a line "
-                                 f"goes on only when it ends with a comma); left out, as Abaqus "
-                                 f"stops on such a deck.", once=True)
+                                 f"goes on to the next when it ends with a comma); left out, as "
+                                 f"Abaqus stops on such a deck.", once=True)
                 self._reduces(f"*ELEMENT, TYPE={typ} elements with too few nodes left out")
         for rec, o in zip(recs, extra):
             try:
@@ -36066,7 +36068,10 @@ class _Constraints:
         bodies = [b for b in blocks if b.keyword == "RIGID BODY" and not b.param("ANALYTICAL SURFACE")]
         if not bodies:
             return
-        step = next((i for i, b in enumerate(blocks) if b.keyword == "STEP"), len(blocks))
+        step = next((i for i, b in enumerate(blocks) if b.keyword == "STEP"), None)
+        if step is None or any(b.keyword == "BOUNDARY" and b.uparam("OP") == "NEW"
+                               for b in blocks[step:]):
+            return                              # (nothing to solve; a step may release them)
         held = self._bc_dofs_by_node(blocks[:step])
         covered: set = set()
         for b in bodies:
@@ -36082,8 +36087,7 @@ class _Constraints:
         if all(n in covered for _t, conn in self.geom.elements.values() for n in conn):
             self.report.warn("*RIGID BODY: every node of the model is in a body whose reference node "
                              "the model data hold in all its DOFs, so ccx has no free DOF and prints "
-                             "zero reaction forces; Abaqus prints the bodies'. The zero motion is "
-                             "right.", once=True)
+                             "zero reaction forces; Abaqus prints the bodies'.", once=True)
 
     def _warn_coupled_clashes(self) -> None:
         """The *BOUNDARY on rigid-constraint member DOFs that the reference node's BCs do not
@@ -51002,6 +51006,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
         out: List[Block] = []
         for b in blocks:
+            if all(map(str.isascii, b.data)) and all(v.isascii() for v in b.params.values() if v):
+                out.append(b)
+                continue
             params = [(k, fix(v) if v and k not in FILE_NAME_PARAMS else v) for k, v in b.params.items()]
             data = b.data if b.keyword in FREE_TEXT_DATA_CARDS else [fix(x) for x in b.data]
             if params == list(b.params.items()) and data == b.data:
@@ -52836,17 +52843,25 @@ def _element_lines(elements) -> List[str]:
     return out
 
 
-def _own_labels(ids: Sequence[int], off: int, top: int, kw: str, name: str, inst: str,
-                report: Optional[Report], at: Optional[Block] = None) -> List[int]:
-    """``ids``, flat labels of a set of instance ``inst``, without those outside the
-    instance's own, ``off`` < label <= ``top`` (a part's or an instance's set holds its own
-    labels only; the others are the next instances', or nothing)."""
-    kept = [i for i in ids if off < i <= top]
+def _label_span(first_last: Optional[Sequence[int]], off: int) -> Tuple[int, int]:
+    """The flat labels an instance's sets can hold, from its ``off``set and the lowest and
+    highest of its mesh's (None: no mesh of that kind): those of labels 1 (or a lower one
+    it has) to its highest."""
+    return (min(first_last[0], off + 1), first_last[1]) if first_last else (off + 1, off)
+
+
+def _own_labels(ids: Sequence[int], off: int, span: Tuple[int, int], kw: str, name: str,
+                inst: str, report: Optional[Report], at: Optional[Block] = None) -> List[int]:
+    """``ids``, flat labels of a set of instance ``inst``, without those outside its own
+    (``_label_span``): a part's or an instance's set holds the instance's labels only; the
+    others are another instance's, or nothing."""
+    lo, hi = span
+    kept = [i for i in ids if lo <= i <= hi]
     if len(kept) < len(ids) and report is not None:
         what = "node" if kw == "NSET" else "element"
         report.warn(f"*{kw} {name}: {len(set(ids) - set(kept))} member(s) outside instance {inst}'s "
-                    f"{what} labels 1-{top - off} left out (Abaqus: a set of an instance holds its "
-                    f"own {what}s only).", once=True, at=at)
+                    f"{what} labels {lo - off}-{hi - off} left out (Abaqus: a set of an instance "
+                    f"holds its own {what}s only).", once=True, at=at)
     return kept
 
 
@@ -52941,12 +52956,15 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             out[-1].placed(elem_card[typ.upper()])
 
     renamed: "OrderedDict[str, str]" = OrderedDict()       # Abaqus set/surface -> ccx name
-    for kw, table, off, top in (("NSET", geo.nsets, node_off, gmax_node),
-                                ("ELSET", geo.elsets, elem_off, gmax_elem)):
+    eids = list(geo.elements) + list(geo_conv._conn)
+    node_range = [min(geo.nodes) + node_off, max(geo.nodes) + node_off] if geo.nodes else None
+    elem_range = [min(eids) + elem_off, max(eids) + elem_off] if eids else None
+    for kw, table, off, ends in (("NSET", geo.nsets, node_off, node_range),
+                                 ("ELSET", geo.elsets, elem_off, elem_range)):
         for sname, ids in table.items():
             renamed[sname] = namer(inst["name"], sname)
-            own = _own_labels([i + off for i in ids], off, top, kw, renamed[sname], inst["name"],
-                              report, inst.get("card"))
+            own = _own_labels([i + off for i in ids], off, _label_span(ends, off), kw,
+                              renamed[sname], inst["name"], report, inst.get("card"))
             out.append(set_block(kw, renamed[sname], own))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
@@ -53125,11 +53143,8 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
                     f"sections, orientations, distributions and constraints are written per "
                     f"instance — verify.", once=True, at=next(b for b in left if b.keyword == kw))
         report.reduce(f"*{kw} inside an *INSTANCE left out")
-    eids = list(geo.elements) + list(geo_conv._conn)
     entry = {"name": inst["name"], "part": inst["part"], "node_offset": node_off,
-             "element_offset": elem_off,
-             "nodes": [min(geo.nodes) + node_off, max(geo.nodes) + node_off] if geo.nodes else None,
-             "elements": [min(eids) + elem_off, max(eids) + elem_off] if eids else None,
+             "element_offset": elem_off, "nodes": node_range, "elements": elem_range,
              "names": dict(renamed)}
     return out, gmax_node, gmax_elem, (node_off, elem_off), entry
 
@@ -53137,13 +53152,13 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
 def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                           report: Optional[Report] = None,
                           sets: Optional[Dict[str, Dict[str, str]]] = None,
-                          tops: Optional[Dict[str, Tuple[int, int]]] = None) -> List[Block]:
+                          spans: Optional[Dict[str, tuple]] = None) -> List[Block]:
     """Translate assembly-level sets / surfaces / constraints, resolving instance-qualified
     members (``Instance.id`` / ``Instance.setname``) to the flat global numbering.  A set
     whose INSTANCE= names no instance of the model loses its labels (Abaqus stops on it):
     kept as they are, they would name the nodes or elements of another instance.  ``sets``:
     each instance's set names -> their flat names, for a set card with INSTANCE= whose
-    members name them; ``tops``: each instance's highest flat node and element labels, past
+    members name them; ``spans``: each instance's node and element _label_span, outside
     which such a card's labels are not the instance's."""
     def resolve(tok: str, entity: str = "node"):
         sr = _split_instance_ref(tok, maps)
@@ -53195,8 +53210,8 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                         else:
                             kind, val = resolve(tok, "node" if kw == "NSET" else "elem")
                             (ids if kind == "id" else names).append(val)
-            if off is not None and tops and inst.upper() in tops:
-                ids = _own_labels(ids, off, tops[inst.upper()][0 if kw == "NSET" else 1], kw,
+            if off is not None and spans and inst.upper() in spans:
+                ids = _own_labels(ids, off, spans[inst.upper()][0 if kw == "NSET" else 1], kw,
                                   name.upper(), inst.strip(), report, b)
             if ids:
                 out.append(set_block(kw, name.upper(), ids).placed(b))
@@ -53363,7 +53378,7 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
 
     maps: Dict[str, Tuple[int, int]] = {}      # instance -> (node_off, elem_off)
     set_names: Dict[str, Dict[str, str]] = {}   # instance -> its set names' flat ones
-    tops: Dict[str, Tuple[int, int]] = {}       # instance -> its highest flat labels
+    spans: Dict[str, tuple] = {}                # instance -> its node / element _label_span
     gmax_node, gmax_elem = asm_max_node, asm_max_elem
     turned_eqs: List[Tuple[str, Block]] = []
     uel = user_element_nodes(blocks)
@@ -53380,10 +53395,10 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
             report.reduce(f"two *INSTANCEs named {inst['name']}")
         maps[inst["name"]] = offs
         set_names[inst["name"]] = entry["names"]
-        tops[inst["name"]] = (gmax_node, gmax_elem)
+        spans[inst["name"]] = tuple(map(_label_span, (entry["nodes"], entry["elements"]), offs))
         report.instances.append(entry)
 
-    asm_out = _emit_assembly_blocks(assembly_blocks, maps, namer, report, set_names, tops)
+    asm_out = _emit_assembly_blocks(assembly_blocks, maps, namer, report, set_names, spans)
     out.extend(asm_out)
     out.extend(post)
     _resolve_qualified_refs(out, maps, namer)

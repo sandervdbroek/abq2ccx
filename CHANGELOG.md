@@ -237,9 +237,9 @@ entries. The GitHub release notes use the same section.
   comment lines; a blank `*CONTROLS` line is written `,` (ccx drops blank lines).
   `_read_lines` reads UTF-8 with or without a byte-order mark, UTF-16 (by its mark) and
   Latin-1 lines; `_one_case_names` writes non-ASCII letters in names as capitals (ccx folds
-  ASCII only) and renames names over 80 UTF-8 bytes. Element records go on only while a line
-  ends with a comma and is short (an orientation beam's node may follow on its own line); short
-  ones are left out with a warning. `*PARAMETER` divides integers as Python 2 does (noted); a
+  ASCII only) and renames names over 80 UTF-8 bytes. A short element record goes on only
+  after a trailing comma or a line of 16 entries (an orientation beam's node may follow on its
+  own line); other short ones are left out with a warning. `*PARAMETER` divides integers as Python 2 does (noted); a
   keyword parameter given twice, a `*NGEN` increment that does not divide, a zero-length
   `*INSTANCE` rotation axis and a repeated instance name are warned; `*NSET`/`*ELSET,
   INSTANCE=` members naming the instance's sets resolve; an instance's and its assembly sets'

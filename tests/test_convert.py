@@ -19901,13 +19901,13 @@ def test_run_explains_windows_exit_codes():
 
 
 def test_cli_output_on_a_cp1252_console():
-    # a Latin-1 byte reads as U+FFFD, which the report echoes: on a strict cp1252 stream (a
-    # Windows console or redirect) the CLI writes it as an escape instead of raising
+    # a character cp1252 lacks, which the report echoes: on a strict cp1252 stream (a Windows
+    # console or redirect) the CLI writes it as an escape instead of raising
     # UnicodeEncodeError, on stdout as on stderr
     d = tempfile.mkdtemp()
     deck = os.path.join(d, "latin1.inp")
     with open(deck, "wb") as fh:
-        fh.write(b"caf\xe9\n*NODE\n1, 0., 0., 0.\n")
+        fh.write("caf\u03bd\n*NODE\n1, 0., 0., 0.\n".encode("utf-8"))
     out, err = (io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")
                 for _ in range(2))
     saved = sys.stdout, sys.stderr
@@ -19921,7 +19921,7 @@ def test_cli_output_on_a_cp1252_console():
         sys.stdout, sys.stderr = saved
         shutil.rmtree(d, ignore_errors=True)
     assert code == 0
-    assert b"before any keyword ignored: 'caf\\ufffd'" in err.buffer.getvalue(), err.buffer.getvalue()
+    assert b"before any keyword ignored: 'caf\\u03bd'" in err.buffer.getvalue(), err.buffer.getvalue()
     assert out.buffer.getvalue() == b"ccx 2.23 \\u2192 \\u03bd\n", out.buffer.getvalue()
 
 
@@ -30796,6 +30796,10 @@ def test_element_records_go_on_only_after_a_trailing_comma():
     assert g.elements[12][1] == [3, 4] and g.onodes[12] == 9
     assert [g.elements[e][1] for e in (20, 21, 22, 24)] == [[4, 5], [1, 5], [1, 3], [2, 4]]
     assert 23 not in g.elements and "element(s) 23 with too few nodes" in rep.text(), rep.text()
+    # a long element split after 16 entries without a comma (ccx's decks, the converter's own)
+    brick = ("*Node\n" + "".join(f"{i}, {i}., 0., 0.\n" for i in range(1, 21)) + "*Element, type=C3D20\n" +
+             ", ".join(map(str, [1] + list(range(1, 16)))) + "\n16, 17, 18, 19, 20\n")
+    assert convert_str(brick)[1].geom.elements[1][1] == list(range(1, 21))
 
 
 def test_a_parameter_given_twice_on_a_keyword_line_is_warned():
@@ -30813,6 +30817,8 @@ def test_a_wholly_held_rigid_model_is_warned_for_its_reactions():
     warned = "ccx has no free DOF and prints zero reaction forces"
     assert warned in " ".join(convert_str(deck.format(last=6))[2].text().split())
     assert warned not in " ".join(convert_str(deck.format(last=3))[2].text().split())
+    mesh_only = deck.format(last=6).split("*Step")[0]               # nothing to solve
+    assert warned not in " ".join(convert_str(mesh_only)[2].text().split())
 
 
 def test_assembly_sets_and_instances_read_as_abaqus_names_them():
@@ -30867,6 +30873,12 @@ def test_a_set_of_an_instance_holds_its_own_labels_only():
     # a set within the labels is written as before, its gaps warned as before
     gappy = deck.replace("1, 20\n", "1, 8\n").replace("0, 5\n", "1, 1\n").replace("5, 12\n", "5, 8\n")
     assert "outside instance I" not in convert_str(gappy)[2].text()
+    # a label 0 the part itself defines stays in its sets
+    zero = ("*Part, name=P\n*Node\n0, 0., 0.\n1, 1., 0.\n2, 1., 1.\n3, 0., 1.\n*Element, type=CPS4, elset=E\n"
+            "1, 0, 1, 2, 3\n*Nset, nset=LEFT\n0, 3\n*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n"
+            "*End Instance\n*End Assembly\n")
+    body, conv, rep = convert_str(zero)
+    assert sorted(conv.geom.nset("I_LEFT")) == [0, 3] and "outside instance" not in rep.text(), rep.text()
 
 
 if __name__ == "__main__":
