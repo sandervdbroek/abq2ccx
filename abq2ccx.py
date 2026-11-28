@@ -13804,16 +13804,21 @@ class _Mesh:
         if len(types) != 1 or not types <= {"ELEMENT", "NODE"}:
             return "", [], "its surfaces are not all element faces or all nodes"
         typ = types.pop()
-        members = [[(int(ref), None if typ == "NODE" else face)
+        members = [[(int(ref), face or None)        # (a node surface's second field: its area)
                     for ref, face in self.surfaces[k][1]
                     for ref in ([ref] if _INT_TOKEN(ref) else
                                 map(str, self.geom.nset(ref) if typ == "NODE"
                                     else self.geom.elset(ref)))] for k in keys]
+
+        def what(x: Tuple[int, Optional[str]]):     # a node whatever its area; a face
+            return x[0] if typ == "NODE" else x
         if op == "UNION":       # (a face of two sources once: a load on it would act twice)
-            keep = dedup([x for m in members for x in m])
+            pool = [x for m in members for x in m]
         else:
-            other = set(members[1])
-            keep = dedup([x for x in members[0] if (x in other) == (op == "INTERSECTION")])
+            other = set(map(what, members[1]))
+            pool = [x for x in members[0] if (what(x) in other) == (op == "INTERSECTION")]
+        seen: set = set()
+        keep = [x for x in pool if what(x) not in seen and not seen.add(what(x))]
         return typ, [(str(i), face) for i, face in keep], ""
 
     def _plan_surface_forms(self, blocks: List[Block]) -> List[Block]:

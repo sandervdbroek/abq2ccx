@@ -28633,6 +28633,66 @@ BOTH, P, 1.
     assert "\n1, S9" not in body and "face label 'S9' is not one ccx reads" in rep.text()
 
 
+def test_surface_combine_keeps_node_areas():
+    """A COMBINE of node surfaces keeps each node's area (the second field of its line), which
+    weights a distributing coupling: the union gives the equations of the surface listed
+    directly (review of PR 43: the areas were dropped, every node weighted alike)."""
+    deck = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+99, 0.5, 0.5, 2.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SURFACE, NAME=NA, TYPE=NODE
+5, 3.
+6, 1.
+*SURFACE, NAME=NB, TYPE=NODE
+7, 1.
+8, 1.
+{surface}
+*COUPLING, REF NODE=99, SURFACE=NU
+*DISTRIBUTING
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+99, 3, 1.
+*END STEP
+"""
+
+    def equations(surface):
+        body = convert_str(deck.format(surface=surface))[0].split("\n")
+        at = [i for i, ln in enumerate(body) if ln.startswith("*EQUATION")]
+        assert at, "no *EQUATION written"
+        return [ln for ln in body[at[0]:] if not ln.startswith("**")]
+
+    direct = equations("*SURFACE, NAME=NU, TYPE=NODE\n5, 3.\n6, 1.\n7, 1.\n8, 1.")
+    even = equations("*SURFACE, NAME=NU, TYPE=NODE\n5\n6\n7\n8")
+    assert direct != even, "the areas weight the coupling"
+    assert equations("*SURFACE, NAME=NU, COMBINE=UNION\nNA, NB") == direct
+    # a node of both sources once, with the area its first source gives
+    assert equations("*SURFACE, NAME=NU, COMBINE=UNION\nNA, NB, NA") == direct
+    # DIFFERENCE and INTERSECTION keep the first surface's areas too
+    whole = "*SURFACE, NAME=NW, TYPE=NODE\n5, 3.\n6, 1.\n7, 1.\n8, 1.\n1, 9.\n"
+    none = "*SURFACE, NAME=N1, TYPE=NODE\n1\n"
+    assert equations(whole + none + "*SURFACE, NAME=NU, COMBINE=DIFFERENCE\nNW, N1") == direct
+    most = "*SURFACE, NAME=NM, TYPE=NODE\n5\n6\n7\n8\n"
+    assert equations(whole + most + "*SURFACE, NAME=NU, COMBINE=INTERSECTION\nNW, NM") == direct
+
+
 def test_step_nlgeom_before_perturbation():
     """C6: '*STEP, PERTURBATION, NLGEOM' was written in that order and ccx stops ('PERTURBATION
     and NLGEOM are mutually exclusive'); CAE's order, NLGEOM first, runs (the same eigenvalues
