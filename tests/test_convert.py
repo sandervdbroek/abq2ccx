@@ -31331,6 +31331,84 @@ def test_rigid_partial_coupling_on_shell_ref_flagged_for_224():
     assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"]
 
 
+T187_COMPOSITE = """*NODE, NSET=NALL
+1, 1.5, 0.3, 0.4
+2, 2.5, 0.3, 0.4
+3, 2.5, 1.3, 0.4
+4, 1.5, 1.3, 0.4
+5, 1.5, 0.3, 1.4
+6, 2.5, 0.3, 1.4
+7, 2.5, 1.3, 1.4
+8, 1.5, 1.3, 1.4
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1{stack}
+0.3333333333, 3, M, 0.
+0.3333333333, 3, M, 45.
+0.3333333333, 3, M, 90.
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def _t187_turn(f, k, deg):
+    """Frame f (e1, e2, e3) turned about its axis k (1-based) by deg, right-handed."""
+    import math as _m
+    c, s = _m.cos(_m.radians(deg)), _m.sin(_m.radians(deg))
+    j, m = k % 3, (k + 1) % 3
+    e = list(f)
+    e[j] = tuple(c * x + s * y for x, y in zip(f[j], f[m]))
+    e[m] = tuple(-s * x + c * y for x, y in zip(f[j], f[m]))
+    return tuple(e)
+
+
+def test_composite_layer_angles_turn_about_the_orientation_rotation_axis():
+    """PR #51 round four: the per-element copy kept only the distribution, so a composite's
+    layer angles turned about axis 1 whatever the orientation's rotation axis (CAE writes
+    '3, 0.': 0.25-0.47 off per-layer twins on both ccx, no warning).  The copy keeps the axis:
+    each ply's axes are the system's at the element centre turned by the orientation's and
+    the layer's angle about that axis (validate_with_ccx.py spherical_orientation_solid)."""
+    centre = (2.0, 0.8, 0.9)
+    r = _t187_unit(centre)
+    base = (r, _t187_unit(_t187_cross((0., 0., 1.), r)))
+    base = (base[0], base[1], _t187_cross(base[0], base[1]))
+    for k in (1, 2, 3):
+        ori = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n{k}, 10.\n"
+        body, conv, rep = convert_str(T187_COMPOSITE.format(ori=ori, stack=""))
+        want = _t187_turn(_t187_turn(base, k, 10.0), k, 45.0)
+        got = [float(x) for x in _t187_card(body, "*ORIENTATION, NAME=EALL_PLY2_ORI")[0].split(",")]
+        assert _t187_close(got[:3], want[0], 1e-6) and _t187_close(got[3:], want[1], 1e-6), (k, got, want)
+
+
+def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
+    """PR #51 round four: STACK DIRECTION=ORIENTATION on a section given the per-element copy
+    stacked along direction 3, warned ('no fixed axes here'), where Abaqus stacks along the
+    orientation's rotation axis (0.111 off): the copy keeps its system's axes for it.  And a
+    spherical system by DEFINITION=NODES on the per-element route kept DEFINITION=NODES on a
+    card whose data became the distribution: commented out, ccx stopping on its sections."""
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    body, conv, rep = convert_str(T187_COMPOSITE.format(ori=ori, stack=", STACK DIRECTION=ORIENTATION"))
+    assert "no fixed axes here" not in rep.text() and "taken as direction 3" not in rep.text(), rep.text()
+    ori = "*NODE\n101, 0., 0., 0.\n102, 0., 0., 1.\n*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL, DEFINITION=NODES\n101, 102\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

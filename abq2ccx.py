@@ -25242,11 +25242,19 @@ class _Axes:
                 added.append((b, copy))
                 self._register_orientation(copy)
             else:
+                own = name
                 b.params.pop("SYSTEM", None)
+                b.params.pop("DEFINITION", None)         # (its nodes are in the distribution)
+                b.params.pop("LOCAL DIRECTIONS", None)   # (its lines went with the rest)
                 b.data = [dist]
                 self._register_orientation(b)
                 for sec in plain[name]:
                     self._point_solid_section(sec, name, name)
+            # the per-element axes carry the turn; its axis stays, about which a composite's
+            # layer angles turn (_solid_ply_axes: Abaqus 2017 "Orientations", composite solids)
+            # and along which STACK DIRECTION=ORIENTATION stacks (_stack_axis, from the system)
+            self._orient_rotation[own] = (axis if rot else 1, 0.0)
+            self._point_axes[own] = (a, bb, sysname, (axis if rot else 1, 0.0))
             what = ("a spherical system" if system == "SPHERICAL" else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
@@ -25278,7 +25286,8 @@ class _Axes:
         orientation), pointed at ``to``: ORIENTATION=``to``, and a composite layer that names
         ``name`` blank (a layer with no angle takes the section's axes, which are ``name``'s:
         the ply split, _solid_ply_axes, turns them per element by the other layers' angles)."""
-        s.params["ORIENTATION"] = to
+        if s.uparam("ORIENTATION") != to:      # (else as the deck spells it)
+            s.params["ORIENTATION"] = to
         if not s.has("COMPOSITE"):
             return
         data = []
@@ -26875,12 +26884,13 @@ class _Axes:
         not define that axis (frame_defined)."""
         ori = b.uparam("ORIENTATION")
         where = f"*{b.keyword} {(b.param('ELSET') or '').strip()}, STACK DIRECTION=ORIENTATION"
-        if ori in self._orient_axes:
-            a, bb, system = self.orientations[ori]
+        src = self._point_axes.get(ori)        # (a per-element copy: its system's axes)
+        if ori in self._orient_axes or src:
+            a, bb, system = src[:3] if src else self.orientations[ori]
             centre = (0.0, 0.0, 0.0)
             for x in conn:
                 centre = vadd(centre, vscale(self.geom.nodes[x], 1.0 / len(conn)))
-            frame, k = orientation_frame(a, bb, system, centre, self._orient_rotation.get(ori))
+            frame, k = orientation_frame(a, bb, system, centre, src[3] if src else self._orient_rotation.get(ori))
             if vnorm(frame[(k or 1) - 1]) > 0.5:
                 return frame[(k or 1) - 1]
             self.report.warn(f"{where}: orientation '{ori}' has no axis {k or 1} at the centre of an "
@@ -50137,6 +50147,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._rb_rot: Dict[int, int] = {}          # rigid-body REF NODE -> ROT NODE
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
         self._ply_named: set = set()                # orientations composite solid layers keep naming
+        # a per-element orientation the converter wrote -> its system's (a, b, system, (axis, 0))
+        # (_plan_point_orientations; _stack_axis)
+        self._point_axes: Dict[str, Tuple[Vec, Vec, str, Tuple[int, float]]] = {}
         self._ori_gone: Dict[str, str] = {}         # *ORIENTATION the sections leave out -> why (_dp_axes)
         self._angle_dists: set = set()              # angle distributions taken into per-element axes
         self._ang_dist_why: Dict[str, str] = {}     # *ORIENTATION -> why its angle distribution is not

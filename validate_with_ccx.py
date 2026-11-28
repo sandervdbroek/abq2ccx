@@ -22440,6 +22440,42 @@ def check_spherical_orientation_solid(ccx, env, tmp, shared):
               f"hand-written orientation per element (before: its points read as rectangular ones, 0.63 off; "
               f"with the centre at the origin ccx exited 255)")
     failures += 0 if ok else 1
+    # a composite solid section (layers 0 / 45 / 90) on the spherical system turned 10 degrees
+    # about axis 3, as CAE writes its rotation line (PR #51 round four: the layer angles turned
+    # about axis 1, 0.25-0.47 off): one composite section per element with each layer's axes
+    # written by hand, the system's frame at the centre turned by 10 + the layer angle about 3
+    layers = (0.0, 45.0, 90.0)
+    comp = "".join(f"{1.0 / 3:.10f}, 3, M, {x}\n" for x in layers)
+
+    def ply(e, p):
+        r = _vec_unit(tuple(x - y for x, y in zip(p, ca)))
+        t = _vec_unit(_vec_cross(k, r))
+        cards = ""
+        for i, x in enumerate(layers):
+            c, s = math.cos(math.radians(10.0 + x)), math.sin(math.radians(10.0 + x))
+            e1 = tuple(c * u + s * v for u, v in zip(r, t))
+            e2 = tuple(-s * u + c * v for u, v in zip(r, t))
+            cards += f"*ORIENTATION, NAME=OE{e}_{i}\n{_fmt3(e1, e2)}\n"
+        return cards + f"*ORIENTATION, NAME=OE{e}\n1., 0., 0., 0., 1., 0.\n"
+    card = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n{_fmt3(ca, cb)}\n3, 10.\n"
+    deck = orientation_block_deck(card, shape, origin).replace(
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n",
+        "*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1\n" + comp)
+    twin = re.sub(r"\*SOLID SECTION, ELSET=E(\d+), MATERIAL=M, ORIENTATION=OE\d+\n",
+                  lambda mm: f"*SOLID SECTION, ELSET=E{mm.group(1)}, COMPOSITE\n" + "".join(
+                      f"{1.0 / 3:.10f}, 3, M, OE{mm.group(1)}_{i}\n" for i in range(len(layers))),
+                  orientation_block_deck("", shape, origin, ply))
+    runs = [review_run(deck, "spherical_composite", dat_node_blocks),
+            review_run(twin, "spherical_composite_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  spherical_orientation_solid (a composite solid section, layers "
+              f"0 / 45 / 90, the system turned 10 degrees about axis 3): {err / moved:.1e} of max |u| "
+              f"{moved:.4g} from each element's layers written by hand (before: the layers turned about "
+              f"axis 1)")
+    failures += 0 if ok else 1
     return failures
 
 

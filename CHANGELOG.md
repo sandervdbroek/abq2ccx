@@ -896,14 +896,17 @@ entries. The GitHub release notes use the same section.
   defined there, and takes the others along the global axis least aligned with it, and one around a
   sphere's centre takes the axes at its first node, warned that no single set of axes represents it
   (both flagged). Composite `*SOLID SECTION`s whose orientation is the section's or the one every
-  layer names take the per-element axes too (the ply split turns them by the layer angles). Where a
-  shell or membrane section, another composite layer or another card names the orientation too, the
-  solid sections get a copy of their own (`<name>_SOLID`; the shared card was written rectangular
-  and ccx exited 255), and a distribution angle is left out for the others, warned and flagged. A
-  spherical card that no card ccx reads names any more is commented out, and so is one whose points
-  give no axes read as a rectangular system's, flagged where a card still names it: no degenerate
-  card reaches ccx. A Z RECTANGULAR system given by a `*DISTRIBUTION` of points has each line
-  converted (it was read as rectangular points, 0.716 off), one given by `DEFINITION=OFFSET TO
+  layer names take the per-element axes too: the ply split turns them by the layer angles about the
+  orientation's rotation axis, which the per-element card keeps, as it keeps the system for `STACK
+  DIRECTION=ORIENTATION` (with axis 1 the layers turned about the wrong axis, 0.25 to 0.47 off with
+  CAE's `3, 0.`), and a system given by `DEFINITION=NODES` keeps its card (it was commented out).
+  Where a shell or membrane section, another composite layer or another card names the orientation
+  too, the solid sections get a copy of their own (`<name>_SOLID`; the shared card was written
+  rectangular and ccx exited 255), and a distribution angle is left out for the others, warned and
+  flagged. A spherical card that no card ccx reads names any more is commented out, and so is one
+  whose points give no axes read as a rectangular system's, flagged where a card still names it: no
+  degenerate card reaches ccx. A Z RECTANGULAR system given by a `*DISTRIBUTION` of points has each
+  line converted (it was read as rectangular points, 0.716 off), one given by `DEFINITION=OFFSET TO
   NODES` is converted once, and a quoted `SYSTEM="Z RECTANGULAR"` is read as such. `SYSTEM=USER`
   (an ORIENT subroutine) is commented out and its sections name no orientation (reduced physics
   where their material depends on the axes); it went out without data and ccx stopped ('nonexistent
