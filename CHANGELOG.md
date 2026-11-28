@@ -48,7 +48,15 @@ entries. The GitHub release notes use the same section.
   missing start-of-increment stretch. `*DAMAGE INITIATION` is kept on each material for 2.24,
   which reads it there (2.23 gave every card to the last material). One case is newly flagged
   for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
-  refused and 2.24 runs without coupling anything. Results for 2.23 do not change.
+  refused and 2.24 runs without coupling it reliably. Results for 2.23 do not change.
+* **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
+  and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
+  that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
+  and C3D8I elements, heat conduction in C3D8R elements, surface-to-surface contact on
+  quadratic faces, two modal-step cases, user materials under a local orientation at large
+  strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
+  ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
+  so the choice of ccx version is visible per deck.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -229,6 +237,16 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **More correct answers.** An `*ORIENTATION` with `SYSTEM=Z RECTANGULAR` now gives the axes it
+  defines. ccx read its points as a rectangular system's, so the material had other axes without
+  a message (an orthotropic block moved 0.4 times as far as it should). A cylindrical system
+  turned by an additional rotation keeps the turn on solids; it was dropped.
+* **Fewer ccx failures.** A spherical orientation on solids whose material depends on its axes,
+  and an orientation whose additional rotation angle is a `*DISTRIBUTION`, no longer stop ccx:
+  each element gets the axes at its centre, as Abaqus takes them. An orientation that an Abaqus
+  user subroutine defines (`SYSTEM=USER`), which ccx cannot call, is commented out and flagged
+  where the material depends on it. A `*TRANSFORM` that Abaqus would reject (no node set, or no
+  data line) is commented out with a warning; ccx stopped on it.
 * **Safer command line.** The converter no longer overwrites a file it did not write (with
   `-o`, or two inputs writing one output name), no longer converts its own output again, and
   reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
@@ -893,6 +911,46 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **Orientation systems** — ccx 2.23 and 2.24 read `SYSTEM=C...` as cylindrical and every other
+  system as rectangular, point a on local x. `Z RECTANGULAR` (a on local z, b in the local x-z
+  plane) is written as the rectangular card of the same axes (x = b less its z part, y = z x x),
+  with `DEFINITION=COORDINATES` or `NODES`, an origin and the additional-rotation line; it passed
+  as it was (5.65e-4 where the rectangular twin gives 1.41e-3). A `SPHERICAL` system, a
+  `CYLINDRICAL` one with a nonzero additional rotation, and an additional rotation whose angle is a
+  `*DISTRIBUTION` (`3, ANG`), where only plain `*SOLID SECTION`s name them, become a
+  `*DISTRIBUTION` orientation of each element's axes at its centre, the rotation applied; a system
+  goes this way only where a section's material depends on its axes, as isotropic ones lose nothing
+  on the global axes written before. The angle distribution and its table get no card. A spherical
+  card made ccx exit 255 (its centre, point a, at the origin), a distribution angle stopped it
+  ('expected angle of rotation'), and a turned cylindrical system lost its rotation (reduced
+  physics). The axes are one set per element, at its centre: where the system turns them by more
+  than 5 degrees across an element (Abaqus takes them at each integration point), that is warned
+  and flagged, as for shells; an element centred on the system's axis keeps the axis direction,
+  defined there, and takes the others along the global axis least aligned with it, and one around a
+  sphere's centre takes the axes at its first node, warned that no single set of axes represents it
+  (both flagged). Composite `*SOLID SECTION`s whose orientation is the section's or the one every
+  layer names take the per-element axes too: the ply split turns them by the layer angles about the
+  orientation's rotation axis, which the per-element card keeps, as it keeps the system for `STACK
+  DIRECTION=ORIENTATION` (with axis 1 the layers turned about the wrong axis, 0.25 to 0.47 off with
+  CAE's `3, 0.`), and a system given by `DEFINITION=NODES` keeps its card (it was commented out).
+  Where a shell or membrane section, another composite layer or another card names the orientation
+  too, the solid sections get a copy of their own (`<name>_SOLID`; the shared card was written
+  rectangular and ccx exited 255), and a distribution angle is left out for the others, warned and
+  flagged. A spherical card that no card ccx reads names any more is commented out, and so is one
+  whose points give no axes read as a rectangular system's, flagged where a card still names it: no
+  degenerate card reaches ccx. A Z RECTANGULAR system given by a `*DISTRIBUTION` of points has each
+  line converted (it was read as rectangular points, 0.716 off), one given by `DEFINITION=OFFSET TO
+  NODES` is converted once, and a quoted `SYSTEM="Z RECTANGULAR"` is read as such. `SYSTEM=USER`
+  (an ORIENT subroutine) is commented out and its sections name no orientation (reduced physics
+  where their material depends on the axes); it went out without data and ccx stopped ('nonexistent
+  orientation'). `LOCAL DIRECTIONS=n` is removed with its direction lines, noted. One reader each
+  for `SYSTEM` and `DEFINITION` (`orientation_system`, `orientation_definition`) and for a
+  distribution line's label (`_dist_targets`; no corpus deck changes by them). The
+  additional-rotation note no longer names a ccx version and is not printed for a zero angle (every
+  CAE deck has `3, 0.`). A `*TRANSFORM` without `NSET`, with an undefined or empty node set, with a
+  `TYPE` other than R, C or S, or without a data line is commented out with a warning.
+  `validate_with_ccx.py z_rectangular_orientation`, `spherical_orientation_solid` (twins with the
+  axes written per element by hand; exact on both versions).
 * **No output overwrites a file abq2ccx did not write** — `-o` equal to an input, or naming any
   existing file without the converter's header (an empty file aside), is a usage error (exit 2;
   `abq2ccx deck.inp -o deck.inp` replaced the deck); a default output `<input>_ccx.inp` that
@@ -962,11 +1020,42 @@ entries. The GitHub release notes use the same section.
   - `*ELASTIC` types ccx has not (TRACTION, LAMINA, SHEAR): 2.24's "unknown type" stop; 2.23's
     "ccx will reject TYPE=LAMINA" now says that 2.23 reads it as isotropic.
   - A `*KINEMATIC` of some translations on a shell/beam reference node: ccx 2.23 stops, 2.24 runs
-    it and couples nothing; warned and flagged reduced physics for 2.24
+    it but does not couple it reliably; warned and flagged reduced physics for 2.24
     (`_warn_rigid_unsupported`).
   - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
     `inclined_shell_expansion` converts for the running ccx.
   - Corpus: unchanged for 2.23; for 2.24, 56 decks' reports change in wording, no flag.
+
+* **ccx 2.23 defects that 2.24 fixes, flagged for a 2.23 target** (task 189, item 3, section E
+  of the November review; nothing for 2.24), each with its rule in the docstring and probed on
+  both versions:
+  - E1 `_warn_223_dynamic_start`: a step ccx runs as implicit dynamics (`*DYNAMIC`, transient
+    coupled) after another general step or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
+    CPE4R, CAX4R, M3D4R or B31R (`E1_TYPES`; C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R,
+    CPE8R, CAX8R, M3D4 right on both);
+  - E2 `_warn_223_explicit_mass`: an explicit step with C3D8I, S4, B31 or B21 (SC8R written as
+    C3D8I);
+  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R elements and a step that solves for
+    temperatures (one element is exact; C3D8 is no exact cure, so nothing is rewritten);
+  - E4 `_warn_223_f2f_quadratic`: a pair ccx gets as face-to-face whose surface has midside
+    nodes;
+  - E5 `_warn_223_modal_steps`: a modal step's `*CLOAD` on an `*EQUATION`'s dependent DOF with
+    another MPC in the deck; a `*MODAL DYNAMIC` base motion or amplitude BC whose motion starts
+    with a velocity jump (an acceleration, `*BASE MOTION`'s default, has none);
+  - E6 `_warn_223_umat_orientation`: an ABAQUSNL material (`--abaqus-umat`) under an
+    `*ORIENTATION` (`*DEFORMATION PLASTICITY` is written without its orientation already);
+  - E7 `_warn_223_hyperfoam_temperature`, `_warn_223_temperature_op_new`.
+  - Item 6: `Converter._reduces_223` / `Report.reduced_223` record the flags 2.24 would not
+    have (also part 1's and PR 44's 2.23-only ones); the report's last line counts them,
+    `--json` has `reduced_physics_ccx_223`.
+  - `validate_with_ccx.py dynamic_from_stressed_state` (E1, converted for the running ccx).
+  - For a 2.24 target an explicit-step hold or a zero velocity on a `*TRANSFORM` node's
+    translation is written FIXED (`_holds_for_target`; 2.24 reads the local value), and cards
+    that rely on 2.24 (that FIXED, a `*DAMAGE INITIATION` 2.23 would give to the last material)
+    carry a "** abq2ccx: needs ccx 2.24" line; `--run` warns once when the ccx is older than the
+    deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
+  - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
+    decks with the `TYPE=SOLUTION` flag get the count line.
 
 ## 1.7.0 (November 2026)
 

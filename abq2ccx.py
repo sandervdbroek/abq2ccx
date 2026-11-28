@@ -883,6 +883,7 @@ class Report:
         # what the ccx model drops or replaces of the Abaqus model (Converter._reduces;
         # kept here so deck reading, mesh generation and assembly flattening record it too)
         self.reduced: List[str] = []
+        self.reduced_223: List[str] = []    # those ccx 2.24 would not have (Converter._reduces_223)
         # the instances of a flattened assembly (flatten_assembly): name, part, ccx label
         # ranges, offsets and renamed sets and surfaces
         self.instances: List[dict] = []
@@ -898,11 +899,14 @@ class Report:
         # the ccx version the conversion targets (Converter.ccx_target), for the header
         self.ccx_target: Optional[str] = None
 
-    def reduce(self, what: str) -> None:
+    def reduce(self, what: str, ccx_223: bool = False) -> None:
         """Record reduced physics: ``what`` part of the Abaqus model the ccx model drops or
-        replaces (see Converter.reduced_physics)."""
+        replaces (see Converter.reduced_physics); ``ccx_223``: a ccx 2.23 defect that ccx
+        2.24 does not have (``reduced_223``, the report's last line and --json)."""
         if what not in self.reduced:
             self.reduced.append(what)
+        if ccx_223 and what not in self.reduced_223:
+            self.reduced_223.append(what)
 
     def warn(self, msg: str, once: bool = False, at: Union["Block", str, None] = None) -> None:
         """Report warning ``msg`` (``once``: unless reported already) about card ``at`` (a
@@ -3513,6 +3517,41 @@ def rotate_about_axis(p: Vec, a: Vec, b: Vec, angle_deg: float) -> Vec:
     return vadd(a, term)
 
 
+# the coordinate systems of Abaqus' *ORIENTATION (Keywords Reference): the one reader of
+# SYSTEM= (orientation_system); RECT_SYSTEMS measure points a and b from the origin c
+ORIENTATION_SYSTEMS = ("RECTANGULAR", "Z RECTANGULAR", "CYLINDRICAL", "SPHERICAL", "USER")
+RECT_SYSTEMS = ("RECTANGULAR", "Z RECTANGULAR")
+
+
+def orientation_system(b: "Block") -> str:
+    """The SYSTEM of *ORIENTATION ``b``, one of ORIENTATION_SYSTEMS: RECTANGULAR without one
+    (Abaqus' default) or for a value no Abaqus system starts with."""
+    v = " ".join((b.param("SYSTEM") or "").strip().strip('"').split()).upper()     # (quoted too)
+    if v.startswith("Z"):
+        return "Z RECTANGULAR"
+    return {"C": "CYLINDRICAL", "S": "SPHERICAL", "U": "USER"}.get(v[:1], "RECTANGULAR")
+
+
+def orientation_definition(b: "Block") -> str:
+    """The DEFINITION of *ORIENTATION ``b``: COORDINATES (the default), NODES or OFFSET TO
+    NODES."""
+    v = " ".join((b.param("DEFINITION") or "").strip().strip('"').split()).upper()
+    return "NODES" if v.startswith("N") else "OFFSET TO NODES" if v.startswith("O") else \
+        "COORDINATES"
+
+
+def z_rect_points(a: Vec, b: Vec) -> Optional[Tuple[Vec, Vec]]:
+    """A Z RECTANGULAR system's points a (on local z) and b (in the local x-z plane), both
+    measured from its origin, as the rectangular system's a (on local x) and b (in the x-y
+    plane) of the same axes: x = b less its z part, y = z x x (Keywords Reference
+    *ORIENTATION); None where they give no axes."""
+    if not vnorm(a) or not vnorm(vcross(a, b)):
+        return None
+    z = vunit(a)
+    x = vunit(vsub(b, vscale(z, vdot(b, z))))
+    return x, vcross(z, x)
+
+
 def orientation_frame(a: Vec, b: Vec, system: str, point: Vec,
                       rot: Optional[Tuple[int, float]]) -> Tuple[Tuple[Vec, Vec, Vec], Optional[int]]:
     """The local axes of an *ORIENTATION at ``point`` and the axis of its additional rotation
@@ -5623,8 +5662,11 @@ def _fortran_real_like(text: str) -> bool:
 
 
 def _distribution_axes(vals: Sequence[float], rect: bool,
-                       rot: Optional[Tuple[int, float]]) -> Tuple[Vec, Vec]:
-    """The ccx points ``a``, ``b`` of one orientation-distribution line ``a, b[, c]``.
+                       rot: Optional[Tuple[int, float]], zrect: bool = False) -> Optional[Tuple[Vec, Vec]]:
+    """The ccx points ``a``, ``b`` of one orientation-distribution line ``a, b[, c]`` (None
+    where a Z RECTANGULAR line's points give no axes).  ``zrect``: the line is a Z RECTANGULAR
+    system's (a on local z, b in the local x-z plane), written as the rectangular points of
+    the same axes (z_rect_points) before the rotation.
 
     For a rectangular system the origin ``c`` is subtracted (ccx ignores fields past the
     sixth; Abaqus measures a and b from c) and an additional rotation ``(local axis,
@@ -5637,6 +5679,11 @@ def _distribution_axes(vals: Sequence[float], rect: bool,
     if len(vals) >= 9 and any(vals[6:9]):
         c = tuple(vals[6:9])
         a, b = vsub(a, c), vsub(b, c)
+    if zrect:
+        got = z_rect_points(a, b)
+        if got is None:
+            return None
+        a, b = got
     if rot and rot[1]:
         e1 = vunit(a)
         e3 = vunit(vcross(a, b))
@@ -8730,7 +8777,7 @@ class _Mesh:
                 self.deck_coords = dict(self.geom.nodes)
             self._apply_imperfections(blocks)
         for b in blocks:                        # DEFINITION=NODES: nodes may follow the card
-            if b.keyword == "ORIENTATION" and b.uparam("DEFINITION").startswith("NODES"):
+            if b.keyword == "ORIENTATION" and orientation_definition(b) == "NODES":
                 self.report.card = b
                 self._register_orientation(b)
         self.report.card = outer
@@ -17395,8 +17442,7 @@ class _Mesh:
         ob = next((x for x in blocks if x.keyword == "ORIENTATION" and x.uparam("NAME") == ori), None)
         dist = self._orientation_distribution(ob) if ob is not None and ori else None
         if dist:
-            if dist not in self._dist_cards or not \
-                    (ob.param("SYSTEM") or "RECTANGULAR").strip().upper().startswith("RECT"):
+            if dist not in self._dist_cards or orientation_system(ob) != "RECTANGULAR":
                 return (f"its orientation {ori} names a *DISTRIBUTION {dist} that is not defined, or "
                         f"is not a rectangular system")
             default, vec = self._distribution_lines(self._dist_cards[dist], dist, True, None)
@@ -21475,6 +21521,7 @@ class _Materials:
         self._card_material = {}
         self._used_materials = {m for m, _ in self._material_uses(blocks)}
         self._damage_plan = {}
+        self._damage_224_only: set = set()          # cards kept that only ccx 2.24 reads
         materials: List[str] = []
         plastic: set = set()
         cards: List[Tuple[Block, Optional[str], bool]] = []
@@ -21516,7 +21563,8 @@ class _Materials:
                 why = ("ccx 2.24 keeps one *DAMAGE INITIATION card per material (a later one "
                        "overwrites it), and a later Johnson-Cook card of this material is kept")
             elif new:
-                pass
+                if m.upper() != last or after or kept:      # (2.23 would not read it there)
+                    self._damage_224_only.add(id(b))
             elif m.upper() != last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the deck's last "
                        f"*MATERIAL ({last}), not to the one it follows (probed), so it cannot "
@@ -22154,8 +22202,10 @@ class _Materials:
                             "initiation the material keeps its undamaged response, unlike in "
                             "Abaqus." if evolution else
                             ", as Abaqus does without a *DAMAGE EVOLUTION."), once=True)
-        return [emit_keyword("DAMAGE INITIATION", OrderedDict([("CRITERION", "JOHNSON COOK")])),
-                ", ".join(self._jc_damage_data(b) or []), "1.E30"]
+        needs = (["** abq2ccx: needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last "
+                  "material only"] if id(b) in self._damage_224_only else [])
+        return needs + [emit_keyword("DAMAGE INITIATION", OrderedDict([("CRITERION", "JOHNSON COOK")])),
+                        ", ".join(self._jc_damage_data(b) or []), "1.E30"]
 
     def handle_cyclic_hardening(self, b: Block) -> List[str]:
         """``*CYCLIC HARDENING``: ccx reads it only after a *PLASTIC, HARDENING=COMBINED of
@@ -22170,6 +22220,30 @@ class _Materials:
                                       "HARDENING=COMBINED in its material is an error in ccx; "
                                       "commented out.", reduces=False)
         return self.passthrough(b)
+
+    def _warn_223_umat_orientation(self, blocks: List[Block], mats: set) -> None:
+        """ccx 2.23 (target): its ABAQUSNL interface turns the stress between the material's
+        and the global axes in the wrong order under an *ORIENTATION (umat_abaqusnl.f, 23 and
+        26 Oct 2026, ccx 2.24), so the stress is wrong at finite strain.  Probed on both
+        versions with ccx's own example UMAT (elastic, 1000 / 0.3), a cube in simple shear 0.3
+        in the plane of an orientation turned 30 deg: 2.23 S11 / S22 / S12 124.4 / -90.3 /
+        44.6, 2.24 107.0 / -107.0 / 42.1, the stress of the cube without the orientation
+        (17.1 / -17.1 / 113.7) turned into its axes.  (*DEFORMATION PLASTICITY, run through
+        ccx's ABAQUSNL path too, is written without its orientation: isotropic.)  Rule: an
+        ABAQUSNL material (``mats``, upper-case names) that a section with ORIENTATION uses."""
+        hit = sorted({(b.param("MATERIAL") or "").strip() for b in blocks
+                      if b.keyword.endswith("SECTION") and b.param("ORIENTATION") and
+                      (b.param("MATERIAL") or "").strip().upper() in mats})
+        if not hit:
+            return
+        self.report.warn(f"--abaqus-umat: material(s) {', '.join(hit)} under an *ORIENTATION in a deck "
+                         f"with NLGEOM steps: ccx 2.23's ABAQUSNL interface turns the stress between "
+                         f"the orientation's and the global axes in the wrong order, so it is wrong "
+                         f"at finite strain (probed with ccx's example UMAT in simple shear 0.3: "
+                         f"124 / -90 / 45 for 107 / -107 / 42). ccx 2.24 turns it right "
+                         f"(--ccx-version 2.24).", once=True)
+        self._reduces_223("user material under an *ORIENTATION in ccx's ABAQUSNL interface "
+                          "(ccx 2.23 turns the stress wrongly)")
 
     def _plan_user_materials(self, blocks: List[Block]) -> List[Block]:
         """The blocks with each mechanical *USER MATERIAL material named for the routine ccx
@@ -22283,6 +22357,8 @@ class _Materials:
                 notes.append("NSTATV: the largest *DEPVAR in the model (Abaqus: the material's own)")
             for text in notes:
                 self.report.note(f"Abaqus-UMAT interface, {text}.", once=True)
+            if nl and not self.ccx_at_least("2.24"):
+                self._warn_223_umat_orientation(blocks, set(ren))
         if not ren:
             return blocks
 
@@ -22515,8 +22591,9 @@ class _Materials:
                              f"beam theory). " + ("Rescale the deck's units (e.g. to MPa and mm) "
                                                   "so D1 is at least 1e-10." if d else "Verify."),
                              once=True)
-        self._reduces(f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below "
-                      f"{low:g} by a Poisson's ratio of 0.475)")
+        (self._reduces_223 if not new and d >= HYPER_D_MIN["2.24"] else self._reduces)(
+            f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below {low:g} by a "
+            f"Poisson's ratio of 0.475)")
 
     def handle_hyperfoam(self, b: Block) -> List[str]:
         """``*HYPERFOAM``.  ccx 2.23 gives an N=1 one (the default) no stiffness: it stops
@@ -22572,7 +22649,7 @@ class _Materials:
                                  "not read as numbers): ccx 2.23 gives it no stiffness, "
                                  "stopping without a message in a static or buckling step (probed).",
                                  once=True)
-                self._reduces("*HYPERFOAM, N=1 (no stiffness in ccx 2.23)")
+                self._reduces_223("*HYPERFOAM, N=1 (no stiffness in ccx 2.23)")
         elif rows and used and self._deck_procs & {"FREQUENCY", "BUCKLE"}:
             for r in rows:
                 try:
@@ -22970,7 +23047,7 @@ class _Materials:
                              f"uses a wrong stiffness for this combination in linear steps of a "
                              f"deck with temperatures — give the elastic constants as "
                              f"TYPE={target}.", once=True)
-            self._reduces(f"*ELASTIC of material {mat} beside *EXPANSION, TYPE={kind} (ccx 2.23 misreads it)")
+            self._reduces_223(f"*ELASTIC of material {mat} beside *EXPANSION, TYPE={kind} (ccx 2.23 misreads it)")
             return out
         added, worst = 0, 0.0
         try:
@@ -23189,7 +23266,7 @@ class _Materials:
                              f"the deck avoids this in ccx 2.23: check the thermal strains against "
                              f"a hand calculation.",
                              once=True)
-            self._reduces("thermal shear of a turned ORTHO *EXPANSION under NLGEOM (ccx 2.23 drops it)")
+            self._reduces_223("thermal shear of a turned ORTHO *EXPANSION under NLGEOM (ccx 2.23 drops it)")
         if aniso:
             self.report.warn(f"{names(aniso)}: *EXPANSION, TYPE=ANISO in a deck with NLGEOM steps "
                              f"and temperatures. ccx 2.23 builds the thermal deformation gradient of "
@@ -23201,6 +23278,154 @@ class _Materials:
                              f"ccx 2.23 computes right, except where an *ORIENTATION, a composite "
                              f"ply angle or a shell's plane turns it so that it has shear in global "
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
+
+    # ccx types whose implicit dynamic step start ccx 2.23 integrates at the mass matrix's points
+    # (_warn_223_dynamic_start); S8R / CPS8R / CPE8R / CAX8R (C3D20R bricks too) were right
+    E1_TYPES = frozenset({"C3D8R", "C3D20R", "S4R", "CPS4R", "CPE4R", "CAX4R", "M3D4R", "B31R"})
+
+    def _warn_223_dynamic_start(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target) at the start of a step it runs as implicit dynamics (*DYNAMIC
+        without EXPLICIT, a transient *COUPLED TEMPERATURE-DISPLACEMENT: nmethod 4) computes
+        the internal forces for the initial accelerations with intscheme=1, the mass matrix's
+        integration, on reduced-integration elements into arrays sized for their own points
+        (nonlingeo.c; moved after that call on 13 Apr 2026, ccx 2.24): a model that starts the
+        step stressed leaves its equilibrium.  Rule: such a step after another general step,
+        or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
+        Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
+        step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
+        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, C3D20R 1e4
+        (diverges), CAX4R 0.14, M3D4R 0.026, two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
+        on both: C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R, CPE8R, CAX8R, M3D4.  A transient
+        coupled step after the preload (C3D8RT) drifts on 2.23 alike; a balanced initial
+        stress shifts a first *DYNAMIC step's C3D8R answer by 5 % (C3D8 the same on both).  A
+        step from an unstressed state is right on both.  An earlier step that loads nothing
+        is flagged too (rare)."""
+        if self.ccx_at_least("2.24"):
+            return
+        hit = sorted({ccx_type(t) for t, _c in self.geom.elements.values()} & self.E1_TYPES)
+        if not hit:
+            return
+        stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
+        at: List[int] = []
+        before = after = False                  # a general step before; one flagged after one
+        for st in self.steps.steps:
+            p = st.procedure
+            if p is None or st.perturbation:
+                continue
+            dyn = (st.proc == "DYNAMIC" and not st.explicit) or \
+                (st.proc == "COUPLED TEMPERATURE-DISPLACEMENT" and not p.has("STEADY STATE"))
+            if dyn and (before or stressed):
+                at.append(st.no)
+                after = after or before
+            before = True
+        if not at:
+            return
+        why = " or ".join(w for w, has in (("an earlier step", after), ("initial stresses", stressed)) if has)
+        self.report.warn(f"Step(s) {', '.join(map(str, at))}, implicit dynamics starting from a stressed "
+                         f"state ({why}), on {', '.join(hit)} elements: ccx 2.23 computes a dynamic "
+                         f"step's initial accelerations from internal forces integrated at the wrong "
+                         f"points on these elements, so the model leaves its equilibrium (probed: a "
+                         f"cantilever preloaded statically, then held in *DYNAMIC, swings to 3-4 times "
+                         f"its static deflection; on C3D20R it diverges). ccx 2.24 computes it right "
+                         f"(--ccx-version 2.24).", once=True)
+        self._reduces_223("implicit dynamics from a stressed state on reduced-integration elements "
+                          "(ccx 2.23 loses the equilibrium)")
+
+    def _deck_ccx_types(self) -> Dict[str, int]:
+        """{ccx type: element count} of the model's elements, the converter's knot beams left
+        out (they carry no mass or load)."""
+        knots = set(self.geom.elset(KNOT_SET)) if KNOT_SET in self.geom.elsets else set()
+        out: Dict[str, int] = {}
+        for e, (t, _c) in self.geom.elements.items():
+            if e not in knots:
+                k = ccx_type(t)
+                out[k] = out.get(k, 0) + 1
+        return out
+
+    # ccx types whose explicit lumped mass ccx 2.23 puts 5/32 of on the nodes (_warn_223_explicit_mass)
+    E2_TYPES = frozenset({"C3D8I", "S4", "B31", "B21"})
+
+    def _warn_223_explicit_mass(self) -> None:
+        """ccx 2.23 (target) lumps a C3D8I brick in explicit dynamics as a quadratic element:
+        its corner nodes get 5/32 of the mass, the rest goes to the incompatible modes
+        (e_c3d.f; fixed 16 Oct 2026, ccx 2.24), and S4, B31 and B21 run as C3D8I bricks.
+        Probed on both versions, one element (two beams) falling freely under GRAV in a
+        *DYNAMIC, EXPLICIT step: 6.40 times 0.5 g t^2 on 2.23 for C3D8I, SC8R (written as
+        C3D8I), S4, B31 and B21, 1.000 on 2.24; 1.000 on both for C3D8, C3D8R, S4R, B31R, CPS4
+        and CPS4I.  Rule: an explicit step (ccx's explicit solver) and an element of E2_TYPES
+        as ccx_type writes it."""
+        if self.ccx_at_least("2.24") or not any(st.explicit for st in self.steps.steps):
+            return
+        hit = sorted(set(self._deck_ccx_types()) & self.E2_TYPES)
+        if not hit:
+            return
+        self.report.warn(f"Explicit dynamics on {', '.join(hit)} elements: ccx 2.23 lumps the mass of "
+                         f"these elements (C3D8I bricks in ccx) wrongly, its nodes get 5/32 of it, so "
+                         f"inertia is 6.4 times too small (probed: a free element falls 6.4 times too "
+                         f"far). ccx 2.24 lumps it right (--ccx-version 2.24); the reduced types "
+                         f"(C3D8R, S4R, B31R) are right on both.", once=True)
+        self._reduces_223("explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)")
+
+    def _warn_223_c3d8r_conduction(self) -> None:
+        """ccx 2.23 (target) integrates the heat conduction of a C3D8R brick (C3D8RT, C3D8RHT)
+        at its one point without hourglass control (e_c3d_th.f, resultstherm.f; shape8hr and a
+        thermal hourglass term since 26 Oct 2026, ccx 2.24): the temperatures of a mesh of more
+        than one such element oscillate.  Probed on both versions, steady conduction, T = 0 at
+        the bottom, a uniform flux on top: a 2 x 2 x 2 block -8.6 .. 12.6 where 0 .. 2 is exact,
+        a column of three -3.7 .. 9.7 (0 .. 3), 2 x 2 x 1 0 .. 1.56 (0 .. 1), one element
+        exact; 2.24 exact in all; a point flux stops 2.23 ('too many cutbacks').  C3D8 is no
+        exact cure: under the point flux C3D8 gives 3.37, 2.24's C3D8R 6.17 (the deck's
+        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  Not
+        flagged: 2-D and shell reduced elements, exact on both versions under a uniform
+        in-plane flux (S4R, CPS4R; under a lumped one 2.23 and 2.24 differ by 10 %, with no
+        reference to tell).  Rule: two or more C3D8R elements and a step that solves for
+        temperatures (Step.temp_dof)."""
+        if self.ccx_at_least("2.24") or self._deck_ccx_types().get("C3D8R", 0) < 2 or \
+                not any(st.temp_dof for st in self.steps.steps):
+            return
+        self.report.warn("Heat conduction in C3D8R elements (C3D8RT and the like): ccx 2.23 integrates "
+                         "it at the element's one point without hourglass control, so the "
+                         "temperatures of a mesh of such elements oscillate (probed: a 2 x 2 x 2 block "
+                         "under a uniform flux -8.6 to 12.6 where 0 to 2 is exact), and the thermal "
+                         "strains with them. ccx 2.24 controls it (--ccx-version 2.24).", once=True)
+        self._reduces_223("heat conduction in C3D8R elements (ccx 2.23: no hourglass control)")
+
+    # ccx types with midside nodes on their faces (as ccx expands them: 2-D and shell ones too)
+    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?")
+
+    def _warn_223_f2f_quadratic(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target): face-to-face (SURFACE TO SURFACE) contact on faces with midside
+        nodes writes past its force array (resultsmech.f fnl(3,10): a contact element has up to
+        8 + 8 + 1 nodes; fnl(3,17) since 16 Sep 2026, ccx 2.24), a stack overrun whose effect
+        depends on the build.  Probed on both versions, two 2 x 2 x 1 blocks pressed together
+        (NLGEOM, 1e-3): C3D20 base 4.722 / top +0.497 (no equilibrium; C3D20R alike) on 2.23,
+        2.142 / -2.142 on 2.24; node-to-surface on C3D20 and face-to-face on C3D8 balanced on
+        both.  Rule: a *CONTACT PAIR ccx gets as face-to-face (_ccx_f2f) whose slave or master
+        surface lies on an element type with midside nodes (_QUADRATIC_FACES, by ccx_type)."""
+        if self.ccx_at_least("2.24"):
+            return
+        found: Dict[str, List[str]] = {}            # surface -> its quadratic types
+        for b in blocks:
+            if b.keyword != "CONTACT PAIR" or b.has("TIED") or not self._ccx_f2f(b):
+                continue
+            for rec in merged_data_records(b):
+                for name in [x.strip() for x in rec[:2] if x.strip()]:
+                    types = {ccx_type(self.geom.elements[e][0]) for e in self._surface_elements(name)}
+                    quad = sorted(t for t in types if self._QUADRATIC_FACES.fullmatch(t))
+                    if quad:
+                        found.setdefault(name, quad)
+        hit = [f"{n} ({', '.join(q)})" for n, q in found.items()]
+        if not hit:
+            return
+        self.report.warn(f"Face-to-face (SURFACE TO SURFACE) contact on faces with midside nodes "
+                         f"(surface(s) {', '.join(hit[:4])}{', ...' if len(hit) > 4 else ''}): ccx 2.23 "
+                         f"overruns an array there, the contact forces are wrong and the reactions out "
+                         f"of balance, by an amount that depends on the build (probed: two C3D20 "
+                         f"blocks pressed together: 4.72 at the base for 0.50 at the top). ccx 2.24 "
+                         f"computes it right (--ccx-version 2.24); node-to-surface contact is right on "
+                         f"both.", once=True)
+        self._reduces_223("face-to-face contact on faces with midside nodes (ccx 2.23 overruns its "
+                          "force array)")
 
     @staticmethod
     def _release_ramps(st: "Step") -> bool:
@@ -23319,6 +23544,158 @@ class _Materials:
             self.report.note(f"{text}; the end state is the same here (no plasticity, creep, "
                              f"stateful user material or contact){umat}, the increments in between "
                              f"differ.", once=True)
+
+    def _warn_223_hyperfoam_temperature(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target) reads a *HYPERFOAM row's temperature from its third field (alpha1
+        or mu2), not the field after the 3N coefficients (hyperfoams.f, 28 Sep 2026, ccx 2.24),
+        so a temperature-dependent hyperfoam is interpolated at the wrong rows.  Probed on both
+        versions, N=2, rows at 0 and 100 (mu 0.5 / 5), the cube at 50 pressed to 0.8: 2.23
+        -4.849 (the last row), 2.24 -2.667.  Rule: a *HYPERFOAM of a material a section uses
+        with two or more temperature rows."""
+        if self.ccx_at_least("2.24"):
+            return
+        hit = []
+        for b in blocks:
+            if b.keyword != "HYPERFOAM" or b.has("TEST DATA INPUT"):
+                continue
+            mat = self._card_material.get(id(b))
+            if mat is not None and mat.upper() not in self._used_materials:
+                continue
+            try:
+                n = max(1, int(float(b.param("N") or "1")))
+            except ValueError:
+                continue
+            rows = material_rows(b, 3 * n) or []
+            if len(rows) > 1 and any(len(r) > 3 * n and r[3 * n] for r in rows):
+                hit.append(mat or "?")
+        if not hit:
+            return
+        self.report.warn(f"*HYPERFOAM with temperature rows (material(s) {', '.join(dedup(hit))}): ccx "
+                         f"2.23 reads a row's temperature from its third field, so it interpolates "
+                         f"between the wrong rows (probed: 2.23 -4.85 for -2.67 halfway between two "
+                         f"rows). ccx 2.24 reads it right (--ccx-version 2.24).", once=True)
+        self._reduces_223("temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from "
+                          "the wrong field)")
+
+    def _warn_223_modal_steps(self, deck: "EmittedDeck") -> None:
+        """Two ccx 2.23 (target) defects of modal steps that ccx 2.24 fixes:
+
+        * a *CLOAD on the dependent DOF of an MPC in a *MODAL DYNAMIC or *STEADY STATE
+          DYNAMICS step goes through the wrong MPC: rhsnodef.f took the DOF's rank among the
+          MPCs' sorted dependent DOFs as the MPC's number (id=ilmpc(id) since 7 Apr 2026).
+          Probed on both versions, a bar with two *EQUATIONs whose card order differs from
+          their DOF order and a force in z on the first's dependent DOF: static and 2.24 move
+          the tip in z (0.0033), 2.23's modal step in y.  Rule: such a step's *CLOAD on the
+          first term of an *EQUATION of the written deck that has another MPC (a second
+          equation or a *TIE / *COUPLING / *RIGID BODY / *MPC card: with one MPC the rank is
+          its number); ccx's own MPCs (tied or coupled nodes) are not read;
+        * a *MODAL DYNAMIC step's base motion that starts with a velocity jump: 2.23 halves
+          the response (dynboun.c / dyna.c, Nov 2025).  Probed on both versions, a cantilever's
+          base moved by a ramp from 0: the tip relative to the base -0.0071 on 2.23, -0.0151
+          on 2.24 (direct *DYNAMIC as 2.24, review C3 #5); a SMOOTH STEP start 1-3 %.  Rule: a
+          *BASE MOTION or an amplitude *BOUNDARY with a nonzero value in such a step whose
+          amplitude rises from the step's start with a nonzero slope (TYPE=DISPLACEMENT) or
+          starts nonzero (TYPE=VELOCITY); an acceleration (*BASE MOTION's default) has no
+          velocity jump."""
+        if self.ccx_at_least("2.24"):
+            return
+        modal = [st for st in deck.steps if st.proc is not None and
+                 st.proc.keyword in ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")]
+        if not modal:
+            return
+        eqs = self._emitted_equations(deck)
+        deps = {(terms[0][0], terms[0][1]) for _, terms in eqs}
+        more = len(eqs) > 1 or any(c.keyword in ("TIE", "COUPLING", "RIGID BODY", "MPC") for c in deck.cards)
+        sets = self._mesh_sets.read(deck) if deps and more else None
+        isint = re.compile(r"[-+]?\d+").fullmatch
+        loads: List[int] = []
+        jumps: List[int] = []
+        for st in modal:
+            for c in st.cards:
+                if c.keyword == "CLOAD" and sets is not None and st.number not in loads:
+                    for rec in c.records():
+                        if len(rec) < 2 or not isint(rec[1].strip()):
+                            continue
+                        tok = rec[0].strip()
+                        nodes = [int(tok)] if isint(tok) else (sets.members("NSET", tok) or [])
+                        if any((n, int(rec[1])) in deps for n in nodes):
+                            loads.append(st.number)
+                            break
+                elif st.proc.keyword == "MODAL DYNAMIC" and c.keyword in ("BASE MOTION", "BOUNDARY") \
+                        and c.param("AMPLITUDE") and st.number not in jumps:
+                    if c.keyword == "BOUNDARY" and not any(
+                            len(r) > 3 and r[3].strip() not in ("", "0", "0.", "0.0") for r in c.records()):
+                        continue
+                    typ = c.uparam("TYPE") or ("ACCELERATION" if c.keyword == "BASE MOTION" else
+                                               "DISPLACEMENT")    # (Abaqus' and ccx's defaults)
+                    if typ != "ACCELERATION" and self._amp_jumps(c.uparam("AMPLITUDE"), typ == "VELOCITY"):
+                        jumps.append(st.number)
+        if loads:
+            self.report.warn(f"*CLOAD on an *EQUATION's dependent DOF in modal step(s) "
+                             f"{', '.join(map(str, loads))}: ccx 2.23 applies such a force through "
+                             f"another MPC of the deck (its rank among the dependent DOFs taken for "
+                             f"the MPC's number), so it acts on the wrong DOFs (probed: a force in z "
+                             f"moved the model in y). ccx 2.24 applies it right (--ccx-version 2.24).",
+                             once=True)
+            self._reduces_223("load on an MPC's dependent DOF in a modal step (ccx 2.23 applies it "
+                              "through another MPC)")
+        if jumps:
+            self.report.warn(f"Base motion that starts with a velocity jump in *MODAL DYNAMIC step(s) "
+                             f"{', '.join(map(str, jumps))}: ccx 2.23 gives half the response to it "
+                             f"(probed: a cantilever's base moved by a ramp from rest: the tip relative "
+                             f"to the base 47 % of direct dynamics'). ccx 2.24 computes it right "
+                             f"(--ccx-version 2.24); a smooth start (SMOOTH STEP) is right on both.",
+                             once=True)
+            self._reduces_223("modal base motion with a velocity jump (ccx 2.23 halves the response)")
+
+    def _amp_jumps(self, name: str, velocity: bool) -> bool:
+        """Whether the motion of amplitude ``name`` jumps in velocity at its curve's start: a
+        displacement amplitude with a nonzero initial slope (``velocity``: a nonzero initial
+        value), relative to its range over its points (step time, or the curve's first point)."""
+        curve = self._amp_curves.get(name)
+        if curve is None or not curve.breaks:
+            return False
+        t0, t1 = min(curve.breaks), max(curve.breaks)
+        span = (t1 - t0) or 1.0
+        t0 = 0.0 if not curve.total else t0
+        top = max(abs(curve.value(t)) for t in curve.breaks) or 1.0
+        if velocity:
+            return abs(curve.value(t0)) > 1e-6 * top
+        h = 1e-6 * span
+        return abs(curve.value(t0 + h) - curve.value(t0)) / h * span > 1e-3 * top
+
+    def _warn_223_temperature_op_new(self, deck: "EmittedDeck") -> None:
+        """ccx 2.23 (target): *TEMPERATURE, OP=NEW sets the temperatures back to the initial
+        ones but keeps an earlier card's amplitude on the nodes it does not name (temperatures.f
+        iamt1, reset since 2 Nov 2026, ccx 2.24), so they take initial x amplitude.  Probed on
+        both versions (review C1 #7's deck, converted): a step-1 *TEMPERATURE, AMPLITUDE=A,
+        then an OP=NEW card naming one node: the others at 10 for the initial 20 and U
+        -0.0075 on 2.23, 0 on 2.24.  Rule: a step whose *TEMPERATURE OP=NEW ccx acts on, after
+        a *TEMPERATURE card with AMPLITUDE= whose node or set the OP=NEW step's cards do not
+        name again."""
+        if self.ccx_at_least("2.24"):
+            return
+        amped: Dict[str, int] = {}                   # node / set token -> step it was given in
+        hit: List[int] = []
+        for st in deck.steps:
+            temps = [c for c in st.cards if c.keyword == "TEMPERATURE"]
+            if st.acting("TEMPERATURE") is not None and amped:
+                named = {r[0].strip().upper() for c in temps for r in c.records() if r and r[0].strip()}
+                if any(tok not in named for tok in amped):
+                    hit.append(st.number)
+                amped = {}
+            for c in temps:
+                if c.param("AMPLITUDE"):
+                    amped.update((r[0].strip().upper(), st.number) for r in c.records() if r and r[0].strip())
+        if not hit:
+            return
+        self.report.warn(f"*TEMPERATURE, OP=NEW in step(s) {', '.join(map(str, hit))} after a "
+                         f"*TEMPERATURE with an amplitude: ccx 2.23 keeps that amplitude on the nodes "
+                         f"the OP=NEW step does not name, so they take their initial temperature times "
+                         f"it, not the initial temperature (probed: 10 for 20). ccx 2.24 resets it "
+                         f"(--ccx-version 2.24); naming those nodes with their initial temperatures "
+                         f"in the step cures it on both.", once=True)
+        self._reduces_223("*TEMPERATURE, OP=NEW keeping an earlier amplitude (ccx 2.23)")
 
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
         """Abaqus/Standard's transient *COUPLED TEMPERATURE-DISPLACEMENT neglects inertia
@@ -24062,6 +24439,11 @@ class _Materials:
         global ones), so leaving the orientation out is exact.  A material that depends on the
         axes otherwise keeps it: reduced physics."""
         m = (mat or "").strip().upper()
+        if ori and ori.strip().upper() in self._ori_gone:   # (a USER system: handle_orientation)
+            if self._mat_symmetry.get(m, "aniso") is not None:
+                self._reduces(f"*ORIENTATION {ori.strip().upper()} left out (its sections in global "
+                              f"axes)")
+            return None
         if not ori or m not in self._frame_bound_mats:
             return ori
         if self._mat_symmetry.get(m, "aniso") is None:
@@ -25077,16 +25459,21 @@ class _Axes:
 
     def _register_orientation(self, b: Block) -> None:
         name = b.uparam("NAME")
-        system = (b.param("SYSTEM") or "RECTANGULAR").upper()
+        system = orientation_system(b)
         a, bvec = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
         pts = self._orientation_points(b)     # a distribution-based *ORIENTATION has a
         if pts is not None:                   # name on its data line, not coordinates
             a, bvec = (pts[0], pts[1], pts[2]), (pts[3], pts[4], pts[5])
-        self.orientations[name] = (a, bvec, system)
+        # (a Z RECTANGULAR system's points are the rectangular ones: _orientation_points)
+        self.orientations[name] = (a, bvec, "RECTANGULAR" if system in RECT_SYSTEMS else system)
         # the global axes above are a placeholder where the points cannot be formed, the axes
         # come from each element's nodes (OFFSET TO NODES) or the system is not one of these
-        definition = (b.param("DEFINITION") or "COORDINATES").strip().upper()
-        if pts is not None and not definition.startswith("OFFSET") and system.startswith(("RECT", "CYL", "SPH")):
+        definition = orientation_definition(b)
+        if system == "USER":
+            self._ori_gone[name] = (f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM=USER: its axes come "
+                                    f"from an Abaqus ORIENT subroutine, which ccx cannot call; commented "
+                                    f"out, and the sections that name it use the global axes.")
+        if pts is not None and definition != "OFFSET TO NODES" and system != "USER":
             self._orient_axes.add(name)
         else:
             self._orient_axes.discard(name)
@@ -25116,21 +25503,9 @@ class _Axes:
     _OFFSET_READERS = ("SOLID SECTION", "SHELL SECTION", "SHELL GENERAL SECTION", "MEMBRANE SECTION",
                        "COHESIVE SECTION", "GASKET SECTION")
 
-    def _plan_offset_orientations(self, blocks: List[Block]) -> None:
-        """*ORIENTATION, DEFINITION=OFFSET TO NODES as the per-element *DISTRIBUTION orientation it
-        is (Abaqus 2017 "Orientations": points a, b and c, by default local node 1, are local
-        nodes of each element that uses it, in its connectivity order): one line per element of
-        the sections that name it, a - c and b - c for a rectangular system (a distribution
-        line's origin is the global one), a and b for a cylindrical one (points on its axis),
-        in the original configuration; the card names the distribution instead.  ccx 2.23 takes
-        per-element axes only through a distribution, which _plan_distributions then plans
-        like a deck's own.  Left as it is (_orientation_out) for a spherical or Z RECTANGULAR
-        system, where no section names it, or where another card does (Abaqus allows none of
-        connectors, springs, couplings and contact pairs)."""
-        offs = [b for b in blocks if b.keyword == "ORIENTATION" and
-                b.uparam("DEFINITION").startswith("OFFSET")]
-        if not offs:
-            return
+    def _orientation_users(self, blocks: List[Block]) -> Tuple[Dict[str, List[int]], set]:
+        """(orientation -> the elements of the sections and composite layers that name it, the
+        orientations another card names: a connector, a coupling, a contact pair, ...)."""
         elems: Dict[str, List[int]] = {}
         other: set = set()
         for b in blocks:
@@ -25144,15 +25519,267 @@ class _Axes:
                     elems.setdefault(name, []).extend(self._existing(b.param("ELSET") or ""))
                 elif b.keyword not in ("ORIENTATION", "INTEGRATED OUTPUT SECTION"):
                     other.add(name)
+        return elems, other
+
+    def _plan_point_orientations(self, blocks: List[Block]) -> None:
+        """An *ORIENTATION ccx's own card cannot carry, named by solid sections, as the
+        per-element *DISTRIBUTION orientation it is (as _plan_offset_orientations writes OFFSET
+        TO NODES): a SPHERICAL system (ccx has none; a rectangular card of its points is
+        degenerate, its a the centre, and ccx exits 255), a CYLINDRICAL one with an additional
+        rotation (ccx turns rectangular systems only), an additional rotation whose angle a
+        *DISTRIBUTION gives (ccx reads a number there).  Each element of the sections that
+        name it gets the system's axes at its centre (orientation_frame, the rotation applied),
+        as Abaqus takes them at each material point; an element where they are not defined (on
+        the axis or at the centre) takes the axes at its first node off it, warned and
+        flagged; where the system turns the directions by more than 5 degrees across an element
+        (Abaqus takes them at each integration point), warned and flagged, as for shells
+        (_shell_axes_rows).  Where another card names it too (a shell or membrane section, a
+        composite layer, a connector, spring or coupling), the plain solid sections get a copy
+        of their own, {name}_SOLID, and the deck's card stays for the others
+        (handle_orientation writes it or says why not).  Left to handle_orientation where no
+        plain solid section names it, or (a system, not an angle distribution) where none of
+        those sections' materials depends on its axes (_direction_free: lossless as it is
+        written there)."""
+        elems, other = self._orientation_users(blocks)
+        plain: Dict[str, List[Block]] = {}      # orientation -> the solid sections that take a copy
+        rest: set = set()                       # ... named by another section or a layer
+        for s in blocks:
+            if s.keyword not in self._OFFSET_READERS:
+                continue
+            names = {s.uparam("ORIENTATION")} - {""}
+            if s.keyword == "SOLID SECTION":
+                own = self._solid_section_orientation(s)
+                if own:
+                    plain.setdefault(own, []).append(s)
+                    continue
+            rest |= names | ({f.strip().upper() for _t, _m, f in self._section_layers(s) if f}
+                             if s.has("COMPOSITE") else set())
+        self._ply_named = {n for n in rest if any(
+            s.keyword == "SOLID SECTION" and s.has("COMPOSITE") and
+            n in {f.strip().upper() for _t, _m, f in self._section_layers(s) if f} for s in blocks)}
+        taken = {k for k in self._dist_cards} | {b.uparam("NAME") for b in blocks if b.param("NAME")} | \
+            {n.upper() for n in list(self.geom.elsets) + list(self.geom.nsets)}
+        added: List[Tuple[Block, Block]] = []      # (the deck's card, the copy for its solid sections)
+        for b in list(blocks):
+            if b.keyword != "ORIENTATION" or orientation_definition(b) == "OFFSET TO NODES" or \
+                    self._orientation_distribution(b) is not None:
+                continue
+            name, system = b.uparam("NAME"), orientation_system(b)
+            recs = merged_data_records(b)
+            rot = [x for x in (recs[1] if len(recs) > 1 else []) if x != ""] if len(recs) > 1 else []
+            if rot and len(recs[1]) > 0 and recs[1][0] == "":
+                rot = ["1"] + rot
+            ang_dist = None
+            if len(rot) > 1:
+                try:
+                    pf(rot[1])
+                except ValueError:
+                    ang_dist = rot[1].strip().upper()
+            turned = bool(rot) and ang_dist is None and self._orient_rotation.get(name) and \
+                self._orient_rotation[name][1] != 0.0
+            if not (system == "SPHERICAL" or system == "CYLINDRICAL" and turned or ang_dist):
+                continue
+            if name not in plain or name not in self.orientations or self._orientation_points(b) is None:
+                if ang_dist:
+                    self._ang_dist_why[name] = ("no solid section names it" if name not in plain
+                                                else "its points give no axes")
+                continue
+            # the plain solid sections that name it get it as a copy of their own where another
+            # card names it too (a shell or membrane section, whose own route turns it into axes
+            # cards; a composite layer; a connector, spring or coupling): the deck's card stays
+            # for them, and handle_orientation writes it or says why not
+            shared = name in other or name in rest
+            if ang_dist and shared:
+                self._ang_dist_why[name] = ("a card other than a section names it too" if name in other
+                                            else "a section other than a plain *SOLID SECTION names it too")
+            if not ang_dist:
+                if not self._mat_symmetry:
+                    self._plan_material_symmetry(blocks)
+                if all(self._direction_free(s) for s in plain[name]):
+                    continue        # (it loses nothing as handle_orientation writes it: _plan_shell_axes)
+            angles = None
+            if ang_dist:
+                got = self._value_records(ang_dist, 1)
+                if got is None:
+                    self._ang_dist_why[name] = f"*DISTRIBUTION {ang_dist} is not an element distribution of angles"
+                    continue
+                angles = got
+            try:
+                axis = pint(rot[0]) if rot else 1
+            except ValueError:
+                axis = 1
+            a, bb, sysname = self.orientations[name]
+            lines, axis_off, centre_off, spread = [], [], [], 0.0
+            members = dedup(e for s in plain[name] for e in self._existing(s.param("ELSET") or ""))
+            for e in members:
+                conn = [n for n in self.geom.elements[e][1] if n in self.geom.nodes]
+                if not conn:
+                    continue
+                pts = [self.geom.nodes[n] for n in conn]
+                centre = tuple(sum(p[i] for p in pts) / len(pts) for i in range(3))
+                if angles is not None:
+                    tok = angles[1].get(e, angles[0])
+                    deg = pf(tok[0]) if tok else 0.0
+                else:
+                    deg = self._orient_rotation[name][1] if self._orient_rotation.get(name) else 0.0
+                turn = (axis, deg) if rot else None
+                frames = [orientation_frame(a, bb, sysname, q, turn)[0] for q in [centre] + pts]
+                ok = [all(abs(vnorm(v) - 1.0) < 1e-6 for v in f) for f in frames]
+                if not any(ok):
+                    continue
+                frame = frames[0]
+                if not ok[0]:
+                    # on the system's axis one direction is still defined there (spherical: 1,
+                    # along the polar axis; cylindrical: 3): kept, the next one the global axis
+                    # least aligned with it, projected (around the axis Abaqus' integration points
+                    # see every azimuth: any choice is one of them; against an element of 8
+                    # integration-point sub-elements: 0.21 this way, 0.36 / 0.43 diagonal, 1.09 at
+                    # the first node, PR #51 review).  At a sphere's centre none is: the first
+                    # node's axes, warned that no single set represents the element
+                    bare = orientation_frame(a, bb, sysname, centre, None)[0]
+                    keep = [j for j in range(3) if abs(vnorm(bare[j]) - 1.0) < 1e-6]
+                    if len(keep) == 1:
+                        i = keep[0]
+                        j, m = (i + 1) % 3, (i + 2) % 3
+                        g = min(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                                key=lambda x: abs(vdot(x, bare[i])))
+                        f3: List[Vec] = [bare[i]] * 3
+                        f3[j] = vunit(vsub(g, vscale(bare[i], vdot(g, bare[i]))))
+                        f3[m] = vcross(f3[i], f3[j])
+                        frame = orientation_frame(f3[0], f3[1], "RECTANGULAR", centre, turn)[0]
+                        axis_off.append(e)
+                    else:
+                        frame = frames[ok.index(True)]
+                        centre_off.append(e)
+                for f, good in zip(frames[1:], ok[1:]):
+                    if good:
+                        spread = max(spread, *(math.degrees(math.acos(min(1.0, abs(vdot(f[j], frame[j])))))
+                                               for j in (0, 1)))
+                lines.append(f"{e}, " + ", ".join(short_real(x, 12) for x in (*frame[0], *frame[1])))
+            if not lines:
+                continue                            # (handle_orientation: the deck's card, or why not)
+            if axis_off:
+                self.report.warn(f"*ORIENTATION {name}: the centre of {len(axis_off)} element(s) "
+                                 f"(element {axis_off[0]}) lies on its system's axis, where only the "
+                                 f"axis direction is defined: kept, the others along the global axis "
+                                 f"least aligned with it (Abaqus' integration points see them turn "
+                                 f"round the axis) — refine the mesh there or verify.", once=True)
+                self._reduces(f"*ORIENTATION {name}: directions around its axis chosen for the "
+                              f"elements centred on it")
+            if centre_off:
+                self.report.warn(f"*ORIENTATION {name}: {len(centre_off)} element(s) (element "
+                                 f"{centre_off[0]}) surround its system's centre, where its axes turn "
+                                 f"all the way round: no single set of axes represents such an element "
+                                 f"(it takes those at its first node) — refine the mesh there.",
+                                 once=True)
+                self._reduces(f"*ORIENTATION {name}: axes at a node of the elements around its centre")
+            if spread > 5.0 + 1e-6:
+                self.report.warn(f"*ORIENTATION {name}: its system turns the material directions by up "
+                                 f"to {spread:.0f} degrees across an element; the converter gives each "
+                                 f"element the axes at its centre, Abaqus takes them at each integration "
+                                 f"point — refine the mesh there or verify.", once=True)
+                self._reduces(f"*ORIENTATION {name}: material directions at element centres, up to "
+                              f"{spread:.0f} degrees apart within an element")
+            base = "_".join(name.strip('"').split()) or "ORI"
+            dist = self._fresh_name(f"{base}_AXES", taken)
+            taken.add(dist)
+            self._dist_cards[dist] = Block("DISTRIBUTION", OrderedDict(
+                [("NAME", dist), ("LOCATION", "ELEMENT")]), lines)
+            if ang_dist:
+                self._angle_dists.add(ang_dist)
+                table = (self._dist_cards[ang_dist].param("TABLE") or "").strip().upper()
+                if table:
+                    self._dist_tables.add(table)
+            if shared:
+                own = self._fresh_name(f"{base}_SOLID", taken)
+                taken.add(own)
+                copy = Block("ORIENTATION", OrderedDict([("NAME", own)]), [dist]).placed(b)
+                for sec in plain[name]:
+                    self._point_solid_section(sec, name, own)
+                added.append((b, copy))
+                self._register_orientation(copy)
+            else:
+                own = name
+                b.params.pop("SYSTEM", None)
+                b.params.pop("DEFINITION", None)         # (its nodes are in the distribution)
+                b.params.pop("LOCAL DIRECTIONS", None)   # (its lines went with the rest)
+                b.data = [dist]
+                self._register_orientation(b)
+                for sec in plain[name]:
+                    self._point_solid_section(sec, name, name)
+            # the per-element axes carry the turn; its axis stays, about which a composite's
+            # layer angles turn (_solid_ply_axes: Abaqus 2017 "Orientations", composite solids)
+            # and along which STACK DIRECTION=ORIENTATION stacks (_stack_axis, from the system)
+            self._orient_rotation[own] = (axis if rot else 1, 0.0)
+            self._point_axes[own] = (a, bb, sysname, (axis if rot else 1, 0.0))
+            what = ("a spherical system" if system == "SPHERICAL" else
+                    "a cylindrical system with an additional rotation" if not ang_dist else
+                    "an additional rotation by a *DISTRIBUTION of angles")
+            whom = f" for its plain solid sections (as {own})" if shared else ""
+            self.report.note(f"*ORIENTATION {name}, {what} -> a *DISTRIBUTION orientation{whom} with "
+                             f"one set of axes per element, at its centre (ccx's own card cannot carry "
+                             f"it; ccx takes per-element axes through a distribution).", once=True)
+        for b, copy in added:
+            at = next(i for i, x in enumerate(blocks) if x is b)
+            blocks.insert(at + 1, copy)
+
+    def _solid_section_orientation(self, s: Block) -> str:
+        """The one orientation *SOLID SECTION ``s`` gives its elements, where a per-element
+        copy of it (_plan_point_orientations) can stand in for it: its ORIENTATION= for a plain
+        section; for a composite one, its ORIENTATION= with layers that give an angle, nothing
+        or that same orientation, or, without ORIENTATION=, the orientation every layer names
+        (_point_solid_section writes it as the section's).  "" otherwise."""
+        sec = s.uparam("ORIENTATION")
+        if not s.has("COMPOSITE"):
+            return sec
+        fields = [(f or "").strip().upper() for _t, _m, f in self._section_layers(s)]
+        names = {f for f in fields if f and _ply_angle(f) is None}
+        if sec:
+            return sec if names <= {sec} else ""
+        return names.pop() if len(names) == 1 and fields and all(f in names for f in fields) else ""
+
+    def _point_solid_section(self, s: Block, name: str, to: str) -> None:
+        """*SOLID SECTION ``s``, whose elements take orientation ``name`` (_solid_section_
+        orientation), pointed at ``to``: ORIENTATION=``to``, and a composite layer that names
+        ``name`` blank (a layer with no angle takes the section's axes, which are ``name``'s:
+        the ply split, _solid_ply_axes, turns them per element by the other layers' angles)."""
+        if s.uparam("ORIENTATION") != to:      # (else as the deck spells it)
+            s.params["ORIENTATION"] = to
+        if not s.has("COMPOSITE"):
+            return
+        data = []
+        for ln in s.data:
+            f = ln.split(",")
+            if len(f) > 3 and f[3].strip().upper() == name:
+                f[3] = " "
+                ln = ",".join(f)
+            data.append(ln)
+        s.data = data
+
+    def _plan_offset_orientations(self, blocks: List[Block]) -> None:
+        """*ORIENTATION, DEFINITION=OFFSET TO NODES as the per-element *DISTRIBUTION orientation it
+        is (Abaqus 2017 "Orientations": points a, b and c, by default local node 1, are local
+        nodes of each element that uses it, in its connectivity order): one line per element of
+        the sections that name it, a - c and b - c for a rectangular system (a distribution
+        line's origin is the global one), a and b for a cylindrical one (points on its axis),
+        in the original configuration; the card names the distribution instead.  ccx 2.23 takes
+        per-element axes only through a distribution, which _plan_distributions then plans
+        like a deck's own.  Left as it is (_orientation_out) for a spherical or Z RECTANGULAR
+        system, where no section names it, or where another card does (Abaqus allows none of
+        connectors, springs, couplings and contact pairs)."""
+        offs = [b for b in blocks if b.keyword == "ORIENTATION" and
+                orientation_definition(b) == "OFFSET TO NODES"]
+        if not offs:
+            return
+        elems, other = self._orientation_users(blocks)
         taken = {k for k in self._dist_cards} | {b.uparam("NAME") for b in blocks if b.param("NAME")} | \
             {n.upper() for n in list(self.geom.elsets) + list(self.geom.nsets)}
         P = self.geom.nodes
         for b in offs:
             name = b.uparam("NAME")
             members = dedup(elems.get(name, []))
-            system = b.uparam("SYSTEM")
-            why = ("ccx has no spherical or Z RECTANGULAR system" if system not in (
-                       "", "R", "RE", "REC", "RECT", "RECTANGULAR", "C", "CY", "CYL", "CYLINDRICAL") else
+            system = orientation_system(b)
+            why = (f"ccx has no {system.lower()} system" if system in ("SPHERICAL", "USER") else
                    "a card other than a section names it (Abaqus allows it on none of connectors, springs, "
                    "couplings and contact pairs)" if name in other else
                    "no section names it" if not members else None)
@@ -25166,7 +25793,7 @@ class _Axes:
             if why:
                 self._offset_why[name] = why
                 continue
-            rect = not system.startswith("C")
+            rect = system in RECT_SYSTEMS
             lines, bad = [], []
             for e in members:
                 conn = self.geom.elements[e][1]
@@ -25179,6 +25806,8 @@ class _Axes:
                 if not (vnorm(vcross(va, vb)) if rect else vnorm(vsub(va, vb))):
                     bad.append(e)
                     continue
+                if system == "Z RECTANGULAR":
+                    va, vb = z_rect_points(va, vb)
                 lines.append(f"{e}, " + ", ".join(short_real(x, 12) for x in (*va, *vb)))
             if not lines:
                 self._offset_why[name] = (f"local nodes {a}, {bb}, {c} give no axes on any element of "
@@ -25197,6 +25826,8 @@ class _Axes:
             self._dist_cards[dist] = Block("DISTRIBUTION", OrderedDict(
                 [("NAME", dist), ("LOCATION", "ELEMENT")]), lines)
             b.params.pop("DEFINITION", None)
+            if system == "Z RECTANGULAR":          # (its lines are converted: _plan_distributions
+                b.params["SYSTEM"] = "RECTANGULAR"  # must not convert them again)
             b.data = [dist] + [", ".join(r) for r in recs[1:]]
             self._register_orientation(b)
             self.report.note("*ORIENTATION, DEFINITION=OFFSET TO NODES -> a *DISTRIBUTION "
@@ -25268,8 +25899,8 @@ class _Axes:
         rots: List[Tuple[int, float]] = []
         if name:
             b = oris.get(name)
-            if b is None or not (b.param("SYSTEM") or "RECTANGULAR").strip().upper().startswith("RECT") \
-                    or b.uparam("DEFINITION").startswith("OFFSET"):
+            if b is None or orientation_system(b) not in RECT_SYSTEMS or \
+                    orientation_definition(b) == "OFFSET TO NODES":
                 return None
             pts = self._orientation_points(b)           # None for a distribution's name
             if pts is None:
@@ -25308,11 +25939,11 @@ class _Axes:
         equal: no b given, say)."""
         recs = merged_data_records(b)
         rec = recs[0] if recs else []
-        definition = (b.param("DEFINITION") or "COORDINATES").strip().upper()
-        system = (b.param("SYSTEM") or "RECTANGULAR").strip().upper()
-        rect = system.startswith("RECT")
+        definition = orientation_definition(b)
+        system = orientation_system(b)
+        rect = system in RECT_SYSTEMS
         try:
-            if definition.startswith("NODES"):
+            if definition == "NODES":
                 ids = [pint(x) if x else 0 for x in (rec + ["", "", ""])[:3]]
                 if any(i not in self.geom.nodes for i in ids[:2]) or \
                         (ids[2] and ids[2] not in self.geom.nodes):
@@ -25327,14 +25958,37 @@ class _Axes:
                 if rect:
                     no_axes = not vnorm(vcross(vsub(a, c), vsub(bb, c)))
                 else:
-                    no_axes = system.startswith(("CYL", "SPH")) and a == bb
+                    no_axes = system in ("CYLINDRICAL", "SPHERICAL") and a == bb
                 if no_axes:
                     return None
         except (ValueError, KeyError):
             return None
         if rect and any(c):
             a, bb = vsub(a, c), vsub(bb, c)
+        if system == "Z RECTANGULAR":           # (the rectangular points of the same axes)
+            got = z_rect_points(a, bb)
+            if got is None:
+                return None
+            a, bb = got
         return [*a, *bb]
+
+    def _rect_reading_degenerate(self, b: Block) -> bool:
+        """Whether *ORIENTATION ``b``'s points, read as a rectangular system's (a on local x, b
+        in the x-y plane, both from the origin c), give no axes: a - c, or (a - c) x (b - c),
+        zero, or points that do not read."""
+        pts = self._orientation_points(b)
+        if pts is None:
+            return True
+        a, bb = tuple(pts[0:3]), tuple(pts[3:6])
+        recs = merged_data_records(b)
+        if orientation_definition(b) == "COORDINATES" and recs and len(recs[0]) > 6:
+            try:
+                c = tuple((pf(x) if x else 0.0) for x in (recs[0] + ["", "", ""])[6:9])
+            except ValueError:
+                return True
+            a, bb = vsub(a, c), vsub(bb, c)
+        scale = max(vnorm(a), vnorm(bb), 1e-300)
+        return vnorm(a) <= 1e-12 * scale or vnorm(vcross(a, bb)) <= 1e-12 * scale * scale
 
     def _orientation_out(self, b: Block, why: str) -> List[str]:
         """*ORIENTATION ``b`` that ccx cannot take, ``why``: the global axes where only sections
@@ -25345,7 +25999,7 @@ class _Axes:
         name = b.uparam("NAME")
         if name in self._lossless_ori and name in self._free_readers:
             self.report.note(f"{why} It is written as the global axes instead: "
-                             f"{self._lossless_why(name, 'at each element')}. ccx reports their "
+                             f"{self._lossless_why(name, 'at their centres')}. ccx reports their "
                              f"stresses and strains in global axes, Abaqus in the orientation's.",
                              once=True)
             return [emit_keyword("ORIENTATION", OrderedDict([("NAME", b.param("NAME"))])),
@@ -25358,8 +26012,10 @@ class _Axes:
     def handle_orientation(self, b: Block) -> List[str]:
         if b.uparam("NAME") in self._axes_unused:
             return []                           # (_settle_instance_axes)
-        definition = (b.param("DEFINITION") or "COORDINATES").strip().upper()
-        if definition.startswith("OFFSET"):
+        if b.uparam("NAME") in self._ori_gone:  # (a USER system: the sections leave it out, _dp_axes)
+            return self._commented(b, self._ori_gone[b.uparam("NAME")], reduces=False)
+        definition = orientation_definition(b)
+        if definition == "OFFSET TO NODES":
             why = self._offset_why.get(b.uparam("NAME"), "it is not written")
             return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, DEFINITION=OFFSET "
                                             f"TO NODES: ccx takes axes from each element's local nodes "
@@ -25368,28 +26024,48 @@ class _Axes:
         if self._orientation_distribution(b) is not None:
             return self._distribution_orientation(b)
         name = b.uparam("NAME")
-        params = self._orientation_params(b, name in self._lossless_ori)
+        # composite solid layers that name it keep it (the ply solids: _plan_ply_split), so it
+        # is read even where the sections count as having axes of their own (_lossless_ori)
+        lossless = name in self._lossless_ori and name not in self._ply_named
+        if orientation_system(b) == "SPHERICAL" and not (lossless and name in self._free_readers):
+            # ccx has no spherical system and would read the card as a rectangular one: never
+            # where no card ccx reads names it, nor where its points give no rectangular axes
+            # (the centre at the origin of a rectangular reading: ccx exits 255, probed)
+            if lossless:
+                return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM="
+                                                f"SPHERICAL: no card ccx reads names it ("
+                                                f"{self._lossless_why(name, 'at their centres')}).")
+            if self._rect_reading_degenerate(b):
+                why = (f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM=SPHERICAL: ccx has no spherical "
+                       f"system, and read as a rectangular one its points give no axes (ccx exits 255 "
+                       f"without a message, probed).")
+                if name in self._ply_named:
+                    return self._commented(b, f"{why} The composite solid layers that name {name} "
+                                              f"stop ccx (nonexistent orientation).",
+                                           reduces=f"*ORIENTATION {name} (no axes ccx can take)")
+                return self._orientation_out(b, why)
+        params = self._orientation_params(b, lossless)
         out = [emit_keyword("ORIENTATION", params)]
-        if b.uparam("SYSTEM").startswith("SPHER") and \
+        if orientation_system(b) == "SPHERICAL" and \
                 name in self._lossless_ori and name in self._free_readers:
             # sections without direction dependence read it: any valid axes are as good, and
             # ccx prints their element stresses in the axes it reads (NaN on zero axes, probed)
             pts = self._orientation_points(b)
-            if definition.startswith("NODES") and pts is not None and name in self.orientations:
+            if definition == "NODES" and pts is not None and name in self.orientations:
                 self.orientations[name] = (tuple(pts[0:3]), tuple(pts[3:6]), self.orientations[name][2])
             return out + ["1., 0., 0., 0., 1., 0."]
         recs = merged_data_records(b)
         if recs:
             # by position: Abaqus reads a blank coordinate as 0, and the missing last ones of a, b
             pts = self._orientation_points(b)
-            if pts is None and not definition.startswith("NODES"):
+            if pts is None and definition != "NODES":
                 return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}: its points "
                                                 f"give no axes (a, or a x b, zero, or do not read), "
                                                 f"which ccx 2.23 exits on without a message (probed).")
             v = [x or "0." for x in recs[0]]
             if pts is not None:
                 v += ["0."] * (6 - len(v))
-            if definition.startswith("NODES"):
+            if definition == "NODES":
                 if pts is None:
                     return self._orientation_out(b, "*ORIENTATION, DEFINITION=NODES: the node "
                                                     "numbers could not be resolved to coordinates; "
@@ -25400,8 +26076,14 @@ class _Axes:
                 if name in self.orientations:      # nodes may follow the card in the deck
                     self.orientations[name] = (tuple(pts[0:3]), tuple(pts[3:6]),
                                                self.orientations[name][2])
+            elif orientation_system(b) == "Z RECTANGULAR" and pts is not None:
+                v = [_fmt_component(x) for x in pts]
+                self.report.note("*ORIENTATION, SYSTEM=Z RECTANGULAR (a on local z, b in the x-z "
+                                 "plane) -> RECTANGULAR with the points of the same axes (ccx reads "
+                                 "every system but CYLINDRICAL as rectangular, a on local x).",
+                                 once=True)
             elif len(v) > 6:
-                rect = (b.param("SYSTEM") or "RECTANGULAR").strip().upper().startswith("RECT")
+                rect = orientation_system(b) in RECT_SYSTEMS
                 try:            # (only a rectangular system measures a, b from c: _orientation_points)
                     has_origin = rect and any(fields_at(recs[0], 9)[6:9])
                 except ValueError:
@@ -25421,13 +26103,20 @@ class _Axes:
                 v = ["1"] + v                          # blank one as none, stops on a bare angle)
             try:
                 zero = len(v) < 2 or pf(v[1]) == 0.0
-            except ValueError:
-                zero = False
+            except ValueError:                  # an angle a *DISTRIBUTION gives
+                why = self._ang_dist_why.get(name, "the orientation names a distribution of points too")
+                self.report.warn(f"*ORIENTATION {b.param('NAME') or ''}: its additional rotation's "
+                                 f"angle is the *DISTRIBUTION {v[1]}, which ccx cannot read ({why}); "
+                                 f"the rotation is left out.", once=True)
+                self._reduces(f"*ORIENTATION {name}: additional rotation by a distribution left out")
+                v = []
             if v:
                 system = (params.get("SYSTEM") or "RECTANGULAR").upper()
                 if system.startswith("RECT"):
                     out.append(", ".join(v))
-                    self.report.note("*ORIENTATION additional-rotation line kept (needs ccx >= ~2.15).", once=True)
+                    if not zero:
+                        self.report.note("*ORIENTATION additional rotation kept (ccx turns the local "
+                                         "axes about the same local direction).", once=True)
                 elif zero:
                     self.report.note(f"*ORIENTATION SYSTEM={system}: the additional-rotation line "
                                      f"has a zero angle (it turns nothing) and was dropped (ccx "
@@ -25452,7 +26141,15 @@ class _Axes:
         for k, v in b.params.items():
             if k == "DEFINITION":
                 continue
-            if k == "SYSTEM" and v and v.upper().startswith("SPHER"):
+            if k == "LOCAL DIRECTIONS":
+                self.report.note(f"*ORIENTATION {b.param('NAME') or ''}, LOCAL DIRECTIONS: its "
+                                 f"local direction lines dropped (ccx has no anisotropic material "
+                                 f"with preferred directions to read them).", once=True)
+                continue
+            if k == "SYSTEM" and orientation_system(b) == "Z RECTANGULAR":
+                params["SYSTEM"] = "RECTANGULAR"        # (its points: handle_orientation)
+                continue
+            if k == "SYSTEM" and orientation_system(b) == "SPHERICAL":
                 name = b.uparam("NAME")
                 if not lossless:
                     self.report.warn("*ORIENTATION SYSTEM=SPHERICAL is unsupported by ccx; emitted as "
@@ -25496,6 +26193,11 @@ class _Axes:
         names it (see _plan_distributions), so the card itself emits nothing.  ccx has no
         other kind of distribution."""
         name = b.uparam("NAME")
+        if name in self._angle_dists:
+            self.report.note(f"*DISTRIBUTION {name} of orientation angles: taken into the "
+                             f"per-element axes of the orientation that names it (no card of its "
+                             f"own in ccx).", once=True)
+            return []
         if name in self._value_dists:
             self.report.note("*DISTRIBUTION of shell thicknesses, offsets, layer values or material "
                              "properties: taken into one section (and material copy) per distinct "
@@ -25581,12 +26283,11 @@ class _Axes:
                 return None
             toks = tuple(x if len(x) <= 20 and any(c in x for c in ".eE") else short_real(pf(x), 12)
                          for x in vals)
-            if label == "":
+            targets = self._dist_targets(label)
+            if targets is None:
                 default = toks
-            elif re.fullmatch(r"[-+]?\d+", label):
-                vec[int(label)] = toks
             else:
-                for e in self._existing(label):
+                for e in targets:
                     vec[e] = toks
             label, vals = None, []
         if default is None and not vec:
@@ -25808,13 +26509,13 @@ class _Axes:
     def _orientation_distribution(self, b: Block) -> Optional[str]:
         """The distribution an *ORIENTATION names on its data line in place of the point
         coordinates (Abaqus per-element orientations), or None."""
-        if not (b.param("DEFINITION") or "COORDINATES").strip().upper().startswith("COORD"):
+        if orientation_definition(b) != "COORDINATES":
             return None
         recs = merged_data_records(b)
         tok = recs[0][0] if recs and recs[0] else ""
         if not tok:
             return None
-        if tok.upper() in self._dists:            # even a name such as INF or NAN
+        if tok.upper() in self._dist_cards:       # even a name such as INF or NAN
             return tok.upper()
         try:
             pf(tok)
@@ -25913,12 +26614,17 @@ class _Axes:
             dist = self._dists[ref]
             if not (dist.param("LOCATION") or "ELEMENT").strip().upper().startswith("ELEM"):
                 continue                           # node labels: handle_orientation reports it
-            rect = not (b.param("SYSTEM") or "RECTANGULAR").strip().upper().startswith("CYL")
+            rect = orientation_system(b) != "CYLINDRICAL"
+            zrect = orientation_system(b) == "Z RECTANGULAR"
             rot = self._orient_rotation.get(name)
             dropped = bool(rot and rot[1] and not rect)
             if rot and (not rect or rot[0] not in (1, 2, 3)):
                 rot = None
-            default, vec = self._distribution_lines(dist, ref, rect, rot)
+            default, vec = self._distribution_lines(dist, ref, rect, rot, zrect)
+            if zrect:
+                self.report.note(f"*ORIENTATION {name}, SYSTEM=Z RECTANGULAR by *DISTRIBUTION {ref}: "
+                                 f"each line's points written as the rectangular ones of the same "
+                                 f"axes (ccx reads a distribution's a on local x).", once=True)
             # ccx hands a distribution to the first *ORIENTATION that names it, and reads a
             # name that looks like a number as coordinates: give those a copy of their own
             if ref in given or ref in plain or _fortran_real_like(ref):
@@ -25956,6 +26662,14 @@ class _Axes:
                                  f"distribution's first (default) axes — verify.", once=True)
                 self._reduces(f"*{kw}, ORIENTATION={ori}: per-element distribution axes replaced")
 
+    def _dist_targets(self, label: str) -> Optional[List[int]]:
+        """The elements a *DISTRIBUTION data line's label stands for (Abaqus 2017 Keywords
+        *DISTRIBUTION): None for the default line (a blank label), the element of a number, the
+        defined members of an element set otherwise."""
+        if label == "":
+            return None
+        return [int(label)] if _INT_TOKEN(label) else self._existing(label)
+
     def _existing(self, elset: str) -> List[int]:
         return [e for e in self.geom.elset(elset) if e in self.geom.elements]
 
@@ -25967,10 +26681,11 @@ class _Axes:
         return bool(types) and all(t.startswith("SC") for t in types)
 
     def _distribution_lines(self, dist: Block, ref: str, rect: bool,
-                            rot: Optional[Tuple[int, float]]):
+                            rot: Optional[Tuple[int, float]], zrect: bool = False):
         """``(default, {element: axes})`` of an orientation distribution, each axes entry the
-        six ccx tokens of a, b (see _distribution_axes); a later line wins, as in ccx, and an
-        element-set label covers every member."""
+        six ccx tokens of a, b (see _distribution_axes; ``zrect``: of a Z RECTANGULAR system,
+        converted on every line); a later line wins, as in ccx, and an element-set label
+        covers every member."""
         default = None
         vec: "OrderedDict[int, Tuple[str, ...]]" = OrderedDict()
         bad = undefined = 0
@@ -25992,27 +26707,28 @@ class _Axes:
                 bad += 1
                 continue
             # ccx reads each value as (f20.0): a longer token would be cut off
-            if (rect and ((len(vals) >= 9 and any(vals[6:9])) or (rot and rot[1]))) or \
+            if (rect and ((len(vals) >= 9 and any(vals[6:9])) or (rot and rot[1]))) or zrect or \
                     any(len(t) > 20 for t in toks[:6]):
-                a, bv = _distribution_axes(vals, rect, rot)
+                got = _distribution_axes(vals, rect, rot, zrect)
+                if got is None:
+                    bad += 1
+                    continue
+                a, bv = got
                 axes = tuple(_fmt_component(x) for x in (*a, *bv))
             else:
                 axes = tuple(toks[:6])
-            if label == "":
+            members = self._dist_targets(label)
+            if members is None:
                 default = axes
-            elif re.fullmatch(r"[-+]?\d+", label):
-                if int(label) in self.geom.elements:
-                    vec[int(label)] = axes
-                else:
-                    undefined += 1
             else:
-                members = self._existing(label)
+                members = [e for e in members if e in self.geom.elements]
                 undefined += 0 if members else 1
                 for e in members:
                     vec[e] = axes
         if bad:
             self.report.warn(f"*DISTRIBUTION {ref}: {bad} line(s) without six numeric values "
-                             f"(a, b) were skipped.", once=True)
+                             f"(a, b){' or whose points give no axes' if zrect else ''} were "
+                             f"skipped.", once=True)
             self._reduces(f"*DISTRIBUTION {ref} lines skipped")
         if undefined:
             self.report.warn(f"*DISTRIBUTION {ref}: {undefined} line(s) name an undefined element "
@@ -26625,12 +27341,19 @@ class _Axes:
         not define that axis (frame_defined)."""
         ori = b.uparam("ORIENTATION")
         where = f"*{b.keyword} {(b.param('ELSET') or '').strip()}, STACK DIRECTION=ORIENTATION"
-        if ori in self._orient_axes:
-            a, bb, system = self.orientations[ori]
+        if b.keyword == "SOLID SECTION":
+            # (Keywords *SOLID SECTION: STACK DIRECTION=1, 2 or 3; "Solid (continuum) elements":
+            # Abaqus/CAE's "From orientation", not described)
+            self.report.note(f"{where}: the Keywords guide gives a composite solid section 1, 2 or 3 "
+                             f"only; stacked as a continuum shell is, along the element direction "
+                             f"closest to the orientation's rotation axis.", once=True)
+        src = self._point_axes.get(ori)        # (a per-element copy: its system's axes)
+        if ori in self._orient_axes or src:
+            a, bb, system = src[:3] if src else self.orientations[ori]
             centre = (0.0, 0.0, 0.0)
             for x in conn:
                 centre = vadd(centre, vscale(self.geom.nodes[x], 1.0 / len(conn)))
-            frame, k = orientation_frame(a, bb, system, centre, self._orient_rotation.get(ori))
+            frame, k = orientation_frame(a, bb, system, centre, src[3] if src else self._orient_rotation.get(ori))
             if vnorm(frame[(k or 1) - 1]) > 0.5:
                 return frame[(k or 1) - 1]
             self.report.warn(f"{where}: orientation '{ori}' has no axis {k or 1} at the centre of an "
@@ -26712,12 +27435,11 @@ class _Axes:
                 ang = pf(rec[1])
             except ValueError:
                 continue
-            if rec[0] == "":
+            targets = self._dist_targets(rec[0])
+            if targets is None:
                 default = ang
-            elif re.fullmatch(r"[-+]?\d+", rec[0]):
-                vals[int(rec[0])] = ang
             else:
-                for e in self._existing(rec[0]):
+                for e in targets:
                     vals[e] = ang
         return default, vals
 
@@ -26804,6 +27526,20 @@ class _Dofs:
             return "has a *TRANSFORM whose data line cannot be read"
         return typ, (v[0], v[1], v[2]), (v[3], v[4], v[5])
 
+    def _transform_why(self, b: Block) -> str:
+        """Why *TRANSFORM ``b`` is malformed (handle_transform comments it out), or "": no NSET,
+        an undefined or empty one, a TYPE that is not R, C or S, no data line.  Abaqus rejects
+        each; ccx 2.23 and 2.24 stop on all but the TYPE (probed: 'definition of a
+        transformation is not complete', 'no node set defined')."""
+        nset = (b.param("NSET") or "").strip()
+        typ = " ".join(b.uparam("TYPE").split())
+        return ("it names no node set (NSET=)" if not nset else
+                f"its node set {nset} is not defined or empty" if not self._resolve_nodes(nset) else
+                f"TYPE={typ} is not an Abaqus transformation (R, C or S)"
+                if typ and typ[0] not in "RCS" else
+                "it has no data line (points a and b)" if not any(any(r) for r in merged_data_records(b))
+                else "")
+
     def _transform_defs(self, blocks: List[Block]) -> Dict[int, Union[Tuple[str, Vec, Vec], str]]:
         """Each node with a *TRANSFORM -> its card's (TYPE letter, a, b), or why the local axes
         of the node are unknown: an unreadable data line, or several cards with different data
@@ -26813,7 +27549,7 @@ class _Dofs:
         out: Dict[int, Union[Tuple[str, Vec, Vec], str]] = {}
         self._transform_last, twice = {}, set()
         for b in blocks:
-            if b.keyword != "TRANSFORM":
+            if b.keyword != "TRANSFORM" or self._transform_why(b):     # (commented out)
                 continue
             d = self._transform_card(b)
             for n in self._resolve_nodes((b.param("NSET") or "").strip()):
@@ -26900,6 +27636,12 @@ class _Dofs:
         card's node set (a new set ABQ2CCX_TRn holds the others)."""
         d = self._transform_card(b)
         nset = (b.param("NSET") or "").strip()
+        why = self._transform_why(b)
+        if why:     # (Abaqus rejects such a card; ccx stops on all but the TYPE)
+            return self._comment_out(f"*TRANSFORM: {why}, which Abaqus rejects; commented out, so its "
+                                     f"nodes keep the global axes.",
+                                     [emit_keyword("TRANSFORM", b.params)] + list(b.data), False,
+                                     warn=True)
         params, pre = b.params, []
         gone = [n for n in dedup(self._resolve_nodes(nset)) if n in self._untr] if self._untr else []
         if gone:
@@ -29478,19 +30220,22 @@ class _Constraints:
         """The one rigid-coupling form the knot beams cannot repair (see
         _plan_rigid_couplings): a shell/beam reference node with only some translations
         coupled, or in a legacy *KINEMATIC COUPLING card.  ccx 2.23 stops on it; ccx 2.24 only
-        warns ('*WARNING in gen3dmpc ... It may work or not', gen3dmpc.f) and couples nothing
-        (probed: an S4 cantilever's tip edge coupled in DOF 3 to a shell node, tip 0.6008, the
-        same as without the coupling; 2.23 exit 201): reduced physics for that target."""
+        warns ('*WARNING in gen3dmpc ... It may work or not', gen3dmpc.f) and does not couple
+        it reliably: probed, an S4 cantilever's tip edge coupled in DOF 3 to a shell node, tip
+        0.6008, the same as without the coupling (2.23 exit 201); PR 53's review: with C3D8
+        members it stops (exit 255; 2.23 201), with a beam at the reference node it couples
+        something (tip 0.343 for 0.601 uncoupled).  Reduced physics for that target."""
         if self.ccx_at_least("2.24"):
             self.report.warn("Rigid coupling (*KINEMATIC) whose reference node is a shell/beam node, "
                              "with only some translations coupled (or in a *KINEMATIC COUPLING card): "
                              "ccx implements it with RIGID MPCs, which ccx 2.24 accepts on such a "
                              "node with a warning ('*WARNING in gen3dmpc: ... It may work or not') "
-                             "but then couples nothing (probed: the model without the coupling), "
-                             "and the converter can only repair full-translation couplings of such "
-                             "a node. Couple DOFs 1-3, or use a separate reference point tied to "
-                             "the node.", once=True)
-            self._reduces("rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)")
+                             "but does not couple reliably (probed: an S4 edge ran as without the "
+                             "coupling; with solid members ccx stops), and the converter can only "
+                             "repair full-translation couplings of such a node. Couple DOFs 1-3, or "
+                             "use a separate reference point tied to the node.", once=True)
+            self._reduces("rigid coupling on a shell/beam reference node (ccx 2.24 does not "
+                          "couple it reliably)")
             return
         self.report.warn("Rigid coupling (*KINEMATIC) whose reference node is a shell/beam node, "
                          "with only some translations coupled (or in a *KINEMATIC COUPLING card): "
@@ -37922,8 +38667,10 @@ class _Loads:
                             continue
                         # a zero rate holds the DOF where the step finds it: FIXED, where ccx
                         # can (_holdable); a solid node has no DOFs 4-6 to hold
-                        fix = [(n, d) for n, d in members if self._holdable(n, d)]
-                        rotating = [(n, d) for n, d in members if self._holdable(n, d) is False]
+                        fix = [(n, d) for n, d in members if self._holds_for_target(n, d)]
+                        rotating = [(n, d) for n, d in members if self._holds_for_target(n, d) is False]
+                        if any(self._needs_224_fixed(n, d) for n, d in fix):
+                            entries.append(("#", self.NEEDS_224_FIXED))
                         if fix:
                             entries += [("FIXED", ln) for ln in self._rate_bc_lines(spec, dofs, fix, "")]
                         if rotating:
@@ -38281,7 +39028,9 @@ class _Loads:
                         "** abq2ccx: displacement BC without AMPLITUDE in an explicit step: "
                         "Abaqus/Explicit ignores its value and holds the DOF where it is (zero "
                         "velocity)")
-                self._amp_cards[id(b)] = self._bc_pieces(b, entries, [note])
+                needs = any(c == "fix" and self._needs_224_fixed(n, d)
+                            for ln, cs in zip(lines, cls) for d, c in zip(ln["dofs"], cs) for n in ln["nodes"])
+                self._amp_cards[id(b)] = self._bc_pieces(b, entries, [note] + ([self.NEEDS_224_FIXED] if needs else []))
                 if "ramp" in done:
                     self._ramp_steps.add(s)
         if "ramp" in seen:
@@ -38323,10 +39072,9 @@ class _Loads:
                              "rotation of a shell/beam or coupling node, or a node with a "
                              "*TRANSFORM, that may have moved before it: Abaqus/Explicit holds it "
                              "where it is (zero velocity), which ccx's *BOUNDARY, FIXED cannot do "
-                             "there (it takes no rotations, and ccx 2.23 reads a transformed "
-                             "node's global component as the local value" +
-                             ("; the converter writes it for neither version" if self.ccx_at_least("2.24")
-                              else "") + "). Kept as given: ccx "
+                             "there (" + ("it takes no rotations" if self.ccx_at_least("2.24") else
+                                          "it takes no rotations, and ccx 2.23 reads a transformed "
+                                          "node's global component as the local value") + "). Kept as given: ccx "
                              "moves the DOF to that value at once.", once=True)
             self._reduces("explicit-step BC moved where Abaqus/Explicit holds it")
 
@@ -38613,12 +39361,26 @@ class _Loads:
             return "keep" if ln["num"] == 0.0 and known else "ramp"
         if known:
             return "keep" if ln["num"] == 0.0 else "zero"
-        holds = [self._holdable(n, d) for n in ln["nodes"]]
+        holds = [self._holds_for_target(n, d) for n in ln["nodes"]]
         if all(h is None for h in holds):
             return "keep"                     # no rotations at these nodes: nothing to hold
         # all or nothing: a line mixing them keeps its rotations on all its nodes
         # (_active_dof_lines), and FIXED stops ccx on a rotation
         return "fix" if all(holds) else "keep!"
+
+    def _holds_for_target(self, n: int, d: int) -> Optional[bool]:
+        """_holdable for the explicit-step hold and the zero-rate BC (_default_amp_class,
+        _plan_velocity_bcs): there a translation of a node with a *TRANSFORM can be held by FIXED
+        for a 2.24 target, whose bounadd.f reads the local value (PR 53's review probed it:
+        local u2 held at -6.8e-11 on 2.24, 2.67e-6 on 2.23); such a card needs ccx 2.24
+        (_needs_224_fixed)."""
+        h = self._holdable(n, d)
+        return True if h is False and self._needs_224_fixed(n, d) else h
+
+    def _needs_224_fixed(self, n: int, d: int) -> bool:
+        """Whether FIXED on DOF ``d`` of node ``n`` holds it only on ccx 2.24 (a 2.24 target):
+        a translation of a node with a *TRANSFORM."""
+        return d <= 3 and self.ccx_at_least("2.24") and self._local_node(n, d) == n
 
     def _holdable(self, n: int, d: int) -> Optional[bool]:
         """Whether *BOUNDARY, FIXED can hold DOF ``d`` (1-6) of node ``n`` where the previous
@@ -38687,6 +39449,9 @@ class _Loads:
                     elif ms & ramped and not ms & bad and cs[i] == "keep" and 1 <= d <= 6:
                         cs[i] = "ramp"
                         seen.setdefault("transform", proc)
+
+    NEEDS_224_FIXED = ("** abq2ccx: needs ccx 2.24: *BOUNDARY, FIXED on a node with a *TRANSFORM (ccx 2.23 "
+                       "holds the global component)")
 
     def _default_amp_entries(self, ln: dict, cs: List[str]) -> List[Tuple[Optional[str], str]]:
         """(signature, text) of the lines that replace line ``ln`` whose DOFs got classes
@@ -47843,8 +48608,8 @@ class _PostPasses:
                                  f"state variables of a point (it skips the further lines with a "
                                  f"warning), so state variables 7-{count} start at 0 there; ccx 2.24 "
                                  f"reads them all (--ccx-version 2.24).", once=True, at=card)
-                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
-                              "(ccx 2.23)")
+                self._reduces_223("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
+                                  "(ccx 2.23)")
         return res
 
     def _friction_slopes(self, out: List[str]) -> List[str]:
@@ -49471,8 +50236,8 @@ class _PostPasses:
                              f"value (probed), not where Abaqus holds it. The exact form (a helper "
                              f"node tied to the DOF, FIXED on it) does not apply there: {first}. Give "
                              f"the DOF its value as a BC.", once=True)
-            self._reduces("*BOUNDARY, FIXED on *TRANSFORM translations held at the global component "
-                          "(ccx 2.23)")
+            self._reduces_223("*BOUNDARY, FIXED on *TRANSFORM translations held at the global "
+                              "component (ccx 2.23)")
         if not loose:
             return
         bug = ("ccx 2.23 writes such a BC as an equation, substitutes it into the node's other "
@@ -49873,6 +50638,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._composite_damping = False
         self._copied_materials: set = set()      # the originals _material_copy copied (upper case)
         self._damage_plan: Dict[int, Tuple[Optional[str], bool, Optional[str]]] = {}
+        self._damage_224_only: set = set()
         self._jc_damage_kept = False
         # id(*EXPANSION, TYPE=ANISO) written as TYPE=ORTHO -> its material's name
         self._expansion_as_ortho: Dict[int, str] = {}
@@ -49896,6 +50662,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._ref_nodes: set = set()
         self._rb_rot: Dict[int, int] = {}          # rigid-body REF NODE -> ROT NODE
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
+        self._ply_named: set = set()                # orientations composite solid layers keep naming
+        # a per-element orientation the converter wrote -> its system's (a, b, system, (axis, 0))
+        # (_plan_point_orientations; _stack_axis)
+        self._point_axes: Dict[str, Tuple[Vec, Vec, str, Tuple[int, float]]] = {}
+        self._ori_gone: Dict[str, str] = {}         # *ORIENTATION the sections leave out -> why (_dp_axes)
+        self._angle_dists: set = set()              # angle distributions taken into per-element axes
+        self._ang_dist_why: Dict[str, str] = {}     # *ORIENTATION -> why its angle distribution is not
         self._rot_out_sets: Dict[tuple, str] = {}  # (set, its REF NODEs) -> the set of their ROT NODEs printed
         self._sf_why = ""                           # why SF / SM cannot be SECTION FORCES (_section_forces_why)
         self._out_axes = False                      # solid orientations / shells in the model (_plan_output)
@@ -50868,6 +51641,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._split_coupling_refs(blocks)
         self._plan_embedded(blocks)             # before anything reads node coordinates
         self._plan_offset_orientations(blocks)  # adds *DISTRIBUTION cards: before their readers
+        self._plan_point_orientations(blocks)   # likewise
         blocks = self._plan_value_distributions(blocks)     # before any reader of sections, materials
         self._warn_degenerate_elements()
         self._check_sections(blocks)            # the deck's own mesh: before any planner retypes it
@@ -50955,6 +51729,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_expansion_as_ortho(blocks)
         self._plan_elastic_expansion(blocks)
         self._check_nlgeom_expansion(blocks)
+        self._warn_223_dynamic_start(blocks)
+        self._warn_223_explicit_mass()
+        self._warn_223_c3d8r_conduction()
+        self._warn_223_hyperfoam_temperature(blocks)
         self._plan_coupled_inertia(blocks)
         self._warn_released_bcs(blocks)
         self._warn_resolved_base(blocks)
@@ -51015,6 +51793,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_dashpot_steps(blocks)            # after _plan_dashpots: its rows
         self._plan_circ_explicit_increment(blocks)
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
+        self._warn_223_f2f_quadratic(blocks)    # (the pairs ccx gets face-to-face)
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
         self._plan_output(blocks)               # last: it reads the final mesh (knot beams too)
@@ -51088,6 +51867,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
+        self._warn_223_modal_steps(deck)        # (the equations and loads as written)
+        self._warn_223_temperature_op_new(deck)
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
@@ -51101,6 +51882,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
                              "own solution (see the warnings above).")
+        if self.report.reduced_223:
+            k, n = len(self.report.reduced_223), len(self.reduced_physics)
+            self.report.note(f"{k} of these {n} reduced-physics item(s) are ccx 2.23 defects that ccx "
+                             f"2.24 does not have: converted with --ccx-version 2.24, for ccx 2.24, "
+                             f"the deck {'keeps none' if k == n else f'keeps {n - k}'}.")
         return out
 
     def _one_case_names(self, blocks: List[Block]) -> List[Block]:
@@ -52237,6 +53023,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         its count of faithful solves)."""
         self.report.reduce(what)
 
+    def _reduces_223(self, what: str) -> None:
+        """_reduces for a ccx 2.23 defect that ccx 2.24 does not have (written for a 2.23
+        target only): the report's summary counts them (task 189 item 6)."""
+        self.report.reduce(what, ccx_223=True)
+
     @property
     def reduced_physics(self) -> List[str]:
         """What the ccx model drops or replaces of the physics the Abaqus deck solves — a
@@ -53114,7 +53905,7 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     for b in inst_blocks:
         ref = b.data[0].split(",")[0].strip().upper() if b.keyword == "ORIENTATION" and b.data else ""
         if ref in dists:
-            rect = (b.param("SYSTEM") or "RECTANGULAR").upper().startswith("RECT")
+            rect = orientation_system(b) in RECT_SYSTEMS
             dist_move[ref] = (rotv if rot else None) if rect else (rotp if rot or any(T) else None)
     # (a part's and an instance's own cards are apart: neither's option follows the other's section)
     sub_options = _section_option_ids(parts.get(inst["part"], [])) | _section_option_ids(inst["extra"])
@@ -53201,21 +53992,20 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             out.append(nb)
         elif b.keyword == "ORIENTATION":
             nb = _remap_named(b, prefix, ("NAME",), namer)
-            system = (b.param("SYSTEM") or "RECTANGULAR").upper()
+            system = orientation_system(b)
             ref = nb.data[0].split(",")[0].strip() if nb.data else ""
             if ref.upper() in dists:
                 # the axes come from the part's *DISTRIBUTION: name this instance's copy
                 nb.data[0] = ", ".join([namer(prefix, ref)] + nb.data[0].split(",")[1:])
-            elif nb.data and b.uparam("DEFINITION").startswith("NODES"):
+            elif nb.data and orientation_definition(b) == "NODES":
                 _remap_node_orientation(nb, geo.nodes, node_off, rotv if rot or any(T) else None, report)
-            elif (rot or any(T)) and nb.data and \
-                    (b.param("DEFINITION") or "COORDINATES").upper().startswith("COORD"):
+            elif (rot or any(T)) and nb.data and orientation_definition(b) == "COORDINATES":
                 # rectangular axes are direction points measured from the origin (or from
                 # c on a 9-value line): they only rotate.  Cylindrical a, b are points on
                 # the axis: they move with the part like nodes.
                 # The coordinates count by position, a blank one 0 (as _orientation_points
                 # reads them); a 9-field line has c.
-                move = rotv if system.startswith("RECT") else rotp
+                move = rotv if system in RECT_SYSTEMS else rotp
                 rec = trimmed_fields(nb.data[0].split(","))
                 try:
                     v = fields_at(rec, 9 if len(rec) > 6 else 6)
@@ -53606,7 +54396,7 @@ def _remap_node_orientation(b: Block, nodes: Dict[int, Vec], node_off: int, turn
         except (ValueError, OverflowError):
             n = 0
         ids.append(n if n > 0 else None)
-    rect = (b.param("SYSTEM") or "RECTANGULAR").strip().upper().startswith("RECT")
+    rect = orientation_system(b) in RECT_SYSTEMS
     if turn is not None and rect and len(ids) >= 2 and (len(ids) < 3 or ids[2] is None) \
             and ids[0] in nodes and ids[1] in nodes:
         b.params["DEFINITION"] = "COORDINATES"
@@ -55129,7 +55919,16 @@ def _exit_code_text(code: int) -> str:
 def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = None) -> None:
     """Say once per executable that ``exe`` is not a ccx version the converter targets, or
     that its version is unknown; ``target``: the version the deck was converted for."""
-    if version in CCX_VERSIONS or exe in _ccx_warned:
+    if exe in _ccx_warned:
+        return
+    if version in CCX_VERSIONS:
+        if target and _version_key(version) < _version_key(target):
+            _ccx_warned.add(exe)
+            sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, but the deck was converted "
+                             f"for ccx {target} (--ccx-version): where ccx {target} reads a card "
+                             f"right that {version} does not (the deck's '** abq2ccx: needs ccx "
+                             f"{target}' lines), ccx {version} gives other results without an error. "
+                             f"Convert for {version}, or run a ccx {target}.\n")
         return
     _ccx_warned.add(exe)
     known = f"abq2ccx targets ccx {CCX_VERSIONS[0]}-{CCX_VERSIONS[-1]}"
@@ -55677,6 +56476,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
+        "reduced_physics_ccx_223": [] if error else list(report.reduced_223),
         "unknown_keywords": list(report.unknown_keywords),
         "instances": report.instances, "ccx_target": report.ccx_target,
     }
