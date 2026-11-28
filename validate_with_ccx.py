@@ -13060,7 +13060,36 @@ def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (two cards on one reference "
           f"node): against the one-card deck (u_x(100) {ref[100][0]:.5f}), max difference "
           + ", ".join(f"{k} {e:.1e}" for k, e in errs.items()))
-    return 0 if ok else 1
+    failures = 0 if ok else 1
+    # one card of per-node '1, 6' lines on solid and shell members (an S4 plate beside the cube's
+    # top face): one coupling, the answer of the card on a node set of them all
+    shell = ("*NODE\n11, 0., 0., 1.\n12, -1., 0., 1.\n13, -1., 1., 1.\n14, 0., 1., 1.\n"
+             "*ELEMENT, TYPE=S4, ELSET=SH\n2, 11, 12, 13, 14\n*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n"
+             "*BOUNDARY\n12, 1, 6\n13, 1, 6\n")
+    res = {}
+    for kind, cards in (("lines", "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))),
+                        ("set", "*NSET, NSET=KCN\n5, 6, 7, 8, 11, 14\n*KINEMATIC COUPLING, REF NODE=100\nKCN, 1, 6\n")):
+        deck = KC_CUBE.format(cards=shell + (cards if kind == "set" else
+                                             "*KINEMATIC COUPLING, REF NODE=100\n" + cards))
+        src = os.path.join(tmp, f"kc_shsol_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck.replace("100, 0.5, 0.5, 1.5", "100, 0., 0.5, 1.5"))
+        inp = os.path.join(tmp, f"kc_shsol_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["lines"], res["set"]
+    if 100 not in a or 100 not in b:
+        print("FAIL  kinematic_coupling_cards_merged (solid and shell members): did not solve")
+        return failures + 1
+    nodes = sorted(set(a) & set(b))
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])),
+                    max(abs(x) for n in nodes for x in b[n]))
+    ok = err < 1e-9 and b[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (one card, solid and shell members): "
+          f"u_x(100) {a[100][0]:.5f} against {b[100][0]:.5f} on a node set, max difference {err:.1e}")
+    return failures + (0 if ok else 1)
 
 
 @check("tie_slave_trimmed", "a *TIE slave surface far larger than its master, trimmed")

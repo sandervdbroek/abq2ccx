@@ -656,7 +656,8 @@ entries. The GitHub release notes use the same section.
   NLGEOM a component in local directions of a node without rotations is written with those
   directions fixed (Abaqus gives the node connector-only rotations and asks for BCs on them),
   warned, where it was commented out — not where the deck turns those rotations (a nonzero
-  BC, a moment, an equation or MPC on them: commented out, as before); knot beams of connectors that are left out are noted as
+  BC, a moment, an equation or MPC on them, a motion or load of another connector at the node:
+  commented out, as before); knot beams of connectors that are left out are noted as
   such; the springs note only for connectors with springs or dashpots; springs on
   connector-only rotations are noted. `*MPC` lines starting with 0 continue the line before
   (they were read as user MPC type 0); two `*RIGID BODY` cards on one REF NODE and a `*COUPLING`

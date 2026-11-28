@@ -28876,10 +28876,15 @@ class _Constraints:
                     across.update([str(n)] if tok in across else [])
             own = per_node
         groups: "OrderedDict[Tuple[Tuple[int, int], ...], List[str]]" = OrderedDict()
+        # (a member without rotations couples nothing on DOFs 4-6: it joins the group of a member
+        # with rotations whose translations match, else one of its translations — so cards of
+        # '1, 3' and '1, 6' lines on solid nodes make one coupling, and no card is split by it)
+        turns = {tok: any(n in self._rot_nodes for n in self._resolve_nodes(tok)) for tok in own}
+        keys = [tuple(sorted(ds)) for tok, ds in own.items() if turns[tok]]
         for tok, ds in own.items():
-            if ds & {4, 5, 6} and ds & {1, 2, 3} and \
-                    not any(n in self._rot_nodes for n in self._resolve_nodes(tok)):
-                ds = ds & {1, 2, 3}                 # (no rotations to couple: one group with 1-3)
+            if not turns[tok] and ds & {4, 5, 6} and ds & {1, 2, 3}:
+                trans = ds & {1, 2, 3}
+                ds = next((set(k) for k in keys if set(k) & {1, 2, 3} == trans), trans)
                 self._note_no_rotations("*KINEMATIC COUPLING")
             groups.setdefault(tuple(sorted(ds)), []).append(tok)
         if plan.get("kind") == "unsupported":
@@ -28989,7 +28994,9 @@ class _Constraints:
                     for ns, ds in lines:
                         for n in ns:
                             per.setdefault(n, set()).update(ds)
-                    sets = {frozenset(ds) for ds in per.values()}
+                    # (DOFs 4-6 of a member without rotations couple nothing)
+                    sets = {frozenset(ds if n in self._rot_nodes or not ds & {1, 2, 3} else ds & {1, 2, 3})
+                            for n, ds in per.items()}
                     dofs.append(set(sets.pop()) if len(sets) == 1 else {0})
                     continue
                 members.append([n for n in self._coupling_nodes(b)[0] if n != ref])
@@ -31671,11 +31678,11 @@ class _Constraints:
     def _mpc_fields(b: Block) -> List[List[str]]:
         """The data lines of an *MPC card as field lists (MPC type first), a continuation line
         joined to the line before: "enter 0 on the next line to indicate that it is a
-        continuation line" (*MPC; it was read as a user MPC of type 0)."""
+        continuation line" (*MPC, the user form too; it was read as a user MPC of type 0)."""
         out: List[List[str]] = []
         for rec in merged_data_records(b):
             r = [x for x in rec if x != ""]
-            if r and r[0].strip() == "0" and out and not b.has("USER"):
+            if r and r[0].strip() == "0" and out:
                 out[-1] = out[-1] + r[1:]
             elif r:
                 out.append(r)
@@ -32990,6 +32997,11 @@ class _Constraints:
 
     def _note_conn_components(self, items: List[dict]) -> None:
         """The report's notes on connector components written (_plan_connector_rows)."""
+        if any(it.get("fixed_dirs") for it in items if it["route"] == "rows"):
+            self.report.warn("Connector under NLGEOM whose local directions follow a node without "
+                             "rotations of its own: Abaqus gives it connector-only rotations and asks "
+                             "for BCs on them, which the deck does not give for all three; the "
+                             "directions are kept fixed, as such BCs keep them — verify.", once=True)
         live = [s for it in items if it["route"] == "rows" for s in it.get("live", ())]
         if any(s["k"] or s["c"] for s in live):
             self.report.note("Connector behaviour (*CONNECTOR ELASTICITY / DAMPING, linear) and JOINTC "
@@ -33667,17 +33679,28 @@ class _Constraints:
                 deps.add(first)
                 live.append(s)
             return bcs, eqs, reduced, live, unloaded
-        # nodes whose connector-only rotations the deck turns: loaded or prescribed nonzero
-        # (_conn_turned), or held by rotation terms of *EQUATIONs or by *MPCs ('Connection types':
-        # rotational equations and MPCs may hold them too)
-        spun = set(self._conn_turned)
+        # nodes whose connector-only rotations the deck turns: prescribed nonzero in a step (a
+        # zero BC, also one given late or released, or a zero velocity, turns nothing), a moment,
+        # rotation terms of *EQUATIONs or *MPCs ('Connection types': rotational equations and
+        # MPCs may hold them too), a history *CONNECTOR MOTION / LOAD on a rotation of another
+        # connector at the node
+        spun: set = set()
         for b in blocks:
-            if b.keyword == "EQUATION":
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                spun.update(n for ns, dofs, mag in self._bc_records(b, True)
+                            if (mag or b.has("USER")) and set(dofs) & {4, 5, 6} for n in ns)
+            elif b.keyword == "CLOAD":
+                for rec in merged_data_records(b):
+                    if len(rec) > 1 and (dof_number(rec[1]) or 0) in (4, 5, 6):
+                        spun.update(self._resolve_nodes(rec[0].strip()))
+            elif b.keyword == "EQUATION":
                 eqs_b, why = self._expanded_equations(b)
                 spun.update(int(tok) for eq in ([] if why else eqs_b) for tok, dof, _ in eq
                             if dof.strip() in ("4", "5", "6") and re.fullmatch(r"\d+", tok.strip()))
             elif b.keyword == "MPC" and not b.has("USER"):
                 spun.update(n for f in self._mpc_fields(b) for tok in f[1:] for n in self._mpc_nodes(tok))
+        spun.update(n for e, c in self._conn_act if c >= 4 and e in self._conn
+                    for n in self._conn[e][1:] if n is not None)
         for it in rows_items:
             a = it["a"]
             a_turns = it["rot"] is not None or (a is not None and (carrier(a) is not None or
@@ -33747,12 +33770,7 @@ class _Constraints:
                             all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
                             for n in ends) and it.get("ttype") != "AXIAL"
                 if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in kept):
-                    self.report.warn("Connector under NLGEOM whose local directions follow a node "
-                                     "without rotations of its own: Abaqus gives it connector-only "
-                                     "rotations and asks for BCs on them, which the deck does not "
-                                     "give for all three; the directions are kept fixed, as such BCs "
-                                     "keep them — verify.",
-                                     once=True)
+                    it["fixed_dirs"] = True         # (warned where it is written: _warn_fixed_dirs)
                 if not all(exact(eq) for eq in eqs) or (live and not still):
                     if self._approx and not explicit:
                         it["approx"] = True
