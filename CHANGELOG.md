@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section.
   variables is written in the layout ccx reads (no ccx read the old one; ccx 2.23 still reads
   only 6 per point, warned); explicit output intervals use 2.24's stable increments when
   writing for 2.24; `--run` names a diverged step that ccx 2.24 ends without an error line.
+* **Messages true for ccx 2.24.** Writing for ccx 2.24 (`--ccx-version 2.24`), the converter no
+  longer warns about ccx 2.23 bugs that 2.24 fixed, and no longer marks such decks as reduced
+  physics: thermal expansion in turned material axes under NLGEOM, `*BOUNDARY, FIXED` on nodes
+  with a local coordinate system, a `*HYPERFOAM` with N=1, and the Abaqus-UMAT interface's
+  missing start-of-increment stretch. `*DAMAGE INITIATION` is kept on each material for 2.24,
+  which reads it there (2.23 gave every card to the last material). One case is newly flagged
+  for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
+  refused and 2.24 runs without coupling anything. Results for 2.23 do not change.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -155,7 +163,35 @@ entries. The GitHub release notes use the same section.
 * **More correct answers.** A model whose elastic, density or expansion data depend on
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
+* **More correct answers.** A `*FREQUENCY` data line written for the subspace eigensolver
+  (number of vectors, iterations) gave wrong frequencies (0.01 Hz for 62,776 Hz), and a Lanczos
+  shift point stopped ccx: ccx reads other fields there. Only the fields ccx reads are written
+  now. A lower frequency bound, which makes ccx list fewer modes than Abaqus, is warned.
+* **More correct answers.** In a coupled temperature-displacement analysis, changing a
+  concentrated load with `*CLOAD, OP=NEW` (what Abaqus/CAE writes) also removed the
+  concentrated heat fluxes in ccx, and a step after a frequency or buckling step lost the heat
+  loads: the temperatures fell to their boundary values without a message. They are now given
+  again.
+* **New warnings.** Initial velocities with a modal dynamic step (ccx starts it at rest when the
+  frequency step is in the same deck); `*STATIC, LONG TERM` with viscoelasticity (and ADIABATIC,
+  FULLY PLASTIC where they act); `*CONTACT DAMPING` given as a fraction of critical damping
+  (commented out: ccx would read it as a coefficient); a BC released in a step whose amplitude
+  Abaqus ramps, in a model whose answer depends on the path (plasticity, creep, a user material
+  with state variables, contact, inertia; Abaqus ramps its reaction off, ccx frees it at once); a
+  base state solved again in one static step after a base step that is not static, or with such a
+  material.
 
+* **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
+  ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
+  if hinged (deflection 40 instead of 8.75), two shell strips as a mechanism. Two legacy
+  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) that couple the
+  same DOFs now move their nodes as one rigid body, as in Abaqus; they were 35 % off.
+* **Clearer reports.** Rotation lines of a kinematic coupling on solid nodes (what Abaqus/CAE
+  writes for a partial DOF selection) no longer raise a false "rotations are NOT coupled"
+  warning. Connectors without a section, sections without connectors, an undefined connector
+  behaviour and a behaviour on a `LINK` connector's rotations are now warned instead of
+  dropped silently. A spring connector between nodes without rotations under NLGEOM is now
+  written instead of commented out.
 * **Output that matches Abaqus'.** History node output at nodes with a local coordinate system is
   printed in global axes, as Abaqus prints it. Beam section forces (`SF`, `SM`), the reaction flux
   `RFL`, `COORD` and an Abaqus `*SECTION PRINT` now reach ccx; rotations and moments at a rigid
@@ -190,6 +226,17 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **Safer command line.** The converter no longer overwrites a file it did not write (with
+  `-o`, or two inputs writing one output name), no longer converts its own output again, and
+  reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
+  program's `<output>.log` and `<output>.ccx.log` are kept too, `-o -` is refused, and a
+  Fortran comment such as `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source (a line
+  read so that names a card is warned). Scripts:
+  a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
+  with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
+  full list is below.
+* **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
+  gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
 
 ### Details
 
@@ -655,7 +702,72 @@ entries. The GitHub release notes use the same section.
   Without the option the warning names it. `validate_with_ccx.py contact_property_tables
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
+* **Equations on rotations, legacy couplings, connector leftovers** — `*EQUATION` terms on DOFs
+  4-6 of shell/beam nodes: ccx takes them only at knots, so those nodes get force-free knot
+  beams, as `*MPC TIE` nodes do (`validate_with_ccx.py equation_rotation_joint`: -8.775 as the
+  `*MPC TIE` twin and beam theory's -8.75, was -40.0 on 2.23 and 2.24); in an explicit deck
+  warned, reduced physics. Legacy `*KINEMATIC COUPLING` cards on one reference node become one
+  card, and with a `*COUPLING` + `*KINEMATIC` of the same DOFs one coupling of all their nodes
+  (`kinematic_coupling_cards_merged`: the one-card answer exactly, also with CAE's per-DOF lines
+  and with `1, 3` and `1, 6` cards on solid nodes, was 35 % off). Rotation lines
+  on members without rotations: a note, no warning or flag. Connectors: a behaviour, motion or
+  load on the rotation components of a `LINK` or rigid `AXIAL` connector is warned (reduced
+  physics; the notes said it was written); connector elements without a section, a section on
+  a set without connectors and `BEHAVIOR=` naming no behaviour are warned and flagged; under
+  NLGEOM a component in local directions of a node without rotations is written with those
+  directions fixed (Abaqus gives the node connector-only rotations and asks for BCs on them),
+  warned, where it was commented out — not where the deck turns those rotations (a nonzero
+  BC, a moment, an equation or MPC on them, a motion or load of another connector at the node:
+  commented out, as before); knot beams of connectors that are left out are noted as
+  such; the springs note only for connectors with springs or dashpots; springs on
+  connector-only rotations are noted. `*MPC` lines starting with 0 continue the line before
+  (they were read as user MPC type 0); two `*RIGID BODY` cards on one REF NODE and a `*COUPLING`
+  without `*KINEMATIC` / `*DISTRIBUTING` (now commented out: ccx stops on it) are warned.
 
+* **Step cards and loads ccx reads differently** (task 184).
+  - `*FREQUENCY`: the data line holds number, lower and upper frequency (`_frequency_line`): ccx
+    takes a 4th field as a selective mass scaling increment. Abaqus' fields per eigensolver
+    (Keywords *FREQUENCY, `_FREQ_FIELDS`): LANCZOS's shift point, block size and steps, AMS's
+    cut-off multipliers and residual-mode lines, SUBSPACE's shift point, vectors and iterations
+    are dropped (noted); SUBSPACE's maximum frequency, raised by 12.5 % as Abaqus does, is ccx's
+    upper bound (it was blanked). A positive shift point (Abaqus: the eigenvalues nearest it) and
+    a positive lower bound (Abaqus: the number asked for above it; ccx: that many lowest, listed
+    above the bound) are warned, reduced physics.
+  - `*CLOAD, OP=NEW` zeroes every concentrated entry in ccx, fluxes too (`cloads.f`): after the
+    deck's own one the `*CFLUX` lines in force (the step's own before it too) are given again at
+    the end of the step (`_flush_heat`, `EmitState.flux_wiped`). The base-state restore after
+    perturbation steps gives back the heat loads ccx lost (`_heat_again`): all of them after a
+    `*BUCKLE` (or modal dynamic / steady-state dynamics), the `*CFLUX` ones after `*STEP,
+    PERTURBATION` or under its own `*CLOAD, OP=NEW`.
+  - Initial velocities with a `*MODAL DYNAMIC` step: warned, reduced physics (ccx removes them
+    during the deck's `*FREQUENCY` step; its 2.24 manual says to run that step in a deck of its
+    own).
+  - `*CONTROLS, PARAMETERS=FIELD` with a FIELD other than DISPLACEMENT or GLOBAL (TEMPERATURE in a
+    heat transfer step) commented out: ccx has one set and the last card wins.
+    `*CONTACT DAMPING, DEFINITION=CRITICAL DAMPING FRACTION` commented out, reduced physics.
+    `*STATIC, LONG TERM` / `ADIABATIC` / `FULLY PLASTIC` warned with reduced physics where the deck
+    has `*VISCOELASTIC` / `*INELASTIC HEAT FRACTION` / `*DEFORMATION PLASTICITY`. A transient
+    `*COUPLED TEMPERATURE-DISPLACEMENT` without DELTMX and CETOL gets DIRECT (Abaqus: fixed
+    increments), as `*HEAT TRANSFER` did.
+  - `*BOUNDARY, OP=NEW` that releases DOFs in a general step after the first whose amplitude
+    Abaqus ramps (its default per procedure, Analysis 6.1.2, or `*STEP, AMPLITUDE=RAMP`: static,
+    steady-state coupled, quasi-static dynamic): noted (Abaqus replaces a removed BC by its
+    reaction and takes that off over the step; ccx frees the DOF at once), warned with reduced
+    physics with plasticity, creep or a user material with state variables (`*DEPVAR`) in a
+    material a section uses, contact, friction or a `*DYNAMIC` step. DOFs a node lacks in Abaqus
+    (3-6 in a plane model) carry no reaction and are not counted.
+  - The ccx step that solves the base state again before a load case is flagged as reduced
+    physics after a base step that is not static (a linear `*GEOSTATIC` one counts as static) or
+    with plasticity, creep or a user material with state variables in a material a section uses.
+  - A static perturbation step before a general step: the warning and the "base value is added"
+    note say that ccx's results there are the base state plus the perturbation.
+  - `validate_with_ccx.py`: `frequency_card_fields` (SUBSPACE and LANCZOS lines against the plain
+    card's eigenfrequencies; SUBSPACE's maximum as the upper bound) and `heat_loads_kept` (the top
+    temperature of a heated cube across a `*CLOAD, OP=NEW`, a `*FREQUENCY` and a `*BUCKLE` step:
+    1.0, was 0).
+  - Corpus: 4 Abaqus verification decks lose a negative LANCZOS shift point from the data line;
+    7 decks get `*CONTROLS` of other fields commented out; 7 decks get the released-BC message (5
+    of them, parse-only, the warning and its flag).
 * **Output requests (task 182)** — each was wrong in ccx or dropped needlessly:
   * History `*NODE OUTPUT` (and a `.frd` set printed to the `.dat`) at `*TRANSFORM` nodes: `*NODE
     PRINT, GLOBAL=YES`, Abaqus' global axes (ccx printed local ones, without a word from the converter),
@@ -778,6 +890,78 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **No output overwrites a file abq2ccx did not write** — `-o` equal to an input, or naming any
+  existing file without the converter's header (an empty file aside), is a usage error (exit 2;
+  `abq2ccx deck.inp -o deck.inp` replaced the deck); a default output `<input>_ccx.inp` that
+  holds something else is not written (that deck fails, exit 1). Inputs whose outputs share a
+  name (`a/m.inp b/m.inp --outdir out` left one) are a usage error, names compared as the file
+  system compares them (case-sensitive macOS volumes included); an input given twice is
+  converted once.
+* **Converted decks are not converted again** — an input with the converter's header (a rerun of
+  `'*.inp'` wrote `one_ccx_ccx.inp`) is skipped with one line (status `skipped`), or fails with
+  exit 1 when it is the only input.
+* **Unknown keywords** — a keyword that is none of Abaqus' or ccx's (before, "has no CalculiX
+  equivalent", exit 0) is reported as unknown with the closest keywords, commented out and
+  flagged (`unknown keyword *X`), and `--json` lists them (`unknown_keywords`); with `--strict`
+  the exit code is 3, as for any finding. `*USER SUBROUTINE` is a keyword, and the lines of its
+  Fortran that begin with `*` (continuations, comments) stay its data. A bare `*END` that ends a
+  deck is dropped with a note. The `kinematic_all_dofs` example's heading no longer starts a
+  line with `*KINEMATIC`, which was read as a keyword.
+* **Exit codes** — a `--run` that could not run ccx or did not solve the deck exits with 5 (was
+  1). In a batch a pattern no file matches now fails (exit 1, with a `--json` line and a summary
+  row; was 0). A converted model without a node (an LS-DYNA deck, a part file without an
+  `*INSTANCE`, a `*PART` without `NAME`) has status `empty`, exits with 1 and is not run (was
+  "converted", 0); its deck is still written. When every input is skipped
+  or unmatched the exit code is 1. A batch exits with its most serious code: 4, else 1, else 5,
+  else 3. `--help` and the user guide list the codes.
+* **`--json`** — every line has `exit_code`; a failed run has `run.error`; `ok` is false for any
+  failure. `--summary /dev/stdout` (or stdout's file) with `--json` is a usage error (the CSV
+  rows mixed into the JSON lines). The batch line counts converted, failed and skipped decks,
+  failed ccx runs and decks with findings.
+* **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
+  without `--run` print a line; `--strict --run` says why ccx was not run; a negative
+  `--max-ply-elements` is a usage error.
+* **Logs, `-o -` and Fortran comments** — a `.log` that abq2ccx did not write is not
+  overwritten, with a message (its own: the whole first line of its logs and crash logs; a log
+  from before 1.7, the report alone, only beside a deck it wrote); nor `--run`'s
+  `<job>.ccx.log` unless it starts as `--run` writes it ("abq2ccx --run: ccx's output of
+  <job>", new) or holds ccx's banner: ccx then runs without a log; `-o -` is a usage error
+  (it wrote files named `-` and `-.log`); a keyword line ends a `*USER SUBROUTINE`'s source
+  only with the keyword right after the `*` and, when it gives parameters, one the keyword
+  takes or a value (`*     NODE, element numbers` and `*STEP, uses` are comments), and one
+  warning names a line that starts with a keyword but is read as source.
+* **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
+  fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
+  Control characters and bytes that are no UTF-8 reach the terminal as escapes.
+* **API** — `convert_text` reads the text through `read_blocks(name, report, text=, base_dir=)`
+  instead of a temporary file in `base_dir`; the report names it `<text>` (`name=`).
+  `Options`, `convert_file` and `convert_text` take `max_ply_elements`; `Result.reduced_physics`
+  lists what `report.reduced` does. A second `convert()` on one `Converter`, which gave another
+  deck, raises `RuntimeError`.
+
+* **Messages and flags that follow the target ccx version** (task 189, items A5 and A6). For
+  a 2.24 target (`ccx_at_least("2.24")`), each probed on both versions:
+  - no warning or flag for a turned ORTHO or an ANISO `*EXPANSION` under NLGEOM
+    (`_check_nlgeom_expansion`: 2.24 computes both right) nor for an `*ELASTIC` beside an
+    expansion that the converter cannot rewrite (`_fit_elastic_to_expansion`); the rewrites stay,
+    exact on both, their notes say 2.24 reads both forms;
+  - `*BOUNDARY, FIXED` on `*TRANSFORM` translations: the "held at the global component" warning
+    and flag are 2.23's only (2.24's `bounadd.f` reads the local value); the helper node stays;
+    the implicit-dynamic warning stays (2.24 answers an oblique BC the same way, probed);
+  - `*DAMAGE INITIATION` kept on each material, one card per material (`_plan_material_cards`);
+  - `*HYPERFOAM`, N=1 that cannot be rewritten: no flag (2.24 gives N=1 its stiffness); the
+    `--abaqus-umat` U0 warning is 2.23's (the user guide's U0 step says so);
+  - notes that say 2.24 does it right where the converter's form stays for both: the initial
+    temperatures before `*TEMPERATURE, OP=NEW`, trusses numbered below the beams, the `*VISCO`
+    initial increment below 1e-6 of the period, rigid couplings' knot beams;
+  - `*ELASTIC` types ccx has not (TRACTION, LAMINA, SHEAR): 2.24's "unknown type" stop; 2.23's
+    "ccx will reject TYPE=LAMINA" now says that 2.23 reads it as isotropic.
+  - A `*KINEMATIC` of some translations on a shell/beam reference node: ccx 2.23 stops, 2.24 runs
+    it and couples nothing; warned and flagged reduced physics for 2.24
+    (`_warn_rigid_unsupported`).
+  - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
+    `inclined_shell_expansion` converts for the running ccx.
+  - Corpus: unchanged for 2.23; for 2.24, 56 decks' reports change in wording, no flag.
 
 ## 1.7.0 (November 2026)
 

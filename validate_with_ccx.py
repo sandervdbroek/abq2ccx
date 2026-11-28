@@ -13036,6 +13036,137 @@ def check_ssd_prestressed_bar(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+def beam_joint_deck(join, n=8):
+    """Two B31 beams of ``n`` elements each end to end over x = 0 .. 1 and 1 .. 2 (nodes 1 ..
+    n + 1 and 101 .. 101 + n, the joint at x = 1), clamped at x = 0 and pinned at x = 2, a load of
+    1 across them at the joint; ``join``: the cards that join nodes n + 1 and 101."""
+    a, b = n + 1, 101
+    nodes = [f"{1 + i}, {i / n}, 0., 0." for i in range(n + 1)] + \
+        [f"{101 + i}, {1.0 + i / n}, 0., 0." for i in range(n + 1)]
+    elems = [f"{1 + i}, {1 + i}, {2 + i}" for i in range(n)] + [f"{101 + i}, {101 + i}, {102 + i}" for i in range(n)]
+    return ("*HEADING\ntwo beams joined at x = 1\n*NODE, NSET=NALL\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=B31, ELSET=EALL\n" + "\n".join(elems) +
+            "\n*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., -1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n" + join.format(a=a, b=b) +
+            f"*BOUNDARY\n1, 1, 6\n{101 + n}, 1, 3\n{101 + n}, 4, 4\n*STEP\n*STATIC\n*CLOAD\n{a}, 2, -1.\n"
+            f"*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("equation_rotation_joint", "two beams joined by *EQUATION on DOFs 1-6 (knots for the rotations)")
+def check_equation_rotation_joint(ccx, env, tmp, shared):
+    # --- *EQUATION terms on the rotations of beam nodes ------------------------------------------
+    # ccx takes *EQUATION terms on DOFs 4-6 only at knots and ignored them on the plain beam
+    # nodes: the joint acted as a hinge (deflection P L^3 / 3 EI = 40 instead of the rigid joint's
+    # 7 P (2L)^3 / 768 EI = 8.75).  The converter knots those nodes, as for *MPC TIE: the same
+    # deflection as the *MPC TIE twin, and beam theory's rigid joint.
+    eq = "*EQUATION\n" + "".join(f"2\n{{b}}, {d}, 1., {{a}}, {d}, -1.\n" for d in range(1, 7))
+    res = {}
+    for kind, join in (("equation", eq), ("tie", "*MPC\nTIE, {b}, {a}\n")):
+        src = os.path.join(tmp, f"eq_rot_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(beam_joint_deck(join))
+        inp = os.path.join(tmp, f"eq_rot_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        res[kind] = u.get(9, [None, None])[1]
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["equation"], res["tie"]
+    if a is None or b is None:
+        print(f"FAIL  equation_rotation_joint: did not solve ({a} / {b})")
+        return 1
+    theory = 7.0 * 8.0 / (768.0 * 1000.0 * 0.1 ** 4 / 12.0)
+    err = ccx_ratio(abs(a - b), abs(b))
+    ok = err < 1e-9 and abs(-a - theory) < 0.03 * theory
+    print(f"{'PASS' if ok else 'FAIL'}  equation_rotation_joint (beams joined by *EQUATION on DOFs "
+          f"1-6): joint deflection {a:.4f} against {b:.4f} joined by *MPC TIE (difference {err:.1e}), "
+          f"beam theory's rigid joint -{theory:.4f} (hinge -40)")
+    return 0 if ok else 1
+
+
+KC_CUBE = ("*HEADING\ncube top face coupled to a reference node above it\n*NODE, NSET=NALL\n"
+           "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n100, 0.5, 0.5, 1.5\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+           "1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n"
+           "*ELASTIC\n1000., 0.3\n{cards}*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n"
+           "*CLOAD\n100, 1, 5.\n100, 5, 2.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("kinematic_coupling_cards_merged",
+       "two legacy *KINEMATIC COUPLING cards (or one and a *COUPLING) on one reference node")
+def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
+    # --- kinematic coupling cards on one reference node ------------------------------------------
+    # Abaqus moves every node coupled to one reference node with it as one rigid body; ccx turns
+    # each coupling about a rotation of its own: a cube's top face coupled as two legacy cards of
+    # two nodes each moved 35 % off one card (u_x 0.0831 for 0.0615), the face not rigid.  The
+    # converter makes one card / coupling of them: the one-card deck's answer.
+    one = "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n7, 1, 6\n8, 1, 6\n"
+    decks = (("one", one),
+             ("two", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n"
+                     "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"),
+             ("mixed", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*SURFACE, NAME=SB, "
+                       "TYPE=NODE\n7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n"
+                       "*KINEMATIC\n"),
+             ("perdof", "*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
+                 f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7)) + "*SURFACE, NAME=SB, TYPE=NODE\n"
+                 "7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n"),
+             ("solid13", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 3\n6, 1, 3\n"
+                         "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"))
+    res = {}
+    for kind, cards in decks:
+        src = os.path.join(tmp, f"kc_merge_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(KC_CUBE.format(cards=cards))
+        inp = os.path.join(tmp, f"kc_merge_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    ref = res["one"]
+    if 100 not in ref or any(100 not in res[k] for k in ("two", "mixed", "perdof", "solid13")):
+        print(f"FAIL  kinematic_coupling_cards_merged: did not solve "
+              f"({', '.join(k for k in res if 100 not in res[k])})")
+        return 1
+    nodes = sorted(set(ref))
+    scale = max(abs(x) for n in nodes for x in ref[n])
+    errs = {k: ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(res[k][n], ref[n])), scale)
+            for k in ("two", "mixed", "perdof", "solid13")}
+    ok = all(e < 1e-9 for e in errs.values()) and ref[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (two cards on one reference "
+          f"node): against the one-card deck (u_x(100) {ref[100][0]:.5f}), max difference "
+          + ", ".join(f"{k} {e:.1e}" for k, e in errs.items()))
+    failures = 0 if ok else 1
+    # one card of per-node '1, 6' lines on solid and shell members (an S4 plate beside the cube's
+    # top face): one coupling, the answer of the card on a node set of them all
+    shell = ("*NODE\n11, 0., 0., 1.\n12, -1., 0., 1.\n13, -1., 1., 1.\n14, 0., 1., 1.\n"
+             "*ELEMENT, TYPE=S4, ELSET=SH\n2, 11, 12, 13, 14\n*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n"
+             "*BOUNDARY\n12, 1, 6\n13, 1, 6\n")
+    res = {}
+    for kind, cards in (("lines", "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))),
+                        ("set", "*NSET, NSET=KCN\n5, 6, 7, 8, 11, 14\n*KINEMATIC COUPLING, REF NODE=100\nKCN, 1, 6\n")):
+        deck = KC_CUBE.format(cards=shell + (cards if kind == "set" else
+                                             "*KINEMATIC COUPLING, REF NODE=100\n" + cards))
+        src = os.path.join(tmp, f"kc_shsol_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck.replace("100, 0.5, 0.5, 1.5", "100, 0., 0.5, 1.5"))
+        inp = os.path.join(tmp, f"kc_shsol_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["lines"], res["set"]
+    if 100 not in a or 100 not in b:
+        print("FAIL  kinematic_coupling_cards_merged (solid and shell members): did not solve")
+        return failures + 1
+    nodes = sorted(set(a) & set(b))
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])),
+                    max(abs(x) for n in nodes for x in b[n]))
+    ok = err < 1e-9 and b[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (one card, solid and shell members): "
+          f"u_x(100) {a[100][0]:.5f} against {b[100][0]:.5f} on a node set, max difference {err:.1e}")
+    return failures + (0 if ok else 1)
+
+
 @check("tie_slave_trimmed", "a *TIE slave surface far larger than its master, trimmed")
 def check_tie_slave_trimmed(ccx, env, tmp, shared):
     # --- a *TIE slave surface trimmed to the faces near its master --------------------------------
@@ -16484,7 +16615,8 @@ def check_review1_loads_base_state(ccx, env, tmp, shared):
         if exp != "ORTHO":                          # (ccx stops on it: converted only)
             with open(os.path.join(tmp, f"{tag}_src.inp"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
-        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"))
+        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"),
+                          ccx_version="2.24" if keeps else "2.23")     # (flagged for 2.23 only)
         with open(os.path.join(tmp, f"{tag}_flag.inp"), encoding="utf-8") as fh:
             card = next((ln for ln in fh if ln.startswith("*EXPANSION")), "").strip()
         got[(exp, nl)] = (u.get(2) if u is not None else None, flag in conv.reduced_physics, card)
@@ -16494,13 +16626,14 @@ def check_review1_loads_base_state(ccx, env, tmp, shared):
         bug_seen("turned_expansion", True if abs(nlg[0] - 0.0035355339) < 1e-6 else
                  False if abs(nlg[0] - 0.0070710678) < 1e-6 else None)
         ok = max(abs(lin[0] - 0.0070710678), abs(lin[1] + 0.0070710678)) < 1e-7 and not f0 and \
-            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 and aniso == "*EXPANSION, TYPE=ANISO"
+            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 != keeps and aniso == "*EXPANSION, TYPE=ANISO"
         print(f"{'PASS' if ok else 'FAIL'}  inclined_shell_expansion (an S4 at -45 degrees about z with "
               f"an ORTHO expansion along direction 1, heated by 10): node 2 at ({lin[0]:.7g}, {lin[1]:.7g}) "
               f"in a linear step (0.007071, -0.007071), {'flagged' if f0 else 'not flagged'}; "
               f"x {nlg[0]:.7g} under NLGEOM ({'ccx 2.24 keeps' if keeps else 'ccx drops'} the turned "
               f"shear: {under_nlgeom:.7g}), "
-              f"{'flagged' if f1 else 'NOT flagged'} reduced physics; zero-shear ANISO written as "
+              f"{'flagged' if f1 else 'not flagged'} reduced physics (for ccx {'2.24' if keeps else '2.23'}); "
+              f"zero-shear ANISO written as "
               f"'{aniso}'")
     else:
         print("FAIL  inclined_shell_expansion: a run gave no results")
@@ -21860,6 +21993,85 @@ def check_table_temperatures(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+FREQ_BAR = ("*Heading\nA clamped bar of four C3D8 (task 184)\n*Node\n" +
+            "".join(f"{4 * i + j + 1}, {float(i)}, {y}, {z}\n" for i in range(5)
+                    for j, (y, z) in enumerate(((0., 0.), (0., 1.), (1., 0.), (1., 1.)))) +
+            "*Element, type=C3D8, elset=EALL\n" +
+            "".join(f"{e + 1}, {4 * e + 1}, {4 * e + 5}, {4 * e + 7}, {4 * e + 3}, {4 * e + 2}, {4 * e + 6}, "
+                    f"{4 * e + 8}, {4 * e + 4}\n" for e in range(4)) +
+            "*Nset, nset=FIX\n1, 2, 3, 4\n*Solid Section, elset=EALL, material=M\n*Material, name=M\n"
+            "*Elastic\n210000., 0.3\n*Density\n7.8e-9\n*Boundary\nFIX, 1, 3\n*Step\n{}\n{}\n*End Step\n")
+
+
+@check("frequency_card_fields", "*FREQUENCY data lines of each eigensolver: the eigenfrequencies of "
+       "the plain card (ccx reads a 4th field as a mass-scaling increment)")
+def check_frequency_card_fields(ccx, env, tmp, shared):
+    # ccx reads number, lower and upper frequency and takes a 4th field as a selective mass
+    # scaling increment: SUBSPACE's number of vectors there gave 0.00996 Hz for 62,776 Hz and a
+    # positive LANCZOS shift point stopped ccx (a 4th field <= 0 it ignores).  The converter
+    # writes what ccx reads (the shift dropped: warned, Abaqus extracts the modes nearest it, so
+    # ccx's are the plain card's); SUBSPACE's maximum frequency (raised by 12.5 %, as Abaqus
+    # does) becomes ccx's upper bound.
+    review_run = shared["review_run"]
+    read = lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")  # noqa: E731
+    plain = review_run(FREQ_BAR.format("*Frequency", "5,"), "frequency_plain", read)
+    if not plain or len(plain) != 5:
+        print(f"FAIL  frequency_card_fields: the plain card gave {plain}")
+        return 1
+    failures = 0
+    for tag, card, data, want in (
+            ("subspace", "*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30", plain),
+            ("lanczos_shift", "*Frequency, eigensolver=LANCZOS", "5, , , 1.E6, 7", plain),
+            ("subspace_max", "*Frequency, eigensolver=SUBSPACE", "5, 1.E5", [f for f in plain if f <= 1.125e5])):
+        got = review_run(FREQ_BAR.format(card, data), "frequency_" + tag, read)
+        ok = bool(got) and len(got) == len(want) and all(abs(a / b - 1) < 1e-6 for a, b in zip(got, want))
+        print(f"{'PASS' if ok else 'FAIL'}  frequency_card_fields ({card[12:] or 'LANCZOS'}: {data}): "
+              f"{', '.join(f'{x:.6g}' for x in got or [])} Hz (plain card: "
+              f"{', '.join(f'{x:.6g}' for x in want)})")
+        failures += 0 if ok else 1
+    return failures
+
+
+HEAT_CUBE = ("*Heading\nA cube heated at the top, held at 0 at the bottom (task 184)\n*Node, nset=NALL\n"
+             "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+             "7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E1\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+             "*Nset, nset=BOT\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+             "*Solid Section, elset=E1, material=MAT\n*Material, name=MAT\n*Elastic\n1000., 0.\n"
+             "*Density\n1.E-6\n*Conductivity\n10.\n*Specific Heat\n1.\n*Expansion\n0.\n"
+             "*Boundary\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n*Initial Conditions, type=TEMPERATURE\nNALL, 0.\n"
+             "*Boundary\nBOT, 11, 11, 0.\n*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n"
+             "{}*Cload\nTOP, 3, 2.5\n*Node Print, nset=TOP\nNT\n*End Step\n{}"
+             "*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n{}*Node Print, nset=TOP\nNT\n"
+             "*End Step\n")
+
+
+def dat_last_temperatures(dat_path):
+    """{node: temperature} of the last temperature *NODE PRINT table of a ccx .dat file."""
+    rows = (dat_tables(dat_path, "temperatures") or [[]])[-1]
+    return {int(r[0]): r[1] for r in rows if len(r) == 2}
+
+
+@check("heat_loads_kept", "heat fluxes across a *CLOAD, OP=NEW and after *FREQUENCY / *BUCKLE "
+       "steps: the top temperature of a heated cube stays q L / k")
+def check_heat_loads_kept(ccx, env, tmp, shared):
+    # ccx's *CLOAD, OP=NEW also removes the *CFLUX in force (cloads.f), Abaqus' *CFLUX has its
+    # own OP; *BUCKLE removes every load in ccx.  The cube conducts the flux q = 10 at its top
+    # (a *CFLUX of 2.5 on each top node, or a *DFLUX of 10 on the top face) to its bottom, held
+    # at 0: T = q L / k = 1 at the top in each step.  Before: 0 in the last step.
+    review_run = shared["review_run"]
+    failures = 0
+    for tag, flux, between, last in (
+            ("cload_op_new", "*Cflux\nTOP, 11, 2.5\n", "", "*Cload, op=NEW\nTOP, 3, 5.\n"),
+            ("after_frequency", "*Cflux\nTOP, 11, 2.5\n", "*Step\n*Frequency\n2\n*End Step\n", ""),
+            ("after_buckle", "*Dflux\nE1, S2, 10.\n", "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n", "")):
+        got = review_run(HEAT_CUBE.format(flux, between, last), "heat_loads_kept_" + tag, dat_last_temperatures)
+        ok = bool(got) and all(abs(got.get(n, 0.0) - 1.0) < 1e-6 for n in (5, 6, 7, 8))
+        print(f"{'PASS' if ok else 'FAIL'}  heat_loads_kept ({tag}): top temperature in the last step "
+              f"{', '.join(f'{got[n]:.6f}' for n in sorted(got)) if got else 'none'} (q L / k = 1)")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("history_output_global_axes", "history *NODE OUTPUT on a *TRANSFORM node: printed in global "
        "axes, as the .frd")
 def check_history_output_global_axes(ccx, env, tmp, shared):
@@ -22145,6 +22357,87 @@ def check_explicit_increment_by_version(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     return failures
 
+
+
+RIGID_PARTIAL_SHELL = """*Node, nset=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0., 0.5, 0.
+5, 1., 0.5, 0.
+6, 2., 0.5, 0.
+7, 0., 1., 0.
+8, 1., 1., 0.
+9, 2., 1., 0.
+*Element, type=S4, elset=EALL
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+3, 4, 5, 8, 7
+4, 5, 6, 9, 8
+*Nset, nset=FAR
+3, 6, 9
+*Surface, name=SFAR, type=NODE
+FAR
+*Shell Section, elset=EALL, material=M
+0.1
+*Material, name=M
+*Elastic
+1000., 0.
+{coupling}*Boundary
+1, 1, 6
+4, 1, 6
+7, 1, 6
+*Step
+*Static
+*Cload
+3, 3, 0.005
+6, 3, 0.01
+9, 3, 0.005
+*Node Print, nset=NALL
+U
+*End Step
+"""
+
+
+@check("rigid_partial_shell_ref", "a *KINEMATIC coupling of DOF 3 only on a shell reference "
+       "node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs "
+       "them and couples nothing (the converter flags reduced physics for 2.24)")
+def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
+    # An S4 cantilever's tip edge coupled in DOF 3 to shell node 5 (review R07 #3): the knot
+    # beams cannot repair a coupling of some translations on a shell/beam reference node
+    # (_warn_rigid_unsupported).  ccx 2.23: "*ERROR in gen3dmpc ... must not be subject to a
+    # RIGID MPC"; 2.24 a *WARNING and the tip of the model without the coupling (0.6008).
+    new = ccx_since(ccx, env, "2.24")
+    version = "2.24" if new else "2.23"
+    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"
+    res = {}
+    for tag, coupling in (("coupled", "*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
+                                      "*Kinematic\n3, 3\n"), ("free", "")):
+        src = os.path.join(tmp, f"rigid_partial_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(RIGID_PARTIAL_SHELL.format(coupling=coupling))
+        out_inp = os.path.join(tmp, f"rigid_partial_{tag}.inp")
+        rep, conv = convert(src, out_inp, ccx_version=version)
+        d, status, out = run_ccx(ccx, env, out_inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+        res[tag] = (status, out, u.get(3), flag in conv.reduced_physics, rep.text())
+    st, out, tip, flagged, text = res["coupled"]
+    fst, ftip = res["free"][0], res["free"][2]
+    if new:
+        ok = st == "solved" and fst == "solved" and tip and ftip and \
+            abs(tip[2] - ftip[2]) <= 1e-9 * abs(ftip[2]) and flagged
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.24): {st}, tip uz "
+              f"{tip[2] if tip else None} against the uncoupled model's {ftip[2] if ftip else None}; "
+              f"{'flagged' if flagged else 'NOT flagged'} reduced physics")
+    else:
+        ok = st != "solved" and "*ERROR in gen3dmpc" in out and not flagged and \
+            "which ccx 2.23 rejects" in text
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.23): {st} "
+              f"({'stopped in gen3dmpc' if '*ERROR in gen3dmpc' in out else 'no gen3dmpc stop'}), "
+              f"{'flagged' if flagged else 'not flagged'}, warned of the stop: "
+              f"{'which ccx 2.23 rejects' in text}")
+    return 0 if ok else 1
 
 @check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
        "pressure on it reacts once")

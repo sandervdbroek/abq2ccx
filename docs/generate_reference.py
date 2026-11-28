@@ -189,7 +189,9 @@ TRANSLATED = {
         "earlier steps gave such loads, which ccx 2.23 applies there too); `*END STEP` ensured.",
     "*STATIC": "`RIKS` commented out by default, with `*NO ANALYSIS` in its place: ccx stops at "
         "that step (it would silently run it as plain static; reduced physics; `--approximate` "
-        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned).",
+        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM`, "
+        "`ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
+        "each acts on.",
     "*DYNAMIC TEMPERATURE-DISPLACEMENT": "commented out, with `*NO ANALYSIS` in its place: ccx 2.23 "
         "has no explicit coupled step (reduced physics). `--approximate` → ccx's transient `*COUPLED "
         "TEMPERATURE-DISPLACEMENT`, which keeps the mass: the deck's period, increments from 1/100 of it "
@@ -235,8 +237,11 @@ TRANSLATED = {
         "GRAV set holds several. Otherwise (a section of two factors, a user material, a factor "
         "that changes between steps, `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
         "with `DT`, `ROLLING`) a numerical control: ccx runs the true mass.",
-    "*FREQUENCY": "Abaqus-only params dropped; `EIGENSOLVER=SUBSPACE` max-frequency field blanked "
-        "(ccx reads it as the lower bound); `NORMALIZATION=DISPLACEMENT` noted (ccx mass-normalizes). "
+    "*FREQUENCY": "Abaqus-only params dropped; the data line holds the number of eigenvalues and the "
+        "lower and upper frequency (ccx reads a 4th field as a mass-scaling increment): shift points, "
+        "block sizes, vectors, iterations, AMS cut-offs dropped, `SUBSPACE`'s maximum (+12.5 %, as Abaqus) "
+        "as the upper bound; a positive lower bound or shift point warned (reduced physics). "
+        "`NORMALIZATION=DISPLACEMENT` noted (ccx mass-normalizes). "
         "The step's `*CLOAD` / `*DLOAD` / `*DSLOAD` are commented out: Abaqus ignores them. On "
         "`CPE8R` / `CPS8R` / `CAX8R` / `CPE6` / `CPS6` / `CAX6` warned: ccx 2.23 integrates their "
         "mass at 2 x 2 / 3 points, Abaqus fully (frequencies up to a few % high on coarse meshes).",
@@ -266,7 +271,8 @@ TRANSLATED = {
         "capacity (density × specific heat) and the body forces as they were — unless a dynamic or "
         "eigenvalue step needs the mass (then warned). A mechanical load that jumps at the start of "
         "such a step (no `AMPLITUDE`), or a BC that `*BOUNDARY, OP=NEW` releases there, is warned: "
-        "ccx's HHT integration overshoots the jump by 5 % at the first increment.",
+        "ccx's HHT integration overshoots the jump by 5 % at the first increment. A transient step "
+        "without `DELTMX` and `CETOL` gets `DIRECT` (Abaqus: fixed increments of the initial one).",
     "*MASS": "passed through; in a deck with a transient `*COUPLED TEMPERATURE-DISPLACEMENT` step "
         "divided by 10³⁰ with the densities (see there), times an explicit `*FIXED MASS SCALING` "
         "factor (see there). `TYPE=ANISOTROPIC` (ccx 2.23 has none) → "
@@ -437,7 +443,8 @@ TRANSLATED = {
             "(shell/beam rotations through knots, DOF 11 in thermal steps); `BEAM` → one "
             "`*RIGID BODY` per independent node (chained lines one body); `LINK` → linearised "
             "`*EQUATION` without `NLGEOM`, ccx `*MPC BEAM` with it (not on beam/shell/plane "
-            "nodes); `PLANE`/`STRAIGHT` kept; user MPCs and other types commented, line by line. "
+            "nodes); `PLANE`/`STRAIGHT` kept; user MPCs and other types commented, line by line; a "
+            "line starting with 0 continues the line before. "
             "On a node with a `*TRANSFORM` the equations are in its local DOFs, one local term "
             "per node (through an untransformed twin node where it would need several); a node "
             "without defined local axes, or a `TIE` on a transformed shell/beam node's "
@@ -453,7 +460,10 @@ TRANSLATED = {
         "`*EQUATION` ties to the linearised component to a held node; `AXIAL` → `SPRINGA` / "
         "`DASHPOTA`; `RIGID` and a model-data `*CONNECTOR MOTION` → constraints; a history "
         "`*CONNECTOR MOTION` / `LOAD` → `*BOUNDARY` / `*CLOAD` on the helper. Under `NLGEOM` only "
-        "the forms that stay exact (`--approximate`: the rest written linear, `[APPROX]`); other "
+        "the forms that stay exact (`--approximate`: the rest written linear, `[APPROX]`; a node "
+        "without rotations keeps fixed directions, warned); a behaviour, motion or load on the "
+        "rotation components of a `LINK` (or rigid `AXIAL`) is left out, warned; connectors "
+        "without a section, a section without connectors and an undefined `BEHAVIOR` are warned; other "
         "behaviours, other types and explicit-dynamics rotations on beam/shell nodes are "
         "commented out with the reason. On a "
         "node with a `*TRANSFORM` the rows are in its local DOFs, as ccx reads them (a rotation on "
@@ -474,7 +484,9 @@ TRANSLATED = {
     "*EQUATION": "set-name terms resolved to node numbers, multi-node sets paired in sorted order "
         "(as Abaqus does unless `UNSORTED`); terms reordered so the eliminated (first) DOF has no "
         "BC and is not eliminated elsewhere; an equation that follows from the others and zero "
-        "BCs (a duplicate, a loop's closing tie) dropped. A term on DOFs 4-6 of a rigid-body "
+        "BCs (a duplicate, a loop's closing tie) dropped. A shell/beam node with a term on DOFs "
+        "4-6 gets a force-free knot beam, as ccx takes such terms only at knots (an explicit deck: "
+        "warned, the terms lost). A term on DOFs 4-6 of a rigid-body "
         "reference point → its `ROT NODE`'s DOFs 1-3 (ccx ignores DOFs 4-6 of the REF NODE); an "
         "equation with a term on DOFs 4-6 of any other node with a `*TRANSFORM` is commented out "
         "(ccx 2.23 misreads such terms). Each equation of a card is resolved on its own.",
@@ -488,7 +500,8 @@ TRANSLATED = {
         "member's lines joined (ccx 2.23 exits on two couplings of one node; the reference node's "
         "DOFs 4-6 then take BCs and moments natively); rotation lines on shell/beam nodes "
         "become `*EQUATION` ties (see `*COUPLING / *KINEMATIC`), on other nodes they are dropped "
-        "(reduced physics).",
+        "(solid nodes have none: exact). Several cards on one reference node become one card (with "
+        "a `*COUPLING` + `*KINEMATIC` of the same DOFs: one coupling of all their nodes).",
     "*COUPLING / *KINEMATIC": "`REF NODE` set → node number; empty `*KINEMATIC` (Abaqus: all "
         "DOFs) → `1, 3`, which moves the nodes rigidly with the reference node's translations and "
         "rotations (`validate_with_ccx.py kinematic_all_dofs`: the same as `*RIGID BODY`); a "
@@ -697,7 +710,11 @@ TRANSLATED = {
         "accepted.)",
     "*RESTART": "keeps `WRITE`/`READ`/`FREQUENCY`/`STEP`; other params dropped.",
     "*CONTROLS": "`ANALYSIS=DISCONTINUOUS` → `PARAMETERS=TIME INCREMENTATION` with I0 = 8, IR = 10, "
-        "the values Abaqus sets (numerical only); otherwise emitted as-is.",
+        "the values Abaqus sets (numerical only); `PARAMETERS=FIELD` for a field other than the "
+        "displacements (temperatures in a heat transfer step) commented out: ccx has one set; "
+        "otherwise emitted as-is.",
+    "*CONTACT DAMPING": "`DEFINITION=CRITICAL DAMPING FRACTION` (Abaqus/Explicit) commented out, "
+        "reduced physics: ccx would read the fraction as a damping coefficient; otherwise emitted as-is.",
     "*MODEL CHANGE": "`TYPE=ELEMENT` (Abaqus' default) written where none is given: ccx 2.23 stops "
         "without `TYPE`. Beam, truss, shell, membrane and plane elements the first step removes never "
         "come back in ccx (it expands its elements after that step): an `ADD` of them is warned, "

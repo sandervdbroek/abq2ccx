@@ -305,6 +305,8 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 - `distributing_mass_ref`: a test mass on a distributing coupling's reference node
 - `shaker_assembly`: a CAE shaker-table model: bolts, a test mass, modes and base excitation
 - `ssd_prestressed_bar`: steady-state dynamics on the modes about an NLGEOM preload
+- `equation_rotation_joint`: two beams joined by \*EQUATION on DOFs 1-6 (knots for the rotations)
+- `kinematic_coupling_cards_merged`: two legacy \*KINEMATIC COUPLING cards (or one and a \*COUPLING) on one reference node
 - `tie_slave_trimmed`: a \*TIE slave surface far larger than its master, trimmed
 - `assembly_rotated_instances`: assembly flattening: a turned instance against the same model written flat
 - `pretension_one_member_set`: \*PRE-TENSION SECTION, NODE= / ELEMENT= a one-member set (as Abaqus allows)
@@ -395,11 +397,14 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 - `static_then_heat`: a \*STATIC step, then \*HEAT TRANSFER, no initial temperatures
 - `shell_finite_rotation`: shell-node rotations about two axes under NLGEOM: the rotation vector as ccx's mean-rotation angles
 - `table_temperatures`: temperature-dependent material data without initial temperatures
+- `frequency_card_fields`: \*FREQUENCY data lines of each eigensolver: the eigenfrequencies of the plain card (ccx reads a 4th field as a mass-scaling increment)
+- `heat_loads_kept`: heat fluxes across a \*CLOAD, OP=NEW and after \*FREQUENCY / \*BUCKLE steps: the top temperature of a heated cube stays q L / k
 - `history_output_global_axes`: history \*NODE OUTPUT on a \*TRANSFORM node: printed in global axes, as the .frd
 - `beam_section_forces`: beam SF / SM as ccx's \*EL FILE, SECTION FORCES: a cantilever against beam theory
 - `friction_stick_slope`: a block pushed sideways under pressure: the friction force mu N (ccx 2.24 has no default stick slope)
 - `hyperelastic_zero_higher_d`: a Yeoh cube with D2 = D3 = 0 in confined compression: the stresses against the closed form (ccx 2.24 stops on a zero D2)
 - `explicit_increment_by_version`: explicit C3D8R and C3D8I bars: ccx's stable increment against the converter's estimate for the ccx that runs (2.24 changed both elements' factors), and the C3D8R bar's 20 output frames against 1-D wave theory
+- `rigid_partial_shell_ref`: a \*KINEMATIC coupling of DOF 3 only on a shell reference node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs them and couples nothing (the converter flags reduced physics for 2.24)
 - `surface_combine_union`: \*SURFACE, COMBINE=UNION of two surfaces that share a face: a pressure on it reacts once
 - `other_decks`: other decks: confirm they are accepted and solve
 <!-- end of the generated checks -->
