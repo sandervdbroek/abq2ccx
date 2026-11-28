@@ -25,8 +25,8 @@ abq2ccx INPUT.inp OUTPUT.inp [options]                    # into OUTPUT.inp
 With two `.inp` files, the second is the output when it does not exist yet or abq2ccx wrote
 it (so a rerun overwrites it); two existing Abaqus decks convert as a batch.
 
-No output overwrites an Abaqus deck: not an input (also under `-o`), nor an existing `.inp`
-that abq2ccx did not write (name another output or remove the file). Two inputs whose outputs
+No output overwrites an input (also under `-o`), nor any existing file that abq2ccx did not
+write, an empty one aside (name another output or remove the file). Two inputs whose outputs
 would have one name (`a/m.inp b/m.inp --outdir out`) are a usage error, and an input that
 abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 
@@ -39,7 +39,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--abaqus-umat` | write `*USER MATERIAL` materials for ccx's Abaqus-UMAT interface, to run a ccx built with the deck's UMAT ([below](#--abaqus-umat)) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
 | `--check` | parse, convert and report; write nothing |
-| `--strict` | exit 3 if the conversion produced warnings or commented-out cards; ccx is then not run |
+| `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
 | `--json` | print one JSON object per deck per line on stdout ([batch triage](#batch-triage)) |
 | `--summary FILE.csv` | write one CSV row per deck ([batch triage](#batch-triage)) |
 | `--debug` | on an internal error (exit 4), print the Python traceback |
@@ -49,16 +49,21 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
 | `--version`, `-h` | version; help |
 
-**Exit codes** (of a batch, the highest of its decks'):
+**Exit codes** (of a batch, the most serious of its decks': `4`, else `1`, else `5`, else `3`):
 
 | Code | Meaning |
 | --- | --- |
 | `0` | converted |
 | `1` | nothing converted: a file that cannot be read (a folder, a binary file) or written, a pattern no file matches, a deck with an element on an undefined node (Abaqus stops on it too), a model without a node, or a single input that abq2ccx wrote |
 | `2` | usage error |
-| `3` | findings: with `--strict`, any warning or commented-out card; with or without it, a keyword that is none of Abaqus' or ccx's (a misspelled `*BOUNDRY`), which Abaqus stops on |
+| `3` | `--strict` findings: any warning or commented-out card |
 | `4` | internal conversion error, a bug: the message names the card (`file:line`) or the pass where it failed, and the traceback goes into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but check it for private paths before posting); please report it at [the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one that fails the same way |
 | `5` | `--run`: ccx could not be run, or did not solve the deck with finite results |
+
+A keyword that is none of Abaqus' or ccx's (a misspelled `*BOUNDRY`, which Abaqus stops on)
+is warned with the keywords spelled like it, commented out, flagged as reduced physics and
+listed in `--json`'s `unknown_keywords`; like any other finding it exits 0, or 3 with
+`--strict`.
 
 `--run` fails when ccx
 stops with an `*ERROR`, crashes, writes NaN/Inf results or runs a step that sets up no

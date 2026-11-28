@@ -28658,6 +28658,15 @@ def test_no_output_overwrites_an_abaqus_deck():
             code, err, _ = _cli([deck, "-o", out])
             assert code == 2 and ("is an input deck" in err or "is no deck abq2ccx wrote" in err), err
         assert _read(deck) == HEX_MODEL and _read(other) == HEX_MODEL
+        # whatever its name: any file abq2ccx did not write
+        for name in ("notes.txt", "notes", "old.INP.bak"):
+            mine = os.path.join(d, name)
+            with open(mine, "w", encoding="utf-8") as fh:
+                fh.write("my notes\n")
+            code, err, _ = _cli([deck, "-o", mine, "--quiet", "--no-log"])
+            assert code == 2 and "is no deck abq2ccx wrote" in err and _read(mine) == "my notes\n", (name, err)
+        out = os.path.join(d, "out.txt")
+        assert [_cli([deck, "-o", out, "--quiet", "--no-log"])[0] for _ in range(2)] == [0, 0]
         # an empty file, a new one and a deck abq2ccx wrote are written
         empty = os.path.join(d, "empty.inp")
         open(empty, "w").close()
@@ -28690,6 +28699,65 @@ def test_two_inputs_with_one_output_name_are_a_usage_error():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_fortran_of_a_user_subroutine_is_no_keyword():
+    # "     *   ROTATE(3,3)" (a continuation in column 6) and "*" comments among inline
+    # Fortran were read as unknown keywords
+    source = ("*User subroutine\n      SUBROUTINE UMAT(STRESS, STATEV,\n     * DDSDDE, SSE=1,\n"
+              "     *          ROTATE(3,3), IWKDIR(3,24)\n*  a comment of the source\n"
+              "     *      'There is no slip direction normal to the slip planes!'\n      END\n")
+    deck = HEX_MODEL + source + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+    body, conv, rep = convert_str(deck)
+    assert rep.unknown_keywords == [] and "unknown keyword" not in rep.text(), rep.text()
+    card = body[body.index("** *USER SUBROUTINE"):body.index("*STEP")]
+    assert "** *          ROTATE(3,3), IWKDIR(3,24)\n** *  a comment of the source" in card, card
+    assert "*STEP\n*STATIC\n*CLOAD\n7, 3, 1." in body, body[-600:]
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    i = [b.keyword for b in blocks].index("USER SUBROUTINE")
+    assert len(blocks[i].data) == 6 and blocks[i + 1].keyword == "STEP", blocks[i].data
+    # the cards of free text are all keywords
+    for kw in ("HEADING", "PARAMETER", "PARAMETER TABLE", "PARAMETER TABLE TYPE", "PROPERTY TABLE",
+               "PROPERTY TABLE TYPE", "USER SUBROUTINE", "USERSUBROUTINES", "DEPVAR"):
+        assert A.known_keyword(kw), kw
+
+
+def test_a_terminal_gets_no_raw_bytes():
+    # a file that is no text was echoed on stderr, control characters and all
+    d = tempfile.mkdtemp()
+    try:
+        junk = os.path.join(d, "junk.inp")
+        with open(junk, "wb") as fh:
+            fh.write(b"#\xe9\xff\x1b[31mred\x07\x08\nmore \x9b\xfe\n")
+        escape = _write_decks(d, esc=HEX_MODEL + "*\x1b[31mX\n")[0]
+        for args in ([junk, "--check"], [escape, "--check"], [escape, "--check", "--strict"]):
+            code, err, _ = _cli(args)
+            assert not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]", err), (args, repr(err))
+        code, err, _ = _cli([escape, "--check"])
+        assert "\\x1b[31M" in err or "\\x1b[31m" in err.lower(), err
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_paths_are_compared_as_their_file_system_does():
+    # macOS' case was ignored on every volume, a case-sensitive one's too
+    d = tempfile.mkdtemp()
+    try:
+        _write_decks(d, a=HEX_MODEL)
+        blind = os.path.exists(os.path.join(d, "A.INP"))
+        assert A._case_blind(os.path.realpath(d)) == blind
+        for folder in (d, os.path.join(d, "new", "empty")):
+            same = A._path_key(os.path.join(folder, "m.inp")) == A._path_key(os.path.join(folder, "M.INP"))
+            assert same == blind, folder
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_a_converted_deck_is_not_converted_again():
     # a second run of '*.inp' converted the converter's own output (one_ccx_ccx.inp)
     import json
@@ -28713,8 +28781,8 @@ def test_a_converted_deck_is_not_converted_again():
         shutil.rmtree(d, ignore_errors=True)
 
 
-def test_a_misspelled_keyword_is_unknown_and_exits_3():
-    # *BOUNDRY was "no CalculiX equivalent", exit 0, and the deck lost its BCs
+def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
+    # *BOUNDRY was "no CalculiX equivalent", and the deck lost its BCs without saying why
     import json
     deck = HEX_MODEL.replace("*Boundary\n", "*Boundry\n") + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
     body, conv, rep = convert_str(deck)
@@ -28722,6 +28790,10 @@ def test_a_misspelled_keyword_is_unknown_and_exits_3():
     assert rep.unknown_keywords == ["BOUNDRY"] and "unknown keyword *BOUNDRY" in conv.reduced_physics
     assert "** abq2ccx: unknown keyword *BOUNDRY: commented out\n** *BOUNDRY\n" in body
     assert rep.n_commented == 1 and "no CalculiX equivalent" not in rep.text()
+    # one warning, its own; beside other reduced physics the summary names it too
+    assert rep.n_warnings == 1 and "Reduced physics" not in rep.text(), rep.text()
+    both = convert_str(deck.replace("*Step\n", "*Include, input=nowhere.inc\n*Step\n"))[2]
+    assert both.n_warnings >= 3 and "Reduced physics" in both.text(), both.text()
     # a keyword Abaqus has that ccx lacks is not unknown; a card of an instance is flagged too
     assert convert_str(HEX_MODEL + "*Viscoelastic\n")[2].unknown_keywords == []
     assert convert_str(_instanced(HEX + "*Boundry\n1, 1\n"))[2].unknown_keywords == ["BOUNDRY"]
@@ -28733,11 +28805,11 @@ def test_a_misspelled_keyword_is_unknown_and_exits_3():
     d = tempfile.mkdtemp()
     try:
         path = _write_decks(d, typo=deck)[0]
-        for extra in ([], ["--strict"], ["--check"]):
+        for extra, want in (([], 0), (["--strict"], 3), (["--check"], 0)):
             code, err, out = _cli([path, "--json"] + extra)
             doc = json.loads(out)
-            assert code == 3 and doc["exit_code"] == 3 and not doc["ok"], (extra, code)
-            assert doc["unknown_keywords"] == ["BOUNDRY"]
+            assert code == want and doc["exit_code"] == want and not doc["ok"], (extra, code)
+            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 1
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -28795,7 +28867,23 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
         finally:
             A.run_ccx = real
         assert code == 5 and json.loads(out)["run"]["error"] == "*ERROR reading *STEP: bad", out
-        assert batch[0] == 5 and "converted 1/2 deck(s); 1 failed, ccx failed on 1\n" in batch[1], batch
+        # a batch's code is the most serious of its decks': a deck not converted (1) over a ccx
+        # failure (5), and a converter crash (4) over both
+        assert batch[0] == 1 and "converted 1/2 deck(s); 1 failed, ccx failed on 1\n" in batch[1], batch
+        crash = _write_decks(d, crash=HEX_MODEL + "** crash\n*Nset, nset=CRASH\n1\n")[0]
+        planner = A.Converter._plan_deck_facts
+
+        def boom(self, blocks):
+            if any(b.param("NSET") == "CRASH" for b in blocks):
+                raise ZeroDivisionError("boom")
+            return planner(self, blocks)
+        A.run_ccx, A.Converter._plan_deck_facts = fail, boom
+        try:
+            codes = [_cli(args + ["--quiet"])[0] for args in
+                     ([good, crash, "--run"], [crash, empty, good, "--run"], [good, "--run"])]
+        finally:
+            A.run_ccx, A.Converter._plan_deck_facts = real, planner
+        assert codes == [4, 4, 5], codes
     finally:
         if saved is not None:
             os.environ["CCX"] = saved
