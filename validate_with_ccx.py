@@ -16337,7 +16337,8 @@ def check_review1(ccx, env, tmp, shared):
         if exp != "ORTHO":                          # (ccx stops on it: converted only)
             with open(os.path.join(tmp, f"{tag}_src.inp"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
-        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"))
+        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"),
+                          ccx_version="2.24" if keeps else "2.23")     # (flagged for 2.23 only)
         with open(os.path.join(tmp, f"{tag}_flag.inp"), encoding="utf-8") as fh:
             card = next((ln for ln in fh if ln.startswith("*EXPANSION")), "").strip()
         got[(exp, nl)] = (u.get(2) if u is not None else None, flag in conv.reduced_physics, card)
@@ -16345,13 +16346,14 @@ def check_review1(ccx, env, tmp, shared):
     if ok:
         (lin, f0, _), (nlg, f1, _), (_, _, aniso) = got[("ORTHO", False)], got[("ORTHO", True)], got[("ANISO", True)]
         ok = max(abs(lin[0] - 0.0070710678), abs(lin[1] + 0.0070710678)) < 1e-7 and not f0 and \
-            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 and aniso == "*EXPANSION, TYPE=ANISO"
+            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 != keeps and aniso == "*EXPANSION, TYPE=ANISO"
         print(f"{'PASS' if ok else 'FAIL'}  inclined_shell_expansion (an S4 at -45 degrees about z with "
               f"an ORTHO expansion along direction 1, heated by 10): node 2 at ({lin[0]:.7g}, {lin[1]:.7g}) "
               f"in a linear step (0.007071, -0.007071), {'flagged' if f0 else 'not flagged'}; "
               f"x {nlg[0]:.7g} under NLGEOM ({'ccx 2.24 keeps' if keeps else 'ccx drops'} the turned "
               f"shear: {under_nlgeom:.7g}), "
-              f"{'flagged' if f1 else 'NOT flagged'} reduced physics; zero-shear ANISO written as "
+              f"{'flagged' if f1 else 'not flagged'} reduced physics (for ccx {'2.24' if keeps else '2.23'}); "
+              f"zero-shear ANISO written as "
               f"'{aniso}'")
     else:
         print("FAIL  inclined_shell_expansion: a run gave no results")
@@ -21937,6 +21939,87 @@ def check_explicit_increment_by_version(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     return failures
 
+
+
+RIGID_PARTIAL_SHELL = """*Node, nset=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0., 0.5, 0.
+5, 1., 0.5, 0.
+6, 2., 0.5, 0.
+7, 0., 1., 0.
+8, 1., 1., 0.
+9, 2., 1., 0.
+*Element, type=S4, elset=EALL
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+3, 4, 5, 8, 7
+4, 5, 6, 9, 8
+*Nset, nset=FAR
+3, 6, 9
+*Surface, name=SFAR, type=NODE
+FAR
+*Shell Section, elset=EALL, material=M
+0.1
+*Material, name=M
+*Elastic
+1000., 0.
+{coupling}*Boundary
+1, 1, 6
+4, 1, 6
+7, 1, 6
+*Step
+*Static
+*Cload
+3, 3, 0.005
+6, 3, 0.01
+9, 3, 0.005
+*Node Print, nset=NALL
+U
+*End Step
+"""
+
+
+@check("rigid_partial_shell_ref", "a *KINEMATIC coupling of DOF 3 only on a shell reference "
+       "node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs "
+       "them and couples nothing (the converter flags reduced physics for 2.24)")
+def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
+    # An S4 cantilever's tip edge coupled in DOF 3 to shell node 5 (review R07 #3): the knot
+    # beams cannot repair a coupling of some translations on a shell/beam reference node
+    # (_warn_rigid_unsupported).  ccx 2.23: "*ERROR in gen3dmpc ... must not be subject to a
+    # RIGID MPC"; 2.24 a *WARNING and the tip of the model without the coupling (0.6008).
+    new = ccx_since(ccx, env, "2.24")
+    version = "2.24" if new else "2.23"
+    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"
+    res = {}
+    for tag, coupling in (("coupled", "*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
+                                      "*Kinematic\n3, 3\n"), ("free", "")):
+        src = os.path.join(tmp, f"rigid_partial_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(RIGID_PARTIAL_SHELL.format(coupling=coupling))
+        out_inp = os.path.join(tmp, f"rigid_partial_{tag}.inp")
+        rep, conv = convert(src, out_inp, ccx_version=version)
+        d, status, out = run_ccx(ccx, env, out_inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+        res[tag] = (status, out, u.get(3), flag in conv.reduced_physics, rep.text())
+    st, out, tip, flagged, text = res["coupled"]
+    fst, ftip = res["free"][0], res["free"][2]
+    if new:
+        ok = st == "solved" and fst == "solved" and tip and ftip and \
+            abs(tip[2] - ftip[2]) <= 1e-9 * abs(ftip[2]) and flagged
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.24): {st}, tip uz "
+              f"{tip[2] if tip else None} against the uncoupled model's {ftip[2] if ftip else None}; "
+              f"{'flagged' if flagged else 'NOT flagged'} reduced physics")
+    else:
+        ok = st != "solved" and "*ERROR in gen3dmpc" in out and not flagged and \
+            "which ccx 2.23 rejects" in text
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.23): {st} "
+              f"({'stopped in gen3dmpc' if '*ERROR in gen3dmpc' in out else 'no gen3dmpc stop'}), "
+              f"{'flagged' if flagged else 'not flagged'}, warned of the stop: "
+              f"{'which ccx 2.23 rejects' in text}")
+    return 0 if ok else 1
 
 @check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
        "pressure on it reacts once")
