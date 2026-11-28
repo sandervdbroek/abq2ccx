@@ -20656,6 +20656,25 @@ def test_run_without_ccx_says_how_to_install_it():
         "(conda install -c conda-forge calculix=2.23)" in err.getvalue(), err.getvalue()
 
 
+def _keeps_ccx_caches(test):
+    """``test`` leaving abq2ccx's caches of ccx versions and warnings as it found them: its
+    fake executables stayed there, and it failed when run twice in one process."""
+    import functools
+
+    @functools.wraps(test)
+    def run():
+        versions, warned = dict(A._ccx_versions), set(A._ccx_warned)
+        try:
+            test()
+        finally:
+            A._ccx_versions.clear()
+            A._ccx_versions.update(versions)
+            A._ccx_warned.clear()
+            A._ccx_warned.update(warned)
+    return run
+
+
+@_keeps_ccx_caches
 def test_ccx_version_is_read_and_checked():
     import contextlib
 
@@ -24181,6 +24200,88 @@ def test_validate_checks_are_listed_and_selected_by_name_or_glob():
             assert exc.code == 2, (argv, exc.code)
         else:
             raise AssertionError(f"{argv} selected checks")
+
+
+def test_validate_names_its_ccx_and_gives_it_one_thread():
+    # validate_with_ccx.py ran any ccx without naming its version, and with the shell's
+    # OMP_NUM_THREADS (4 failed a buckling check).  A build whose version cannot be read counts
+    # as the newest in what a check expects
+    import validate_with_ccx as V
+    fakes = {"/fake/v_old": "2.21", "/fake/v_target": A.CCX_VERSIONS[-1], "/fake/v_new": "2.30",
+             "/fake/v_unknown": None, "/fake/v_dev": "DEVELOPMENT"}
+    seen = []
+    real, threads = A.run_ccx_job, os.environ.get("OMP_NUM_THREADS")
+    A._ccx_versions.update(fakes)
+    A.run_ccx_job = lambda cmd, cwd, env, *a, **kw: seen.append(env.get("OMP_NUM_THREADS"))
+    os.environ["OMP_NUM_THREADS"] = "4"
+    try:
+        assert V.ccx_header("/fake/v_target", {}) == \
+            [f"Using ccx: /fake/v_target (ccx {A.CCX_VERSIONS[-1]})"]
+        old, unknown = V.ccx_header("/fake/v_old", {}), V.ccx_header("/fake/v_unknown", {})
+        assert old[0] == "Using ccx: /fake/v_old (ccx 2.21)" and "ccx 2.21 is not one of" in old[1]
+        assert unknown[0].endswith("(ccx version unknown)") and unknown[1].startswith("WARNING: ")
+        since = {name: V.ccx_since(name, {}, "2.24") for name in fakes}
+        assert since["/fake/v_old"] is False and since["/fake/v_new"] is True
+        assert since["/fake/v_unknown"] is True and since["/fake/v_dev"] is True
+        assert V.ccx_header("/fake/v_dev", {})[0].endswith("(ccx version unknown)")
+        assert V.ccx_since("/fake/v_old", {}, "2.9") is True
+        V.ccx_job("ccx", {}, "d")
+        V.ccx_job("ccx", {"OMP_NUM_THREADS": "2"}, "d")          # the caller's setting stays
+        assert seen == ["1", "2"], seen
+        assert V.eigen_apart([1.0, 100.0], [1.0 + 5e-7, 100.0]) < 1e-6 < V.eigen_apart([1.0], [1.00001])
+        assert V.eigen_apart([1.0], [1.0, 2.0]) == V.eigen_apart([], []) == math.inf
+    finally:
+        A.run_ccx_job = real
+        for name in fakes:
+            A._ccx_versions.pop(name, None)
+        if threads is None:
+            del os.environ["OMP_NUM_THREADS"]
+        else:
+            os.environ["OMP_NUM_THREADS"] = threads
+
+
+def test_version_check_test_leaves_no_state_behind():
+    # (it left its fake executables in the caches, and failed when run twice in one process)
+    before = dict(A._ccx_versions), set(A._ccx_warned)
+    test_ccx_version_is_read_and_checked()
+    test_ccx_version_is_read_and_checked()
+    assert (dict(A._ccx_versions), set(A._ccx_warned)) == before
+
+
+def test_script_runner_shows_every_failure_and_runs_the_rest():
+    # run as a script, this file printed "FAIL  name:" without a line for an assert without a
+    # message, and any other exception ended the run: its last block, run on four stand-ins
+    import contextlib
+    with open(__file__, encoding="utf-8") as fh:
+        source = fh.read()
+    block = source[source.rindex('\nif __name__ == "__main__":'):]
+
+    def test_a():
+        assert 1 == 2
+
+    def test_b():
+        raise TypeError("a type error")
+
+    def test_c():
+        sys.exit(0)
+
+    def test_d():
+        pass
+    scope = {"__name__": "__main__", "sys": sys, "test_a": test_a, "test_b": test_b, "test_c": test_c,
+             "test_d": test_d}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(compile(block, "runner", "exec"), scope)
+        except SystemExit as exc:
+            code = exc.code
+    text = out.getvalue()
+    assert code == 1 and "PASS  test_d\n" in text and "\n1/4 passed\n" in text, text
+    assert "3 failed: test_a, test_b, test_c\n" in text, text
+    for name, kind in (("test_a", "AssertionError"), ("test_b", "TypeError"), ("test_c", "SystemExit")):
+        assert f"FAIL  {name} ({kind})\nTraceback (most recent call last):\n" in text, text
+    # the failing lines are shown, the assert's too
+    assert "    assert 1 == 2\n" in text and "TypeError: a type error\n" in text, text
 
 
 def test_material_ends_at_a_gasket_or_connector_behavior():
@@ -28399,19 +28500,24 @@ def test_s8r_strips_written_as_s8_under_approximate():
 
 if __name__ == "__main__":
     import inspect
+    import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = 0
+    failed = []
     for fn in tests:
         try:
             need = [n for n, p in inspect.signature(fn).parameters.items()
                     if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
-            if need:                # pytest fixtures: CI runs this file as a script, passing none
+            if need:                # pytest fixtures: CI also runs this file as a script
                 raise AssertionError(f"takes {', '.join(need)} (no pytest fixtures here: CI runs "
                                      "this file as a script)")
             fn()
             print(f"PASS  {fn.__name__}")
-        except AssertionError as exc:
-            failed += 1
-            print(f"FAIL  {fn.__name__}: {exc}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+        except (Exception, SystemExit) as exc:       # any failure: the next test still runs
+            failed.append(fn.__name__)
+            encoding = sys.stdout.encoding or "utf-8"       # (a cp1252 console or redirect)
+            text = f"FAIL  {fn.__name__} ({type(exc).__name__})\n{traceback.format_exc()}"
+            print(text.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
+    print(f"\n{len(tests) - len(failed)}/{len(tests)} passed")
+    if failed:
+        print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)

@@ -14,14 +14,17 @@ generated: edit the generator, not the `.md`). The corpus solve test runs every 
 in ccx and takes about ten minutes; run ccx under a file-size cap (`ulimit -f 4194304`) so
 that a runaway job cannot fill the disk.
 
-**CI.** GitHub Actions ([`ci.yml`](../.github/workflows/ci.yml)) run on every push and pull
-request: the unit tests, the generated-reference check and a `pip install .` on Ubuntu, macOS
+**CI.** GitHub Actions ([`ci.yml`](../.github/workflows/ci.yml)) run on every pull request
+and every push to `main` (a newer push to a pull request cancels its older run): the unit tests
+(as a script and under pytest), the corpus tests that need no corpus (under pytest), the
+generated-reference check and a `pip install .` on Ubuntu, macOS
 and Windows with Python 3.9 (the oldest supported) and the newest; and `validate_with_ccx.py`
 and an `abq2ccx --run` on Ubuntu and on Windows (there on Python 3.13, whose `open()` still
 defaults to the code page) with conda-forge's `calculix` 2.23 build 2 (`calculix-2.23-pl5321h484372f_2`;
 on Windows built by MinGW GCC against the UCRT), so CI solves with the ccx the checks were
 written on (Ubuntu packages 2.21; later conda-forge builds of 2.23 add fixes made after its
-release). The two runs agree
+release). Two more legs run the same with conda-forge's `calculix` 2.24; they may fail without
+failing the workflow. Every leg keeps its `validate.log` as an artifact. The two 2.23 runs agree
 to every printed digit except how NaN is spelled (`-NAN` on Linux, `-NAN(IND)` on Windows)
 and the sixth digit of one buckling factor. ARPACK converges it only to `*BUCKLE`'s default
 accuracy of 1 %, so each platform's BLAS lands on its own value: 223458 on Linux, 223460 on
@@ -87,6 +90,13 @@ Each check is a function `check_<name>(ccx, env, tmp, shared)` registered with
 count. `--list` prints the names; `--only NAME[,NAME...]` (names or globs, e.g. `'t14*'`) runs
 those checks and the ones they `need`. `shared` holds `shared_helpers()` (`review_run`,
 `same`, ...) and the results a check leaves for later ones.
+
+The run opens with ccx's path and version, and a warning when the version is not one of
+`abq2ccx.CCX_VERSIONS`. A check that expects another result of a newer ccx asks
+`ccx_since(ccx, env, "2.24")` (a build whose version cannot be read, `Version DEVELOPMENT`,
+counts as the newest). ccx gets one thread, whatever the shell sets, unless a check sets
+`OMP_NUM_THREADS`; eigenvalues and buckling factors of two decks are compared to 1e-6
+(`eigen_apart`).
 
 | Example | Check | Reference | Agreement |
 | --- | --- | --- | --- |
@@ -255,7 +265,8 @@ The tests:
   faithful solve while the converter drops its material model or replaces its element;
   `solver_differs` sits only on `expect_solve` decks. Always runs.
 * `test_corpus_solves` — runs every `expect_solve` and `parse_only` deck in ccx (300 s and
-  100 MB of output each, as validate runs it). The judge, `classify_ccx_run` (shared with
+  100 MB of output each, one thread, as validate runs it) and names every deck that fails, after
+  all have run. The judge, `classify_ccx_run` (shared with
   `--run` and `validate_with_ccx.py`), calls a run **solved** when ccx exits 0, prints "Job
   finished" without an `*ERROR` or a crash message on stdout or stderr, runs analysis steps
   that each show a solve (the structure of the step's matrix or its number of equations),
@@ -311,6 +322,22 @@ Every one of them was checked to fail no worse than the original, unconverted de
 a first error often only exposes a second, fundamental one behind it, so the converter aims
 to translate or clearly flag each incompatibility rather than to make a deck run at any
 cost.
+
+### Census: what changes between two ccx binaries
+
+[`tools/corpus_census.py`](../tools/corpus_census.py) converts each gated deck once (`--all`:
+every deck; `--only NAME,...`) and runs it in each `--ccx` as the gate does, `--jobs` decks at
+once (3). Each binary gets a JSON-lines file with every deck's verdict, first `*ERROR`, seconds
+and a fingerprint of its results; a stopped run goes on where it was. `--compare` prints the
+verdicts that changed and the results more than 1e-4 apart.
+
+```bash
+python3 -I tools/corpus_census.py --ccx 223=/path/to/ccx-2.23 --ccx 224=/path/to/ccx-2.24
+```
+
+```bash
+python3 -I tools/corpus_census.py --compare ccx-census/223.jsonl ccx-census/224.jsonl
+```
 
 ### The UMAT tier
 

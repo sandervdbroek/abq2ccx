@@ -41,10 +41,14 @@ run without network. The bundled ``examples/`` are exercised by ``test_convert.p
 import contextlib
 import hashlib
 import io
+import json
+import ntpath
 import os
 import shutil
 import sys
 import tempfile
+import types
+import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -130,11 +134,23 @@ def expected_solve(text):
                              for c in cards) else "solved"
 
 
+def announce_ccx(ccx, env):
+    """Print which ccx the gate runs and its version (V.ccx_header), warn where it is not one
+    abq2ccx targets (pytest lists the warning in its summary, a passing run's too), and return
+    that line for a failure's message."""
+    header = V.ccx_header(ccx, env)
+    print("\n".join(header))
+    for line in header[1:]:
+        warnings.warn(line)
+    return header[0]
+
+
 def run_ccx(ccx, env, text, read=None, timeout=300):
-    """The solve judge's verdict on ``text`` in ccx ("timeout" after ``timeout`` seconds); with
-    ``read`` (a function of the job path without its extension, run on the result files before
-    they are deleted) the pair (verdict, what it returns): None when the job did not solve, the
-    exception when the results do not hold what it reads."""
+    """The solve judge's verdict on ``text`` in ccx ("timeout" after ``timeout`` seconds, one
+    thread unless ``env`` sets OMP_NUM_THREADS); with ``read`` (a function of the job path
+    without its extension, run on the result files before they are deleted) the pair
+    (verdict, what it returns): None when the job did not solve, the exception when the results
+    do not hold what it reads."""
     d = tempfile.mkdtemp()
     open(os.path.join(d, "job.inp"), "w", encoding="utf-8", newline="\n").write(text)
     try:
@@ -337,6 +353,22 @@ def test_fetch_companions():
         F.download = real
 
 
+def test_fetch_companions_urls_on_windows():
+    """On Windows corpus/fetch.py asked for a companion in a folder as sub%5Cmesh.inp
+    (offline: fetch.py with Windows' path functions, a fake download)."""
+    import fetch as F
+    asked = []
+
+    def fake(url):
+        asked.append(url)
+        raise OSError("offline")
+    windows = types.SimpleNamespace(path=ntpath, sep=ntpath.sep)
+    with replaced((F, "os", windows), (F, "download", fake)):
+        F.companions({"name": "a", "url": "https://x/d/a.inp"}, "*INCLUDE, INPUT=sub/mesh.inp\n",
+                     "dest", {}, set())
+    assert asked == ["https://x/d/sub/mesh.inp"], asked
+
+
 def test_classify_ccx_run():
     """The solve judge itself (no ccx needed)."""
     ok = (" STEP            1\n\n Static analysis was selected\n\n Determining the structure of "
@@ -494,21 +526,30 @@ def test_classify_ccx_run():
 
 def test_corpus_solves():
     """expect_solve decks must solve and parse_only decks must be accepted by ccx
-    (if ccx is available)."""
+    (if ccx is available).  Every deck runs; the failure names all that did not."""
     decks = present()
     ccx, env = V.find_ccx()
     if not decks or not ccx:
         print("no corpus files or no ccx found — skipping solve checks.")
         return
+    header = announce_ccx(ccx, env)
+    failures = []
     for e in sorted(decks, key=lambda x: x["name"]):
-        if e["expect_solve"]:
+        if not (e["expect_solve"] or e.get("parse_only")):
+            continue
+        try:
             text = convert(e["name"])[0]
-            status, want = run_ccx(ccx, env, text), expected_solve(text)
-            assert status == want, f"{e['name']}: expected {want!r} from ccx, got {status!r}"
-        elif e.get("parse_only"):
-            status = run_ccx(ccx, env, convert(e["name"])[0])
-            assert status in ("accepted", "solved"), \
-                f"{e['name']}: mesh-only deck was rejected by ccx ({status!r})"
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{e['name']}: the conversion raised {type(exc).__name__}: {exc}")
+            continue
+        status = run_ccx(ccx, env, text)
+        if e["expect_solve"]:
+            want = expected_solve(text)
+            if status != want:
+                failures.append(f"{e['name']}: expected {want!r} from ccx, got {status!r}")
+        elif status not in ("accepted", "solved"):
+            failures.append(f"{e['name']}: mesh-only deck was rejected by ccx ({status!r})")
+    assert not failures, f"{len(failures)} deck(s) failed ({header}):\n" + "\n".join(failures)
 
 
 def eigenvalues(dat_path):
@@ -533,6 +574,7 @@ def test_corpus_references():
     if not decks or not ccx:
         print("no reference decks or no ccx found — skipping the answer checks.")
         return
+    header = announce_ccx(ccx, env)
     misses = []
     for e in sorted(decks, key=lambda x: x["name"]):
         status, values = run_ccx(ccx, env, convert(e["name"])[0],
@@ -540,7 +582,7 @@ def test_corpus_references():
         verdict, line = reference_check(e, values)
         if verdict == "MISS":
             misses.append(f"{line} [{status}]")
-    assert not misses, "published answers missed:\n" + "\n".join(misses)
+    assert not misses, f"published answers missed ({header}):\n" + "\n".join(misses)
 
 
 def test_hood_hinge_keeps_one_mechanism_mode():
@@ -844,6 +886,105 @@ def test_build_ccx_umat_errors():
         assert os.listdir(d) == ["u.f"], os.listdir(d)       # nothing built or cached
 
 
+@contextlib.contextmanager
+def replaced(*patches):
+    """For the block, each (object, name, value) of ``patches`` in place (a dict: by key)."""
+    get = lambda o, n: o[n] if isinstance(o, dict) else getattr(o, n)
+    put = lambda o, n, v: o.__setitem__(n, v) if isinstance(o, dict) else setattr(o, n, v)
+    old = [(o, n, get(o, n)) for o, n, _ in patches]
+    try:
+        for o, n, v in patches:
+            put(o, n, v)
+        yield
+    finally:
+        for o, n, v in old:
+            put(o, n, v)
+
+
+def test_corpus_solves_names_every_failing_deck():
+    """test_corpus_solves runs every gated deck and names all that fail, not only the first
+    (offline: fake decks and a fake ccx)."""
+    decks = [{"name": "a", "expect_solve": True}, {"name": "b", "expect_solve": False,
+             "parse_only": True}, {"name": "c", "expect_solve": True}, {"name": "d", "expect_solve": True},
+             {"name": "e", "expect_solve": False}]
+    ran = []
+
+    def fake_convert(name):
+        if name == "c":
+            raise KeyError("no such set")
+        return name, None, None
+
+    def fake_run(ccx, env, text):
+        ran.append(text)
+        return "solved" if text == "d" else "failed"
+    here = globals()
+    with replaced((here, "present", lambda: decks), (here, "convert", fake_convert),
+                  (here, "run_ccx", fake_run), (here, "announce_ccx", lambda c, e: "ccx X"),
+                  (V, "find_ccx", lambda: ("ccx", {}))):
+        try:
+            test_corpus_solves()
+        except AssertionError as exc:
+            said = str(exc)                 # (under pytest: indented, its own lines after)
+        else:
+            raise AssertionError("failing decks passed")
+    assert ran == ["a", "b", "d"], ran
+    for line in ("3 deck(s) failed (ccx X):", "a: expected 'solved' from ccx, got 'failed'",
+                 "b: mesh-only deck was rejected by ccx ('failed')",
+                 "c: the conversion raised KeyError: 'no such set'"):
+        assert line in said, said
+    assert not any(x.strip().startswith("d: ") for x in said.splitlines()), said
+
+
+def test_corpus_census_resumes_and_compares():
+    """tools/corpus_census.py goes on where a stopped run left off, reruns what another
+    converter or binary wrote, and --compare names changed verdicts and results (offline)."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import corpus_census as C
+    decks = [{"name": n, "expect_solve": True} for n in "abc"]
+    runs = []
+
+    def fake_run(entry, binary, text, want, timeout):
+        runs.append((entry["name"], binary.name))
+        new = binary.name == "new"
+        if entry["name"] == "b" and new:
+            return {"status": "failed", "errors": ["*ERROR: too many cutbacks"], "nwarn": 0, "sec": 1.0}
+        value = 2.0 if entry["name"] == "a" and new else 1.0
+        return {"status": "solved", "errors": [], "nwarn": 0, "sec": 1.0,
+                "fp": {"DISP": [4, value, 1.0, value / 2], "eig": [1e-9 if new else -1e-9, 5.0]}}
+    binaries = [C.Binary("old", "x", {}, "2.23", "1"), C.Binary("new", "y", {}, "2.24", "2")]
+    out = io.StringIO()
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out), \
+            replaced((C.T, "present", lambda: decks), (C.T, "convert", lambda n: ("*STEP\n", None, None)),
+                     (C, "run_binary", fake_run), (C, "binaries_of", lambda specs, parser: binaries)):
+        argv = ["--out", d, "--jobs", "2"]
+        assert C.main(argv) == 0 and sorted(runs) == [(n, b) for n in "abc" for b in ("new", "old")], runs
+        del runs[:]
+        assert C.main(argv) == 0 and not runs, runs                     # all done
+        old, new = os.path.join(d, "old.jsonl"), os.path.join(d, "new.jsonl")
+        with open(old, "rb") as fh:
+            lines = fh.read().splitlines(True)
+        with open(old, "wb") as fh:                     # a run stopped inside its last line
+            fh.write(b"".join(lines[:-1]) + lines[-1][:20])
+        cut = json.loads(lines[-1])["name"]
+        assert C.main(argv) == 0 and runs == [(cut, "old")], runs
+        assert sorted(C.records(old)) == ["a", "b", "c"]
+        del runs[:]
+        binaries[0] = binaries[0]._replace(ident="3")                   # another binary
+        assert C.main(argv) == 0 and sorted(runs) == [(n, "old") for n in "abc"], runs
+        out.seek(0)
+        out.truncate()
+        assert C.main(["--compare", old, old]) == 0
+        assert C.main(["--compare", old, new]) == 1
+    text = out.getvalue()
+    assert "Verdicts changed (1):\n  b: solved -> failed  [B: *ERROR: too many cutbacks]\n" in text, text
+    assert "a: DISP largest 1 -> 2 (5.0e-01); DISP rms 0.5 -> 1 (5.0e-01)" in text, text
+    assert "3 deck(s) in both: 1 verdict change(s), 1 with other results" in text, text
+    # a block of values below the floor, a time and a mode that moved
+    a, b = {"S": [2, 1e-13, 1.0], "eig": [1.0, 2.0]}, {"S": [2, 3e-13, 1.1], "eig": [1.0, 2.1]}
+    assert [t.split(":")[0].split()[:2] for _, t in C.differences(a, b, 1e-4, 1e-12)] == \
+        [["S", "time"], ["eig", "2"]]
+
+
 def test_corpus_umat():
     """The UMAT tier (umat_tier): with ABQ2CCX_CCX_SRC set, each deck with a ``umat`` recipe
     solves in a ccx built with its own UMAT and matches its twin or reference."""
@@ -862,8 +1003,9 @@ def main():
         print("corpus/files/ is empty. Run:  python corpus/fetch.py")
         return 0
     ccx, env = V.find_ccx()
-    print(f"corpus: {len(decks)} deck(s)   ccx: {ccx or 'not found (solve checks skipped)'}\n")
-    hdr = f"{'deck':27s} {'conv':>5s} {'W':>3s} {'dangle':>6s} {'ccx':>13s}  result"
+    which = V.ccx_header(ccx, env) if ccx else ["ccx not found (solve checks skipped)"]
+    print("\n".join([f"corpus: {len(decks)} deck(s)"] + which) + "\n")
+    hdr =f"{'deck':27s} {'conv':>5s} {'W':>3s} {'dangle':>6s} {'ccx':>13s}  result"
     print(hdr)
     print("-" * len(hdr))
     failures = 0
