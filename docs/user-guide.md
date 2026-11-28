@@ -229,6 +229,7 @@ Unpack the ccx 2.23 sources (`ccx_2.23.src.tar.bz2`, <https://www.dhondt.de>) an
 1. Set U0 in `umat_abaqusnl.f`, which ccx 2.23 never does
    ([#225](https://github.com/Dhondtguido/CalculiX/issues/225)): under `ABAQUSNL` a UMAT that
    adds to the stress it gets (plasticity, damage, any incremental law) goes wrong without it.
+   ccx 2.24 sets U0 itself: this step is for 2.23 only.
 
    ```bash
    python3 - <<'EOF'
