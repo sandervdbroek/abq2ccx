@@ -10435,6 +10435,7 @@ class _Mesh:
             tol = self._membrane_tie_tolerance(given, slave, master, b, pair)
             self._plane_tie_checks(slave, name, master, b, pair, tol)
             return name, cards, tol, master
+        self._shell_kept = None
         shell = self._shell_tie_slave(slave, master, b, pair)
         if shell is not None and shell[0] is not None:
             return shell[0], shell[1], shell[2], master
@@ -10462,7 +10463,30 @@ class _Mesh:
                 self._note_untied(slave, master, within, label)
                 facing, more = self._facing_master(slave, master, within, label)
                 cards = cards + more
+        self._warn_shell_kept(isinstance(facing, list))
         return name, cards, reach, facing
+
+    def _warn_shell_kept(self, split: bool) -> None:
+        """Warn of a tie on conventional shells that no ccx form makes exact (_shell_tie_slave
+        found the reason), saying what is written: the deck's surfaces, or (``split``) node
+        surfaces of its slave nodes, one per side of a thin master (_facing_master)."""
+        if not getattr(self, "_shell_kept", None):
+            return
+        what, slave, master, why = self._shell_kept
+        self._shell_kept = None
+        kept = ("the slave is written as node surfaces of its nodes, one per side of the master "
+                "(ccx ties their midsurface)" if split else "the deck's surfaces are kept")
+        self.report.warn(f"{what}: slave {slave} / master {master} on conventional shells — Abaqus "
+                         f"ties the slave nodes (a shell's reference surface) to the master's reference "
+                         f"surface, through a rigid offset where they lie apart, the rotations too "
+                         f"where both have them; ccx ties the faces of the solids it expands shells "
+                         f"to, half the thickness off, or the midsurface of a node surface. No ccx "
+                         f"form is exact for {why}: {kept}, with Abaqus' position "
+                         f"tolerance plus the shells' half thickness (ccx's default reaches no face "
+                         f"half a thickness off: it ties nothing). Probed on 2.23: a shell face on a "
+                         f"solid 0.2-2.6 % off, a solid face on a shell master 4 %, a shell T joint "
+                         f"20-24 %.", once=True)
+        self._reduces(f"*TIE on conventional shells: {why}")
 
     def _facing_master(self, slave: str, master: str, tol: float, label: str
                        ) -> Tuple[Union[str, List[Tuple[str, str]]], List[str]]:
@@ -10477,8 +10501,10 @@ class _Mesh:
         Exact: no slave node's tie can use the faces left out.  Where slave nodes lie on both
         sides of a thin master (a clamp: one slave surface on its top and bottom faces), each
         side becomes a tie of its own, its slave nodes (a node surface) to the master without the
-        faces they lie behind: ([(slave, master), ...], cards); where the sides cannot be told
-        apart, warned, reduced physics."""
+        faces they lie behind — those whose normal opposes one of the faces they face (a face
+        at an edge takes no slave node of the faced one: a block butted to a plate's end face is
+        exact as given) — : ([(slave, master), ...], cards).  No node can then be tied
+        through: every one keeps the faces it faces."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if not sd or not md or md[0].startswith("NODE") or not tol > 0.0:
             return master, []
@@ -10536,6 +10562,12 @@ class _Mesh:
                 behinds[n] = {j for _d, j, side in near if j not in fronts[n]}
         front = set().union(*fronts.values()) if fronts else set()
         drop = set().union(*behinds.values()) - front if behinds else set()
+        # (a node can be tied through only to a face that opposes one it faces — the far side of
+        # a thin body; a face at an edge, normal across the faced one's, takes no slave node of
+        # it: a block butted to a plate's end face is exact as given)
+        for n in fronts:
+            behinds[n] = {j for j in behinds[n] if any(
+                vdot(facets[j][5], facets[g][5]) < -0.5 for g in fronts[n])}
         clash = [n for n in fronts if behinds[n] - drop]    # (behind a face another node faces)
         if not drop and not clash:
             return master, []
@@ -10545,7 +10577,8 @@ class _Mesh:
             if key in self._mem_surfaces:
                 return self._mem_surfaces[key], []
             self._reserve_names()
-            name = self._fresh_name(f"{master}_FACING{tag}")
+            sfx = f"_FACING{tag}"                   # (the suffix kept within ccx's name limit)
+            name = self._fresh_name(master[:CCX_NAME_LIMIT - len(sfx)] + sfx)
             self._mem_surfaces[key] = name
             return name, [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + [
                 f"{e}, {lab}" for j, (e, lab, *_r) in enumerate(facets) if j not in drop]
@@ -10556,50 +10589,25 @@ class _Mesh:
                              f"tolerance (the far side of a thin body): ccx ties a node to the first "
                              f"face it finds within the tolerance, Abaqus to its nearest point. Exact.")
             return name, cards
-        # slave nodes on both sides of a thin master (a clamp): one tie per side, each of the
-        # nodes that face the same faces, to the master without the faces they lie behind
-        parent: Dict[int, int] = {}
-
-        def find(x: int) -> int:
-            while parent.setdefault(x, x) != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-        owner: Dict[int, int] = {}
-        for n, fs in fronts.items():
-            for j in fs:
-                if j in owner:
-                    parent[find(n)] = find(owner[j])
-                else:
-                    owner[j] = n
-        groups: "OrderedDict[int, List[int]]" = OrderedDict()
-        for n in fronts:
-            groups.setdefault(find(n), []).append(n)
+        # slave nodes on both sides of a thin master (a clamp): one tie per side — the slave nodes
+        # (in turn) that lie behind no face another of them faces and face no face another lies
+        # behind, each part to the master without the faces its nodes lie behind (and ``drop``):
+        # every node keeps every face it faces, so no node can be tied through
         parts: List[Tuple[List[int], set, set]] = []
-        for ns in groups.values():
-            back = set().union(*(behinds[n] for n in ns))
-            face = set().union(*(fronts[n] for n in ns))
-            if back & face:
-                self.report.warn(f"{label}: slave nodes of {slave} lie within the position tolerance "
-                                 f"behind faces of master surface {master} that other slave nodes face "
-                                 f"(a folded or very thin master): ccx may tie them through to the far "
-                                 f"face, Abaqus ties each to its nearest point.", once=True)
-                self._reduces("*TIE whose slave nodes lie behind master faces within its tolerance")
-                return master, []
-            # (one side's nodes, joined where no node lies behind a face another faces)
-            same = next((q for q in parts if not ((q[1] | back) & (q[2] | face))), None)
-            if same is None:
-                parts.append((list(ns), back, face))
+        for n in sorted(fronts):
+            part = next((q for q in parts if not (q[1] & fronts[n]) and not (behinds[n] & q[2])), None)
+            if part is None:
+                parts.append(([n], set(behinds[n]), set(fronts[n])))
             else:
-                same[0].extend(ns)
-                same[1].update(back)
-                same[2].update(face)
+                part[0].append(n)
+                part[1].update(behinds[n])
+                part[2].update(fronts[n])
         cards: List[str] = []
         pairs: List[Tuple[str, str]] = []
         self._reserve_names()
         for k, (ns, back, _face) in enumerate(parts, 1):
-            name, more = surface(back, str(k))
-            sname = self._fresh_name(f"{slave}_SIDE{k}")
+            name, more = surface(back | drop, str(k))
+            sname = self._fresh_name(slave[:CCX_NAME_LIMIT - len(f"_SIDE{k}")] + f"_SIDE{k}")
             cards += more + [f"*SURFACE, NAME={sname}, TYPE=NODE"] + [str(n) for n in sorted(ns)]
             pairs.append((sname, name))
         self.report.note(f"{label}: slave surface {slave} lies on {len(parts)} sides of master surface "
@@ -11135,17 +11143,7 @@ class _Mesh:
                            "the converter added no knot beams there") + ")")
         if plan is not None:
             return None
-        self.report.warn(f"{what}: slave {slave} / master {master} on conventional shells — Abaqus "
-                         f"ties the slave nodes (a shell's reference surface) to the master's reference "
-                         f"surface, through a rigid offset where they lie apart, the rotations too "
-                         f"where both have them; ccx ties the faces of the solids it expands shells "
-                         f"to, half the thickness off, or the midsurface of a node surface. No ccx "
-                         f"form is exact for {why}: the deck's surfaces are kept, with Abaqus' position "
-                         f"tolerance plus the shells' half thickness (ccx's default reaches no face "
-                         f"half a thickness off: it ties nothing). Probed on 2.23: a shell face on a "
-                         f"solid 0.2-2.6 % off, a solid face on a shell master 4 %, a shell T joint "
-                         f"20-24 %.", once=True)
-        self._reduces(f"*TIE on conventional shells: {why}")
+        self._shell_kept = (what, slave, master, why)     # (warned by _warn_shell_kept)
 
         def half(es: Sequence[int]) -> float:      # (how far ccx's expanded faces lie off)
             return max([sec[e][0] * (0.5 + abs(sec[e][1])) for e in es if e in sec] or [0.0])
@@ -14563,6 +14561,19 @@ class _Mesh:
             elif slave != first:
                 swapped.setdefault(why, []).append(f"{first}, {second}")
                 where.setdefault(why, b)
+        twice: Dict[str, List] = OrderedDict()
+        for e in entries:
+            twice.setdefault(e[0].upper(), []).append(e)
+        twice = OrderedDict((k, v) for k, v in twice.items() if len(v) > 1)
+        if twice:
+            first = next(iter(twice.values()))
+            with self.report.about(first[0][6]):
+                self.report.warn(f"Abaqus/Explicit *CONTACT PAIR: surface(s) {', '.join(v[0][0] for v in twice.values())} "
+                                 f"are the slave of {len(first)} or more pair lines: ccx crashes on "
+                                 f"that (probed on 2.23 and 2.24, exit 246 / 250 while it sets up the "
+                                 f"matrix) or loses the contact. Give such a surface one pair, against "
+                                 f"a surface of all its masters.", once=True)
+            self._reduces("*CONTACT PAIR surface that is the slave of several pairs (ccx crashes)")
         slaves = {e[0].upper(): e for e in entries}
         both = dedup(e[1] for e in entries if e[1].upper() in slaves)
         if both:
@@ -14590,7 +14601,9 @@ class _Mesh:
                                  f"weights both ways (balanced master-slave) are one-way in ccx: slave, "
                                  f"master = {balanced[0]}{', ...' if len(balanced) > 1 else ''} (the "
                                  f"master is the rigid, driven, non-yielding or coarser surface, else "
-                                 f"the first named; each surface keeps one role where it can).", once=True)
+                                 f"the first named; each surface keeps one role where it can; a rigid "
+                                 f"surface stays the master, as ccx's one-way contact would let the "
+                                 f"other body pass through a rigid slave).", once=True)
             self._reduces("*CONTACT PAIR balanced master-slave contact (Abaqus/Explicit)")
 
     @staticmethod

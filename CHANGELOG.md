@@ -655,8 +655,10 @@ entries. The GitHub release notes use the same section.
   faces slave nodes lie behind within the tolerance (both faces of a thin plate) is written
   without them: ccx tied half the slave nodes of a block through a plate 0.05 thick onto its
   fixed far face, Abaqus ties each to its nearest point; a slave surface on both sides of such a
-  master (a clamp) becomes one tie per side. A cyclic-symmetry tie keeps ccx's own pairing
-  tolerance, noted. Cyclic symmetry ties
+  master (a clamp, a block wrapped around a plate's end) is split into ties whose slave nodes
+  lie behind no face opposed to one they face, each to the master without those faces: exact
+  against the twins, and no node keeps a face it could be tied through to. A cyclic-symmetry
+  tie keeps ccx's own pairing tolerance, noted. Cyclic symmetry ties
   keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance
   (Abaqus ties only the nodes in contact without one). The tie cascade (membrane node surface,
   shell form, shared nodes, trimmed slave) of `*TIE` and tied contact pairs is one helper now.
@@ -672,7 +674,9 @@ entries. The GitHub release notes use the same section.
   weights both ways (balanced) is one-way in ccx, the master the rigid, driven, non-yielding or
   coarser surface, else the first named (warned, reduced physics), each surface keeping one role
   where the pairs allow it, a rigid surface the master (ccx loses contact on a slave that is a
-  master elsewhere; a surface the pairs leave with both roles is warned, reduced physics). `OP=DELETE` →
+  master elsewhere; a surface the pairs leave with both roles is warned, reduced physics); a
+  surface that is the slave of two or more pair lines is warned too (ccx crashes on it: exit
+  246 / 250 on 2.23 and 2.24). `OP=DELETE` →
   `*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` in that step (probed in explicit dynamics on 2.23 and
   2.24: the block springs back); a pair defined again later is left out, warned (after `*MODEL
   CHANGE, ADD` ccx's explicit solver kept the elements' increment and blew up); a delete of no

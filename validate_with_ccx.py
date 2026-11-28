@@ -13113,7 +13113,69 @@ def check_tie_default_tolerance(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (one slave surface on both faces of a thin "
           f"plate): the 32 slave nodes against the twin of one tie per block, max difference {err:.1e} "
           f"of max |u| {scale:.2e}")
+    failures += 0 if ok else 1
+    # a block butted to the end face of that plate, the master its top, bottom and end faces: the
+    # block's edge nodes lie behind the far one of top and bottom, which is no conflict for faces
+    # at an edge (it was flagged); against the twin whose master is the end face alone
+    res = {}
+    for kind, deck in (("all", thin_side_tie("butt")),
+                       ("end", thin_side_tie("butt").replace("PLATE, S1\nPLATE, S2\nPLATE, S4\n", "PLATE, S4\n"))):
+        src = os.path.join(tmp, f"tie_butt_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        inp = os.path.join(tmp, f"tie_butt_{kind}.inp")
+        _rep, conv = convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
+                     conv.reduced_physics)
+        shutil.rmtree(d, ignore_errors=True)
+    (a, fa), b = res["all"], res["end"][0]
+    nodes = sorted(set(a) & set(b))
+    if len(nodes) != 12:
+        print(f"FAIL  tie_default_tolerance (butt): did not solve ({len(a)} / {len(b)} nodes)")
+        return failures + 1
+    scale = max(abs(x) for n in nodes for x in b[n])
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
+    ok = err < 1e-9 and scale > 1e-4 and not fa
+    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (a block butted to a thin plate's end face, "
+          f"its top and bottom in the master): the 12 block nodes against the end-face master's twin, "
+          f"max difference {err:.1e} of max |u| {scale:.2e}; flagged {bool(fa)}")
     return failures + (0 if ok else 1)
+
+
+def thin_side_tie(kind):
+    """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
+    its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
+    face; "shell", S4 sheets of thickness 0.1 on its top and bottom, their faces on the plate
+    (one slave surface of both)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    if kind == "butt":
+        nodes += [f"{101 + i + 2 * j + 6 * k}, {2.0 + 0.5 * i}, {float(j)}, {0.05 * k}"
+                  for k in range(2) for j in range(3) for i in range(2)]
+        other = ("*ELEMENT, TYPE=C3D8, ELSET=SD\n" + "\n".join(
+            f"{11 + j}, " + ", ".join(str(n + 6 * k) for k in range(2) for n in
+                                     (101 + 2 * j, 102 + 2 * j, 104 + 2 * j, 103 + 2 * j)) for j in range(2)) +
+                 "\n*SOLID SECTION, ELSET=SD, MATERIAL=M\n*SURFACE, NAME=SLV\nSD, S6\n"
+                 "*NSET, NSET=SDN, GENERATE\n101, 112, 1\n")
+        load = ("*NSET, NSET=LN\n102, 104, 106, 108, 110, 112\n*CLOAD\nLN, 1, 1.\n"
+                "*NODE PRINT, NSET=SDN\nU\n")
+    else:
+        for base, z in ((101, 0.1), (201, -0.05)):
+            nodes += [f"{base + i + 4 * j}, {2.0 * i / 3}, {2.0 * j / 3}, {z}" for j in range(4) for i in range(4)]
+        other = "".join(f"*ELEMENT, TYPE=S4, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, {base + i + 4 * j}, {base + 1 + i + 4 * j}, {base + 5 + i + 4 * j}, "
+            f"{base + 4 + i + 4 * j}" for j in range(3) for i in range(3)) + "\n"
+            for base, eb, name in ((101, 11, "UPSH"), (201, 21, "LOSH")))
+        other += ("*SHELL SECTION, ELSET=UPSH, MATERIAL=M\n0.1\n*SHELL SECTION, ELSET=LOSH, MATERIAL=M\n0.1\n"
+                  "*SURFACE, NAME=SLV\nUPSH, SNEG\nLOSH, SPOS\n")
+        load = "*CLOAD\n116, 3, 0.01\n"
+    return ("*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" +
+            other + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
+            "*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\nPLATE, S4\n*TIE, NAME=T\nSLV, MAS\n*BOUNDARY\n"
+            "1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n13, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n" + load + "*END STEP\n")
 
 
 def thin_plate_tie(master_faces, gap=0.0):

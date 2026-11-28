@@ -24698,6 +24698,52 @@ def test_tie_master_without_the_far_side_of_a_thin_body():
     assert "lies on 2 sides of master surface MAS" in rep.text() and not conv.reduced_physics
 
 
+def thin_side_tie(kind):
+    """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
+    its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
+    face; "shell", S4 sheets of thickness 0.1 on its top and bottom, their faces on the plate
+    (one slave surface of both)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    if kind == "butt":
+        nodes += [f"{101 + i + 2 * j + 6 * k}, {2.0 + 0.5 * i}, {float(j)}, {0.05 * k}"
+                  for k in range(2) for j in range(3) for i in range(2)]
+        other = ("*ELEMENT, TYPE=C3D8, ELSET=SD\n" + "\n".join(
+            f"{11 + j}, " + ", ".join(str(n + 6 * k) for k in range(2) for n in
+                                     (101 + 2 * j, 102 + 2 * j, 104 + 2 * j, 103 + 2 * j)) for j in range(2)) +
+                 "\n*SOLID SECTION, ELSET=SD, MATERIAL=M\n*SURFACE, NAME=SLV\nSD, S6\n")
+        load = "*NSET, NSET=LN\n102, 104, 106, 108, 110, 112\n*CLOAD\nLN, 1, 1.\n"
+    else:
+        for base, z in ((101, 0.1), (201, -0.05)):
+            nodes += [f"{base + i + 4 * j}, {2.0 * i / 3}, {2.0 * j / 3}, {z}" for j in range(4) for i in range(4)]
+        other = "".join(f"*ELEMENT, TYPE=S4, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, {base + i + 4 * j}, {base + 1 + i + 4 * j}, {base + 5 + i + 4 * j}, "
+            f"{base + 4 + i + 4 * j}" for j in range(3) for i in range(3)) + "\n"
+            for base, eb, name in ((101, 11, "UPSH"), (201, 21, "LOSH")))
+        other += ("*SHELL SECTION, ELSET=UPSH, MATERIAL=M\n0.1\n*SHELL SECTION, ELSET=LOSH, MATERIAL=M\n0.1\n"
+                  "*SURFACE, NAME=SLV\nUPSH, SNEG\nLOSH, SPOS\n")
+        load = "*CLOAD\n116, 3, 0.01\n"
+    return ("*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" +
+            other + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
+            "*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\nPLATE, S4\n*TIE, NAME=T\nSLV, MAS\n*BOUNDARY\n"
+            "1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n13, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n" + load + "*END STEP\n")
+
+
+def test_tie_through_a_thin_master_only_across_opposed_faces():
+    # a block butted to the end face of a plate thinner than the tolerance: its edge nodes lie
+    # behind the far one of the top / bottom faces, which other edge nodes face; that is no
+    # conflict for the faces at the edge, and was flagged "a folded or very thin master" (the
+    # tie is exact): now split, each part without the faces opposed to the ones it faces
+    body, conv, rep = convert_str(thin_side_tie("butt"))
+    assert not conv.reduced_physics and "folded" not in rep.text()
+    assert body.count("*TIE, NAME=T") >= 1
+    # a shell slave on both faces: written as node surfaces, which the shell warning says
+    _, conv, rep = convert_str(thin_side_tie("shell"))
+    assert "the slave is written as node surfaces of its nodes, one per side of the master" in rep.text()
+    assert "the deck's surfaces are kept" not in rep.text()
+
 def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
     # a surface is the slave of one balanced pair and the master of another nowhere: ccx loses the
     # contact on a slave that is a master too (the master of 'B, A' is A, the coarser; 'C, B' keeps B
@@ -24710,7 +24756,11 @@ def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
         for k, (x0, s) in enumerate(((0.0, 2.0), (5.0, 1.0), (9.0, 0.5)), 1))
     deck = (blocks + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*SURFACE INTERACTION, NAME=I\n"
             "*STEP\n*DYNAMIC, EXPLICIT\n, 1e-4\n*CONTACT PAIR, INTERACTION=I\nS2, S1\nS3, S2\n*END STEP\n")
-    assert re.search(r"\*CONTACT PAIR[^\n]*\nS2, S1\nS2, S3\n", convert_str(deck)[0])
+    body, conv, rep = convert_str(deck)
+    assert re.search(r"\*CONTACT PAIR[^\n]*\nS2, S1\nS2, S3\n", body)
+    # (S2 is then the slave of two lines, on which ccx crashes: warned, flagged)
+    assert "surface(s) S2 are the slave of 2 or more pair lines: ccx crashes" in rep.text()
+    assert "*CONTACT PAIR surface that is the slave of several pairs (ccx crashes)" in conv.reduced_physics
     # an odd cycle: one surface keeps both roles, warned and flagged
     tri = deck.replace("S2, S1\nS3, S2\n", "S1, S2\nS2, S3\nS3, S1\n")
     _, conv, rep = convert_str(tri)
