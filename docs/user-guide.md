@@ -85,6 +85,8 @@ line and wrapped to the terminal's width (an `Output variable ...` entry repeate
 variables of one card is shown once, listing them), and the instance map of an assembly. Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
 to stderr as it comes and to `<output>.ccx.log` (its first 100 MB, then its last lines), and
 ends with ccx's own `*ERROR` and `*WARNING` lines.
+A `<output>.ccx.log` that is no ccx log is kept too, and ccx then runs without one; ccx's own
+result files (`.dat`, `.frd`, `.sta`, `.cvg`, ...) are ccx's and every run overwrites them.
 An `*IMPERFECTION, FILE=job` reads modes from another job's results: give that job's deck,
 `job.inp`, next to the deck, and `--run` runs it first (as `<output>_imperfection.inp`) and
 moves the nodes by its modes.

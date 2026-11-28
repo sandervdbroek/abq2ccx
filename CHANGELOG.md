@@ -216,8 +216,9 @@ entries. The GitHub release notes use the same section.
 * **Safer command line.** The converter no longer overwrites a file it did not write (with
   `-o`, or two inputs writing one output name), no longer converts its own output again, and
   reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
-  program's `<output>.log` is kept too, `-o -` is refused, and a Fortran comment such as
-  `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source. Scripts:
+  program's `<output>.log` and `<output>.ccx.log` are kept too, `-o -` is refused, and a
+  Fortran comment such as `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source (a line
+  read so that names a card is warned). Scripts:
   a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
   with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
   full list is below.
@@ -893,12 +894,15 @@ entries. The GitHub release notes use the same section.
 * **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
   without `--run` print a line; `--strict --run` says why ccx was not run; a negative
   `--max-ply-elements` is a usage error.
-* **Logs, `-o -` and Fortran comments** — a `.log` that abq2ccx did not write (its logs start
-  "abq2ccx <version>", before 1.7 with the report) is not overwritten, with a message;
-  `-o -` is a usage error (it wrote files named `-` and `-.log`); a keyword line ends a
-  `*USER SUBROUTINE`'s source only with the keyword right after the `*` and, when it gives
-  parameters, one the keyword takes or a value (`*     NODE, element numbers` and `*STEP,
-  uses` are comments).
+* **Logs, `-o -` and Fortran comments** — a `.log` that abq2ccx did not write is not
+  overwritten, with a message (its own: the whole first line of its logs and crash logs; a log
+  from before 1.7, the report alone, only beside a deck it wrote); nor `--run`'s
+  `<job>.ccx.log` unless it starts as `--run` writes it ("abq2ccx --run: ccx's output of
+  <job>", new) or holds ccx's banner: ccx then runs without a log; `-o -` is a usage error
+  (it wrote files named `-` and `-.log`); a keyword line ends a `*USER SUBROUTINE`'s source
+  only with the keyword right after the `*` and, when it gives parameters, one the keyword
+  takes or a value (`*     NODE, element numbers` and `*STEP, uses` are comments), and one
+  warning names a line that starts with a keyword but is read as source.
 * **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
   fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
   Control characters and bytes that are no UTF-8 reach the terminal as escapes.

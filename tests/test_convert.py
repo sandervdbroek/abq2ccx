@@ -20081,8 +20081,9 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
         with redirect_stderr(io.StringIO()) as err:
             code = A.main([deck, "--run", "--ccx", ccx])
         log = os.path.join(d, "hex_ccx.ccx.log")
+        head = b"abq2ccx --run: ccx's output of hex_ccx\n"
         with open(log, "rb") as fh:
-            assert fh.read() == out
+            assert fh.read() == head + out
         text = err.getvalue()
         assert code == 5 and f"its output also goes to {log}\n" + out.decode() in text, text
         assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR line and 2 *WARNING lines (all its "
@@ -20096,7 +20097,7 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
         assert f"ccx did not finish within --timeout 1 s and was stopped (its output so far: " \
             f"{log})" in err.getvalue(), err.getvalue()
         with open(log, "rb") as fh:
-            assert fh.read() == _CCX_START
+            assert fh.read() == head + _CCX_START
         for bad in ([deck, "--timeout", "5"], [deck, "--run", "--timeout", "0"]):
             with redirect_stderr(io.StringIO()) as err:
                 try:
@@ -30435,9 +30436,14 @@ def test_a_log_abq2ccx_did_not_write_is_kept():
         code, err, _ = _cli([deck, "-o", out])
         A.Converter.convert = real
         assert code == 4 and _read(log) == "my job's log\n" and "rerun with --debug" in err, err
-        # a log of abq2ccx's, an older one too, an empty one and a new one are written
-        for ours in ("[NOTE] an older report\n", "No conversion issues were flagged.\n",
-                     "abq2ccx 1.7.0 (Python 3.12.1) failed converting x\n", "", None):
+        # a log of abq2ccx's, an older one too (beside its deck), an empty one and a new one
+        # are written
+        head = ("abq2ccx 1.7.0: m.inp -> model.inp (8 nodes, 1 elements, 0 warning(s), 0 note(s), "
+                "0 commented card(s))\n\nNo conversion issues were flagged.\n")
+        for ours in (head, "[NOTE] *STEP: an older report\n[WARNING] and a warning\n", "",
+                     "No conversion issues were flagged.\nInstances (ccx label = Abaqus label + offset; "
+                     "Abaqus Instance.name -> ccx name):\n  I (part P): nodes 1-8 (+0)\n",
+                     "abq2ccx 1.7.0 (Python 3.12.1) failed converting x; no deck was written.\n", None):
             if ours is None:
                 os.remove(log)
             else:
@@ -30445,8 +30451,42 @@ def test_a_log_abq2ccx_did_not_write_is_kept():
                     fh.write(ours)
             assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx "), ours
         assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx ")
+        # a look-alike of another program's is kept; an older one without its deck too
+        for theirs in ("abq2ccx 9.9 my notes\n", "[NOTE] my notes\nand more\n", "[WARNING]x\n"):
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(theirs)
+            assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log) == theirs, theirs
+        os.remove(out)
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("[NOTE] an older report\n")
+        assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log) == "[NOTE] an older report\n"
     finally:
         A.Converter.convert = real
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_run_keeps_a_ccx_log_it_did_not_write():
+    # --run overwrote a <job>.ccx.log of another program's
+    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
+        return                                  # cmd.exe would read the .bat in the OEM code page
+    d = tempfile.mkdtemp()
+    try:
+        deck, = _write_decks(d, hex=HEX + "*STEP\n*STATIC\n*END STEP\n")
+        out, log = os.path.join(d, "o.inp"), os.path.join(d, "o.ccx.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("my ccx notes\n")
+        ccx = _fake_ccx(d, _CCX_START + b" *ERROR in e_c3d: nonpositive jacobian determinant\n")
+        code, err, _ = _cli([deck, "-o", out, "--run", "--ccx", ccx])
+        assert code == 5 and _read(log) == "my ccx notes\n", (code, err)
+        assert f"{log} exists and is no ccx log, so it is not overwritten: ccx runs without a log" in err, err
+        # a log of an earlier --run (ccx's banner) and one of this kind are written
+        for ours in ("\n****\n\nCalculiX Version 2.23, Copyright(C) 1998-2025 Guido Dhondt\n",
+                     "abq2ccx --run: ccx's output of o\n Job finished\n"):
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(ours)
+            assert _cli([deck, "-o", out, "--run", "--ccx", ccx])[0] == 5
+            assert _read(log).startswith("abq2ccx --run: ccx's output of o\n CalculiX Version"), _read(log)
+    finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -30481,6 +30521,13 @@ def test_fortran_comments_that_name_keywords_stay_in_the_source():
         os.unlink(path)
     i = [b.keyword for b in blocks].index("USER SUBROUTINES")
     assert len(blocks[i].data) == 5 and blocks[i + 1].keyword == "MATERIAL", blocks[i:i + 3]
+    # a line naming a card read as source is said, a plain Fortran comment is not
+    text = " ".join(convert_str(deck)[2].text().split())
+    assert "'*STEP, uses' is read as a Fortran comment of the source" in text and "(and 1 more such lines)" in text, text
+    bad = HEX_MODEL + source.replace("*STEP, uses\n*NODE, element numbers\n", "") + \
+        "*STEP, UNKNOWNPARAM\n*STATIC\n*END STEP\n"
+    assert "'*STEP, UNKNOWNPARAM' is read as a Fortran comment" in " ".join(convert_str(bad)[2].text().split())
+    assert "Fortran comment" not in convert_str(HEX_MODEL + source.replace("*STEP, uses\n*NODE, element numbers\n", ""))[2].text()
     for line in ("*Node", "*Step, nlgeom", "*STEP, NLGOEM=YES", "*Material, name=M",
                  "*Restart,write,frequency=10", "*ENDSTEP"):
         assert A._ends_source(line), line
