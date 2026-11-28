@@ -21605,6 +21605,77 @@ def check_table_temperatures(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("history_output_global_axes", "history *NODE OUTPUT on a *TRANSFORM node: printed in global "
+       "axes, as the .frd")
+def check_history_output_global_axes(ccx, env, tmp, shared):
+    # Abaqus' history output is in global axes; ccx's *NODE PRINT prints a *TRANSFORM node in its
+    # local ones unless GLOBAL=YES (task 182).  A cube under a cylindrical transform on its top
+    # face: node 7's printed displacement against the global one of the .frd
+    review_run = shared["review_run"]
+    deck = ("*NODE, NSET=NALL\n1, 1., 0., 0.\n2, 2., 0., 0.\n3, 2., 1., 0.\n4, 1., 1., 0.\n"
+            "5, 1., 0., 1.\n6, 2., 0., 1.\n7, 2., 1., 1.\n8, 1., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*NSET, NSET=MON\n7\n*TRANSFORM, NSET=TOP, TYPE=C\n0., 0., 0., 0., 0., 1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 1, 1.\n*OUTPUT, FIELD\n*NODE OUTPUT\n"
+            "U\n*OUTPUT, HISTORY\n*NODE OUTPUT, NSET=MON\nU1, U2, U3\n*END STEP\n")
+
+    def read(dat):
+        frd = os.path.join(os.path.dirname(dat), "job.frd")
+        blocks = frd_blocks(frd, "DISP") if os.path.exists(frd) else []
+        printed = dat_displacements(dat)
+        return (printed.get(7), blocks[-1][1].get(7)[:3]) if blocks and 7 in blocks[-1][1] else None
+    got = review_run(deck, "history_output_global_axes", read)
+    ok = bool(got and got[0])
+    if ok:
+        (u, frd) = got
+        err, mag = max(abs(a - b) for a, b in zip(u, frd)), max(abs(x) for x in frd)
+        ok = err <= 1e-5 * mag and mag > 1e-3      # (the .frd prints 6 digits)
+        print(f"{'PASS' if ok else 'FAIL'}  history_output_global_axes (a cube, its top under a "
+              f"cylindrical *TRANSFORM, history U of node 7): printed ({u[0]:.6g}, {u[1]:.6g}, "
+              f"{u[2]:.6g}) = the .frd's global ({frd[0]:.6g}, {frd[1]:.6g}, {frd[2]:.6g}), "
+              f"{err:.1e} apart (before: in local axes, 1.7506e-2, -3.94e-4)")
+    elif got:
+        print("FAIL  history_output_global_axes: node 7 printed in local axes (no GLOBAL=YES row)")
+    return 0 if ok else 1
+
+
+@check("beam_section_forces", "beam SF / SM as ccx's *EL FILE, SECTION FORCES: a cantilever against "
+       "beam theory")
+def check_beam_section_forces(ccx, env, tmp, shared):
+    # Abaqus' SF / SM on beams -> *EL FILE, SECTION FORCES, OUTPUT=2D (task 182): ccx writes the
+    # section forces in place of the stresses at the beam nodes (yy the shear along n2, yz the
+    # moment about n1).  A B32 cantilever, tip load 10 along y, n1 along z: V = -10 throughout
+    # (along n2 = -y), M = 10 (2 - x)
+    review_run = shared["review_run"]
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0.5, 0., 0.\n5, 1.5, 0., 0.\n"
+            "*ELEMENT, TYPE=B32, ELSET=BEAM\n1, 1, 4, 2\n2, 2, 5, 3\n*NSET, NSET=TIP\n3\n"
+            "*BEAM SECTION, ELSET=BEAM, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n*BOUNDARY\n1, 1, 6\n*STEP\n*STATIC\n"
+            "*CLOAD\nTIP, 2, 10.\n*OUTPUT, FIELD\n*NODE OUTPUT, NSET=TIP\nU\n*ELEMENT OUTPUT\n"
+            "SF, SM\n*END STEP\n")
+
+    def read(dat):
+        frd = os.path.join(os.path.dirname(dat), "job.frd")
+        s = frd_blocks(frd, "STRESS") if os.path.exists(frd) else []
+        u = frd_blocks(frd, "DISP") if os.path.exists(frd) else []
+        return (s[-1][1], u[-1][1]) if s and u else None
+
+    got = review_run(deck, "beam_section_forces", read)
+    ok = bool(got)
+    if ok:
+        sf, disp = got
+        x = {1: 0.0, 4: 0.5, 2: 1.0, 5: 1.5, 3: 2.0}
+        err_v = max(abs(sf[n][1] + 10.0) for n in x if n in sf) if sf else math.inf
+        err_m = max(abs(sf[n][4] - 10.0 * (2.0 - x[n])) for n in x if n in sf) if sf else math.inf
+        tip = disp.get(3, [0.0, 0.0])[1]
+        ok = len(sf) >= 5 and err_v <= 1e-3 and err_m <= 1e-3 and tip > 1.0
+        print(f"{'PASS' if ok else 'FAIL'}  beam_section_forces (a B32 cantilever, tip load 10, "
+              f"SF / SM): shear -10 within {err_v:.1e}, moment 10 (2 - x) at the 5 beam nodes within "
+              f"{err_m:.1e}, tip deflection {tip:.4g} (before: SF / SM dropped)")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

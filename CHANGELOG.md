@@ -138,6 +138,14 @@ entries. The GitHub release notes use the same section.
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
 
+* **Output that matches Abaqus'.** History node output at nodes with a local coordinate system
+  is printed in global axes, as Abaqus prints it, and element stresses of oriented solids are
+  written in their material axes. Beam section forces (`SF`, `SM`), the reaction flux `RFL`,
+  `COORD` and an Abaqus `*SECTION PRINT` now reach ccx; rotations and moments at a rigid body's
+  reference point are printed from the node that carries them. Abaqus variables that only
+  share their first four letters with a ccx label (`PEEQT`, `MAXECRT`) are no longer printed
+  as that other quantity, and `*RESTART, READ` says what it needs.
+
 ### Details
 
 * **Terminal report wrapping** — lines are wrapped one column short of the terminal's width: a
@@ -529,6 +537,35 @@ entries. The GitHub release notes use the same section.
   Without the option the warning names it. `validate_with_ccx.py contact_property_tables
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
+
+* **Output requests (task 182)** — each was wrong in ccx or dropped needlessly:
+  * History `*NODE OUTPUT` (and a `.frd` set printed to the `.dat`) at `*TRANSFORM` nodes: `*NODE
+    PRINT, GLOBAL=YES`, Abaqus' global axes (ccx printed local ones, without a word from the converter),
+    unless the card says `GLOBAL=NO`. `validate_with_ccx.py history_output_global_axes`.
+  * `*EL FILE, GLOBAL=NO` where every element is in a solid section with an `*ORIENTATION`:
+    ccx then writes their tensors in its axes, as Abaqus does (not in a model with other
+    elements: ccx 2.24 writes NaN stresses for an element without an orientation under
+    `GLOBAL=NO`); a note on shells, which Abaqus writes in local axes and ccx in global ones.
+  * `RFL11` -> ccx's `RFL` (was dropped). Output labels must be exact ccx labels (and `SDVn`,
+    `CDISP` / `CSTRESS`): ccx reads only the first four letters, so `PEEQT`, `PEEQMAX`, `MAXECRT`
+    and `MAXSCRT` printed `PEEQ` / `MAXE` / `MAXS`; dropped with the usual note.
+  * `UR` / `RM` on a set holding a rigid body's reference node: a `*NODE PRINT` of its rotation
+    node too (U the rotation, RF the moment); a coupling's reference node is noted.
+  * Abaqus' `*SECTION PRINT` (it went to ccx raw: warnings on its parameters and lines, its
+    `FREQUENCY` lost) is planned as `*INTEGRATED OUTPUT` is; `SOH` -> `FLUX` in heat transfer
+    (exact: the closed-form heat flow through a bar).
+  * `*RESTART, READ` warned with the next steps; the note on a dropped `OVERLAY` says why (ccx
+    reads it, but 2.23 then writes no restart file).
+  * `COORD` on `*EL PRINT` -> `COOR`.
+  * Beam `SF` / `SM` -> `*EL FILE, SECTION FORCES, OUTPUT=2D` where ccx writes them right (beam
+    models whose `.frd` element output is only that, from the first step, no linear later step,
+    no knot beams), with a note on ccx's component order; elsewhere dropped with the reason.
+    `validate_with_ccx.py beam_section_forces`.
+  * A line of section point numbers on `*ELEMENT OUTPUT` is no longer reported as dropped
+    variables; the `POSITION` note on `*EL PRINT` says it prints integration points; a history
+    `*CONTACT OUTPUT` and a `*CONTACT PRINT` of one pair no longer print `CFN` twice.
+  * The output planning computes ccx's linear steps once and keeps the card notes it makes
+    (no converted deck changes from that).
 
 ## 1.7.0 (November 2026)
 

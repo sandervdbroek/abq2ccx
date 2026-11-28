@@ -2773,6 +2773,8 @@ def pint(token) -> int:
 
 
 _INT_TOKEN = re.compile(r"[-+]?\d+").fullmatch     # an integer field (re.fullmatch, compiled once)
+# a number field (an integer or a real, Fortran D exponents too)
+_NUMBER_FIELD = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?").fullmatch
 
 
 def dof_number(token: str) -> Optional[int]:
@@ -5120,12 +5122,13 @@ def courant_length(ctype: str, pts: Sequence[Vec], section: dict) -> Optional[fl
 
 
 def ccx_label_ok(label: str, allowed: set) -> bool:
-    """Whether ccx accepts ``label`` on a card with label set ``allowed`` (ccx compares
-    the first 4 characters; SDV1..SDVn match SDV)."""
+    """Whether ``label`` is a ccx label on a card with label set ``allowed`` (SDV1..SDVn match
+    SDV).  Exact: ccx compares the first 4 characters only, so an Abaqus variable that shares
+    them with a ccx label (MAXECRT, PEEQMAX, PEEQT) would print that other quantity."""
     lab = label.upper()
-    if lab.startswith("SDV") and "SDV" in allowed:
+    if re.fullmatch(r"SDV\d*", lab) and "SDV" in allowed:
         return True
-    return lab[:4] in allowed
+    return lab in allowed
 
 # Abaqus *DLOAD body-force labels CalculiX has no equivalent for (verified: ccx accepts
 # only GRAV and CENTRIF body loads, and rejects the whole *DLOAD on any of these): Coriolis
@@ -43422,12 +43425,8 @@ class _Output:
         """An output card -> the ccx cards _plan_output chose for it (the notes on its
         parameters and variables are given here, where the card stands)."""
         p = self._out_plan[id(b)]
-        if p["cc"] == "CONTACT FILE":
-            self._contact_card(p.get("src", b), self.report, [])
-        elif p["cc"] == "CONTACT PRINT":
-            self._contact_print_card(p.get("src", b), self.report)
-        elif p["cc"]:
-            self._output_card(p.get("src", b), p["cc"], self.report, [])
+        for level, msg in p.get("card_entries", ()):   # (the card builder's, _output_request)
+            (self.report.warn if level == "WARNING" else self.report.note)(msg, once=True)
         return self._anchored_output(b, p)
 
     def handle_energy_output(self, b: Block) -> List[str]:
@@ -43439,10 +43438,11 @@ class _Output:
             b, f"*{b.keyword}: commented out — the solution is the same.", reduces=False)
 
     def handle_integrated_output(self, b: Block) -> List[str]:
-        """*INTEGRATED OUTPUT -> the *SECTION PRINT _integrated_request planned at it, or the card
-        commented out where there is none (its notes say why)."""
+        """*INTEGRATED OUTPUT, and Abaqus' own *SECTION PRINT -> the ccx *SECTION PRINT
+        _integrated_request planned at it, or the card commented out where there is none (its
+        notes say why)."""
         return self._anchored_output(b) or self._commented(
-            b, "*INTEGRATED OUTPUT: commented out — the solution is the same.", reduces=False)
+            b, f"*{b.keyword}: commented out — the solution is the same.", reduces=False)
 
     def handle_integrated_output_section(self, b: Block) -> List[str]:
         name = b.uparam("NAME")
@@ -43463,27 +43463,36 @@ class _Output:
         database") and SOAREA.  What differs is noted: a reference node's SOM, an orientation's
         axes, SOCF and the other variables, and ccx's integration of the extrapolated nodal
         stresses (Abaqus takes the internal forces of the elements under the surface)."""
-        sec = b.uparam("SECTION")
+        printed = b.keyword == "SECTION PRINT"      # Abaqus' own *SECTION PRINT (.dat)
+        sec = None if printed else b.uparam("SECTION")
         ios = self._ios.get(sec) if sec else None
         if sec:
             self._ios_used.add(sec)
         surf = ((ios.param("SURFACE") if ios is not None else b.param("SURFACE")) or "").strip()
-        wanted = dedup(x.strip().upper() for r in merged_data_records(b) for x in r if x.strip())
-        if b.uparam("VARIABLE") in ("ALL", "PRESELECT"):
+        # (a *SECTION PRINT's lines of numbers or blanks are its anchor point and axes)
+        wanted = dedup(x.strip().upper() for r in merged_data_records(b) for x in r if x.strip()
+                       and not (printed and all(_NUMBER_FIELD(y.strip()) for y in r if y.strip())))
+        if b.uparam("VARIABLE") in ("ALL", "PRESELECT") or printed and not wanted:
             wanted = dedup(list(self._SECTION_PRINT_LABELS) + wanted)
-        labels = [x for x in self._SECTION_PRINT_LABELS if x in wanted]
-        rest = [x for x in wanted if x not in self._SECTION_PRINT_LABELS]
+        heat = timing["proc"] in TEMPERATURE_DOF_PROCS
+        labels = [x for x in self._SECTION_PRINT_LABELS if x in wanted] + \
+            (["FLUX"] if "SOH" in wanted and heat else [])
+        rest = [x for x in wanted if x not in self._SECTION_PRINT_LABELS and (x != "SOH" or not heat)]
+        if timing["proc"] == "HEAT TRANSFER":          # (no forces in it: the heat flow only)
+            labels = [x for x in labels if x == "FLUX"]
         ctl, default = self._requested_control(b, ctx, timing)
-        r = self._request(b, "SECTION PRINT", OrderedDict([("SURFACE", surf), ("NAME", sec or surf.upper())]),
+        name = b.param("NAME") if printed and b.param("NAME") else sec or surf.upper()
+        r = self._request(b, "SECTION PRINT", OrderedDict([("SURFACE", surf), ("NAME", name)]),
                           labels, set=None, ctl=ctl, default=default, live=False, hist=True)
-        what = f"*INTEGRATED OUTPUT, {'SECTION=' + sec if sec else 'SURFACE=' + surf}"
+        what = (f"*SECTION PRINT, NAME={name}" if printed else
+                f"*INTEGRATED OUTPUT, {'SECTION=' + sec if sec else 'SURFACE=' + surf}")
         sd = self.surfaces.get(surf.upper())
         proc = timing["proc"]
         # (probed: solid faces and plane, shell and membrane edges give the force through the
         # section; Abaqus integrates over no axisymmetric or rigid facet)
         types = {ccx_type(self.geom.elements[e][0]) for e in self._surface_elements(surf)} if sd else set()
-        other = sorted(t for t in types if not t.startswith(("C3D", "CPS", "CPE", "S3", "S4", "S6", "S8",
-                                                              "M3D")))
+        other = sorted(t for t in types if not t.startswith(("C3D", "DC3D", "CPS", "CPE", "S3", "S4",
+                                                              "S6", "S8", "M3D")))
         why = (f"*INTEGRATED OUTPUT SECTION {sec} is not defined" if sec and ios is None else
                "an element set's integrated output (Abaqus/Explicit) has no ccx counterpart" if not surf else
                f"surface {surf} is not an element-based surface (ccx's *SECTION PRINT integrates over "
@@ -43492,12 +43501,12 @@ class _Output:
                f"*SECTION PRINT on solid faces and plane, shell and membrane edges; Abaqus "
                f"integrates over no axisymmetric or rigid facet)" if other else
                f"Abaqus' {', '.join(rest)} have no ccx counterpart (*SECTION PRINT gives SOF, SOM and "
-               f"SOAREA)" if not labels else
+               f"SOAREA, and SOH as FLUX in heat transfer)" if not labels else
                f"Abaqus writes none of it ({ctl[1]}=0)" if ctl[0] == "OFF" else
                f"Abaqus writes no section output in a *{proc} step (eigenvalue and linear dynamics "
                f"procedures)" if timing["kind"] == "untimed" or proc == "MODAL DYNAMIC" else
                f"a {'*' + proc if proc else 'procedure-less'} step has no section forces to print"
-               if proc in (None, "HEAT TRANSFER") else None)
+               if proc is None or proc == "HEAT TRANSFER" and not labels else None)
         if why:
             r["notes"].append(f"{what}: {why}; dropped.")
             return r
@@ -43510,8 +43519,18 @@ class _Output:
                  f"point elements 0.004 % low), Abaqus sums the internal forces of the elements under "
                  f"the surface: the same on a uniform stress, apart where the stress varies sharply or "
                  f"jumps at the cut."]
+        if "FLUX" in labels:
+            notes.append(f"{what}: SOH -> FLUX, the heat flow through the surface ccx prints.")
         if rest:
             notes.append(f"{what}: no ccx counterpart for {', '.join(rest)}; not written.")
+        if printed and b.uparam("AXES") == "LOCAL":
+            notes.append(f"{what}: Abaqus gives SOF and SOM in the section's local axes (its "
+                         f"anchor point and points a, b"
+                         + (", turned with the surface under NLGEOM" if b.uparam("UPDATE") != "NO"
+                            else "") + "), ccx in global ones.")
+        if printed and "SOM" in labels:
+            notes.append(f"{what}: Abaqus takes SOM about the section's anchor point, ccx prints "
+                         f"the moment about the global origin and about the faces' centroid.")
         if ios is not None:
             ref = (ios.param("REF NODE") or "").strip()
             nodes = self._resolve_nodes(ref) if ref else []
@@ -43599,7 +43618,10 @@ class _Output:
         params: "OrderedDict[str, Optional[str]]" = OrderedDict()
         for k, v in b.params.items():
             if k == "POSITION":
-                report.note("Output POSITION=... dropped (ccx extrapolates to nodes automatically).", once=True)
+                report.note("Output POSITION=... dropped (ccx's *EL PRINT prints the values at the "
+                            "integration points)." if cc == "EL PRINT" else
+                            "Output POSITION=... dropped (ccx extrapolates to nodes automatically).",
+                            once=True)
                 continue
             if k in ("VARIABLE", "MODE", "MODE LIST", "SUMMARY", "LAST MODE"):
                 report.note(f"Output parameter {k} dropped.", once=True)
@@ -43633,19 +43655,30 @@ class _Output:
             params["NSET"] = ALL_NODES_SET
             report.note(f"*NODE PRINT without NSET -> NSET={ALL_NODES_SET} (Abaqus prints "
                         f"every node; ccx prints nothing without a set).", once=True)
+        if cc == "NODE PRINT" and b.keyword == "NODE OUTPUT" and b.uparam("GLOBAL") != "NO" and \
+                self._local_axes_in(params.get("NSET")):
+            # Abaqus' history output is in global axes (GLOBAL=YES, its default); ccx's *NODE
+            # PRINT prints a *TRANSFORM node in local ones unless told otherwise
+            params["GLOBAL"] = "YES"
         if cc == "EL PRINT" and "ELSET" not in params:
             report.warn("*EL PRINT requires ELSET= in ccx; none present.", once=True)
         if cc == "NODE PRINT" and "NSET" not in params:
             report.warn("*NODE PRINT requires NSET= in ccx; none present.", once=True)
         invars: List[str] = []
         for rec in merged_data_records(b):
-            invars.extend(x for x in rec if x != "")
+            vals = [x for x in rec if x != ""]
+            if vals and cc in ("EL FILE", "EL PRINT") and all(_INT_TOKEN(x) for x in vals):
+                report.note(f"*{b.keyword}: its line of section point numbers ({', '.join(vals)}) "
+                            f"dropped: ccx writes shell and beam results at the points and nodes "
+                            f"of the expanded element.", once=True)
+                continue
+            invars.extend(vals)
         outvars: List[str] = []
         # a mode-based steady-state dynamics step with *BASE MOTION: ccx's U is the total
         # displacement (probed: a held base node prints the base's -A/(2 pi f)^2), Abaqus' TU
         base_ssd = self._in_base_motion_ssd(b)
         known_bases = set(ABQ_DROP_VARS) | set(ABQ_MAP_VARS) | \
-            {"S", "E", "U", "V", "RF", "NT", "ME", "PEEQ", "THE", "SDV", "HFL", "ENER"}
+            {"S", "E", "U", "V", "RF", "NT", "ME", "PEEQ", "THE", "SDV", "HFL", "ENER", "RFL"}
         for v in invars:
             vu = v.upper()
             # per-component identifiers (S11, EE12, THE33, SDV123...) collapse to their base
@@ -43672,7 +43705,25 @@ class _Output:
                             "displacement, base motion included (Abaqus' TU; probed). Relative = "
                             "ccx's U minus the base's motion along the excited DOF: -A/(2 pi f)^2 "
                             "for a base acceleration A.", once=True)
-            if vu in ABQ_DROP_VARS:
+            if vu in ("SF", "SM") and cc == "EL FILE" and not self._sf_why and \
+                    any(ccx_type(t).startswith(("B2", "B3")) for t, _c in self.geom.elements.values()):
+                report.note("Output variables SF / SM -> *EL FILE, SECTION FORCES, S (OUTPUT=2D): "
+                            "ccx writes the beams' section forces in place of their stresses, in "
+                            "the beam's n1, n2, t axes: xx, yy the shear forces along n1 and n2, "
+                            "zz the normal force, xy the torque, xz and yz the bending moments "
+                            "about n2 and n1; exact on 3-node beams, only approximate at the "
+                            "nodes of 2-node ones.", once=True)
+                params["SECTION FORCES"] = None
+                vu = "S"
+            elif vu in ("SF", "SM") and self._sf_why:
+                report.note(f"Output variables SF / SM dropped: {self._sf_why}.", once=True)
+                continue
+            if vu == "COORD" and cc == "EL PRINT":
+                report.note("Output variable COORD -> COOR on *EL PRINT (the integration points' "
+                            "coordinates; ccx's are the undeformed ones, of the expanded element "
+                            "on a shell or beam).", once=True)
+                vu = "COOR"
+            elif vu in ABQ_DROP_VARS:
                 report.note(f"Output variable {vu} dropped (no ccx equivalent; derive in "
                             f"post-processing).", once=True)
                 continue
@@ -43724,6 +43775,9 @@ class _Output:
             outvars = ["U"] if cc == "NODE FILE" else ["S"]
             report.note(f"*{cc}: no explicit variables -> default '{outvars[0]}'.", once=True)
         final = dedup(outvars)
+        if cc == "EL FILE" and set(final) & {"S", "E", "ME"} and "SECTION FORCES" not in params \
+                and self._out_axes.get("solid") and "GLOBAL" not in params:
+            params["GLOBAL"] = "NO"             # (its note: _output_request)
         freq = next((v for k, v in b.params.items() if k in ("F", "FREQ", "FREQUENCY")), None)
         if cc == "EL PRINT" and final and (freq or "").strip() not in ("0", "0.") and \
                 self._b32r_rows.intersection(self.geom.elset((params.get("ELSET") or "").strip())):
@@ -43732,6 +43786,14 @@ class _Output:
                         f"points (2 along the beam, 2 x 2 across) and the others no results at any "
                         f"point; the .frd is not affected.", once=True)
         return params, final
+
+    def _local_axes_in(self, nset: Optional[str]) -> bool:
+        """Whether node set ``nset`` (none: the whole model) holds a node under a *TRANSFORM,
+        whose values ccx's *NODE PRINT prints in local axes by default."""
+        if not self._transformed:
+            return False
+        nodes = self._resolve_nodes(nset.strip()) if nset and nset.strip() else self._transformed
+        return any(n in self._transformed for n in nodes)
 
     def _contact_card(self, b: Block, report: "Report", twin: Optional[List[str]] = None):
         """``*CONTACT OUTPUT`` / ``*CONTACT FILE`` -> ccx ``*CONTACT FILE``: Abaqus contact
@@ -43793,7 +43855,7 @@ class _Output:
         given = [x.strip().upper() for rec in merged_data_records(b) for x in rec if x.strip()]
         for v in given:
             m = ABQ_CONTACT_SURFACE.fullmatch(v)
-            lab = m.group(1) if m else ABQ_CONTACT_FOLD.get(v, v)
+            lab = m.group(1) if m else ABQ_CONTACT_FOLD.get(v, ABQ_CONTACT_MAP.get(v, v))
             lab = "CF" if lab == "CFT" else lab
             if v in ABQ_CONTACT_FOLD:
                 report.note(f"Contact print variable {v} -> {lab} ({ABQ_CONTACT_FOLD_CAVEATS[lab]}).",
@@ -43879,6 +43941,68 @@ class _Output:
         return out
 
     # -- output planning ----------------------------------------------------
+    # ccx types beside beams that keep their .frd output under OUTPUT=2D (probed: a brick's
+    # stresses the same with *EL FILE, SECTION FORCES, OUTPUT=2D as without)
+    _SF_COMPANIONS = ("C3D", "MASS", "SPRING", "DASHPOT", "GAPUNI", "DCOUP3D")
+
+    def _section_forces_why(self, blocks: List[Block]) -> str:
+        """Why Abaqus' beam section forces (SF, SM) cannot be ccx's *EL FILE, SECTION FORCES,
+        or "" where they can.  ccx writes them in place of the beams' stresses, at the beam
+        nodes, only with OUTPUT=2D for the whole run (2.23 manual, *EL FILE; it stops on
+        SECTION FORCES under OUTPUT=3D); a solid's output stays the same (probed).  Probed on
+        2.23 and 2.24: exact in the first step and in every step ccx iterates (NLGEOM, two
+        steps, the same displacements as without), wrong in a linear step after another
+        (219.7 for a shear of 20)."""
+        if not any(ccx_type(t).startswith(("B2", "B3")) for t, _c in self.geom.elements.values()):
+            return ""                           # (no beams: the generic drop note)
+        if self._u1:
+            return "its beams are ccx's U1 element, whose S holds its section forces"
+        other = sorted({ccx_type(t) for t, _c in self.geom.elements.values()
+                        if not ccx_type(t).startswith(("B2", "B3") + self._SF_COMPANIONS)})
+        if other:
+            return (f"ccx writes them only with OUTPUT=2D for the whole run, which changes the "
+                    f".frd output of the model's {', '.join(other[:3])} elements")
+        if self.geom.elsets.get(KNOT_SET):
+            return ("the converter's knot beams share beam nodes, and ccx averages the section "
+                    "forces of the elements at a node")
+        if any(st.no > 1 and any(c.keyword in ("EL FILE", "ELEMENT OUTPUT") and any(
+                re.fullmatch(r"S[FM]\d?", x.strip().upper()) for r in merged_data_records(c)
+                for x in r) for c in st.cards) for st in self.steps):
+            return "ccx writes them only when the first step asks for them (OUTPUT=2D)"
+        also = {v for v in self._field_element_labels(blocks) - {"SF", "SM"}
+                if ABQ_MAP_VARS.get(v, v) in CCX_FILE_LABELS}
+        if also:
+            return (f"the deck also asks for {', '.join(sorted(also)[:3])} in the .frd, which "
+                    f"SECTION FORCES replaces (S) or OUTPUT=2D averages at the beam nodes")
+        why = self._ccx_iterated_steps(blocks, contact=False)
+        if any(k > 0 and st.proc not in ("STATIC", "DYNAMIC", "VISCO") or k > 0 and not w
+               for k, (st, w) in enumerate(zip(self.steps, why))):
+            return ("ccx's section forces are wrong in a step after the first that it runs "
+                    "linearly")
+        return ""
+
+    @staticmethod
+    def _field_element_labels(blocks: List[Block]) -> set:
+        """The variables (per-component ones by their base: S11 -> S) of the deck's element
+        requests for the .frd: *EL FILE, *ELEMENT OUTPUT under *OUTPUT, FIELD (its PRESELECT /
+        ALL: S, E); a line of section point numbers left out."""
+        out: set = set()
+        ctx: Optional[Block] = None
+        for b in blocks:
+            if b.keyword in ("STEP", "END STEP"):
+                ctx = None
+            elif b.keyword == "OUTPUT":
+                ctx = b
+                if b.has("FIELD") and b.uparam("VARIABLE") in ("PRESELECT", "ALL"):
+                    out |= {"S", "E"}
+            elif b.keyword == "EL FILE" or b.keyword == "ELEMENT OUTPUT" and (
+                    ctx is None or not ctx.has("HISTORY")):
+                for rec in merged_data_records(b):
+                    vals = [x.strip().upper() for x in rec if x.strip()]
+                    if vals and not all(_INT_TOKEN(x) for x in vals):
+                        out |= {re.sub(r"\d+$", "", v) for v in vals}
+        return out
+
     def _plan_output(self, blocks: List[Block]) -> None:
         """Fit the output requests of each step to ccx's output model, which differs from
         Abaqus' in ways that silently lose output (all probed on ccx 2.23):
@@ -43900,6 +44024,18 @@ class _Output:
         OUTPUT=2D keeps exact; and each step gets one output control, taken from its .frd
         requests first (_step_output_control)."""
         quiet = Report()
+        self._sf_why = self._section_forces_why(blocks)
+        types_all = {ccx_type(t) for t, _c in self.geom.elements.values()}
+        oriented: set = set()       # elements of solid sections that keep their orientation
+        for b in blocks:
+            if b.keyword == "SOLID SECTION" and b.param("ORIENTATION") and \
+                    self._dp_axes(b.param("MATERIAL"), b.param("ORIENTATION")) is not None:
+                oriented.update(self.geom.elset((b.param("ELSET") or "").strip()))
+        self._out_axes = {          # (_output_card: the axes of element tensor output)
+            # GLOBAL=NO only where every element has an orientation: ccx 2.24 writes NaN
+            # stresses for the others (probed; 2.23 global ones)
+            "solid": bool(oriented) and all(e in oriented for e in self.geom.elements),
+            "shell": any(t in SHELL_TYPES or t.startswith("M3D") for t in types_all)}
         self._ios = {b.uparam("NAME"): b for b in blocks if b.keyword == "INTEGRATED OUTPUT SECTION"}
         self._out_user_tp = {b.uparam("NAME"): b
                              for b in blocks if b.keyword == "TIME POINTS"}
@@ -43959,13 +44095,16 @@ class _Output:
             else [False] * len(steps)
         for (k, timing, reqs), lin in zip(steps, linear):
             self._out_ctl[k] = self._step_output_control(k, timing, reqs, lin)
+            pairs: Dict[tuple, set] = {}        # (slave, master) -> whole-surface labels printed
             for r in reqs:
+                if k == 1 and r["live"] and "SECTION FORCES" in r["params"]:
+                    r["params"]["OUTPUT"] = "2D"        # (ccx stops on it under OUTPUT=3D)
                 # the cards are written where their anchor stands: the output card itself, the
                 # *OUTPUT of a preselected request, or the *STEP of Abaqus' default output
                 p = self._out_plan.setdefault(id(r.get("anchor", r["b"])), {
                     "cc": r["cc"], "src": r["b"], "cards": [], "notes": [], "warnings": [],
-                    "out2d": False})
-                p["cards"] += self._request_cards(r, visible)
+                    "out2d": False, "card_entries": r.get("card_entries", [])})
+                p["cards"] += self._once_per_pair(self._request_cards(r, visible), pairs)
                 p["notes"] += r["notes"]
                 p["warnings"] += r["warnings"]
                 p["out2d"] = p["out2d"] or r.get("out2d", False)
@@ -44022,7 +44161,7 @@ class _Output:
                 elif x.keyword in ENERGY_CARDS:
                     reqs += self._energy_requests(x, ctx if x.keyword == "ENERGY OUTPUT" else None,
                                                   timing)
-                elif x.keyword == "INTEGRATED OUTPUT":
+                elif x.keyword in ("INTEGRATED OUTPUT", "SECTION PRINT"):
                     reqs += self._at_anchor(self._integrated_request(x, ctx, timing), x)
                 elif x.keyword in OUTPUT_CARDS:
                     sub = x.keyword in ("NODE OUTPUT", "ELEMENT OUTPUT", "CONTACT OUTPUT")
@@ -44209,7 +44348,8 @@ class _Output:
                 "shells to the .frd expanded to 3-D, without the original nodes the deck "
                 "requests output at; OUTPUT=2D (for the whole run) maps the results back onto "
                 "them — exact for U, V and RF, the only .frd variables the deck requests.")
-        two_d = stated == "2D" or (stated is None and (not frd3d or out2d))
+        sf = any("SECTION FORCES" in r["params"] for r in frd_reqs)   # (OUTPUT=2D on it)
+        two_d = sf or stated == "2D" or (stated is None and (not frd3d or out2d))
         visible = solid_nodes | (flat_nodes if two_d else set())
         return visible
 
@@ -44636,18 +44776,34 @@ class _Output:
         cc = self._output_route(b, ctx)
         surface: List[tuple] = []
         twin: List[str] = []
+        own = Report()                  # (the card's notes: handle_output gives them at the card)
         if cc == "CONTACT FILE":
-            params, labels = self._contact_card(b, quiet, twin)
+            params, labels = self._contact_card(b, own, twin)
         elif cc == "CONTACT PRINT":
-            params, labels, surface = self._contact_print_card(b, quiet)
+            params, labels, surface = self._contact_print_card(b, own)
         else:
-            params, labels = self._output_card(b, cc, quiet, twin)
+            params, labels = self._output_card(b, cc, own, twin)
         ctl, default = self._requested_control(b, ctx, timing)
         nset = (params.get("NSET") or "").strip().upper() or None if cc == "NODE FILE" else None
         r = self._request(b, cc, params, labels, set=nset, ctl=ctl, default=default,
                           live=labels is not None and ctl[0] != "OFF", surface=surface,
                           hist=ctx is not None and ctx.has("HISTORY"))
+        r["card_entries"] = own.entries
         r["twins"] = [self._twin_request(b, cc, dedup(twin), ctl, default)] if twin else []
+        if cc == "EL FILE" and labels and set(labels) & {"S", "E", "ME"}:
+            if (params.get("GLOBAL") or "").upper() == "NO" and not b.param("GLOBAL"):
+                r["notes"].append("*EL FILE, GLOBAL=NO: Abaqus writes the stresses and strains of "
+                                  "elements with an *ORIENTATION in its axes, ccx then too (in "
+                                  "global axes otherwise).")
+            if self._out_axes.get("shell") and "SECTION FORCES" not in params:
+                r["notes"].append("Shell stresses and strains: Abaqus writes them in the shell's "
+                                  "local axes, ccx's .frd in global ones (with GLOBAL=NO: those "
+                                  "of the shell's *ORIENTATION, where it has one).")
+        rot, why = self._rot_node_request(b, cc, params, ctl, default)
+        if rot is not None:
+            r["twins"].append(rot)
+        if why:
+            r["notes"].append(why)
         if labels is not None and ctl[0] == "OFF":
             r["notes"].append(f"*{b.keyword} with {ctl[1]}=0 dropped (output suppressed)." if ctx is None
                               else f"*OUTPUT with {ctl[1]}=0: Abaqus writes none of its requests; "
@@ -44671,6 +44827,43 @@ class _Output:
                     "would replace the step's field output, and it has no values at beam or "
                     "shell nodes or at reference points.")
         return r
+
+    def _rot_node_request(self, b: Block, cc: str, params: "OrderedDict[str, Optional[str]]",
+                          ctl: tuple, default: bool) -> Tuple[Optional[dict], str]:
+        """(request, note) for UR / RM requested on a node set that holds reference nodes:
+        ccx carries a rigid body's rotation on DOFs 1-3 of its ROT NODE (_rb_rot), so a *NODE
+        PRINT of those nodes (U: the rotation, RF: the moment), beside the request; a
+        coupling's reference node keeps its rotation on ccx's internal rotation node, which no
+        card prints: the note says so."""
+        if cc not in ("NODE PRINT", "NODE FILE"):
+            return None, ""
+        given = [x.strip().upper() for rec in merged_data_records(b) for x in rec if x.strip()]
+        want = [lab for lab, pat in (("U", r"UR[123]?"), ("RF", r"RM[123]?"))
+                if any(re.fullmatch(pat, v) for v in given)]
+        nset = (params.get("NSET") or "").strip()
+        if not want or not nset:
+            return None, ""
+        nodes = dedup(self._resolve_nodes(nset))
+        why = ("UR / RM at the reference node of a coupling: ccx keeps its rotation on an "
+               "internal rotation node that no output card names, so they are not written."
+               if any(n in self._ref_nodes and n not in self._rb_rot for n in nodes) else "")
+        refs = [n for n in nodes if n in self._rb_rot]
+        if not refs:
+            return None, why
+        key = (nset.upper(), tuple(refs))
+        if key not in self._rot_out_sets:
+            self._rot_out_sets[key] = self._fresh_name(f"{nset}_ROT")
+            self.geom.nsets[self._rot_out_sets[key]] = [self._rb_rot[n] for n in refs]
+        name = self._rot_out_sets[key]
+        r = self._request(mkblock("NODE PRINT", [("NSET", name)], [", ".join(want)]), "NODE PRINT",
+                          OrderedDict([("NSET", name)]), want, set=None, ctl=ctl, default=default,
+                          live=ctl[0] != "OFF")
+        what = " and ".join(w for w, lab in (("UR", "U"), ("RM", "RF")) if lab in want)
+        r["notes"].append(f"*{b.keyword} {what} at rigid-body reference node(s) "
+                          f"{', '.join(map(str, refs[:4]))} -> *NODE PRINT, NSET={name} (.dat) of their "
+                          f"rotation node(s): ccx carries the body's rotation there, its U columns "
+                          f"being the rotation and its RF columns the moment, about the global axes.")
+        return r, why
 
     def _twin_request(self, b: Block, cc: str, labels: List[str], ctl: tuple, default: bool) -> dict:
         """The .dat request beside .frd card ``b`` (written as ccx card ``cc``) for its labels
@@ -44878,6 +45071,31 @@ class _Output:
                 f"output frequency and as a step in between left them.")
         return reqs + listed
 
+    @staticmethod
+    def _once_per_pair(cards: List[tuple], pairs: Dict[tuple, set]) -> List[tuple]:
+        """``cards`` without the whole-surface contact labels (CF, CFN, CFS) a *CONTACT PRINT of
+        the same pair printed already in the step (``pairs``: what the step's cards so far
+        print): a history *CONTACT OUTPUT and a *CONTACT PRINT of one pair asked them twice."""
+        out = []
+        for kw, params, labels in cards:
+            key = (params.get("SLAVE"), params.get("MASTER"))
+            if kw == "CONTACT PRINT" and key[0] and labels:
+                seen = pairs.setdefault(key, set())
+                labels = [x for x in labels if x not in seen]
+                seen.update(labels)
+                if not labels:
+                    continue
+            out.append((kw, params, labels))
+        return out
+
+    def _twin_params(self, r: dict, nset: str) -> "OrderedDict[str, Optional[str]]":
+        """The parameters of the *NODE PRINT that prints node set ``nset`` of *NODE FILE request
+        ``r`` (.dat): in global axes, as the .frd, unless the card asks for local ones."""
+        params = OrderedDict([("NSET", nset)])
+        if (r["params"].get("GLOBAL") or "").strip().upper() != "NO" and self._local_axes_in(nset):
+            params["GLOBAL"] = "YES"
+        return params
+
     def _request_cards(self, r: dict, visible: set) -> List[tuple]:
         """The ccx cards of output request ``r`` (see _plan_output): a .frd node set with
         nodes the .frd lacks is printed (.dat) too, and leaves the .frd when none of its
@@ -44902,7 +45120,7 @@ class _Output:
             if s is None and self._qmem_hidden:
                 plabels = [x for x in labels if ccx_label_ok(x, CCX_NODE_PRINT_LABELS)]
                 if plabels:
-                    twin = ("NODE PRINT", OrderedDict([("NSET", self._qmem_hidden)]), plabels)
+                    twin = ("NODE PRINT", self._twin_params(r, self._qmem_hidden), plabels)
                     r["notes"].append(
                         f"*NODE FILE for the whole model: the nodes of quadratic membranes written "
                         f"as solids are in no ccx element, so not in the .frd -> *NODE PRINT, "
@@ -44920,7 +45138,7 @@ class _Output:
                                 self._out_subsets[s] = self._fresh_name(f"{s}_DAT")
                                 self.geom.nsets[self._out_subsets[s]] = hidden
                             name = self._out_subsets[s]
-                        twin = ("NODE PRINT", OrderedDict([("NSET", name)]), plabels)
+                        twin = ("NODE PRINT", self._twin_params(r, name), plabels)
                     r["notes"].append(
                         f"*NODE FILE, NSET={s}: {'its' if whole else f'{len(hidden)} of its'} nodes "
                         f"are not in a ccx .frd (ccx writes beam and shell models expanded to 3-D, "
@@ -45197,12 +45415,28 @@ class _Output:
         return name
 
     def handle_restart(self, b: Block) -> List[str]:
+        """*RESTART: ccx reads READ, STEP, WRITE, FREQUENCY and OVERLAY (restarts.f), but 2.23
+        writes no restart file with OVERLAY ('*ERROR in restartwrite: Temporary restart file
+        ... cannot be renamed'; probed, 2.24 writes it): dropped, which keeps every restart
+        increment.  A READ restarts from <job>.rin, the .rout an earlier ccx run of the base
+        model wrote, while an Abaqus restart analysis reads its model from the base job's
+        files: warned, with the steps to take."""
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
         for k, v in b.params.items():
             if k in ("WRITE", "READ", "FREQUENCY", "STEP"):
                 keep[k] = v
+            elif k == "OVERLAY":
+                self.report.note("*RESTART parameter OVERLAY dropped: ccx 2.23 then writes no "
+                                 "restart file (it cannot rename its temporary one); every "
+                                 "restart increment is kept instead.", once=True)
             else:
                 self.report.note(f"*RESTART parameter {k} dropped (unsupported by ccx).", once=True)
+        if b.has("READ"):
+            self.report.warn("*RESTART, READ: ccx restarts from <job>.rin, the .rout file a ccx "
+                             "run of the base model writes (an Abaqus restart analysis reads its "
+                             "model from the base job's files): convert and run the base deck with "
+                             "*RESTART, WRITE, then copy its .rout to <this job>.rin; restart files "
+                             "do not move between ccx versions.", once=True)
         return [emit_keyword("RESTART", keep)] + list(b.data)
 
     def _plan_print_sets(self, blocks: List[Block]) -> None:
@@ -47861,6 +48095,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._ref_nodes: set = set()
         self._rb_rot: Dict[int, int] = {}          # rigid-body REF NODE -> ROT NODE
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
+        self._rot_out_sets: Dict[tuple, str] = {}  # (set, its REF NODEs) -> the set of their ROT NODEs printed
+        self._sf_why = ""                           # why SF / SM cannot be SECTION FORCES (_section_forces_why)
+        self._out_axes: Dict[str, bool] = {}        # solid orientations / shells in the model (_plan_output)
+        self._linear_steps: Optional[List[bool]] = None   # _ccx_linear_steps, once per conversion
         # a rigid body's REF NODE that is one of its own nodes -> the free node that is the
         # body's REF NODE in ccx (see _plan_free_ref_nodes)
         self._free_refs: "OrderedDict[int, int]" = OrderedDict()
@@ -48553,6 +48791,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         **dict.fromkeys(OUTPUT_CARDS, "handle_output"),
         **dict.fromkeys(ENERGY_CARDS, "handle_energy_output"),
         "INTEGRATED OUTPUT": "handle_integrated_output",
+        "SECTION PRINT": "handle_integrated_output",
         "INTEGRATED OUTPUT SECTION": "handle_integrated_output_section",
         "KINEMATIC COUPLING": "handle_coupling",
         "FIXED MASS SCALING": "handle_mass_scaling",
@@ -48737,9 +48976,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         without a ccx procedure, at which ccx stops (it runs none of its cards).  Contact makes
         ccx iterate too, but the converter cannot tell whether ccx keeps a contact pair, so a
         contact model counts as linear."""
-        why = self._ccx_iterated_steps(blocks, contact=False)
-        return [timing["proc"] in (None, "STATIC", "VISCO") and not w
-                for (_k, timing, _reqs), w in zip(steps, why)]
+        if self._linear_steps is None:          # (the same for every caller of a conversion)
+            why = self._ccx_iterated_steps(blocks, contact=False)
+            self._linear_steps = [timing["proc"] in (None, "STATIC", "VISCO") and not w
+                                  for (_k, timing, _reqs), w in zip(steps, why)]
+        return list(self._linear_steps)
 
     # ======================================================================
     def convert(self, blocks: List[Block]) -> List[str]:
