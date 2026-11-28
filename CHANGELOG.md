@@ -44,7 +44,7 @@ entries. The GitHub release notes use the same section.
 * **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
   and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
   that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
-  and C3D8I elements, heat conduction in C3D8R elements, surface-to-surface contact on
+  and C3D8I elements, heat conduction in reduced-integration elements, surface-to-surface contact on
   quadratic faces, two modal-step cases, user materials under a local orientation at large
   strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
   ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
@@ -961,13 +961,15 @@ entries. The GitHub release notes use the same section.
   of the November review; nothing for 2.24), each with its rule in the docstring and probed on
   both versions:
   - E1 `_warn_223_dynamic_start`: a step ccx runs as implicit dynamics (`*DYNAMIC`, transient
-    coupled) after another general step or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
+    coupled) after a step that can leave stress (a load, a temperature, a heat load, a nonzero
+    or moving BC; not a heat transfer step) or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
     CPE4R, CAX4R, M3D4R or B31R (`E1_TYPES`; C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R,
     CPE8R, CAX8R, M3D4 right on both);
   - E2 `_warn_223_explicit_mass`: an explicit step with C3D8I, S4, B31 or B21 (SC8R written as
     C3D8I);
-  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R elements and a step that solves for
-    temperatures (one element is exact; C3D8 is no exact cure, so nothing is rewritten);
+  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R, CPS4R, CPE4R, CAX4R or S4R elements and a
+    step that solves for temperatures (one C3D8R is exact; C3D8 is no exact cure, so nothing is
+    rewritten; a CPE4R square under a point flux converges to twice the temperature on 2.23);
   - E4 `_warn_223_f2f_quadratic`: a pair ccx gets as face-to-face whose surface has midside
     nodes;
   - E5 `_warn_223_modal_steps`: a modal step's `*CLOAD` on an `*EQUATION`'s dependent DOF with
@@ -1000,6 +1002,10 @@ entries. The GitHub release notes use the same section.
     shell) nodes -> `*MPC BEAM`, warned, marked "needs ccx 2.24" (`_link_mode`, `_link_224`).
     For 2.23: `_warn_223_jc_sections`, the `*NORMAL` beam warning in `handle_normal`. `CF` on a
     node-to-surface pair stays dropped (2.24 writes nothing there either, with a warning).
+  - From PR 56's review: E1 and E7 as above (E7 compares the nodes the sets hold); E3 covers
+    the reduced 2-D and shell elements; E4 counts C3D10T; `TYPE=SOLUTION` cards in 2.24's layout
+    carry "needs ccx 2.24"; `--run` with an older ccx says so once; `reduced_physics_ccx_223` is
+    documented (an empty list for a 2.24 target).
 
 ## 1.7.0 (November 2026)
 

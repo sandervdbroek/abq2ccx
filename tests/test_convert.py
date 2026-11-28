@@ -31070,7 +31070,7 @@ def test_223_heat_conduction_in_c3d8r():
     body, _, _ = convert_str(two.replace("C3D8,", "C3D8RT,") + heat)
     assert "\n*ELEMENT, TYPE=C3D8R" in body
     flags, text, _ = _flags_223(two.replace("C3D8,", "C3D8RT,") + heat)
-    assert flags == ["heat conduction in C3D8R elements (ccx 2.23: no hourglass control)"]
+    assert flags == ["heat conduction in reduced-integration elements (ccx 2.23: no hourglass control)"]
     assert not _flags_223(HEX.replace("C3D8,", "C3D8RT,") + heat.replace("9, 11, 1.", "5, 11, 1."))[0]
     assert not _flags_223(two.replace("C3D8,", "C3D8T,") + heat)[0]
 
@@ -31315,6 +31315,51 @@ def test_224_johnson_cook_on_shells_and_mpc_link_and_normals():
     assert "*NORMAL on beam nodes (element 1)" in rep.text()
     _, _, rep = convert_str(normal, ccx_version="2.24")
     assert "*NORMAL on beam nodes" not in rep.text()
+
+
+def test_review_56_findings():
+    # 1. E1 counts a start as stressed only after a step that can leave stress: not after a
+    # static step without load, nor after a heat transfer step
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n").replace(
+        "C3D8,", "C3D8R,")
+    dyn = "*Step\n*Dynamic\n0.01, 0.1\n*Cload\n7, 2, 1.\n*End Step\n"
+    e1 = "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the equilibrium)"
+    for pre, hit in (("*Step\n*Static\n*End Step\n", False), ("*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n", True),
+                     ("*Step\n*Static\n*Boundary\n7, 3, 3, 0.01\n*End Step\n", True),
+                     ("*Step\n*Static\n*Boundary\n7, 3, 3, 0.\n*End Step\n", False),
+                     ("*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n*Step\n*Static\n*End Step\n", True)):
+        _, _, rep = convert_str(model + pre + dyn)
+        assert (e1 in rep.reduced_223) == hit, pre
+    # 2. E7 compares the nodes the sets hold, not their names
+    temp = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Expansion\n1e-3\n") + \
+        "*Nset, nset=LOW\n1, 2, 3, 4\n*Nset, nset=HIGH\n5, 6, 7, 8\n*Nset, nset=ALLN, generate\n1, 8, 1\n" \
+        "*Initial Conditions, type=TEMPERATURE\nALLN, 20.\n*Amplitude, name=A\n0., 0.5, 1., 0.5\n" \
+        "*Step\n*Static\n*Temperature, amplitude=A\nALLN, 40.\n*End Step\n*Step\n*Static\n*Temperature, op=NEW\n{}*End Step\n"
+    e7 = "*TEMPERATURE, OP=NEW keeping an earlier amplitude (ccx 2.23)"
+    _, _, rep = convert_str(temp.format("LOW, 20.\nHIGH, 20.\n"))
+    assert e7 not in rep.reduced_223
+    _, _, rep = convert_str(temp.format("LOW, 20.\n"))
+    assert e7 in rep.reduced_223
+    # 4. E3 covers the reduced plane, axisymmetric and shell elements (probed: a CPE4R square
+    # under a point flux converges to twice the temperature on 2.23)
+    plane = ("*Node, nset=ALL\n1, 0., 0.\n2, 1., 0.\n3, 2., 0.\n4, 0., 1.\n5, 1., 1.\n6, 2., 1.\n*Element, type=CPE4RT, "
+             "elset=EALL\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n*Solid Section, elset=EALL, material=M\n1.\n*Material, name=M\n"
+             "*Elastic\n1000., 0.3\n*Conductivity\n1.\n*Expansion\n1e-5\n*Initial Conditions, type=TEMPERATURE\n"
+             "ALL, 0.\n*Boundary\n1, 1, 2\n4, 1, 2\n1, 11, 11\n4, 11, 11\n*Step\n*Coupled Temperature-displacement, "
+             "steady state\n1., 1.\n*Cflux\n6, 11, 1.\n*End Step\n")
+    _, _, rep = convert_str(plane)
+    assert rep.reduced_223 == ["heat conduction in reduced-integration elements (ccx 2.23: no hourglass control)"]
+    _, _, rep = convert_str(plane, ccx_version="2.24")
+    assert not rep.reduced_223
+    # 5. E4: C3D10T keeps its own ccx type, still a face with midside nodes
+    assert A.Converter._QUADRATIC_FACES.fullmatch("C3D10T") and A.Converter._QUADRATIC_FACES.fullmatch("C3D20R")
+    # 6. TYPE=SOLUTION rows in 2.24's layout carry a "needs ccx 2.24" line
+    deck = (HEX_MODEL + "*Depvar\n10,\n*Initial Conditions, type=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6., 7., 8.\n"
+            "*Step\n*Static\n*End Step\n")
+    body, _, _ = convert_str(deck, ccx_version="2.24")
+    assert "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this card" in body
+    body, _, _ = convert_str(deck)
+    assert "needs ccx 2.24" not in body
 
 
 if __name__ == "__main__":

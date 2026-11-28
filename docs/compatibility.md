@@ -227,7 +227,8 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   on both versions): implicit dynamics from a stressed state on `C3D8R`, `C3D20R`, `S4R`,
   `CPS4R`, `CPE4R`, `CAX4R`, `M3D4R`, `B31R` (a preloaded cantilever swings to 3-4 times its
   static tip); explicit mass of `C3D8I`, `S4`, `B31`, `B21` (5/32 of it); heat conduction in
-  `C3D8R` (no hourglass control); face-to-face contact on faces with midside nodes (no
+  `C3D8R`, `CPS4R`, `CPE4R`, `CAX4R`, `S4R` (no hourglass control: a point flux gives twice the
+  temperature on 2-D meshes); face-to-face contact on faces with midside nodes (no
   equilibrium); in modal steps a `*CLOAD` on an `*EQUATION`'s dependent DOF and base motion that
   starts with a velocity jump (half the response); an ABAQUSNL user material under an
   `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier

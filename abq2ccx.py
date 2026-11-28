@@ -23159,7 +23159,9 @@ class _Materials:
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
 
     # ccx types whose implicit dynamic step start ccx 2.23 integrates at the mass matrix's points
-    # (_warn_223_dynamic_start); S8R / CPS8R / CPE8R / CAX8R (C3D20R bricks too) were right
+    # (_warn_223_dynamic_start).  The deck's own C3D20R is hit; the C3D20R bricks ccx expands
+    # S8R / CPS8R / CPE8R / CAX8R into carry a suffix in their label and keep their own
+    # integration there (e_c3d.f: lakon '20R  ' only), so those were right on both
     E1_TYPES = frozenset({"C3D8R", "C3D20R", "S4R", "CPS4R", "CPE4R", "CAX4R", "M3D4R", "B31R"})
 
     def _warn_223_dynamic_start(self, blocks: List[Block]) -> None:
@@ -23168,25 +23170,39 @@ class _Materials:
         the internal forces for the initial accelerations with intscheme=1, the mass matrix's
         integration, on reduced-integration elements into arrays sized for their own points
         (nonlingeo.c; moved after that call on 13 Apr 2026, ccx 2.24): a model that starts the
-        step stressed leaves its equilibrium.  Rule: such a step after another general step,
-        or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
+        step stressed leaves its equilibrium.  Rule: such a step after a general step that can
+        leave stress (a step other than a pure heat transfer one with a load, a temperature, a
+        heat load or a nonzero or moving BC; loads stay in force in later steps), or in a deck
+        with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
         Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
         step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
-        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, C3D20R 1e4
-        (diverges), CAX4R 0.14, M3D4R 0.026, two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
+        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, CAX4R 0.14,
+        M3D4R 0.026, C3D20R 1e4 (diverging; PR 56's review: 0.004 in its own cantilever, so it
+        depends on the model), two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
         on both: C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R, CPE8R, CAX8R, M3D4.  A transient
         coupled step after the preload (C3D8RT) drifts on 2.23 alike; a balanced initial
         stress shifts a first *DYNAMIC step's C3D8R answer by 5 % (C3D8 the same on both).  A
-        step from an unstressed state is right on both.  An earlier step that loads nothing
-        is flagged too (rare)."""
+        step from an unstressed state is right on both (PR 56's review: after a static step
+        without load, or a heat transfer step).  Not settled: reduced elements that carry no
+        stiffness that matters (henannresearchgroup_sheargrav_3d's one dummy C3D8RT, E 1e-5):
+        their own internal forces are the wrong ones, so a sound rule would weigh their
+        stiffness against the model's; they are flagged."""
         if self.ccx_at_least("2.24"):
             return
         hit = sorted({ccx_type(t) for t, _c in self.geom.elements.values()} & self.E1_TYPES)
         if not hit:
             return
         stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
+        loads = {"CLOAD", "DLOAD", "DSLOAD", "TEMPERATURE", "CFLUX", "DFLUX", "FILM", "RADIATE",
+                 "BASE MOTION"}
+
+        def nonzero(t: str) -> bool:
+            try:
+                return pf(t) != 0.0
+            except ValueError:                  # (a parameter or a name: it may move the DOF)
+                return True
         at: List[int] = []
-        before = after = False                  # a general step before; one flagged after one
+        before = after = False                  # stress left by a step before; one flagged after one
         for st in self.steps.steps:
             p = st.procedure
             if p is None or st.perturbation:
@@ -23196,7 +23212,12 @@ class _Materials:
             if dyn and (before or stressed):
                 at.append(st.no)
                 after = after or before
-            before = True
+            if st.proc != "HEAT TRANSFER" and any(
+                    c.keyword in loads or (c.keyword == "BOUNDARY" and (
+                        c.uparam("TYPE") in ("VELOCITY", "ACCELERATION") or any(
+                            len(r) > 3 and r[3].strip() and nonzero(r[3]) for r in merged_data_records(c))))
+                    for c in st.cards):
+                before = True
         if not at:
             return
         why = " or ".join(w for w, has in (("an earlier step", after), ("initial stresses", stressed)) if has)
@@ -23205,8 +23226,8 @@ class _Materials:
                          f"step's initial accelerations from internal forces integrated at the wrong "
                          f"points on these elements, so the model leaves its equilibrium (probed: a "
                          f"cantilever preloaded statically, then held in *DYNAMIC, swings to 3-4 times "
-                         f"its static deflection; on C3D20R it diverges). ccx 2.24 computes it right "
-                         f"(--ccx-version 2.24).", once=True)
+                         f"its static deflection; C3D20R from 0.4 % off to diverging, by the model). "
+                         f"ccx 2.24 computes it right (--ccx-version 2.24).", once=True)
         self._reduces_223("implicit dynamics from a stressed state on reduced-integration elements "
                           "(ccx 2.23 loses the equilibrium)")
 
@@ -23254,23 +23275,35 @@ class _Materials:
         a column of three -3.7 .. 9.7 (0 .. 3), 2 x 2 x 1 0 .. 1.56 (0 .. 1), one element
         exact; 2.24 exact in all; a point flux stops 2.23 ('too many cutbacks').  C3D8 is no
         exact cure: under the point flux C3D8 gives 3.37, 2.24's C3D8R 6.17 (the deck's
-        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  Not
-        flagged: 2-D and shell reduced elements, exact on both versions under a uniform
-        in-plane flux (S4R, CPS4R; under a lumped one 2.23 and 2.24 differ by 10 %, with no
-        reference to tell).  Rule: two or more C3D8R elements and a step that solves for
-        temperatures (Step.temp_dof)."""
-        if self.ccx_at_least("2.24") or self._deck_ccx_types().get("C3D8R", 0) < 2 or \
+        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  2-D and
+        shell reduced elements are exact on both versions under a uniform in-plane flux (S4R,
+        CPS4R), not under another (below).  Rule: two or more elements of these types and a
+        step that solves for temperatures (Step.temp_dof).
+
+        The reduced plane, axisymmetric and shell elements (CPS4R, CPE4R, CAX4R, S4R, which ccx
+        expands into C3D8R) are wrong too where the field is not uniform (PR 56's review; probed
+        on both versions, a unit square, T = 0 on one side, a point flux at the far corner, NT at
+        the other far corner by mesh: CPE4R / CPS4R / S4R on 2.23 1.000, 1.088, 1.113, 1.120 for
+        n = 2, 4, 8, 16, on 2.24 0.746, 0.626, 0.563, 0.560; CPE4 / CPS4 / S4 at n = 32 / 64
+        0.5610 / 0.5611 on both; CAX4R (radius 1 .. 2) 2.23 0.143, 2.24 0.0715, CAX4 0.0716): 2.23
+        converges to twice the temperature there.  So they count too, with C3D8R."""
+        types = self._deck_ccx_types()
+        hit = [t for t in ("C3D8R", "CPS4R", "CPE4R", "CAX4R", "S4R") if types.get(t)]
+        if self.ccx_at_least("2.24") or sum(types[t] for t in hit) < 2 or \
                 not any(st.temp_dof for st in self.steps.steps):
             return
-        self.report.warn("Heat conduction in C3D8R elements (C3D8RT and the like): ccx 2.23 integrates "
-                         "it at the element's one point without hourglass control, so the "
-                         "temperatures of a mesh of such elements oscillate (probed: a 2 x 2 x 2 block "
-                         "under a uniform flux -8.6 to 12.6 where 0 to 2 is exact), and the thermal "
-                         "strains with them. ccx 2.24 controls it (--ccx-version 2.24).", once=True)
-        self._reduces_223("heat conduction in C3D8R elements (ccx 2.23: no hourglass control)")
+        self.report.warn(f"Heat conduction in {', '.join(hit)} elements: ccx 2.23 integrates it at "
+                         f"the element's one point without hourglass control, so the temperatures of "
+                         f"a mesh of such elements are wrong wherever the field is not uniform, and "
+                         f"the thermal strains with them (probed: a 2 x 2 x 2 C3D8R block -8.6 to 12.6 "
+                         f"where 0 to 2 is exact; a CPE4R or S4R square under a point flux converges "
+                         f"to twice the temperature). ccx 2.24 controls it (--ccx-version 2.24).",
+                         once=True)
+        self._reduces_223("heat conduction in reduced-integration elements (ccx 2.23: no hourglass "
+                          "control)")
 
     # ccx types with midside nodes on their faces (as ccx expands them: 2-D and shell ones too)
-    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?")
+    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?T?")
 
     def _warn_223_f2f_quadratic(self, blocks: List[Block]) -> None:
         """ccx 2.23 (target): face-to-face (SURFACE TO SURFACE) contact on faces with midside
@@ -23619,22 +23652,30 @@ class _Materials:
         both versions (review C1 #7's deck, converted): a step-1 *TEMPERATURE, AMPLITUDE=A,
         then an OP=NEW card naming one node: the others at 10 for the initial 20 and U
         -0.0075 on 2.23, 0 on 2.24.  Rule: a step whose *TEMPERATURE OP=NEW ccx acts on, after
-        a *TEMPERATURE card with AMPLITUDE= whose node or set the OP=NEW step's cards do not
-        name again."""
+        a *TEMPERATURE card with AMPLITUDE= naming a node that the OP=NEW step's cards do not
+        name again (by the nodes of the sets as written)."""
         if self.ccx_at_least("2.24"):
             return
-        amped: Dict[str, int] = {}                   # node / set token -> step it was given in
+        sets = self._mesh_sets.read(deck)
+
+        def nodes(tok: str) -> set:                # (a set the deck does not hold: by its name)
+            tok = tok.strip()
+            if _INT_TOKEN(tok):
+                return {int(tok)}
+            got = sets.members("NSET", tok)
+            return set(got) if got is not None else {tok.upper()}
+        amped: set = set()                           # nodes an amplitude temperature card names
         hit: List[int] = []
         for st in deck.steps:
             temps = [c for c in st.cards if c.keyword == "TEMPERATURE"]
             if st.acting("TEMPERATURE") is not None and amped:
-                named = {r[0].strip().upper() for c in temps for r in c.records() if r and r[0].strip()}
-                if any(tok not in named for tok in amped):
+                named = {n for c in temps for r in c.records() if r and r[0].strip() for n in nodes(r[0])}
+                if amped - named:
                     hit.append(st.number)
-                amped = {}
+                amped = set()
             for c in temps:
                 if c.param("AMPLITUDE"):
-                    amped.update((r[0].strip().upper(), st.number) for r in c.records() if r and r[0].strip())
+                    amped |= {n for r in c.records() if r and r[0].strip() for n in nodes(r[0])}
         if not hit:
             return
         self.report.warn(f"*TEMPERATURE, OP=NEW in step(s) {', '.join(map(str, hit))} after a "
@@ -48176,7 +48217,9 @@ class _PostPasses:
                 res += [ln for f in rows for ln in reflow(f, MAX_ENTRIES_PER_LINE)]
                 res += out[end:nxt]
                 continue
-            res += [] if not new else [out[h]]
+            res += [] if not new else [
+                "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this card (6 state variables "
+                "of its first point)", out[h]]
             lost = False
             for f in rows:
                 v = (f[2:] + ["0."] * count)[:count]
@@ -55516,7 +55559,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
                          + "\n")
     if version:
         _warn_ccx_version(exe, version, target)
-        if target and version in CCX_VERSIONS and version != target:
+        if target and version in CCX_VERSIONS and _version_key(version) > _version_key(target):
+            # (an older one: _warn_ccx_version said so)
             sys.stderr.write(f"abq2ccx: warning: the deck was converted for ccx {target} (--ccx-version), "
                              f"but {exe} is ccx {version}.\n")
     try:                                        # (it echoes UTF-8 deck lines)

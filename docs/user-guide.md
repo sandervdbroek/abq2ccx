@@ -107,6 +107,7 @@ and an input skipped:
 | `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
 | `ok` | no finding, no failure |
 | `reduced_physics` | what ccx's model drops or replaces of the deck's |
+| `reduced_physics_ccx_223` | those of them that ccx 2.24 would not have (ccx 2.23 defects; always an empty list for a 2.24 target) |
 | `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
