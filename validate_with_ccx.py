@@ -21970,12 +21970,12 @@ def check_surface_combine_union(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
-def orientation_block_deck(ori, shape=(2, 2, 2), origin=(0., 0., 0.), per_element=None):
+def orientation_block_deck(ori, shape=(2, 2, 2), origin=(0., 0., 0.), per_element=None, extra=("", "")):
     """An orthotropic C3D8 block of unit cubes (``shape`` along x, y, z from ``origin``),
     clamped at its bottom, its top pulled along x and z, every node's displacement printed.
     ``ori`` (the *ORIENTATION cards) names O1 for the whole block, or ``per_element(e,
     centre)`` gives each element its own card (the hand-written twin): the cards of
-    orientation OE<e>."""
+    orientation OE<e>.  ``extra``: model cards after the sections, and *BOUNDARY lines."""
     nx, ny, nz = shape
     num = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)       # noqa: E731
     nodes = "".join(f"{num(i, j, k)}, {origin[0] + i:.6g}, {origin[1] + j:.6g}, {origin[2] + k:.6g}\n"
@@ -21999,8 +21999,8 @@ def orientation_block_deck(ori, shape=(2, 2, 2), origin=(0., 0., 0.), per_elemen
     return ("*NODE, NSET=NALL\n" + nodes + "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "\n".join(elems) + "\n"
             "*NSET, NSET=BOT\n" + ", ".join(map(str, bot)) + "\n*NSET, NSET=TOP\n" + ", ".join(map(str, top)) +
             "\n*MATERIAL, NAME=M\n*ELASTIC, TYPE=ENGINEERING CONSTANTS\n"
-            "100000., 10000., 5000., 0.3, 0.2, 0.25, 4000., 3000.,\n2000.\n" + sections +
-            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\nTOP, 1, 0.5\nTOP, 2, -0.3\n"
+            "100000., 10000., 5000., 0.3, 0.2, 0.25, 4000., 3000.,\n2000.\n" + sections + extra[0] +
+            "*BOUNDARY\nBOT, 1, 3\n" + extra[1] + "*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\nTOP, 1, 0.5\nTOP, 2, -0.3\n"
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
 
 
@@ -22045,7 +22045,31 @@ def check_z_rectangular_orientation(ccx, env, tmp, shared):
         print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (an orthotropic 2x2x2 block, Z "
               f"RECTANGULAR with an origin and a 20 degree turn about local 3): {err / moved:.1e} of max |u| "
               f"{moved:.4g} from the rectangular twin; the points read as rectangular {off / moved:.2f} off")
-    return 0 if ok else 1
+    failures = 0 if ok else 1
+    # given by a *DISTRIBUTION of points, a default line and two element lines (PR #51 review:
+    # the raw points were read as rectangular ones, 0.716 off): against the distribution of the
+    # rectangular points of the same axes, worked out here
+    lines = [("", (1., 2., 2.), (1., 1., 0.)), ("2", (0., 0., 1.), (1., 1., 0.)), ("7", (1., -1., 0.5), (0., 1., 1.))]
+
+    def dist(rows, system):
+        return ("*DISTRIBUTION TABLE, NAME=TAB\nCOORD3D, COORD3D\n*DISTRIBUTION, NAME=D, LOCATION=ELEMENT, "
+                "TABLE=TAB\n" + "".join(f"{e}, {_fmt3(p, q)}\n" for e, p, q in rows) +
+                f"*ORIENTATION, NAME=O1, SYSTEM={system}\nD\n")
+    twin = []
+    for e, za, zb in lines:
+        z = _vec_unit(za)
+        x = _vec_unit(tuple(bv - sum(p * q for p, q in zip(zb, z)) * zv for bv, zv in zip(zb, z)))
+        twin.append((e, x, _vec_cross(z, x)))
+    runs = [review_run(orientation_block_deck(dist(lines, "Z RECTANGULAR")), "z_rectangular_dist", dat_node_blocks),
+            review_run(orientation_block_deck(dist(twin, "RECTANGULAR")), "z_rectangular_dist_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (by a *DISTRIBUTION of points, a "
+              f"default and two element lines): {err / moved:.1e} of max |u| {moved:.4g} from the "
+              f"rectangular distribution of the same axes (before: 0.716 off)")
+    return failures + (0 if ok else 1)
 
 
 @check("spherical_orientation_solid", "spherical and turned cylindrical *ORIENTATION on orthotropic "
@@ -22089,6 +22113,25 @@ def check_spherical_orientation_solid(ccx, env, tmp, shared):
                   f"block): {err / moved:.1e} of max |u| {moved:.4g} from one hand-written orientation per "
                   f"element; without an orientation {off / moved:.2f} off")
         failures += 0 if ok else 1
+    # a shell section names the spherical system too (PR #51 review: the card was written
+    # rectangular, degenerate, and ccx exited 255): the block as before, beside a clamped
+    # orthotropic shell that keeps the spherical card in the twin as in the deck
+    shell = ("*NODE\n901, 1., 0., 4.\n902, 2., 0., 4.\n903, 2., 1., 4.\n904, 1., 1., 4.\n*NSET, NSET=SHN\n"
+             "901, 902, 903, 904\n*ELEMENT, TYPE=S4, ELSET=SH\n901, 901, 902, 903, 904\n"
+             "*SHELL SECTION, ELSET=SH, MATERIAL=M, ORIENTATION=O1\n0.1\n", "SHN, 1, 6\n")
+    card = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n{_fmt3(ca, cb)}\n"
+    runs = [review_run(orientation_block_deck(card, shape, origin, extra=shell), "spherical_shared", dat_node_blocks),
+            review_run(orientation_block_deck("", shape, origin, sph, extra=(card + shell[0], shell[1])),
+                       "spherical_shared_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  spherical_orientation_solid (spherical, named by the block's "
+              f"solid section and a shell section): {err / moved:.1e} of max |u| {moved:.4g} from one "
+              f"hand-written orientation per element (before: its points read as rectangular ones, 0.63 off; "
+              f"with the centre at the origin ccx exited 255)")
+    failures += 0 if ok else 1
     return failures
 
 

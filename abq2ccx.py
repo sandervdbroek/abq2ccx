@@ -3390,7 +3390,7 @@ RECT_SYSTEMS = ("RECTANGULAR", "Z RECTANGULAR")
 def orientation_system(b: "Block") -> str:
     """The SYSTEM of *ORIENTATION ``b``, one of ORIENTATION_SYSTEMS: RECTANGULAR without one
     (Abaqus' default) or for a value no Abaqus system starts with."""
-    v = " ".join((b.param("SYSTEM") or "").split()).upper()
+    v = " ".join((b.param("SYSTEM") or "").strip().strip('"').split()).upper()     # (quoted too)
     if v.startswith("Z"):
         return "Z RECTANGULAR"
     return {"C": "CYLINDRICAL", "S": "SPHERICAL", "U": "USER"}.get(v[:1], "RECTANGULAR")
@@ -3399,7 +3399,7 @@ def orientation_system(b: "Block") -> str:
 def orientation_definition(b: "Block") -> str:
     """The DEFINITION of *ORIENTATION ``b``: COORDINATES (the default), NODES or OFFSET TO
     NODES."""
-    v = " ".join((b.param("DEFINITION") or "").split()).upper()
+    v = " ".join((b.param("DEFINITION") or "").strip().strip('"').split()).upper()
     return "NODES" if v.startswith("N") else "OFFSET TO NODES" if v.startswith("O") else \
         "COORDINATES"
 
@@ -5520,8 +5520,11 @@ def _fortran_real_like(text: str) -> bool:
 
 
 def _distribution_axes(vals: Sequence[float], rect: bool,
-                       rot: Optional[Tuple[int, float]]) -> Tuple[Vec, Vec]:
-    """The ccx points ``a``, ``b`` of one orientation-distribution line ``a, b[, c]``.
+                       rot: Optional[Tuple[int, float]], zrect: bool = False) -> Optional[Tuple[Vec, Vec]]:
+    """The ccx points ``a``, ``b`` of one orientation-distribution line ``a, b[, c]`` (None
+    where a Z RECTANGULAR line's points give no axes).  ``zrect``: the line is a Z RECTANGULAR
+    system's (a on local z, b in the local x-z plane), written as the rectangular points of
+    the same axes (z_rect_points) before the rotation.
 
     For a rectangular system the origin ``c`` is subtracted (ccx ignores fields past the
     sixth; Abaqus measures a and b from c) and an additional rotation ``(local axis,
@@ -5534,6 +5537,11 @@ def _distribution_axes(vals: Sequence[float], rect: bool,
     if len(vals) >= 9 and any(vals[6:9]):
         c = tuple(vals[6:9])
         a, b = vsub(a, c), vsub(b, c)
+    if zrect:
+        got = z_rect_points(a, b)
+        if got is None:
+            return None
+        a, b = got
     if rot and rot[1]:
         e1 = vunit(a)
         e3 = vunit(vcross(a, b))
@@ -24784,10 +24792,16 @@ class _Axes:
         *DISTRIBUTION gives (ccx reads a number there).  Each element of the sections that
         name it gets the system's axes at its centre (orientation_frame, the rotation applied),
         as Abaqus takes them at each material point; an element where they are not defined (on
-        the axis or at the centre) gets the first element's, warned.  Left to handle_orientation
-        where no plain solid section names it, another section, a composite layer or another
-        card does, or (a system, not an angle distribution) where none of those sections'
-        materials depends on its axes (_direction_free: lossless as it is written there)."""
+        the axis or at the centre) takes the axes at its first node off it, warned and
+        flagged; where the system turns the directions by more than 5 degrees across an element
+        (Abaqus takes them at each integration point), warned and flagged, as for shells
+        (_shell_axes_rows).  Where another card names it too (a shell or membrane section, a
+        composite layer, a connector, spring or coupling), the plain solid sections get a copy
+        of their own, {name}_SOLID, and the deck's card stays for the others
+        (handle_orientation writes it or says why not).  Left to handle_orientation where no
+        plain solid section names it, or (a system, not an angle distribution) where none of
+        those sections' materials depends on its axes (_direction_free: lossless as it is
+        written there)."""
         elems, other = self._orientation_users(blocks)
         plain: Dict[str, List[Block]] = {}      # orientation -> the plain solid sections naming it
         rest: set = set()                       # ... named by another section or a layer
@@ -24802,7 +24816,8 @@ class _Axes:
                 rest |= names | ({f for _t, _m, f in self._section_layers(s)} if s.has("COMPOSITE") else set())
         taken = {k for k in self._dist_cards} | {b.uparam("NAME") for b in blocks if b.param("NAME")} | \
             {n.upper() for n in list(self.geom.elsets) + list(self.geom.nsets)}
-        for b in blocks:
+        added: List[Tuple[Block, Block]] = []      # (the deck's card, the copy for its solid sections)
+        for b in list(blocks):
             if b.keyword != "ORIENTATION" or orientation_definition(b) == "OFFSET TO NODES" or \
                     self._orientation_distribution(b) is not None:
                 continue
@@ -24821,15 +24836,19 @@ class _Axes:
                 self._orient_rotation[name][1] != 0.0
             if not (system == "SPHERICAL" or system == "CYLINDRICAL" and turned or ang_dist):
                 continue
-            if name not in plain or name in other or name in rest or name not in self.orientations or \
-                    self._orientation_points(b) is None:
+            if name not in plain or name not in self.orientations or self._orientation_points(b) is None:
                 if ang_dist:
-                    self._ang_dist_why[name] = ("a card other than a section names it" if name in other
-                                                else "a section other than a plain *SOLID SECTION names it"
-                                                if name in rest else
-                                                "no solid section names it" if name not in plain
+                    self._ang_dist_why[name] = ("no solid section names it" if name not in plain
                                                 else "its points give no axes")
                 continue
+            # the plain solid sections that name it get it as a copy of their own where another
+            # card names it too (a shell or membrane section, whose own route turns it into axes
+            # cards; a composite layer; a connector, spring or coupling): the deck's card stays
+            # for them, and handle_orientation writes it or says why not
+            shared = name in other or name in rest
+            if ang_dist and shared:
+                self._ang_dist_why[name] = ("a card other than a section names it too" if name in other
+                                            else "a section other than a plain *SOLID SECTION names it too")
             if not ang_dist:
                 if not self._mat_symmetry:
                     self._plan_material_symmetry(blocks)
@@ -24847,32 +24866,51 @@ class _Axes:
             except ValueError:
                 axis = 1
             a, bb, sysname = self.orientations[name]
-            lines, bad = [], []
-            for e in dedup(elems.get(name, [])):
+            lines, off, spread = [], [], 0.0
+            members = dedup(e for s in plain[name] for e in self._existing(s.param("ELSET") or ""))
+            for e in members:
                 conn = [n for n in self.geom.elements[e][1] if n in self.geom.nodes]
                 if not conn:
-                    bad.append(e)
                     continue
-                centre = tuple(sum(self.geom.nodes[n][i] for n in conn) / len(conn) for i in range(3))
+                pts = [self.geom.nodes[n] for n in conn]
+                centre = tuple(sum(p[i] for p in pts) / len(pts) for i in range(3))
                 if angles is not None:
                     tok = angles[1].get(e, angles[0])
                     deg = pf(tok[0]) if tok else 0.0
                 else:
                     deg = self._orient_rotation[name][1] if self._orient_rotation.get(name) else 0.0
-                frame, k = orientation_frame(a, bb, sysname, centre, (axis, deg) if rot else None)
-                if not all(abs(vnorm(v) - 1.0) < 1e-6 for v in frame):
-                    bad.append(e)
+                turn = (axis, deg) if rot else None
+                frames = [orientation_frame(a, bb, sysname, q, turn)[0] for q in [centre] + pts]
+                ok = [all(abs(vnorm(v) - 1.0) < 1e-6 for v in f) for f in frames]
+                if not any(ok):
                     continue
+                k = 0 if ok[0] else ok.index(True)
+                if k:
+                    off.append(e)
+                frame = frames[k]
+                for f, good in zip(frames[1:], ok[1:]):
+                    if good:
+                        spread = max(spread, *(math.degrees(math.acos(min(1.0, abs(vdot(f[j], frame[j])))))
+                                               for j in (0, 1)))
                 lines.append(f"{e}, " + ", ".join(short_real(x, 12) for x in (*frame[0], *frame[1])))
             if not lines:
-                continue
-            if bad:
+                continue                            # (handle_orientation: the deck's card, or why not)
+            if off:
                 self.report.warn(f"*ORIENTATION {name}: its system gives no axes at the centre of "
-                                 f"{len(bad)} element(s) (element {bad[0]}: on the axis or at the "
-                                 f"centre); those get the first element's axes — verify.", once=True)
-                self._reduces(f"*ORIENTATION {name} on elements it gives no axes")
-                lines.insert(0, ", " + lines[0].split(",", 1)[1].strip())
-            dist = self._fresh_name(f"{name}_AXES", taken)
+                                 f"{len(off)} element(s) (element {off[0]}: on its axis or at its "
+                                 f"centre); each takes the axes at its first node off it — verify.",
+                                 once=True)
+                self._reduces(f"*ORIENTATION {name}: axes at a node of the elements whose centre has none")
+            if spread > 5.0:
+                self.report.warn(f"*ORIENTATION {name}: its system turns the material directions by up "
+                                 f"to {spread:.0f} degrees across an element; the converter gives each "
+                                 f"element the axes at its centre, Abaqus takes them at each integration "
+                                 f"point — refine the mesh there or verify.", once=True)
+                self._reduces(f"*ORIENTATION {name}: material directions at element centres, up to "
+                              f"{spread:.0f} degrees apart within an element")
+            base = "_".join(name.strip('"').split()) or "ORI"
+            dist = self._fresh_name(f"{base}_AXES", taken)
+            taken.add(dist)
             self._dist_cards[dist] = Block("DISTRIBUTION", OrderedDict(
                 [("NAME", dist), ("LOCATION", "ELEMENT")]), lines)
             if ang_dist:
@@ -24880,15 +24918,28 @@ class _Axes:
                 table = (self._dist_cards[ang_dist].param("TABLE") or "").strip().upper()
                 if table:
                     self._dist_tables.add(table)
-            b.params.pop("SYSTEM", None)
-            b.data = [dist]
-            self._register_orientation(b)
+            if shared:
+                own = self._fresh_name(f"{base}_SOLID", taken)
+                taken.add(own)
+                copy = Block("ORIENTATION", OrderedDict([("NAME", own)]), [dist]).placed(b)
+                for sec in plain[name]:
+                    sec.params["ORIENTATION"] = own
+                added.append((b, copy))
+                self._register_orientation(copy)
+            else:
+                b.params.pop("SYSTEM", None)
+                b.data = [dist]
+                self._register_orientation(b)
             what = ("a spherical system" if system == "SPHERICAL" else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
-            self.report.note(f"*ORIENTATION {name}, {what} -> a *DISTRIBUTION orientation with "
-                             f"each element's own axes at its centre (ccx's own card cannot carry "
+            whom = f" for its plain solid sections (as {own})" if shared else ""
+            self.report.note(f"*ORIENTATION {name}, {what} -> a *DISTRIBUTION orientation{whom} with "
+                             f"one set of axes per element, at its centre (ccx's own card cannot carry "
                              f"it; ccx takes per-element axes through a distribution).", once=True)
+        for b, copy in added:
+            at = next(i for i, x in enumerate(blocks) if x is b)
+            blocks.insert(at + 1, copy)
 
     def _plan_offset_orientations(self, blocks: List[Block]) -> None:
         """*ORIENTATION, DEFINITION=OFFSET TO NODES as the per-element *DISTRIBUTION orientation it
@@ -25104,6 +25155,24 @@ class _Axes:
             a, bb = got
         return [*a, *bb]
 
+    def _rect_reading_degenerate(self, b: Block) -> bool:
+        """Whether *ORIENTATION ``b``'s points, read as a rectangular system's (a on local x, b
+        in the x-y plane, both from the origin c), give no axes: a - c, or (a - c) x (b - c),
+        zero, or points that do not read."""
+        pts = self._orientation_points(b)
+        if pts is None:
+            return True
+        a, bb = tuple(pts[0:3]), tuple(pts[3:6])
+        recs = merged_data_records(b)
+        if orientation_definition(b) == "COORDINATES" and recs and len(recs[0]) > 6:
+            try:
+                c = tuple((pf(x) if x else 0.0) for x in (recs[0] + ["", "", ""])[6:9])
+            except ValueError:
+                return True
+            a, bb = vsub(a, c), vsub(bb, c)
+        scale = max(vnorm(a), vnorm(bb), 1e-300)
+        return vnorm(a) <= 1e-12 * scale or vnorm(vcross(a, bb)) <= 1e-12 * scale * scale
+
     def _orientation_out(self, b: Block, why: str) -> List[str]:
         """*ORIENTATION ``b`` that ccx cannot take, ``why``: the global axes where only sections
         without direction dependence (and ones that get their own axes) name it (_lossless_ori
@@ -25138,6 +25207,20 @@ class _Axes:
         if self._orientation_distribution(b) is not None:
             return self._distribution_orientation(b)
         name = b.uparam("NAME")
+        if orientation_system(b) == "SPHERICAL" and not (name in self._lossless_ori and
+                                                         name in self._free_readers):
+            # ccx has no spherical system and would read the card as a rectangular one: never
+            # where no card ccx reads names it, nor where its points give no rectangular axes
+            # (the centre at the origin of a rectangular reading: ccx exits 255, probed)
+            if name in self._lossless_ori:
+                return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM="
+                                                f"SPHERICAL: no card ccx reads names it ("
+                                                f"{self._lossless_why(name, 'at each element')}).")
+            if self._rect_reading_degenerate(b):
+                return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM="
+                                                f"SPHERICAL: ccx has no spherical system, and read as "
+                                                f"a rectangular one its points give no axes (ccx exits "
+                                                f"255 without a message, probed).")
         params = self._orientation_params(b, name in self._lossless_ori)
         out = [emit_keyword("ORIENTATION", params)]
         if orientation_system(b) == "SPHERICAL" and \
@@ -25709,11 +25792,16 @@ class _Axes:
             if not (dist.param("LOCATION") or "ELEMENT").strip().upper().startswith("ELEM"):
                 continue                           # node labels: handle_orientation reports it
             rect = orientation_system(b) != "CYLINDRICAL"
+            zrect = orientation_system(b) == "Z RECTANGULAR"
             rot = self._orient_rotation.get(name)
             dropped = bool(rot and rot[1] and not rect)
             if rot and (not rect or rot[0] not in (1, 2, 3)):
                 rot = None
-            default, vec = self._distribution_lines(dist, ref, rect, rot)
+            default, vec = self._distribution_lines(dist, ref, rect, rot, zrect)
+            if zrect:
+                self.report.note(f"*ORIENTATION {name}, SYSTEM=Z RECTANGULAR by *DISTRIBUTION {ref}: "
+                                 f"each line's points written as the rectangular ones of the same "
+                                 f"axes (ccx reads a distribution's a on local x).", once=True)
             # ccx hands a distribution to the first *ORIENTATION that names it, and reads a
             # name that looks like a number as coordinates: give those a copy of their own
             if ref in given or ref in plain or _fortran_real_like(ref):
@@ -25770,10 +25858,11 @@ class _Axes:
         return bool(types) and all(t.startswith("SC") for t in types)
 
     def _distribution_lines(self, dist: Block, ref: str, rect: bool,
-                            rot: Optional[Tuple[int, float]]):
+                            rot: Optional[Tuple[int, float]], zrect: bool = False):
         """``(default, {element: axes})`` of an orientation distribution, each axes entry the
-        six ccx tokens of a, b (see _distribution_axes); a later line wins, as in ccx, and an
-        element-set label covers every member."""
+        six ccx tokens of a, b (see _distribution_axes; ``zrect``: of a Z RECTANGULAR system,
+        converted on every line); a later line wins, as in ccx, and an element-set label
+        covers every member."""
         default = None
         vec: "OrderedDict[int, Tuple[str, ...]]" = OrderedDict()
         bad = undefined = 0
@@ -25795,9 +25884,13 @@ class _Axes:
                 bad += 1
                 continue
             # ccx reads each value as (f20.0): a longer token would be cut off
-            if (rect and ((len(vals) >= 9 and any(vals[6:9])) or (rot and rot[1]))) or \
+            if (rect and ((len(vals) >= 9 and any(vals[6:9])) or (rot and rot[1]))) or zrect or \
                     any(len(t) > 20 for t in toks[:6]):
-                a, bv = _distribution_axes(vals, rect, rot)
+                got = _distribution_axes(vals, rect, rot, zrect)
+                if got is None:
+                    bad += 1
+                    continue
+                a, bv = got
                 axes = tuple(_fmt_component(x) for x in (*a, *bv))
             else:
                 axes = tuple(toks[:6])
@@ -25811,7 +25904,8 @@ class _Axes:
                     vec[e] = axes
         if bad:
             self.report.warn(f"*DISTRIBUTION {ref}: {bad} line(s) without six numeric values "
-                             f"(a, b) were skipped.", once=True)
+                             f"(a, b){' or whose points give no axes' if zrect else ''} were "
+                             f"skipped.", once=True)
             self._reduces(f"*DISTRIBUTION {ref} lines skipped")
         if undefined:
             self.report.warn(f"*DISTRIBUTION {ref}: {undefined} line(s) name an undefined element "

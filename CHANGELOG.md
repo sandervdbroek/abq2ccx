@@ -782,9 +782,18 @@ entries. The GitHub release notes use the same section.
   lose nothing on the global axes written before. The angle distribution and its table get no
   card. A spherical card made ccx exit 255 (its centre, point a, at the origin), a distribution
   angle stopped it ('expected angle of rotation'), and a turned cylindrical system lost its
-  rotation (reduced physics). Where shells, composite layers or other cards name such an
-  orientation, the earlier handling stays, and a distribution angle is left out, warned and
-  flagged. `SYSTEM=USER` (an ORIENT subroutine) is commented out and its sections name no
+  rotation (reduced physics). The axes are one set per element, at its centre: where the system
+  turns them by more than 5 degrees across an element (Abaqus takes them at each integration
+  point), that is warned and flagged, as for shells; an element whose centre lies on the system's
+  axis or at its centre takes the axes at its first node off it (warned, flagged). Where a shell
+  or membrane section, a composite layer or another card names the orientation too, the plain
+  solid sections get a copy of their own (`<name>_SOLID`; the shared card was written rectangular
+  and ccx exited 255), and a distribution angle is left out for the others, warned and flagged.
+  A spherical card that no card ccx reads names any more is commented out, and so is one whose
+  points give no axes read as a rectangular system's, flagged where a card still names it: no
+  degenerate card reaches ccx. A Z RECTANGULAR system given by a `*DISTRIBUTION` of points has
+  each line converted (it was read as rectangular points, 0.716 off), and a quoted
+  `SYSTEM="Z RECTANGULAR"` is read as such. `SYSTEM=USER` (an ORIENT subroutine) is commented out and its sections name no
   orientation (reduced physics where their material depends on the axes); it went out without
   data and ccx stopped ('nonexistent orientation'). `LOCAL DIRECTIONS=n` is removed with its
   direction lines, noted. One reader each for `SYSTEM` and `DEFINITION` (`orientation_system`,
