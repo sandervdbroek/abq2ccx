@@ -21070,13 +21070,14 @@ def test_validate_excuses_only_ccx_s_own_crash_and_a_ccx_that_cannot_start():
     # *DYNAMIC step's start on Windows (tempload; CI runs 39494002953, 39678123103,
     # 39744773600: no *ERROR, no "Job finished", the step's start its last lines), and ccx
     # failing to start (the system's: no memory, no process left)
+    import contextlib
     import validate_with_ccx as V
     start = _CCX_START.decode()
     crash = (start + " STEP            2\n\n Selective mass scaling is activated.\n\n"
              " Dynamic analysis was selected\n\n Newton-Raphson iterative procedure is active\n\n")
     assert V.ccx_fault("failed", crash, windows=True)
     assert V.ccx_fault("failed", "failed to launch ccx: [Errno 12] Cannot allocate memory", windows=False)
-    for status, out, windows in (("failed", crash, False),           # not seen elsewhere: FAIL
+    for status, out, windows in (("failed", crash, False),           # 2.23 elsewhere: FAIL
                                  ("solved", crash, True), ("unsolved", crash, True),
                                  ("failed", crash + " *ERROR in e_c3d: nonpositive jacobian\n", True),
                                  ("failed", crash + " increment 1 attempt 1\n", True),
@@ -21084,6 +21085,37 @@ def test_validate_excuses_only_ccx_s_own_crash_and_a_ccx_that_cannot_start():
                                  ("timeout", crash, True),
                                  ("failed", "ccx run failed in validate_with_ccx: ValueError: x", True)):
         assert not V.ccx_fault(status, out, windows=windows), (status, out[-80:], windows)
+        if windows:                                             # still the deck's from 2.24 on
+            assert not V.ccx_fault(status, out, windows=False, from_224=True), (status, out[-80:])
+    # from ccx 2.24 on the crash is excused on every system (conda-forge's 2.24: 5 of 5 tries,
+    # deck and twin, on Linux and Windows, CI run 46174613222), and the check gives ccx_fault
+    # the version of the ccx it runs: it SKIPs, saying why.  The real check on a fake ccx run
+    for windows in (False, True):
+        assert V.ccx_fault("failed", crash, windows=windows, from_224=True) == \
+            "ccx crashed at the *DYNAMIC step's start"
+    real, skipped = V.run_ccx, list(V.SKIPPED)
+    fakes = {"/fake/crashes_223": "2.23", "/fake/crashes_224": "2.24"}
+    V.run_ccx = lambda ccx, env, inp: (tempfile.mkdtemp(), "failed", crash)
+    A._ccx_versions.update(fakes)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for ccx, version in fakes.items():
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    failures = V.check_s8r_corner_transform_bcs(ccx, {}, tmp, {})
+                skip = version == "2.24" or os.name == "nt"
+                said = [ln.split(" (")[0] for ln in out.getvalue().splitlines()]
+                names = ("transform_shell_corner_plate", "transform_shell_corner_panel",
+                         "transform_knot_dynamic")
+                assert said == [f"{'SKIP' if skip else 'FAIL'}  {n}" for n in names], out.getvalue()
+                assert failures == (0 if skip else 3)
+                assert not skip or out.getvalue().count(
+                    ": ccx crashed at the *DYNAMIC step's start on the twin and the deck at every try") == 3
+    finally:
+        V.run_ccx = real
+        V.SKIPPED[:] = skipped
+        for name in fakes:
+            A._ccx_versions.pop(name, None)
     # corner_twin's SKIP: ccx's fault on the twin (deck solved or faulted alike), or on the deck
     # alone only when ccx solved the very same input as the twin (CI run 39904709873: Windows'
     # build crashed on transform_knot_dynamic's deck at every try, not on its twin)

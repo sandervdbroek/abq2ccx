@@ -329,7 +329,9 @@ cost.
 every deck; `--only NAME,...`) and runs it in each `--ccx` as the gate does, `--jobs` decks at
 once (3). Each binary gets a JSON-lines file with every deck's verdict, first `*ERROR`, seconds
 and a fingerprint of its results; a stopped run goes on where it was. `--compare` prints the
-verdicts that changed and the results more than 1e-4 apart.
+verdicts that changed and the results more than 1e-4 apart. A deck's ccx run can take about
+7 GB, and the tool does not take the machine-wide gate lock: do not run it beside the corpus
+gate.
 
 ```bash
 python3 -I tools/corpus_census.py --ccx 223=/path/to/ccx-2.23 --ccx 224=/path/to/ccx-2.24

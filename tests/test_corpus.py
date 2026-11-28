@@ -1005,7 +1005,7 @@ def main():
     ccx, env = V.find_ccx()
     which = V.ccx_header(ccx, env) if ccx else ["ccx not found (solve checks skipped)"]
     print("\n".join([f"corpus: {len(decks)} deck(s)"] + which) + "\n")
-    hdr =f"{'deck':27s} {'conv':>5s} {'W':>3s} {'dangle':>6s} {'ccx':>13s}  result"
+    hdr = f"{'deck':27s} {'conv':>5s} {'W':>3s} {'dangle':>6s} {'ccx':>13s}  result"
     print(hdr)
     print("-" * len(hdr))
     failures = 0

@@ -249,19 +249,23 @@ def run_ccx(ccx, env, inp_path, timeout=CCX_TIMEOUT):
         return d, "failed", f"ccx run failed in validate_with_ccx: {type(exc).__name__}: {exc}"
 
 
-def ccx_fault(status, out, windows=os.name == "nt"):
+def ccx_fault(status, out, windows=os.name == "nt", from_224=False):
     """Why a ccx run (run_ccx's ``status`` and ``out``) that did not solve is no fault of its
-    deck, or None: ccx could not start (run_ccx's "failed to launch ccx": the system's), or,
-    on Windows, ccx 2.23's random crash at the start of a *DYNAMIC step after a *STATIC one
-    (tempload; CI runs 39494002953, 39678123103, 39744773600: no *ERROR, no "Job finished",
-    the step's start its last lines; 1 run in 12 on the macOS build, never 5 in a row).  Any
-    other crash, which a converter regression can cause, is the deck's (code check G4-5)."""
+    deck, or None: ccx could not start (run_ccx's "failed to launch ccx": the system's), or it
+    crashed at the start of a *DYNAMIC step after a *STATIC one (no *ERROR, no "Job finished",
+    the step's start its last lines) where ccx is known to: ccx 2.23 on Windows, at random
+    (tempload; CI runs 39494002953, 39678123103, 39744773600; 1 run in 12 on the macOS build,
+    never 5 in a row), and from 2.24 on (``from_224``: ccx_since) on every system: conda-forge's
+    2.24 crashed there at 5 of 5 tries, deck and twin, on Linux and Windows (CI run
+    46174613222, transform_knot_dynamic).  Any other crash, which a converter regression can
+    cause, is the deck's (code check G4-5)."""
     if status != "failed" or "*ERROR" in out or "Job finished" in out:
         return None
     if out.startswith("failed to launch ccx: "):
         return "ccx could not start"
     last = [ln.strip() for ln in out.splitlines() if ln.strip()][-2:]
-    if windows and last == ["Dynamic analysis was selected", "Newton-Raphson iterative procedure is active"]:
+    if (windows or from_224) and last == ["Dynamic analysis was selected",
+                                          "Newton-Raphson iterative procedure is active"]:
         return "ccx crashed at the *DYNAMIC step's start"
     return None
 
@@ -12156,7 +12160,7 @@ def check_s8r_corner_transform_bcs(ccx, env, tmp, shared):
                     break
                 shutil.rmtree(d, ignore_errors=True)
             u.append(dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {})
-            excused.append(ccx_fault(status, out))
+            excused.append(ccx_fault(status, out, from_224=ccx_since(ccx, env, "2.24")))
             if status != "solved":                  # say how ccx ended (the last lines it printed)
                 tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
                 why.append(f"{('the deck', 'its twin')[i]} {status}: {' | '.join(tail)}")
