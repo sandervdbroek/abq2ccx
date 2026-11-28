@@ -31980,6 +31980,14 @@ def test_default_target_names_the_cards_that_need_224():
                     "--ccx-version 2.23."], said
     _, _, rep = convert_str(deck, ccx_version="2.23")
     assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
+    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0
+    one = deck.replace("C3D8,", "C3D8R,")
+    body, _, rep = convert_str(one, ccx_version=None)
+    assert "needs ccx 2.24" in body and rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+    body, _, rep = convert_str(one.replace("EALL, 1., 2., , , , , ,\n8., 9., 10.",
+                                           "EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."), ccx_version=None)
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6.\n0., 0., 0., 0.\n" in body \
+        and "needs ccx 2.24" not in body and not rep.needs_224, body
     _, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n", ccx_version=None)
     assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
     fixed = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic, explicit\n" \

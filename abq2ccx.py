@@ -48781,9 +48781,15 @@ class _PostPasses:
                 res += [ln for f in rows for ln in reflow(f, MAX_ENTRIES_PER_LINE)]
                 res += out[end:nxt]
                 continue
-            res += [] if not new else [
-                "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this card (6 state variables "
-                "of its first point)", out[h]]
+            if new:
+                # (ccx 2.23 reads the first point's first line: right only for one point whose
+                # state variables after the 6th are 0)
+                try:
+                    lossy = len(rows) > 1 or any(pf(x) != 0.0 for f in rows for x in f[8:] if x)
+                except ValueError:
+                    lossy = True
+                res += ([f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state "
+                         f"variables of its first point)"] if lossy else []) + [out[h]]
             lost = False
             for f in rows:
                 v = (f[2:] + ["0."] * count)[:count]
