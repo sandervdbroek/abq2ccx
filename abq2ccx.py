@@ -38112,10 +38112,10 @@ class _Loads:
                              "stress/plane-strain/axisymmetric elements were dropped: those nodes "
                              "have no rotations in Abaqus (their active DOFs are 1 and 2; Abaqus 2017 "
                              "two-dimensional solid element library), so such a BC constrains "
-                             "nothing there, while ccx treats it as a rotational constraint, on "
-                             "which ccx builds without a fix (CalculiX PR #200; 2.23, and 2.24 built "
-                             "from upstream's sources; conda-forge's 2.24 ignores it) crash or stop "
-                             "in usermpc. Exact.", once=True)
+                             "nothing there, while ccx treats it as a rotational constraint: ccx "
+                             "2.23 crashes on it or stops in usermpc, varying from run to run; ccx "
+                             "2.24 warns and goes on (upstream's build: 'no MPC is generated'; "
+                             "conda-forge's: 'the SPC is ignored'). Exact.", once=True)
         if self._n_inactive_rot_truss:
             self.report.warn("Rotational DOFs (4-6) prescribed on nodes that only belong to truss "
                              "elements (or trusses and plane elements) were dropped: those nodes have "
@@ -49888,8 +49888,8 @@ class _PostPasses:
         knotmpc.f is unchanged) adds SPCs for the knot without setting their amplitude numbers,
         which from step 2 on are memory RENEW leaves uninitialised, and tempload.f reads
         amname at them: a crash at the step's start (bus error / segmentation fault) wherever
-        the memory holds a positive number.  Probed: at random on macOS (2.23, 10-40 % of
-        runs); conda-forge's 2.24 builds on Linux and Windows every time in CI
+        the memory holds a positive number.  Probed: at random on macOS (2.23 and both 2.24
+        builds, 10-40 % of runs); conda-forge's 2.24 builds on Linux and Windows every time in CI
         (validate_with_ccx.py transform_knot_dynamic, its twin too).  No input form avoids it
         (the knot and the ramp are the deck's): warned, not flagged (a run that finishes is
         right)."""
@@ -49930,9 +49930,9 @@ class _PostPasses:
                                 f"{n} (a knot, a beam node or a shell rotation) in a deck with an amplitude: "
                                 f"ccx (2.23 and 2.24) then reads amplitude numbers it never set at "
                                 f"the step's start and can crash there (bus error or segmentation "
-                                f"fault; at random on macOS, every time with conda-forge's 2.24 on "
-                                f"Linux and Windows in our tests). A run that finishes is right; "
-                                f"rerun one that crashes.", once=True)
+                                f"fault: probed at random, in one to two of five runs on macOS, and "
+                                f"in every run of conda-forge's 2.24 on Linux and Windows). A run "
+                                f"that finishes is right; rerun one that crashes.", once=True)
                             return
 
     # ccx 2.23's flag for a nonlinear calculation, iperturb(1), as it reads a deck

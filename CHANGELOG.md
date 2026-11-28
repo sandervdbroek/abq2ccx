@@ -267,7 +267,8 @@ entries. The GitHub release notes use the same section.
   gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
 * **Clearer warnings for ccx 2.24 as conda-forge builds it.** A model whose dynamic step follows
   another step and moves a beam node or a knot is warned that ccx may crash at that step's start
-  (a ccx defect; every time with conda-forge's 2.24 on Linux and Windows in our tests). A
+  (a ccx defect: at random, in one to two of five probed runs on macOS and in every probed run
+  of conda-forge's 2.24 on Linux and Windows). A
   face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
   2.24, which conda-forge's build reads correctly.
 
