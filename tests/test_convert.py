@@ -20086,8 +20086,9 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
         with redirect_stderr(io.StringIO()) as err:
             code = A.main([deck, "--run", "--ccx", ccx])
         log = os.path.join(d, "hex_ccx.ccx.log")
+        head = b"abq2ccx --run: ccx's output of hex_ccx\n"
         with open(log, "rb") as fh:
-            assert fh.read() == out
+            assert fh.read() == head + out
         text = err.getvalue()
         assert code == 5 and f"its output also goes to {log}\n" + out.decode() in text, text
         assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR line and 2 *WARNING lines (all its "
@@ -20101,7 +20102,7 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
         assert f"ccx did not finish within --timeout 1 s and was stopped (its output so far: " \
             f"{log})" in err.getvalue(), err.getvalue()
         with open(log, "rb") as fh:
-            assert fh.read() == _CCX_START
+            assert fh.read() == head + _CCX_START
         for bad in ([deck, "--timeout", "5"], [deck, "--run", "--timeout", "0"]):
             with redirect_stderr(io.StringIO()) as err:
                 try:
@@ -30421,6 +30422,125 @@ def test_no_output_overwrites_an_abaqus_deck():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_a_log_abq2ccx_did_not_write_is_kept():
+    # -o model.inp overwrote a model.log of another program's
+    d = tempfile.mkdtemp()
+    real = A.Converter.convert
+    try:
+        deck, = _write_decks(d, deck=HEX_MODEL)
+        out, log = os.path.join(d, "model.inp"), os.path.join(d, "model.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("my job's log\n")
+        code, err, _ = _cli([deck, "-o", out])
+        assert code == 0 and _read(log) == "my job's log\n", err
+        assert "is no log abq2ccx wrote" in err and "Full report: at the top of the converted deck" in err, err
+
+        def boom(self, blocks):
+            raise RuntimeError("boom")
+        A.Converter.convert = boom
+        code, err, _ = _cli([deck, "-o", out])
+        A.Converter.convert = real
+        assert code == 4 and _read(log) == "my job's log\n" and "rerun with --debug" in err, err
+        # a log of abq2ccx's, an older one too (beside its deck), an empty one and a new one
+        # are written
+        head = ("abq2ccx 1.7.0: m.inp -> model.inp (8 nodes, 1 elements, 0 warning(s), 0 note(s), "
+                "0 commented card(s))\n\nNo conversion issues were flagged.\n")
+        for ours in (head, "[NOTE] *STEP: an older report\n[WARNING] and a warning\n", "",
+                     "No conversion issues were flagged.\nInstances (ccx label = Abaqus label + offset; "
+                     "Abaqus Instance.name -> ccx name):\n  I (part P): nodes 1-8 (+0)\n",
+                     "abq2ccx 1.7.0 (Python 3.12.1) failed converting x; no deck was written.\n", None):
+            if ours is None:
+                os.remove(log)
+            else:
+                with open(log, "w", encoding="utf-8") as fh:
+                    fh.write(ours)
+            assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx "), ours
+        assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx ")
+        # a look-alike of another program's is kept; an older one without its deck too
+        for theirs in ("abq2ccx 9.9 my notes\n", "[NOTE] my notes\nand more\n", "[WARNING]x\n"):
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(theirs)
+            assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log) == theirs, theirs
+        os.remove(out)
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("[NOTE] an older report\n")
+        assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log) == "[NOTE] an older report\n"
+    finally:
+        A.Converter.convert = real
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_run_keeps_a_ccx_log_it_did_not_write():
+    # --run overwrote a <job>.ccx.log of another program's
+    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
+        return                                  # cmd.exe would read the .bat in the OEM code page
+    d = tempfile.mkdtemp()
+    try:
+        deck, = _write_decks(d, hex=HEX + "*STEP\n*STATIC\n*END STEP\n")
+        out, log = os.path.join(d, "o.inp"), os.path.join(d, "o.ccx.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("my ccx notes\n")
+        ccx = _fake_ccx(d, _CCX_START + b" *ERROR in e_c3d: nonpositive jacobian determinant\n")
+        code, err, _ = _cli([deck, "-o", out, "--run", "--ccx", ccx])
+        assert code == 5 and _read(log) == "my ccx notes\n", (code, err)
+        assert f"{log} exists and is no ccx log, so it is not overwritten: ccx runs without a log" in err, err
+        # a log of an earlier --run (ccx's banner) and one of this kind are written
+        for ours in ("\n****\n\nCalculiX Version 2.23, Copyright(C) 1998-2025 Guido Dhondt\n",
+                     "abq2ccx --run: ccx's output of o\n Job finished\n"):
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(ours)
+            assert _cli([deck, "-o", out, "--run", "--ccx", ccx])[0] == 5
+            assert _read(log).startswith("abq2ccx --run: ccx's output of o\n CalculiX Version"), _read(log)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_output_to_stdout_is_a_usage_error():
+    # "-o -" wrote a file named "-" and its "-.log"
+    d = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    try:
+        deck, = _write_decks(d, deck=HEX_MODEL)
+        os.chdir(d)
+        code, err, out = _cli([deck, "-o", "-"])
+        assert code == 2 and "-o - (stdout) is not taken" in err and out == "", err
+        assert sorted(os.listdir(d)) == ["deck.inp"]
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_fortran_comments_that_name_keywords_stay_in_the_source():
+    # "*     NODE, element numbers" or "*STEP, uses" ended the *USER SUBROUTINE's source, and
+    # the Fortran after it was read as cards
+    source = ("*User Subroutines\n      SUBROUTINE X\n*     NODE, element numbers\n*STEP, uses\n"
+              "*NODE, element numbers\n      END\n")
+    deck = HEX_MODEL + source + "*Material, name=MX\n*Elastic\n1., 0.\n*Step\n*Static\n*End Step\n"
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    i = [b.keyword for b in blocks].index("USER SUBROUTINES")
+    assert len(blocks[i].data) == 5 and blocks[i + 1].keyword == "MATERIAL", blocks[i:i + 3]
+    # a line naming a card read as source is said, a plain Fortran comment is not
+    text = " ".join(convert_str(deck)[2].text().split())
+    assert "'*STEP, uses' is read as a Fortran comment of the source" in text and "(and 1 more such lines)" in text, text
+    bad = HEX_MODEL + source.replace("*STEP, uses\n*NODE, element numbers\n", "") + \
+        "*STEP, UNKNOWNPARAM\n*STATIC\n*END STEP\n"
+    assert "'*STEP, UNKNOWNPARAM' is read as a Fortran comment" in " ".join(convert_str(bad)[2].text().split())
+    assert "Fortran comment" not in convert_str(HEX_MODEL + source.replace("*STEP, uses\n*NODE, element numbers\n", ""))[2].text()
+    for line in ("*Node", "*Step, nlgeom", "*STEP, NLGOEM=YES", "*Material, name=M",
+                 "*Restart,write,frequency=10", "*ENDSTEP"):
+        assert A._ends_source(line), line
+    for line in ("*     NODE, element numbers", "* STEP", "     *STEP", "*STEP, uses", "*-----",
+                 "*NODE, element numbers", "*SOME text"):
+        assert not A._ends_source(line), line
+
+
 def test_two_inputs_with_one_output_name_are_a_usage_error():
     # a/m.inp b/m.inp --outdir out left one out/m_ccx.inp and "converted 2/2"
     d = tempfile.mkdtemp()
@@ -31130,6 +31250,173 @@ def test_reading_a_deck_leaves_nothing_for_the_cyclic_collector():
     finally:
         gc.enable()
         os.unlink(path)
+
+
+# --- task 189: messages and flags that follow the target ccx version -----------------------
+
+def test_turned_expansions_under_nlgeom_flagged_for_223_only():
+    # ccx 2.24 computes a turned ORTHO and an ANISO expansion under NLGEOM right (probed: a
+    # free cube turned 45 deg, both (5e-5, 0.019853, 0.02); 2.23 drops the shear / 'too many
+    # cutbacks'): no warning, no flag for a 2.24 target; the rewrites stay, their notes say so
+    deck = (HEX + "*Nset, nset=ALL, generate\n1, 8, 1\n{ori}*Solid Section, elset=EALL, material=M{sec}\n,\n"
+            "*Material, name=M\n*Elastic\n1000., 0.2\n{exp}" + TEMPS_IC + NLGEOM_STEP + HEATED + "*End Step\n")
+    turned = dict(ori=TURNED_30, sec=", orientation=T")
+    for exp, flagged in ((ORTHO_EXPANSION, True), (SHEARED_EXPANSION, False)):
+        _, conv, rep = convert_str(deck.format(exp=exp, **turned))
+        assert "in a deck with NLGEOM steps" in rep.text() and bool(conv.reduced_physics) == flagged
+        _, conv, rep = convert_str(deck.format(exp=exp, **turned), ccx_version="2.24")
+        assert "in a deck with NLGEOM steps" not in rep.text() and not conv.reduced_physics
+    body, _, rep = convert_str(deck.format(exp=ANISO_EXPANSION, ori="", sec=""), ccx_version="2.24")
+    assert "*EXPANSION, TYPE=ORTHO" in body and "TYPE=ORTHO, the same thermal strain" in rep.text() \
+        and "ccx 2.24 reads both right" in rep.text()
+    body, _, rep = convert_str(deck.format(exp=ORTHO_EXPANSION, ori="", sec=""), ccx_version="2.24")
+    assert "*ELASTIC, TYPE=ENGINEERING CONSTANTS" in body and "ccx 2.24 reads both forms right" in rep.text()
+    _, _, rep = convert_str(deck.format(exp=ORTHO_EXPANSION, ori="", sec=""))
+    assert "ccx 2.24" not in rep.text() and "uses a wrong element stiffness" in rep.text()
+
+
+def test_fixed_on_transform_nodes_follows_the_target():
+    # ccx 2.24 holds FIXED on a *TRANSFORM node's translation at the local value (bounadd.f;
+    # probed 0.0939, 2.23 the global 0.0664): where the helper form cannot be used the FIXED
+    # kept is right there (no warning, no flag); the helper stays (exact on both); the
+    # implicit-dynamic difference is the same on 2.24 (probed), so that warning stays
+    two = "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Static\n*Boundary, fixed\nN7, 2, 2\n*End Step\n"
+    expl = FIXED_TR_HEX + two.replace("*Static", "*Dynamic, explicit\n, 0.001")
+    _, conv, rep = convert_str(expl)
+    assert "held at the global component (ccx 2.23)" in " ".join(conv.reduced_physics)
+    body, conv, rep = convert_str(expl, ccx_version="2.24")
+    assert "*BOUNDARY, FIXED\nN7, 2, 2\n" in _step(body, 2) and "kept as FIXED" not in rep.text()
+    assert not any("FIXED" in r for r in conv.reduced_physics)
+    body, conv, rep = convert_str(FIXED_TR_HEX + two, ccx_version="2.24")
+    assert "*BOUNDARY, FIXED\n9, 2, 2\n" in _step(body, 2) and not conv.reduced_physics
+    assert "ccx 2.24 reads FIXED right, and the helper is exact on it too" in rep.text()
+    dyn = "*Step\n*Dynamic\n0.1, 1.\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic\n0.1, 1.\n" \
+        "*Boundary, fixed\n7, 2, 2\n*End Step\n"
+    _, conv, rep = convert_str(FIXED_TR_HEX + dyn, ccx_version="2.24")
+    assert conv.reduced_physics == ["*BOUNDARY, FIXED on *TRANSFORM translations in an implicit *DYNAMIC "
+                                    "step (ccx 2.24 answers a BC along an oblique axis otherwise)"]
+    # known values (_plan_fixed_values): written as values for both; the note says why
+    known = FIXED_TR_HEX + "*Step\n*Static\n*Boundary\n7, 2, 2, 0.01\n*End Step\n*Step\n*Static\n" \
+        "*Boundary, fixed\n7, 2, 2\n*End Step\n"
+    body, _, rep = convert_str(known, ccx_version="2.24")
+    assert "7, 2, 2, 0.01" in _step(body, 2) and "ccx 2.24 reads FIXED right; one form for both" in rep.text()
+
+
+def test_damage_initiation_kept_on_each_material_for_224():
+    # ccx 2.24 reads *DAMAGE INITIATION in its own material, a later card of a material
+    # overwriting it (probed: DUCT 0.126 / 0 where 2.23 gave 0 / 0.126): kept on each
+    def live(deck, **kw):
+        body, conv, rep = convert_str(deck, **kw)
+        return [ln for ln in body.splitlines() if not ln.startswith("**")], conv, rep
+    other = "*Material, name=STEEL\n*Elastic\n210000., 0.3\n"
+    lines, _, rep = live(HEX + JC_MATERIAL + other + JC_STEP)
+    assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" not in lines and "deck's last *MATERIAL" in rep.text()
+    lines, conv, rep = live(HEX + JC_MATERIAL + other + JC_STEP, ccx_version="2.24")
+    assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in lines and conv._jc_damage_kept
+    assert "last *MATERIAL" not in rep.text() and "ccx 2.24 evaluates Abaqus' Johnson-Cook" in rep.text()
+    # two materials, a card each: both kept for 2.24, the later only for 2.23
+    second = JC_MATERIAL.replace("name=TI", "name=TI2").replace("-0.09, 0.25", "-0.08, 0.25")
+    for v, n in (("2.23", 1), ("2.24", 2)):
+        lines, _, _ = live(HEX + JC_MATERIAL + second + JC_STEP, ccx_version=v)
+        assert lines.count("*DAMAGE INITIATION, CRITERION=JOHNSON COOK") == n, v
+    # two cards on one material: the later one, on both
+    two = JC_MATERIAL + "*Damage Initiation, criterion=JOHNSON COOK\n0.2, 0., 0., 0., 0., 1000., 20., 1.\n"
+    lines, _, rep = live(HEX + two + JC_STEP, ccx_version="2.24")
+    assert lines.count("*DAMAGE INITIATION, CRITERION=JOHNSON COOK") == 1 and \
+        "0.2, 0., 0., 0., 0., 1000., 20., 1." in lines and "one *DAMAGE INITIATION card per material" in rep.text()
+
+
+def test_temperature_op_new_gradient_note_follows_the_target():
+    # ccx 2.24's *TEMPERATURE, OP=NEW resets gradients too (probed): the initial lines stay
+    # (harmless), the note says so
+    one = "*Step\n*Static\n*Temperature\nNALL, 20., 100.\n*End Step\n"
+    deck = _grad_plate(one + "*Step\n*Static\n*Temperature, op=NEW\n*End Step\n")
+    for v, said in (("2.23", False), ("2.24", True)):
+        body, _, rep = convert_str(deck, ccx_version=v)
+        assert "*TEMPERATURE, OP=NEW\nNALL, 0.\n" in _step(body, 2)
+        assert ("ccx 2.24 removes both too" in rep.text()) == said, v
+        assert ("(ccx 2.23 loses a shell's or beam's gradient otherwise)" in body), v
+
+
+def test_abaqus_umat_u0_warning_for_223_only():
+    # ccx 2.24's umat_abaqusnl.f sets U0 (v2.24 lines 289-297)
+    deck = UMAT_CUBE.format(name="Mat", step=", NLGEOM")
+    _, _, rep = convert_str(deck, abaqus_umat=True)
+    assert "never computes U0" in rep.text()
+    _, _, rep = convert_str(deck, abaqus_umat=True, ccx_version="2.24")
+    assert "U0" not in rep.text()
+    # ... the NLGEOM interface's notes stay (they are not the small-strain one's)
+    assert "Abaqus-UMAT interface, STRAN, DSTRAN, STRESS: the logarithmic strain" in rep.text() and \
+        "Green-Lagrange" not in rep.text()
+
+
+def test_hyperfoam_n1_messages_follow_the_target():
+    # ccx 2.24 gives N=1 its stiffness (probed: the N=2 form's answer): the N=2 form stays, an
+    # N=1 card the converter cannot rewrite is no loss there
+    deck = (HEX + "*Material, name=F\n{}*Density\n100.\n*Solid Section, elset=EALL, material=F\n"
+            "*Boundary\n1, 1, 3\n*Step\n*Frequency\n2\n*End Step\n")
+    body, conv, rep = convert_str(deck.format("*Hyperfoam\n2.e6, 2., 0.1\n"), ccx_version="2.24")
+    assert "*HYPERFOAM, N=2" in body and "ccx 2.24 solves N=1 too" in rep.text()
+    card = "*Hyperfoam, dependencies=1\n2.e6, 2., 0.1, , 1.\n"
+    _, conv, rep = convert_str(deck.format(card))
+    assert "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.format(card), ccx_version="2.24")
+    assert "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" not in conv.reduced_physics and \
+        "N=1 kept as written" not in rep.text()
+
+
+def test_truss_below_beams_note_follows_the_target():
+    # ccx 2.24 gives the node the beams' expansion (probed: -0.2648 as with the truss above,
+    # 2.23 -0.0412): the copy stays, exact on both
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 1., -1., 0.5\n"
+            "*Element, type=T3D2, elset=TR\n1, 2, 4\n*Element, type=B31, elset=BM\n2, 1, 2\n3, 2, 3\n"
+            "*Beam Section, elset=BM, material=M, section=RECT\n0.1, 0.1\n0., 0., 1.\n"
+            "*Solid Section, elset=TR, material=M\n0.001\n*Material, name=M\n*Elastic\n210000., 0.3\n"
+            "*Step\n*Static\n*Boundary\n1, 1, 6\n4, 1, 3\n*Cload\n3, 2, 1.\n*End Step\n")
+    body, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert conv._truss_copies and "ccx 2.24 takes the beams' expansion there" in rep.text()
+    assert "(ccx 2.23 would give the node no rotations)" in body
+    body, _, rep = convert_str(deck)
+    assert "ccx 2.24" not in rep.text() and "(ccx would give the node no rotations)" in body
+
+
+def test_visco_tiny_increment_note_follows_the_target():
+    deck = (HEX + "*Solid Section, elset=EALL, material=M\n*Material, name=M\n*Elastic\n200.E3, 0.3\n"
+            "*Creep, law=TIME\n3.125E-14, 5.\n*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n*Step\n*Static\n"
+            "1.E-7, 1.E-6\n*Dload\n1, P4, -200.\n*End Step\n*Step, inc=40\n*Visco, cetol=5.E-3\n"
+            "1.E-6, 1000.\n*End Step\n")
+    _, _, rep = convert_str(deck, ccx_version="2.24")
+    assert "initial increment 0.01" in rep.text() and "ccx 2.24 prints it as a *WARNING" in rep.text()
+
+
+def test_elastic_types_ccx_has_not_say_what_the_target_does():
+    # 2.23 reads TRACTION / LAMINA / SHEAR as isotropic (one SHEAR value: 'not enough
+    # constants'); 2.24 stops on them ('unknown type'), probed
+    deck = (HEX + "*Material, name=M\n*Density\n1e-9\n*Elastic, type={}\n1000.{}\n"
+            "*Solid Section, elset=EALL, material=M\n")
+    _, _, rep = convert_str(deck.format("SHEAR", ""), ccx_version="2.24")
+    assert "ccx 2.24 stops: 'unknown type'" in rep.text()
+    _, _, rep = convert_str(deck.format("TRACTION", ", 500., 500."), ccx_version="2.24")
+    assert "ccx 2.24 would stop on the type" in rep.text()
+    _, _, rep = convert_str(deck.format("TRACTION", ", 500., 500."))
+    assert "would read the first two stiffnesses" in rep.text() and "2.24" not in rep.text()
+
+
+def test_rigid_partial_coupling_on_shell_ref_flagged_for_224():
+    # ccx 2.23 stops on the RIGID MPCs of a *KINEMATIC of some translations on a shell
+    # reference node; ccx 2.24 runs them and couples nothing (probed: the uncoupled tip 0.6008):
+    # reduced physics for that target (validate_with_ccx.py rigid_partial_shell_ref)
+    deck = ("*Node, nset=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 0.5, 0.\n5, 1., 0.5, 0.\n"
+            "6, 2., 0.5, 0.\n7, 0., 1., 0.\n8, 1., 1., 0.\n9, 2., 1., 0.\n*Element, type=S4, elset=EALL\n"
+            "1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n3, 4, 5, 8, 7\n4, 5, 6, 9, 8\n*Nset, nset=FAR\n3, 6, 9\n"
+            "*Surface, name=SFAR, type=NODE\nFAR\n*Shell Section, elset=EALL, material=M\n0.1\n"
+            "*Material, name=M\n*Elastic\n1000., 0.\n*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
+            "*Kinematic\n3, 3\n*Boundary\n1, 1, 6\n4, 1, 6\n7, 1, 6\n*Step\n*Static\n*Cload\n6, 3, 0.01\n*End Step\n")
+    _, conv, rep = convert_str(deck)
+    assert "which ccx 2.23 rejects" in rep.text() and not conv.reduced_physics
+    _, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert "ccx 2.24 accepts on such a node with a warning" in rep.text()
+    assert conv.reduced_physics == ["rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"]
 
 
 if __name__ == "__main__":

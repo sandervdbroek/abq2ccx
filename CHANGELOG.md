@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section.
   variables is written in the layout ccx reads (no ccx read the old one; ccx 2.23 still reads
   only 6 per point, warned); explicit output intervals use 2.24's stable increments when
   writing for 2.24; `--run` names a diverged step that ccx 2.24 ends without an error line.
+* **Messages true for ccx 2.24.** Writing for ccx 2.24 (`--ccx-version 2.24`), the converter no
+  longer warns about ccx 2.23 bugs that 2.24 fixed, and no longer marks such decks as reduced
+  physics: thermal expansion in turned material axes under NLGEOM, `*BOUNDARY, FIXED` on nodes
+  with a local coordinate system, a `*HYPERFOAM` with N=1, and the Abaqus-UMAT interface's
+  missing start-of-increment stretch. `*DAMAGE INITIATION` is kept on each material for 2.24,
+  which reads it there (2.23 gave every card to the last material). One case is newly flagged
+  for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
+  refused and 2.24 runs without coupling anything. Results for 2.23 do not change.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -226,7 +234,10 @@ entries. The GitHub release notes use the same section.
   ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 * **Safer command line.** The converter no longer overwrites a file it did not write (with
   `-o`, or two inputs writing one output name), no longer converts its own output again, and
-  reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Scripts:
+  reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
+  program's `<output>.log` and `<output>.ccx.log` are kept too, `-o -` is refused, and a
+  Fortran comment such as `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source (a line
+  read so that names a card is warned). Scripts:
   a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
   with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
   full list is below.
@@ -902,6 +913,15 @@ entries. The GitHub release notes use the same section.
 * **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
   without `--run` print a line; `--strict --run` says why ccx was not run; a negative
   `--max-ply-elements` is a usage error.
+* **Logs, `-o -` and Fortran comments** — a `.log` that abq2ccx did not write is not
+  overwritten, with a message (its own: the whole first line of its logs and crash logs; a log
+  from before 1.7, the report alone, only beside a deck it wrote); nor `--run`'s
+  `<job>.ccx.log` unless it starts as `--run` writes it ("abq2ccx --run: ccx's output of
+  <job>", new) or holds ccx's banner: ccx then runs without a log; `-o -` is a usage error
+  (it wrote files named `-` and `-.log`); a keyword line ends a `*USER SUBROUTINE`'s source
+  only with the keyword right after the `*` and, when it gives parameters, one the keyword
+  takes or a value (`*     NODE, element numbers` and `*STEP, uses` are comments), and one
+  warning names a line that starts with a keyword but is read as source.
 * **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
   fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
   Control characters and bytes that are no UTF-8 reach the terminal as escapes.
@@ -936,6 +956,29 @@ entries. The GitHub release notes use the same section.
   of 19 603). Loads and boundary faces are the same (same results on ccx 2.23 and 2.24); but a load
   a later step gave again on such a face or element, which went to ccx beside the earlier one,
   now replaces it (a two-step strip: step 2 was 48 % off).
+* **Messages and flags that follow the target ccx version** (task 189, items A5 and A6). For
+  a 2.24 target (`ccx_at_least("2.24")`), each probed on both versions:
+  - no warning or flag for a turned ORTHO or an ANISO `*EXPANSION` under NLGEOM
+    (`_check_nlgeom_expansion`: 2.24 computes both right) nor for an `*ELASTIC` beside an
+    expansion that the converter cannot rewrite (`_fit_elastic_to_expansion`); the rewrites stay,
+    exact on both, their notes say 2.24 reads both forms;
+  - `*BOUNDARY, FIXED` on `*TRANSFORM` translations: the "held at the global component" warning
+    and flag are 2.23's only (2.24's `bounadd.f` reads the local value); the helper node stays;
+    the implicit-dynamic warning stays (2.24 answers an oblique BC the same way, probed);
+  - `*DAMAGE INITIATION` kept on each material, one card per material (`_plan_material_cards`);
+  - `*HYPERFOAM`, N=1 that cannot be rewritten: no flag (2.24 gives N=1 its stiffness); the
+    `--abaqus-umat` U0 warning is 2.23's (the user guide's U0 step says so);
+  - notes that say 2.24 does it right where the converter's form stays for both: the initial
+    temperatures before `*TEMPERATURE, OP=NEW`, trusses numbered below the beams, the `*VISCO`
+    initial increment below 1e-6 of the period, rigid couplings' knot beams;
+  - `*ELASTIC` types ccx has not (TRACTION, LAMINA, SHEAR): 2.24's "unknown type" stop; 2.23's
+    "ccx will reject TYPE=LAMINA" now says that 2.23 reads it as isotropic.
+  - A `*KINEMATIC` of some translations on a shell/beam reference node: ccx 2.23 stops, 2.24 runs
+    it and couples nothing; warned and flagged reduced physics for 2.24
+    (`_warn_rigid_unsupported`).
+  - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
+    `inclined_shell_expansion` converts for the running ccx.
+  - Corpus: unchanged for 2.23; for 2.24, 56 decks' reports change in wording, no flag.
 
 ## 1.7.0 (November 2026)
 
