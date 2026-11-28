@@ -31107,6 +31107,96 @@ def test_review_53_findings():
     assert err.getvalue() == ""
 
 
+# --- task 189 part 3: ccx 2.24's own defects and what it reads that 2.23 did not ------------
+
+def test_224_implicit_dynamics_on_one_point_elements_only():
+    # A9 (b): ccx 2.24 sizes a dynamic run's integration points for one point per S4R / CPS4R /
+    # CPE4R / CAX4R / M3D4R / B31R but integrates their mass at eight (probed: an S4R
+    # cantilever's tip 0.25 alone, 0.51 with an unconnected C3D8): flagged for 2.24 only
+    plate = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 2., 0., 0.\n6, 2., 1., 0.\n"
+             "*Element, type=S4R, elset=P\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n*Shell Section, elset=P, material=M\n0.1\n"
+             "*Material, name=M\n*Elastic\n210000., 0.3\n*Density\n7.8e-9\n*Boundary\n1, 1, 6\n4, 1, 6\n")
+    dyn = "*Step\n*Dynamic\n1e-4, 1e-3\n*Cload\n5, 3, 1.\n*End Step\n"
+    flag = ("implicit dynamics on S4R / CPS4R / CPE4R / CAX4R / M3D4R / B31R only (ccx 2.24 sizes their "
+            "integration points for one)")
+    _, conv, rep = convert_str(plate + dyn, ccx_version="2.24")
+    assert flag in conv.reduced_physics and "an unconnected, fully held C3D8" in rep.text()
+    _, conv, _ = convert_str(plate + dyn)
+    assert flag not in conv.reduced_physics
+    other = plate.replace("*Shell Section", "*Element, type=S4, elset=Q\n3, 5, 6, 3, 2\n*Shell Section, elset=Q, "
+                          "material=M\n0.1\n*Shell Section")
+    _, conv, _ = convert_str(other + dyn, ccx_version="2.24")
+    assert flag not in conv.reduced_physics                # (S4 sizes them for 8)
+    _, conv, _ = convert_str(plate + dyn.replace("*Dynamic\n", "*Dynamic, explicit\n"), ccx_version="2.24")
+    assert flag not in conv.reduced_physics
+
+
+def test_224_boundary_ranges_to_dof_11_are_split():
+    # A9 (c): ccx 2.24 reads a *BOUNDARY DOF range ending at 11 as nothing (exit 0): the
+    # converter writes the translations and DOF 11 on lines of their own
+    deck = (HEX.replace("C3D8,", "C3D8T,") + "*Solid Section, elset=EALL, material=M\n*Material, name=M\n*Elastic\n"
+            "1000., 0.3\n*Conductivity\n1.\n*Specific Heat\n1.\n*Density\n1.\n*Expansion\n1e-5\n"
+            "*Initial Conditions, type=TEMPERATURE\nEALL, 0.\n*Boundary\n1, 1, 11\n4, 3, 11, 0.\n*Step\n"
+            "*Coupled Temperature-displacement, steady state\n1., 1.\n*Cflux\n7, 11, 1.\n*End Step\n")
+    for v in ("2.23", "2.24"):
+        body, _, _ = convert_str(deck, ccx_version=v)
+        lines = [ln for ln in body.splitlines() if re.fullmatch(r"\d+, \d+, 11(, .*)?", ln)]
+        assert lines == ["1, 11, 11", "4, 11, 11, 0."], (v, lines)
+
+
+def test_224_acceleration_output_with_a_contact_pair():
+    # A10: ccx 2.24 writes A (*NODE FILE / *NODE PRINT) in a *DYNAMIC step of a deck with a
+    # penalty contact pair (probed: implicit and explicit, face-to-face and node-to-surface);
+    # elsewhere it warns and drops it, and 2.23 has no such label
+    model = _contact().replace("*Surface interaction", "*Solid Section, elset=EALL, material=M\n*Material, "
+                               "name=M\n*Elastic\n1000., 0.3\n*Density\n1.\n*Surface interaction")
+    step = "*Step\n*Dynamic\n0.01, 0.1\n*Node Print, nset=ALLN\nU, A\n*Node Output\nU, A\n*End Step\n"
+    model = model.replace("*Surface, name=A", "*Nset, nset=ALLN, generate\n1, 8, 1\n*Surface, name=A")
+    body, _, rep = convert_str(model + step, ccx_version="2.24")
+    assert body.count("\nU, A\n") == 2 and "Output variable A (acceleration) kept" in rep.text()
+    body, _, _ = convert_str(model + step)
+    assert "\nU, A\n" not in body
+    body, _, rep = convert_str(model + step.replace("*Dynamic\n0.01, 0.1", "*Static"), ccx_version="2.24")
+    assert "\nU, A\n" not in body and "only in a *DYNAMIC step of a deck with a contact pair" in rep.text()
+    nopair = model.split("*Surface interaction")[0]
+    body, _, _ = convert_str(nopair + step, ccx_version="2.24")
+    assert "\nU, A\n" not in body
+
+
+def test_224_johnson_cook_on_shells_and_mpc_link_and_normals():
+    # A10: Johnson-Cook under a shell section stops ccx 2.23 ('nonexistent material'), runs on
+    # 2.24: written for both, warned for 2.23
+    shell = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=S4, elset=P\n"
+             "1, 1, 2, 3, 4\n*Shell Section, elset=P, material=TI\n0.1\n*Material, name=TI\n*Elastic\n"
+             "110000., 0.3\n*Plastic, hardening=JOHNSON COOK\n900., 300., 0.3, 1., 1878., 293.\n" +
+             "*Boundary\n1, 1, 6\n4, 1, 6\n*Step, nlgeom\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
+    for v, warned in (("2.23", True), ("2.24", False)):
+        body, _, rep = convert_str(shell, ccx_version=v)
+        assert "*PLASTIC, HARDENING=JOHNSON COOK" in body
+        assert ("Johnson-Cook material(s) TI under a shell" in rep.text()) == warned, v
+    # *MPC LINK under NLGEOM on beam nodes: *MPC BEAM for 2.24 (probed right on B31 and S4,
+    # crashed on trusses), commented out for 2.23
+    link = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 0.5, 0., 0.\n3, 1., 0., 0.\n11, 0., 1., 0.\n12, 0.5, 1., 0.\n13, 1., 1., 0.\n"
+            "*Element, type={t}, elset=E\n1, 1, 2\n2, 2, 3\n11, 11, 12\n12, 12, 13\n{sec}*Material, name=M\n"
+            "*Elastic\n1000., 0.\n*Mpc\nLINK, 3, 13\n*Boundary\n1, 1, 6\n11, 1, 6\n*Step, nlgeom\n*Static\n"
+            "*Cload\n3, 2, 1.e-4\n*End Step\n")
+    beam = link.format(t="B31", sec="*Beam Section, elset=E, material=M, section=RECT\n0.1, 0.1\n0., 0., -1.\n")
+    body, conv, rep = convert_str(beam, ccx_version="2.24")
+    assert "** abq2ccx: needs ccx 2.24: *MPC BEAM on shell or beam nodes (ccx 2.23 rejects it)\n*MPC\nBEAM, 3, 13" in body
+    assert "It may work or not" in rep.text() and not conv.reduced_physics
+    body, conv, _ = convert_str(beam)
+    assert "BEAM, 3, 13" not in body.replace("** LINK", "") and "*MPC" in conv.reduced_physics
+    truss = link.format(t="T3D2", sec="*Solid Section, elset=E, material=M\n0.01\n").replace("1, 1, 6\n11, 1, 6", "1, 1, 3\n11, 1, 3")
+    body, conv, rep = convert_str(truss, ccx_version="2.24")
+    assert "BEAM, 3, 13" not in body and "crashed on two linked trusses" in rep.text()
+    # *NORMAL on beam nodes stops ccx 2.23 ('nonpositive jacobian'); 2.24 reads it: warned for 2.23
+    normal = beam.replace("*Mpc\nLINK, 3, 13\n", "*Normal\n1, 1, 0., 1., 0.\n1, 2, 0., 1., 0.\n")
+    _, _, rep = convert_str(normal)
+    assert "*NORMAL on beam nodes (element 1)" in rep.text()
+    _, _, rep = convert_str(normal, ccx_version="2.24")
+    assert "*NORMAL on beam nodes" not in rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
