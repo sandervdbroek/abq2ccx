@@ -49,8 +49,10 @@ overwrites a deck abq2ccx did not write.
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
 | `--version`, `-h` | version; help |
 
-**Exit codes:** `0` converted · `1` cannot read or write, or `--run` failed · `2` usage
-error · `3` `--strict` findings · `4` internal conversion error, a bug: the traceback goes
+**Exit codes:** `0` converted · `1` cannot read, convert or write a deck (one with an
+element on an undefined node is not converted: Abaqus stops on it too), or `--run` failed ·
+`2` usage error · `3` `--strict` findings · `4` internal conversion error, a bug: the message
+names the card (`file:line`) or the pass where it failed, and the traceback goes
 into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but
 check it for private paths before posting); please report it at
 [the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one

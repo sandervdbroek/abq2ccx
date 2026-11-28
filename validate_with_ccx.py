@@ -21807,6 +21807,36 @@ def check_explicit_increment_by_version(ccx, env, tmp, shared):
     return failures
 
 
+@check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
+       "pressure on it reacts once")
+def check_surface_combine_union(ccx, env, tmp, shared):
+    # *SURFACE, COMBINE=UNION is written as the faces it combines (task 180); a face both sources
+    # hold (here through CAE-style internal sets) is one face, or a *DSLOAD on the union acts
+    # twice (PR #43 review: the reactions summed to 2.0).  A unit cube, pressure 1 on its top
+    review_run = shared["review_run"]
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*ELSET, ELSET=_SA_S2\n1\n"
+            "*ELSET, ELSET=_SB_S2\n1\n*SURFACE, NAME=SA\n_SA_S2, S2\n*SURFACE, NAME=SB\n_SB_S2, S2\n"
+            "*SURFACE, NAME=SC, COMBINE=UNION\nSA, SB\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*DSLOAD\nSC, P, 1.\n*NODE PRINT, NSET=BOT\nRF\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+    def read(dat):
+        forces = [r for rows in dat_tables(dat, "forces") for r in rows if len(r) == 4]
+        u = dat_displacements(dat)
+        return (sum(r[3] for r in forces), u.get(5, [0.0] * 3)[2]) if forces else None
+    got = review_run(deck, "surface_combine_union", read)
+    ok = bool(got)
+    if ok:
+        rf3, uz = got
+        ok = abs(rf3 - 1.0) <= 1e-6 and uz < -1e-4
+        print(f"{'PASS' if ok else 'FAIL'}  surface_combine_union (a cube's top face in both sources "
+              f"of a union, pressure 1): reaction {rf3:.6g} (1 x the area), top moved {uz:.4g} "
+              f"(before: 2.0, the face loaded twice)")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
