@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import ast
 import bisect
+import codecs
 import contextlib
 import csv
 import difflib
@@ -1760,6 +1761,9 @@ def parse_keyword_line(line: str, seen: Optional[Dict[str, "OrderedDict[str, obj
                 seen.setdefault("renamed", OrderedDict())[f"*{keyword}, {name}"] = \
                     ROLE_PARAM_ALIASES[name]
                 name = ROLE_PARAM_ALIASES[name]
+        if seen is not None and name in params and \
+                (params[name] or "").upper() != (value or "").upper():
+            seen.setdefault("repeated", OrderedDict())[name] = (params[name], value)
         params[name] = value
     return keyword, params
 
@@ -1797,6 +1801,16 @@ FILE_NAME_PARAMS = frozenset({"INPUT", "INP", "FILE"})
 # the cards whose INPUT= ccx reads itself, a file of its own (submodels.f, crackpropagations.f,
 # hcfs.f, viewfactors.f): left as they are, not inlined (read_blocks)
 CCX_INPUT_FILE_CARDS = frozenset({"SUBMODEL", "CRACK PROPAGATION", "HCF", "VIEWFACTOR"})
+
+
+def _capital(c: str) -> str:
+    """``c`` outside ASCII in capitals, as one character (the German sharp s as its capital)."""
+    if c < "\x80":
+        return c
+    if c == "\u00df":
+        return "\u1e9e"
+    upper = c.upper()
+    return upper if len(upper) == 1 else c
 
 
 def ccx_name_key(name: str) -> str:
@@ -1857,8 +1871,9 @@ def _safe_eval_param(expr: str, names: Dict[str, object],
     constants); ``_PARAM_EVAL_FUNCS`` supplies functions reachable only as ``f(...)``.
     Raises ``ValueError`` on anything outside the arithmetic grammar, and on an integer
     beyond the float range or a string over 100000 characters (an FE value is neither).
-    ``int_divs`` collects the integer operands of each ``/`` whose quotient is not whole
-    (true division here, floor division in Python 2)."""
+    ``/`` of two integers floors, as in Python 2, in which Abaqus 2023 and older evaluate
+    parameters ("Parametric modeling": 5/4 is 1; 8/2 the integer 4, which an integer field
+    takes); ``int_divs`` collects the operands where that drops a remainder."""
     def checked(v: object) -> object:
         if (isinstance(v, int) and v.bit_length() > 1024) or (isinstance(v, str)
                                                                 and len(v) > 100000):
@@ -1882,9 +1897,10 @@ def _safe_eval_param(expr: str, names: Dict[str, object],
             raise ValueError(f"unknown name {node.id!r}")
         if isinstance(node, ast.BinOp) and type(node.op) in _PARAM_BINOPS:
             a, b = ev(node.left), ev(node.right)
-            if int_divs is not None and isinstance(node.op, ast.Div) and type(a) is int and \
-                    type(b) is int and b and a % b:
-                int_divs.append((a, b))
+            if isinstance(node.op, ast.Div) and type(a) is int and type(b) is int:
+                if int_divs is not None and b and a % b:
+                    int_divs.append((a, b))
+                return checked(a // b)
             if isinstance(node.op, ast.Mult) and isinstance(a, str) != isinstance(b, str):
                 text, n = (a, b) if isinstance(a, str) else (b, a)
                 if isinstance(n, int) and len(text) * n > 100000:
@@ -1997,12 +2013,10 @@ def apply_parameters(lines: List[str], report: Report, params: Dict[str, object]
         if floored:
             nm, (a, b) = floored[0]
             more = len({n for n, _ in floored}) - 1
-            report.note(f"*PARAMETER: '/' divides two integers in {nm} ({a}/{b} = {a / b:g})"
-                        + (f" and {more} more" if more else "") + f": the converter divides as Abaqus "
-                        f"2024 and later do (Python 3); Abaqus 2023 and older evaluate parameters in "
-                        f"Python 2, which floor-divides integers ({a}//{b} = {a // b}). For a deck "
-                        f"written for those, use '//' or a float operand.", once=True,
-                        at=card_at(last[nm]))
+            report.note(f"*PARAMETER: {nm} divides two integers with a remainder, {a}/{b} = "
+                        f"{a // b}" + (f" (and {more} more)" if more else "") + f" as in Abaqus 2023 "
+                        f"and older (Python 2); Abaqus 2024 and later give {a / b:g}. Write {a}./{b} "
+                        f"for the fraction.", once=True, at=card_at(last[nm]))
         # a <name> token in a definition (Abaqus' expressions name parameters bare) is a value
         # the deck expects from outside — a template's placeholder — and so is what uses it
         exprs = dict(raw_defs)
@@ -2145,6 +2159,31 @@ def join_keyword_continuations(lines: List[str], pad: bool = False) -> List[str]
     return out
 
 
+def _read_lines(path: str, report: Report) -> List[str]:
+    """The lines of deck file ``path``: UTF-8, a byte-order mark stripped, or UTF-16 with its
+    mark (Windows editors write both).  A line that is not UTF-8 is read as Latin-1, byte for
+    byte, so that names that differ in it stay distinct (noted)."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace").splitlines()
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8):]
+    try:
+        return data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        pass
+    lines = []
+    for raw in data.splitlines():
+        try:
+            lines.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(raw.decode("latin-1"))
+    report.note(f"{os.path.basename(path)} is not UTF-8: its lines that are not are read as "
+                f"Latin-1.", once=True, at="")
+    return lines
+
+
 _MAX_INCLUDE_READS = 10000   # files read per deck: bounds a file included many times over
 
 
@@ -2217,10 +2256,9 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
             return
         try:
             if own is None:
-                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
-                    lines = fh.read().splitlines()
+                lines = _read_lines(fpath, report)
             else:
-                lines = own.splitlines()
+                lines = own.lstrip("\ufeff").splitlines()
         except OSError as exc:
             report.warn(f"Could not read {fpath}: {exc}", at=by)
             report.reduce("an *INCLUDE file could not be read")
@@ -2290,25 +2328,27 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
     orphans: List[str] = []
     # a *SURFACE whose only data line is blank: Abaqus/Explicit's surface of every exterior
     # face of the model (Keywords Reference *SURFACE), kept as the data line "" for
-    # Converter._free_face_surfaces; a *SPRING's / *DASHPOT's blank first line, its DOF line
-    # (blank for SPRINGA / DASHPOTA), kept as "" for handle_spring / handle_dashpot; and a
-    # *BEAM SECTION's blank line between data lines, its default n1 line before the
-    # integration-point line (beam_n1_line; any other blank line is skipped)
+    # Converter._free_face_surfaces
     blank: Optional[Block] = None
+    # the blank lines since the current card's keyword or last data line, comments between
+    # aside: kept as data lines "" on the cards of BLANK_LINE_CARDS (_blanks_kept)
+    pending = 0
 
     def data_lines(run: List[str]) -> None:
         """Lines without a '*' (data or blank), a run at a time: the bulk of a deck."""
-        nonlocal blank
+        nonlocal blank, pending
+        if current is not None and current.keyword in BLANK_LINE_CARDS:
+            for x in map(str.strip, run):
+                if x:
+                    current.data.extend([""] * _blanks_kept(current, pending))
+                    current.data.append(x)
+                    pending = 0
+                else:
+                    pending += 1
+            return
         vals = [x for x in map(str.strip, run) if x]
         if vals:
             blank = None
-            if current is not None and current.keyword in ("SPRING", "DASHPOT") and \
-                    not current.data and not run[0].strip():
-                vals.insert(0, "")
-            elif current is not None and current.keyword == "BEAM SECTION" and len(vals) < len(run):
-                s = [x.strip() for x in run]
-                last = max(i for i, x in enumerate(s) if x)
-                vals = s[0 if current.data else s.index(vals[0]):last + 1]
             (orphans if current is None else current.data).extend(vals)
         elif run and current is not None and current.keyword == "SURFACE" and not current.data:
             blank = current
@@ -2320,7 +2360,7 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
         stripped = raw.strip()
         if stripped[0] != "*":                  # data line
             blank = None
-            (orphans if current is None else current.data).append(stripped)
+            data_lines([stripped])
             continue
         if stripped.startswith("**"):          # comment line
             continue
@@ -2330,12 +2370,17 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
             continue
         if stripped.startswith("*") and blank is not None and not blank.data:
             blank.data.append("")
-        blank = None
+        blank, pending = None, 0
         if stripped.startswith("*"):           # keyword line
+            seen.pop("repeated", None)          # (those of this line, below)
             keyword, params = parse_keyword_line(raw.rstrip(), seen)
             fname, fline = places.get(at, ("", 0))
             current = Block(keyword=keyword, params=params, file=fname, line=fline)
             blocks.append(current)
+            for name, (first, last) in seen.get("repeated", {}).items():
+                report.warn(f"*{keyword}: parameter {name} given twice ({name}={first}, then "
+                            f"{name}={last}): Abaqus uses only one of them (\"Input syntax "
+                            f"rules\"), the converter the last.", at=current)
             src = params.get("INPUT")
             if src and keyword not in CCX_INPUT_FILE_CARDS:
                 # Abaqus INPUT= on a data card (*NODE, *ELEMENT, *AMPLITUDE, ...) reads the
@@ -2345,17 +2390,16 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
                 src = src.strip().strip('"')
                 src_path = src if os.path.isabs(src) else os.path.join(job_dir, src)
                 try:
-                    with open(src_path, "r", encoding="utf-8", errors="replace") as fh:
-                        ext = apply_parameters(fh.read().splitlines(), report, values, keyword,
-                                               at=current)
+                    ext = apply_parameters(_read_lines(src_path, report), report, values,
+                                           keyword, at=current)
                 except OSError:
                     report.warn(f"*{keyword}, INPUT={src}: data file not found next to the deck; "
                                 f"the card has no data lines (copy the file alongside and "
                                 f"reconvert).", once=True, at=current)
                     report.reduce(f"*{keyword}, INPUT={src}: data file missing")
                 else:
-                    current.data.extend(x.strip() for x in ext
-                                        if x.strip() and not x.strip().startswith("*"))
+                    data_lines([x for x in ext if not x.strip().startswith("*")])
+                    pending = 0
                     report.note(f"*{keyword}, INPUT={src}: data lines inlined from the file "
                                 f"(ccx has no INPUT= on data cards).", once=True, at=current)
                 del params["INPUT"]
@@ -2384,6 +2428,21 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
         report.warn(f"{k}: an ambiguous abbreviation ({', '.join(hits[:5])}"
                     f"{', ...' if len(hits) > 5 else ''}), which Abaqus rejects; read as written.")
     return close_open_steps(blocks, report)
+
+
+# the cards whose data lines are read by position, so that a blank line among them is a line
+# of empty fields ("enter a blank line", Abaqus 2017 Keywords *BEAM SECTION's n1 line and
+# *SPRING's DOF line; a *CONTROLS or *INSTANCE line left to its defaults)
+BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE"})
+
+
+def _blanks_kept(card: Block, n: int) -> int:
+    """How many of the ``n`` blank lines before a further data line of ``card`` it keeps."""
+    if card.keyword in ("SPRING", "DASHPOT"):   # the first line, the DOF's: tables follow
+        return min(n, 1) if not card.data else 0
+    if card.keyword == "BEAM SECTION":          # (the first line is the section's dimensions)
+        return n if card.data else 0
+    return n
 
 
 def close_open_steps(blocks: Sequence[Block], report: Report) -> List[Block]:
@@ -4096,6 +4155,12 @@ def expand_ngen(block: Block, geom: Geometry, report: Report) -> List[int]:
         ends = [n for n in dict.fromkeys((n1, n2)) if n in geom.nodes]   # (in the NSET if skipped)
         if len(ends) < len({n1, n2}):
             skip(f"*NGEN endpoints {n1},{n2} not both defined; skipped.", once=False)
+            created += ends
+            continue
+        if (n2 - n1) % inc:
+            skip(f"*NGEN {n1},{n2}: the increment {inc} does not divide their difference, so no "
+                 f"node is generated (it would land on the end node); correct the increment.",
+                 once=False)
             created += ends
             continue
         p1, p2 = geom.nodes[n1], geom.nodes[n2]
@@ -9153,15 +9218,22 @@ class _Mesh:
             elements.update(zip(eids, [(typ, vals[i + 1:i + step]) for i in range(0, len(vals), step)]))
             ids = eids
         elif nn > 0:
-            # element records ("Element definition"): a line, continued on the next while the
-            # element is not complete; a spatial beam's one node more is its n1 direction
-            # (onodes), several whole elements on a line are read as such
+            # element records ("Element definition"): a line, and the next one while the line
+            # ends with a comma and the element is not complete; a spatial beam's one node
+            # more, on the line or alone on the next, is its n1 direction (onodes); several
+            # whole elements on a line are read as such
+            lines = [(r, ln.rstrip().endswith(",")) for ln in b.data
+                     for r in [[t for t in map(str.strip, ln.split(",")) if t != ""]] if r]
             cur: List[str] = []
-            for r in rows():
+            short: List[str] = []               # elements with too few nodes
+            for k, (r, comma) in enumerate(lines):
                 cur.extend(r)
-                if len(cur) < step:
+                if comma and (len(cur) < step or len(cur) == step and typ in ORIENTATION_NODE_BEAMS
+                              and k + 1 < len(lines) and len(lines[k + 1][0]) == 1):
                     continue
-                if len(cur) == step + 1 and typ in ORIENTATION_NODE_BEAMS:
+                if len(cur) < step:
+                    short.append(cur[0])
+                elif len(cur) == step + 1 and typ in ORIENTATION_NODE_BEAMS:
                     recs.append(cur[:step])
                     extra.append(cur[step])
                 else:
@@ -9170,7 +9242,14 @@ class _Mesh:
                     extra += [None] * whole
                     unread += len(cur) - whole * step
                 cur = []
-            unread += len(cur)
+            if cur:                             # (the card ends on a comma)
+                short.append(cur[0])
+            if short:
+                self.report.warn(f"*ELEMENT TYPE={typ}: element(s) {', '.join(short[:5])}"
+                                 f"{' ...' if len(short) > 5 else ''} with too few nodes (a line "
+                                 f"goes on only when it ends with a comma); left out, as Abaqus "
+                                 f"stops on such a deck.", once=True)
+                self._reduces(f"*ELEMENT, TYPE={typ} elements with too few nodes left out")
         for rec, o in zip(recs, extra):
             try:
                 eid = int(rec[0])
@@ -15279,8 +15358,19 @@ class _Mesh:
         copies: Dict[str, str] = {}
         for b in blocks:
             if b.keyword == "SURFACE" and b.uparam("TYPE") == "NODE" and b.uparam("NAME") not in kept:
-                listed = {int(r[0]) for r in merged_data_records(b) if r and isint(r[0])}
-                extra = [m for a, c, m in trips if a in listed and c in listed and m not in listed]
+                weight: Dict[int, float] = {}       # node -> its line's weight (blank: 1)
+                for r in merged_data_records(b):
+                    if r and isint(r[0]):
+                        try:
+                            weight[int(r[0])] = pf(r[1]) if len(r) > 1 and r[1] else 1.0
+                        except ValueError:
+                            weight[int(r[0])] = 1.0
+                # a new node between two listed ones weighs their mean, as its neighbours do
+                extra: "OrderedDict[int, str]" = OrderedDict()
+                for a, c, m in trips:
+                    if a in weight and c in weight and m not in weight:
+                        w = 0.5 * (weight[a] + weight[c])
+                        extra.setdefault(m, str(m) if w == 1.0 else f"{m}, {short_real(w, 12)}")
                 # a line naming a set that kept its nodes (a load counts them): a copy with them,
                 # so that the coupling or contact on the surface has the whole edge
                 data, renamed = [], False
@@ -15295,7 +15385,7 @@ class _Mesh:
                         line, renamed = ", ".join([copies[name]] + [x.strip() for x in f[1:]]), True
                     data.append(line)
                 if extra or renamed:
-                    b.data = data + [str(m) for m in dedup(extra)]
+                    b.data = data + list(extra.values())
                     self._register_surface(b)
             elif b.keyword in ("KINEMATIC COUPLING", "DISTRIBUTING COUPLING") and b.keyword in joins:
                 extra = self._midside_records(b, "boundary" if b.keyword.startswith("K") else "field",
@@ -35968,6 +36058,33 @@ class _Constraints:
         on it (_bc_lines; none when it took them all), else the card's own."""
         return self._bc_lines[id(b)] if id(b) in self._bc_lines else merged_data_records(b)
 
+    def _warn_no_free_dof(self, blocks: List[Block]) -> None:
+        """Warn of a model whose every node is in a *RIGID BODY (or is its reference or
+        rotation node) with every reference DOF held in the model data: ccx has no degree of
+        freedom then ('no degrees of freedom in the model') and prints zero reaction forces
+        (probed on 2.23 and 2.24), where Abaqus prints the body's."""
+        bodies = [b for b in blocks if b.keyword == "RIGID BODY" and not b.param("ANALYTICAL SURFACE")]
+        if not bodies:
+            return
+        step = next((i for i, b in enumerate(blocks) if b.keyword == "STEP"), len(blocks))
+        held = self._bc_dofs_by_node(blocks[:step])
+        covered: set = set()
+        for b in bodies:
+            ref = self._ref_node(b)
+            rot = (b.param("ROT NODE") or "").strip()
+            rot_node = int(rot) if _INT_TOKEN(rot) else None
+            turns = held.get(rot_node, set()) if rot_node is not None else set()
+            dofs = held.get(ref, set())
+            if ref is None or not ({1, 2, 3} <= dofs and ({4, 5, 6} <= dofs or {1, 2, 3} <= turns)):
+                return
+            covered.update(*self._rigid_body_members(b))
+            covered.update(n for n in (ref, rot_node) if n is not None)
+        if all(n in covered for _t, conn in self.geom.elements.values() for n in conn):
+            self.report.warn("*RIGID BODY: every node of the model is in a body whose reference node "
+                             "the model data hold in all its DOFs, so ccx has no free DOF and prints "
+                             "zero reaction forces; Abaqus prints the bodies'. The zero motion is "
+                             "right.", once=True)
+
     def _warn_coupled_clashes(self) -> None:
         """The *BOUNDARY on rigid-constraint member DOFs that the reference node's BCs do not
         impose and that stay (_plan_coupled_bcs): one warning per constraint kind, DOF type and
@@ -50456,7 +50573,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                              f"reads the field columns as further rows; parameter dropped — the "
                              f"property differs from Abaqus'.", once=True)
             self._reduces(f"*{kw}, DEPENDENCIES (field-variable dependence)")
-        return [emit_keyword(kw, params)] + list(b.data)
+        data = list(b.data)
+        if kw == "CONTROLS":        # a line left to its defaults: ccx drops a blank line, and
+            data = [x or "," for x in data]     # reads "," as one of empty fields (controlss.f)
+        return [emit_keyword(kw, params)] + data
 
     def _commented(self, b: Block, msg: str, reduces: Union[bool, str] = True) -> List[str]:
         """``b`` as comment lines, with ``msg`` reported.  A commented-out card is physics the
@@ -50593,7 +50713,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
     def _convert(self, blocks: List[Block]) -> List[str]:
         self._check_keywords(blocks)                # the deck's own cards, all of them
-        blocks = self._comma_free_names(blocks)    # first: every reader sees the names ccx will
+        blocks = self._one_case_names(blocks)      # first: every reader sees the names ccx will
+        blocks = self._comma_free_names(blocks)    # likewise
         blocks = close_open_steps(blocks, self.report)     # (read_blocks' decks: none open)
         blocks = self._bc_dofs_in_range(self._cartesian_nodes(blocks))
         self._uel_nodes.update(user_element_nodes(blocks))     # (an instance's too)
@@ -50733,6 +50854,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_rigid_planar_holds()             # after _plan_rot_nodes: the bodies' ROT NODEs
         self._plan_kinematic_holds(blocks)          # after _plan_rigid_couplings: its plans
         self._warn_coupled_clashes()                # BCs on coupled DOFs left (_plan_coupled_bcs)
+        self._warn_no_free_dof(blocks)              # likewise
         self._plan_material_symmetry(blocks)
         self._plan_distributions(blocks)
         self._plan_shell_axes(blocks)           # after the distributions: their axes
@@ -50851,6 +50973,46 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
                              "own solution (see the warnings above).")
+        return out
+
+    def _one_case_names(self, blocks: List[Block]) -> List[Block]:
+        """The deck with the letters outside ASCII in its cards' names and data in capitals
+        (free text aside).  ccx 2.23 and 2.24 take a name's UTF-8 bytes but fold only ASCII
+        case (probed: set "TRÄGER" and a card naming "TRäger" stop them, "no such set"), and
+        the converter writes sets in capitals; Abaqus' names are case-insensitive.  A name past
+        the 80 bytes ccx reads gets a distinct ASCII one."""
+        changed: "OrderedDict[str, str]" = OrderedDict()
+        short: Dict[str, str] = {}
+
+        def fix(text: str) -> str:
+            if text.isascii():
+                return text
+            fields = []
+            for f in text.split(","):
+                new = "".join(map(_capital, f))
+                name = new.strip()
+                if len(name.encode("utf-8")) > 80:
+                    if name not in short:
+                        short[name] = f"ABQ2CCX_NAME{len(short) + 1}"
+                    new = new.replace(name, short[name])
+                if new != f:
+                    changed.setdefault(f.strip(), new.strip())
+                fields.append(new)
+            return ",".join(fields)
+
+        out: List[Block] = []
+        for b in blocks:
+            params = [(k, fix(v) if v and k not in FILE_NAME_PARAMS else v) for k, v in b.params.items()]
+            data = b.data if b.keyword in FREE_TEXT_DATA_CARDS else [fix(x) for x in b.data]
+            if params == list(b.params.items()) and data == b.data:
+                out.append(b)
+                continue
+            out.append(mkblock(b.keyword, params, list(data)).placed(b))
+        if changed:
+            shown = ", ".join(f"{a} -> {c}" for a, c in list(changed.items())[:4])
+            self.report.note(f"Names with letters outside ASCII written with them in capitals "
+                             f"({shown}{' ...' if len(changed) > 4 else ''}): ccx folds only ASCII "
+                             f"case, Abaqus every letter's.", once=True)
         return out
 
     def _comma_free_names(self, blocks: List[Block]) -> List[Block]:
@@ -52595,7 +52757,7 @@ def _instance_transform(inst: dict, report: Report) -> Tuple[Vec, Optional[Tuple
 
     T: Vec = (0.0, 0.0, 0.0)
     rot = None
-    dl = [ln for ln in inst["data"] if ln.strip()]
+    dl = inst["data"]                       # (by position: a blank translation line kept)
     try:
         if dl:
             T = tuple(finite_at(fields(dl[0]), 3))
@@ -52604,6 +52766,12 @@ def _instance_transform(inst: dict, report: Report) -> Tuple[Vec, Optional[Tuple
             if len(rec) >= 7:
                 v = finite_at(rec, 7)
                 rot = ((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6])
+                if rot[0] == rot[1] and math.fmod(rot[2], 360.0):
+                    report.warn(f"*INSTANCE {inst['name']}: its rotation axis has no length (the two "
+                                f"points coincide), so the rotation is left out — check the instance's "
+                                f"placing.", once=True, at=inst.get("card"))
+                    report.reduce(f"*INSTANCE {inst['name']} rotation about a zero-length axis left out")
+                    rot = None
     except ValueError:
         report.warn(f"*INSTANCE {inst['name']}: could not fully parse the transform "
                     f"line(s); any unparsed translation/rotation is dropped — verify "
@@ -52666,6 +52834,20 @@ def _element_lines(elements) -> List[str]:
         else:
             out.extend(reflow([str(eid)] + [str(c) for c in conn], MAX_ENTRIES_PER_LINE))
     return out
+
+
+def _own_labels(ids: Sequence[int], off: int, top: int, kw: str, name: str, inst: str,
+                report: Optional[Report], at: Optional[Block] = None) -> List[int]:
+    """``ids``, flat labels of a set of instance ``inst``, without those outside the
+    instance's own, ``off`` < label <= ``top`` (a part's or an instance's set holds its own
+    labels only; the others are the next instances', or nothing)."""
+    kept = [i for i in ids if off < i <= top]
+    if len(kept) < len(ids) and report is not None:
+        what = "node" if kw == "NSET" else "element"
+        report.warn(f"*{kw} {name}: {len(set(ids) - set(kept))} member(s) outside instance {inst}'s "
+                    f"{what} labels 1-{top - off} left out (Abaqus: a set of an instance holds its "
+                    f"own {what}s only).", once=True, at=at)
+    return kept
 
 
 def _emit_instance(inst: dict, parts, namer, report: Report, options,
@@ -52759,12 +52941,13 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             out[-1].placed(elem_card[typ.upper()])
 
     renamed: "OrderedDict[str, str]" = OrderedDict()       # Abaqus set/surface -> ccx name
-    for sname, ids in geo.nsets.items():
-        renamed[sname] = namer(inst["name"], sname)
-        out.append(set_block("NSET", renamed[sname], [i + node_off for i in ids]))
-    for sname, ids in geo.elsets.items():
-        renamed[sname] = namer(inst["name"], sname)
-        out.append(set_block("ELSET", renamed[sname], [i + elem_off for i in ids]))
+    for kw, table, off, top in (("NSET", geo.nsets, node_off, gmax_node),
+                                ("ELSET", geo.elsets, elem_off, gmax_elem)):
+        for sname, ids in table.items():
+            renamed[sname] = namer(inst["name"], sname)
+            own = _own_labels([i + off for i in ids], off, top, kw, renamed[sname], inst["name"],
+                              report, inst.get("card"))
+            out.append(set_block(kw, renamed[sname], own))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
     # build_geometry call above does): an independent instance can carry its own mesh while
@@ -52952,11 +53135,16 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
 
 
 def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
-                          report: Optional[Report] = None) -> List[Block]:
+                          report: Optional[Report] = None,
+                          sets: Optional[Dict[str, Dict[str, str]]] = None,
+                          tops: Optional[Dict[str, Tuple[int, int]]] = None) -> List[Block]:
     """Translate assembly-level sets / surfaces / constraints, resolving instance-qualified
     members (``Instance.id`` / ``Instance.setname``) to the flat global numbering.  A set
     whose INSTANCE= names no instance of the model loses its labels (Abaqus stops on it):
-    kept as they are, they would name the nodes or elements of another instance."""
+    kept as they are, they would name the nodes or elements of another instance.  ``sets``:
+    each instance's set names -> their flat names, for a set card with INSTANCE= whose
+    members name them; ``tops``: each instance's highest flat node and element labels, past
+    which such a card's labels are not the instance's."""
     def resolve(tok: str, entity: str = "node"):
         sr = _split_instance_ref(tok, maps)
         if sr is not None and sr[1]:
@@ -52998,12 +53186,18 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                         continue
                     ids.extend(x + (off or 0) for x in base)
                 else:
+                    own = (sets or {}).get(inst.upper(), {}) if inst else {}
                     for tok in f:
                         if re.fullmatch(r"[-+]?\d+", tok) and off is not None:
                             ids.append(int(tok) + off)
+                        elif tok.upper() in own:
+                            names.append(own[tok.upper()])
                         else:
                             kind, val = resolve(tok, "node" if kw == "NSET" else "elem")
                             (ids if kind == "id" else names).append(val)
+            if off is not None and tops and inst.upper() in tops:
+                ids = _own_labels(ids, off, tops[inst.upper()][0 if kw == "NSET" else 1], kw,
+                                  name.upper(), inst.strip(), report, b)
             if ids:
                 out.append(set_block(kw, name.upper(), ids).placed(b))
             if names:
@@ -53168,6 +53362,8 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
     out.extend(asm_geom)
 
     maps: Dict[str, Tuple[int, int]] = {}      # instance -> (node_off, elem_off)
+    set_names: Dict[str, Dict[str, str]] = {}   # instance -> its set names' flat ones
+    tops: Dict[str, Tuple[int, int]] = {}       # instance -> its highest flat labels
     gmax_node, gmax_elem = asm_max_node, asm_max_elem
     turned_eqs: List[Tuple[str, Block]] = []
     uel = user_element_nodes(blocks)
@@ -53177,10 +53373,17 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
             continue
         inst_blocks, gmax_node, gmax_elem, offs, entry = res
         out.extend(inst_blocks)
+        if inst["name"] in maps:
+            report.warn(f"*INSTANCE, NAME={inst['name']} given twice (Abaqus names each instance "
+                        f"once): their sets of one name are merged, and {inst['name']}.<label> names "
+                        f"the later one's.", once=True, at=inst.get("card"))
+            report.reduce(f"two *INSTANCEs named {inst['name']}")
         maps[inst["name"]] = offs
+        set_names[inst["name"]] = entry["names"]
+        tops[inst["name"]] = (gmax_node, gmax_elem)
         report.instances.append(entry)
 
-    asm_out = _emit_assembly_blocks(assembly_blocks, maps, namer, report)
+    asm_out = _emit_assembly_blocks(assembly_blocks, maps, namer, report, set_names, tops)
     out.extend(asm_out)
     out.extend(post)
     _resolve_qualified_refs(out, maps, namer)
@@ -55199,8 +55402,9 @@ def _unreadable(path: str) -> Optional[str]:
         return "no such file"
     except (OSError, ValueError) as exc:
         return getattr(exc, "strerror", None) or str(exc)
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "it is UTF-16 text; save it as UTF-8"
+    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) and \
+            not head.startswith(codecs.BOM_UTF32_LE):
+        return None                                 # UTF-16 text, which _read_lines reads
     if b"\0" in head:
         return "it is a binary file, not an Abaqus .inp text deck"
     return None

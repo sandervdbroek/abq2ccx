@@ -12,6 +12,14 @@ entries. The GitHub release notes use the same section.
 
 ### Overview
 
+* **Deck reading.** Several decks were read other than Abaqus reads them, some without a word:
+  a comment after a blank data line lost the blank (a beam then took its section points as its n1
+  direction, so deflections came out wrong), a UTF-8 byte-order mark or UTF-16 text destroyed the first
+  card or the whole deck, non-ASCII names merged, an element whose line goes on lost nodes, a
+  `*PARAMETER` division of integers kept the fraction, and a part's `GENERATE` set reaching past
+  its labels took the next instance's nodes, so loads and BCs acted there. These now read as in
+  Abaqus; a few other slips are warned (a parameter given twice, an `*NGEN` increment that misses
+  the end node, a zero-length `*INSTANCE` rotation axis, a model with no free DOF).
 * **CalculiX 2.24.** ccx 2.24 (what `conda install calculix` gives since November 2026) is now a
   supported version, and the converter can write for it: `--ccx-version 2.24`, or `--run` with a
   2.24 ccx, which the converter now asks for its version before converting. It writes for 2.23
@@ -224,6 +232,20 @@ entries. The GitHub release notes use the same section.
 
 ### Details
 
+* **Input reading** (task 191) — `read_blocks` keeps the blank data lines of positional cards
+  (`BLANK_LINE_CARDS`: `*BEAM SECTION`, `*SPRING`, `*DASHPOT`, `*CONTROLS`, `*INSTANCE`) across
+  comment lines; a blank `*CONTROLS` line is written `,` (ccx drops blank lines).
+  `_read_lines` reads UTF-8 with or without a byte-order mark, UTF-16 (by its mark) and
+  Latin-1 lines; `_one_case_names` writes non-ASCII letters in names as capitals (ccx folds
+  ASCII only) and renames names over 80 UTF-8 bytes. Element records go on only while a line
+  ends with a comma and is short (an orientation beam's node may follow on its own line); short
+  ones are left out with a warning. `*PARAMETER` divides integers as Python 2 does (noted); a
+  keyword parameter given twice, a `*NGEN` increment that does not divide, a zero-length
+  `*INSTANCE` rotation axis and a repeated instance name are warned; `*NSET`/`*ELSET,
+  INSTANCE=` members naming the instance's sets resolve; an instance's and its assembly sets'
+  labels outside the instance are left out (`_own_labels`); midside nodes added to a node
+  surface take the mean of their ends' weights; a model whose nodes are all held through rigid
+  bodies is warned (ccx prints zero reactions). Check `input_comment_blank_lines`.
 * **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
   2.23|2.24` (default 2.23, `CCX_TARGET_DEFAULT`); with `--run` and no `--ccx-version` the
   binary's `-v` decides before the conversion (`ccx_target_for`: an unknown or `Version
@@ -891,8 +913,8 @@ entries. The GitHub release notes use the same section.
 * **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
   without `--run` print a line; `--strict --run` says why ccx was not run; a negative
   `--max-ply-elements` is a usage error.
-* **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
-  fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
+* **Unreadable inputs** — a folder, a file without read permission or a binary file now fails
+  with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
   Control characters and bytes that are no UTF-8 reach the terminal as escapes.
 * **API** — `convert_text` reads the text through `read_blocks(name, report, text=, base_dir=)`
   instead of a temporary file in `base_dir`; the report names it `<text>` (`name=`).

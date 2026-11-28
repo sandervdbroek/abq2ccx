@@ -11805,6 +11805,49 @@ def check_dload_blank_fields(ccx, env, tmp, shared):
     return failures
 
 
+@check("input_comment_blank_lines", "blank positional data lines with comments around them")
+def check_input_comment_blank_lines(ccx, env, tmp, shared):
+    # --- blank positional data lines with comments around them --------------------------------
+    # A blank data line holds its place: the *BEAM SECTION n1 line's default (0, 0, -1), the
+    # *SPRING line without DOFs, a blank *CONTROLS line.  After a comment the converter lost it,
+    # so ccx read the next line as n1 (the section points "5, 5": the tip deflection 4 times
+    # too small here) and stopped on the *SPRING and *CONTROLS cards.  A cantilever in z, with
+    # a spring across it, must match the same deck without the comments, and beam theory.
+    failures = 0
+    deck = ("*Node, nset=ALL\n" + "".join(f"{i + 1}, {float(i)}, 0., 0.\n" for i in range(11)) +
+            "12, 10., 1., 0.\n*Element, type=B31, elset=B\n" +
+            "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 11)) +
+            "*Element, type=SpringA, elset=S\n20, 11, 12\n*Material, name=M\n*Elastic\n210000., 0.3\n"
+            "*Beam Section, section=RECT, elset=B, material=M\n1., 2.\n{gap}5, 5\n"
+            "*Spring, elset=S\n{gap}100.\n*Boundary\n1, 1, 6\n12, 1, 3\n*Step\n*Static\n"
+            "*Controls, parameters=FIELD\n{gap}0.02, 1.5\n*Cload\n11, 2, 1.\n11, 3, 1.\n"
+            "*Node Print, nset=ALL\nU\n*End Step\n")
+    got = []
+    for gap in ("\n", "\n** the defaults above\n", "** a comment first\n\n"):
+        src, inp = os.path.join(tmp, "gap_src.inp"), os.path.join(tmp, "gap.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck.format(gap=gap))
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        u = dat_displacements(os.path.join(d, "job.dat"))
+        shutil.rmtree(d, ignore_errors=True)
+        if status != "solved" or 11 not in u:
+            print(f"FAIL  input_comment_blank_lines ({gap!r}): {status}, no tip displacement")
+            print("\n".join(l for l in out.splitlines() if "ERROR" in l)[:400])
+            return failures + 1
+        got.append(u)
+    # n1 = (0, 0, -1): the section's 1 along z, 2 along y, P L^3 / (3 E I) plus shear in z
+    theory = 1000.0 / (3 * 210000.0 * (2.0 * 1.0 ** 3 / 12)) + 10.0 / (5 / 6 * 210000.0 / 2.6 * 2.0)
+    scale = max(math.hypot(*v) for v in got[0].values())
+    off = [ccx_ratio(max(math.dist(u[n], got[0][n]) for n in got[0]), scale) for u in got[1:]]
+    err = abs(got[0][11][2] / theory - 1)
+    ok = max(off) <= 1e-9 and err < 0.02
+    print(f"{'PASS' if ok else 'FAIL'}  input_comment_blank_lines: tip u_z = {got[0][11][2]:.5e} (beam "
+          f"theory {theory:.5e}, {err * 100:.2f}% off); with comments around the blank lines "
+          f"{max(off):.1e} of max |u| off")
+    return failures + (0 if ok else 1)
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------
