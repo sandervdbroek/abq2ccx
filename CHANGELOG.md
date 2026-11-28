@@ -690,8 +690,8 @@ entries. The GitHub release notes use the same section.
     temperature of a heated cube across a `*CLOAD, OP=NEW`, a `*FREQUENCY` and a `*BUCKLE` step:
     1.0, was 0).
   - Corpus: 4 Abaqus verification decks lose a negative LANCZOS shift point from the data line;
-    7 decks get `*CONTROLS` of other fields commented out; 7 decks get the released-BC note (4 of
-    them, parse-only, the warning and its flag).
+    7 decks get `*CONTROLS` of other fields commented out; 7 decks get the released-BC message (5
+    of them, parse-only, the warning and its flag).
 * **Test tooling for two ccx versions** — CI runs `validate_with_ccx.py` and `--run` on
   conda-forge's calculix 2.24 too (legs that may fail without failing the workflow; every
   validate leg keeps its `validate.log`), runs the unit tests also under pytest and the offline
