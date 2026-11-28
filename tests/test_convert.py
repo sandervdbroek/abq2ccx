@@ -30816,6 +30816,9 @@ def test_abaqus_umat_u0_warning_for_223_only():
     assert "never computes U0" in rep.text()
     _, _, rep = convert_str(deck, abaqus_umat=True, ccx_version="2.24")
     assert "U0" not in rep.text()
+    # ... the NLGEOM interface's notes stay (they are not the small-strain one's)
+    assert "Abaqus-UMAT interface, STRAN, DSTRAN, STRESS: the logarithmic strain" in rep.text() and \
+        "Green-Lagrange" not in rep.text()
 
 
 def test_hyperfoam_n1_messages_follow_the_target():

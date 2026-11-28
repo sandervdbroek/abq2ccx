@@ -22118,15 +22118,17 @@ class _Materials:
                                  f"name of at most {CCX_NAME_LIMIT} characters, so the UMAT sees "
                                  f"CMNAME {new[len(prefix):].upper()}, not {cmname.upper()}.")
         if abaqus:
-            if nl and not self.ccx_at_least("2.24"):    # (2.24's umat_abaqusnl.f sets U0)
-                self.report.warn("--abaqus-umat: ccx 2.23's umat_abaqusnl.f never computes U0, the "
-                                 "right stretch tensor at the start of the increment, so the STRESS "
-                                 "it passes in is undefined (zero in a test build, where a J2 UMAT's "
-                                 "stress then never built up): only a UMAT that computes the stress "
-                                 "from the total strain (STRAN + DSTRAN) runs right as it is. Set "
-                                 "U0 in umat_abaqusnl.f (the user guide gives the lines) "
-                                 "or, where strains and rotations stay small, rename the material "
-                                 "ABAQUS<name> (small strain).", once=True)
+            if nl:
+                if not self.ccx_at_least("2.24"):       # (2.24's umat_abaqusnl.f sets U0)
+                    self.report.warn("--abaqus-umat: ccx 2.23's umat_abaqusnl.f never computes U0, "
+                                     "the right stretch tensor at the start of the increment, so "
+                                     "the STRESS it passes in is undefined (zero in a test build, "
+                                     "where a J2 UMAT's stress then never built up): only a UMAT "
+                                     "that computes the stress from the total strain (STRAN + "
+                                     "DSTRAN) runs right as it is. Set U0 in umat_abaqusnl.f (the "
+                                     "user guide gives the lines) or, where strains and rotations "
+                                     "stay small, rename the material ABAQUS<name> (small strain).",
+                                     once=True)
                 notes = ["STRAN, DSTRAN, STRESS: the logarithmic strain, its increment and the "
                          "Cauchy stress, in axes that turn with the material (Abaqus' axes with a "
                          "local orientation); ccx assumes an isotropic thermal expansion",
