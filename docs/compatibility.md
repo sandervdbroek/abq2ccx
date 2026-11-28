@@ -221,9 +221,18 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   an undefined material) is the deck's last card and has a data line (CalculiX PR #190), and
   builds without the fix of PR #200 crash on DOFs 4–6 of plane-element nodes; the converter
   comments, warns about or drops them. 2.23 rejects rigid constraints on shell and beam nodes,
-  hence the knot beams.
-* The CalculiX sources fixed the NLGEOM thermal-expansion problems after 2.23 (October 2026);
-  a build with the fix was not tried.
+  hence the knot beams (2.24 runs them with a warning and couples nothing without the knots).
+* ccx 2.23 defects that 2.24 fixes, warned with a reduced-physics flag for a 2.23 target only
+  (the report's last line counts them, `--json` lists them as `reduced_physics_ccx_223`; probed
+  on both versions): implicit dynamics from a stressed state on `C3D8R`, `C3D20R`, `S4R`,
+  `CPS4R`, `CPE4R`, `CAX4R`, `M3D4R`, `B31R` (a preloaded cantilever swings to 3-4 times its
+  static tip); explicit mass of `C3D8I`, `S4`, `B31`, `B21` (5/32 of it); heat conduction in
+  `C3D8R` (no hourglass control); face-to-face contact on faces with midside nodes (no
+  equilibrium); in modal steps a `*CLOAD` on an `*EQUATION`'s dependent DOF and base motion that
+  starts with a velocity jump (half the response); an ABAQUSNL user material under an
+  `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier
+  amplitude. The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
+  INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
 * Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
   line from about 2.15, `C3D8R` hourglass control from 2.3.
 
