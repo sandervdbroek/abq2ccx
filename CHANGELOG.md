@@ -161,6 +161,16 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **More correct answers.** An `*ORIENTATION` with `SYSTEM=Z RECTANGULAR` now gives the axes it
+  defines. ccx read its points as a rectangular system's, so the material had other axes without
+  a message (an orthotropic block moved 0.4 times as far as it should). A cylindrical system
+  turned by an additional rotation keeps the turn on solids; it was dropped.
+* **Fewer ccx failures.** A spherical orientation on solids whose material depends on its axes,
+  and an orientation whose additional rotation angle is a `*DISTRIBUTION`, no longer stop ccx:
+  each element gets the axes at its centre, as Abaqus takes them. An orientation that an Abaqus
+  user subroutine defines (`SYSTEM=USER`), which ccx cannot call, is commented out and flagged
+  where the material depends on it. A `*TRANSFORM` that Abaqus would reject (no node set, or no
+  data line) is commented out with a warning; ccx stopped on it.
 
 ### Details
 
@@ -644,6 +654,32 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **Orientation systems** — ccx 2.23 and 2.24 read `SYSTEM=C...` as cylindrical and every other
+  system as rectangular, point a on local x. `Z RECTANGULAR` (a on local z, b in the local x-z
+  plane) is written as the rectangular card of the same axes (x = b less its z part, y = z x x),
+  with `DEFINITION=COORDINATES` or `NODES`, an origin and the additional-rotation line; it passed
+  as it was (5.65e-4 where the rectangular twin gives 1.41e-3). A `SPHERICAL` system, a
+  `CYLINDRICAL` one with a nonzero additional rotation, and an additional rotation whose angle
+  is a `*DISTRIBUTION` (`3, ANG`), where only plain `*SOLID SECTION`s name them, become a
+  `*DISTRIBUTION` orientation of each element's axes at its centre, the rotation applied (an
+  element where the system gives no axes gets the first element's, warned and flagged); a
+  system goes this way only where a section's material depends on its axes, as isotropic ones
+  lose nothing on the global axes written before. The angle distribution and its table get no
+  card. A spherical card made ccx exit 255 (its centre, point a, at the origin), a distribution
+  angle stopped it ('expected angle of rotation'), and a turned cylindrical system lost its
+  rotation (reduced physics). Where shells, composite layers or other cards name such an
+  orientation, the earlier handling stays, and a distribution angle is left out, warned and
+  flagged. `SYSTEM=USER` (an ORIENT subroutine) is commented out and its sections name no
+  orientation (reduced physics where their material depends on the axes); it went out without
+  data and ccx stopped ('nonexistent orientation'). `LOCAL DIRECTIONS=n` is removed with its
+  direction lines, noted. One reader each for `SYSTEM` and `DEFINITION` (`orientation_system`,
+  `orientation_definition`) and for a distribution line's label (`_dist_targets`; no corpus deck
+  changes by them). The additional-rotation note no longer names a ccx version and is not
+  printed for a zero angle (every CAE deck has `3, 0.`). A `*TRANSFORM` without `NSET`, with an
+  undefined or empty node set, with a `TYPE` other than R, C or S, or without a data line is
+  commented out with a warning. `validate_with_ccx.py z_rectangular_orientation`,
+  `spherical_orientation_solid` (twins with the axes written per element by hand; exact on both
+  versions).
 
 ## 1.7.0 (November 2026)
 

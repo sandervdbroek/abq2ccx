@@ -6023,9 +6023,10 @@ def test_orientation_zero_additional_rotation_on_a_cylindrical_system():
     assert conv.reduced_physics == [] and "zero angle" in rep.text()
     _, conv, rep = convert_str(deck.replace("1, 0.", "1, 30."))
     assert conv.reduced_physics == [] and "no card uses it" in rep.text()
-    _, conv, _ = convert_str(deck.replace("1, 0.", "1, 30.") + COMPOSITE_MAT
-                             + "*Solid Section, elset=EALL, material=CFRP, orientation=ORI\n")
-    assert conv.reduced_physics == ["*ORIENTATION additional rotation on a non-rectangular system dropped"]
+    # an orthotropic solid that names the turned system: each element's turned axes (task 187)
+    body, conv, _ = convert_str(deck.replace("1, 0.", "1, 30.") + COMPOSITE_MAT
+                                + "*Solid Section, elset=EALL, material=CFRP, orientation=ORI\n")
+    assert conv.reduced_physics == [] and "*ORIENTATION, NAME=ORI\nORI_AXES\n" in body, body
 
 
 def test_equation_node_sets_pair_in_sorted_order():
@@ -23080,13 +23081,14 @@ def test_isotropic_sections_lose_nothing_on_a_spherical_orientation():
             body, conv, _ = convert_str(block + mat + SPH_ORIENTATION + solid + extra)
             assert _card(body, head) == ["1., 0., 0., 0., 1., 0."] and not other_reduced(conv)
             assert ("ORIENTATION=SPH" in body) == (mat == ISO_STEEL)
-    # an orthotropic section and a spring use the axes: reduced physics, the card as before
-    for deck in (block + COMPOSITE_MAT + SPH_ORIENTATION + solid.replace("STEEL", "CFRP"),
-                 block + ISO_STEEL + SPH_ORIENTATION + solid + "*Element, type=SPRINGA, elset=SP\n19, 101, 108\n"
-                 "*Spring, elset=SP, orientation=SPH\n\n10.\n"):
-        body, conv, _ = convert_str(deck)
-        assert _card(body, head) == ["0., 0., 0., 0., 0., 1."]
-        assert other_reduced(conv) == ["*ORIENTATION, SYSTEM=SPHERICAL written rectangular"]
+    # an orthotropic solid section gets each element's spherical axes (task 187); a spring uses
+    # the axes too: reduced physics, the card as before
+    body, conv, _ = convert_str(block + COMPOSITE_MAT + SPH_ORIENTATION + solid.replace("STEEL", "CFRP"))
+    assert "*ORIENTATION, NAME=SPH\nSPH_AXES\n" in body and not other_reduced(conv), body
+    body, conv, _ = convert_str(block + ISO_STEEL + SPH_ORIENTATION + solid + "*Element, type=SPRINGA, "
+                                "elset=SP\n19, 101, 108\n*Spring, elset=SP, orientation=SPH\n\n10.\n")
+    assert _card(body, head) == ["0., 0., 0., 0., 0., 1."]
+    assert other_reduced(conv) == ["*ORIENTATION, SYSTEM=SPHERICAL written rectangular"]
     # isotropic shells, membranes and continuum shells (stacked along the orientation, as in
     # Abaqus' LE3 hemisphere) alike, also beside orthotropic shells with their own directions
     cap = "*Node\n" + "".join(ln + "\n" for ln in SPHERE_PATCH_NODES.splitlines()[:6]) + \
@@ -23123,8 +23125,11 @@ def test_isotropic_sections_lose_nothing_by_a_dropped_cylindrical_rotation():
             body, conv, _ = convert_str(HEX + mat + cyl + sec)
             assert not conv.reduced_physics and "1, 30." not in body
             assert ("*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL" in body.splitlines()) == (mat == DEFORMATION_STEEL)
+        # an orthotropic section: the plain card's turned axes go element by element (task 187),
+        # a distribution's rotation is still dropped
         _, conv, _ = convert_str(HEX + COMPOSITE_MAT.replace("CFRP", "STEEL") + cyl + sec)
-        assert conv.reduced_physics == ["*ORIENTATION additional rotation on a non-rectangular system dropped"]
+        assert conv.reduced_physics == ([] if cyl == plain else
+                                        ["*ORIENTATION additional rotation on a non-rectangular system dropped"])
     assert "no direction dependence lose nothing" in convert_str(HEX + ISO_STEEL + plain + sec)[2].text()
 
 
@@ -29316,3 +29321,223 @@ if __name__ == "__main__":
     if failed:
         print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
+
+
+T187_CUBE = """*NODE, NSET=NALL
+1, 1., 0., 0.
+2, 2., 0., 0.
+3, 2., 1., 0.
+4, 1., 1., 0.
+5, 1., 0., 1.
+6, 2., 0., 1.
+7, 2., 1., 1.
+8, 1., 1., 1.
+11, 2., 2., 0.
+12, 1., 2., 0.
+15, 2., 2., 1.
+16, 1., 2., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 4, 3, 11, 12, 8, 7, 15, 16
+*NSET, NSET=BOT
+1, 2, 3, 4, 11, 12
+*NSET, NSET=TOP
+5, 6, 7, 8, 15, 16
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def _t187_card(body, head):
+    """The data lines of the card whose keyword line is ``head``."""
+    rest = body.split(head + "\n", 1)[1]
+    return [ln for ln in rest.split("\n*", 1)[0].split("\n") if ln and not ln.startswith("**")]
+
+
+def _t187_axes(line):
+    """A distribution line's label and its a, b."""
+    f = [x.strip() for x in line.split(",")]
+    return f[0], tuple(float(x) for x in f[1:4]), tuple(float(x) for x in f[4:7])
+
+
+def _t187_unit(v):
+    n = sum(x * x for x in v) ** 0.5
+    return tuple(x / n for x in v)
+
+
+def _t187_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _t187_close(u, v, tol=1e-9):
+    return all(abs(x - y) < tol for x, y in zip(u, v))
+
+
+def test_z_rectangular_orientation_as_rectangular_points():
+    """B5: ccx reads every system but CYLINDRICAL as rectangular, a on local x; Abaqus' Z
+    RECTANGULAR has a on local z and b in the local x-z plane.  The card passed with no word
+    (zrect.inp: 5.65e-4 where the rectangular twin gives 1.41e-3); it is written as the
+    rectangular points of the same axes, with COORDINATES, NODES, an origin and the rotation
+    line (validate_with_ccx.py z_rectangular_orientation)."""
+    # z' along global x, b along y: x' = y, y' = z' x x' = z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR\n1., 0., 0., 0., 1., 0.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    head = "*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR"
+    a = [float(x) for x in _t187_card(body, head)[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+    assert "Z RECTANGULAR" not in body and "O1" in conv._orient_axes
+    assert "SYSTEM=Z RECTANGULAR (a on local z" in rep.text()
+    # an origin c (measured from), b with a z part (dropped), the rotation line kept
+    ori = ("*ORIENTATION, NAME=O1, SYSTEM=z rectangular\n6., 5., 5., 6., 7., 5., 5., 5., 5.\n"
+           "3, 30.\n")
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    lines = _t187_card(body, head)
+    a = [float(x) for x in lines[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+    assert lines[1].replace(" ", "") in ("3,30.", "3,30"), lines
+    # DEFINITION=NODES: the nodes' coordinates (a = node 2 - node 1 on z', b = node 4 - node 1)
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=NODES\n2, 4, 1\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    a = [float(x) for x in _t187_card(body, head)[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+
+
+def test_user_orientation_commented_out_with_a_flag():
+    """SYSTEM=USER (an ORIENT subroutine) went out without data and ccx stopped ('nonexistent
+    orientation') without a converter message: the card is commented out, the sections that
+    name it lose the name, and a direction-dependent material gets a reduced-physics flag."""
+    body, conv, rep = convert_str(T187_CUBE.format(ori="*ORIENTATION, NAME=O1, SYSTEM=USER\n"))
+    assert "\n** *ORIENTATION, NAME=O1, SYSTEM=USER\n" in body, body
+    assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M\n" in body
+    assert "ORIENT subroutine, which ccx cannot call" in rep.text()
+    assert "*ORIENTATION O1 left out (its sections in global axes)" in conv.reduced_physics
+    iso = T187_CUBE.format(ori="*ORIENTATION, NAME=O1, SYSTEM=USER\n").replace(
+        "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,\n2000.\n",
+        "*ELASTIC\n1000., 0.3\n")
+    body, conv, rep = convert_str(iso)
+    assert "\n** *ORIENTATION, NAME=O1, SYSTEM=USER\n" in body and not conv.reduced_physics
+
+
+def test_spherical_and_turned_cylindrical_orientations_get_per_element_axes():
+    """C13: a spherical system was renamed RECTANGULAR with the same points (a = its centre, the
+    origin: ccx 2.23 and 2.24 exit 255); a cylindrical one lost its additional rotation.  The
+    solid sections that name them get a *DISTRIBUTION of each element's axes at its centre
+    (validate_with_ccx.py spherical_orientation_solid)."""
+    centres = {1: (1.5, 0.5, 0.5), 2: (1.5, 1.5, 0.5)}
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "SPHERICAL" not in body and "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    assert len(lines) == 2, lines
+    for ln in lines:
+        e, a, b = _t187_axes(ln)
+        r = _t187_unit(centres[int(e)])                       # 1 radial
+        t = _t187_unit(_t187_cross((0., 0., 1.), r))           # 2 circumferential
+        assert _t187_close(a, r, 1e-9) and _t187_close(b, t, 1e-9), (ln, r, t)
+    assert not conv.reduced_physics and "a spherical system -> a *DISTRIBUTION" in rep.text()
+    # cylindrical, turned 30 degrees about 1 (radial): 2 = cos 30 t + sin 30 z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n1, 30.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    c, s = 3 ** 0.5 / 2, 0.5
+    for ln in lines:
+        e, a, b = _t187_axes(ln)
+        p = centres[int(e)]
+        r = _t187_unit((p[0], p[1], 0.))
+        t = _t187_unit(_t187_cross((0., 0., 1.), r))
+        assert _t187_close(a, r) and _t187_close(b, (c * t[0], c * t[1], s)), (ln, r, t)
+    assert not conv.reduced_physics
+    assert "additional rotation on a non-rectangular system dropped" not in rep.text()
+
+
+def test_angle_distribution_and_local_directions():
+    """An additional rotation's angle given by a *DISTRIBUTION ('3, ANG') was written as it is
+    (ccx: 'expected angle of rotation'); the solid sections that name it get each element's
+    turned axes, and the angle distribution and its table no card.  Where that cannot be
+    done the rotation is left out, warned and flagged.  LOCAL DIRECTIONS=n reached ccx with
+    its direction lines dropped silently."""
+    dist = ("*DISTRIBUTION, NAME=ANG, LOCATION=ELEMENT, TABLE=TAB\n, 0.\n2, 30.\n"
+            "*DISTRIBUTION TABLE, NAME=TAB\nANGLE\n")
+    ori = dist + "*ORIENTATION, NAME=O1\n0., 1., 0., -1., 0., 0.\n3, ANG\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "ANG\n" not in body.split("*ORIENTATION, NAME=O1\n")[1].split("\n*")[0]
+    assert "NAME=ANG" not in body and "*DISTRIBUTION TABLE" not in body, body
+    got = {int(e): (a, b) for e, a, b in map(_t187_axes, _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES"))}
+    assert _t187_close(got[1][0], (0., 1., 0.)) and _t187_close(got[1][1], (-1., 0., 0.)), got
+    c, s = 3 ** 0.5 / 2, 0.5
+    assert _t187_close(got[2][0], (-s, c, 0.)) and _t187_close(got[2][1], (-c, -s, 0.)), got
+    assert not conv.reduced_physics
+    # a shell section names it: the rotation is left out, warned and flagged
+    shell = T187_CUBE.format(ori=ori).replace(
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n",
+        "*NODE\n21, 0., 0., 5.\n22, 1., 0., 5.\n23, 1., 1., 5.\n24, 0., 1., 5.\n"
+        "*ELEMENT, TYPE=S4, ELSET=SH\n9, 21, 22, 23, 24\n*SHELL SECTION, ELSET=SH, MATERIAL=M, "
+        "ORIENTATION=O1\n0.1\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n").replace(
+        "*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n21, 1, 6\n22, 1, 6\n")
+    body, conv, rep = convert_str(shell)
+    assert "ANG" not in body.split("*ORIENTATION, NAME=O1\n")[1].split("\n*")[0], body
+    assert "its additional rotation's angle is the *DISTRIBUTION ANG" in rep.text()
+    assert conv.reduced_physics
+    # LOCAL DIRECTIONS: the parameter and its lines dropped, with a note
+    ori = ("*ORIENTATION, NAME=O1, LOCAL DIRECTIONS=2\n0., 1., 0., -1., 0., 0.\n3, 0.\n"
+           "1., 0., 0.\n0., 1., 0.\n")
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "LOCAL DIRECTIONS" not in body and "*ORIENTATION, NAME=O1\n0., 1., 0., -1., 0., 0.\n" in body, body
+    assert "LOCAL DIRECTIONS: its local direction lines dropped" in rep.text()
+
+
+def test_orientation_system_and_definition_have_one_reader():
+    """R06 #13: SYSTEM= was read in eight places, each its own way (no strip, startswith, a
+    dead abbreviation list), none knowing Z RECTANGULAR or USER; DEFINITION= likewise; and the
+    distribution label rule (blank / element / element set) three times.  One reader each."""
+    def ori(**p):
+        return A.Block("ORIENTATION", A.OrderedDict((k.replace("_", " "), v) for k, v in p.items()), [])
+    cases = {None: "RECTANGULAR", " rectangular ": "RECTANGULAR", "R": "RECTANGULAR",
+             "Z RECTANGULAR": "Z RECTANGULAR", "z  Rect": "Z RECTANGULAR", "cylindrical": "CYLINDRICAL",
+             "C": "CYLINDRICAL", "Spherical": "SPHERICAL", "USER": "USER"}
+    for v, want in cases.items():
+        assert A.orientation_system(ori(SYSTEM=v) if v else ori()) == want, (v, want)
+    for v, want in {None: "COORDINATES", "coordinates": "COORDINATES", " Nodes": "NODES",
+                    "OFFSET TO NODES": "OFFSET TO NODES", "offset  to nodes": "OFFSET TO NODES"}.items():
+        assert A.orientation_definition(ori(DEFINITION=v) if v else ori()) == want, (v, want)
+    _, conv, _ = convert_str(T187_CUBE.format(ori="*ORIENTATION, NAME=O1\n1., 0., 0., 0., 1., 0.\n"))
+    assert conv._dist_targets("") is None and conv._dist_targets("2") == [2]
+    assert conv._dist_targets("EALL") == [1, 2] and conv._dist_targets("NOSUCH") == []
+
+
+def test_orientation_notes_and_malformed_transforms():
+    """R06 #15: 'additional-rotation line kept (needs ccx >= ~2.15)' was printed for every CAE
+    deck ('3, 0.'); nothing for a zero angle now, and no version hint.  R06 #18: malformed
+    *TRANSFORM cards (no data line, an undefined NSET, TYPE=X, no NSET) reached ccx (which
+    stops on all but the TYPE) without a message: warned and commented out."""
+    ori = "*ORIENTATION, NAME=O1\n1., 0., 0., 0., 1., 0.\n3, 0.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "additional" not in rep.text().lower() and "2.15" not in rep.text(), rep.text()
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori.replace("3, 0.", "3, 30.")))
+    assert "*ORIENTATION additional rotation kept" in rep.text() and "2.15" not in rep.text()
+    tr = ("*NSET, NSET=MON\n7\n*TRANSFORM, NSET=TOP, TYPE=S\n0., 0., 0., 0., 0., 1.\n"
+          "*TRANSFORM, NSET=MON\n*TRANSFORM, NSET=NOSUCH, TYPE=C\n0., 0., 0., 0., 0., 1.\n"
+          "*TRANSFORM, NSET=BOT, TYPE=X\n1., 0., 0., 0., 1.\n*TRANSFORM, TYPE=C\n0., 0., 0., 0., 0., 1.\n")
+    deck = T187_CUBE.format(ori="").replace(", ORIENTATION=O1", "").replace("*STEP\n", tr + "*STEP\n")
+    body, conv, rep = convert_str(deck)
+    text = rep.text()
+    for why in ("it has no data line (points a and b)", "its node set NOSUCH is not defined or empty",
+                "TYPE=X is not an Abaqus transformation", "it names no node set (NSET=)"):
+        assert f"*TRANSFORM: {why}" in text, (why, text)
+    for card in ("*TRANSFORM, NSET=MON\n", "*TRANSFORM, NSET=NOSUCH, TYPE=C\n",
+                 "*TRANSFORM, NSET=BOT, TYPE=X\n", "*TRANSFORM, TYPE=C\n"):
+        assert "\n** " + card in body and "\n" + card not in body, (card, body)
+    live = [ln for ln in body.split("\n") if ln.startswith("*TRANSFORM")]
+    assert live and all("NSET=ABQ2CCX_TR" in ln or "NSET=TOP" in ln for ln in live), live
+    assert "several *TRANSFORM" not in text
