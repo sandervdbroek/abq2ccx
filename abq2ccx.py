@@ -2465,15 +2465,20 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
 
 
 # the cards whose data lines are read by position, so that a blank line among them is a line
-# of empty fields ("enter a blank line", Abaqus 2017 Keywords *BEAM SECTION's n1 line and
-# *SPRING's DOF line; a *CONTROLS or *INSTANCE line left to its defaults)
-BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE"})
+# of empty fields ("enter a blank line", Abaqus 2017 Keywords *BEAM SECTION's n1 line,
+# *SPRING's DOF line and *SURFACE INTERACTION's first line; *CONNECTOR SECTION's second line
+# "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; an
+# *ORIENTATION's blank first line, which gives no axes: handle_orientation)
+BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE",
+                              "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION"})
 
 
 def _blanks_kept(card: Block, n: int) -> int:
     """How many of the ``n`` blank lines before a further data line of ``card`` it keeps."""
-    if card.keyword in ("SPRING", "DASHPOT"):   # the first line, the DOF's: tables follow
-        return min(n, 1) if not card.data else 0
+    if card.keyword in ("SPRING", "DASHPOT", "ORIENTATION", "SURFACE INTERACTION"):
+        return min(n, 1) if not card.data else 0        # the first line: others follow it
+    if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
+        return min(n, 1) if len(card.data) == 1 else 0
     if card.keyword == "BEAM SECTION":          # (the first line is the section's dimensions)
         return n if card.data else 0
     return n
@@ -12782,9 +12787,10 @@ class _Mesh:
         if any(x.strip() for x in b.data):
             plane = {t for e, t in self._section_thick.items() if e in self.geom.elements and
                      self.geom.elements[e][0].upper().startswith(("CPS", "CPE"))}
+            first = [x for x in b.data[0].split(",") if x.strip()]
             try:
-                given = pf([x for x in b.data[0].split(",") if x.strip()][0])
-            except (ValueError, IndexError):
+                given = pf(first[0]) if first else 1.0          # (blank: the default, 1.0)
+            except ValueError:
                 given = None
             if plane and (given is None or any(abs(t - given) > 1e-12 * max(abs(t), 1.0)
                                                for t in plane)):
@@ -26024,6 +26030,12 @@ class _Axes:
         if self._orientation_distribution(b) is not None:
             return self._distribution_orientation(b)
         name = b.uparam("NAME")
+        if b.data and not any(x.strip() for x in b.data[0].split(",")):
+            card = f"*ORIENTATION {b.param('NAME') or ''}"
+            self.report.warn(f"{card}: its first data line is blank, so it gives no points a and b; "
+                             f"read as zero they define no system, and Abaqus stops on such a card. "
+                             f"Give the points, or take the blank line out.", once=True, at=b)
+            return self._orientation_out(b, f"{card} without points on its first data line: left out.")
         # composite solid layers that name it keep it (the ply solids: _plan_ply_split), so it
         # is read even where the sections count as having axes of their own (_lossless_ori)
         lossless = name in self._lossless_ori and name not in self._ply_named
@@ -36914,8 +36926,8 @@ class _Constraints:
 
     def _warn_no_free_dof(self, blocks: List[Block]) -> None:
         """Warn of a model whose every node is in a *RIGID BODY (or is its reference or
-        rotation node) with every reference DOF held in the model data: ccx has no degree of
-        freedom then ('no degrees of freedom in the model') and prints zero reaction forces
+        rotation node) with every reference DOF held in the model data or the first step: ccx
+        has no degree of freedom then ('no degrees of freedom in the model') and prints zero reaction forces
         (probed on 2.23 and 2.24), where Abaqus prints the body's."""
         bodies = [b for b in blocks if b.keyword == "RIGID BODY" and not b.param("ANALYTICAL SURFACE")]
         if not bodies:
@@ -36924,7 +36936,9 @@ class _Constraints:
         if step is None or any(b.keyword == "BOUNDARY" and b.uparam("OP") == "NEW"
                                for b in blocks[step:]):
             return                              # (nothing to solve; a step may release them)
-        held = self._bc_dofs_by_node(blocks[:step])
+        end = next((i for i in range(step, len(blocks)) if blocks[i].keyword == "END STEP"),
+                   len(blocks))
+        held = self._bc_dofs_by_node(blocks[:end])
         covered: set = set()
         for b in bodies:
             ref = self._ref_node(b)
@@ -36938,8 +36952,9 @@ class _Constraints:
             covered.update(n for n in (ref, rot_node) if n is not None)
         if all(n in covered for _t, conn in self.geom.elements.values() for n in conn):
             self.report.warn("*RIGID BODY: every node of the model is in a body whose reference node "
-                             "the model data hold in all its DOFs, so ccx has no free DOF and prints "
-                             "zero reaction forces; Abaqus prints the bodies'.", once=True)
+                             "is held in all its DOFs (in the model data or the first step), so ccx "
+                             "has no free DOF and prints zero reaction forces; Abaqus prints the "
+                             "bodies'.", once=True)
 
     def _warn_coupled_clashes(self) -> None:
         """The *BOUNDARY on rigid-constraint member DOFs that the reference node's BCs do not
@@ -51903,7 +51918,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 return text
             fields = []
             for f in text.split(","):
-                new = "".join(map(_capital, f))
+                new = f if f.isascii() else "".join(c.upper() if c < "\x80" else _capital(c)
+                                                    for c in f)
                 name = new.strip()
                 if len(name.encode("utf-8")) > 80:
                     if name not in short:
@@ -51927,9 +51943,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             out.append(mkblock(b.keyword, params, list(data)).placed(b))
         if changed:
             shown = ", ".join(f"{a} -> {c}" for a, c in list(changed.items())[:4])
-            self.report.note(f"Names with letters outside ASCII written with them in capitals "
-                             f"({shown}{' ...' if len(changed) > 4 else ''}): ccx folds only ASCII "
-                             f"case, Abaqus every letter's.", once=True)
+            self.report.note(f"Names with letters outside ASCII written in capitals ({shown}"
+                             f"{' ...' if len(changed) > 4 else ''}): ccx folds only ASCII case, "
+                             f"Abaqus every letter's.", once=True)
         return out
 
     def _comma_free_names(self, blocks: List[Block]) -> List[Block]:
@@ -53669,6 +53685,36 @@ def _turn_instance_dofs(blocks: Sequence[Block], geo, axes: Tuple[Vec, Vec, Vec]
     return out, any(nb.param("ORIENTATION") == AXES_ORIENTATION for nb in out.values())
 
 
+def _positioning_lines(inst: dict, lines: List[List[str]], report: Report
+                       ) -> Tuple[Optional[List[str]], Optional[List[str]]]:
+    """An *INSTANCE's translation line and rotation line (None: none), from its data lines'
+    fields: the first line and the second (Abaqus 2017 Keywords *INSTANCE; a blank first line
+    a zero translation).  Where a blank or further line moved them, they are read by their
+    shape, 3 values or fewer the translation and 4 to 7 the rotation (a missing angle 0),
+    noted; what that does not place is warned."""
+    given = [(i, r) for i, r in enumerate(lines) if any(r)]
+    if all(i == 0 and len(r) <= 3 or i == 1 and 3 < len(r) <= 7 for i, r in given):
+        at = dict(given)
+        return at.get(0), at.get(1)
+    moves = [r for _, r in given if len(r) <= 3]
+    turns = [r for _, r in given if len(r) > 3]
+    t, q = (moves or [None])[0], (turns or [None])[0]
+    if len(moves) <= 1 and len(turns) <= 1 and (q is None or len(q) <= 7):
+        report.note(f"*INSTANCE {inst['name']}: its data lines are read by their shape (up to 3 "
+                    f"values the translation, up to 7 the rotation), not their place: Abaqus takes "
+                    f"the translation line first, then the rotation line, which a blank or further "
+                    f"line moved.", once=True, at=inst.get("card"))
+    else:
+        used = [f"the {what} {', '.join(r)}" for what, r in (("translation", t), ("rotation", q))
+                if r is not None]
+        report.warn(f"*INSTANCE {inst['name']}: its data lines are not one translation line (up to "
+                    f"3 values) and one rotation line (7); only {' and '.join(used) or 'none of them'} "
+                    f"read, the rest left out — check the instance's placing.", once=True,
+                    at=inst.get("card"))
+        report.reduce(f"*INSTANCE {inst['name']} positioning lines left out")
+    return t, q
+
+
 def _instance_transform(inst: dict, report: Report) -> Tuple[Vec, Optional[Tuple[Vec, Vec, float]]]:
     """Parse an *INSTANCE positioning block: a translation line and an optional rotation
     line (point a, point b, angle).  Returns (translation, rotation-or-None).  The fields
@@ -53679,21 +53725,19 @@ def _instance_transform(inst: dict, report: Report) -> Tuple[Vec, Optional[Tuple
 
     T: Vec = (0.0, 0.0, 0.0)
     rot = None
-    dl = inst["data"]                       # (by position: a blank translation line kept)
     try:
-        if dl:
-            T = tuple(finite_at(fields(dl[0]), 3))
-        if len(dl) > 1:
-            rec = fields(dl[1])
-            if len(rec) >= 7:
-                v = finite_at(rec, 7)
-                rot = ((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6])
-                if rot[0] == rot[1] and math.fmod(rot[2], 360.0):
-                    report.warn(f"*INSTANCE {inst['name']}: its rotation axis has no length (the two "
-                                f"points coincide), so the rotation is left out — check the instance's "
-                                f"placing.", once=True, at=inst.get("card"))
-                    report.reduce(f"*INSTANCE {inst['name']} rotation about a zero-length axis left out")
-                    rot = None
+        t, q = _positioning_lines(inst, [fields(ln) for ln in inst["data"]], report)
+        if t is not None:
+            T = tuple(finite_at(t, 3))
+        if q is not None:
+            v = finite_at(q, 7)
+            rot = ((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6])
+            if rot[0] == rot[1] and math.fmod(rot[2], 360.0):
+                report.warn(f"*INSTANCE {inst['name']}: its rotation axis has no length (the two "
+                            f"points coincide), so the rotation is left out — check the instance's "
+                            f"placing.", once=True, at=inst.get("card"))
+                report.reduce(f"*INSTANCE {inst['name']} rotation about a zero-length axis left out")
+                rot = None
     except ValueError:
         report.warn(f"*INSTANCE {inst['name']}: could not fully parse the transform "
                     f"line(s); any unparsed translation/rotation is dropped — verify "

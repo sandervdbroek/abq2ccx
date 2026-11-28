@@ -30917,7 +30917,8 @@ def test_byte_order_marks_and_latin_1_decks_are_read():
     folded = "".join(c.upper() if c.isascii() else c for c in bodies[0])
     for name in ("TRÄGER", "TRÖGER"):
         assert f"*ELSET, ELSET={name}\n" in folded and f"*SOLID SECTION, ELSET={name}, " in folded, bodies[0]
-    assert "Names with letters outside ASCII written with them in capitals" in convert_str(deck)[2].text()
+    note = " ".join(convert_str(deck)[2].text().split())
+    assert "Names with letters outside ASCII written in capitals (Träger -> TRÄGER" in note, note
     long = "ß" * 45                                  # 45 characters, 90 bytes in UTF-8
     body = convert_str(deck.replace("Träger", long).replace("TRÄGER", long))[0]
     assert body.count("ABQ2CCX_NAME1") >= 2 and "ẞ" not in body
@@ -30959,6 +30960,68 @@ def test_a_wholly_held_rigid_model_is_warned_for_its_reactions():
     assert warned not in " ".join(convert_str(deck.format(last=3))[2].text().split())
     mesh_only = deck.format(last=6).split("*Step")[0]               # nothing to solve
     assert warned not in " ".join(convert_str(mesh_only)[2].text().split())
+    # held in the first step: ccx has no free DOF there either; held later: it has in step 1
+    in_step = deck.format(last=6).replace("*Boundary\n1, 1, 6\n*Step\n*Static\n",
+                                          "*Step\n*Static\n*Boundary\n1, 1, 6\n")
+    assert warned in " ".join(convert_str(in_step)[2].text().split())
+    later = in_step.replace("*Boundary\n1, 1, 6\n", "") + "*Step\n*Static\n*Boundary\n1, 1, 6\n*End Step\n"
+    assert warned not in " ".join(convert_str(later)[2].text().split())
+
+
+def test_instance_positioning_lines_are_read_by_place_else_by_shape():
+    # a blank line moved the lines after it: a rotation line after a translation, a comment and
+    # a blank line, and a translation after a blank first line, were dropped without a word
+    def placed(lines):
+        body, conv, rep = convert_str(_instanced(HEX, translation=lines[0], rotation=lines[1],
+                                                 tail=HEX_SEC))
+        return conv.geom.nodes[2], " ".join(rep.text().split()), conv.reduced_physics
+    turn, move = "0., 0., 0., 0., 0., 1., 90.", "0., 0., 5."
+    both, _, _ = placed((move, turn))
+    assert _close(both, (0.0, 1.0, 5.0))
+    for lines in ((move, "** c\n\n" + turn), (move, "\n\n" + turn)):
+        node, text, reduced = placed(lines)
+        assert node == both and "read by their shape" in text and not reduced, (lines, text)
+    node, text, reduced = placed(("", turn))                    # a blank translation: zero
+    assert _close(node, (0.0, 1.0, 0.0)) and "by their shape" not in text and not reduced, text
+    node, text, _ = placed(("", move))
+    assert _close(node, (1.0, 0.0, 5.0)) and "read by their shape" in text, text
+    node, text, _ = placed((turn, ""))                          # a rotation line alone
+    assert _close(node, (0.0, 1.0, 0.0)) and "read by their shape" in text, text
+    for lines in ((move, "1., 0., 0."), (move, turn + "\n" + turn), (move, turn + ", 7.")):
+        node, text, reduced = placed(lines)
+        assert "not one translation line" in text and reduced, (lines, text)
+
+
+def test_blank_data_lines_of_orientation_surface_interaction_and_connector_section():
+    # *ORIENTATION: the line after a blank first one was read as its points, without a word
+    deck = HEX + "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, material=M\n"
+    body, conv, rep = convert_str(deck + "*Orientation, name=ORI\n\n3, 30.\n")
+    text = " ".join(rep.text().split())
+    assert "[WARNING]" in text and "*ORIENTATION ORI: its first data line is blank" in text, text
+    assert "\n*ORIENTATION," not in body, text
+    # *SURFACE INTERACTION: a blank first line is the default thickness, not the next line's value
+    plane = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n"
+             "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=E, material=M\n"
+             "*Surface Interaction, name=I, properties=1\n\n200.\n")
+    text = " ".join(convert_str(plane)[2].text().split())
+    assert "differs from the plane-element section thickness" not in text, text
+    # *CONNECTOR SECTION: the blank orientation line before a third line
+    join = (HEX + HEX_SEC + "*Node\n200, 2., 0.5, 0.5\n*Element, type=CONN3D2, elset=CE\n900, 6, 200\n"
+            "*Connector Section, elset=CE\n{}*Step\n*Static\n*End Step\n")
+    want = convert_str(join.format("HINGE,\n"))[0]
+    body, conv, rep = convert_str(join.format("HINGE,\n\n1.0\n"))       # (read as orientation "1.0")
+    assert body == want and "the connector is missing" not in rep.text(), rep.text()
+    path_blocks = []
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(join.format("\nHINGE,\n\n1.0\n"))
+        path_blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    [section] = [b for b in path_blocks if b.keyword == "CONNECTOR SECTION"]
+    assert section.data == ["HINGE,", "", "1.0"], section.data
 
 
 def test_assembly_sets_and_instances_read_as_abaqus_names_them():

@@ -262,8 +262,11 @@ entries. The GitHub release notes use the same section.
 ### Details
 
 * **Input reading** (task 191) — `read_blocks` keeps the blank data lines of positional cards
-  (`BLANK_LINE_CARDS`: `*BEAM SECTION`, `*SPRING`, `*DASHPOT`, `*CONTROLS`, `*INSTANCE`) across
-  comment lines; a blank `*CONTROLS` line is written `,` (ccx drops blank lines).
+  (`BLANK_LINE_CARDS`: `*BEAM SECTION`, `*SPRING`, `*DASHPOT`, `*SURFACE INTERACTION`,
+  `*CONNECTOR SECTION`, `*ORIENTATION` (a blank first line warned: no points), `*CONTROLS`,
+  `*INSTANCE`) across comment lines; a blank `*CONTROLS` line is written `,` (ccx drops blank
+  lines). `*INSTANCE` lines that a blank or further line moved are read by their shape (noted),
+  the rest warned (`_positioning_lines`).
   `_read_lines` reads UTF-8 with or without a byte-order mark, UTF-16 (by its mark) and
   Latin-1 lines; `_one_case_names` writes non-ASCII letters in names as capitals (ccx folds
   ASCII only) and renames names over 80 UTF-8 bytes. A short element record goes on only
@@ -274,7 +277,7 @@ entries. The GitHub release notes use the same section.
   INSTANCE=` members naming the instance's sets resolve; an instance's and its assembly sets'
   labels outside the instance are left out (`_own_labels`); midside nodes added to a node
   surface take the mean of their ends' weights; a model whose nodes are all held through rigid
-  bodies is warned (ccx prints zero reactions). Check `input_comment_blank_lines`.
+  bodies (BCs in the model data or the first step) is warned (ccx prints zero reactions). Check `input_comment_blank_lines`.
 * **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
   2.23|2.24` (default 2.23, `CCX_TARGET_DEFAULT`); with `--run` and no `--ccx-version` the
   binary's `-v` decides before the conversion (`ccx_target_for`: an unknown or `Version
