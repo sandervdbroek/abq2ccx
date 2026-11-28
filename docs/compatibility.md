@@ -96,6 +96,7 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 | --- | --- | --- |
 | ccx eliminates the first term of every `*EQUATION` and stops when that DOF also has a `*BOUNDARY` or is eliminated twice ("cascade"); Abaqus resolves such overconstraints itself | reorders terms so a free DOF is eliminated (bipartite matching), drops equations that follow from the others, warns about the rest | ccx manual; probed |
 | A closed loop of equation ties is accepted, but ccx holds the whole loop at zero | drops the closing equation | probed |
+| ccx 2.23 and 2.24 stop (exit 255, no message) on an `*EQUATION` whose first term has a zero coefficient, and on one of zeros alone (before another equation they go on instead, holding its first DOF at 0); a zero on a later term is taken | writes the first without its zero terms; drops an equation of zeros; leaves later zeros | probed (a `C3D8`: a later zero gives the answer of the equation without the term) |
 | A rigid coupling makes its members' coupled DOFs dependent (`*RIGID BODY`, `*MPC BEAM`: every translation; `*KINEMATIC`: the listed DOFs) | takes off member BCs the reference node imposes anyway; moves identical BCs on `*RIGID BODY` nodes to the reference node where that is the same constraint, as Abaqus/Standard does (otherwise only with `--approximate`); warns about the rest | probed; Abaqus "Coupling constraints", "Overconstraint checks" |
 | ccx 2.23 rejects a rigid constraint on a shell, membrane, beam or truss node unless ccx made the node a *knot* (2.22 ran them) | attaches a force-free `B31` (elset `ABQ2CCX_KNOT`) to each such node and ties its rotations to the coupling's; not possible in explicit dynamics ("linear and nonlinear MPC's depend on each other") | probed |
 | ccx 2.23 makes a shell node that a truss shares (and no beam) a knot whose turn about the shell normal it holds only along the truss's second section axis: where that axis is normal to the shell normal, spooles crashes without a message (exit 255); where it runs, the knot's rigid normal is up to 1e-2 off | moves the trusses to a copy tied to the node through a hub of two knot beams, the hub's rotation held | sources `gen3dnor.f`, `solidsections.f`; probed (S4, S4R, S8R, any truss direction and numbering: the trusses as axial springs to 2e-7); `validate_with_ccx.py shell_truss_node` |
@@ -198,8 +199,22 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 
 ## Version notes
 
-* Written for CalculiX 2.22–2.23 and validated on **2.23** (conda-forge's `calculix` 2.23 build 2). There
-  is no 2.24 as of October 2026.
+* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.23; `--run` takes the binary's)
+  and validated on both: 2.23 is conda-forge's `calculix` 2.23 build 2, 2.24 a build of the
+  v2.24 sources (it says "Version DEVELOPMENT"; conda-forge's 2.24 build carries patches and was
+  not tried). Per target: the explicit stable-increment factors (2.24 raised C3D8R's from 0.625
+  to 0.938 and C3D8I's from 0.125 to 0.9, so S4R / B31R increments 1.5 times and S4 / B31 7.2
+  times larger), the hyperelastic D1 that ccx replaces (2.23 |D1| < 1e-10, 2.24 D1 < 1e-30), and
+  `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state variables (2.23 reads the first line
+  of a card only, so one card per integration point, values 7+ lost; 2.24 one card).
+* For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
+  constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
+  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24); a zero `*HYPERELASTIC` D2 / D3 is
+  written as 1e30 (2.24 stops on it; 2.23 put (0.1/mu0)^i there: a Yeoh cube at 20 % confined
+  compression S11 -68.87 against the closed form's -40.71, now on both); `*CLOAD`, `*TEMPERATURE`
+  and node-based `*INITIAL CONDITIONS` lines on nodes the deck lacks are left out (2.23 skipped
+  them, 2.24 stops); an `*EXPANSION` TYPE other than ISO / ORTHO / ANISO is commented out (2.24
+  stops, 2.23 read it as ISO).
 * ccx 2.23 segfaults where a card it rejects (step data outside a `*STEP`, a section naming
   an undefined material) is the deck's last card and has a data line (CalculiX PR #190), and
   builds without the fix of PR #200 crash on DOFs 4–6 of plane-element nodes; the converter

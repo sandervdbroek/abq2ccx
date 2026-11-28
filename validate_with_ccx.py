@@ -121,8 +121,8 @@ A ratio over a scale from ccx's output (ccx_ratio) fails its check when that sca
 globs, comma-separated) and the checks whose results they read, in their usual order.
 
 Exits 0 if every available check passes (or ccx is not installed — then it skips with
-a clear message), 1 if a check fails.  Requires CalculiX 2.23:
-``conda install -c conda-forge calculix=2.23``.
+a clear message), 1 if a check fails.  Requires CalculiX 2.23 or 2.24:
+``conda install -c conda-forge calculix``.
 """
 
 import argparse
@@ -149,13 +149,14 @@ def find_ccx():
     return A.find_ccx()
 
 
-def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None):
-    """Convert ``path`` to ``out_inp``; returns the report and the converter (``setup``: called
-    with the converter before it converts)."""
+def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx_version=None):
+    """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: the converter's default);
+    returns the report and the converter (``setup``: called with the converter before it
+    converts)."""
     rep = A.Report()
     blocks = A.read_blocks(path, rep)
     conv = A.Converter(rep, type("O", (), {"solid_dof": False, "approximate": approximate,
-                                           "abaqus_umat": abaqus_umat})())
+                                           "abaqus_umat": abaqus_umat, "ccx_version": ccx_version})())
     if setup is not None:
         setup(conv)
     body = conv.convert(blocks)                     # convert first: the header lists warnings
@@ -191,9 +192,38 @@ def ccx_job(ccx, env, d, timeout=CCX_TIMEOUT, fsize=None):
     """ccx run on ``d``/job.inp by abq2ccx.run_ccx_job (an abq2ccx.CcxRun): its output streamed
     to ``d``/job.ccx.log and kept in memory only in part, ccx stopped after ``timeout`` seconds
     or 100 MB of output (it can print without end); ``fsize``: the bytes each file ccx writes
-    may reach (POSIX)."""
-    return A.run_ccx_job([ccx, "job"], d, {**os.environ, **env}, os.path.join(d, "job.ccx.log"),
-                         timeout, stop_at_limit=True, fsize=fsize)
+    may reach (POSIX).  ``env`` is added to this process's environment; ccx gets one thread,
+    whatever the shell sets, unless ``env`` sets OMP_NUM_THREADS (with 4, buckling factors
+    two checks compare differed by 1.5e-7)."""
+    return A.run_ccx_job([ccx, "job"], d, {**os.environ, "OMP_NUM_THREADS": "1", **env},
+                         os.path.join(d, "job.ccx.log"), timeout, stop_at_limit=True, fsize=fsize)
+
+
+def numbered_ccx_version(ccx, env):
+    """The version number ``ccx`` prints ("2.23"; abq2ccx.ccx_version, asked once), or None
+    where it prints none, as a build of CalculiX's git sources ("Version DEVELOPMENT")."""
+    found = A.ccx_version(ccx, {**os.environ, **env})
+    return found if found and re.fullmatch(r"\d+\.\d+", found) else None
+
+
+def ccx_since(ccx, env, version):
+    """Whether ``ccx`` is ``version`` ("2.24") or newer, one that prints no version number
+    counting as the newest: for the checks that expect other results of an older ccx."""
+    found = numbered_ccx_version(ccx, env)
+    return found is None or tuple(map(int, found.split("."))) >= tuple(map(int, version.split(".")))
+
+
+def ccx_header(ccx, env):
+    """The lines that say which ccx a run uses: its path and version, and a warning when the
+    version is not one of abq2ccx.CCX_VERSIONS."""
+    version = numbered_ccx_version(ccx, env)
+    lines = [f"Using ccx: {ccx} (ccx {version or 'version unknown'})"]
+    if version not in A.CCX_VERSIONS:
+        what = (f"ccx {version} is not" if version else
+                "ccx -v gives no version number, so this may not be")
+        lines.append(f"WARNING: {what} one of the versions abq2ccx targets "
+                     f"({', '.join(A.CCX_VERSIONS)}).")
+    return lines
 
 
 def run_ccx(ccx, env, inp_path, timeout=CCX_TIMEOUT):
@@ -220,19 +250,23 @@ def run_ccx(ccx, env, inp_path, timeout=CCX_TIMEOUT):
         return d, "failed", f"ccx run failed in validate_with_ccx: {type(exc).__name__}: {exc}"
 
 
-def ccx_fault(status, out, windows=os.name == "nt"):
+def ccx_fault(status, out, windows=os.name == "nt", from_224=False):
     """Why a ccx run (run_ccx's ``status`` and ``out``) that did not solve is no fault of its
-    deck, or None: ccx could not start (run_ccx's "failed to launch ccx": the system's), or,
-    on Windows, ccx 2.23's random crash at the start of a *DYNAMIC step after a *STATIC one
-    (tempload; CI runs 39494002953, 39678123103, 39744773600: no *ERROR, no "Job finished",
-    the step's start its last lines; 1 run in 12 on the macOS build, never 5 in a row).  Any
-    other crash, which a converter regression can cause, is the deck's (code check G4-5)."""
+    deck, or None: ccx could not start (run_ccx's "failed to launch ccx": the system's), or it
+    crashed at the start of a *DYNAMIC step after a *STATIC one (no *ERROR, no "Job finished",
+    the step's start its last lines) where ccx is known to: ccx 2.23 on Windows, at random
+    (tempload; CI runs 39494002953, 39678123103, 39744773600; 1 run in 12 on the macOS build,
+    never 5 in a row), and from 2.24 on (``from_224``: ccx_since) on every system: conda-forge's
+    2.24 crashed there at 5 of 5 tries, deck and twin, on Linux and Windows (CI run
+    46174613222, transform_knot_dynamic).  Any other crash, which a converter regression can
+    cause, is the deck's (code check G4-5)."""
     if status != "failed" or "*ERROR" in out or "Job finished" in out:
         return None
     if out.startswith("failed to launch ccx: "):
         return "ccx could not start"
     last = [ln.strip() for ln in out.splitlines() if ln.strip()][-2:]
-    if windows and last == ["Dynamic analysis was selected", "Newton-Raphson iterative procedure is active"]:
+    if (windows or from_224) and last == ["Dynamic analysis was selected",
+                                          "Newton-Raphson iterative procedure is active"]:
         return "ccx crashed at the *DYNAMIC step's start"
     return None
 
@@ -323,6 +357,15 @@ def dat_eigen_table(dat_path, title):
     under "B U C K L I N G   F A C T O R   O U T P U T"."""
     rows = (dat_tables(dat_path, title) or [[]])[0]
     return [r[3] if len(r) == 5 else r[1] for r in rows if len(r) in (2, 5)]
+
+
+def eigen_apart(a, b):
+    """The largest relative difference of two runs' eigenvalues or buckling factors, each
+    against its own (inf for lists of other lengths).  Two decks' are compared to 1e-6: ARPACK
+    gives no more (OMP_NUM_THREADS=4 moved a buckling factor by 1.5e-7)."""
+    if len(a) != len(b) or not a:
+        return math.inf
+    return max(abs(ccx_ratio(x, y) - 1) for x, y in zip(a, b))
 
 
 def dat_displacement(dat_path, node):
@@ -12118,7 +12161,7 @@ def check_s8r_corner_transform_bcs(ccx, env, tmp, shared):
                     break
                 shutil.rmtree(d, ignore_errors=True)
             u.append(dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {})
-            excused.append(ccx_fault(status, out))
+            excused.append(ccx_fault(status, out, from_224=ccx_since(ccx, env, "2.24")))
             if status != "solved":                  # say how ccx ended (the last lines it printed)
                 tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
                 why.append(f"{('the deck', 'its twin')[i]} {status}: {' | '.join(tail)}")
@@ -13616,13 +13659,14 @@ def check_truss_spc_index(ccx, env, tmp, shared):
             continue
         if case == "buckle":
             big = abs(ref[0])
-            err = ccx_ratio(max(abs(x - y) for x, y in zip(got, ref)), big) if len(got) == len(ref) else math.inf
+            err = eigen_apart(got, ref)
             shown = f"buckling factors {', '.join(f'{x:.7g}' for x in got)}"
         else:
             big = max(abs(x) for n in at for x in ref[n])
             err = ccx_ratio(max(abs(x - y) for n in at for x, y in zip(got[n], ref[n])), big)
             shown = "; ".join(f"node {n} u {', '.join(f'{x:.7g}' for x in got[n])}" for n in at)
-        ok = err < 1e-9 and big > 0.1 and free == []
+        # (two decks' ARPACK buckling factors, which *BUCKLE converges to 1 % only)
+        ok = err < (1e-6 if case == "buckle" else 1e-9) and big > 0.1 and free == []
         before = ""
         if case == "static":
             raw, rstatus, rfree = tbi_run(tag + "_raw", truss_bc_index_deck(case), strip=True)
@@ -15443,8 +15487,8 @@ def check_review1(ccx, env, tmp, shared):
             stretch = [r[3] * 210000.0 / 100.0 for r in tables[0][1]]
             ssd = max((abs(x) for t, rows in tables if t >= 1.0e5 for r in rows for x in r[1:]),
                       default=0.0)
-            ok = (diff < 1e-9 and freqs == ref_freqs and max(abs(s - 1.0) for s in stretch) < 1e-3
-                  and (case == "plastic" or ssd > 1e-5))
+            ok = (diff < 1e-9 and eigen_apart(freqs, ref_freqs) < 1e-6
+                  and max(abs(s - 1.0) for s in stretch) < 1e-3 and (case == "plastic" or ssd > 1e-5))
             print(f"{'PASS' if ok else 'FAIL'}  el_file_{case}_sdv (a cube of {what}, S and SDV "
                   f"requested in step 1): {len(tables)} displacement tables within {diff:.1e} of the "
                   f"same deck without SDV, top at {min(stretch):.6f} x 100 / E, f1 = {freqs[0]:.7g} Hz"
@@ -15491,7 +15535,7 @@ def check_review1(ccx, env, tmp, shared):
     if ok:
         (factors, u, energies), (ref_factors, ref_u, _) = runs
         tip = [n for n in u if n in ref_u]
-        ok = (factors == ref_factors and factors[0] > 1.0 and bool(energies) and len(tip) == 1
+        ok = (eigen_apart(factors, ref_factors) < 1e-6 and factors[0] > 1.0 and bool(energies) and len(tip) == 1
               and u[tip[0]] == ref_u[tip[0]] and u[tip[0]][0] > 0.0)
         print(f"{'PASS' if ok else 'FAIL'}  elke_buckle (a column's *BUCKLE step printing ELKE and "
               f"ELSE, then a sideways pull): buckling factors {factors[0]:.7g}, {factors[1]:.7g} and "
@@ -16077,7 +16121,7 @@ def check_review1(ccx, env, tmp, shared):
         if ok:
             err, moved = same([r[0] for r in runs], -1 if last else None)
             lam = max((abs(ccx_ratio(a, b) - 1) for a, b in zip(runs[0][1], runs[1][1])), default=math.inf)
-            ok = err < 1e-6 * moved and moved > 1e-3 and lam < 1e-9 and \
+            ok = err < 1e-6 * moved and moved > 1e-3 and lam < 1e-6 and \
                 len(runs[0][1]) == len(runs[1][1]) == 4
             print(f"{'PASS' if ok else 'FAIL'}  {tag} ({what}): {err:.1e} apart, the top moved "
                   f"{moved:.4g}, frequencies {lam:.0e} apart (before: {was})")
@@ -16198,7 +16242,7 @@ def check_review1(ccx, env, tmp, shared):
             pairs = [(t[0][2], tot[1][0][2]) for t, tot in zip(runs[0][2], rfs)]
             cfn, rf = pairs[-1]
             f_err = max(abs(ccx_ratio(c, -r) - 1) for c, r in pairs)
-            ok = err < 1e-9 * moved and moved > 1e-3 and lam < 1e-9 and f_err < 1e-6 and \
+            ok = err < 1e-9 * moved and moved > 1e-3 and lam < 1e-6 and f_err < 1e-6 and \
                 len(runs[0][1]) == len(runs[1][1]) == 4
             print(f"{'PASS' if ok else 'FAIL'}  {tag} ({what}): total normal contact force "
                   f"{cfn:.7g} vs the block's reaction {-rf:.7g} at the end ({n} static step(s), "
@@ -16494,8 +16538,10 @@ def check_review1(ccx, env, tmp, shared):
     failures += 0 if ok else 1
     # a shell off the x-y plane has the material axes of its own plane (code review 3): ccx 2.23
     # gets an orthotropic expansion right in a linear step and drops its turned shear under
-    # NLGEOM (half the stretch), which the converter flags now; a zero-shear ANISO expansion
-    # stays ANISO there (ccx stops on it loudly) instead of going out as ORTHO
+    # NLGEOM (half the stretch; 2.24 keeps it), which the converter flags now; a zero-shear ANISO
+    # expansion stays ANISO there (ccx 2.23 stops on it loudly) instead of going out as ORTHO
+    keeps = ccx_since(ccx, env, "2.24")
+    under_nlgeom = 0.0070710678 if keeps else 0.0035355339
     flag = "thermal shear of a turned ORTHO *EXPANSION under NLGEOM (ccx 2.23 drops it)"
     got = {}
     for exp, nl in (("ORTHO", False), ("ORTHO", True), ("ANISO", True)):
@@ -16513,11 +16559,12 @@ def check_review1(ccx, env, tmp, shared):
     if ok:
         (lin, f0, _), (nlg, f1, _), (_, _, aniso) = got[("ORTHO", False)], got[("ORTHO", True)], got[("ANISO", True)]
         ok = max(abs(lin[0] - 0.0070710678), abs(lin[1] + 0.0070710678)) < 1e-7 and not f0 and \
-            abs(nlg[0] - 0.0035355339) < 1e-6 and f1 and aniso == "*EXPANSION, TYPE=ANISO"
+            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 and aniso == "*EXPANSION, TYPE=ANISO"
         print(f"{'PASS' if ok else 'FAIL'}  inclined_shell_expansion (an S4 at -45 degrees about z with "
               f"an ORTHO expansion along direction 1, heated by 10): node 2 at ({lin[0]:.7g}, {lin[1]:.7g}) "
               f"in a linear step (0.007071, -0.007071), {'flagged' if f0 else 'not flagged'}; "
-              f"x {nlg[0]:.7g} under NLGEOM (ccx drops the turned shear), "
+              f"x {nlg[0]:.7g} under NLGEOM ({'ccx 2.24 keeps' if keeps else 'ccx drops'} the turned "
+              f"shear: {under_nlgeom:.7g}), "
               f"{'flagged' if f1 else 'NOT flagged'} reduced physics; zero-shear ANISO written as "
               f"'{aniso}'")
     else:
@@ -16593,7 +16640,7 @@ def check_review1(ccx, env, tmp, shared):
         tip = next(iter(ref))
         err = ccx_ratio(max(abs(a - b) for a, b in zip(both[1].get(tip, [math.inf] * 3), ref[tip])),
                         max(abs(x) for x in ref[tip]))
-        ok = both[0][0] == lam[0] and err < 1e-9
+        ok = eigen_apart(both[0][:1], lam[:1]) < 1e-6 and err < 1e-9
         print(f"{'PASS' if ok else 'FAIL'}  buckle_self_weight_then_static (the column buckling "
               f"under its weight and the top load in a *STEP, PERTURBATION *BUCKLE step, then a "
               f"static step pulling its top sideways): factor {both[0][0]:.7g} ({lam[0]:.7g} "
@@ -16609,7 +16656,7 @@ def check_review1(ccx, env, tmp, shared):
     ok = all(f)
     if ok:
         err = max(abs(ccx_ratio(f[0][0], f[1][0]) - 1), abs(ccx_ratio(f[2][0], f[3][0]) - 1))
-        ok = err < 1e-9 and f[0][0] < 0.9 * f[3][0]
+        ok = err < 1e-6 and f[0][0] < 0.9 * f[3][0]
         print(f"{'PASS' if ok else 'FAIL'}  frequency_preload (the column under gravity in a static "
               f"step, then a *FREQUENCY step): with NLGEOM, a plain *STEP {f[0][0]:.7g} vs "
               f"{f[1][0]:.7g} written with PERTURBATION; without NLGEOM, PERTURBATION {f[2][0]:.7g} "
@@ -16624,7 +16671,7 @@ def check_review1(ccx, env, tmp, shared):
     if ok:
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(f[0], f[1]))
         ratio = ccx_ratio(f[1][0], f[2][0])
-        ok = len(f[0]) == len(f[1]) == 4 and err < 1e-9 and abs(ratio - math.sqrt(0.5)) < 1e-6
+        ok = len(f[0]) == len(f[1]) == 4 and err < 1e-6 and abs(ratio - math.sqrt(0.5)) < 1e-6
         print(f"{'PASS' if ok else 'FAIL'}  frequency_base_temperatures (the column, its E halved from "
               f"20 to 120 degrees, heated to 120 in a static step, then a plain *FREQUENCY step): "
               f"{f[0][0]:.7g} vs {f[1][0]:.7g} at an initial 120 (4 modes, max {err:.1e} apart); "
@@ -16661,7 +16708,7 @@ def check_review1(ccx, env, tmp, shared):
         (pre, plain), tip = both[0], next(iter(both[1].values()), [0.0])
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(pre, alone[0]))
         err2 = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(plain, unloaded[0]))
-        ok = err < 1e-9 and err2 < 1e-9 and pre[0] < 0.9 * plain[0] and abs(tip[0]) > 1e-4
+        ok = err < 1e-6 and err2 < 1e-6 and pre[0] < 0.9 * plain[0] and abs(tip[0]) > 1e-4
         print(f"{'PASS' if ok else 'FAIL'}  frequency_read_by_modal (the column under gravity with "
               f"NLGEOM, two *FREQUENCY steps, a *MODAL DYNAMIC step): the first {pre[0]:.7g} with "
               f"the prestress, as alone ({err:.1e} apart), the second, which the modal step reads, "
@@ -16703,7 +16750,7 @@ def check_review1(ccx, env, tmp, shared):
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(over[0], free))
         err2 = abs(ccx_ratio(adj[0][0], touch[0]) - 1)
         pre = ccx_ratio(kept[0][0], touch[0]) - 1
-        ok = err < 1e-9 and err2 < 2e-3 and abs(pre) > 0.01 and uz[0] < -1e-5 and abs(uz[1]) < 1e-9
+        ok = err < 1e-6 and err2 < 2e-3 and abs(pre) > 0.01 and uz[0] < -1e-5 and abs(uz[1]) < 1e-9
         print(f"{'PASS' if ok else 'FAIL'}  frequency_base_overclosure (the column's top 5e-4 into "
               f"the plate, an unloaded static step, a *FREQUENCY step): plain {over[0][0]:.7g} as "
               f"without the plate ({err:.1e} apart), TIP pressed down {uz[0]:.3g}; the deck's "
@@ -16718,7 +16765,7 @@ def check_review1(ccx, env, tmp, shared):
     ok = bool(approx and kept and touch and free and approx[0])
     if ok:
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(approx[0], kept[0]))
-        ok = err < 1e-9 and approx[0][0] > 1.4 * free[0] and approx[1][2] < -1e-5
+        ok = err < 1e-6 and approx[0][0] > 1.4 * free[0] and approx[1][2] < -1e-5
         print(f"{'PASS' if ok else 'FAIL'}  frequency_base_overclosure_approx (as above, "
               f"--approximate): PERTURBATION {approx[0][0]:.7g} ({err:.1e} from the deck's), "
               f"touching {touch[0]:.7g}, plain {free[0]:.7g}; TIP pressed down {approx[1][2]:.3g}")
@@ -16747,7 +16794,7 @@ def check_review1(ccx, env, tmp, shared):
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(over_s[0], free))
         left = max(ccx_ratio(max(map(abs, u)), abs(u0[2])), ccx_ratio(max(map(abs, rf)), abs(rf0[2])),
                    ccx_ratio(s, s0))
-        ok = err < 1e-9 and u0[2] < -1e-5 and left < 1e-6 and adj_s[0][0] > 1.2 * free[0]
+        ok = err < 1e-6 and u0[2] < -1e-5 and left < 1e-6 and adj_s[0][0] > 1.2 * free[0]
         print(f"{'PASS' if ok else 'FAIL'}  frequency_base_overclosure_s2s_adjust (as above, a "
               f"surface-to-surface pair): without ADJUST the static step presses TIP down "
               f"{u0[2]:.3g} (base reaction {rf0[2]:.4g}, stress up to {s0:.3g}), plain {over_s[0][0]:.7g} "
@@ -16766,7 +16813,7 @@ def check_review1(ccx, env, tmp, shared):
         err = max(abs(ccx_ratio(a, b) - 1) for m in ("shell", "rigid") for a, b in zip(res[(m, "")][0], free))
         uz = [res[(m, "")][1][2] for m in ("shell", "rigid")]
         pre = [res[(m, ", PERTURBATION")][0][0] for m in ("shell", "rigid")]
-        ok = err < 1e-9 and all(-5e-4 < u < -4e-4 for u in uz) and all(f > 1.4 * free[0] for f in pre)
+        ok = err < 1e-6 and all(-5e-4 < u < -4e-4 for u in uz) and all(f > 1.4 * free[0] for f in pre)
         print(f"{'PASS' if ok else 'FAIL'}  frequency_base_overclosure_masters (the column's top 5e-4 "
               f"into an S4 plate's SNEG face 0.01 thick, surface-to-surface, or into an R3D4 "
               f"plate): plain {res[('shell', '')][0][0]:.7g} / {res[('rigid', '')][0][0]:.7g} as "
@@ -16813,7 +16860,7 @@ def check_review1(ccx, env, tmp, shared):
         tip = {c: b[c][1] for c in ("pushed", "free_pushed")}
         err = abs(ccx_ratio(b["first"][0][0], b["free"][0][0]) - 1)
         err2 = abs(ccx_ratio(b["pushed"][0][0], b["free"][0][0]) - 1)      # (the push's prestress)
-        ok = err < 1e-9 and err2 < 1e-3 and b["held"][0][0] > 2.0 * b["free"][0][0] and \
+        ok = err < 1e-6 and err2 < 1e-3 and b["held"][0][0] > 2.0 * b["free"][0][0] and \
             0 < tip["pushed"][0] < 0.1 * tip["free_pushed"][0]
         print(f"{'PASS' if ok else 'FAIL'}  buckle_contact (the column with blocks touching two sides "
               f"of its top): {b['first'][0][0]:.7g} as the first step, as without the blocks "
@@ -18905,7 +18952,7 @@ def check_step_rule_leftovers(ccx, env, tmp, shared):
     if ok:
         ref = math.pi ** 2 * 2.1e11 * 0.1 ** 4 / 12 / (4 * 4.0 ** 2)      # cantilever: pi^2 E I / (4 L^2)
         err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(*runs))
-        ok = err < 1e-9 and abs(runs[0][0] / ref - 1) < 0.01
+        ok = err < 1e-6 and abs(runs[0][0] / ref - 1) < 0.01
         print(f"{'PASS' if ok else 'FAIL'}  lc2_planar (B21 column, *BUCKLE, LOAD CASE=1 clamping the "
               f"foot in the plane, LOAD CASE=2 with ENCASTRE): factors {runs[0][0]:.6g}, "
               f"{runs[0][1]:.6g}, as without the LOAD CASE=2 card ({err:.1e} apart), the "
@@ -20549,7 +20596,7 @@ def check_t141(ccx, env, tmp, shared):
         if ok and proc:
             got, want = runs[0][4], runs[1][4]
             err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(got, want)) if len(got) == len(want) == 6 else math.inf
-            ok = err <= 1e-9 and want[0] > 1.0
+            ok = err <= 1e-6 and want[0] > 1.0
             print(f"{'PASS' if ok else 'FAIL'}  {tag} (a T3D2 bar embedded in a {typ} beam at its own nodes on the "
                   f"host's): the first six frequencies as the bar on the host's nodes ({err:.1e} apart; "
                   f"f1 {want[0]:.6g})")
@@ -21819,6 +21866,237 @@ def check_table_temperatures(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+FRICTION_BLOCKS = """*Heading
+A block pushed sideways on another under pressure (task 177)
+*Node
+1, 0., 0., -1.
+2, 1., 0., -1.
+3, 1., 1., -1.
+4, 0., 1., -1.
+5, 0., 0., 0.
+6, 1., 0., 0.
+7, 1., 1., 0.
+8, 0., 1., 0.
+11, 0., 0., 0.
+12, 1., 0., 0.
+13, 1., 1., 0.
+14, 0., 1., 0.
+15, 0., 0., 1.
+16, 1., 0., 1.
+17, 1., 1., 1.
+18, 0., 1., 1.
+*Element, type=C3D8, elset=EBOT
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Element, type=C3D8, elset=ETOP
+2, 11, 12, 13, 14, 15, 16, 17, 18
+*Nset, nset=NBOT
+1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=NTOP
+11, 12, 13, 14, 15, 16, 17, 18
+*Material, name=STEEL
+*Elastic
+210000., 0.3
+*Solid Section, elset=EBOT, material=STEEL
+*Solid Section, elset=ETOP, material=STEEL
+*Surface, name=SMAST
+1, S2
+*Surface, name=SSLAV
+2, S1
+*Surface Interaction, name=SI
+*Surface Behavior, pressure-overclosure=LINEAR
+1.E6
+*Friction
+0.3,
+*Contact Pair, interaction=SI
+SSLAV, SMAST
+*Boundary
+NBOT, 1, 3
+NTOP, 2, 2
+*Step, inc=100
+*Static
+0.5, 1.
+*Boundary
+NTOP, 1, 1, 0.001
+*Dload
+2, P2, 10.
+*Node Print, nset=NTOP, totals=ONLY
+RF
+*End Step
+"""
+
+
+@check("friction_stick_slope", "a block pushed sideways under pressure: the friction force mu N "
+       "(ccx 2.24 has no default stick slope)")
+def check_friction_stick_slope(ccx, env, tmp, shared):
+    # The converter writes *FRICTION's stick slope as ccx 2.23 filled it in (half the first
+    # material's first constant): ccx 2.24 fills in none and lost the friction (a tangential
+    # reaction 0).  The top block slides 0.001 over the bottom one under a pressure of 10 on
+    # an area of 1 (the stick force at that slip, 105000 * 0.001, is above mu N): the
+    # tangential reaction on it is mu N = 3, the normal one 10.
+    got = shared["review_run"](FRICTION_BLOCKS, "friction_stick_slope", dat_totals)
+    if not got:
+        return 1
+    fx, _fy, fz = got[-1]
+    ok = abs(fx / 3.0 - 1) < 1e-3 and abs(abs(fz) / 10.0 - 1) < 1e-3
+    print(f"{'PASS' if ok else 'FAIL'}  friction_stick_slope (*FRICTION mu 0.3, no stick slope given): "
+          f"tangential reaction {fx:.5f} (mu N = 3), normal {fz:.4f} (10)")
+    return 0 if ok else 1
+
+
+YEOH_CUBE = """*Heading
+A Yeoh cube with D2 = D3 = 0 in confined compression (task 177)
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=NALL, generate
+1, 8, 1
+*Nset, nset=X0
+1, 4, 5, 8
+*Nset, nset=X1
+2, 3, 6, 7
+*Material, name=RUBBER
+*Hyperelastic, yeoh
+1., 0.1, 0.01, 0.01, 0., 0.
+*Solid Section, elset=EALL, material=RUBBER
+*Boundary
+NALL, 2, 3
+X0, 1, 1
+*Step, nlgeom, inc=100
+*Static
+0.1, 1.
+*Boundary
+X1, 1, 1, -0.2
+*El Print, elset=EALL
+S
+*End Step
+"""
+
+
+@check("hyperelastic_zero_higher_d", "a Yeoh cube with D2 = D3 = 0 in confined compression: the "
+       "stresses against the closed form (ccx 2.24 stops on a zero D2)")
+def check_hyperelastic_zero_higher_d(ccx, env, tmp, shared):
+    # A zero D2 / D3 is written as 1e30, so its term vanishes as in Abaqus: ccx 2.24 stops on
+    # a zero one, ccx 2.23 put (0.1 / mu0)^i there (S11 -68.87 here).  Uniaxial strain to a
+    # stretch of 0.8 (J = 0.8): Cauchy stress (2 / J) dU/dI1b dev(Bb) + 2 (J - 1) / D1.
+    lam, c10, c20, c30, d1 = 0.8, 1.0, 0.1, 0.01, 0.01
+    jb = lam ** (-2.0 / 3.0)
+    i1 = jb * (lam * lam + 2.0)
+    w1 = c10 + 2.0 * c20 * (i1 - 3.0) + 3.0 * c30 * (i1 - 3.0) ** 2
+    p = 2.0 * (lam - 1.0) / d1
+    ref = [2.0 / lam * w1 * jb * (lam * lam - (lam * lam + 2.0) / 3.0) + p,
+           2.0 / lam * w1 * jb * (1.0 - (lam * lam + 2.0) / 3.0) + p]
+    got = shared["review_run"](YEOH_CUBE, "hyperelastic_zero_higher_d", lambda dat: dat_el_stress(dat, 1))
+    if not got:
+        return 1
+    err = max(abs(got[0] / ref[0] - 1), abs(got[1] / ref[1] - 1), abs(got[2] / ref[1] - 1))
+    ok = err < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  hyperelastic_zero_higher_d (YEOH, D2 = D3 = 0, stretch 0.8 "
+          f"confined): S11 {got[0]:.5f} ({ref[0]:.5f}), S22 {got[1]:.5f} ({ref[1]:.5f}); "
+          f"{err * 100:.4f}% off")
+    return 0 if ok else 1
+
+
+@check("explicit_increment_by_version", "explicit C3D8R and C3D8I bars: ccx's stable increment "
+       "against the converter's estimate for the ccx that runs (2.24 changed both elements' "
+       "factors), and the C3D8R bar's 20 output frames against 1-D wave theory")
+def check_explicit_increment_by_version(ccx, env, tmp, shared):
+    # The converter turns Abaqus' 20 output intervals of an explicit step into a FREQUENCY from
+    # its copy of ccx's stable increment (COURANT_FACTORS): ccx 2.24 raised C3D8R's factor from
+    # 0.625 to 0.938 and C3D8I's from 0.125 to 0.9, so the copy follows the target version.
+    # The version comes from the binary; a build that says "Version DEVELOPMENT" is the
+    # version whose estimate ccx's printed increment matches.  examples/
+    # explicit_default_output_bar.inp as C3D8R (wave check as explicit_default_output_bar) and
+    # C3D8I (increment only: ccx 2.23 lumps C3D8I's mass wrongly in explicit steps).
+    with open(os.path.join(EXAMPLES, "explicit_default_output_bar.inp"), encoding="utf-8") as fh:
+        bar = fh.read()
+    known = A.ccx_version(ccx, {**os.environ, **env})
+    failures, target = 0, known if known in A.CCX_VERSIONS else None
+    for typ in ("C3D8R", "C3D8I"):
+        src = os.path.join(tmp, f"explicit_{typ}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(bar.replace("type=C3D8,", f"type={typ},"))
+        est, decks = {}, {}
+        for v in A.CCX_VERSIONS:
+            decks[v] = os.path.join(tmp, f"explicit_{typ}_{v.replace('.', '')}.inp")
+            _rep, conv = convert(src, decks[v], ccx_version=v)
+            est[v] = conv._explicit_stable_increment([], None)
+        d, status, out = run_ccx(ccx, env, decks[target or A.CCX_TARGET_DEFAULT])
+        m = re.search(r"Volumetric COURANT initial stable time increment:\s*(\S+)", out)
+        dt = float(m.group(1)) if m else None
+        hits = [v for v in A.CCX_VERSIONS if dt and abs(dt / est[v] - 1) < 1e-3]
+        if target is None and len(hits) == 1:
+            target = hits[0]
+        ok = status == "solved" and target in hits and len(hits) == 1
+        print(f"{'PASS' if ok else 'FAIL'}  explicit_increment_by_version ({typ} bar, ccx says "
+              f"{known or 'no version'}): ccx's increment {dt} against the converter's "
+              + ", ".join(f"{est[v]:.6g} for {v}" for v in A.CCX_VERSIONS) + f" ({status})")
+        failures += 0 if ok else 1
+        if typ != "C3D8R" or not ok:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        if decks[target] != decks[target or A.CCX_TARGET_DEFAULT] or known not in A.CCX_VERSIONS:
+            shutil.rmtree(d, ignore_errors=True)
+            d, status, out = run_ccx(ccx, env, decks[target])
+        with open(decks[target], encoding="utf-8") as fh:
+            freq = re.search(r"\*NODE FILE, FREQUENCY=(\d+)", fh.read())
+        disp = frd_blocks(os.path.join(d, "job.frd"), "DISP")
+        shutil.rmtree(d, ignore_errors=True)
+        v0, length, c = -1000.0, 200.0, math.sqrt(210000.0 / 7.85e-9)
+        if status != "solved" or not freq or not 20 <= len(disp) <= 23:
+            print(f"FAIL  explicit_increment_by_version (C3D8R bar, for ccx {target}): {status}, "
+                  f"{len(disp)} DISP blocks (expected 20-23), FREQUENCY {freq.group(1) if freq else 'none'}")
+            failures += 1
+            continue
+        tip = [(t, sum(v[n][0] for n in (81, 82, 83, 84)) / 4) for t, v in disp]
+        early = max(abs(u / (v0 * t) - 1) for t, u in tip if t < 0.8 * length / c)
+        peak, ref = min(u for _, u in tip), v0 * length / c
+        ok = early < 1e-3 and abs(peak / ref - 1) < 0.05
+        print(f"{'PASS' if ok else 'FAIL'}  explicit_increment_by_version (C3D8R bar, for ccx {target}): "
+              f"FREQUENCY={freq.group(1)}, {len(disp)} .frd frames for Abaqus' 20 intervals; tip u = "
+              f"v0 t to {early * 100:.2f}% before the wave arrives, peak {peak:+.5f} (v0 L / c = "
+              f"{ref:+.5f})")
+        failures += 0 if ok else 1
+    return failures
+
+
+@check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
+       "pressure on it reacts once")
+def check_surface_combine_union(ccx, env, tmp, shared):
+    # *SURFACE, COMBINE=UNION is written as the faces it combines (task 180); a face both sources
+    # hold (here through CAE-style internal sets) is one face, or a *DSLOAD on the union acts
+    # twice (PR #43 review: the reactions summed to 2.0).  A unit cube, pressure 1 on its top
+    review_run = shared["review_run"]
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*ELSET, ELSET=_SA_S2\n1\n"
+            "*ELSET, ELSET=_SB_S2\n1\n*SURFACE, NAME=SA\n_SA_S2, S2\n*SURFACE, NAME=SB\n_SB_S2, S2\n"
+            "*SURFACE, NAME=SC, COMBINE=UNION\nSA, SB\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*DSLOAD\nSC, P, 1.\n*NODE PRINT, NSET=BOT\nRF\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+    def read(dat):
+        forces = [r for rows in dat_tables(dat, "forces") for r in rows if len(r) == 4]
+        u = dat_displacements(dat)
+        return (sum(r[3] for r in forces), u.get(5, [0.0] * 3)[2]) if forces else None
+    got = review_run(deck, "surface_combine_union", read)
+    ok = bool(got)
+    if ok:
+        rf3, uz = got
+        ok = abs(rf3 - 1.0) <= 1e-6 and uz < -1e-4
+        print(f"{'PASS' if ok else 'FAIL'}  surface_combine_union (a cube's top face in both sources "
+              f"of a union, pressure 1): reaction {rf3:.6g} (1 x the area), top moved {uz:.4g} "
+              f"(before: 2.0, the face loaded twice)")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
@@ -21855,7 +22133,7 @@ def main(argv=()):
         print("CalculiX (ccx) not found — skipping end-to-end validation.")
         print(f"Install CalculiX {A.CCX_VERSIONS[-1]} to enable it: {A.CCX_INSTALL}")
         return 0
-    print(f"Using ccx: {ccx}\n")
+    print("\n".join(ccx_header(ccx, env)) + "\n")
     if len(checks) < len(CHECKS):
         print(f"Running {len(checks)} of {len(CHECKS)} checks: "
               f"{', '.join(c.name for c in checks)}\n")
