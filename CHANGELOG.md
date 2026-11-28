@@ -181,25 +181,24 @@ entries. The GitHub release notes use the same section.
 * **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
   2.23|2.24` (default 2.23, `CCX_TARGET_DEFAULT`); with `--run` and no `--ccx-version` the
   binary's `-v` decides before the conversion (`ccx_target_for`: an unknown or `Version
-  DEVELOPMENT` build gets the default, an older one 2.23, a newer one 2.24). `Converter.ccx_at_least`
-  asks it. The header's first line ends "for CalculiX <version>", `--json` has `ccx_target`.
-  `CCX_VERSIONS` is ("2.23", "2.24") (2.22 dropped: nothing runs it); `CCX_INSTALL` is unpinned.
-  `find_ccx` takes `ccx`, then `ccx_<version>[_MT]` on `PATH` newest first, then `CalculiX`;
-  `--run` names the others it found. The version warning tells a newer or unknown ccx apart
-  from an older one and gives install advice only for an older one.
+  DEVELOPMENT` build gets the default, an older one 2.23, a newer one 2.24).
+  `Converter.ccx_at_least` asks it. The header's first line ends "for CalculiX <version>",
+  `--json` has `ccx_target`. `CCX_VERSIONS` is ("2.23", "2.24") (2.22 dropped: nothing runs it);
+  `CCX_INSTALL` is unpinned. `find_ccx` takes `ccx`, then `ccx_<version>[_MT]` on `PATH` newest
+  first, then `CalculiX`; `--run` names the others it found. The version warning tells a newer
+  or unknown ccx apart from an older one and gives install advice only for an older one.
 * **`*FRICTION` stick slope** — `_friction_slopes`, a pass over the written deck: a `*FRICTION`
   line without a stick slope gets ccx 2.23's default, `elcon(1,1,1) / 2` (frictions.f): half the
   first constant of the deck's first `*MATERIAL` (`ccx_first_material`: the first value of its
   last `*ELASTIC`, `*HYPERELASTIC`, `*HYPERFOAM`, `*USER MATERIAL` (not `TYPE=THERMAL`) or
-  `*DEFORMATION PLASTICITY` card; D1111 for ENGINEERING CONSTANTS; 0 without one), which can be a
-  material the converter
-  writes first (the knot beams'). ccx 2.24 applies the default only once the contact type is
-  known, and reads `*FRICTION` before `*CONTACT PAIR`: the slope stayed 0 and the friction
-  force 0. Checked against the default 2.23 printed for ten first materials. Where that
-  constant is not positive (a first material with no elastic card), 2.23's slope was 0 too:
-  warned, reduced physics. Corpus: 31 decks gain the slope (the three Marcello Gori contact
-  decks now give 2.23's numbers on 2.24: peak contact pressure 103.627, and `job_1_4` solves),
-  1 is flagged.
+  `*DEFORMATION PLASTICITY` card; D1111 for ENGINEERING CONSTANTS; 0 without one), which can be
+  a material the converter writes first (the knot beams'). ccx 2.24 applies the default only
+  once the contact type is known, and reads `*FRICTION` before `*CONTACT PAIR`: the slope stayed
+  0 and the friction force 0. Checked against the default 2.23 printed for ten first materials.
+  Where that constant is not positive (a first material with no elastic card), 2.23's slope was
+  0 too: warned, reduced physics. Corpus: 31 decks gain the slope (the three Marcello Gori
+  contact decks now give 2.23's numbers on 2.24: peak contact pressure 103.627, and `job_1_4`
+  solves), 1 is flagged.
 * **`*HYPERELASTIC` D2 / D3** — a zero or blank D2 / D3 of YEOH and of OGDEN, POLYNOMIAL and
   REDUCED POLYNOMIAL with N 2 or 3 is written as `1.E30` (`hyper_higher_ds`): ccx 2.24 stops on a
   D_i below 1e-30 ("compressibility coefficient D2 is smaller than 1.e-30"); ccx 2.23 replaced it
@@ -216,14 +215,18 @@ entries. The GitHub release notes use the same section.
   exist"). `*EXPANSION` with a TYPE other than ISO / ORTHO / ANISO (SHORT FIBER) is commented out.
 * **`*INITIAL CONDITIONS, TYPE=SOLUTION`** — written as ccx reads it (`_solution_layout`, a pass
   over the written deck): element, point, 6 values, then 8 a line up to ccx's number of state
-  variables (`ccx_state_count`: the largest `*DEPVAR`, raised to 9 by `*FRICTION`, to 13 or 20 by
-  `*PLASTIC`, to 14 or 20 by `*CREEP`, and by a few other cards) (the converter wrote all values on one line, 16 to a
-  line, which ccx 2.24 read as values of the next record and 2.23 as nothing after point 1's
-  sixth value). Abaqus' continuation lines keep their blank fields (a trimmed one shifted the
-  values after it). For 2.23, whose reader stops reading the card after a point's first line,
-  each point gets its own card, its further lines only where they hold a value: 2.23 then has
-  the first 6 at every point (warned, reduced physics, where later values are not 0), 2.24 all.
-  Corpus: 79 parse-only decks (UMAT) change layout, 48 of them gain that flag.
+  variables (`ccx_state_count`: the largest `*DEPVAR`, raised to 9 by `*FRICTION`, to 13 or 20
+  by `*PLASTIC`, to 14 or 20 by `*CREEP`, and by a few other cards). The converter wrote all
+  values on one line, 16 to a line, which ccx 2.24 read as values of the next record and 2.23 as
+  nothing after point 1's sixth value. Where those cards raise the count above the deck's
+  `*DEPVAR`, the largest `*DEPVAR` is written as that count (`_state_depvar`): ccx sizes the
+  state array from `*DEPVAR` and widens it with zeros afterwards, which lost the values (one
+  count for all materials, so nothing else changes). Abaqus' continuation lines keep their blank
+  fields (a trimmed one shifted the values after it). For 2.23, whose reader stops reading the
+  card after a point's first line, each point gets its own card, its further lines only where
+  they hold a value: 2.23 then has the first 6 at every point (warned, reduced physics, where
+  later values are not 0), 2.24 all. Corpus: 79 parse-only decks (UMAT) change layout, 48 of
+  them gain that flag.
 * **`--run` and a diverged step** — ccx 2.24 ends a diverging step of fixed increments with
   " Divergence due to exceedance of CETOL" and exit code 201, no `*ERROR`: `--run` names that line.
 * **Validation** — `friction_stick_slope` (a block pushed sideways under pressure: tangential

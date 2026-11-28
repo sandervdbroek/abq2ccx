@@ -2818,17 +2818,19 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
     return name, value
 
 
-def ccx_state_count(lines: Sequence[str]) -> int:
+def ccx_state_count(lines: Sequence[str], final: bool = False) -> int:
     """The number of state variables per integration point ccx reads *INITIAL CONDITIONS,
     TYPE=SOLUTION with, nstate_, for a ccx deck (``lines``, no *INCLUDE): the model data's
     largest *DEPVAR (allocation.f, depvars.f), at least 1 with *DEFORMATION PLASTICITY, raised
-    by the material and interaction cards ccx reads before the initial conditions (2.23 and 2.24
-    alike): a *FRICTION, a *GAP HEAT GENERATION, a *SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED,
-    a Johnson-Cook *PLASTIC or *RATE DEPENDENT to 9; a *PLASTIC on an isotropic *ELASTIC to 13,
-    on an orthotropic one to 20 (not HARDENING=USER); a *CREEP on an isotropic *ELASTIC to 14,
-    on an orthotropic one without *PLASTIC to 20 (LAW=USER: 7); a *MOHR COULOMB (HARDENING) to
-    7 (frictions.f, gapheatgenerations.f, surfacebehaviors.f, plastics.f, ratedependents.f,
-    creeps.f, mohrcoulombs.f, mohrcoulombhardenings.f)."""
+    by the material and interaction cards ccx reads before the initial conditions (readinput.c's
+    MATERIAL and INTERACTION groups; 2.23 and 2.24 alike): a *FRICTION, a *GAP HEAT GENERATION,
+    a *SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED, a Johnson-Cook *PLASTIC or *RATE DEPENDENT
+    to 9; a *PLASTIC on an isotropic *ELASTIC to 13, on an orthotropic one to 20 (not
+    HARDENING=USER); a *CREEP on an isotropic *ELASTIC to 14, on an orthotropic one without
+    *PLASTIC to 20 (LAW=USER: 7) (frictions.f, gapheatgenerations.f, surfacebehaviors.f,
+    plastics.f, ratedependents.f, creeps.f).  ``final``: the count ccx ends with, also raised by
+    the cards it reads after them: a *MOHR COULOMB (HARDENING) to 7 (mohrcoulombs.f,
+    mohrcoulombhardenings.f), a *FRICTION or TIED *SURFACE BEHAVIOR in a step to 9."""
     n = 0
     state: Optional[str] = None                 # the material's elastic form (nelcon(1, nmat))
     depvar = False
@@ -2844,7 +2846,7 @@ def ccx_state_count(lines: Sequence[str]) -> int:
             depvar = False
             continue
         kw, params = parse_keyword_line(t)
-        if kw == "STEP":
+        if kw == "STEP" and not final:
             break
         depvar = kw == "DEPVAR"
 
@@ -2872,7 +2874,7 @@ def ccx_state_count(lines: Sequence[str]) -> int:
         elif kw == "RATE DEPENDENT" and typ == "JOHNSONCOOK" or kw in ("FRICTION", "GAP HEAT GENERATION") \
                 or kw == "SURFACE BEHAVIOR" and flat("PRESSURE-OVERCLOSURE") == "TIED":
             n = max(n, 9)
-        elif kw in ("MOHR COULOMB", "MOHR COULOMB HARDENING"):
+        elif kw in ("MOHR COULOMB", "MOHR COULOMB HARDENING") and final:
             n = max(n, 7)
         elif kw == "DEFORMATION PLASTICITY":
             n = max(n, 1)
@@ -46648,12 +46650,55 @@ class _PostPasses:
         gone = set(drop)
         return [ln for i, ln in enumerate(out) if i not in gone]
 
+    def _state_depvar(self, out: List[str], count: int) -> bool:
+        """``out`` (the converted deck, edited in place) with its largest *DEPVAR raised to
+        ``count`` (ccx_state_count, final), where that is higher: ccx sizes the state variables
+        from the *DEPVAR cards (and *DEFORMATION PLASTICITY: allocation.f; CalculiX.c), reads
+        *INITIAL CONDITIONS, TYPE=SOLUTION with the count the material and interaction cards
+        raised it to, and widens the array to the final count afterwards, zeroing what lies
+        beyond the old size (probed: *DEPVAR 4 and *FRICTION gave state variables 0; with 10
+        elements and a count of 13 the run diverged; with *DEPVAR at the count both read right).
+        ccx keeps one count for all materials (depvars.f; a UMAT's NSTATV is that count:
+        umat_abaqus.f), which these cards raise to the same value anyway, so the larger
+        *DEPVAR changes nothing else.  Without a *DEPVAR, one goes into the first material.
+        Whether ``out`` changed."""
+        alloc, at, defplast = 0, None, False
+        for i, ln in enumerate(out):
+            if ln[:1] != "*" or ln[1:2] == "*":
+                continue
+            kw = ln[1:].split(",")[0].strip().upper()
+            if kw == "STEP":
+                break
+            if kw == "DEPVAR" and i + 1 < len(out) and _INT_TOKEN(out[i + 1].split(",")[0].strip()):
+                if at is None or int(out[i + 1].split(",")[0]) > alloc:
+                    alloc, at = int(out[i + 1].split(",")[0]), i + 1
+            defplast = defplast or kw == "DEFORMATION PLASTICITY"
+        if count <= max(alloc, 1 if defplast else 0):
+            return False
+        mats = [i for i, ln in enumerate(out) if ln[:1] == "*" and
+                ln[1:].split(",")[0].strip().upper() == "MATERIAL"]
+        if not mats:
+            return False
+        j = max([m for m in mats if at is not None and m < at] or [mats[0]])
+        name = (parse_keyword_line(out[j].strip())[1].get("NAME") or "").strip()
+        if at is not None:
+            out[at] = f"{count},"
+        else:
+            out[j + 1:j + 1] = ["*DEPVAR", f"{count},"]
+        self.report.note(f"*DEPVAR of material {name} written as {count}, the number of state variables "
+                         f"ccx gives every material of this deck (cards such as *FRICTION, *PLASTIC and "
+                         f"*CREEP raise it above the deck's {alloc}): ccx sizes the state from *DEPVAR, so "
+                         f"it would lose the *INITIAL CONDITIONS, TYPE=SOLUTION values otherwise. It changes "
+                         f"nothing else.", once=True)
+        return True
+
     def _solution_layout(self, out: List[str]) -> List[str]:
         """The converted deck with its *INITIAL CONDITIONS, TYPE=SOLUTION cards (one line per
         integration point: handle_initial_conditions) as ccx reads them: element, point and 6
         values, then 8 a line, up to its number of state variables (initialconditionss.f;
         ccx_state_count: the largest *DEPVAR, raised by *FRICTION, *PLASTIC, *CREEP and others),
-        a value Abaqus does not give 0 (probed on 2.24).  Up to 6: one line (16 entries at most).
+        a value Abaqus does not give 0 (probed on 2.24); the count is the one ccx ends with, which
+        _state_depvar makes the deck's *DEPVAR too.  Up to 6: one line (16 entries at most).
         ccx 2.23 reads a point's first line only and stops reading the card there (the rest of
         its lines 'cannot be interpreted', probed: one card fills point 1 only); so for 2.23 each
         point gets a card of its own, its further lines only where they hold a value other than
@@ -46664,7 +46709,11 @@ class _PostPasses:
                  (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper() == "SOLUTION"]
         if not heads:
             return out
-        count = ccx_state_count(out)
+        count = ccx_state_count(out, final=True)
+        if self._state_depvar(out, count):
+            heads = [i for i, ln in enumerate(out) if ln[:1] == "*" and ln[1:2] != "*" and
+                     ln[1:].split(",")[0].strip().upper() == "INITIAL CONDITIONS" and
+                     (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper() == "SOLUTION"]
         new = self.ccx_at_least("2.24")
         res: List[str] = list(out[:heads[0]])
         cards = self._solution_cards if len(self._solution_cards) == len(heads) else [None] * len(heads)

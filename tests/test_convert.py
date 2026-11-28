@@ -28642,8 +28642,25 @@ def test_initial_solution_written_in_ccxs_layout():
     # 2.24 took the next point's line as the continuation)
     fric = deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3.").replace(
         "*Step", "*Surface Interaction, name=SI\n*Friction\n0.2\n*Step")
-    body, _, _ = convert_str(fric, ccx_version="2.24")
+    body, _, rep = convert_str(fric, ccx_version="2.24")
     assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 0., 0., 0.\n0., 0., 0.\n1, 2, " in body, body
+    # ... and ccx sizes the array from *DEPVAR, widening it later with zeros (round 2 of the PR
+    # 44 review: SDV all 0, a heap overrun with 10 elements): *DEPVAR written as that count
+    assert "*DEPVAR\n9,\n" in body and "*DEPVAR\n3," not in body and \
+        "*DEPVAR of material M written as 9" in rep.text()
+    # no *DEPVAR at all: one goes into the first material
+    body, _, _ = convert_str(fric.replace("*Depvar\n3\n", ""), ccx_version="2.24")
+    assert "*MATERIAL, NAME=M\n*DEPVAR\n9,\n" in body, body
+    # *MOHR COULOMB raises the count only after ccx read the initial conditions: the *DEPVAR at
+    # its 7 makes the reading and the final size agree
+    mohr = deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3.").replace(
+        "*Depvar\n3\n", "*Depvar\n3\n*Mohr Coulomb\n30., 10.\n*Mohr Coulomb Hardening\n1.e6, 0.\n")
+    body, _, _ = convert_str(mohr, ccx_version="2.24")
+    assert "*DEPVAR\n7,\n" in body and \
+        "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 0., 0., 0.\n0.\n1, 2, " in body, body
+    # a *DEPVAR at the count already: left as it is
+    body, _, rep = convert_str(deck.format(rec), ccx_version="2.24")
+    assert "*DEPVAR\n10,\n" in body and "written as" not in rep.text()
 
 
 def test_ccx_state_count_follows_the_cards_that_raise_it():
@@ -28666,6 +28683,11 @@ def test_ccx_state_count_follows_the_cards_that_raise_it():
     assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED", "1e6") == 9
     assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1e6") == 0
     assert count("*ELASTIC", "1., 0.3", "*RATE DEPENDENT, TYPE=JOHNSON COOK", "1., 1.") == 9
+    # read after *INITIAL CONDITIONS (readinput.c's last group): only the final count
+    mohr = ["*NODE", "1, 0., 0., 0.", "*MATERIAL, NAME=M", "*DEPVAR", "4", "*MOHR COULOMB", "30., 10.",
+            "*STEP", "*SURFACE INTERACTION, NAME=I", "*FRICTION", "0.2,"]
+    assert A.ccx_state_count(mohr) == 4 and A.ccx_state_count(mohr[:-3], final=True) == 7 and \
+        A.ccx_state_count(mohr, final=True) == 9
     assert count("*DEPVAR", "25", "*ELASTIC", "1., 0.3", "*PLASTIC", "1., 0.") == 25
 
 
