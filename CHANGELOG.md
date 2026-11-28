@@ -168,9 +168,10 @@ entries. The GitHub release notes use the same section.
   frequency step is in the same deck); `*STATIC, LONG TERM` with viscoelasticity (and ADIABATIC,
   FULLY PLASTIC where they act); `*CONTACT DAMPING` given as a fraction of critical damping
   (commented out: ccx would read it as a coefficient); a BC released in a step whose amplitude
-  Abaqus ramps, in a plastic, creeping, contact or dynamic model (Abaqus ramps its reaction off;
-  ccx frees it at once); a base state solved again in one static step after a base step that is
-  not static, or with a plastic or creeping material.
+  Abaqus ramps, in a model whose answer depends on the path (plasticity, creep, a user material
+  with state variables, contact, inertia; Abaqus ramps its reaction off, ccx frees it at once); a
+  base state solved again in one static step after a base step that is not static, or with such a
+  material.
 
 * **Testing on ccx 2.23 and 2.24.** The validation suite now also runs on ccx 2.24 and says
   which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
@@ -676,11 +677,12 @@ entries. The GitHub release notes use the same section.
     Abaqus ramps (its default per procedure, Analysis 6.1.2, or `*STEP, AMPLITUDE=RAMP`: static,
     steady-state coupled, quasi-static dynamic): noted (Abaqus replaces a removed BC by its
     reaction and takes that off over the step; ccx frees the DOF at once), warned with reduced
-    physics with plasticity or creep in a material a section uses, contact, friction or a
-    `*DYNAMIC` step.
+    physics with plasticity, creep or a user material with state variables (`*DEPVAR`) in a
+    material a section uses, contact, friction or a `*DYNAMIC` step. DOFs a node lacks in Abaqus
+    (3-6 in a plane model) carry no reaction and are not counted.
   - The ccx step that solves the base state again before a load case is flagged as reduced
     physics after a base step that is not static (a linear `*GEOSTATIC` one counts as static) or
-    with plasticity or creep in a material a section uses.
+    with plasticity, creep or a user material with state variables in a material a section uses.
   - A static perturbation step before a general step: the warning and the "base value is added"
     note say that ccx's results there are the base state plus the perturbation.
   - `validate_with_ccx.py`: `frequency_card_fields` (SUBSPACE and LANCZOS lines against the plain

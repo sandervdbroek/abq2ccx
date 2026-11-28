@@ -28733,6 +28733,20 @@ def test_bc_released_in_a_static_step():
     unused = STEEL + "*Material, name=P\n*Elastic\n1000., 0.3\n*Plastic\n1., 0.\n"
     _, conv, rep = convert_str(deck.format(unused))
     assert "the end state is the same here" in rep.text()
+    # DOFs a plane model does not have (an ENCASTRE's 3-6) carry no reaction: nothing released
+    plane = Q4 + "*Boundary\nL, ENCASTRE\n*Step\n*Static\n*Cload\n2, 1, 1.\n*End Step\n*Step\n*Static\n" \
+        "*Boundary, op=NEW\nL, {}\n*End Step\n"
+    _, conv, rep = convert_str(plane.format("1, 2"))
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(plane.format("1, 1"))
+    assert "releases held DOFs in step(s) 2" in rep.text()
+    # a user material with state variables (a plasticity UMAT) is path-dependent; without, not
+    umat = STEEL.replace("*Elastic\n210000., 0.3\n", "*Depvar\n{}\n*User Material, constants=2\n210000., 0.3\n")
+    _, conv, rep = convert_str(deck.format(umat.format("13,")))
+    assert "With a user material with state variables the path matters" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(deck.format(umat.replace("*Depvar\n{}\n", "")))
+    assert "the end state is the same here" in rep.text()
 
 
 def test_resolved_base_flagged_where_not_one_static_solve():
@@ -28752,6 +28766,9 @@ def test_resolved_base_flagged_where_not_one_static_solve():
     _, conv, rep = convert_str(model.replace("*Step", "*Material, name=P\n*Elastic\n1., 0.\n*Plastic\n1., 0.\n"
                                              "*Step", 1) + "*Step\n*Geostatic\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
     assert "ccx step(s) 3 solve the base state again" in rep.text() and "come to another state" not in rep.text()
+    _, conv, rep = convert_str(model.replace("*Elastic\n1000., 0.\n", "*Depvar\n5,\n*User Material, constants=2\n"
+                                             "1000., 0.\n") + "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "a material in use is a user material with state variables" in rep.text()
 
 
 def test_perturbation_before_general_step_says_results_are_totals():

@@ -23001,12 +23001,50 @@ class _Materials:
             return False
         return (st.cards[0].uparam("AMPLITUDE") or default) == "RAMP"
 
-    def _inelastic_in_use(self, blocks: List[Block]) -> bool:
-        """Whether a material that a section uses yields or creeps in ccx (a *PLASTIC card the
-        converter keeps, or *CREEP: _yielding_materials), after _plan_material_cards."""
-        return any((b.keyword == "PLASTIC" and self._plastic_kept(b) or b.keyword == "CREEP") and
-                   (self._card_material.get(id(b)) or "").upper() in self._used_materials
-                   for b in blocks)
+    def _inelastic_in_use(self, blocks: List[Block]) -> List[str]:
+        """What makes a material that a section uses path-dependent, after
+        _plan_material_cards: "plasticity or creep" (a *PLASTIC card the converter keeps, or
+        *CREEP: _yielding_materials), "a user material with state variables" (*USER MATERIAL
+        with a *DEPVAR above 0, as a plasticity UMAT)."""
+        def used(b: Block) -> Optional[str]:
+            mat = (self._card_material.get(id(b)) or "").upper()
+            return mat if mat in self._used_materials else None
+        why = []
+        if any((b.keyword == "PLASTIC" and self._plastic_kept(b) or b.keyword == "CREEP") and used(b)
+               for b in blocks):
+            why.append("plasticity or creep")
+        states = set()
+        for b in blocks:
+            if b.keyword == "DEPVAR" and used(b):
+                vals = [x for r in merged_data_records(b) for x in r if x != ""]
+                try:
+                    if int(float(vals[0])) > 0:
+                        states.add(used(b))
+                except (IndexError, ValueError, OverflowError):
+                    pass
+        if any(b.keyword == "USER MATERIAL" and used(b) in states for b in blocks):
+            why.append("a user material with state variables")
+        return why
+
+    def _abaqus_dof_test(self) -> Callable[[object, int], bool]:
+        """A test whether node ``n`` has DOF ``d`` in Abaqus, so that a BC there can bear a load:
+        the in-plane translations always, DOF 3 off 2-D models and their nodes, rotations on
+        shell, beam and reference nodes (in a 2-D model only the in-plane one, 6)."""
+        # a 2-D model: plane and axisymmetric elements, 2-D beams, rigid elements and
+        # connectors, and dimensionless springs and masses only
+        flat = PLANAR_COMPANION_PREFIXES + ("CAX", "CGAX", "DCAX", "RAX", "SAX", "MAX", "MGAX")
+        two_d = bool(self.geom.elements) and all(
+            typ.upper().startswith(flat) or planar_line_type(typ) is not None
+            for typ in {t for t, _conn in self.geom.elements.values()})
+        rotating = self._shell_nodes | self._beam_nodes | self._ref_nodes | set(self._rb_rot.values())
+
+        def carries(n, d: int) -> bool:
+            if d <= 2 or not isinstance(n, int):        # an unresolved set name: assume so
+                return True
+            if two_d:
+                return d == 6 and n in rotating
+            return n not in self._plane_only if d == 3 else n in rotating
+        return carries
 
     def _warn_released_bcs(self, blocks: List[Block]) -> None:
         """A *BOUNDARY, OP=NEW that releases held DOFs in a general step after the first whose
@@ -23019,8 +23057,10 @@ class _Materials:
         *DYNAMIC step)."""
         if not self.steps.steps:
             return
+        carries = self._abaqus_dof_test()           # (DOFs Abaqus has no reaction on: not released)
         given = {id(b): [((n, d), True) for spec, dofs, *_ in self._rate_lines(b)
-                         for n in (self._resolve_nodes(spec) or [spec.upper()]) for d in dofs if d <= 6]
+                         for n in (self._resolve_nodes(spec) or [spec.upper()]) for d in dofs
+                         if d <= 6 and carries(n, d)]
                  for b in blocks if b.keyword == "BOUNDARY"}
         folds = self.steps.states(lambda b: given[id(b)], skip=self.steps.lc2, model=True, blocks=blocks)
         before = set(next(folds))
@@ -23034,7 +23074,7 @@ class _Materials:
         if not released:
             return
         dynamic = any(self.steps.steps[s - 1].procedure.keyword == "DYNAMIC" for s in released)
-        path = [w for w, has in (("plasticity or creep", self._inelastic_in_use(blocks)),
+        path = self._inelastic_in_use(blocks) + [w for w, has in (
                                  ("contact", self._freq_contact or "CONTACT" in self._deck_kws),
                                  ("friction", "FRICTION" in self._deck_kws),
                                  ("inertia", dynamic)) if has]
@@ -23047,8 +23087,9 @@ class _Materials:
             self._reduces("BCs released at once by *BOUNDARY, OP=NEW (Abaqus takes their reactions "
                           "off over the step)")
         else:
-            self.report.note(f"{text}; the end state is the same here (no plasticity, creep or "
-                             f"contact), the increments in between differ.", once=True)
+            self.report.note(f"{text}; the end state is the same here (no plasticity, creep, "
+                             f"stateful user material or contact), the increments in between "
+                             f"differ.", once=True)
 
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
         """Abaqus/Standard's transient *COUPLED TEMPERATURE-DISPLACEMENT neglects inertia
@@ -23175,24 +23216,7 @@ class _Materials:
         # step start (probed: a bar whose top BC carried its load overshoots the same way when
         # a coupled step releases it).  OP=NEW acts on a step's first *BOUNDARY (op_new_cards).
         transient = {n for n, _ in coupled}
-        # a 2-D model: plane and axisymmetric elements, 2-D beams, rigid elements and
-        # connectors, and dimensionless springs and masses only
-        flat = PLANAR_COMPANION_PREFIXES + ("CAX", "CGAX", "DCAX", "RAX", "SAX", "MAX", "MGAX")
-        two_d = bool(self.geom.elements) and all(
-            typ.upper().startswith(flat) or planar_line_type(typ) is not None
-            for typ in {t for t, _conn in self.geom.elements.values()})
-        rotating = self._shell_nodes | self._beam_nodes | self._ref_nodes | set(self._rb_rot.values())
-
-        def carries(n, d: int) -> bool:
-            """Whether node ``n`` has DOF ``d`` in Abaqus, so that a BC there can bear a load:
-            the in-plane translations always, DOF 3 off 2-D models and their nodes, rotations
-            on shell, beam and reference nodes (in a 2-D model only the in-plane one, 6)."""
-            if d <= 2 or not isinstance(n, int):        # an unresolved set name: assume so
-                return True
-            if two_d:
-                return d == 6 and n in rotating
-            return n not in self._plane_only if d == 3 else n in rotating
-
+        carries = self._abaqus_dof_test()
         given = {id(b): [((n, d), True) for spec, dofs, *_ in self._rate_lines(b)
                          for n in (self._resolve_nodes(spec) or [spec.upper()]) for d in dofs
                          if d <= 6 and carries(n, d)]
@@ -50494,18 +50518,19 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         the base state's loads and BCs (BaseStateRestore): the base step's state only where that
         step was static (a linear *GEOSTATIC one is written as *STATIC: _geostatic_steps) and
         the materials in use elastic; after another procedure (*DYNAMIC, *VISCO, a coupled
-        step) or with plasticity or creep in a material a section uses (path-dependent) it comes
-        out another state (warned, reduced physics)."""
-        inelastic = self._inelastic_in_use(blocks)
+        step) or with a path-dependent material that a section uses (_inelastic_in_use) it
+        comes out another state (warned, reduced physics)."""
+        inelastic = [{"plasticity or creep": "a material in use yields or creeps"}.get(w, f"a material in use "
+                                                                                       f"is {w}")
+                     for w in self._inelastic_in_use(blocks)]
         for base, again in self._lc_bases:
-            why = [w for w, has in ((f"the base step is a *{base} step", base not in (None, "STATIC", "GEOSTATIC")),
-                                    ("a material in use yields or creeps", inelastic)) if has]
+            why = [f"the base step is a *{base} step"] * (base not in (None, "STATIC", "GEOSTATIC")) + inelastic
             if why:
                 self.report.warn(f"ccx step(s) {', '.join(map(str, again))} solve the base state again "
                                  f"before a load case in one static solve, but {' and '.join(why)}, so "
                                  f"they come to another state than the base step's end.", once=True)
                 self._reduces("base state solved again in one static step (a base step that is not "
-                              "static, or a plastic or creeping material)")
+                              "static, or a path-dependent material)")
 
     def _ssd_bands(self, blocks: List[Block]) -> List[Block]:
         """Mode-based *STEADY STATE DYNAMICS steps as ccx 2.23 reads them.
