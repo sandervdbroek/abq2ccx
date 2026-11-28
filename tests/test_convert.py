@@ -30873,16 +30873,64 @@ def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
         assert sorted(conv.geom.nset("COP")) == [1005, 1006, 1007, 1008]
         _, conv, _ = convert_str(f"*Elset, elset=EE, generate\n1, {last}\n" + HEX + "*Nset, nset=FROM, elset=EE\n")
         assert sorted(conv.geom.nset("FROM")) == list(range(1, 9))
-    # *ELCOPY walks its old set as it goes (as before, and as written out): copies whose
-    # labels the set's range holds are copied again
-    _, conv, _ = convert_str("*Elset, elset=EE, generate\n1, 301\n" + HEX +
-                             "*Elcopy, old set=EE, element shift=100, shift nodes=0, new set=EC\n")
-    assert sorted(conv.geom.elements) == [1, 101, 201, 301, 401] and conv.geom.elset("EC") == [101, 201, 301, 401]
-    for line, shift, copies in (("1, 20000001", 10000000, [10000001, 20000001, 30000001]),
-                                ("20000001, 1, -1", 100, [101])):      # (a copy behind the walk)
-        _, conv, _ = convert_str(f"*Elset, elset=EE, generate\n{line}\n" + HEX +
-                                 f"*Elcopy, old set=EE, element shift={shift}, shift nodes=0, new set=EC\n")
-        assert conv.geom.elset("EC") == copies, (line, conv.geom.elset("EC"))
+    # *ELCOPY copies the elements the set holds as the card is read, each once (Abaqus): with
+    # the set itself as NEW SET it never finished, and a copy taking a label that the set's
+    # range or list holds was copied again
+    two = HEX + "*Element, type=C3D8\n2, 1,2,3,4,5,6,7,8\n"
+    for members in ("generate\n1, 8", "generate\n1, 20000001", "generate\n20000001, 1, -1"):
+        _, conv, _ = convert_str(f"*Elset, elset=EE, {members}\n" + two +
+                                 "*Elcopy, old set=EE, element shift=100, shift nodes=0, new set=EE\n")
+        assert sorted(conv.geom.elements) == [1, 2, 101, 102], (members, sorted(conv.geom.elements))
+        assert sorted(set(conv.geom.elset("EE"))) == [1, 2, 101, 102], members
+    for members in ("generate\n1, 301", "\n1, 2", "generate\n301, 1, -1"):
+        _, conv, _ = convert_str(f"*Elset, elset=EE, {members}\n" + HEX +
+                                 "*Elcopy, old set=EE, element shift=1, shift nodes=0, new set=EC\n")
+        assert sorted(conv.geom.elements) == [1, 2] and conv.geom.elset("EC") == [2], (members, conv.geom.elements)
+
+
+def test_a_held_sets_order_is_the_written_out_lists():
+    # whether a part's or an instance's set comes out from the lowest label (a run counting
+    # down) was given up past a million labels; checked against the labels written out
+    for trial in range(4000):
+        rng = random.Random(trial)
+        first, g = rng.randrange(0, 60), rng.randrange(1, 5)
+        pieces = []
+        for _ in range(rng.randrange(1, 5)):
+            k = rng.randrange(0, 8)
+            if rng.random() < 0.8:
+                a = first - g * k + (rng.randrange(-2, 3) if rng.random() < 0.1 else 0)
+                step = rng.choice((-g, -g, -g, g, -2 * g, 2 * g, -1))
+                n = rng.randrange(1, 7)
+                pieces.append(range(a, a + step * n, step))
+            else:
+                pieces.append([first - g * rng.randrange(0, 8) for _ in range(rng.randrange(1, 4))])
+        ids = list(dict.fromkeys(i for p in pieces for i in p))
+        want = len(ids) >= 3 and ids[1] < ids[0] and all(b - a == ids[1] - ids[0] for a, b in zip(ids, ids[1:]))
+        assert A._counts_down(pieces) == want, (trial, pieces, ids)
+    big = 10 ** 9
+    assert A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(1, big, 1)])
+    assert not A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(1, big + 2, 1)])
+    assert A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(7, 1, -3)])
+    assert not A._counts_down([range(big, 0, -2), range(big - 1, 0, -2)])
+
+
+def test_a_gapped_set_keeps_the_elements_a_pass_takes_out():
+    # *ROTARY INERTIA on a set with a gap: the elements taken out of the mesh left the set
+    # before the pass read it, so the card was said to be lost (reduced physics)
+    deck = RIGID_PLATE + ("*ELEMENT, TYPE=MASS, ELSET=PM\n10, 9\n*MASS, ELSET=PM\n6.\n"
+                          "*ELEMENT, TYPE=ROTARYI, ELSET=PI\n11, 9\n*ELSET, ELSET=PIG, GENERATE\n11, 12\n"
+                          "*ROTARY INERTIA, ELSET={}\n1.5, 2., 1., 0., 0., 0.\n*STEP\n*FREQUENCY\n3\n*END STEP\n")
+    (body, conv, rep), (want, base, _) = convert_str(deck.format("PIG")), convert_str(deck.format("PI"))
+    assert conv.reduced_physics == base.reduced_physics and "no rotary-inertia element" not in rep.text(), rep.text()
+    assert body == want, body
+    g = A.Geometry()
+    for e in (1, 2, 3):
+        g.add_element(e, "MASS", [1])
+    g.elsets.hold("S", [range(1, 10 ** 9)])
+    g.remove_element(2)
+    assert g.elset("S") == [1, 2, 3]
+    g.elsets.discard("S", {2})
+    assert g.elset("S") == [1, 3]
 
 
 def test_the_gap_note_counts_each_label_once():
@@ -30922,7 +30970,9 @@ def test_a_long_set_takes_the_labels_the_converter_makes():
     g.elsets.add("S", [1])
     g.add_element(4, "MASS", [])
     assert g.elset("S") == [1, 3, 4, 1]
-    g.remove_element(3)
+    g.remove_element(3)                     # (still a member, as of a set written out)
+    assert g.elset("S") == [1, 3, 4, 1]
+    g.elsets.discard("S", {3})
     assert g.elset("S") == [1, 4, 1]
     g.elsets["S"] = [4]
     g.add_element(5, "MASS", [])

@@ -48,7 +48,6 @@ import difflib
 import functools
 import gc
 import glob
-import heapq
 import itertools
 import json
 import math
@@ -3111,36 +3110,41 @@ class SetTable(dict):
 
 
 class MeshLabels:
-    """The node and element labels in use in a mesh (Geometry's dicts, never replaced), and
+    """The node and element labels of a mesh (Geometry's dicts and sets, never replaced), and
     what a held set's segments (SetTable) hold of them: a list's labels as written, a GENERATE
-    range's those in use, a Members segment's each once."""
+    range's those there are, a Members segment's each once.  An element label the converter
+    took out (``removed``) stays one of them, as in a set written out, until a pass takes it
+    out of the set (SetTable.discard)."""
 
-    def __init__(self, nodes: dict, elements: dict, aside: set) -> None:
-        self.nodes, self.elements, self.aside = nodes, elements, aside
+    def __init__(self, nodes: dict, elements: dict, aside: set, removed: set) -> None:
+        self.nodes, self.elements, self.aside, self.removed = nodes, elements, aside, removed
         # kind -> (state, the labels in use in order) for within
         self._ordered: Dict[str, Tuple[tuple, List[int]]] = {}
 
     def state(self, kind: str) -> tuple:
-        """What differs once other node (``N``) or element (``E``) labels are in use (a new
-        one comes last in its dict)."""
+        """What differs once the node (``N``) or element (``E``) labels are others (a new one
+        comes last in its dict)."""
         mesh = self.nodes if kind == "N" else self.elements
-        return len(mesh), next(reversed(mesh), None), len(self.aside) if kind == "E" else 0
+        return (len(mesh), next(reversed(mesh), None)) + \
+            ((len(self.aside), len(self.removed)) if kind == "E" else ())
 
-    def in_use(self, kind: str, label: int) -> bool:
-        return label in self.nodes if kind == "N" else label in self.elements or label in self.aside
+    def there(self, kind: str, label: int) -> bool:
+        return label in self.nodes if kind == "N" else \
+            label in self.elements or label in self.aside or label in self.removed
 
     def within(self, kind: str, rng: range) -> List[int]:
-        """The labels in use that the range ``rng`` holds, in its order: found through the
-        range or, one longer than the mesh, through the mesh's labels in order."""
+        """The labels that the range ``rng`` holds, in its order: found through the range or,
+        one longer than the mesh, through the mesh's labels in order."""
         if len(rng) <= len(self.nodes if kind == "N" else self.elements):
             if kind == "N":
                 return list(filter(self.nodes.__contains__, rng))
-            return [i for i in rng if i in self.elements or i in self.aside]
+            return [i for i in rng if self.there(kind, i)]
         state = self.state(kind)
         if self._ordered.get(kind, (None,))[0] != state:
             mesh = self.nodes if kind == "N" else self.elements
+            others = (self.aside | self.removed) if kind == "E" else ()
             self._ordered[kind] = (state, sorted(itertools.chain(
-                mesh, (i for i in (self.aside if kind == "E" else ()) if i not in mesh))))
+                mesh, (i for i in others if i not in mesh))))
         ordered = self._ordered[kind][1]
         if not rng:
             return []
@@ -3166,11 +3170,12 @@ class MeshLabels:
         return ids
 
     def complete(self, kind: str, segments: Sequence) -> bool:
-        """Whether every label of the segments' ranges is in use."""
-        count = len(self.nodes) if kind == "N" else len(self.elements) + len(self.aside)
+        """Whether every label of the segments' ranges is there."""
+        count = len(self.nodes) if kind == "N" else \
+            len(self.elements) + len(self.aside) + len(self.removed)
         for part in segments:
             if isinstance(part, range):
-                if len(part) > count or not all(self.in_use(kind, i) for i in part):
+                if len(part) > count or not all(self.there(kind, i) for i in part):
                     return False
             elif isinstance(part, Members) and not self.complete(kind, part.segments):
                 return False
@@ -3192,7 +3197,7 @@ class Geometry:
         self.aside: set = set()
         # element labels the converter took out of the mesh (remove_element)
         self.removed: set = set()
-        self.labels = MeshLabels(self.nodes, self.elements, self.aside)
+        self.labels = MeshLabels(self.nodes, self.elements, self.aside, self.removed)
         self.nsets: SetTable = SetTable(self.labels, "N")
         self.elsets: SetTable = SetTable(self.labels, "E")
         # the highest node / element label in use (top_node, top_element; None: not known)
@@ -3261,28 +3266,6 @@ class Geometry:
     def elset(self, name: str) -> List[int]:
         return self.elsets.get(name.upper(), [])
 
-    def walk_elset(self, name: str) -> Iterator[int]:
-        """Element set ``name``'s members in a walk of its list written out: an element made
-        during the walk whose label a range of the set holds further on is walked too
-        (*ELCOPY, which walks its old set as it makes the copies, copies those again)."""
-        held = self.elsets.held.get(name)
-        if held is None:
-            yield from list(self.elsets.get(name, []))
-            return
-        for piece in _pieces(held):
-            if not isinstance(piece, range):
-                yield from piece
-                continue
-            way = 1 if piece.step > 0 else -1
-            ahead = [way * i for i in self.labels.within("E", piece)]       # (a heap: sorted)
-            while ahead:
-                eid = way * heapq.heappop(ahead)
-                count = len(self.elements)
-                yield eid
-                for new in itertools.islice(reversed(self.elements), len(self.elements) - count):
-                    if new in piece and way * new > way * eid:
-                        heapq.heappush(ahead, way * new)
-
     def settle(self) -> None:
         """The mesh is read: a held set whose ranges name only labels it has is written out
         (no later label is one of theirs); the others stay held."""
@@ -3345,17 +3328,35 @@ def _ranges_of(segments: Sequence) -> List[range]:
 
 
 def _counts_down(segments: Sequence) -> bool:
-    """Whether set_block would turn the labels of ``segments``, each once, around: a run
-    counting down (written as GENERATE from the lowest).  A list of more than a million
-    labels in several pieces stays as it is."""
+    """Whether set_block would turn the labels of ``segments``, each once, around: a run of
+    three or more counting down (written as GENERATE from the lowest).  Decided from the
+    ranges' ends and steps, whatever their length."""
     pieces = [p for p in _pieces(segments) if len(p)]
-    if len(pieces) == 1 and isinstance(pieces[0], range):
-        return pieces[0].step < 0 and len(pieces[0]) >= 3
-    if sum(map(len, pieces)) > 10 ** 6:
+    if not pieces:
         return False
-    ids = dedup(list(itertools.chain.from_iterable(pieces)))
-    return len(ids) >= 3 and ids[1] < ids[0] and \
-        all(b - a == ids[1] - ids[0] for a, b in zip(ids, ids[1:]))
+    first = pieces[0][0]
+    second = next((i for p in pieces for i in (p[:2] if isinstance(p, range) else p) if i != first),
+                  None)
+    if second is None or second > first:
+        return False
+    step, low = first - second, first           # the run so far: first down to low
+    for piece in pieces:
+        for part in ([piece] if isinstance(piece, range) else (range(i, i + 1) for i in piece)):
+            if max(part[0], part[-1]) > first or (first - part[0]) % step or \
+                    len(part) > 1 and part.step % step:
+                return False                    # above the run, or off its labels
+            if part.step > 0:                   # (those below the run come from the lowest)
+                new = len(range(part[0], min(low, part[-1] + 1), part.step))
+                if new and (new > 1 or part[0] != low - step):
+                    return False
+                low = min(low, part[0])
+                continue
+            seen = len(range(part[0], low - 1, part.step)) if part[0] >= low else 0
+            if seen < len(part):                # the rest goes on down from low
+                if part[seen] != low - step or len(part) - seen > 1 and part.step != -step:
+                    return False
+                low = part[-1]
+    return (first - low) // step >= 2
 
 
 def distinct_labels(ranges: Sequence[range]) -> int:
@@ -4887,10 +4888,12 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     created: List[int] = []
     kept: Dict[str, bool] = {}                  # type -> a continuum element (else not one)
     flipped = 0
-    for eid in geom.walk_elset(old.upper()):
-        if eid not in geom.elements:
-            continue
-        typ, conn = geom.elements[eid]
+    # the elements the set holds as the card finds it, each copied once (Abaqus *ELCOPY: those
+    # "that belong to this set at the time this option is encountered"), also when NEW SET is
+    # the set itself or a copy takes the label of an element still to be copied
+    source = {e: (geom.elements[e], geom.onodes.get(e)) for e in geom.elset(old)
+              if e in geom.elements}
+    for eid, ((typ, conn), onode) in source.items():
         conn = [c + nshift for c in conn]
         if reflect:
             dim = 3 if typ.upper().startswith(CONTINUUM_3D_PREFIXES) else \
@@ -4903,8 +4906,8 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
                 kept[typ] = bool(dim)
         new_id = eid + eshift
         geom.add_element(new_id, typ, conn)
-        if eid in geom.onodes:                      # a beam's n1 node
-            geom.onodes[new_id] = geom.onodes[eid] + nshift
+        if onode is not None:                       # a beam's n1 node
+            geom.onodes[new_id] = onode + nshift
         created.append(new_id)
         if new:
             geom.add_to_elset(new, [new_id])
@@ -9842,7 +9845,7 @@ class _Mesh:
                     ranges: List[range]) -> Tuple[int, int]:
         """The labels of a set's GENERATE ``ranges`` that name nothing: those among its
         members ``raw`` that are not written (``ids`` are), and those that never named a
-        node or element of the mesh (the converter's removals aside)."""
+        node or element (MeshLabels.within)."""
         pool = self.geom.nodes if kind == "N" else self.geom.elements
         gone = [i for i in raw if i not in pool] if len(raw) > len(ids) else []
         left = set(gone)
@@ -9853,12 +9856,8 @@ class _Mesh:
                                    [i for i in rng if i in left])
         among = [i for i in gone if i not in left]
         there = set(among)
-        removed = self.geom.removed if kind == "E" else set()
-        for rng in ranges:                       # (connectors, surface elements: no gap)
+        for rng in ranges:               # (connectors, surface elements, removed ones: no gap)
             there.update(self.geom.labels.within(kind, rng))
-            if removed:                          # (through the shorter of the two)
-                few, many = (removed, rng) if len(removed) < len(rng) else (rng, removed)
-                there.update(i for i in few if i in many)
         return len(among), distinct_labels(ranges) - len(there)
 
     def handle_mass(self, b: Block) -> List[str]:
