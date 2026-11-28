@@ -123,8 +123,8 @@ A ratio over a scale from ccx's output (ccx_ratio) fails its check when that sca
 globs, comma-separated) and the checks whose results they read, in their usual order.
 
 Exits 0 if every available check passes (or ccx is not installed — then it skips with
-a clear message), 1 if a check fails.  Requires CalculiX 2.23:
-``conda install -c conda-forge calculix=2.23``.
+a clear message), 1 if a check fails.  Requires CalculiX 2.23 or 2.24:
+``conda install -c conda-forge calculix``.
 """
 
 import argparse
@@ -151,13 +151,14 @@ def find_ccx():
     return A.find_ccx()
 
 
-def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None):
-    """Convert ``path`` to ``out_inp``; returns the report and the converter (``setup``: called
-    with the converter before it converts)."""
+def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx_version=None):
+    """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: the converter's default);
+    returns the report and the converter (``setup``: called with the converter before it
+    converts)."""
     rep = A.Report()
     blocks = A.read_blocks(path, rep)
     conv = A.Converter(rep, type("O", (), {"solid_dof": False, "approximate": approximate,
-                                           "abaqus_umat": abaqus_umat})())
+                                           "abaqus_umat": abaqus_umat, "ccx_version": ccx_version})())
     if setup is not None:
         setup(conv)
     body = conv.convert(blocks)                     # convert first: the header lists warnings
@@ -21651,6 +21652,292 @@ def check_table_temperatures(ccx, env, tmp, shared):
               f"initial temperatures): as with E 2000, Abaqus' value at 0 ({err:.1e} apart, |u| {moved:.4g}; "
               f"before: twice as soft)")
     return 0 if ok else 1
+
+
+@check("history_output_global_axes", "history *NODE OUTPUT on a *TRANSFORM node: printed in global "
+       "axes, as the .frd")
+def check_history_output_global_axes(ccx, env, tmp, shared):
+    # Abaqus' history output is in global axes; ccx's *NODE PRINT prints a *TRANSFORM node in its
+    # local ones unless GLOBAL=YES (task 182).  A cube under a cylindrical transform on its top
+    # face: node 7's printed displacement against the global one of the .frd
+    review_run = shared["review_run"]
+    deck = ("*NODE, NSET=NALL\n1, 1., 0., 0.\n2, 2., 0., 0.\n3, 2., 1., 0.\n4, 1., 1., 0.\n"
+            "5, 1., 0., 1.\n6, 2., 0., 1.\n7, 2., 1., 1.\n8, 1., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*NSET, NSET=MON\n7\n*TRANSFORM, NSET=TOP, TYPE=C\n0., 0., 0., 0., 0., 1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 1, 1.\n*OUTPUT, FIELD\n*NODE OUTPUT\n"
+            "U\n*OUTPUT, HISTORY\n*NODE OUTPUT, NSET=MON\nU1, U2, U3\n*END STEP\n")
+
+    def read(dat):
+        frd = os.path.join(os.path.dirname(dat), "job.frd")
+        blocks = frd_blocks(frd, "DISP") if os.path.exists(frd) else []
+        printed = dat_displacements(dat)
+        return (printed.get(7), blocks[-1][1].get(7)[:3]) if blocks and 7 in blocks[-1][1] else None
+    got = review_run(deck, "history_output_global_axes", read)
+    ok = bool(got and got[0])
+    if ok:
+        (u, frd) = got
+        err, mag = max(abs(a - b) for a, b in zip(u, frd)), max(abs(x) for x in frd)
+        ok = err <= 1e-5 * mag and mag > 1e-3      # (the .frd prints 6 digits)
+        print(f"{'PASS' if ok else 'FAIL'}  history_output_global_axes (a cube, its top under a "
+              f"cylindrical *TRANSFORM, history U of node 7): printed ({u[0]:.6g}, {u[1]:.6g}, "
+              f"{u[2]:.6g}) = the .frd's global ({frd[0]:.6g}, {frd[1]:.6g}, {frd[2]:.6g}), "
+              f"{err:.1e} apart (before: in local axes, 1.7506e-2, -3.94e-4)")
+    elif got:
+        print("FAIL  history_output_global_axes: node 7 printed in local axes (no GLOBAL=YES row)")
+    return 0 if ok else 1
+
+
+@check("beam_section_forces", "beam SF / SM as ccx's *EL FILE, SECTION FORCES: a cantilever against "
+       "beam theory")
+def check_beam_section_forces(ccx, env, tmp, shared):
+    # Abaqus' SF / SM on beams -> *EL FILE, SECTION FORCES, OUTPUT=2D (task 182): ccx writes the
+    # section forces in place of the stresses at the beam nodes (yy the shear along n2, yz the
+    # moment about n1).  A B32 cantilever, tip load 10 along y, n1 along z: V = -10 throughout
+    # (along n2 = -y), M = 10 (2 - x)
+    review_run = shared["review_run"]
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0.5, 0., 0.\n5, 1.5, 0., 0.\n"
+            "*ELEMENT, TYPE=B32, ELSET=BEAM\n1, 1, 4, 2\n2, 2, 5, 3\n*NSET, NSET=TIP\n3\n"
+            "*BEAM SECTION, ELSET=BEAM, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n*BOUNDARY\n1, 1, 6\n*STEP\n*STATIC\n"
+            "*CLOAD\nTIP, 2, 10.\n*OUTPUT, FIELD\n*NODE OUTPUT, NSET=TIP\nU\n*ELEMENT OUTPUT\n"
+            "SF, SM\n*END STEP\n")
+
+    def read(dat):
+        frd = os.path.join(os.path.dirname(dat), "job.frd")
+        s = frd_blocks(frd, "STRESS") if os.path.exists(frd) else []
+        u = frd_blocks(frd, "DISP") if os.path.exists(frd) else []
+        return (s[-1][1], u[-1][1]) if s and u else None
+
+    got = review_run(deck, "beam_section_forces", read)
+    ok = bool(got)
+    if ok:
+        sf, disp = got
+        x = {1: 0.0, 4: 0.5, 2: 1.0, 5: 1.5, 3: 2.0}
+        err_v = max(abs(sf[n][1] + 10.0) for n in x if n in sf) if sf else math.inf
+        err_m = max(abs(sf[n][4] - 10.0 * (2.0 - x[n])) for n in x if n in sf) if sf else math.inf
+        tip = disp.get(3, [0.0, 0.0])[1]
+        ok = len(sf) >= 5 and err_v <= 1e-3 and err_m <= 1e-3 and tip > 1.0
+        print(f"{'PASS' if ok else 'FAIL'}  beam_section_forces (a B32 cantilever, tip load 10, "
+              f"SF / SM): shear -10 within {err_v:.1e}, moment 10 (2 - x) at the 5 beam nodes within "
+              f"{err_m:.1e}, tip deflection {tip:.4g} (before: SF / SM dropped)")
+    # an L-frame must NOT get the card: ccx averages the members' section forces at the corner,
+    # each in its own axes (PR #48 review: N -7.5, V -2.5 along the column for -10 and 0)
+    frame = deck.replace("5, 1.5, 0., 0.\n", "5, 1.5, 0., 0.\n6, 2., 0., 0.5\n7, 2., 0., 1.\n").replace(
+        "2, 2, 5, 3\n", "2, 2, 5, 3\n3, 3, 6, 7\n").replace("*NSET, NSET=TIP\n3\n", "*NSET, NSET=TIP\n7\n")
+    src, inp = os.path.join(tmp, "beam_section_forces_frame_src.inp"), os.path.join(tmp, "beam_section_forces_frame.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(frame)
+    rep, _conv = convert(src, inp)
+    with open(inp, encoding="utf-8") as fh:
+        text = fh.read()
+    framed = "SECTION FORCES" not in "\n".join(ln for ln in text.splitlines() if not ln.startswith("**")) \
+        and "beams meet at an angle" in rep.text()
+    print(f"{'PASS' if framed else 'FAIL'}  beam_section_forces_frame (an L-frame of B32, SF / SM): "
+          f"no SECTION FORCES card, the reason noted")
+    return (0 if ok else 1) + (0 if framed else 1)
+
+
+FRICTION_BLOCKS = """*Heading
+A block pushed sideways on another under pressure (task 177)
+*Node
+1, 0., 0., -1.
+2, 1., 0., -1.
+3, 1., 1., -1.
+4, 0., 1., -1.
+5, 0., 0., 0.
+6, 1., 0., 0.
+7, 1., 1., 0.
+8, 0., 1., 0.
+11, 0., 0., 0.
+12, 1., 0., 0.
+13, 1., 1., 0.
+14, 0., 1., 0.
+15, 0., 0., 1.
+16, 1., 0., 1.
+17, 1., 1., 1.
+18, 0., 1., 1.
+*Element, type=C3D8, elset=EBOT
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Element, type=C3D8, elset=ETOP
+2, 11, 12, 13, 14, 15, 16, 17, 18
+*Nset, nset=NBOT
+1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=NTOP
+11, 12, 13, 14, 15, 16, 17, 18
+*Material, name=STEEL
+*Elastic
+210000., 0.3
+*Solid Section, elset=EBOT, material=STEEL
+*Solid Section, elset=ETOP, material=STEEL
+*Surface, name=SMAST
+1, S2
+*Surface, name=SSLAV
+2, S1
+*Surface Interaction, name=SI
+*Surface Behavior, pressure-overclosure=LINEAR
+1.E6
+*Friction
+0.3,
+*Contact Pair, interaction=SI
+SSLAV, SMAST
+*Boundary
+NBOT, 1, 3
+NTOP, 2, 2
+*Step, inc=100
+*Static
+0.5, 1.
+*Boundary
+NTOP, 1, 1, 0.001
+*Dload
+2, P2, 10.
+*Node Print, nset=NTOP, totals=ONLY
+RF
+*End Step
+"""
+
+
+@check("friction_stick_slope", "a block pushed sideways under pressure: the friction force mu N "
+       "(ccx 2.24 has no default stick slope)")
+def check_friction_stick_slope(ccx, env, tmp, shared):
+    # The converter writes *FRICTION's stick slope as ccx 2.23 filled it in (half the first
+    # material's first constant): ccx 2.24 fills in none and lost the friction (a tangential
+    # reaction 0).  The top block slides 0.001 over the bottom one under a pressure of 10 on
+    # an area of 1 (the stick force at that slip, 105000 * 0.001, is above mu N): the
+    # tangential reaction on it is mu N = 3, the normal one 10.
+    got = shared["review_run"](FRICTION_BLOCKS, "friction_stick_slope", dat_totals)
+    if not got:
+        return 1
+    fx, _fy, fz = got[-1]
+    ok = abs(fx / 3.0 - 1) < 1e-3 and abs(abs(fz) / 10.0 - 1) < 1e-3
+    print(f"{'PASS' if ok else 'FAIL'}  friction_stick_slope (*FRICTION mu 0.3, no stick slope given): "
+          f"tangential reaction {fx:.5f} (mu N = 3), normal {fz:.4f} (10)")
+    return 0 if ok else 1
+
+
+YEOH_CUBE = """*Heading
+A Yeoh cube with D2 = D3 = 0 in confined compression (task 177)
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=NALL, generate
+1, 8, 1
+*Nset, nset=X0
+1, 4, 5, 8
+*Nset, nset=X1
+2, 3, 6, 7
+*Material, name=RUBBER
+*Hyperelastic, yeoh
+1., 0.1, 0.01, 0.01, 0., 0.
+*Solid Section, elset=EALL, material=RUBBER
+*Boundary
+NALL, 2, 3
+X0, 1, 1
+*Step, nlgeom, inc=100
+*Static
+0.1, 1.
+*Boundary
+X1, 1, 1, -0.2
+*El Print, elset=EALL
+S
+*End Step
+"""
+
+
+@check("hyperelastic_zero_higher_d", "a Yeoh cube with D2 = D3 = 0 in confined compression: the "
+       "stresses against the closed form (ccx 2.24 stops on a zero D2)")
+def check_hyperelastic_zero_higher_d(ccx, env, tmp, shared):
+    # A zero D2 / D3 is written as 1e30, so its term vanishes as in Abaqus: ccx 2.24 stops on
+    # a zero one, ccx 2.23 put (0.1 / mu0)^i there (S11 -68.87 here).  Uniaxial strain to a
+    # stretch of 0.8 (J = 0.8): Cauchy stress (2 / J) dU/dI1b dev(Bb) + 2 (J - 1) / D1.
+    lam, c10, c20, c30, d1 = 0.8, 1.0, 0.1, 0.01, 0.01
+    jb = lam ** (-2.0 / 3.0)
+    i1 = jb * (lam * lam + 2.0)
+    w1 = c10 + 2.0 * c20 * (i1 - 3.0) + 3.0 * c30 * (i1 - 3.0) ** 2
+    p = 2.0 * (lam - 1.0) / d1
+    ref = [2.0 / lam * w1 * jb * (lam * lam - (lam * lam + 2.0) / 3.0) + p,
+           2.0 / lam * w1 * jb * (1.0 - (lam * lam + 2.0) / 3.0) + p]
+    got = shared["review_run"](YEOH_CUBE, "hyperelastic_zero_higher_d", lambda dat: dat_el_stress(dat, 1))
+    if not got:
+        return 1
+    err = max(abs(got[0] / ref[0] - 1), abs(got[1] / ref[1] - 1), abs(got[2] / ref[1] - 1))
+    ok = err < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  hyperelastic_zero_higher_d (YEOH, D2 = D3 = 0, stretch 0.8 "
+          f"confined): S11 {got[0]:.5f} ({ref[0]:.5f}), S22 {got[1]:.5f} ({ref[1]:.5f}); "
+          f"{err * 100:.4f}% off")
+    return 0 if ok else 1
+
+
+@check("explicit_increment_by_version", "explicit C3D8R and C3D8I bars: ccx's stable increment "
+       "against the converter's estimate for the ccx that runs (2.24 changed both elements' "
+       "factors), and the C3D8R bar's 20 output frames against 1-D wave theory")
+def check_explicit_increment_by_version(ccx, env, tmp, shared):
+    # The converter turns Abaqus' 20 output intervals of an explicit step into a FREQUENCY from
+    # its copy of ccx's stable increment (COURANT_FACTORS): ccx 2.24 raised C3D8R's factor from
+    # 0.625 to 0.938 and C3D8I's from 0.125 to 0.9, so the copy follows the target version.
+    # The version comes from the binary; a build that says "Version DEVELOPMENT" is the
+    # version whose estimate ccx's printed increment matches.  examples/
+    # explicit_default_output_bar.inp as C3D8R (wave check as explicit_default_output_bar) and
+    # C3D8I (increment only: ccx 2.23 lumps C3D8I's mass wrongly in explicit steps).
+    with open(os.path.join(EXAMPLES, "explicit_default_output_bar.inp"), encoding="utf-8") as fh:
+        bar = fh.read()
+    known = A.ccx_version(ccx, {**os.environ, **env})
+    failures, target = 0, known if known in A.CCX_VERSIONS else None
+    for typ in ("C3D8R", "C3D8I"):
+        src = os.path.join(tmp, f"explicit_{typ}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(bar.replace("type=C3D8,", f"type={typ},"))
+        est, decks = {}, {}
+        for v in A.CCX_VERSIONS:
+            decks[v] = os.path.join(tmp, f"explicit_{typ}_{v.replace('.', '')}.inp")
+            _rep, conv = convert(src, decks[v], ccx_version=v)
+            est[v] = conv._explicit_stable_increment([], None)
+        d, status, out = run_ccx(ccx, env, decks[target or A.CCX_TARGET_DEFAULT])
+        m = re.search(r"Volumetric COURANT initial stable time increment:\s*(\S+)", out)
+        dt = float(m.group(1)) if m else None
+        hits = [v for v in A.CCX_VERSIONS if dt and abs(dt / est[v] - 1) < 1e-3]
+        if target is None and len(hits) == 1:
+            target = hits[0]
+        ok = status == "solved" and target in hits and len(hits) == 1
+        print(f"{'PASS' if ok else 'FAIL'}  explicit_increment_by_version ({typ} bar, ccx says "
+              f"{known or 'no version'}): ccx's increment {dt} against the converter's "
+              + ", ".join(f"{est[v]:.6g} for {v}" for v in A.CCX_VERSIONS) + f" ({status})")
+        failures += 0 if ok else 1
+        if typ != "C3D8R" or not ok:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        if decks[target] != decks[target or A.CCX_TARGET_DEFAULT] or known not in A.CCX_VERSIONS:
+            shutil.rmtree(d, ignore_errors=True)
+            d, status, out = run_ccx(ccx, env, decks[target])
+        with open(decks[target], encoding="utf-8") as fh:
+            freq = re.search(r"\*NODE FILE, FREQUENCY=(\d+)", fh.read())
+        disp = frd_blocks(os.path.join(d, "job.frd"), "DISP")
+        shutil.rmtree(d, ignore_errors=True)
+        v0, length, c = -1000.0, 200.0, math.sqrt(210000.0 / 7.85e-9)
+        if status != "solved" or not freq or not 20 <= len(disp) <= 23:
+            print(f"FAIL  explicit_increment_by_version (C3D8R bar, for ccx {target}): {status}, "
+                  f"{len(disp)} DISP blocks (expected 20-23), FREQUENCY {freq.group(1) if freq else 'none'}")
+            failures += 1
+            continue
+        tip = [(t, sum(v[n][0] for n in (81, 82, 83, 84)) / 4) for t, v in disp]
+        early = max(abs(u / (v0 * t) - 1) for t, u in tip if t < 0.8 * length / c)
+        peak, ref = min(u for _, u in tip), v0 * length / c
+        ok = early < 1e-3 and abs(peak / ref - 1) < 0.05
+        print(f"{'PASS' if ok else 'FAIL'}  explicit_increment_by_version (C3D8R bar, for ccx {target}): "
+              f"FREQUENCY={freq.group(1)}, {len(disp)} .frd frames for Abaqus' 20 intervals; tip u = "
+              f"v0 t to {early * 100:.2f}% before the wave arrives, peak {peak:+.5f} (v0 L / c = "
+              f"{ref:+.5f})")
+        failures += 0 if ok else 1
+    return failures
 
 
 @check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
