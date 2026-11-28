@@ -12822,6 +12822,13 @@ class _Mesh:
             if len(b.data) > 1 and dof_line(b.data[0]) and self._elset_types(b) == {"DASHPOTA"}:
                 b = Block(b.keyword, b.params, b.data[1:])
             return self.passthrough(self._linear_dashpot(b, b.data))
+        if not self._elset_types(b):            # (_plan_dashpots left them all out)
+            kept = OrderedDict((k, v) for k, v in b.params.items()       # (_settle_instance_axes)
+                               if not (k == "ORIENTATION" and (v or "").strip().upper() in self._axes_unused))
+            return self._comment_out("*DASHPOT card of DASHPOT1 / DASHPOT2 elements all left out (see "
+                                     "above): commented out (ccx stops on a card naming an empty "
+                                     "element set).", [emit_keyword("DASHPOT", kept)] + list(b.data),
+                                     False, warn=False)
         params = OrderedDict((k, v) for k, v in b.params.items() if k != "ORIENTATION")
         nb = self._linear_dashpot(Block(b.keyword, params, b.data[1:]), b.data[1:])
         return [emit_keyword("DASHPOT", nb.params)] + list(nb.data)
@@ -26173,6 +26180,9 @@ class _Axes:
                 own = self._solid_section_orientation(s)
                 if own:
                     plain.setdefault(own, []).append(s)
+                    if s.has("COMPOSITE"):      # (the other orientations its layers name)
+                        rest |= {f.strip().upper() for _t, _m, f in self._section_layers(s)
+                                 if f and _ply_angle(f) is None and f.strip().upper() != own}
                     continue
             rest |= names | ({f.strip().upper() for _t, _m, f in self._section_layers(s) if f}
                              if s.has("COMPOSITE") else set())
@@ -26199,7 +26209,10 @@ class _Axes:
                     ang_dist = rot[1].strip().upper()
             turned = bool(rot) and ang_dist is None and self._orient_rotation.get(name) and \
                 self._orient_rotation[name][1] != 0.0
-            if not (system == "SPHERICAL" or system == "CYLINDRICAL" and turned or ang_dist):
+            # (a cylindrical system without a turn: ccx's own card is exact for plain sections,
+            # but a composite's ply split needs fixed axes, so its composite solid sections only)
+            plies_only = system == "CYLINDRICAL" and not turned and not ang_dist
+            if not (system == "SPHERICAL" or system == "CYLINDRICAL" or ang_dist):
                 continue
             if name not in plain or name not in self.orientations or self._orientation_points(b) is None:
                 if ang_dist:
@@ -26210,14 +26223,17 @@ class _Axes:
             # card names it too (a shell or membrane section, whose own route turns it into axes
             # cards; a composite layer; a connector, spring or coupling): the deck's card stays
             # for them, and handle_orientation writes it or says why not
-            shared = name in other or name in rest
+            takers = [x for x in plain[name] if x.has("COMPOSITE")] if plies_only else plain[name]
+            if not takers:
+                continue
+            shared = name in other or name in rest or len(takers) < len(plain[name])
             if ang_dist and shared:
                 self._ang_dist_why[name] = ("a card other than a section names it too" if name in other
                                             else "a section other than a plain *SOLID SECTION names it too")
             if not ang_dist:
                 if not self._mat_symmetry:
                     self._plan_material_symmetry(blocks)
-                if all(self._direction_free(s) for s in plain[name]):
+                if all(self._direction_free(s) for s in takers):
                     continue        # (it loses nothing as handle_orientation writes it: _plan_shell_axes)
             angles = None
             if ang_dist:
@@ -26232,7 +26248,7 @@ class _Axes:
                 axis = 1
             a, bb, sysname = self.orientations[name]
             lines, axis_off, centre_off, spread = [], [], [], 0.0
-            members = dedup(e for s in plain[name] for e in self._existing(s.param("ELSET") or ""))
+            members = dedup(e for s in takers for e in self._existing(s.param("ELSET") or ""))
             for e in members:
                 conn = [n for n in self.geom.elements[e][1] if n in self.geom.nodes]
                 if not conn:
@@ -26316,7 +26332,7 @@ class _Axes:
                 own = self._fresh_name(f"{base}_SOLID", taken)
                 taken.add(own)
                 copy = Block("ORIENTATION", OrderedDict([("NAME", own)]), [dist]).placed(b)
-                for sec in plain[name]:
+                for sec in takers:
                     self._point_solid_section(sec, name, own)
                 added.append((b, copy))
                 self._register_orientation(copy)
@@ -26327,7 +26343,7 @@ class _Axes:
                 b.params.pop("LOCAL DIRECTIONS", None)   # (its lines went with the rest)
                 b.data = [dist]
                 self._register_orientation(b)
-                for sec in plain[name]:
+                for sec in takers:
                     self._point_solid_section(sec, name, name)
             # the per-element axes carry the turn; its axis stays, about which a composite's
             # layer angles turn (_solid_ply_axes: Abaqus 2017 "Orientations", composite solids)
@@ -26335,6 +26351,8 @@ class _Axes:
             self._orient_rotation[own] = (axis if rot else 1, 0.0)
             self._point_axes[own] = (a, bb, sysname, (axis if rot else 1, 0.0))
             what = ("a spherical system" if system == "SPHERICAL" else
+                    "a cylindrical system on composite solid sections (their ply split needs fixed "
+                    "axes)" if plies_only else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
             whom = f" for its plain solid sections (as {own})" if shared else ""
@@ -26357,7 +26375,7 @@ class _Axes:
         fields = [(f or "").strip().upper() for _t, _m, f in self._section_layers(s)]
         names = {f for f in fields if f and _ply_angle(f) is None}
         if sec:
-            return sec if names <= {sec} else ""
+            return sec          # (a layer naming another orientation keeps it: _point_solid_section)
         return names.pop() if len(names) == 1 and fields and all(f in names for f in fields) else ""
 
     def _point_solid_section(self, s: Block, name: str, to: str) -> None:

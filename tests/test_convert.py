@@ -32354,6 +32354,79 @@ def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
     assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
 
 
+def test_dashpot_card_of_elements_all_left_out_commented():
+    """Task 197 (F2): a *DASHPOT card stayed on the element set of DASHPOT1 elements that were all
+    left out (here: the axes of its orientation, a spherical system, are not known), and ccx
+    stopped on the empty set ('*ERROR reading *DASHPOT: element set DP'): commented out, as a
+    *SPRING card of SPRING1 elements all left out is."""
+    deck = ("*NODE\n1, 1., 0., 1.\n2, 2., 0., 1.\n*ELEMENT, TYPE=T3D2, ELSET=T\n1, 1, 2\n"
+            "*SOLID SECTION, ELSET=T, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*ELEMENT, TYPE=DASHPOT1, ELSET=DP\n50, 2\n*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n"
+            "0., 0., 0., 0., 0., 1.\n*DASHPOT, ELSET=DP, ORIENTATION=O1\n1\n10.\n*BOUNDARY\n1, 1, 3\n"
+            "2, 2, 3\n*STEP\n*STATIC\n*CLOAD\n2, 1, 1.\n*END STEP\n")
+    body, conv, rep = convert_str(deck)
+    assert "\n** *DASHPOT, ELSET=DP" in body and "\n*DASHPOT" not in body, body
+    assert "*DASHPOT card of DASHPOT1 / DASHPOT2 elements all left out" in rep.text()
+
+
+T197_COMP = """*NODE, NSET=NALL
+1, 1.5, 0.3, 0.4
+2, 2.5, 0.3, 0.4
+3, 2.5, 1.3, 0.4
+4, 1.5, 1.3, 0.4
+5, 1.5, 0.3, 1.4
+6, 2.5, 0.3, 1.4
+7, 2.5, 1.3, 1.4
+8, 1.5, 1.3, 1.4
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1
+0.3333333333, 3, M, {l1}
+0.3333333333, 3, M, 45.
+0.3333333333, 3, M, 90.
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def test_composite_solid_on_an_untwisted_cylinder_and_a_mixed_layup():
+    """Task 197 (F3, F4): a composite *SOLID SECTION on a cylindrical system with '3, 0.' or no
+    rotation line, and one whose layer names another orientation, kept the deck's card for the
+    ply split, which needs fixed axes, and ccx stopped (exit 201).  Both take the per-element
+    copy now (validate twins: exact on ccx 2.23 and 2.24); the other layer keeps its own
+    orientation; a plain section on the cylinder keeps ccx's own card."""
+    cyl = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    for rot in ("3, 0.\n", ""):
+        body, conv, rep = convert_str(T197_COMP.format(ori=cyl + rot, l1="0."))
+        assert "*ORIENTATION, NAME=EALL_PLY2_ORI\n" in body, body
+        assert "a cylindrical system on composite solid sections" in rep.text()
+    plain = T197_COMP.format(ori=cyl, l1="0.").replace(
+        "*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1\n0.3333333333, 3, M, 0.\n"
+        "0.3333333333, 3, M, 45.\n0.3333333333, 3, M, 90.\n", "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n")
+    body, conv, rep = convert_str(plain)
+    assert "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n" in body and "O1_AXES" not in body, body
+    mix = ("*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n3, 0.\n"
+           "*ORIENTATION, NAME=O2\n1., 0.2, 0., -0.2, 1., 0.\n3, 30.\n")
+    body, conv, rep = convert_str(T197_COMP.format(ori=mix, l1="O2"))
+    assert "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    assert "ORIENTATION=O2" in body or "EALL_PLY1, MATERIAL=M, ORIENTATION=O2" in body.replace("\n", " ")
+    assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
