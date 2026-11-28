@@ -21,7 +21,9 @@ NaN results, which the solve judge must find in the .dat and the .frd), the natu
 frequencies and buckling loads of planar (B21) beams with a rectangular and a circular
 section, per-element *DISTRIBUTION
 orientations (a C3D8 plate and a composite S8R panel) against the same models written with
-one orientation per element, the material axes of plain shells, membranes and continuum
+one orientation per element, Z RECTANGULAR orientations on an orthotropic block against the
+rectangular card of the same axes, spherical and turned cylindrical ones on orthotropic solids
+against one hand-written orientation per element, the material axes of plain shells, membranes and continuum
 shells whose orientation leaves their plane or has no rotation line (the ply's stiffness at
 Abaqus' direction), of hoop-wound S4 and SC8R cylinders (thin-wall theory), of spheres of
 orthotropic S4R and SC8R shells and SC8R plies with a spherical system (membrane theory) and of a
@@ -12961,6 +12963,137 @@ def check_ssd_prestressed_bar(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+def beam_joint_deck(join, n=8):
+    """Two B31 beams of ``n`` elements each end to end over x = 0 .. 1 and 1 .. 2 (nodes 1 ..
+    n + 1 and 101 .. 101 + n, the joint at x = 1), clamped at x = 0 and pinned at x = 2, a load of
+    1 across them at the joint; ``join``: the cards that join nodes n + 1 and 101."""
+    a, b = n + 1, 101
+    nodes = [f"{1 + i}, {i / n}, 0., 0." for i in range(n + 1)] + \
+        [f"{101 + i}, {1.0 + i / n}, 0., 0." for i in range(n + 1)]
+    elems = [f"{1 + i}, {1 + i}, {2 + i}" for i in range(n)] + [f"{101 + i}, {101 + i}, {102 + i}" for i in range(n)]
+    return ("*HEADING\ntwo beams joined at x = 1\n*NODE, NSET=NALL\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=B31, ELSET=EALL\n" + "\n".join(elems) +
+            "\n*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., -1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n" + join.format(a=a, b=b) +
+            f"*BOUNDARY\n1, 1, 6\n{101 + n}, 1, 3\n{101 + n}, 4, 4\n*STEP\n*STATIC\n*CLOAD\n{a}, 2, -1.\n"
+            f"*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("equation_rotation_joint", "two beams joined by *EQUATION on DOFs 1-6 (knots for the rotations)")
+def check_equation_rotation_joint(ccx, env, tmp, shared):
+    # --- *EQUATION terms on the rotations of beam nodes ------------------------------------------
+    # ccx takes *EQUATION terms on DOFs 4-6 only at knots and ignored them on the plain beam
+    # nodes: the joint acted as a hinge (deflection P L^3 / 3 EI = 40 instead of the rigid joint's
+    # 7 P (2L)^3 / 768 EI = 8.75).  The converter knots those nodes, as for *MPC TIE: the same
+    # deflection as the *MPC TIE twin, and beam theory's rigid joint.
+    eq = "*EQUATION\n" + "".join(f"2\n{{b}}, {d}, 1., {{a}}, {d}, -1.\n" for d in range(1, 7))
+    res = {}
+    for kind, join in (("equation", eq), ("tie", "*MPC\nTIE, {b}, {a}\n")):
+        src = os.path.join(tmp, f"eq_rot_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(beam_joint_deck(join))
+        inp = os.path.join(tmp, f"eq_rot_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        res[kind] = u.get(9, [None, None])[1]
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["equation"], res["tie"]
+    if a is None or b is None:
+        print(f"FAIL  equation_rotation_joint: did not solve ({a} / {b})")
+        return 1
+    theory = 7.0 * 8.0 / (768.0 * 1000.0 * 0.1 ** 4 / 12.0)
+    err = ccx_ratio(abs(a - b), abs(b))
+    ok = err < 1e-9 and abs(-a - theory) < 0.03 * theory
+    print(f"{'PASS' if ok else 'FAIL'}  equation_rotation_joint (beams joined by *EQUATION on DOFs "
+          f"1-6): joint deflection {a:.4f} against {b:.4f} joined by *MPC TIE (difference {err:.1e}), "
+          f"beam theory's rigid joint -{theory:.4f} (hinge -40)")
+    return 0 if ok else 1
+
+
+KC_CUBE = ("*HEADING\ncube top face coupled to a reference node above it\n*NODE, NSET=NALL\n"
+           "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n100, 0.5, 0.5, 1.5\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+           "1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n"
+           "*ELASTIC\n1000., 0.3\n{cards}*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n"
+           "*CLOAD\n100, 1, 5.\n100, 5, 2.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("kinematic_coupling_cards_merged",
+       "two legacy *KINEMATIC COUPLING cards (or one and a *COUPLING) on one reference node")
+def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
+    # --- kinematic coupling cards on one reference node ------------------------------------------
+    # Abaqus moves every node coupled to one reference node with it as one rigid body; ccx turns
+    # each coupling about a rotation of its own: a cube's top face coupled as two legacy cards of
+    # two nodes each moved 35 % off one card (u_x 0.0831 for 0.0615), the face not rigid.  The
+    # converter makes one card / coupling of them: the one-card deck's answer.
+    one = "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n7, 1, 6\n8, 1, 6\n"
+    decks = (("one", one),
+             ("two", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n"
+                     "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"),
+             ("mixed", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*SURFACE, NAME=SB, "
+                       "TYPE=NODE\n7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n"
+                       "*KINEMATIC\n"),
+             ("perdof", "*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
+                 f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7)) + "*SURFACE, NAME=SB, TYPE=NODE\n"
+                 "7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n"),
+             ("solid13", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 3\n6, 1, 3\n"
+                         "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"))
+    res = {}
+    for kind, cards in decks:
+        src = os.path.join(tmp, f"kc_merge_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(KC_CUBE.format(cards=cards))
+        inp = os.path.join(tmp, f"kc_merge_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    ref = res["one"]
+    if 100 not in ref or any(100 not in res[k] for k in ("two", "mixed", "perdof", "solid13")):
+        print(f"FAIL  kinematic_coupling_cards_merged: did not solve "
+              f"({', '.join(k for k in res if 100 not in res[k])})")
+        return 1
+    nodes = sorted(set(ref))
+    scale = max(abs(x) for n in nodes for x in ref[n])
+    errs = {k: ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(res[k][n], ref[n])), scale)
+            for k in ("two", "mixed", "perdof", "solid13")}
+    ok = all(e < 1e-9 for e in errs.values()) and ref[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (two cards on one reference "
+          f"node): against the one-card deck (u_x(100) {ref[100][0]:.5f}), max difference "
+          + ", ".join(f"{k} {e:.1e}" for k, e in errs.items()))
+    failures = 0 if ok else 1
+    # one card of per-node '1, 6' lines on solid and shell members (an S4 plate beside the cube's
+    # top face): one coupling, the answer of the card on a node set of them all
+    shell = ("*NODE\n11, 0., 0., 1.\n12, -1., 0., 1.\n13, -1., 1., 1.\n14, 0., 1., 1.\n"
+             "*ELEMENT, TYPE=S4, ELSET=SH\n2, 11, 12, 13, 14\n*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n"
+             "*BOUNDARY\n12, 1, 6\n13, 1, 6\n")
+    res = {}
+    for kind, cards in (("lines", "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))),
+                        ("set", "*NSET, NSET=KCN\n5, 6, 7, 8, 11, 14\n*KINEMATIC COUPLING, REF NODE=100\nKCN, 1, 6\n")):
+        deck = KC_CUBE.format(cards=shell + (cards if kind == "set" else
+                                             "*KINEMATIC COUPLING, REF NODE=100\n" + cards))
+        src = os.path.join(tmp, f"kc_shsol_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck.replace("100, 0.5, 0.5, 1.5", "100, 0., 0.5, 1.5"))
+        inp = os.path.join(tmp, f"kc_shsol_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["lines"], res["set"]
+    if 100 not in a or 100 not in b:
+        print("FAIL  kinematic_coupling_cards_merged (solid and shell members): did not solve")
+        return failures + 1
+    nodes = sorted(set(a) & set(b))
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])),
+                    max(abs(x) for n in nodes for x in b[n]))
+    ok = err < 1e-9 and b[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (one card, solid and shell members): "
+          f"u_x(100) {a[100][0]:.5f} against {b[100][0]:.5f} on a node set, max difference {err:.1e}")
+    return failures + (0 if ok else 1)
+
+
 @check("tie_slave_trimmed", "a *TIE slave surface far larger than its master, trimmed")
 def check_tie_slave_trimmed(ccx, env, tmp, shared):
     # --- a *TIE slave surface trimmed to the faces near its master --------------------------------
@@ -16736,7 +16869,8 @@ def check_review1(ccx, env, tmp, shared):
         if exp != "ORTHO":                          # (ccx stops on it: converted only)
             with open(os.path.join(tmp, f"{tag}_src.inp"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
-        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"))
+        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"),
+                          ccx_version="2.24" if keeps else "2.23")     # (flagged for 2.23 only)
         with open(os.path.join(tmp, f"{tag}_flag.inp"), encoding="utf-8") as fh:
             card = next((ln for ln in fh if ln.startswith("*EXPANSION")), "").strip()
         got[(exp, nl)] = (u.get(2) if u is not None else None, flag in conv.reduced_physics, card)
@@ -16744,13 +16878,14 @@ def check_review1(ccx, env, tmp, shared):
     if ok:
         (lin, f0, _), (nlg, f1, _), (_, _, aniso) = got[("ORTHO", False)], got[("ORTHO", True)], got[("ANISO", True)]
         ok = max(abs(lin[0] - 0.0070710678), abs(lin[1] + 0.0070710678)) < 1e-7 and not f0 and \
-            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 and aniso == "*EXPANSION, TYPE=ANISO"
+            abs(nlg[0] - under_nlgeom) < 1e-6 and f1 != keeps and aniso == "*EXPANSION, TYPE=ANISO"
         print(f"{'PASS' if ok else 'FAIL'}  inclined_shell_expansion (an S4 at -45 degrees about z with "
               f"an ORTHO expansion along direction 1, heated by 10): node 2 at ({lin[0]:.7g}, {lin[1]:.7g}) "
               f"in a linear step (0.007071, -0.007071), {'flagged' if f0 else 'not flagged'}; "
               f"x {nlg[0]:.7g} under NLGEOM ({'ccx 2.24 keeps' if keeps else 'ccx drops'} the turned "
               f"shear: {under_nlgeom:.7g}), "
-              f"{'flagged' if f1 else 'NOT flagged'} reduced physics; zero-shear ANISO written as "
+              f"{'flagged' if f1 else 'not flagged'} reduced physics (for ccx {'2.24' if keeps else '2.23'}); "
+              f"zero-shear ANISO written as "
               f"'{aniso}'")
     else:
         print("FAIL  inclined_shell_expansion: a run gave no results")
@@ -22051,6 +22186,85 @@ def check_table_temperatures(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+FREQ_BAR = ("*Heading\nA clamped bar of four C3D8 (task 184)\n*Node\n" +
+            "".join(f"{4 * i + j + 1}, {float(i)}, {y}, {z}\n" for i in range(5)
+                    for j, (y, z) in enumerate(((0., 0.), (0., 1.), (1., 0.), (1., 1.)))) +
+            "*Element, type=C3D8, elset=EALL\n" +
+            "".join(f"{e + 1}, {4 * e + 1}, {4 * e + 5}, {4 * e + 7}, {4 * e + 3}, {4 * e + 2}, {4 * e + 6}, "
+                    f"{4 * e + 8}, {4 * e + 4}\n" for e in range(4)) +
+            "*Nset, nset=FIX\n1, 2, 3, 4\n*Solid Section, elset=EALL, material=M\n*Material, name=M\n"
+            "*Elastic\n210000., 0.3\n*Density\n7.8e-9\n*Boundary\nFIX, 1, 3\n*Step\n{}\n{}\n*End Step\n")
+
+
+@check("frequency_card_fields", "*FREQUENCY data lines of each eigensolver: the eigenfrequencies of "
+       "the plain card (ccx reads a 4th field as a mass-scaling increment)")
+def check_frequency_card_fields(ccx, env, tmp, shared):
+    # ccx reads number, lower and upper frequency and takes a 4th field as a selective mass
+    # scaling increment: SUBSPACE's number of vectors there gave 0.00996 Hz for 62,776 Hz and a
+    # positive LANCZOS shift point stopped ccx (a 4th field <= 0 it ignores).  The converter
+    # writes what ccx reads (the shift dropped: warned, Abaqus extracts the modes nearest it, so
+    # ccx's are the plain card's); SUBSPACE's maximum frequency (raised by 12.5 %, as Abaqus
+    # does) becomes ccx's upper bound.
+    review_run = shared["review_run"]
+    read = lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")  # noqa: E731
+    plain = review_run(FREQ_BAR.format("*Frequency", "5,"), "frequency_plain", read)
+    if not plain or len(plain) != 5:
+        print(f"FAIL  frequency_card_fields: the plain card gave {plain}")
+        return 1
+    failures = 0
+    for tag, card, data, want in (
+            ("subspace", "*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30", plain),
+            ("lanczos_shift", "*Frequency, eigensolver=LANCZOS", "5, , , 1.E6, 7", plain),
+            ("subspace_max", "*Frequency, eigensolver=SUBSPACE", "5, 1.E5", [f for f in plain if f <= 1.125e5])):
+        got = review_run(FREQ_BAR.format(card, data), "frequency_" + tag, read)
+        ok = bool(got) and len(got) == len(want) and all(abs(a / b - 1) < 1e-6 for a, b in zip(got, want))
+        print(f"{'PASS' if ok else 'FAIL'}  frequency_card_fields ({card[12:] or 'LANCZOS'}: {data}): "
+              f"{', '.join(f'{x:.6g}' for x in got or [])} Hz (plain card: "
+              f"{', '.join(f'{x:.6g}' for x in want)})")
+        failures += 0 if ok else 1
+    return failures
+
+
+HEAT_CUBE = ("*Heading\nA cube heated at the top, held at 0 at the bottom (task 184)\n*Node, nset=NALL\n"
+             "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+             "7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E1\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+             "*Nset, nset=BOT\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+             "*Solid Section, elset=E1, material=MAT\n*Material, name=MAT\n*Elastic\n1000., 0.\n"
+             "*Density\n1.E-6\n*Conductivity\n10.\n*Specific Heat\n1.\n*Expansion\n0.\n"
+             "*Boundary\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n*Initial Conditions, type=TEMPERATURE\nNALL, 0.\n"
+             "*Boundary\nBOT, 11, 11, 0.\n*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n"
+             "{}*Cload\nTOP, 3, 2.5\n*Node Print, nset=TOP\nNT\n*End Step\n{}"
+             "*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n{}*Node Print, nset=TOP\nNT\n"
+             "*End Step\n")
+
+
+def dat_last_temperatures(dat_path):
+    """{node: temperature} of the last temperature *NODE PRINT table of a ccx .dat file."""
+    rows = (dat_tables(dat_path, "temperatures") or [[]])[-1]
+    return {int(r[0]): r[1] for r in rows if len(r) == 2}
+
+
+@check("heat_loads_kept", "heat fluxes across a *CLOAD, OP=NEW and after *FREQUENCY / *BUCKLE "
+       "steps: the top temperature of a heated cube stays q L / k")
+def check_heat_loads_kept(ccx, env, tmp, shared):
+    # ccx's *CLOAD, OP=NEW also removes the *CFLUX in force (cloads.f), Abaqus' *CFLUX has its
+    # own OP; *BUCKLE removes every load in ccx.  The cube conducts the flux q = 10 at its top
+    # (a *CFLUX of 2.5 on each top node, or a *DFLUX of 10 on the top face) to its bottom, held
+    # at 0: T = q L / k = 1 at the top in each step.  Before: 0 in the last step.
+    review_run = shared["review_run"]
+    failures = 0
+    for tag, flux, between, last in (
+            ("cload_op_new", "*Cflux\nTOP, 11, 2.5\n", "", "*Cload, op=NEW\nTOP, 3, 5.\n"),
+            ("after_frequency", "*Cflux\nTOP, 11, 2.5\n", "*Step\n*Frequency\n2\n*End Step\n", ""),
+            ("after_buckle", "*Dflux\nE1, S2, 10.\n", "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n", "")):
+        got = review_run(HEAT_CUBE.format(flux, between, last), "heat_loads_kept_" + tag, dat_last_temperatures)
+        ok = bool(got) and all(abs(got.get(n, 0.0) - 1.0) < 1e-6 for n in (5, 6, 7, 8))
+        print(f"{'PASS' if ok else 'FAIL'}  heat_loads_kept ({tag}): top temperature in the last step "
+              f"{', '.join(f'{got[n]:.6f}' for n in sorted(got)) if got else 'none'} (q L / k = 1)")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("history_output_global_axes", "history *NODE OUTPUT on a *TRANSFORM node: printed in global "
        "axes, as the .frd")
 def check_history_output_global_axes(ccx, env, tmp, shared):
@@ -22337,6 +22551,87 @@ def check_explicit_increment_by_version(ccx, env, tmp, shared):
     return failures
 
 
+
+RIGID_PARTIAL_SHELL = """*Node, nset=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0., 0.5, 0.
+5, 1., 0.5, 0.
+6, 2., 0.5, 0.
+7, 0., 1., 0.
+8, 1., 1., 0.
+9, 2., 1., 0.
+*Element, type=S4, elset=EALL
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+3, 4, 5, 8, 7
+4, 5, 6, 9, 8
+*Nset, nset=FAR
+3, 6, 9
+*Surface, name=SFAR, type=NODE
+FAR
+*Shell Section, elset=EALL, material=M
+0.1
+*Material, name=M
+*Elastic
+1000., 0.
+{coupling}*Boundary
+1, 1, 6
+4, 1, 6
+7, 1, 6
+*Step
+*Static
+*Cload
+3, 3, 0.005
+6, 3, 0.01
+9, 3, 0.005
+*Node Print, nset=NALL
+U
+*End Step
+"""
+
+
+@check("rigid_partial_shell_ref", "a *KINEMATIC coupling of DOF 3 only on a shell reference "
+       "node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs "
+       "them and couples nothing (the converter flags reduced physics for 2.24)")
+def check_rigid_partial_shell_ref(ccx, env, tmp, shared):
+    # An S4 cantilever's tip edge coupled in DOF 3 to shell node 5 (review R07 #3): the knot
+    # beams cannot repair a coupling of some translations on a shell/beam reference node
+    # (_warn_rigid_unsupported).  ccx 2.23: "*ERROR in gen3dmpc ... must not be subject to a
+    # RIGID MPC"; 2.24 a *WARNING and the tip of the model without the coupling (0.6008).
+    new = ccx_since(ccx, env, "2.24")
+    version = "2.24" if new else "2.23"
+    flag = "rigid coupling on a shell/beam reference node (ccx 2.24 couples nothing)"
+    res = {}
+    for tag, coupling in (("coupled", "*Coupling, constraint name=C1, ref node=5, surface=SFAR\n"
+                                      "*Kinematic\n3, 3\n"), ("free", "")):
+        src = os.path.join(tmp, f"rigid_partial_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(RIGID_PARTIAL_SHELL.format(coupling=coupling))
+        out_inp = os.path.join(tmp, f"rigid_partial_{tag}.inp")
+        rep, conv = convert(src, out_inp, ccx_version=version)
+        d, status, out = run_ccx(ccx, env, out_inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+        res[tag] = (status, out, u.get(3), flag in conv.reduced_physics, rep.text())
+    st, out, tip, flagged, text = res["coupled"]
+    fst, ftip = res["free"][0], res["free"][2]
+    if new:
+        ok = st == "solved" and fst == "solved" and tip and ftip and \
+            abs(tip[2] - ftip[2]) <= 1e-9 * abs(ftip[2]) and flagged
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.24): {st}, tip uz "
+              f"{tip[2] if tip else None} against the uncoupled model's {ftip[2] if ftip else None}; "
+              f"{'flagged' if flagged else 'NOT flagged'} reduced physics")
+    else:
+        ok = st != "solved" and "*ERROR in gen3dmpc" in out and not flagged and \
+            "which ccx 2.23 rejects" in text
+        print(f"{'PASS' if ok else 'FAIL'}  rigid_partial_shell_ref (ccx 2.23): {st} "
+              f"({'stopped in gen3dmpc' if '*ERROR in gen3dmpc' in out else 'no gen3dmpc stop'}), "
+              f"{'flagged' if flagged else 'not flagged'}, warned of the stop: "
+              f"{'which ccx 2.23 rejects' in text}")
+    return 0 if ok else 1
+
 @check("surface_combine_union", "*SURFACE, COMBINE=UNION of two surfaces that share a face: a "
        "pressure on it reacts once")
 def check_surface_combine_union(ccx, env, tmp, shared):
@@ -22365,6 +22660,222 @@ def check_surface_combine_union(ccx, env, tmp, shared):
               f"of a union, pressure 1): reaction {rf3:.6g} (1 x the area), top moved {uz:.4g} "
               f"(before: 2.0, the face loaded twice)")
     return 0 if ok else 1
+
+
+def orientation_block_deck(ori, shape=(2, 2, 2), origin=(0., 0., 0.), per_element=None, extra=("", "")):
+    """An orthotropic C3D8 block of unit cubes (``shape`` along x, y, z from ``origin``),
+    clamped at its bottom, its top pulled along x and z, every node's displacement printed.
+    ``ori`` (the *ORIENTATION cards) names O1 for the whole block, or ``per_element(e,
+    centre)`` gives each element its own card (the hand-written twin): the cards of
+    orientation OE<e>.  ``extra``: model cards after the sections, and *BOUNDARY lines."""
+    nx, ny, nz = shape
+    num = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)       # noqa: E731
+    nodes = "".join(f"{num(i, j, k)}, {origin[0] + i:.6g}, {origin[1] + j:.6g}, {origin[2] + k:.6g}\n"
+                    for k in range(nz + 1) for j in range(ny + 1) for i in range(nx + 1))
+    elems, cards, e = [], [], 0
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(nx):
+                e += 1
+                c = [num(i, j, k), num(i + 1, j, k), num(i + 1, j + 1, k), num(i, j + 1, k)]
+                c += [n + (nx + 1) * (ny + 1) for n in c]
+                elems.append(f"{e}, " + ", ".join(map(str, c)))
+                if per_element:
+                    centre = (origin[0] + i + .5, origin[1] + j + .5, origin[2] + k + .5)
+                    cards.append(per_element(e, centre) + f"*ELSET, ELSET=E{e}\n{e}\n"
+                                 f"*SOLID SECTION, ELSET=E{e}, MATERIAL=M, ORIENTATION=OE{e}\n")
+    bot = [num(i, j, 0) for j in range(ny + 1) for i in range(nx + 1)]
+    top = [num(i, j, nz) for j in range(ny + 1) for i in range(nx + 1)]
+    sections = "".join(cards) if per_element else \
+        ori + "*SOLID SECTION, ELSET=EALL, MATERIAL=M" + (", ORIENTATION=O1\n" if ori else "\n")
+    return ("*NODE, NSET=NALL\n" + nodes + "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "\n".join(elems) + "\n"
+            "*NSET, NSET=BOT\n" + ", ".join(map(str, bot)) + "\n*NSET, NSET=TOP\n" + ", ".join(map(str, top)) +
+            "\n*MATERIAL, NAME=M\n*ELASTIC, TYPE=ENGINEERING CONSTANTS\n"
+            "100000., 10000., 5000., 0.3, 0.2, 0.25, 4000., 3000.,\n2000.\n" + sections + extra[0] +
+            "*BOUNDARY\nBOT, 1, 3\n" + extra[1] + "*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\nTOP, 1, 0.5\nTOP, 2, -0.3\n"
+            "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+def _vec_unit(v):
+    n = math.sqrt(sum(x * x for x in v))
+    return tuple(x / n for x in v)
+
+
+def _vec_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _fmt3(*vs):
+    return ", ".join(f"{x:.12g}" for v in vs for x in v)
+
+
+@check("z_rectangular_orientation", "*ORIENTATION, SYSTEM=Z RECTANGULAR on an orthotropic block vs "
+       "the rectangular card of the same axes")
+def check_z_rectangular_orientation(ccx, env, tmp, shared):
+    # Abaqus' Z RECTANGULAR: a on local z, b in the local x-z plane (Keywords Reference
+    # *ORIENTATION); ccx reads every system but CYLINDRICAL as rectangular, a on local x, so the
+    # card passed as it was gave other axes (task 187: 5.65e-4 where the twin gives 1.41e-3).
+    # The twin: x = b less its z part, y = z x x, written by hand, with the origin and the
+    # rotation about local 3; the raw points read rectangular must differ (the axes matter)
+    review_run, same = shared["review_run"], shared["same"]
+    c = (0.5, 0.5, 0.5)
+    za, bb = (1., 2., 2.), (1., 1., 0.)
+    z = _vec_unit(za)
+    x = _vec_unit(tuple(bv - sum(p * q for p, q in zip(bb, z)) * zv for bv, zv in zip(bb, z)))
+    y = _vec_cross(z, x)
+    shift = lambda v: tuple(p + q for p, q in zip(c, v))          # noqa: E731
+    zrect = (f"*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR\n{_fmt3(shift(za), shift(bb), c)}\n3, 20.\n")
+    twin = f"*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR\n{_fmt3(shift(x), shift(y), c)}\n3, 20.\n"
+    raw = zrect.replace("Z RECTANGULAR", "RECTANGULAR")
+    runs = [review_run(orientation_block_deck(o), tag, dat_node_blocks)
+            for o, tag in ((zrect, "z_rectangular"), (twin, "z_rectangular_twin"), (raw, "z_rectangular_raw"))]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs[:2])
+        off, _ = same([runs[2], runs[1]])
+        ok = err <= 1e-6 * moved and off > 1e-2 * moved
+        print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (an orthotropic 2x2x2 block, Z "
+              f"RECTANGULAR with an origin and a 20 degree turn about local 3): {err / moved:.1e} of max |u| "
+              f"{moved:.4g} from the rectangular twin; the points read as rectangular {off / moved:.2f} off")
+    failures = 0 if ok else 1
+    # given by a *DISTRIBUTION of points, a default line and two element lines (PR #51 review:
+    # the raw points were read as rectangular ones, 0.716 off): against the distribution of the
+    # rectangular points of the same axes, worked out here
+    lines = [("", (1., 2., 2.), (1., 1., 0.)), ("2", (0., 0., 1.), (1., 1., 0.)), ("7", (1., -1., 0.5), (0., 1., 1.))]
+
+    def dist(rows, system):
+        return ("*DISTRIBUTION TABLE, NAME=TAB\nCOORD3D, COORD3D\n*DISTRIBUTION, NAME=D, LOCATION=ELEMENT, "
+                "TABLE=TAB\n" + "".join(f"{e}, {_fmt3(p, q)}\n" for e, p, q in rows) +
+                f"*ORIENTATION, NAME=O1, SYSTEM={system}\nD\n")
+    twin = []
+    for e, za, zb in lines:
+        z = _vec_unit(za)
+        x = _vec_unit(tuple(bv - sum(p * q for p, q in zip(zb, z)) * zv for bv, zv in zip(zb, z)))
+        twin.append((e, x, _vec_cross(z, x)))
+    runs = [review_run(orientation_block_deck(dist(lines, "Z RECTANGULAR")), "z_rectangular_dist", dat_node_blocks),
+            review_run(orientation_block_deck(dist(twin, "RECTANGULAR")), "z_rectangular_dist_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (by a *DISTRIBUTION of points, a "
+              f"default and two element lines): {err / moved:.1e} of max |u| {moved:.4g} from the "
+              f"rectangular distribution of the same axes (before: 0.716 off)")
+    failures += 0 if ok else 1
+    # by DEFINITION=OFFSET TO NODES, turned 20 degrees about local 3 (PR #51 re-review: its axes
+    # were converted twice, 0.953 off): local node 2 - 1 is +x, 4 - 1 is +y in every element of
+    # the block, so z' = x, x' = y, y' = z: the rectangular card 0, 1, 0, 0, 0, 1 with the turn
+    off = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES\n2, 4, 1\n3, 20.\n"
+    twin = "*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR\n0., 1., 0., 0., 0., 1.\n3, 20.\n"
+    runs = [review_run(orientation_block_deck(off), "z_rectangular_offset", dat_node_blocks),
+            review_run(orientation_block_deck(twin), "z_rectangular_offset_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (DEFINITION=OFFSET TO NODES, turned "
+              f"20 degrees): {err / moved:.1e} of max |u| {moved:.4g} from the rectangular card of the same "
+              f"axes (before: 0.953 off)")
+    return failures + (0 if ok else 1)
+
+
+@check("spherical_orientation_solid", "spherical and turned cylindrical *ORIENTATION on orthotropic "
+       "solids vs one hand-written orientation per element")
+def check_spherical_orientation_solid(ccx, env, tmp, shared):
+    # ccx has no spherical system and turns rectangular ones only: the converter gives the
+    # solid sections each element's axes at its centre through a *DISTRIBUTION (task 187; a
+    # spherical card centred at the origin made ccx exit 255).  The twins write the axes per
+    # element by hand: spherical 1 radial from centre a, 2 = k x 1 along the parallel (k from a
+    # to the pole b), 3 = 1 x 2 towards the pole; cylindrical 1 radial from the axis a-b, 2 =
+    # k x 1, 3 = k, turned 30 degrees about 1.  Without the orientation the answer differs
+    review_run, same = shared["review_run"], shared["same"]
+    shape, origin = (3, 2, 2), (1., 0.5, 0.3)
+    ca, cb = (0.2, -0.3, -1.0), (0.5, -0.2, 0.0)
+    k = _vec_unit(tuple(q - p for p, q in zip(ca, cb)))
+
+    def sph(e, p):
+        r = _vec_unit(tuple(x - y for x, y in zip(p, ca)))
+        return f"*ORIENTATION, NAME=OE{e}\n{_fmt3(r, _vec_unit(_vec_cross(k, r)))}\n"
+
+    def cyl(e, p):
+        d = tuple(x - y for x, y in zip(p, ca))
+        r = _vec_unit(tuple(x - sum(u * v for u, v in zip(d, k)) * kv for x, kv in zip(d, k)))
+        t = _vec_unit(_vec_cross(k, r))
+        cs, sn = math.cos(math.radians(30.)), math.sin(math.radians(30.))
+        return f"*ORIENTATION, NAME=OE{e}\n{_fmt3(r, tuple(cs * a + sn * b for a, b in zip(t, k)))}\n"
+    failures = 0
+    plain = review_run(orientation_block_deck("", shape, origin), "orientation_none", dat_node_blocks)
+    for tag, card, twin in (("spherical", f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n{_fmt3(ca, cb)}\n", sph),
+                            ("cylindrical_turned", f"*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n{_fmt3(ca, cb)}"
+                                                   f"\n1, 30.\n", cyl)):
+        runs = [review_run(orientation_block_deck(card, shape, origin), f"{tag}_orientation", dat_node_blocks),
+                review_run(orientation_block_deck("", shape, origin, twin), f"{tag}_orientation_twin",
+                           dat_node_blocks)]
+        ok = all(runs) and bool(plain)
+        if ok:
+            err, moved = same(runs)
+            off, _ = same([plain, runs[1]])
+            ok = err <= 1e-6 * moved and off > 1e-2 * moved
+            print(f"{'PASS' if ok else 'FAIL'}  spherical_orientation_solid ({tag} on a 3x2x2 orthotropic "
+                  f"block): {err / moved:.1e} of max |u| {moved:.4g} from one hand-written orientation per "
+                  f"element; without an orientation {off / moved:.2f} off")
+        failures += 0 if ok else 1
+    # a shell section names the spherical system too (PR #51 review: the card was written
+    # rectangular, degenerate, and ccx exited 255): the block as before, beside a clamped
+    # orthotropic shell that keeps the spherical card in the twin as in the deck
+    shell = ("*NODE\n901, 1., 0., 4.\n902, 2., 0., 4.\n903, 2., 1., 4.\n904, 1., 1., 4.\n*NSET, NSET=SHN\n"
+             "901, 902, 903, 904\n*ELEMENT, TYPE=S4, ELSET=SH\n901, 901, 902, 903, 904\n"
+             "*SHELL SECTION, ELSET=SH, MATERIAL=M, ORIENTATION=O1\n0.1\n", "SHN, 1, 6\n")
+    card = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n{_fmt3(ca, cb)}\n"
+    runs = [review_run(orientation_block_deck(card, shape, origin, extra=shell), "spherical_shared", dat_node_blocks),
+            review_run(orientation_block_deck("", shape, origin, sph, extra=(card + shell[0], shell[1])),
+                       "spherical_shared_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  spherical_orientation_solid (spherical, named by the block's "
+              f"solid section and a shell section): {err / moved:.1e} of max |u| {moved:.4g} from one "
+              f"hand-written orientation per element (before: its points read as rectangular ones, 0.63 off; "
+              f"with the centre at the origin ccx exited 255)")
+    failures += 0 if ok else 1
+    # a composite solid section (layers 0 / 45 / 90) on the spherical system turned 10 degrees
+    # about axis 3, as CAE writes its rotation line (PR #51 round four: the layer angles turned
+    # about axis 1, 0.25-0.47 off): one composite section per element with each layer's axes
+    # written by hand, the system's frame at the centre turned by 10 + the layer angle about 3
+    layers = (0.0, 45.0, 90.0)
+    comp = "".join(f"{1.0 / 3:.10f}, 3, M, {x}\n" for x in layers)
+
+    def ply(e, p):
+        r = _vec_unit(tuple(x - y for x, y in zip(p, ca)))
+        t = _vec_unit(_vec_cross(k, r))
+        cards = ""
+        for i, x in enumerate(layers):
+            c, s = math.cos(math.radians(10.0 + x)), math.sin(math.radians(10.0 + x))
+            e1 = tuple(c * u + s * v for u, v in zip(r, t))
+            e2 = tuple(-s * u + c * v for u, v in zip(r, t))
+            cards += f"*ORIENTATION, NAME=OE{e}_{i}\n{_fmt3(e1, e2)}\n"
+        return cards + f"*ORIENTATION, NAME=OE{e}\n1., 0., 0., 0., 1., 0.\n"
+    card = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n{_fmt3(ca, cb)}\n3, 10.\n"
+    deck = orientation_block_deck(card, shape, origin).replace(
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n",
+        "*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1\n" + comp)
+    twin = re.sub(r"\*SOLID SECTION, ELSET=E(\d+), MATERIAL=M, ORIENTATION=OE\d+\n",
+                  lambda mm: f"*SOLID SECTION, ELSET=E{mm.group(1)}, COMPOSITE\n" + "".join(
+                      f"{1.0 / 3:.10f}, 3, M, OE{mm.group(1)}_{i}\n" for i in range(len(layers))),
+                  orientation_block_deck("", shape, origin, ply))
+    runs = [review_run(deck, "spherical_composite", dat_node_blocks),
+            review_run(twin, "spherical_composite_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  spherical_orientation_solid (a composite solid section, layers "
+              f"0 / 45 / 90, the system turned 10 degrees about axis 3): {err / moved:.1e} of max |u| "
+              f"{moved:.4g} from each element's layers written by hand (before: the layers turned about "
+              f"axis 1)")
+    failures += 0 if ok else 1
+    return failures
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")
