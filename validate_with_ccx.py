@@ -22200,6 +22200,21 @@ def check_z_rectangular_orientation(ccx, env, tmp, shared):
         print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (by a *DISTRIBUTION of points, a "
               f"default and two element lines): {err / moved:.1e} of max |u| {moved:.4g} from the "
               f"rectangular distribution of the same axes (before: 0.716 off)")
+    failures += 0 if ok else 1
+    # by DEFINITION=OFFSET TO NODES, turned 20 degrees about local 3 (PR #51 re-review: its axes
+    # were converted twice, 0.953 off): local node 2 - 1 is +x, 4 - 1 is +y in every element of
+    # the block, so z' = x, x' = y, y' = z: the rectangular card 0, 1, 0, 0, 0, 1 with the turn
+    off = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES\n2, 4, 1\n3, 20.\n"
+    twin = "*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR\n0., 1., 0., 0., 0., 1.\n3, 20.\n"
+    runs = [review_run(orientation_block_deck(off), "z_rectangular_offset", dat_node_blocks),
+            review_run(orientation_block_deck(twin), "z_rectangular_offset_twin", dat_node_blocks)]
+    ok = all(runs)
+    if ok:
+        err, moved = same(runs)
+        ok = err <= 1e-6 * moved and moved > 0.0
+        print(f"{'PASS' if ok else 'FAIL'}  z_rectangular_orientation (DEFINITION=OFFSET TO NODES, turned "
+              f"20 degrees): {err / moved:.1e} of max |u| {moved:.4g} from the rectangular card of the same "
+              f"axes (before: 0.953 off)")
     return failures + (0 if ok else 1)
 
 

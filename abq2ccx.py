@@ -24804,17 +24804,22 @@ class _Axes:
         those sections' materials depends on its axes (_direction_free: lossless as it is
         written there)."""
         elems, other = self._orientation_users(blocks)
-        plain: Dict[str, List[Block]] = {}      # orientation -> the plain solid sections naming it
+        plain: Dict[str, List[Block]] = {}      # orientation -> the solid sections that take a copy
         rest: set = set()                       # ... named by another section or a layer
         for s in blocks:
             if s.keyword not in self._OFFSET_READERS:
                 continue
             names = {s.uparam("ORIENTATION")} - {""}
-            if s.keyword == "SOLID SECTION" and not s.has("COMPOSITE"):
-                for n in names:
-                    plain.setdefault(n, []).append(s)
-            else:
-                rest |= names | ({f for _t, _m, f in self._section_layers(s)} if s.has("COMPOSITE") else set())
+            if s.keyword == "SOLID SECTION":
+                own = self._solid_section_orientation(s)
+                if own:
+                    plain.setdefault(own, []).append(s)
+                    continue
+            rest |= names | ({f.strip().upper() for _t, _m, f in self._section_layers(s) if f}
+                             if s.has("COMPOSITE") else set())
+        self._ply_named = {n for n in rest if any(
+            s.keyword == "SOLID SECTION" and s.has("COMPOSITE") and
+            n in {f.strip().upper() for _t, _m, f in self._section_layers(s) if f} for s in blocks)}
         taken = {k for k in self._dist_cards} | {b.uparam("NAME") for b in blocks if b.param("NAME")} | \
             {n.upper() for n in list(self.geom.elsets) + list(self.geom.nsets)}
         added: List[Tuple[Block, Block]] = []      # (the deck's card, the copy for its solid sections)
@@ -24867,7 +24872,7 @@ class _Axes:
             except ValueError:
                 axis = 1
             a, bb, sysname = self.orientations[name]
-            lines, off, spread = [], [], 0.0
+            lines, axis_off, centre_off, spread = [], [], [], 0.0
             members = dedup(e for s in plain[name] for e in self._existing(s.param("ELSET") or ""))
             for e in members:
                 conn = [n for n in self.geom.elements[e][1] if n in self.geom.nodes]
@@ -24885,10 +24890,30 @@ class _Axes:
                 ok = [all(abs(vnorm(v) - 1.0) < 1e-6 for v in f) for f in frames]
                 if not any(ok):
                     continue
-                k = 0 if ok[0] else ok.index(True)
-                if k:
-                    off.append(e)
-                frame = frames[k]
+                frame = frames[0]
+                if not ok[0]:
+                    # on the system's axis one direction is still defined there (spherical: 1,
+                    # along the polar axis; cylindrical: 3): kept, the next one the global axis
+                    # least aligned with it, projected (around the axis Abaqus' integration points
+                    # see every azimuth: any choice is one of them; against an element of 8
+                    # integration-point sub-elements: 0.21 this way, 0.36 / 0.43 diagonal, 1.09 at
+                    # the first node, PR #51 review).  At a sphere's centre none is: the first
+                    # node's axes, warned that no single set represents the element
+                    bare = orientation_frame(a, bb, sysname, centre, None)[0]
+                    keep = [j for j in range(3) if abs(vnorm(bare[j]) - 1.0) < 1e-6]
+                    if len(keep) == 1:
+                        i = keep[0]
+                        j, m = (i + 1) % 3, (i + 2) % 3
+                        g = min(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                                key=lambda x: abs(vdot(x, bare[i])))
+                        f3: List[Vec] = [bare[i]] * 3
+                        f3[j] = vunit(vsub(g, vscale(bare[i], vdot(g, bare[i]))))
+                        f3[m] = vcross(f3[i], f3[j])
+                        frame = orientation_frame(f3[0], f3[1], "RECTANGULAR", centre, turn)[0]
+                        axis_off.append(e)
+                    else:
+                        frame = frames[ok.index(True)]
+                        centre_off.append(e)
                 for f, good in zip(frames[1:], ok[1:]):
                     if good:
                         spread = max(spread, *(math.degrees(math.acos(min(1.0, abs(vdot(f[j], frame[j])))))
@@ -24896,13 +24921,22 @@ class _Axes:
                 lines.append(f"{e}, " + ", ".join(short_real(x, 12) for x in (*frame[0], *frame[1])))
             if not lines:
                 continue                            # (handle_orientation: the deck's card, or why not)
-            if off:
-                self.report.warn(f"*ORIENTATION {name}: its system gives no axes at the centre of "
-                                 f"{len(off)} element(s) (element {off[0]}: on its axis or at its "
-                                 f"centre); each takes the axes at its first node off it — verify.",
+            if axis_off:
+                self.report.warn(f"*ORIENTATION {name}: the centre of {len(axis_off)} element(s) "
+                                 f"(element {axis_off[0]}) lies on its system's axis, where only the "
+                                 f"axis direction is defined: kept, the others along the global axis "
+                                 f"least aligned with it (Abaqus' integration points see them turn "
+                                 f"round the axis) — refine the mesh there or verify.", once=True)
+                self._reduces(f"*ORIENTATION {name}: directions around its axis chosen for the "
+                              f"elements centred on it")
+            if centre_off:
+                self.report.warn(f"*ORIENTATION {name}: {len(centre_off)} element(s) (element "
+                                 f"{centre_off[0]}) surround its system's centre, where its axes turn "
+                                 f"all the way round: no single set of axes represents such an element "
+                                 f"(it takes those at its first node) — refine the mesh there.",
                                  once=True)
-                self._reduces(f"*ORIENTATION {name}: axes at a node of the elements whose centre has none")
-            if spread > 5.0:
+                self._reduces(f"*ORIENTATION {name}: axes at a node of the elements around its centre")
+            if spread > 5.0 + 1e-6:
                 self.report.warn(f"*ORIENTATION {name}: its system turns the material directions by up "
                                  f"to {spread:.0f} degrees across an element; the converter gives each "
                                  f"element the axes at its centre, Abaqus takes them at each integration "
@@ -24924,13 +24958,15 @@ class _Axes:
                 taken.add(own)
                 copy = Block("ORIENTATION", OrderedDict([("NAME", own)]), [dist]).placed(b)
                 for sec in plain[name]:
-                    sec.params["ORIENTATION"] = own
+                    self._point_solid_section(sec, name, own)
                 added.append((b, copy))
                 self._register_orientation(copy)
             else:
                 b.params.pop("SYSTEM", None)
                 b.data = [dist]
                 self._register_orientation(b)
+                for sec in plain[name]:
+                    self._point_solid_section(sec, name, name)
             what = ("a spherical system" if system == "SPHERICAL" else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
@@ -24941,6 +24977,38 @@ class _Axes:
         for b, copy in added:
             at = next(i for i, x in enumerate(blocks) if x is b)
             blocks.insert(at + 1, copy)
+
+    def _solid_section_orientation(self, s: Block) -> str:
+        """The one orientation *SOLID SECTION ``s`` gives its elements, where a per-element
+        copy of it (_plan_point_orientations) can stand in for it: its ORIENTATION= for a plain
+        section; for a composite one, its ORIENTATION= with layers that give an angle, nothing
+        or that same orientation, or, without ORIENTATION=, the orientation every layer names
+        (_point_solid_section writes it as the section's).  "" otherwise."""
+        sec = s.uparam("ORIENTATION")
+        if not s.has("COMPOSITE"):
+            return sec
+        fields = [(f or "").strip().upper() for _t, _m, f in self._section_layers(s)]
+        names = {f for f in fields if f and _ply_angle(f) is None}
+        if sec:
+            return sec if names <= {sec} else ""
+        return names.pop() if len(names) == 1 and fields and all(f in names for f in fields) else ""
+
+    def _point_solid_section(self, s: Block, name: str, to: str) -> None:
+        """*SOLID SECTION ``s``, whose elements take orientation ``name`` (_solid_section_
+        orientation), pointed at ``to``: ORIENTATION=``to``, and a composite layer that names
+        ``name`` blank (a layer with no angle takes the section's axes, which are ``name``'s:
+        the ply split, _solid_ply_axes, turns them per element by the other layers' angles)."""
+        s.params["ORIENTATION"] = to
+        if not s.has("COMPOSITE"):
+            return
+        data = []
+        for ln in s.data:
+            f = ln.split(",")
+            if len(f) > 3 and f[3].strip().upper() == name:
+                f[3] = " "
+                ln = ",".join(f)
+            data.append(ln)
+        s.data = data
 
     def _plan_offset_orientations(self, blocks: List[Block]) -> None:
         """*ORIENTATION, DEFINITION=OFFSET TO NODES as the per-element *DISTRIBUTION orientation it
@@ -25012,6 +25080,8 @@ class _Axes:
             self._dist_cards[dist] = Block("DISTRIBUTION", OrderedDict(
                 [("NAME", dist), ("LOCATION", "ELEMENT")]), lines)
             b.params.pop("DEFINITION", None)
+            if system == "Z RECTANGULAR":          # (its lines are converted: _plan_distributions
+                b.params["SYSTEM"] = "RECTANGULAR"  # must not convert them again)
             b.data = [dist] + [", ".join(r) for r in recs[1:]]
             self._register_orientation(b)
             self.report.note("*ORIENTATION, DEFINITION=OFFSET TO NODES -> a *DISTRIBUTION "
@@ -25183,7 +25253,7 @@ class _Axes:
         name = b.uparam("NAME")
         if name in self._lossless_ori and name in self._free_readers:
             self.report.note(f"{why} It is written as the global axes instead: "
-                             f"{self._lossless_why(name, 'at each element')}. ccx reports their "
+                             f"{self._lossless_why(name, 'at their centres')}. ccx reports their "
                              f"stresses and strains in global axes, Abaqus in the orientation's.",
                              once=True)
             return [emit_keyword("ORIENTATION", OrderedDict([("NAME", b.param("NAME"))])),
@@ -25208,21 +25278,27 @@ class _Axes:
         if self._orientation_distribution(b) is not None:
             return self._distribution_orientation(b)
         name = b.uparam("NAME")
-        if orientation_system(b) == "SPHERICAL" and not (name in self._lossless_ori and
-                                                         name in self._free_readers):
+        # composite solid layers that name it keep it (the ply solids: _plan_ply_split), so it
+        # is read even where the sections count as having axes of their own (_lossless_ori)
+        lossless = name in self._lossless_ori and name not in self._ply_named
+        if orientation_system(b) == "SPHERICAL" and not (lossless and name in self._free_readers):
             # ccx has no spherical system and would read the card as a rectangular one: never
             # where no card ccx reads names it, nor where its points give no rectangular axes
             # (the centre at the origin of a rectangular reading: ccx exits 255, probed)
-            if name in self._lossless_ori:
+            if lossless:
                 return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM="
                                                 f"SPHERICAL: no card ccx reads names it ("
-                                                f"{self._lossless_why(name, 'at each element')}).")
+                                                f"{self._lossless_why(name, 'at their centres')}).")
             if self._rect_reading_degenerate(b):
-                return self._orientation_out(b, f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM="
-                                                f"SPHERICAL: ccx has no spherical system, and read as "
-                                                f"a rectangular one its points give no axes (ccx exits "
-                                                f"255 without a message, probed).")
-        params = self._orientation_params(b, name in self._lossless_ori)
+                why = (f"*ORIENTATION {b.param('NAME') or ''}, SYSTEM=SPHERICAL: ccx has no spherical "
+                       f"system, and read as a rectangular one its points give no axes (ccx exits 255 "
+                       f"without a message, probed).")
+                if name in self._ply_named:
+                    return self._commented(b, f"{why} The composite solid layers that name {name} "
+                                              f"stop ccx (nonexistent orientation).",
+                                           reduces=f"*ORIENTATION {name} (no axes ccx can take)")
+                return self._orientation_out(b, why)
+        params = self._orientation_params(b, lossless)
         out = [emit_keyword("ORIENTATION", params)]
         if orientation_system(b) == "SPHERICAL" and \
                 name in self._lossless_ori and name in self._free_readers:
@@ -49583,6 +49659,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._ref_nodes: set = set()
         self._rb_rot: Dict[int, int] = {}          # rigid-body REF NODE -> ROT NODE
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
+        self._ply_named: set = set()                # orientations composite solid layers keep naming
         self._ori_gone: Dict[str, str] = {}         # *ORIENTATION the sections leave out -> why (_dp_axes)
         self._angle_dists: set = set()              # angle distributions taken into per-element axes
         self._ang_dist_why: Dict[str, str] = {}     # *ORIENTATION -> why its angle distribution is not

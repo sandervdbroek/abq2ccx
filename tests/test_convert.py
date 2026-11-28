@@ -30428,11 +30428,11 @@ def test_z_rectangular_orientation_by_distribution():
 
 
 def test_spherical_orientation_with_no_axes_at_an_element_centre():
-    """PR #51 review: an element whose centre is the sphere's centre (or on its polar axis)
-    has no axes there; with no other element the old degenerate card was written (exit 255).
-    Such an element takes the axes at its first node off the centre / axis, warned and
-    flagged, and so does any other; the axes are one set per element (said in the note), and
-    a system that turns them by more than 5 degrees across an element is warned and flagged."""
+    """PR #51 review: an element whose centre is the sphere's centre has no axes there; with no
+    other element the old degenerate card was written (exit 255).  It takes the axes at its
+    first node, warned that no single set represents it, and flagged; the axes are one set per
+    element (said in the note), and a system that turns them by more than 5 degrees across an
+    element is warned and flagged."""
     ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n1.5, 0.5, 0.5, 1.5, 0.5, 1.5\n"
     body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
     lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
@@ -30440,10 +30440,10 @@ def test_spherical_orientation_with_no_axes_at_an_element_centre():
     # node 1 (1, 0, 0) seen from the centre (1.5, 0.5, 0.5): radial (-0.5, -0.5, -0.5)
     assert _t187_close(a, _t187_unit((-0.5, -0.5, -0.5))), a
     text = rep.text()
-    assert "each takes the axes at its first node off it" in text
+    assert "no single set of axes represents such an element" in text
     assert "one set of axes per element, at its centre" in text
     assert "turns the material directions by up to" in text and "refine the mesh" in text
-    assert any("axes at a node of the elements whose centre has none" in x for x in conv.reduced_physics)
+    assert any("axes at a node of the elements around its centre" in x for x in conv.reduced_physics)
     assert not any(ln.startswith("0., 0., 0.") for ln in _t187_card(body, "*ORIENTATION, NAME=O1"))
 
 
@@ -30459,6 +30459,108 @@ def test_quoted_orientation_values_and_names():
     deck = T187_CUBE.format(ori=ori).replace("ORIENTATION=O1", 'ORIENTATION="SPH O"')
     body, conv, rep = convert_str(deck)
     assert "*DISTRIBUTION, NAME=SPH_O_AXES" in body and '"_AXES' not in body, body
+
+
+def test_z_rectangular_offset_to_nodes_converted_once():
+    """PR #51 re-review: SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES had its axes
+    converted twice (by the offset route, then again by the distribution route: 0.953 off its
+    twin on both ccx versions): the offset route's card is RECTANGULAR once its lines are."""
+    # local nodes 2 - 1 on z', 4 - 1 in the x'-z' plane: element 1 runs from node 1 (1, 0, 0) to
+    # node 2 (2, 0, 0) and node 4 (1, 1, 0): z' = x, x' = y, y' = z' x x' = z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES\n2, 4, 1\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    card = [c for c in body.split("\n*DISTRIBUTION") if c.startswith(", NAME=")][0]
+    rows = {}
+    for ln in card.split("\n")[1:]:
+        if ln.startswith("*") and not ln.startswith("**"):
+            break
+        if ln and not ln.startswith("**"):
+            f = [x.strip() for x in ln.split(",")]
+            rows[f[0]] = [float(x) for x in f[1:7]]
+    assert _t187_close(rows["1"], (0., 1., 0., 0., 0., 1.)), rows
+    assert "SYSTEM=Z RECTANGULAR by *DISTRIBUTION" not in rep.text()
+
+
+def test_composite_solid_sections_take_the_per_element_copy():
+    """PR #51 re-review: the plies of a composite *SOLID SECTION kept naming the spherical card
+    (exit 201 with the centre at the origin, unflagged; its rectangular reading elsewhere).
+    A composite solid section whose orientation is the section's ORIENTATION= (layers with an
+    angle or none) or the one every layer names takes the per-element axes as a plain one;
+    the ply split turns them per element by the layers' angles."""
+    sph = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    comp = ("*MATERIAL, NAME=MI\n*ELASTIC\n50000., 0.3\n"
+            "*SOLID SECTION, ELSET=EALL, COMPOSITE\n0.5, , M, O1\n0.5, , MI, O1\n")
+    for sec in (comp, comp.replace("COMPOSITE\n0.5, , M, O1\n0.5, , MI, O1", "COMPOSITE, ORIENTATION=O1\n0.5, , M, 0.\n0.5, , MI,")):
+        deck = T187_CUBE.format(ori=sph).replace("*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n", sec)
+        body, conv, rep = convert_str(deck)
+        live = [ln for ln in body.split("\n") if ln.startswith("*SOLID SECTION")]
+        assert live and not any("ORIENTATION=O1\n" in ln + "\n" for ln in live), live
+        assert not any("SPHERICAL" in ln for ln in _t187_live(body, "*ORIENTATION")), body
+        assert not any("no axes ccx can take" in x or "written rectangular" in x for x in conv.reduced_physics)
+    # a layer naming another orientation as well: the deck's card stays, never unread and silent
+    other = comp.replace("0.5, , MI, O1", "0.5, , MI, O2") + "*ORIENTATION, NAME=O2\n1., 0., 0., 0., 1., 0.\n"
+    deck = T187_CUBE.format(ori=sph).replace("*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n", other)
+    body, conv, rep = convert_str(deck)
+    assert "*ORIENTATION O1 (no axes ccx can take)" in conv.reduced_physics, conv.reduced_physics
+    assert "composite solid layers that name O1 stop ccx" in rep.text()
+
+
+T187_ON_AXIS = """*NODE, NSET=NALL
+1, -0.5, -0.5, 1.
+2, 0.5, -0.5, 1.
+3, 0.5, 0.5, 1.
+4, -0.5, 0.5, 1.
+5, -0.5, -0.5, 2.
+6, 0.5, -0.5, 2.
+7, 0.5, 0.5, 2.
+8, -0.5, 0.5, 2.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL
+0., 0., 0., 0., 0., 1.
+*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+*END STEP
+"""
+
+
+def test_element_centred_on_the_axis_keeps_the_axis_direction():
+    """PR #51 re-review: an element centred on the polar axis took its first node's axes (1.09
+    off an integration-point reference), though axis 1, along the pole, is defined at its
+    centre: kept, axis 2 along the global axis least aligned with it (0.21).  An element
+    around the sphere's centre is warned that no single set of axes represents it.  A system
+    that turns the axes exactly 5 degrees across an element is not flagged (round-off)."""
+    body, conv, rep = convert_str(T187_ON_AXIS)
+    e, a, b = _t187_axes(_t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")[0])
+    assert _t187_close(a, (0., 0., 1.)) and _t187_close(b, (1., 0., 0.)), (a, b)
+    assert "lies on its system's axis, where only the axis direction is defined" in rep.text()
+    centred = T187_ON_AXIS.replace(", 1.\n", ", -0.5\n").replace(", 2.\n", ", 0.5\n")
+    body, conv, rep = convert_str(centred)
+    assert "no single set of axes represents such an element" in rep.text(), rep.text()
+    # a 10-degree wedge of a turned cylindrical system: 5 degrees from its centre to its nodes
+    import math as _m
+    c, s = _m.cos(_m.radians(5.0)), _m.sin(_m.radians(5.0))
+    pts = [(1.0 * c, -1.0 * s), (1.1 * c, -1.1 * s), (1.1 * c, 1.1 * s), (1.0 * c, 1.0 * s)]
+    nodes = "".join(f"{i + 1 + 4 * k}, {x!r}, {y!r}, {0.1 * k}\n" for k in (0, 1) for i, (x, y) in enumerate(pts))
+    wedge = T187_ON_AXIS.split("*ELEMENT")[0].split("\n", 1)[0] + "\n" + nodes + "*ELEMENT" + \
+        T187_ON_AXIS.split("*ELEMENT", 1)[1]
+    wedge = wedge.replace("SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n",
+                          "SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n1, 30.\n")
+    body, conv, rep = convert_str(wedge)
+    assert "O1_AXES" in body and "turns the material directions" not in rep.text(), rep.text()
 
 
 if __name__ == "__main__":
