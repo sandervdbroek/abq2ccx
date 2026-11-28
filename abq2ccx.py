@@ -24132,6 +24132,49 @@ class _Materials:
         self._reduces_223("temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from "
                           "the wrong field)")
 
+    def _warn_structural_base_motion(self, deck: "EmittedDeck") -> None:
+        """Warn (reduced physics) of a *BASE MOTION in a *MODAL DYNAMIC step of a model whose base,
+        the nodes its *BOUNDARY cards hold, has beam or shell nodes: ccx 2.23 and 2.24 move
+        nothing then (probed: a B31 and an S4 cantilever clamped at one end stay still, 1e-16,
+        where direct integration of the same base motion moves the tip 0.02 / 0.013; a C3D8
+        cantilever's base moves): ccx expands those nodes and holds them by equations, not by
+        the plain SPCs its base motion acts on."""
+        if not self._rot_nodes:
+            return
+        last = max((k for k, st in enumerate(deck.steps, 1) if st.proc is not None and
+                    st.proc.keyword == "MODAL DYNAMIC" and any(c.keyword == "BASE MOTION" for c in st.cards)),
+                   default=0)
+        if not last:
+            return
+        sets = self._mesh_sets.read(deck)
+        for c in deck.cards:
+            if c.keyword != "BOUNDARY" or c.step > last:
+                continue
+            for rec in c.records():
+                if rec and rec[0]:
+                    hit = next((n for n in sets.members("NSET", rec[0]) or [] if n in self._rot_nodes), None)
+                    if hit is not None:
+                        self.report.warn(f"*BASE MOTION in a *MODAL DYNAMIC step of a model held at beam or "
+                                         f"shell nodes (e.g. node {hit}): ccx moves nothing then (probed: "
+                                         f"B31 and S4 cantilevers stay still, where direct integration moves "
+                                         f"them; solid bases move). Use a *DYNAMIC step with the motion as a "
+                                         f"*BOUNDARY there.", once=True)
+                        self._reduces("*BASE MOTION on beam or shell nodes in a modal step (no response in ccx)")
+                        return
+
+    def _warn_explicit_membranes(self) -> None:
+        """Warn (reduced physics) of membrane elements in an explicit dynamic step: ccx 2.23 and
+        2.24 move them wrongly (probed: an M3D4 / M3D4R strip in free fall drops 0.33-0.36 of
+        g t^2 / 2, by its thickness; the same strip in an implicit *DYNAMIC step is exact)."""
+        if not self._steps_now.explicit:
+            return
+        hit = next((e for e, (t, _c) in self.geom.elements.items() if ccx_type(t).startswith("M3D")), None)
+        if hit is not None:
+            self.report.warn(f"Membrane elements (e.g. element {hit}) in an explicit dynamic step: ccx moves "
+                             f"them wrongly (probed: a strip in free fall drops about a third of g t^2 / 2; "
+                             f"in an implicit *DYNAMIC step it is exact).", once=True)
+            self._reduces("membrane elements in an explicit dynamic step (ccx moves them wrongly)")
+
     def _warn_223_modal_steps(self, deck: "EmittedDeck") -> None:
         """Two ccx 2.23 (target) defects of modal steps that ccx 2.24 fixes:
 
@@ -43199,10 +43242,29 @@ class _Loads:
                          "its own and stops where one face or node DOF is loaded from two of them "
                          "(probed).", once=True)
 
+    def _check_mode_count(self, b: Block) -> None:
+        """Warn where the number of modes on the data line of *FREQUENCY / *BUCKLE ``b`` is not a
+        positive whole number ('2.5', '0', 'nan', 'inf'): Abaqus rejects the step, and ccx 2.23 and
+        2.24 stop on it ('*ERROR reading *FREQUENCY', 'less than 1 eigenvalue requested';
+        probed).  A blank field is Abaqus' own (a frequency range given instead)."""
+        recs = merged_data_records(b)
+        tok = recs[0][0].strip() if recs and recs[0] else ""
+        if not tok:
+            return
+        try:
+            v = float(tok)
+        except ValueError:
+            v = math.nan
+        if not (math.isfinite(v) and v >= 1.0 and v == int(v)):
+            self.report.warn(f"*{b.keyword}: the number of modes '{tok}' is not a positive whole "
+                             f"number: Abaqus rejects the step, and ccx stops on it. Correct the "
+                             f"deck.", once=True)
+
     def handle_frequency(self, b: Block) -> List[str]:
         """``*FREQUENCY``: ccx's card knows SOLVER / STORAGE / GLOBAL / CYCMPC.  Abaqus'
         EIGENSOLVER, NORMALIZATION, SIM, ACOUSTIC COUPLING, ... are dropped.  The data line
         holds what ccx reads of each eigensolver's (_frequency_line)."""
+        self._check_mode_count(b)
         if id(b) in self._matrix_steps:
             return self._matrix_storage(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
@@ -43391,6 +43453,7 @@ class _Loads:
         differs only in field 2; the Lanczos layout (n, min, max, block size, ...) from
         field 2 on — those fields are blanked so ccx uses its defaults.  Noted: ccx returns the
         factors nearest 1, not the lowest (buckle_factor_warning)."""
+        self._check_mode_count(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
         solver = (b.param("EIGENSOLVER") or "SUBSPACE").strip().upper()
         for k, v in b.params.items():
@@ -52571,6 +52634,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
         self._warn_223_modal_steps(deck)        # (the equations and loads as written)
+        self._warn_structural_base_motion(deck)
+        self._warn_explicit_membranes()
         self._warn_223_temperature_op_new(deck)
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY

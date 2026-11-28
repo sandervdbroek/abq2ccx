@@ -32427,6 +32427,64 @@ def test_composite_solid_on_an_untwisted_cylinder_and_a_mixed_layup():
     assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
 
 
+T197_STRIP = """*NODE, NSET=ALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0., 1., 0.
+5, 1., 1., 0.
+6, 2., 1., 0.
+*ELEMENT, TYPE={el}, ELSET=E
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*NSET, NSET=LEFT
+1, 4
+*NSET, NSET=TIPN
+3, 6
+*{sec} SECTION, ELSET=E, MATERIAL=M
+0.2
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1.e-3
+*AMPLITUDE, NAME=RAMP
+0., 0., 0.2, 0.02
+{steps}"""
+
+
+def test_mode_count_membranes_explicit_and_structural_base_motion():
+    """Task 197 (F1, F8, F9): a mode count that is no positive whole number ('2.5', '0', 'nan')
+    passed silently and ccx stopped: warned.  Membranes in an explicit dynamic step and a modal
+    *BASE MOTION on a base of beam or shell nodes give wrong answers on ccx 2.23 and 2.24 (a
+    strip in free fall drops a third of g t^2 / 2; B31 / S4 cantilevers do not move): warned
+    and flagged, not the implicit strip, nor a solid base."""
+    freq = "*BOUNDARY\nLEFT, 1, 6\n*STEP\n*FREQUENCY\n{n}\n*END STEP\n"
+    for n in ("2.5", "0", "nan"):
+        rep = convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=freq.format(n=n)))[2]
+        assert f"the number of modes '{n}' is not a positive whole number" in rep.text(), n
+    assert "number of modes" not in convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=freq.format(n="6")))[2].text()
+    fall = "*STEP\n*DYNAMIC, EXPLICIT\n, 0.1\n*DLOAD\nE, GRAV, 10., 0., -1., 0.\n*END STEP\n"
+    flag = "membrane elements in an explicit dynamic step (ccx moves them wrongly)"
+    _, conv, _ = convert_str(T197_STRIP.format(el="M3D4", sec="MEMBRANE", steps=fall))
+    assert flag in conv.reduced_physics, conv.reduced_physics
+    _, conv, _ = convert_str(T197_STRIP.format(el="M3D4", sec="MEMBRANE", steps=fall.replace(
+        "*DYNAMIC, EXPLICIT\n, 0.1", "*DYNAMIC\n0.001, 0.1")))
+    assert flag not in conv.reduced_physics
+    bm = ("*BOUNDARY\nLEFT, 1, 6\n*STEP\n*FREQUENCY\n6\n*END STEP\n*STEP\n*MODAL DYNAMIC\n0.002, 0.2\n"
+          "*MODAL DAMPING\n1, 6, 0.02\n*BASE MOTION, DOF=3, AMPLITUDE=RAMP, TYPE=DISPLACEMENT\n*END STEP\n")
+    flag = "*BASE MOTION on beam or shell nodes in a modal step (no response in ccx)"
+    _, conv, _ = convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=bm))
+    assert flag in conv.reduced_physics, conv.reduced_physics
+    solid = (T197_STRIP.replace("ELEMENT, TYPE={el}", "ELEMENT, TYPE=C3D8").replace(
+        "1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n", "1, 1, 2, 5, 4, 11, 12, 15, 14\n")
+        .replace("*NSET, NSET=LEFT\n1, 4", "*NODE\n11, 0., 0., 1.\n12, 1., 0., 1.\n14, 0., 1., 1.\n"
+                 "15, 1., 1., 1.\n*NSET, NSET=LEFT\n1, 4, 11, 14").replace("*{sec} SECTION, ELSET=E, MATERIAL=M\n0.2",
+                                                                           "*SOLID SECTION, ELSET=E, MATERIAL=M"))
+    _, conv, _ = convert_str(solid.format(steps=bm.replace("LEFT, 1, 6", "LEFT, 1, 3")))
+    assert flag not in conv.reduced_physics, conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

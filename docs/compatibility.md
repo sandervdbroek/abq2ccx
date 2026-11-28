@@ -239,8 +239,8 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier
   amplitude. The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
   INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
-* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
-  line from about 2.15, `C3D8R` hourglass control from 2.3.
+* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, `C3D8R` hourglass control from
+  2.3.
 
 ## What does not convert or solve
 
