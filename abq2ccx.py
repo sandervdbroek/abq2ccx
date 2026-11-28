@@ -7495,6 +7495,7 @@ class EmitState:
         self.u1_last = False                        # the last beam section card became U1
         self.last_coupling: Optional[dict] = None   # the last *COUPLING's plan (its *KINEMATIC, ...)
         self.last_planar = False                    # ... all its members are 2-D
+        self.last_turns = True                      # ... a member has rotations (_rot_nodes)
         self.rot_hit: List[int] = []                # the *BOUNDARY's planned nodes met so far
 
     def give_temperatures(self, vals: Dict[int, Tuple[float, ...]], ic: bool, new: bool = False,
@@ -28573,11 +28574,20 @@ class _Constraints:
         sec = self._conn_plan.get(id(b)) or \
             {"reason": f"*{b.keyword} on ELSET={(b.param('ELSET') or '').strip()}, which holds "
                        f"no connector element; commented out."}
-        if sec["reason"]:
-            return self._commented(b, sec["reason"], reduces=False)
+        if sec["reason"]:           # (a section on a set without connectors: a missing one)
+            return self._commented(b, sec["reason"], "connector section on an element set without "
+                                                     "connector elements")
         out: List[str] = []
         bcs: List[str] = []
         skipped: "OrderedDict[str, List[dict]]" = OrderedDict()
+        if any(it.get("knots") and it["route"] != "skip" for it in sec["items"]):
+            self.report.note(f"Connectors on shell/beam nodes: ccx ignores DOFs 4-6 of a plain "
+                             f"shell/beam node in an *EQUATION, so the nodes whose rotations a "
+                             f"connector constrains got force-free knot beams (elset/material "
+                             f"{KNOT_SET}), which give them real rotations.", once=True)
+        if any(it.get("knots") and it["route"] == "skip" for it in sec["items"]):
+            self.report.note("Force-free knot beams made for connectors that are then left out stay "
+                             "in the model; they carry no load.", once=True)
         rows = approx = local = False
         for it in sec["items"]:
             if it["route"] == "skip":
@@ -28662,6 +28672,12 @@ class _Constraints:
         as before (no ccx equivalent, commented out)."""
         name = self._conn_beh_cards.get(id(b))
         secs = self._conn_beh_secs.get(name, []) if name is not None else []
+        if name is not None and self._conn_section_written(secs) and \
+                any(it.get("lost") for sec in secs for it in sec["items"]):
+            return self._commented(b, f"*{b.keyword} of connector behaviour {name}: its LINK / rigid "
+                                      f"AXIAL connectors are written as distance constraints, "
+                                      f"without the behaviour on their other components (warned).",
+                                   reduces=False)
         if name is not None and self._conn_section_written(secs):
             return self._commented(b, f"*{b.keyword} of connector behaviour {name}: written with the "
                                       f"*CONNECTOR SECTIONs that use it (springs, dashpots and "
@@ -28680,7 +28696,8 @@ class _Constraints:
         if id(b) in self._conn_fixed_cards:
             eids = self._conn_fixed_cards[id(b)]
             secs = [sec for sec in self._conn_plan.values() if any(it["eid"] in eids for it in sec["items"])]
-            if all(it["route"] != "skip" for sec in secs for it in sec["items"] if it["eid"] in eids):
+            if all(it["route"] != "skip" and not it.get("lost") for sec in secs for it in sec["items"]
+                   if it["eid"] in eids):
                 return self._commented(b, "*CONNECTOR MOTION in the model data fixes the components it "
                                           "names: written with the connectors (constraint "
                                           "*EQUATIONs that hold them).", reduces=False)
@@ -28862,7 +28879,16 @@ class _Constraints:
                     across.update([str(n)] if tok in across else [])
             own = per_node
         groups: "OrderedDict[Tuple[Tuple[int, int], ...], List[str]]" = OrderedDict()
+        # (a member without rotations couples nothing on DOFs 4-6: it joins the group of a member
+        # with rotations whose translations match, else one of its translations — so cards of
+        # '1, 3' and '1, 6' lines on solid nodes make one coupling, and no card is split by it)
+        turns = {tok: any(n in self._rot_nodes for n in self._resolve_nodes(tok)) for tok in own}
+        keys = [tuple(sorted(ds)) for tok, ds in own.items() if turns[tok]]
         for tok, ds in own.items():
+            if not turns[tok] and ds & {4, 5, 6} and ds & {1, 2, 3}:
+                trans = ds & {1, 2, 3}
+                ds = next((set(k) for k in keys if set(k) & {1, 2, 3} == trans), trans)
+                self._note_no_rotations("*KINEMATIC COUPLING")
             groups.setdefault(tuple(sorted(ds)), []).append(tok)
         if plan.get("kind") == "unsupported":
             self._warn_rigid_unsupported()
@@ -28894,7 +28920,9 @@ class _Constraints:
                                      "translations only, so the rotations of the coupled shell/beam "
                                      "nodes are free.", once=True)
                 if lo > 3:
-                    if not any(n in self._knots for n in nodes) or not coupled:
+                    if not any(n in self._rot_nodes for n in nodes):
+                        self._note_no_rotations("*KINEMATIC COUPLING")
+                    elif not any(n in self._knots for n in nodes) or not coupled:
                         self.report.warn("*KINEMATIC COUPLING line couples only rotational DOFs "
                                          "(4..6); ccx couples translations only — line dropped, "
                                          "rotations are NOT coupled.", once=True)
@@ -28919,16 +28947,22 @@ class _Constraints:
                                                   "DOF; dropped.")
 
     def _plan_shared_ref_couplings(self, blocks: List[Block]) -> None:
-        """*COUPLING + *KINEMATIC cards on one reference node: Abaqus moves all their nodes with
-        that node as one rigid body, ccx 2.23 turns each coupling about a rotation of its own
-        (probed: a bar end coupled as nodes 3, 6, 9 and node 12 apart moved 1-2 % off one
-        coupling of all four; two that share a node stop ccx, exit 255).  Where they couple the
-        same DOFs (DOFs 4-6 count on members with rotations only) in the same axes, they become
-        one: the first card on a node surface of all their nodes (each card's own,
-        _coupling_nodes: within its INFLUENCE RADIUS), the other cards left out — exact.
-        Otherwise warned, reduced physics."""
+        """Kinematic couplings on one reference node — *COUPLING + *KINEMATIC cards and legacy
+        *KINEMATIC COUPLING cards: Abaqus moves all their nodes with that node as one rigid body,
+        ccx 2.23 turns each coupling about a rotation of its own (probed: a bar end coupled as
+        nodes 3, 6, 9 and node 12 apart moved 1-2 % off one coupling of all four; a cube face
+        coupled as two legacy cards of two nodes each 35 % off one card, the face not rigid; two
+        that share a node stop ccx, exit 255).  Legacy cards in the same axes become one card of
+        all their lines (handle_coupling then writes one coupling per DOF set, and warns of
+        several).  Where the cards couple the same DOFs (DOFs 4-6 count on members with
+        rotations only) in the same axes, they become one: the first *COUPLING card on a node
+        surface of all their nodes (each card's own, _coupling_nodes: within its INFLUENCE
+        RADIUS; a legacy card's lines), the other cards left out — exact.  Otherwise warned,
+        reduced physics."""
         pairs = [(i, b) for i, b in enumerate(blocks) if b.keyword == "COUPLING" and
-                 i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC"]
+                 i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC" or
+                 b.keyword == "KINEMATIC COUPLING" and
+                 all(ds is not None for _, ds in self._kinematic_coupling_records(b))]
         by_ref: "OrderedDict[int, List[Tuple[int, Block]]]" = OrderedDict()
         for i, b in pairs:
             ref = self._ref_node(b)
@@ -28937,12 +28971,38 @@ class _Constraints:
         gone: set = set()
         inserts: List[Tuple[int, Block]] = []
         mixed: List[int] = []
-        for ref, group in by_ref.items():
+        for ref, group in list(by_ref.items()):
+            legacy = [(i, b) for i, b in group if b.keyword == "KINEMATIC COUPLING"]
+            if len(legacy) > 1:
+                axes = {(b.param("ORIENTATION") or "").strip().upper() for _, b in legacy}
+                if len(axes) > 1:
+                    mixed.append(ref)
+                    continue
+                b0 = legacy[0][1]
+                b0.data = [x for _, b in legacy for x in b.data]
+                gone.update(id(b) for _, b in legacy[1:])
+                group = [(i, b) for i, b in group if id(b) not in gone]
+                self.report.note(f"{len(legacy)} *KINEMATIC COUPLING cards on reference node {ref} "
+                                 f"(e.g.) -> one card of all their lines: ccx 2.23 turns each "
+                                 f"coupling about a rotation of its own, Abaqus moves them as one "
+                                 f"body (probed: 35 % apart).", once=True)
             if len(group) < 2:
                 continue
-            members = [[n for n in self._coupling_nodes(b)[0] if n != ref] for _, b in group]
-            dofs = []
-            for i, _b in group:
+            members, dofs = [], []
+            for i, b in group:
+                if b.keyword == "KINEMATIC COUPLING":
+                    lines = self._kinematic_coupling_lines(b)
+                    members.append([n for ns, _ in lines for n in ns if n != ref])
+                    per: Dict[int, set] = {}        # (a member's lines joined: CAE writes one a DOF)
+                    for ns, ds in lines:
+                        for n in ns:
+                            per.setdefault(n, set()).update(ds)
+                    # (DOFs 4-6 of a member without rotations couple nothing)
+                    sets = {frozenset(ds if n in self._rot_nodes or not ds & {1, 2, 3} else ds & {1, 2, 3})
+                            for n, ds in per.items()}
+                    dofs.append(set(sets.pop()) if len(sets) == 1 else {0})
+                    continue
+                members.append([n for n in self._coupling_nodes(b)[0] if n != ref])
                 ds: set = set()
                 try:
                     for rec in merged_data_records(blocks[i + 1]):
@@ -28968,6 +29028,10 @@ class _Constraints:
                                           for _, b in group}) > 1:
                 mixed.append(ref)
                 continue
+            first = next((k for k, (_, b) in enumerate(group) if b.keyword == "COUPLING"), None)
+            if first is None:
+                continue                            # (legacy cards only: one card above)
+            group = [group[first]] + group[:first] + group[first + 1:]
             self._reserve_names()
             name = self._fresh_name(f"ABQ2CCX_REF{ref}_COUPLED")
             surf = Block("SURFACE", OrderedDict([("NAME", name), ("TYPE", "NODE")]),
@@ -28977,8 +29041,9 @@ class _Constraints:
             b0.params["SURFACE"] = name
             b0.params.pop("INFLUENCE RADIUS", None)
             inserts.append((group[0][0], surf))
-            gone.update(x for i, b in group[1:] for x in (id(b), id(blocks[i + 1])))
-            self.report.note(f"{len(group)} *COUPLING + *KINEMATIC cards on reference node {ref} "
+            gone.update(x for i, b in group[1:] for x in
+                        ((id(b),) if b.keyword == "KINEMATIC COUPLING" else (id(b), id(blocks[i + 1]))))
+            self.report.note(f"{len(group)} kinematic coupling cards on reference node {ref} "
                              f"(e.g.) coupling the same DOFs -> one coupling of all their nodes "
                              f"(node surface {name}): ccx 2.23 turns each coupling about a rotation "
                              f"of its own, Abaqus moves them as one body (probed: 1-2 % apart).",
@@ -28989,6 +29054,13 @@ class _Constraints:
             blocks[:] = [x for x in blocks if id(x) not in gone]
         if mixed:
             self._warn_split_couplings(mixed[0], len(mixed))
+
+    def _note_no_rotations(self, what: str) -> None:
+        """A kinematic coupling line of DOFs 4-6 on members without rotations (solid nodes):
+        nothing to couple, in Abaqus too."""
+        self.report.note(f"{what} line of DOFs 4-6 on nodes without rotations (solid or membrane "
+                         f"nodes): there is nothing to couple, so the line is left out. Exact.",
+                         once=True)
 
     def _warn_split_couplings(self, ref: int, count: int) -> None:
         """Couplings of other DOF sets on one reference node, which ccx 2.23 does not move as one
@@ -29247,8 +29319,9 @@ class _Constraints:
         return lines + tail
 
     def _equation_block_lines(self, b: Block) -> List[str]:
-        """``*EQUATION``: ccx 2.22 requires node NUMBERS in the terms; Abaqus/CAE decks
-        (esp. periodic-BC lattices) write node SETS.  Resolve single-node sets directly;
+        """``*EQUATION``: Abaqus/CAE decks (esp. periodic-BC lattices) write node SETS in the
+        terms, which Abaqus pairs node by node (ccx 2.22 took node numbers only).  Resolve
+        single-node sets directly;
         expand equal-length multi-node sets into one equation per node pairing
         (_expanded_equations).  A card may hold several equations (each a line with its
         number of terms, then the terms), each resolved on its own."""
@@ -29692,15 +29765,21 @@ class _Constraints:
         return out
 
     def handle_coupling_card(self, b: Block) -> List[str]:
-        """``*COUPLING``: ccx accepts the card but requires REF NODE to be a NODE NUMBER —
-        a set name (what Abaqus/CAE always writes, e.g. REF NODE=_PickedSet8) is a hard
-        error.  Resolve single-node sets to their node id.  ccx 2.23 does not read INFLUENCE
+        """``*COUPLING``: ccx 2.23 requires REF NODE to be a node number — a set name (what
+        Abaqus/CAE always writes, e.g. REF NODE=_PickedSet8) stops it; 2.24 reads a one-member
+        set.  Single-node sets are resolved to their node id.  ccx 2.23 does not read INFLUENCE
         RADIUS ('parameter not recognized') and couples the whole surface: a kinematic
         coupling gets a node surface of the nodes Abaqus couples (_coupling_nodes), or is
         commented out with none (a node surface); a distributing one keeps its surface,
         warned, unless every node lies within the radius (Abaqus also weights the nodes by the
         part of each facet within it).  A distributing coupling is written as *EQUATIONs where
         _plan_distributing planned them."""
+        if id(b) not in self._kinematic_ids and id(b) not in self._distributing_ids:
+            self.emit.last_coupling = {"commented": True}
+            return self._comment_out("*COUPLING without a *KINEMATIC or *DISTRIBUTING card after it "
+                                     "(Abaqus requires one; ccx stops on it): commented out — it "
+                                     "couples nothing.", [emit_keyword(b.keyword, b.params)] + list(b.data),
+                                     False, warn=True, at=b)
         dplan = self._dist_plans.get(id(b))
         if dplan is not None and "rows" in dplan:
             self.emit.last_coupling = {"dist": True}     # (its *DISTRIBUTING is written here)
@@ -29739,6 +29818,8 @@ class _Constraints:
                                  f"ccx will reject a set name here.", once=True)
         self.emit.last_coupling = self._coupling_plan.get(id(b))
         self.emit.last_planar = id(b) in self._planar_kin
+        self.emit.last_turns = any(n in self._rot_nodes for n in
+                                   self._surface_member_nodes((b.param("SURFACE") or "").strip()))
         kind = (self.emit.last_coupling or {}).get("kind")
         beside = bool((self.emit.last_coupling or {}).get("ties_only"))
         pre, dropped = self._influence_surface(b, params, kind not in ("rb", "rbk", "kdyn") and not beside)
@@ -30676,7 +30757,9 @@ class _Constraints:
                 lines.append(", ".join(rec))
                 continue
             if d1 > 3 and d2 > 3:
-                if plan.get("kind") != "kin" or not self._tie_rotations or \
+                if not self.emit.last_turns:
+                    self._note_no_rotations("*KINEMATIC")
+                elif plan.get("kind") != "kin" or not self._tie_rotations or \
                         not any(n in self._knots and n in self._rot_nodes for n in plan["members"]):
                     self.report.warn("*KINEMATIC line couples only rotational DOFs (4..6); ccx "
                                      "supports 1..3 only — line dropped, rotations are NOT coupled.",
@@ -31547,6 +31630,10 @@ class _Constraints:
             if b.keyword != "RIGID BODY":
                 continue
             ref, rot = self._ref_node(b), self._rot_node(b)
+            if ref is not None and ref in self._rb_rot:
+                self.report.warn(f"Two *RIGID BODY cards on one REF NODE (e.g. node {ref}; Abaqus "
+                                 f"rejects this): ccx moves the nodes of both with that node, as one "
+                                 f"rigid body.", once=True, at=b)
             if ref is None or ref in self._rb_rot:
                 continue
             if rot is not None:
@@ -31592,9 +31679,17 @@ class _Constraints:
     # -- Abaqus *MPC lines -------------------------------------------------------
     @staticmethod
     def _mpc_fields(b: Block) -> List[List[str]]:
-        """The data lines of an *MPC card as field lists (MPC type first)."""
-        recs = [[x for x in rec if x != ""] for rec in merged_data_records(b)]
-        return [r for r in recs if r]
+        """The data lines of an *MPC card as field lists (MPC type first), a continuation line
+        joined to the line before: "enter 0 on the next line to indicate that it is a
+        continuation line" (*MPC, the user form too; it was read as a user MPC of type 0)."""
+        out: List[List[str]] = []
+        for rec in merged_data_records(b):
+            r = [x for x in rec if x != ""]
+            if r and r[0].strip() == "0" and out:
+                out[-1] = out[-1] + r[1:]
+            elif r:
+                out.append(r)
+        return out
 
     def _mpc_nodes(self, token: str) -> List[int]:
         """The nodes of one *MPC node field: a node number, or a node set in the order Abaqus
@@ -32027,6 +32122,29 @@ class _Constraints:
                 self._reduces(f"*{kw} removed by a later *{card}, OP=NEW")
         return out
 
+    def _conn_link_lost(self, it: dict, bdef: Optional[dict], label: str, keep: Sequence[int] = ()) -> None:
+        """A LINK connector, or an AXIAL one with a rigid component 1, is written as its distance
+        constraint (_link_mode): a behaviour, model-data *CONNECTOR MOTION or history motion /
+        load on its other available components (``keep``: the distance one) — those of its
+        rotational connection type — is not written: warned, reduced physics; ``it["lost"]``
+        keeps its behaviour and motion cards from saying they were written."""
+        table = CONN_COMPONENTS_2D if it["dim"] == 2 else CONN_COMPONENTS
+        avail = {c for x in (it["ttype"], it["rtype"]) if x in table for c in table[x]}
+        e = it["eid"]
+        want = set(self._conn_fixed.get(e, ())) | {c for x, c in self._conn_act if x == e}
+        for m in ((bdef["K"], bdef["C"]) if bdef else ()):
+            if m:
+                want |= {i + 1 for i in range(6) if any(m[i]) or any(row[i] for row in m)}
+        want |= set(bdef["rigid"]) if bdef else set()
+        lost = sorted((avail if 0 in want else want & avail) - set(keep))
+        if lost:
+            it["lost"] = lost
+            self.report.warn(f"Connector of type {label}: written as its distance constraint; the "
+                             f"behaviour, motion or load on its other components "
+                             f"({', '.join(map(str, lost))}) is left out.", once=True)
+            self._reduces("connector behaviour, motion or load on the rotation components of a "
+                          "LINK or rigid AXIAL connector")
+
     def _conn_wants(self, it: dict, bdef: Optional[dict]) -> bool:
         """Whether a behaviour (``bdef``), a model-data *CONNECTOR MOTION or a history *CONNECTOR
         MOTION / LOAD acts on components of connector item ``it``."""
@@ -32114,6 +32232,7 @@ class _Constraints:
                 return
             if 1 in rigid:
                 it["route"] = "link"                # (a rigid distance: exact at any motion)
+                self._conn_link_lost(it, bdef, label, keep={1})
                 return
             kc = (K[0][0] if K else 0.0, C[0][0] if C else 0.0)
             it["axial"] = kc if any(kc) else None
@@ -32262,7 +32381,12 @@ class _Constraints:
                                      f"(the converter writes JOIN, REVOLUTE, ALIGN, HINGE, WELD, "
                                      f"BEAM, LINK and the unconstrained types); commented out — "
                                      f"the connector is missing.")
-            if beh and not defines:
+            if beh and beh not in behaviours and not joint:
+                self.report.warn(f"*CONNECTOR SECTION, BEHAVIOR={beh}: no *CONNECTOR BEHAVIOR of that "
+                                 f"name (Abaqus rejects the deck), so its connectors get no "
+                                 f"behaviour.", once=True, at=b)
+                self._reduces("*CONNECTOR SECTION naming an undefined *CONNECTOR BEHAVIOR")
+            elif beh and not defines:
                 self.report.note(f"*CONNECTOR SECTION, BEHAVIOR={beh}: the behaviour defines nothing "
                                  f"and is ignored.", once=True, at=b)
             for e in eids:
@@ -32276,6 +32400,9 @@ class _Constraints:
                       "route": kind, "reason": why, "trans": t, "rot": r, "d": (0.0, 0.0, 0.0),
                       "ttype": trans, "rtype": rot, "joint": joint}
                 sec["items"].append(it)
+                if kind == "link":
+                    with self.report.about(b):
+                        self._conn_link_lost(it, bdef if defines else None, label)
                 if kind in ("skip", "free"):
                     continue
                 if t is None and r is None and not self._conn_wants(it, bdef if defines else None):
@@ -32315,8 +32442,15 @@ class _Constraints:
                     else:
                         it["e1"] = axes[0]
                 if it["route"] == "rows":
-                    self._conn_components(it, bdef if defines else None, label, oris, unit)
+                    with self.report.about(b):
+                        self._conn_components(it, bdef if defines else None, label, oris, unit)
                 items.append((it, id(b)))
+        alone = [e for e in self._conn if e not in planned]
+        if alone:
+            self.report.warn(f"{len(alone)} connector element(s) (e.g. {alone[0]}) in no *CONNECTOR "
+                             f"SECTION / *JOINT (Abaqus rejects the deck): left out, so they "
+                             f"transmit nothing.", once=True)
+            self._reduces("connector elements without a *CONNECTOR SECTION")
         if not items:
             return
         # nodes whose rotation more than one connector uses
@@ -32366,8 +32500,9 @@ class _Constraints:
                 it["route"], it["reason"] = "skip", self._CONN_OWN_ROTATION
                 continue
             # (a U1 beam's node has rotations of its own: no knot)
-            self._conn_knots += [n for n in ends if n in rotn and free_rotation(n, dim) and
-                                 n not in self._u1_nodes()]
+            it["knots"] = [n for n in ends if n in rotn and free_rotation(n, dim) and
+                           n not in self._u1_nodes()]
+            self._conn_knots += it["knots"]
 
     def _kinematic_refs(self, blocks: List[Block]) -> set:
         """Reference nodes of kinematic couplings that couple translations, where ccx carries
@@ -32865,8 +33000,13 @@ class _Constraints:
 
     def _note_conn_components(self, items: List[dict]) -> None:
         """The report's notes on connector components written (_plan_connector_rows)."""
+        if any(it.get("fixed_dirs") for it in items if it["route"] == "rows"):
+            self.report.warn("Connector under NLGEOM whose local directions follow a node without "
+                             "rotations of its own: Abaqus gives it connector-only rotations and asks "
+                             "for BCs on them, which the deck does not give for all three; the "
+                             "directions are kept fixed, as such BCs keep them — verify.", once=True)
         live = [s for it in items if it["route"] == "rows" for s in it.get("live", ())]
-        if live:
+        if any(s["k"] or s["c"] for s in live):
             self.report.note("Connector behaviour (*CONNECTOR ELASTICITY / DAMPING, linear) and JOINTC "
                              "springs / dashpots -> each component (a coupled matrix: each eigenvector) "
                              "is a helper node whose DOF 1 an *EQUATION ties to the component's "
@@ -33435,6 +33575,9 @@ class _Constraints:
                             "rotations of its own, which Abaqus leaves free) in a way the converter "
                             "does not write; commented out — the connector is missing.")
                 soft = [x for i, x in enumerate(soft) if i not in loose]
+                self.report.note("Connector springs, dashpots, motions or loads on a rotation only "
+                                 "the connector has (a node without rotations of its own) left out: "
+                                 "Abaqus leaves that rotation free, so they carry no force.", once=True)
             # a one-DOF row holds that DOF at zero; it drops out of the others
             zero: List[Tuple[int, int]] = []
             while True:
@@ -33539,6 +33682,28 @@ class _Constraints:
                 deps.add(first)
                 live.append(s)
             return bcs, eqs, reduced, live, unloaded
+        # nodes whose connector-only rotations the deck turns: prescribed nonzero in a step (a
+        # zero BC, also one given late or released, or a zero velocity, turns nothing), a moment,
+        # rotation terms of *EQUATIONs or *MPCs ('Connection types': rotational equations and
+        # MPCs may hold them too), a history *CONNECTOR MOTION / LOAD on a rotation of another
+        # connector at the node
+        spun: set = set()
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                spun.update(n for ns, dofs, mag in self._bc_records(b, True)
+                            if (mag or b.has("USER")) and set(dofs) & {4, 5, 6} for n in ns)
+            elif b.keyword == "CLOAD":
+                for rec in merged_data_records(b):
+                    if len(rec) > 1 and (dof_number(rec[1]) or 0) in (4, 5, 6):
+                        spun.update(self._resolve_nodes(rec[0].strip()))
+            elif b.keyword == "EQUATION":
+                eqs_b, why = self._expanded_equations(b)
+                spun.update(int(tok) for eq in ([] if why else eqs_b) for tok, dof, _ in eq
+                            if dof.strip() in ("4", "5", "6") and re.fullmatch(r"\d+", tok.strip()))
+            elif b.keyword == "MPC" and not b.has("USER"):
+                spun.update(n for f in self._mpc_fields(b) for tok in f[1:] for n in self._mpc_nodes(tok))
+        spun.update(n for e, c in self._conn_act if c >= 4 and e in self._conn
+                    for n in self._conn[e][1:] if n is not None)
         for it in rows_items:
             a = it["a"]
             a_turns = it["rot"] is not None or (a is not None and (carrier(a) is not None or
@@ -33595,10 +33760,20 @@ class _Constraints:
                     return one or tied
                 # (a component in local directions is exact where they cannot turn: node a's
                 # — both nodes' for PROJECTION CARTESIAN — rotations held in every step; an
-                # AXIAL one never: its direction is the nodes' line)
-                still = all(n is None or all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
-                            for n in ([it["a"], it["b"]] if it.get("ttype") == "PROJECTION CARTESIAN"
-                                      else [it["a"]])) and it.get("ttype") != "AXIAL"
+                # AXIAL one never: its direction is the nodes' line.  A node with no rotation of
+                # its own gets connector-only ones in Abaqus, which the directions follow and
+                # which Abaqus asks the deck to hold by BCs ('Connection types': "you must
+                # ensure that sufficient rotational boundary conditions are provided"): without
+                # them the directions are kept fixed, as those BCs keep them, warned — not where
+                # the deck turns them: ``spun``)
+                ends = [it["a"], it["b"]] if it.get("ttype") == "PROJECTION CARTESIAN" else [it["a"]]
+                kept = [n for n in ends if n is not None and carrier(n) is None and
+                        n not in self._rot_nodes and n not in spun]
+                still = all(n is None or n in kept or
+                            all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
+                            for n in ends) and it.get("ttype") != "AXIAL"
+                if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in kept):
+                    it["fixed_dirs"] = True         # (warned where it is written: _warn_fixed_dirs)
                 if not all(exact(eq) for eq in eqs) or (live and not still):
                     if self._approx and not explicit:
                         it["approx"] = True
@@ -33814,7 +33989,15 @@ class _Constraints:
         rigid = set(knots)
         # shell/beam nodes whose rotations a connector constrains (see _plan_connectors)
         conn = [n for n in dedup(self._conn_knots) if n not in rigid and n in self._rot_nodes]
-        knots = [n for n in dedup(knots + conn) if n in self.geom.nodes]
+        # ... or an *EQUATION term does (_equation_rotation_nodes)
+        eqn = [n for n in self._equation_rotation_nodes(blocks) if n not in rigid and n not in conn]
+        if eqn and self._explicit_deck:
+            self.report.warn(f"*EQUATION terms on DOFs 4-6 of shell/beam nodes (e.g. node {eqn[0]}): "
+                             f"ccx takes them only at a knot, which stops its explicit solver, so they "
+                             f"are lost — the rotations stay free.", once=True)
+            self._reduces("*EQUATION terms on rotations of shell/beam nodes in an explicit deck")
+            eqn = []
+        knots = [n for n in dedup(knots + conn + eqn) if n in self.geom.nodes]
         if not knots:
             return
         # a heat-transfer-only deck makes thermal knots without rotations ('*ERROR in gen3dmpc:
@@ -33826,19 +34009,39 @@ class _Constraints:
                              "depend on each other', probed on 2.23 with and without the knot "
                              "beams); only the implicit steps can run it.", once=True)
         self._add_knot_beams(knots, blocks)
-        if len(knots) > len(conn):
+        if len(knots) > len(conn) + len(eqn):
             self.report.note(f"Rigid coupling on shell/beam nodes: ccx builds *KINEMATIC / *RIGID "
                              f"BODY from RIGID MPCs, which ccx 2.23 rejects on a "
                              f"shell/beam node unless ccx made it a knot ('*ERROR in gen3dmpc: ... "
-                             f"RIGID MPC'). Each of the {len(knots) - len(conn)} such node(s) got a "
+                             f"RIGID MPC'). Each of the {len(knots) - len(conn) - len(eqn)} such node(s) got a "
                              f"force-free knot beam (a B31 to a new free node, elset/material "
                              f"{KNOT_SET}, no density), which makes it a knot; the rotations Abaqus "
                              f"couples are tied to the reference rotation with *EQUATION.")
-        if conn:
-            self.report.note(f"Connectors on shell/beam nodes: ccx ignores DOFs 4-6 of a plain "
-                             f"shell/beam node in an *EQUATION, so the {len(conn)} node(s) whose "
-                             f"rotations a connector constrains got force-free knot beams too "
-                             f"(elset/material {KNOT_SET}), which give them real rotations.")
+        if eqn:
+            self.report.note(f"*EQUATION terms on DOFs 4-6 of shell/beam nodes: ccx ignores them at "
+                             f"a plain shell/beam node, so the {len(eqn)} such node(s) got force-free "
+                             f"knot beams (elset/material {KNOT_SET}), which give them real rotations.")
+
+    def _equation_rotation_nodes(self, blocks: List[Block]) -> List[int]:
+        """The shell/beam nodes (_rot_nodes) that *EQUATION terms on DOFs 4-6 name, but a
+        rigid body's reference node (its term moves to the ROT NODE, handle_equation) and a node
+        with a *TRANSFORM (handle_equation comments such an equation out): ccx takes a rotation
+        term only at a knot and ignores it on a plain shell/beam node (probed on 2.23 and 2.24:
+        two B31 beams joined by equations on DOFs 1-6 acted as hinged, -39.6 where the *MPC TIE
+        twin, whose nodes are knotted, gives -8.51; two S4 strips a mechanism, 1.8e10), so
+        these get knot beams, as *MPC TIE nodes do (_plan_rigid_couplings)."""
+        out: List[int] = []
+        for b in blocks:
+            if b.keyword != "EQUATION":
+                continue
+            eqs, why = self._expanded_equations(b)
+            for eq in ([] if why else eqs):
+                for tok, dof, _ in eq:
+                    if dof.strip() in ("4", "5", "6") and re.fullmatch(r"\d+", tok.strip()):
+                        n = int(tok)
+                        if n in self._rot_nodes and n not in self._rb_rot and n not in self._transformed:
+                            out.append(n)
+        return dedup(out)
 
     def _ties_beside(self, ref: Optional[int], groups: Sequence[Tuple[Sequence[int], set]],
                      frame: Union[None, str, Tuple[Vec, Vec, Vec]], kin: set, structural: set) -> bool:
