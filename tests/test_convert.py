@@ -52,6 +52,15 @@ def convert_str(text, **overrides):
         os.unlink(path)
 
 
+def deck_error(text, **overrides):
+    """The message of the DeckError ``text``'s conversion stops with."""
+    try:
+        convert_str(text, **overrides)
+    except A.DeckError as exc:
+        return str(exc)
+    raise AssertionError("converted, where an error in the deck should stop it")
+
+
 S4R_FLAG = "element S4R (ccx 2.23 bends it only through its C3D8R's hourglass stiffness)"
 
 
@@ -1208,13 +1217,11 @@ def test_tie_slave_surface_trimmed_to_the_faces_near_its_master():
     assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
     assert "PLATETOP, BLOCKBASE" in body
 
-    # an undefined node on a slave face leaves the original surface and does not raise KeyError
+    # an undefined node on a slave face stops the conversion, as Abaqus stops on it (and does not
+    # raise KeyError)
     undefined = text.replace("1, 1, 2, 13, 12, 122, 123, 134, 133\n",
                              "1, 1, 2, 13, 12, 999999, 123, 134, 133\n")
-    body, conv, rep = convert_str(undefined)
-    assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
-    assert "PLATETOP, BLOCKBASE" in body
-    assert "undefined node" in rep.text()
+    assert deck_error(undefined).startswith("element 1 (C3D8) names node 999999,")
 
 
 def test_tied_contact_pair_slave_surface_trimmed_as_a_ties():
@@ -3457,7 +3464,7 @@ def test_static_direct_with_contact_gets_automatic_increments():
     # and under DIRECT ccx then stops (lcharleux_indentation_berko, at the start of
     # unloading): with a contact pair the step gets automatic increments, the fixed one as the
     # initial and the maximum increment, and its time-based output TIME POINTS
-    blocks = (HEX + "9, 0.,0.,1.\n10, 1.,0.,1.\n11, 1.,1.,1.\n12, 0.,1.,1.\n13, 0.,0.,2.\n"
+    blocks = (HEX + "*Node\n9, 0.,0.,1.\n10, 1.,0.,1.\n11, 1.,1.,1.\n12, 0.,1.,1.\n13, 0.,0.,2.\n"
               "14, 1.,0.,2.\n15, 1.,1.,2.\n16, 0.,1.,2.\n*Element, type=C3D8, elset=EALL\n"
               "2, 9,10,11,12,13,14,15,16\n*Material, name=M\n*Elastic\n1., 0.3\n"
               "*Solid Section, elset=EALL, material=M\n*Surface, name=TOP\n1, S2\n"
@@ -4955,13 +4962,13 @@ def test_u1_refused_beside_a_join_align_connector():
     assert conv._u1
 
 def test_u1_beam_on_an_undefined_node():
-    # an element on an undefined node (Abaqus stops on it: warned) gives the U1 plan no n1
-    # direction, where it raised KeyError; the other beams are U1 still
-    body, _, rep = convert_str(
+    # an element on an undefined node stops the conversion, as Abaqus stops on it (the U1 plan
+    # raised KeyError on it once)
+    message = deck_error(
         "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=EB\n1, 1, 2\n2, 2, 3\n"
         "*Beam General Section, elset=EB, section=GENERAL\n0.01, 1e-5, 0., 4e-5, 6e-5\n0., 1., 0.\n"
         "2.1e5, 8.1e4\n*Boundary\n1, 1, 6\n*Step\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
-    assert "name an undefined node (element 2: node 3)" in rep.text() and "TYPE=U1" in body
+    assert message.startswith("element 2 (B31) names node 3, which the deck does not define;"), message
 
 
 def test_u1_refused_where_the_deck_acts_on_beam_nodes_or_breaks_its_form():
@@ -6431,7 +6438,7 @@ def test_crash_writes_its_traceback_to_the_log_and_with_debug_to_stderr():
     finally:
         A.Converter.convert = real
         shutil.rmtree(d, ignore_errors=True)
-    msg = f"conversion failed for {deck} (KeyError: 'lost-set')"
+    msg = f"conversion failed for {deck} in boom (KeyError: 'lost-set')"
     assert not wrote and "Traceback (most recent call last)" in text and "KeyError: 'lost-set'" in text
     assert A.ISSUES_URL in text and text.endswith("[WARNING] said before the crash\n"), text
     for key, (code, err, out) in runs.items():
@@ -13739,18 +13746,15 @@ def test_dsload_on_undefined_surface_says_so():
 
 
 def test_loads_on_elements_with_an_undefined_node():
-    # an element on an undefined node is warned (Abaqus stops on it); a traction or beam line
-    # load on it, which becomes nodal forces, is commented out (this crashed)
+    # an element on an undefined node stops the conversion, as Abaqus stops on it (a traction or
+    # beam line load on it, which becomes nodal forces, once crashed)
     deck = HEX.replace("5, 0.,0.,1.\n", "") + ("*Surface, name=S\nEALL, S2\n*Step\n*Static\n"
                                                "*Dsload\nS, TRVEC, 1., 0., 0., 1.\n*End Step\n")
-    body, _, rep = convert_str(deck)
-    assert "1 element(s) name an undefined node (element 1: node 5)" in rep.text()
-    assert "** abq2ccx: *DSLOAD TRVEC on 'S' not converted: element 1 has an undefined node" in body
+    assert deck_error(deck).startswith("element 1 (C3D8) names node 5,")
     beam = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
             "*Material, name=M\n*Elastic\n1000., 0.3\n*Beam Section, elset=B, material=M, section=RECT\n"
             "0.1, 0.1\n0., 0., -1.\n*Step\n*Static\n*Boundary\n1, 1, 6\n*Dload\nB, PY, 1.\n*End Step\n")
-    _, _, rep = convert_str(beam)
-    assert "*DLOAD PY on 'B' not converted: beam 2 has an undefined node" in rep.text()
+    assert deck_error(beam).startswith("element 2 (B31) names node 3,")
 
 
 def test_distributed_load_examples():
@@ -18459,19 +18463,17 @@ def test_node_normals_blank_fields_trusses_knots_and_undefined_nodes():
     body, conv, _ = convert_str(shell + "*Node\n100, 0.5, 0.5, 1.\n*Nset, nset=TIPN\n1, 2\n"
                                 "*Kinematic Coupling, ref node=100\nTIPN, 1, 6\n")
     assert "ABQ2CCX_KNOT" in body and not any("normals" in r for r in conv.reduced_physics)
-    # an element on an undefined node does not stop the conversion
-    body, conv, _ = convert_str(shell.replace("7,1,2,3,4", "7,1,2,3,99"))
-    assert "*ELEMENT, TYPE=S4" in body
+    # an element on an undefined node stops the conversion, as Abaqus stops on it
+    assert deck_error(shell.replace("7,1,2,3,4", "7,1,2,3,99")).startswith("element 7 (S4) names node 99,")
 
 
 def test_node_system_empty_record_and_cps4i_slab_guards():
     body, conv, _ = convert_str("*Node, system=C\n1, 10., 0., 0.\n,\n2, 10., 90., 0.\n")
     assert abs(conv.geom.nodes[2][1] - 10.) < 1e-12 and abs(conv.geom.nodes[2][0]) < 1e-12
-    # an element on an undefined node, or a step the slab is not probed for, keeps the
-    # plain element (reduced physics) instead of stopping the conversion
+    # a step the slab is not probed for keeps the plain element (reduced physics) instead of
+    # stopping the conversion; an element on an undefined node stops it, as it stops Abaqus
     load = "*Step\n*Static\n*Cload\n6, 2, -1.\n*End Step\n"
-    body, conv, _ = convert_str(PLANE2.replace("2,2,3,6,5", "2,2,3,99,5") + load)
-    assert "C3D8I" not in body and conv.reduced_physics
+    assert deck_error(PLANE2.replace("2,2,3,6,5", "2,2,3,99,5") + load).startswith("element 2 (CPS4I) names node 99,")
     body, conv, _ = convert_str(PLANE2 + "*Step\n*Frequency\n3\n*End Step\n")
     assert "C3D8I" not in body and conv.reduced_physics == ["element CPS4I -> CPS4 (incompatible modes dropped)"]
     # a planar beam beside the slabs is still held in its plane
@@ -26281,8 +26283,9 @@ def test_elcopy_reflect_reverses_the_copies():
                                   "reflect\n")
     assert conv.geom.elements[101][1] == [101, 104, 103, 102, 105, 108, 107, 106]
     assert "node order reversed about their first node" in rep.text()
-    quad = "*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS8R, elset=Q\n" \
-        "1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+    quad = "*Node, nset=QN\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, .5, 0.\n6, 1., .5\n" \
+        "7, .5, 1.\n8, 0., .5\n*Element, type=CPS8R, elset=Q\n1, 1, 2, 3, 4, 5, 6, 7, 8\n" \
+        "*Ncopy, old set=QN, change number=10, shift\n2., 0., 0.\n"
     _, conv, rep = convert_str(quad + "*Elcopy, old set=Q, element shift=10, shift nodes=10, reflect\n")
     assert conv.geom.elements[11][1] == [11, 14, 13, 12, 18, 17, 16, 15]
     # Abaqus reverses continuum elements only
@@ -28874,6 +28877,227 @@ def test_submodel_input_kept():
             fh.write(deck.replace("*SUBMODEL", "*NSET, NSET=FROMFILE, INPUT=ns.txt\n*SUBMODEL"))
         body, conv, rep = convert(os.path.join(d, "m.inp"))
     assert "*NSET, NSET=FROMFILE\n1, 2\n" in body, body
+
+
+# -- inputs that crashed the converter ------------------------------------------------
+def two_blocks_deck(first, second):
+    """Two C3D8 blocks half a unit apart, joined by two pairs of connectors of types ``first``
+    and ``second`` (each a *CONNECTOR SECTION with a behaviour, which CARTESIAN needs to act)."""
+    xy = ((0, 0), (1, 0), (1, 1), (0, 1))
+    nodes = "".join(f"{n + k}, {x}., {y}., {z}\n" for n, z in ((1, 0.), (5, 1.), (11, 1.5), (15, 2.5))
+                    for k, (x, y) in enumerate(xy))
+    sections = "".join(f"*Connector Section, elset={s}, behavior=CB\n{t},\n" if t == "CARTESIAN" else
+                       f"*Connector Section, elset={s}\n{t},\n" for s, t in (("C1", first), ("C2", second)))
+    return ("*Node\n" + nodes + "*Element, type=C3D8, elset=B\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "2, 11, 12, 13, 14, 15, 16, 17, 18\n*Material, name=M\n*Elastic\n210000., 0.3\n"
+            "*Solid Section, elset=B, material=M\n*Element, type=CONN3D2, elset=C1\n101, 5, 11\n"
+            "102, 6, 12\n*Element, type=CONN3D2, elset=C2\n103, 7, 13\n104, 8, 14\n"
+            "*Connector Behavior, name=CB\n*Connector Elasticity, component=1\n100.,\n" + sections +
+            "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n15, 1, 10.\n"
+            "*End Step\n")
+
+
+def test_connector_before_a_beam_connector_on_solid_nodes():
+    # a JOIN, HINGE or CARTESIAN *CONNECTOR SECTION before a BEAM or WELD one on plain nodes
+    # raised AttributeError ('set' object has no attribute 'get'): _plan_connectors rebound the
+    # dict its closure turns() reads; either order of the sections gives the same constraints
+    def constraints(body):
+        return sorted(re.findall(r"\*EQUATION\n(?:[^*\n][^\n]*\n)+", body)) + \
+            sorted(re.findall(r"\*RIGID BODY[^\n]*", body))
+    for first in ("JOIN", "HINGE", "CARTESIAN"):
+        for second in ("BEAM", "WELD"):
+            got = convert_str(two_blocks_deck(first, second))[0]
+            other = two_blocks_deck(first, second)
+            swapped = other.replace("*Connector Section, elset=C1", "*Connector Section, elset=CX").replace(
+                "*Element, type=CONN3D2, elset=C1", "*Element, type=CONN3D2, elset=CX")
+            # the second section first: its elements and card ahead of the first's
+            head, tail = swapped.split("*Boundary\n")
+            blocks = re.split(r"(?=\*Connector Section)", head)
+            reordered = blocks[0] + blocks[2] + blocks[1] + "*Boundary\n" + tail
+            assert "*RIGID BODY" in got or "*EQUATION" in got, (first, second)
+            assert constraints(got) == constraints(convert_str(reordered)[0]), (first, second)
+
+
+def test_equation_term_with_a_zero_coefficient():
+    # a zero coefficient raised ZeroDivisionError where BCs held the equation's other terms; ccx
+    # stops (exit 255) on one on the first, eliminated term and on an equation of zeros, and
+    # takes one on a later term (left as written)
+    def equations(text, nterm):
+        body, _, rep = convert_str(HEX_MODEL + f"*Equation\n{nterm}\n{text}\n*Step\n*Static\n*Cload\n"
+                                   "7, 3, 1.\n*End Step\n")
+        return body[:body.index("*STEP")], rep.text()
+    body, rep = equations("1, 1, 1., 2, 2, -1., 5, 1, 0.", 3)       # (1 and 2 held by BCs)
+    assert "*EQUATION" not in body and "redundant equation(s) dropped" in rep
+    body, rep = equations("6, 1, 1., 7, 1, -1., 5, 1, 0.", 3)       # (as written)
+    assert "*EQUATION\n3\n6, 1, 1., 7, 1, -1., 5, 1, 0." in body and "zero coefficient" not in rep
+    body, rep = equations("5, 1, 0., 6, 1, 1., 7, 1, -1.", 3)       # (first term: ccx stops on it)
+    assert "*EQUATION\n2\n6, 1, 1., 7, 1, -1.\n" in body and "5, 1, 0." not in body
+    body, rep = equations("5, 1, , 6, 1, 1., 7, 1, -1.", 3)         # (a blank one is 0 too)
+    assert "*EQUATION\n2\n6, 1, 1., 7, 1, -1.\n" in body
+    body, rep = equations("5, 1, 0., 6, 1, 0.", 2)
+    assert "*EQUATION" not in body and "1 redundant equation(s) with only zero coefficients dropped" in rep
+
+
+def test_element_on_an_undefined_node_stops_the_conversion():
+    # beam, shell and solid decks alike stop (several planners raised KeyError on it), with the
+    # element and the node named; Abaqus stops on them too
+    for typ, conn, section in (("B31", "1, 9", "*Beam Section, elset=E, material=M, section=RECT\n.1, .1\n0., 0., 1.\n"),
+                               ("S4", "1, 2, 3, 9", "*Shell Section, elset=E, material=M\n0.1\n"),
+                               ("C3D4", "1, 2, 3, 9", "*Solid Section, elset=E, material=M\n")):
+        deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n"
+                f"*Element, type={typ}, elset=E\n5, {conn}\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+                + section + "*Step\n*Static\n*End Step\n")
+        assert deck_error(deck) == (f"element 5 ({typ}) names node 9, which the deck does not define; "
+                                    "Abaqus stops on such a deck. Define the node (check *INCLUDE files "
+                                    "and generated nodes) or remove the element.")
+    # in a flattened assembly the instance's labels
+    asm = _instanced("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=E\n3, 1, 7\n")
+    assert deck_error(asm).startswith("element I.3 (B31) names node 7,"), deck_error(asm)
+    # the command line: exit 1, a message, no deck and no traceback; convert_text: no deck
+    import contextlib
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.inp")
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("*Node\n1, 0., 0., 0.\n*Element, type=B31, elset=E\n5, 1, 9\n*Include, input=missing.inp\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = A.main([path])
+        out = err.getvalue()
+        assert code == 1 and os.listdir(d) == ["a.inp"], (code, out)
+        assert "cannot convert" in out and "element 5 (B31) names node 9" in out and "missing.inp" in out, out
+        assert "Traceback" not in out and "bug in abq2ccx" not in out, out
+        result = A.convert_file(path)
+        assert not result.ok and result.text == "" and "names node 9" in result.report.text()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # records the converter cannot read for certain (a C3D27 with its optional midface nodes
+    # written 0, an unknown node count; *ELEMENT, OFFSET=) are warned and converted as before
+    nodes = "".join(f"{n}, {n}., 0., 0.\n" for n in range(1, 22))
+    for card in ("*Element, type=C3D27, elset=E\n1, " + ", ".join(map(str, list(range(1, 22)) + [0] * 6)),
+                 "*Element, type=GK3D8, elset=E, offset=100\n1, 1, 2, 3, 4, 101, 102, 103, 104"):
+        body, _, rep = convert_str("*Node\n" + nodes + card + "\n")
+        assert "*ELEMENT, TYPE=" in body and "cannot read this card's records for certain" in rep.text()
+
+
+def test_overflow_periodic_nan_and_unreadable_nonlinear_spring_are_reported():
+    # 1e400 in a mesh-generation card (OverflowError), a PERIODIC amplitude of N = nan
+    # (ValueError), a nonlinear spring with no readable point (ValueError: max() of nothing)
+    nodes = "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+    quad = nodes + "*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n"
+    for card in ("*Elgen, elset=E\n1, 1e400, 1, 1\n", "*Ngen\n1, 2, inf\n", "*Nfill\nA, B, 1e400, 1\n",
+                 "*Ncopy, old set=A, change number=1e400, shift\n1., 0., 0.\n",
+                 "*Elcopy, old set=E, element shift=inf, shift nodes=1\n",
+                 "*Nmap, nset=A, type=RECTANGULAR, definition=nodes\n1e400, 2\n",
+                 "*Nset, nset=A, generate\n1, 1e400, 1\n", "*Nset, nset=A, generate\n1, 1e11, 1\n",
+                 "*Elset, elset=A, generate\n1, 1e308, 1\n"):
+        _, _, rep = convert_str(quad + card)
+        assert rep.n_warnings, card
+    step = "*Step\n*Dynamic\n0.1, 1.\n*Cload, amplitude=A\n2, 1, 1.\n*End Step\n"
+    for n in ("nan", "inf"):
+        body, _, rep = convert_str(quad + f"*Amplitude, name=A, definition=PERIODIC\n{n}, 1., 0., 0.\n1., 1.\n" + step)
+        assert "*AMPLITUDE DEFINITION=PERIODIC could not be sampled" in rep.text() and f"** {n}, 1." in body
+    spring = (nodes + "*Element, type=SPRINGA, elset=S\n1, 1, 2\n*Spring, elset=S, nonlinear\n\n0.\n1.\n"
+              "*Step\n*Static\n*End Step\n")
+    _, _, rep = convert_str(spring)
+    assert "*SPRING, NONLINEAR (ELSET=S): no data line gives both a force and a relative displacement" in rep.text()
+    _, _, rep = convert_str(spring.replace("0.\n1.\n", "0., 0.\n10., 1.\n"))
+    assert "no data line gives both" not in rep.text()
+
+
+def test_non_finite_numbers_are_reported_not_raised():
+    # one-line mutants of the examples (a number made inf, nan, 1e400 or 1e308) that raised:
+    # each converts, or stops on the deck's own error, and says what it left out
+    def edit(name, line, old, new):
+        lines = open(os.path.join(EXAMPLES, name + ".inp"), encoding="utf-8").read().split("\n")
+        assert lines[line - 1].strip() == old, (name, line, lines[line - 1])
+        lines[line - 1] = new
+        return "\n".join(lines)
+    cases = (
+        ("rigid_punch_cylinder", 95, "92, 0.25, 0.75, 0.75", "92, 0.25, 0.75, inf", None),
+        ("shaker_assembly", 128, "114, 0., 80., 0.", "114, -1e308, 80., 0.", None),
+        ("mpc_transform", 55, "110, 1.0, 0.7, 0.0", "110, 1.0, -inf, 0.0", None),
+        ("rigid_punch_cylinder", 206, "0., -1., 1.", "0., nan, 1.", "its coordinate line"),
+        ("distribution_shell_plate_explicit", 334, "5., -2., 0., 5., -2., 1., 30.", "5., -2., 0., 5., -inf, 1., 30.",
+         "could not fully parse the transform"),
+        ("distribution_solid_plate", 107, "0., 4., 1., 1., 5., 2., 30.", "0., 4., 1., 1e400, 5., 2., 30.",
+         "could not fully parse the transform"),
+        ("distribution_solid_plate", 92, "3, 10.", "3, 1e400", "angle '1e400' is not a finite number"),
+        ("rigid_body_inertia", 29, "1.5, 2, 1, 0., 0., 0.", "1.5, 2, 1, 1e400, 0., 0.", "ROTARY INERTIA"),
+        ("beam_u1_ibeam", 50, "4", " -inf", None),
+        ("beam_u1_unsymmetric_i", 18, "1.0428572, 2.4, 3., 2., .2, .2, .2",
+         "1.0428572, 2.4, 3., 1e400, .2, .2, .2", "not finite numbers"),
+        ("nle10_surface_elements", 130, "4801,4813,1", " 4801, 1e308,4813,1", "GENERATE"),
+        ("velocity_bc_column", 72, "*Node Print, nset=TOP, frequency=1", "*Node Print, nset=TOP, frequency=inf", None),
+        ("velocity_bc_bar", 524, "1.", " inf", None),
+    )
+    for name, line, old, new, said in cases:
+        text = edit(name, line, old, new)
+        try:
+            _, _, rep = convert_str(text)
+            report = rep.text()
+        except A.DeckError as exc:                  # (a node left out, which an element names)
+            report = str(exc)
+        assert said is None or said in report, (name, new, report[-600:])
+
+
+def test_a_crash_names_the_card_and_the_pass():
+    # a bug in the converter: the message says on which card, at which line, and in which pass
+    # it happened, so that the deck can be cut down; the traceback stays in the .log
+    import contextlib
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.inp")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(HEX_MODEL + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n")
+    line = open(path, encoding="utf-8").read().split("\n").index("*Cload") + 1
+
+    got = {}
+    for name in ("handle_cload", "_plan_connectors"):
+        def boom(self, *args):
+            raise ZeroDivisionError("boom")
+        boom.__code__ = boom.__code__.replace(co_name=name)     # (the frame's name, as theirs)
+        real = getattr(A.Converter, name)
+        setattr(A.Converter, name, boom)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = A.main([path])
+            got[name] = (code, err.getvalue(), open(os.path.join(d, "a_ccx.log"), encoding="utf-8").read())
+        finally:
+            setattr(A.Converter, name, real)
+    shutil.rmtree(d, ignore_errors=True)
+    code, err, log = got["handle_cload"]
+    where = f" on *CLOAD at a.inp:{line} in pass emit_other"
+    assert code == 4 and f"conversion failed for {path}{where} (ZeroDivisionError: boom)" in err, err
+    assert where in log.splitlines()[0] and "Traceback (most recent call last)" in log
+    code, err, log = got["_plan_connectors"]
+    assert code == 4 and f"conversion failed for {path} in pass _plan_connectors (ZeroDivisionError: boom)" in err, err
+
+
+def test_tied_point_mass_gets_an_initial_temperature():
+    # the spring node of a point mass tied by *EQUATION (a post-pass) had none, after the
+    # temperature fill was planned: ccx stopped ('no initial temperature defined in node 10')
+    deck = (HEX_MODEL + "*Node\n9, 1., 1., 1.5\n*Element, type=MASS, elset=PM\n2, 9\n*Mass, elset=PM\n0.5\n"
+            "*Equation\n2\n9, 1, 1., 7, 1, -1.\n2\n9, 2, 1., 7, 2, -1.\n2\n9, 3, 1., 7, 3, -1.\n{}"
+            "*Step\n*Static\n{}*Dload\nPM, GRAV, 10., 0., 0., -1.\n*End Step\n")
+    body = convert_str(deck.format("*Initial Conditions, type=TEMPERATURE\n1, 20.\n",
+                                   "*Temperature\n1, 120.\n"))[0]
+    springs = body[body.index("zero springs to held nodes"):body.index("*STEP")]
+    assert "*NODE\n10, " in springs and "*INITIAL CONDITIONS, TYPE=TEMPERATURE\n10, 0.\n" in springs, springs
+    # a deck with temperatures only in its steps has the default for the new nodes too
+    body = convert_str(deck.format("", "*Temperature\n1, 120.\n"))[0]
+    assert "*INITIAL CONDITIONS, TYPE=TEMPERATURE\n10, 0.\n" in body
+    body = convert_str(deck.format("", ""))[0]
+    assert "zero springs to held nodes" in body and "TYPE=TEMPERATURE" not in body
+
+
+def test_equation_on_sets_whose_names_look_numeric():
+    # node sets named E1 and E2 (digits, ".", "e", "+", "-") passed for node numbers: the card
+    # went to ccx with set names in every term, which takes one in the first only and stops
+    deck = HEX_MODEL + "*Nset, nset=E1\n5, 6\n*Nset, nset=E2\n7, 8\n*Equation\n2\nE1, 1, 1., E2, 1, -1.\n"
+    body, _, rep = convert_str(deck)
+    assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
+    assert "set-name terms resolved to node numbers" in rep.text()
 
 
 if __name__ == "__main__":
