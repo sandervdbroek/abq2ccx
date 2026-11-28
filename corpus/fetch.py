@@ -87,7 +87,8 @@ def companions(entry, text, dest, written, reserved):
             if rel.startswith(".."):
                 continue
             try:
-                data = download(urllib.parse.urljoin(entry["url"], urllib.parse.quote(rel)))
+                url = urllib.parse.quote(rel.replace(os.sep, "/"))     # (Windows' sub\x.inp)
+                data = download(urllib.parse.urljoin(entry["url"], url))
                 local = os.path.join(dest, rel)
                 break
             except Exception as exc:  # noqa: BLE001
