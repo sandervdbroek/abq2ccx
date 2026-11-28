@@ -141,8 +141,8 @@ entries. The GitHub release notes use the same section.
 * **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
   ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
   if hinged (deflection 40 instead of 8.75), two shell strips as a mechanism. Two legacy
-  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) now move their
-  nodes as one rigid body, as in Abaqus; they were 35 % off.
+  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) that couple the
+  same DOFs now move their nodes as one rigid body, as in Abaqus; they were 35 % off.
 * **Clearer reports.** Rotation lines of a kinematic coupling on solid nodes (what Abaqus/CAE
   writes for a partial DOF selection) no longer raise a false "rotations are NOT coupled"
   warning. Connectors without a section, sections without connectors, an undefined connector
@@ -547,14 +547,16 @@ entries. The GitHub release notes use the same section.
   `*MPC TIE` twin and beam theory's -8.75, was -40.0 on 2.23 and 2.24); in an explicit deck
   warned, reduced physics. Legacy `*KINEMATIC COUPLING` cards on one reference node become one
   card, and with a `*COUPLING` + `*KINEMATIC` of the same DOFs one coupling of all their nodes
-  (`kinematic_coupling_cards_merged`: the one-card answer exactly, was 35 % off). Rotation lines
+  (`kinematic_coupling_cards_merged`: the one-card answer exactly, also with CAE's per-DOF lines
+  and with `1, 3` and `1, 6` cards on solid nodes, was 35 % off). Rotation lines
   on members without rotations: a note, no warning or flag. Connectors: a behaviour, motion or
   load on the rotation components of a `LINK` or rigid `AXIAL` connector is warned (reduced
   physics; the notes said it was written); connector elements without a section, a section on
   a set without connectors and `BEHAVIOR=` naming no behaviour are warned and flagged; under
   NLGEOM a component in local directions of a node without rotations is written with those
   directions fixed (Abaqus gives the node connector-only rotations and asks for BCs on them),
-  warned, where it was commented out; knot beams of connectors that are left out are noted as
+  warned, where it was commented out — not where the deck turns those rotations (a nonzero
+  BC, a moment, an equation or MPC on them: commented out, as before); knot beams of connectors that are left out are noted as
   such; the springs note only for connectors with springs or dashpots; springs on
   connector-only rotations are noted. `*MPC` lines starting with 0 continue the line before
   (they were read as user MPC type 0); two `*RIGID BODY` cards on one REF NODE and a `*COUPLING`

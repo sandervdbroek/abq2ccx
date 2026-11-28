@@ -24315,6 +24315,13 @@ def test_legacy_kinematic_couplings_on_one_reference_node_become_one():
     assert "*SURFACE, NAME=ABQ2CCX_REF100_COUPLED, TYPE=NODE\n5\n6\n7\n8\n" in body
     assert "2 kinematic coupling cards on reference node 100" in rep.text() and not conv.reduced_physics
     # other DOFs on the second card: warned, reduced physics
+    # CAE's per-DOF lines ('5, 1, 1' ... '5, 6, 6') beside a *COUPLING; one card of '1, 3' lines and
+    # one of '1, 6' lines on solid nodes, which have no rotations: one coupling each (35 % off)
+    perdof = "".join(f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7))
+    for cards in ("*KINEMATIC COUPLING, REF NODE=100\n" + perdof + mixed.split("\n", 3)[3],
+                  two.replace("5, 1, 6\n6, 1, 6", "5, 1, 3\n6, 1, 3")):
+        body, conv, rep = convert_str(TWO_KC.format(cards=cards))
+        assert body.count("*COUPLING,") == 1 and not conv.reduced_physics, cards
     other = two.replace("7, 1, 6\n8, 1, 6", "7, 1, 2\n8, 1, 2")
     _, conv, rep = convert_str(TWO_KC.format(cards=other))
     assert any("kinematic couplings of different DOFs" in r for r in conv.reduced_physics)
@@ -24394,6 +24401,12 @@ def test_connector_springs_between_solid_nodes_under_nlgeom():
     assert "** *CONNECTOR SECTION" not in body and "TYPE=SPRINGA" in body
     assert "the directions are kept fixed, as such BCs keep them" in rep.text()
     assert not conv.reduced_physics
+    # ... but where the deck turns node a's connector-only rotation (prescribed nonzero, a moment,
+    # an equation on it), Abaqus' directions turn with it (0.5 rad: 37 % off with fixed ones):
+    # commented out, reduced physics, as before
+    for turn in ("*BOUNDARY\n5, 6, 6, 0.5\n", "*EQUATION\n2\n5, 6, 1., 11, 1, -1.\n"):
+        body, conv, rep = convert_str(CONN_BLOCKS.format(conn=spring + turn, nl=", NLGEOM"))
+        assert "** *CONNECTOR SECTION" in body and conv.reduced_physics, turn
     # a HINGE under NLGEOM is commented out; its knot beams stay, said so (not 'got knot beams')
     _, _, rep = convert_str(BEAM_PAIR.format(conn="*CONNECTOR SECTION, ELSET=CH\nHINGE,\nOH,\n", nl=", NLGEOM"))
     assert "knot beams made for connectors that are then left out stay" in rep.text()
@@ -24406,6 +24419,9 @@ def test_mpc_continuation_and_odd_constraint_cards():
     deck = TWO_KC.format(cards="*MPC\nBEAM, 100,\n0, 5\n")
     body, conv, rep = convert_str(deck)
     assert "user type 0" not in rep.text() and "*RIGID BODY, NSET=" in body
+    # (not in a user MPC, whose key can be 0)
+    assert convert_str(TWO_KC.format(cards="*MPC, USER\n5, 100, 5\n0, 6, 7\n"))[1]._mpc_fields(
+        A.Block("MPC", A.OrderedDict([("USER", None)]), ["5, 100, 5", "0, 6, 7"])) == [["5", "100", "5"], ["0", "6", "7"]]
     # two *RIGID BODY cards on one reference node (Abaqus rejects it): warned
     rb = "*NSET, NSET=A\n5, 6\n*NSET, NSET=B\n7, 8\n*RIGID BODY, REF NODE=100, TIE NSET=A\n" \
          "*RIGID BODY, REF NODE=100, TIE NSET=B\n"

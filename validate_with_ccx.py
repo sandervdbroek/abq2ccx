@@ -12988,7 +12988,12 @@ def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
                      "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"),
              ("mixed", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*SURFACE, NAME=SB, "
                        "TYPE=NODE\n7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n"
-                       "*KINEMATIC\n"))
+                       "*KINEMATIC\n"),
+             ("perdof", "*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
+                 f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7)) + "*SURFACE, NAME=SB, TYPE=NODE\n"
+                 "7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n"),
+             ("solid13", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 3\n6, 1, 3\n"
+                         "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"))
     res = {}
     for kind, cards in decks:
         src = os.path.join(tmp, f"kc_merge_{kind}_src.inp")
@@ -13000,14 +13005,14 @@ def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
         res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
         shutil.rmtree(d, ignore_errors=True)
     ref = res["one"]
-    if 100 not in ref or any(100 not in res[k] for k in ("two", "mixed")):
+    if 100 not in ref or any(100 not in res[k] for k in ("two", "mixed", "perdof", "solid13")):
         print(f"FAIL  kinematic_coupling_cards_merged: did not solve "
               f"({', '.join(k for k in res if 100 not in res[k])})")
         return 1
     nodes = sorted(set(ref))
     scale = max(abs(x) for n in nodes for x in ref[n])
     errs = {k: ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(res[k][n], ref[n])), scale)
-            for k in ("two", "mixed")}
+            for k in ("two", "mixed", "perdof", "solid13")}
     ok = all(e < 1e-9 for e in errs.values()) and ref[100][0] > 0.01
     print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (two cards on one reference "
           f"node): against the one-card deck (u_x(100) {ref[100][0]:.5f}), max difference "
