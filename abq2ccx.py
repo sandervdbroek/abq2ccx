@@ -22053,6 +22053,30 @@ class _Materials:
                                       "commented out.", reduces=False)
         return self.passthrough(b)
 
+    def _warn_223_umat_orientation(self, blocks: List[Block], mats: set) -> None:
+        """ccx 2.23 (target): its ABAQUSNL interface turns the stress between the material's
+        and the global axes in the wrong order under an *ORIENTATION (umat_abaqusnl.f, 23 and
+        26 Oct 2026, ccx 2.24), so the stress is wrong at finite strain.  Probed on both
+        versions with ccx's own example UMAT (elastic, 1000 / 0.3), a cube in simple shear 0.3
+        in the plane of an orientation turned 30 deg: 2.23 S11 / S22 / S12 124.4 / -90.3 /
+        44.6, 2.24 107.0 / -107.0 / 42.1, the stress of the cube without the orientation
+        (17.1 / -17.1 / 113.7) turned into its axes.  (*DEFORMATION PLASTICITY, run through
+        ccx's ABAQUSNL path too, is written without its orientation: isotropic.)  Rule: an
+        ABAQUSNL material (``mats``, upper-case names) that a section with ORIENTATION uses."""
+        hit = sorted({(b.param("MATERIAL") or "").strip() for b in blocks
+                      if b.keyword.endswith("SECTION") and b.param("ORIENTATION") and
+                      (b.param("MATERIAL") or "").strip().upper() in mats})
+        if not hit:
+            return
+        self.report.warn(f"--abaqus-umat: material(s) {', '.join(hit)} under an *ORIENTATION in a deck "
+                         f"with NLGEOM steps: ccx 2.23's ABAQUSNL interface turns the stress between "
+                         f"the orientation's and the global axes in the wrong order, so it is wrong "
+                         f"at finite strain (probed with ccx's example UMAT in simple shear 0.3: "
+                         f"124 / -90 / 45 for 107 / -107 / 42). ccx 2.24 turns it right "
+                         f"(--ccx-version 2.24).", once=True)
+        self._reduces_223("user material under an *ORIENTATION in ccx's ABAQUSNL interface "
+                          "(ccx 2.23 turns the stress wrongly)")
+
     def _plan_user_materials(self, blocks: List[Block]) -> List[Block]:
         """The blocks with each mechanical *USER MATERIAL material named for the routine ccx
         should call (UMAT_NAME_PREFIXES).  A name that would pick one of ccx's own routines
@@ -22165,6 +22189,8 @@ class _Materials:
                 notes.append("NSTATV: the largest *DEPVAR in the model (Abaqus: the material's own)")
             for text in notes:
                 self.report.note(f"Abaqus-UMAT interface, {text}.", once=True)
+            if nl and not self.ccx_at_least("2.24"):
+                self._warn_223_umat_orientation(blocks, set(ren))
         if not ren:
             return blocks
 
@@ -23350,6 +23376,158 @@ class _Materials:
             self.report.note(f"{text}; the end state is the same here (no plasticity, creep, "
                              f"stateful user material or contact){umat}, the increments in between "
                              f"differ.", once=True)
+
+    def _warn_223_hyperfoam_temperature(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target) reads a *HYPERFOAM row's temperature from its third field (alpha1
+        or mu2), not the field after the 3N coefficients (hyperfoams.f, 28 Sep 2026, ccx 2.24),
+        so a temperature-dependent hyperfoam is interpolated at the wrong rows.  Probed on both
+        versions, N=2, rows at 0 and 100 (mu 0.5 / 5), the cube at 50 pressed to 0.8: 2.23
+        -4.849 (the last row), 2.24 -2.667.  Rule: a *HYPERFOAM of a material a section uses
+        with two or more temperature rows."""
+        if self.ccx_at_least("2.24"):
+            return
+        hit = []
+        for b in blocks:
+            if b.keyword != "HYPERFOAM" or b.has("TEST DATA INPUT"):
+                continue
+            mat = self._card_material.get(id(b))
+            if mat is not None and mat.upper() not in self._used_materials:
+                continue
+            try:
+                n = max(1, int(float(b.param("N") or "1")))
+            except ValueError:
+                continue
+            rows = material_rows(b, 3 * n) or []
+            if len(rows) > 1 and any(len(r) > 3 * n and r[3 * n] for r in rows):
+                hit.append(mat or "?")
+        if not hit:
+            return
+        self.report.warn(f"*HYPERFOAM with temperature rows (material(s) {', '.join(dedup(hit))}): ccx "
+                         f"2.23 reads a row's temperature from its third field, so it interpolates "
+                         f"between the wrong rows (probed: 2.23 -4.85 for -2.67 halfway between two "
+                         f"rows). ccx 2.24 reads it right (--ccx-version 2.24).", once=True)
+        self._reduces_223("temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from "
+                          "the wrong field)")
+
+    def _warn_223_modal_steps(self, deck: "EmittedDeck") -> None:
+        """Two ccx 2.23 (target) defects of modal steps that ccx 2.24 fixes:
+
+        * a *CLOAD on the dependent DOF of an MPC in a *MODAL DYNAMIC or *STEADY STATE
+          DYNAMICS step goes through the wrong MPC: rhsnodef.f took the DOF's rank among the
+          MPCs' sorted dependent DOFs as the MPC's number (id=ilmpc(id) since 7 Apr 2026).
+          Probed on both versions, a bar with two *EQUATIONs whose card order differs from
+          their DOF order and a force in z on the first's dependent DOF: static and 2.24 move
+          the tip in z (0.0033), 2.23's modal step in y.  Rule: such a step's *CLOAD on the
+          first term of an *EQUATION of the written deck that has another MPC (a second
+          equation or a *TIE / *COUPLING / *RIGID BODY / *MPC card: with one MPC the rank is
+          its number); ccx's own MPCs (tied or coupled nodes) are not read;
+        * a *MODAL DYNAMIC step's base motion that starts with a velocity jump: 2.23 halves
+          the response (dynboun.c / dyna.c, Nov 2025).  Probed on both versions, a cantilever's
+          base moved by a ramp from 0: the tip relative to the base -0.0071 on 2.23, -0.0151
+          on 2.24 (direct *DYNAMIC as 2.24, review C3 #5); a SMOOTH STEP start 1-3 %.  Rule: a
+          *BASE MOTION or an amplitude *BOUNDARY with a nonzero value in such a step whose
+          amplitude rises from the step's start with a nonzero slope (TYPE=DISPLACEMENT) or
+          starts nonzero (TYPE=VELOCITY); an acceleration (*BASE MOTION's default) has no
+          velocity jump."""
+        if self.ccx_at_least("2.24"):
+            return
+        modal = [st for st in deck.steps if st.proc is not None and
+                 st.proc.keyword in ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")]
+        if not modal:
+            return
+        eqs = self._emitted_equations(deck)
+        deps = {(terms[0][0], terms[0][1]) for _, terms in eqs}
+        more = len(eqs) > 1 or any(c.keyword in ("TIE", "COUPLING", "RIGID BODY", "MPC") for c in deck.cards)
+        sets = self._mesh_sets.read(deck) if deps and more else None
+        isint = re.compile(r"[-+]?\d+").fullmatch
+        loads: List[int] = []
+        jumps: List[int] = []
+        for st in modal:
+            for c in st.cards:
+                if c.keyword == "CLOAD" and sets is not None and st.number not in loads:
+                    for rec in c.records():
+                        if len(rec) < 2 or not isint(rec[1].strip()):
+                            continue
+                        tok = rec[0].strip()
+                        nodes = [int(tok)] if isint(tok) else (sets.members("NSET", tok) or [])
+                        if any((n, int(rec[1])) in deps for n in nodes):
+                            loads.append(st.number)
+                            break
+                elif st.proc.keyword == "MODAL DYNAMIC" and c.keyword in ("BASE MOTION", "BOUNDARY") \
+                        and c.param("AMPLITUDE") and st.number not in jumps:
+                    if c.keyword == "BOUNDARY" and not any(
+                            len(r) > 3 and r[3].strip() not in ("", "0", "0.", "0.0") for r in c.records()):
+                        continue
+                    typ = c.uparam("TYPE") or ("ACCELERATION" if c.keyword == "BASE MOTION" else
+                                               "DISPLACEMENT")    # (Abaqus' and ccx's defaults)
+                    if typ != "ACCELERATION" and self._amp_jumps(c.uparam("AMPLITUDE"), typ == "VELOCITY"):
+                        jumps.append(st.number)
+        if loads:
+            self.report.warn(f"*CLOAD on an *EQUATION's dependent DOF in modal step(s) "
+                             f"{', '.join(map(str, loads))}: ccx 2.23 applies such a force through "
+                             f"another MPC of the deck (its rank among the dependent DOFs taken for "
+                             f"the MPC's number), so it acts on the wrong DOFs (probed: a force in z "
+                             f"moved the model in y). ccx 2.24 applies it right (--ccx-version 2.24).",
+                             once=True)
+            self._reduces_223("load on an MPC's dependent DOF in a modal step (ccx 2.23 applies it "
+                              "through another MPC)")
+        if jumps:
+            self.report.warn(f"Base motion that starts with a velocity jump in *MODAL DYNAMIC step(s) "
+                             f"{', '.join(map(str, jumps))}: ccx 2.23 gives half the response to it "
+                             f"(probed: a cantilever's base moved by a ramp from rest: the tip relative "
+                             f"to the base 47 % of direct dynamics'). ccx 2.24 computes it right "
+                             f"(--ccx-version 2.24); a smooth start (SMOOTH STEP) is right on both.",
+                             once=True)
+            self._reduces_223("modal base motion with a velocity jump (ccx 2.23 halves the response)")
+
+    def _amp_jumps(self, name: str, velocity: bool) -> bool:
+        """Whether the motion of amplitude ``name`` jumps in velocity at its curve's start: a
+        displacement amplitude with a nonzero initial slope (``velocity``: a nonzero initial
+        value), relative to its range over its points (step time, or the curve's first point)."""
+        curve = self._amp_curves.get(name)
+        if curve is None or not curve.breaks:
+            return False
+        t0, t1 = min(curve.breaks), max(curve.breaks)
+        span = (t1 - t0) or 1.0
+        t0 = 0.0 if not curve.total else t0
+        top = max(abs(curve.value(t)) for t in curve.breaks) or 1.0
+        if velocity:
+            return abs(curve.value(t0)) > 1e-6 * top
+        h = 1e-6 * span
+        return abs(curve.value(t0 + h) - curve.value(t0)) / h * span > 1e-3 * top
+
+    def _warn_223_temperature_op_new(self, deck: "EmittedDeck") -> None:
+        """ccx 2.23 (target): *TEMPERATURE, OP=NEW sets the temperatures back to the initial
+        ones but keeps an earlier card's amplitude on the nodes it does not name (temperatures.f
+        iamt1, reset since 2 Nov 2026, ccx 2.24), so they take initial x amplitude.  Probed on
+        both versions (review C1 #7's deck, converted): a step-1 *TEMPERATURE, AMPLITUDE=A,
+        then an OP=NEW card naming one node: the others at 10 for the initial 20 and U
+        -0.0075 on 2.23, 0 on 2.24.  Rule: a step whose *TEMPERATURE OP=NEW ccx acts on, after
+        a *TEMPERATURE card with AMPLITUDE= whose node or set the OP=NEW step's cards do not
+        name again."""
+        if self.ccx_at_least("2.24"):
+            return
+        amped: Dict[str, int] = {}                   # node / set token -> step it was given in
+        hit: List[int] = []
+        for st in deck.steps:
+            temps = [c for c in st.cards if c.keyword == "TEMPERATURE"]
+            if st.acting("TEMPERATURE") is not None and amped:
+                named = {r[0].strip().upper() for c in temps for r in c.records() if r and r[0].strip()}
+                if any(tok not in named for tok in amped):
+                    hit.append(st.number)
+                amped = {}
+            for c in temps:
+                if c.param("AMPLITUDE"):
+                    amped.update((r[0].strip().upper(), st.number) for r in c.records() if r and r[0].strip())
+        if not hit:
+            return
+        self.report.warn(f"*TEMPERATURE, OP=NEW in step(s) {', '.join(map(str, hit))} after a "
+                         f"*TEMPERATURE with an amplitude: ccx 2.23 keeps that amplitude on the nodes "
+                         f"the OP=NEW step does not name, so they take their initial temperature times "
+                         f"it, not the initial temperature (probed: 10 for 20). ccx 2.24 resets it "
+                         f"(--ccx-version 2.24); naming those nodes with their initial temperatures "
+                         f"in the step cures it on both.", once=True)
+        self._reduces_223("*TEMPERATURE, OP=NEW keeping an earlier amplitude (ccx 2.23)")
 
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
         """Abaqus/Standard's transient *COUPLED TEMPERATURE-DISPLACEMENT neglects inertia
@@ -50956,6 +51134,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_223_dynamic_start(blocks)
         self._warn_223_explicit_mass()
         self._warn_223_c3d8r_conduction()
+        self._warn_223_hyperfoam_temperature(blocks)
         self._plan_coupled_inertia(blocks)
         self._warn_released_bcs(blocks)
         self._warn_resolved_base(blocks)
@@ -51089,6 +51268,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
+        self._warn_223_modal_steps(deck)        # (the equations and loads as written)
+        self._warn_223_temperature_op_new(deck)
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
