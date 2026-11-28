@@ -29976,6 +29976,40 @@ def test_validate_bugs_says_which_defects_this_ccx_still_has():
     _fake_checks(V, body)
 
 
+def test_generated_references_name_every_handled_keyword_and_check():
+    # 15 keywords the converter handles had no row in the keyword reference (*HYPERFOAM and
+    # *IMPERFECTION appeared nowhere), 100 of validate's checks were not in docs/testing.md,
+    # and generate_reference.py could only write (no --check)
+    import contextlib
+    sys.path.insert(0, os.path.join(ROOT, "docs"))
+    try:
+        import generate_reference as G
+    finally:
+        sys.path.remove(os.path.join(ROOT, "docs"))
+    import validate_with_ccx as V
+    assert G.rowless() == []
+    pages = dict(G.pages())
+    assert all(f"- `{c.name}`: " in pages["testing.md"] for c in V.CHECKS)
+    stamps = {n: os.stat(os.path.join(ROOT, "docs", n)).st_mtime_ns for n in pages}
+    err = io.StringIO()
+    row = G.TRANSLATED.pop("*VISCO")
+    try:
+        with contextlib.redirect_stderr(err):
+            assert G.main(["--check"]) == 1
+    finally:
+        G.TRANSLATED["*VISCO"] = row
+    assert "no row in TRANSLATED for the handled keyword(s): *VISCO" in err.getvalue()
+    real = G.pages
+    G.pages = lambda: [("testing.md", pages["testing.md"] + "stale\n")]
+    try:
+        with contextlib.redirect_stderr(err):
+            assert G.main(["--check"]) == 1
+    finally:
+        G.pages = real
+    assert "writes: testing.md" in err.getvalue()
+    assert {n: os.stat(os.path.join(ROOT, "docs", n)).st_mtime_ns for n in pages} == stamps
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

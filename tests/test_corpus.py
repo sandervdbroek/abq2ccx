@@ -907,6 +907,34 @@ def test_build_ccx_umat_errors():
         assert os.listdir(d) == ["u.f"], os.listdir(d)       # nothing built or cached
 
 
+def test_build_ccx_umat_sets_u0_only_where_the_source_does_not():
+    """tools/build_ccx_umat.py put its U0 fix into ccx 2.24's umat_abaqusnl.f too, which sets
+    U0 itself, silently, and cached every build as ccx-2.23."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import build_ccx_umat as B
+    old = "      um1(2,1)=um1(1,2)\n" + B.U0_ANCHOR + "      eln0(1)=0.d0\n"      # (2.23's)
+    new = "      u0(1,1)=xm1(1)*wu(1)+xm2(1)*wu(2)+xm3(1)*wu(3)          \n" + old      # (2.24's)
+    fixed = B.set_u0(old)
+    assert fixed and B.U0_FIX in fixed and B.set_u0(fixed) is None and B.set_u0(new) is None
+    assert B.set_u0("      u0(i,j)=u0(i,j)*expansion\n" + old)            # (2.23 scales U0)
+    try:
+        B.set_u0("      x=1\n")
+    except B.BuildError as exc:
+        assert "sets no U0" in str(exc), exc
+    else:
+        raise AssertionError("no place for the fix")
+    with tempfile.TemporaryDirectory() as d:
+        for folder, banner, want in (("ccx_2.24/src", "DEVELOPMENT", "2.24"),
+                                     ("ccx_2.23/src", "2.23", "2.23"),
+                                     ("renamed/src", "2.22", "2.22"),
+                                     ("git/src", "DEVELOPMENT", "dev")):
+            src = os.path.join(d, *folder.split("/"))
+            os.makedirs(src)
+            with open(os.path.join(src, "CalculiX.c"), "w") as fh:
+                fh.write(f'  printf("CalculiX Version {banner}, Copyright(C)\\n");\n')
+            assert B.source_version(src) == want, (folder, banner, B.source_version(src))
+
+
 @contextlib.contextmanager
 def replaced(*patches):
     """For the block, each (object, name, value) of ``patches`` in place (a dict: by key)."""

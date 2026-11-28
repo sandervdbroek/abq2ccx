@@ -16938,8 +16938,10 @@ def check_review1_elements(ccx, env, tmp, shared):
              "a CPS4R cantilever 1 x 0.1 of 40 x 8 elements, 0.001 thick, its tip deflection"),
             ("one_point_cpe4r", plane_cantilever_deck("CPE4R", 40, 8, 1000., 100.), "CPE4", tip_v,
              "a CPE4R cantilever 1000 x 100 (mm) of 40 x 8 elements, its tip deflection"),
-            ("one_point_m3d4r", stretched_membrane_deck("M3D4R"), "M3D4", centre_w2,
-             "a stretched M3D4R membrane, 16 x 16, a/t = 100, its centre deflection under pressure"),
+            # (at a/t = 100 the C3D8I that ccx makes of the M3D4 bends enough to deflect 3.6 %
+            # less than a membrane at any mesh, 0.4 % inside the limit; at 500 it is 0.1 %)
+            ("one_point_m3d4r", stretched_membrane_deck("M3D4R", t=0.002), "M3D4", centre_w2,
+             "a stretched M3D4R membrane, 16 x 16, a/t = 500, its centre deflection under pressure"),
             ("one_point_b31r", beam_cantilever_deck("B31R"), "B31", tip_v,
              "a B31R cantilever of 10 elements, L/a = 10, its tip deflection")):
         raw = review_run(text, tag, read)
@@ -17007,7 +17009,7 @@ def check_review1_elements(ccx, env, tmp, shared):
     # writes C3D8I (same nodes) and CPE8R / CAX8R
     c3d8_strip, mp, theta = plastic_strip_deck(typ="C3D8")
     creep, rate = creep_cylinder_deck()
-    lame, lame_u = lame_quarter_deck()
+    lame, lame_u = lame_quarter_deck(nr=6)       # (4 x 4: 1.25 % off, of 1.5 % allowed)
 
     def creep_rate(dat):
         """[the inner radius' rate between the ends of the two *VISCO steps, its last value]."""
@@ -17022,7 +17024,7 @@ def check_review1_elements(ccx, env, tmp, shared):
              "a CAX4 thick cylinder, b = 2a, 4 elements through the wall, Norton creep under a held "
              "pressure, its inner radius' late rate / the steady-state one"),
             ("incompressible_cylinder_c3d8", lame, lame_u, lambda dat: [dat_displacements(dat)[1][0]] * 2, "C3D8I",
-             "a quarter thick cylinder of 4 x 4 C3D8 bricks, b = 2a, Poisson's ratio 0.499, its inner "
+             "a quarter thick cylinder of 6 x 6 C3D8 bricks, b = 2a, Poisson's ratio 0.499, its inner "
              "displacement under pressure / Lame's")):
         raw = review_run(text, tag, read)
         _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"))
