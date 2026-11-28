@@ -138,6 +138,17 @@ entries. The GitHub release notes use the same section.
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
 
+* **No more crashes on faulty input.** Inputs that ended the converter in an internal error now
+  give a deck or a message: a `JOIN`, `HINGE` or `CARTESIAN` connector section before a `BEAM`
+  or `WELD` one, an `*EQUATION` with a zero coefficient, and numbers such as `1e400` or `nan`
+  where a count, coordinate or angle is expected. A deck whose elements name a node it does not
+  define is no longer converted (exit code 1): Abaqus stops on it too, and the message names the
+  element and the node. If the converter still fails, the message now names the card and line, or
+  the pass, so that the deck can be cut down.
+* **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
+  `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
+  no longer stop ccx.
+
 ### Details
 
 * **Terminal report wrapping** — lines are wrapped one column short of the terminal's width: a
@@ -529,6 +540,37 @@ entries. The GitHub release notes use the same section.
   Without the option the warning names it. `validate_with_ccx.py contact_property_tables
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
+
+* **Connector sections in either order** — `_plan_connectors` reused the name of the dict that
+  counts a node's rotating connectors for a connector's components, so a `JOIN`, `HINGE` or
+  `CARTESIAN` section before a `BEAM` or `WELD` one on solid nodes raised `AttributeError`.
+  Either order gives the same constraints.
+* **Zero coefficients in `*EQUATION`** — the converter raised `ZeroDivisionError` on a zero
+  coefficient where `*BOUNDARY` cards held the equation's other terms; a term whose coefficient
+  vanishes is never chosen as the eliminated one now. ccx 2.23 and 2.24 stop (exit 255, no
+  message) on a zero coefficient on the first term (a blank one too) and on an equation of
+  zeros (which, before another equation, they take instead and hold its first DOF at 0): the
+  first is written without its zero terms, the second dropped (both noted). A zero on
+  a later term, which ccx takes, stays as written.
+* **Elements on undefined nodes stop the conversion** — a beam or shell deck with one raised
+  `KeyError` in a planner after a warning. Every deck with one now stops with exit 1 and no
+  deck, naming the element and node (the instance's labels in an assembly), as Abaqus stops;
+  `convert_file` / `convert_text` return a result that is not `ok`. Where the converter cannot
+  read the records for certain (an element type whose node count it does not know, a gasket or
+  cohesive element's `*ELEMENT, OFFSET=`), it warns and goes on.
+* **Non-finite and oversized numbers** — `inf`, `nan` and `1e400` in mesh-generation cards
+  (`OverflowError`), a `PERIODIC` amplitude's N, a `*SPRING, NONLINEAR` with no line holding both
+  a force and a displacement, node coordinates (1e100 or more included), `*TRANSFORM`,
+  `*INSTANCE` placements, orientation angles, distribution and rotary-inertia values, analytical
+  surfaces, output frequencies and a `*NSET` / `*ELSET` `GENERATE` range of a billion members are
+  now reported or left out with a warning, not raised.
+* **Crash reports name their place** — the message and the `.log` of an internal error name the
+  card (`*KEYWORD at file:line`) and the pass.
+* **Initial temperature of the tied point mass's spring node** — added after the temperature fill,
+  it had none and ccx stopped in `checktemp`; it now gets the default 0 (on a point mass tied to
+  a cube corner, the same displacements as the load on that corner).
+* **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
+  node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
 
 ## 1.7.0 (November 2026)
 
