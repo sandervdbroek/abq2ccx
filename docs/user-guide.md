@@ -26,8 +26,12 @@ abq2ccx INPUT.inp OUTPUT.inp [options]                    # into OUTPUT.inp
 ```
 
 With two `.inp` files, the second is the output when it does not exist yet or abq2ccx wrote
-it (so a rerun overwrites it); two existing Abaqus decks convert as a batch, so this form never
-overwrites a deck abq2ccx did not write.
+it (so a rerun overwrites it); two existing Abaqus decks convert as a batch.
+
+No output overwrites an input (also under `-o`), nor any existing file that abq2ccx did not
+write, an empty one aside (name another output or remove the file). Two inputs whose outputs
+would have one name (`a/m.inp b/m.inp --outdir out`) are a usage error, and an input that
+abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 
 | Option | Effect |
 | --- | --- |
@@ -39,7 +43,7 @@ overwrites a deck abq2ccx did not write.
 | `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.23; with `--run`, the version of the ccx that runs) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
 | `--check` | parse, convert and report; write nothing |
-| `--strict` | exit 3 if the conversion produced warnings or commented-out cards |
+| `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
 | `--json` | print one JSON object per deck per line on stdout ([batch triage](#batch-triage)) |
 | `--summary FILE.csv` | write one CSV row per deck ([batch triage](#batch-triage)) |
 | `--debug` | on an internal error (exit 4), print the Python traceback |
@@ -49,14 +53,23 @@ overwrites a deck abq2ccx did not write.
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
 | `--version`, `-h` | version; help |
 
-**Exit codes:** `0` converted · `1` cannot read, convert or write a deck (one with an
-element on an undefined node is not converted: Abaqus stops on it too), or `--run` failed ·
-`2` usage error · `3` `--strict` findings · `4` internal conversion error, a bug: the message
-names the card (`file:line`) or the pass where it failed, and the traceback goes
-into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but
-check it for private paths before posting); please report it at
-[the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one
-that fails the same way. `--run` fails when ccx
+**Exit codes** (of a batch, the most serious of its decks': `4`, else `1`, else `5`, else `3`):
+
+| Code | Meaning |
+| --- | --- |
+| `0` | converted |
+| `1` | nothing converted: a file that cannot be read (a folder, a binary file) or written, a pattern no file matches, a deck with an element on an undefined node (Abaqus stops on it too), a model without a node, or a single input that abq2ccx wrote |
+| `2` | usage error |
+| `3` | `--strict` findings: any warning or commented-out card |
+| `4` | internal conversion error, a bug: the message names the card (`file:line`) or the pass where it failed, and the traceback goes into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but check it for private paths before posting); please report it at [the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one that fails the same way |
+| `5` | `--run`: ccx could not be run, or did not solve the deck with finite results |
+
+A keyword that is none of Abaqus' or ccx's (a misspelled `*BOUNDRY`, which Abaqus stops on)
+is warned with the keywords spelled like it, commented out, flagged as reduced physics and
+listed in `--json`'s `unknown_keywords`; like any other finding it exits 0, or 3 with
+`--strict`.
+
+`--run` fails when ccx
 stops with an `*ERROR`, crashes, writes NaN/Inf results or runs a step that sets up no
 equations — ccx 2.23 ends a diverged solution, and such a step, with "Job finished" all the
 same, so `--run` reads the results and names the first NaN/Inf value, or the step.
@@ -76,12 +89,27 @@ moves the nodes by its modes.
 
 ### Batch triage
 
-`--json` prints one object per deck per line (JSON Lines): `input`, `output`, `nodes`,
-`elements`, `counts`, `entries` (the report: `level`, `message` and `location`, the card's
-`file:line` or null), `status`, `reduced_physics`, `instances`, with
-`--run` also `run` and `results`, and `error` for a deck that failed. `status` is `failed`
-(nothing converted), `reduced` (ccx solves another model; `reduced_physics` says what),
-`commented` (cards commented out, the physics kept) or `converted`. `--summary FILE.csv` writes a
+`--json` prints one object per deck per line (JSON Lines), also for a pattern no file matches
+and an input skipped:
+
+| Key | Value |
+| --- | --- |
+| `tool`, `version` | `abq2ccx` and its version |
+| `input`, `output` | the deck read and the deck written (null: none) |
+| `check_only` | `--check` |
+| `nodes`, `elements` | counts of the converted model (null when nothing was converted) |
+| `counts` | `warnings`, `notes`, `commented_cards` |
+| `entries` | the report: `level`, `message` and `location`, the card's `file:line` or null |
+| `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
+| `ok` | no finding, no failure |
+| `reduced_physics` | what ccx's model drops or replaces of the deck's |
+| `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
+| `instances` | an assembly's instance map |
+| `exit_code` | the deck's exit code |
+| `error` | why a deck failed (`log`: the traceback's file after a bug) |
+| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
+
+`--summary FILE.csv` writes a
 row per deck: deck, status, nodes, elements, warnings, commented cards, reduced
 physics, ccx's status and the last step's digest line (`--run`), and the error. The rows go to
 `FILE.csv.part` as the batch runs, which replaces `FILE.csv` when it ends (a pipe or device,
@@ -365,20 +393,25 @@ Edit the Abaqus deck and convert again rather than editing these by hand.
 ```python
 import abq2ccx
 
-result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False)
-# or: abq2ccx.convert_text(deck_string, base_dir=".")  — *INCLUDE paths relative to base_dir
+result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False,
+                              ccx_version=None, max_ply_elements=1000000)
+# or: abq2ccx.convert_text(deck_string, base_dir=".")  — *INCLUDE paths relative to base_dir,
+#     the report names the text "<text>" (name=...); no file is written
 
 result.text           # the converted deck, report header included
 result.body           # the deck lines without the header
 result.report         # .summary(), .entries: [(level, message)], .where: {entry index:
-                      # "file:line"}, .n_warnings, .n_notes, .instances: an assembly's instance map
+                      # "file:line"}, .n_warnings, .n_notes, .reduced (= result.reduced_physics),
+                      # .unknown_keywords, .instances: an assembly's instance map
+result.reduced_physics    # what ccx's model drops or replaces of the deck's (empty: nothing)
 result.geometry       # the flattened, expanded model: .nodes, .elements, .nsets, .elsets
 result.ok             # False if nothing could be converted
 ```
 
-The lower-level pieces are `read_blocks(path, report)` (parse, follow `*INCLUDE`) and
-`Converter(report, Options(solid_dof, approximate, abaqus_umat)).convert(blocks)`; the
-[architecture guide](architecture.md) describes them. `classify_ccx_run(returncode, stdout,
+The lower-level pieces are `read_blocks(path, report)` (parse, follow `*INCLUDE`;
+`text=` and `base_dir=` read a string) and
+`Converter(report, Options(solid_dof, approximate, abaqus_umat, ccx_version, max_ply_elements)).convert(blocks)`
+(one deck per `Converter`); the [architecture guide](architecture.md) describes them. `classify_ccx_run(returncode, stdout,
 stderr, job)` is the solve judge that `--run`, `validate_with_ccx.py` and the corpus tests
 share; `ccx_results_digest(job)` is the digest `--run` prints, and `frd_index`, `frd_rows`
 and `dat_blocks` read ccx's result files.
