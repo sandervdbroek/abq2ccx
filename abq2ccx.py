@@ -46476,8 +46476,10 @@ class _PostPasses:
     def _drop_zero_terms(self, deck: EmittedDeck) -> EmittedDeck:
         """``deck`` without the zero coefficients ccx cannot take: 2.23 and 2.24 stop (exit
         255, no message) on one on an equation's first, eliminated term and on an equation of
-        zeros (probed on a C3D8).  Such an equation is written without its zero terms, or not
-        at all.  A zero on a later term of any other equation stays as written: ccx takes it
+        zeros (probed on a C3D8); followed by another equation, an equation of zeros does not
+        stop them: they warn ('zero coefficient on the dependent side') and hold its first DOF
+        at 0 (code review of PR 42).  Such an equation is written without its zero terms, or
+        not at all.  A zero on a later term of any other equation stays as written: ccx takes it
         (cascade.c drops it; the same answer)."""
         eqs = self._emitted_equations(deck)
         final: List[Optional[List[Tuple[int, int, str]]]] = []
@@ -46498,7 +46500,8 @@ class _PostPasses:
                              f"nothing, and ccx stops on a zero on the first (eliminated) term.")
         if empty:
             self.report.note(f"*EQUATION: {empty} redundant equation(s) with only zero "
-                             f"coefficients dropped: they constrain nothing (ccx stops on one).")
+                             f"coefficients dropped: they constrain nothing (ccx stops on one "
+                             f"or holds its first DOF at 0).")
         return self._with_equations(deck, eqs, final)
 
     def _settle_dependents(self, deck: EmittedDeck) -> EmittedDeck:

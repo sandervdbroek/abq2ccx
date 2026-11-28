@@ -549,7 +549,8 @@ entries. The GitHub release notes use the same section.
   coefficient where `*BOUNDARY` cards held the equation's other terms; a term whose coefficient
   vanishes is never chosen as the eliminated one now. ccx 2.23 and 2.24 stop (exit 255, no
   message) on a zero coefficient on the first term (a blank one too) and on an equation of
-  zeros: the first is written without its zero terms, the second dropped (both noted). A zero on
+  zeros (which, before another equation, they take instead and hold its first DOF at 0): the
+  first is written without its zero terms, the second dropped (both noted). A zero on
   a later term, which ccx takes, stays as written.
 * **Elements on undefined nodes stop the conversion** — a beam or shell deck with one raised
   `KeyError` in a planner after a warning. Every deck with one now stops with exit 1 and no
