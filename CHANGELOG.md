@@ -203,7 +203,7 @@ entries. The GitHub release notes use the same section.
   pytest the corpus tests that run ccx need `ABQ2CCX_CORPUS_SOLVE=1`. A `sha256` per corpus
   deck; `corpus/fetch.py --verify`, and it writes the bytes fetched; `tools/pin_corpus_urls.py`.
   `Converter.summary()` (plain data for tests and tools). `docs/generate_reference.py --check`,
-  rows for 15 handled keywords, the list of checks in `docs/testing.md`.
+  rows for 16 handled keywords, the list of checks in `docs/testing.md`.
   `tools/build_ccx_umat.py` sets U0 only where the source lacks it (ccx 2.24 sets it), names
   its cache by ccx version and links OpenMP's runtime, without which ccx 2.24 did not link.
 
