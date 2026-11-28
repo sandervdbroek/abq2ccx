@@ -24699,6 +24699,94 @@ def test_tie_master_without_the_far_side_of_a_thin_body():
     assert "lies on 2 sides of master surface MAS" in rep.text() and not conv.reduced_physics
 
 
+def mapped_tie(kind, adeg=70.0, tip=False, twin=False):
+    """Blocks of C3D8 mapped from unit cubes, one slave surface tied (no tolerance) to a master of
+    both faces of a body between them, or (``twin``) each side tied on its own to its face:
+    ``kind`` "wedge", a wedge of ``adeg`` degrees (tip radius 0.002, ``tip``: its tip face in the
+    master) between two blocks on its faces; "ring", a quarter ring 0.04 thick with blocks
+    inside and outside (unlike meshes); "slot", a tongue 0.02 thick in a 0.06 gap between two
+    plates (master: both faces of both)."""
+    nodes, elems, sets = [], [], {}
+
+    def block(name, n, f):
+        ids, base = {}, len(nodes)
+        for k in range(n[2] + 1):
+            for j in range(n[1] + 1):
+                for i in range(n[0] + 1):
+                    ids[i, j, k] = base + len(ids) + 1
+                    nodes.append((ids[i, j, k], f(i / n[0], j / n[1], k / n[2]), (name, i, j, k)))
+        for k in range(n[2]):
+            for j in range(n[1]):
+                for i in range(n[0]):
+                    c = [ids[i + a, j + b, k + d] for d in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                    elems.append((len(elems) + 1, name, c, (i, j, k)))
+
+    def faces(name, lab, first=False):
+        return [f"{e}, {lab}" for e, nm, _c, ijk in elems if nm == name and (not first or ijk[0] == 0)]
+
+    def nset(name, pick):
+        sets[name] = [nid for nid, _p, (nm, i, j, k) in nodes if pick(nm, i, j, k)]
+    if kind == "wedge":
+        a = math.radians(adeg) / 2
+        c, s = math.cos(a), math.sin(a)
+        na, nb = (-s, 0.0, c), (-s, 0.0, -c)
+        block("PLATE", (3, 1, 1), lambda u, v, w: ((0.002 + 2 * u ** 3) * math.cos((2 * w - 1) * a), v,
+                                                   (0.002 + 2 * u ** 3) * math.sin((2 * w - 1) * a)))
+        for name, nrm, sg in (("UP", na, 1.0), ("LO", nb, -1.0)):
+            block(name, (8, 3, 1), lambda u, v, w, nrm=nrm, sg=sg: (
+                (0.002 + 2 * u ** 3) * c + nrm[0] * 0.5 * w, v if sg > 0 else 1.0 - v,
+                sg * (0.002 + 2 * u ** 3) * s + nrm[2] * 0.5 * w))
+        sides = (("UP", "S1", ["PLATE, S2"]), ("LO", "S1", ["PLATE, S1"]))
+        tipf = faces("PLATE", "S6", first=True) if tip else []
+        nset("FIXN", lambda nm, i, j, k: nm == "LO" and k == 1)
+        nset("LDN", lambda nm, i, j, k: nm == "UP" and k == 1)
+        loads = "LDN, 1, 0.01\nLDN, 3, -0.01\n"
+    elif kind == "ring":
+        def polar(r0, r1):
+            return lambda u, v, w: ((r0 + (r1 - r0) * w) * math.cos(u * math.pi / 2), v,
+                                    (r0 + (r1 - r0) * w) * math.sin(u * math.pi / 2))
+        block("PLATE", (6, 2, 1), polar(1.02, 0.98))
+        block("UP", (5, 2, 1), polar(1.32, 1.02))
+        block("LO", (7, 2, 1), polar(0.98, 0.68))
+        sides = (("UP", "S2", ["PLATE, S1"]), ("LO", "S1", ["PLATE, S2"]))
+        tipf = []
+        nset("FIXN", lambda nm, i, j, k: nm == "LO" and k == 1)
+        nset("LDN", lambda nm, i, j, k: nm == "UP" and k == 0)
+        loads = "LDN, 1, 0.01\nLDN, 2, 0.01\n"
+    else:
+        block("PLATE", (2, 2, 1), lambda u, v, w: (2 * u, 2 * v, 0.05 * w))
+        block("P2", (2, 2, 1), lambda u, v, w: (2 * u, 2 * v, 0.11 + 0.05 * w))
+        block("TG", (3, 3, 1), lambda u, v, w: (0.5 + 2 * u, 2 * v, 0.07 + 0.02 * w))
+        sides = (("TG", "S2", ["P2, S1"]), ("TG", "S1", ["PLATE, S2"]))
+        tipf = []
+        nset("FIXN", lambda nm, i, j, k: nm != "TG" and i == 0)
+        nset("LDN", lambda nm, i, j, k: nm == "TG" and i == 3)
+        loads = "LDN, 3, 0.01\n"
+    masters = ["PLATE, S1", "PLATE, S2"] + (["P2, S1", "P2, S2"] if kind == "slot" else [])
+    if twin:
+        surf = "".join(f"*SURFACE, NAME=S{q}\n{nm}, {lab}\n*SURFACE, NAME=M{q}\n" + "\n".join(m + tipf) + "\n"
+                       for q, (nm, lab, m) in enumerate(sides, 1))
+        ties = "*TIE, NAME=T1\nS1, M1\n*TIE, NAME=T2\nS2, M2\n"
+    else:
+        surf = ("*SURFACE, NAME=MAS\n" + "\n".join(masters + tipf) + "\n*SURFACE, NAME=BOTHS\n" +
+                "\n".join(f"{nm}, {lab}" for nm, lab, _m in sides) + "\n")
+        ties = "*TIE, NAME=T1\nBOTHS, MAS\n"
+    names = list(dict.fromkeys(nm for _e, nm, _c, _i in elems))
+    out = ["*HEADING", f"mapped tie: {kind}", "*NODE"]
+    out += [f"{nid}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}" for nid, p, _k in nodes]
+    for nm in names:
+        out.append(f"*ELEMENT, TYPE=C3D8, ELSET={nm}")
+        out += [f"{e}, " + ", ".join(map(str, c)) for e, n2, c, _i in elems if n2 == nm]
+    for nm, ids in sets.items():
+        out.append(f"*NSET, NSET={nm}")
+        out += [", ".join(map(str, ids[q:q + 12])) for q in range(0, len(ids), 12)]
+    out.append(f"*NSET, NSET=ALLN, GENERATE\n1, {len(nodes)}, 1")
+    out += ["*MATERIAL, NAME=SOFT", "*ELASTIC", "1., 0.3", "*MATERIAL, NAME=HARD", "*ELASTIC", "1000., 0.3"]
+    out += [f"*SOLID SECTION, ELSET={nm}, MATERIAL={'SOFT' if nm in ('PLATE', 'P2') else 'HARD'}" for nm in names]
+    return ("\n".join(out) + "\n" + surf + ties + "*BOUNDARY\nFIXN, 1, 3\n*STEP\n*STATIC\n*CLOAD\n" + loads +
+            "*NODE PRINT, NSET=ALLN\nU\n*END STEP\n")
+
+
 def thin_side_tie(kind):
     """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
     its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
@@ -24730,6 +24818,37 @@ def thin_side_tie(kind):
             other + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
             "*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\nPLATE, S4\n*TIE, NAME=T\nSLV, MAS\n*BOUNDARY\n"
             "1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n13, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n" + load + "*END STEP\n")
+
+
+def test_tie_split_by_the_masters_sharp_edges():
+    # ccx walks from the nearest master-triangle centre and ties a node to the face it ends on;
+    # a face it lies behind on another smooth sheet of the master (faces joined across edges within
+    # 25 degrees) is one it must not reach: a sharp wedge's other face at any angle (at 70 degrees
+    # its normal is not "opposed", and ccx tied the nodes near the tip through: 19 % off)
+    for adeg in (30.0, 70.0, 150.0):
+        body, conv, rep = convert_str(mapped_tie("wedge", adeg=adeg))
+        assert body.count("*TIE, NAME=T1") == 2 and "lies on 2 sides of master surface MAS" in rep.text()
+        assert not conv.reduced_physics
+    # a tip face 30 degrees from the wedge's faces is a sheet of its own (a node near the tip lies
+    # behind it: tied to it, 0.009 from its nearest point); at 20 degrees one sheet with them
+    body, _, _ = convert_str(mapped_tie("wedge", adeg=120.0, tip=True))
+    assert body.count("*TIE, NAME=T1") == 4
+    body, _, rep = convert_str(mapped_tie("wedge", adeg=140.0, tip=True))
+    assert body.count("*TIE, NAME=T1") == 1 and "FACING" not in body
+    # a thin quarter ring: the facets of one face (15 degrees apart) are one sheet, so its two
+    # sides are the parts, each without the sheet the other faces (inner faces just past the
+    # tolerance stopped ccx's search: 111 % off with a gap of 0.01)
+    body, _, _ = convert_str(mapped_tie("ring"))
+    assert body.count("*TIE, NAME=T1") == 2
+    one = body.split("*SURFACE, NAME=MAS_FACING1, TYPE=ELEMENT\n")[1].split("*")[0].split()
+    assert {x for x in one if x.startswith("S")} in ({"S1"}, {"S2"})
+    # a tongue between two plates faces the far wall across itself: split by its faces
+    body, _, rep = convert_str(mapped_tie("slot"))
+    assert body.count("*TIE, NAME=T1") == 2 and "lies on 2 sides" in rep.text()
+    # faces two elements share (a master given as S6 of a row of elements) are left out
+    deck = mapped_tie("wedge", adeg=70.0, tip=True)
+    body, _, rep = convert_str(deck.replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n"))
+    assert "without the 2 face(s) between two of its elements" in rep.text()
 
 
 def test_tie_through_a_thin_master_only_across_opposed_faces():

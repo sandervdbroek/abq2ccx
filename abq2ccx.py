@@ -10491,23 +10491,31 @@ class _Mesh:
                          f"20-24 %.", once=True)
         self._reduces(f"*TIE on conventional shells: {why}")
 
+    _SHEET_COS = math.cos(math.radians(25.0))   # (_facing_master: faces of one smooth sheet)
+
     def _facing_master(self, slave: str, master: str, tol: float, label: str
                        ) -> Tuple[Union[str, List[Tuple[str, str]]], List[str]]:
-        """Master surface ``master`` of a tie on solids without the faces that slave nodes of
-        ``slave`` lie behind within the position tolerance ``tol`` and that none faces or has
-        nearest — the far side of a thin body whose whole surface is the master: (its name,
-        its *SURFACE card), else (``master``, []).  Abaqus ties each slave node to its nearest
-        master point ("Mesh tie constraints"); ccx walks from the nearest master-triangle
-        centroid and ties the node to the first face within the tolerance, which can be the far
-        one (a block on a plate 0.05 thick, both plate faces the master, tolerance 0.141: half
-        the slave nodes moved through the plate onto its fixed bottom face, on 2.23 and 2.24).
-        Exact: no slave node's tie can use the faces left out.  Where slave nodes lie on both
-        sides of a thin master (a clamp: one slave surface on its top and bottom faces), each
-        side becomes a tie of its own, its slave nodes (a node surface) to the master without the
-        faces they lie behind — those whose normal opposes one of the faces they face (a face
-        at an edge takes no slave node of the faced one: a block butted to a plate's end face is
-        exact as given) — : ([(slave, master), ...], cards).  No node can then be tied
-        through: every one keeps the faces it faces."""
+        """Master surface ``master`` of a tie on solids without the faces ccx could tie slave
+        nodes of ``slave`` to wrongly.  Abaqus ties each slave node to its nearest master point
+        ("Mesh tie constraints"); ccx (gentiedmpc.f) starts at the nearest master-triangle
+        centre, walks across shared edges toward the node and ties it to the face it ends on
+        within the tolerance, which can be the far side of the master (a block on a plate 0.05
+        thick, both plate faces the master, tolerance 0.141: half the slave nodes moved through
+        the plate onto its fixed bottom face, on 2.23 and 2.24).  The master's faces fall into
+        smooth sheets (faces joined across an edge, normals within 25 degrees: a curved
+        surface's facets); for each slave node, a face within the tolerance on another sheet
+        than its nearest face is one it must not be tied to where the node lies behind it
+        (through the master: a thin plate's other face, a wedge's other face at any angle, a
+        tip face) or where that face opposes its nearest face (through the slave: a tongue
+        between two walls).  Interior faces (two elements share them) are left as given.
+        Faces such nodes lie behind and no node faces are left out: (the master's name, its
+        *SURFACE card).  Otherwise the slave nodes are written in parts, each a tie of its own
+        (a node surface) to the master without the faces its nodes must not be tied to and the
+        sheets only other parts face (a face of the other side just past the tolerance stopped
+        ccx's search): ([(slave, master), ...], cards); else (``master``, []).  No node can then
+        reach a face it is not nearest to on another sheet: probed against per-side twins and
+        nearest-point ties on wedges of 20 to 150 degrees, rings, slots, clamps, L-plates and
+        butt joints (review notes)."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if not sd or not md or md[0].startswith("NODE") or not tol > 0.0:
             return master, []
@@ -10538,6 +10546,41 @@ class _Mesh:
         nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in xyz and n not in own]
         if not facets or not nodes:
             return master, []
+        # interior faces (two elements share them: a master given as S6 of a row of elements):
+        # no node outside the body has its nearest point there, but ccx's walk can end on one
+        # (a wedge whose master held them was 3.6 to 4.8 % off nearest-point ties, per-side ties
+        # too) — left out of the master where other faces remain
+        corners_of = [frozenset(f[2][:f[3]]) for f in facets]
+        touched = set().union(*corners_of)
+        shared: Dict[frozenset, int] = {}
+        for e, (_t, conn) in self.geom.elements.items():
+            if touched.isdisjoint(conn):
+                continue
+            for k in range(1, 7):
+                fn, cs = self._facet(e, f"S{k}", types)
+                if cs in (3, 4):
+                    key = frozenset(fn[:cs])
+                    shared[key] = shared.get(key, 0) + 1
+        inner = {j for j, key in enumerate(corners_of) if shared.get(key, 0) > 1}
+        # the master's smooth sheets: faces joined across an edge whose normals lie within 25
+        # degrees (a curved surface's facets); a sharper edge (a wedge's tip, a plate's end face)
+        # parts them
+        sheet = list(range(len(facets)))
+
+        def home(j: int) -> int:
+            while sheet[j] != j:
+                sheet[j] = sheet[sheet[j]]
+                j = sheet[j]
+            return j
+        sides: Dict[frozenset, List[int]] = {}
+        for j, f in enumerate(facets):
+            cs = f[2][:f[3]]
+            for a, b in zip(cs, cs[1:] + cs[:1]):
+                sides.setdefault(frozenset((a, b)), []).append(j)
+        for js in sides.values():
+            for i, j in itertools.combinations(js, 2):
+                if vdot(facets[i][5], facets[j][5]) > self._SHEET_COS:
+                    sheet[home(i)] = home(j)
         boxes = []
         for _e, _l, fn, _c, _cc, _n in facets:
             ps = [xyz[n] for n in fn]
@@ -10555,23 +10598,29 @@ class _Mesh:
             p = xyz[n]
             near: List[Tuple[float, int, float]] = []
             for j in grid.get(tuple(math.floor(p[k] / size) for k in range(3)), []):
+                if j in inner:
+                    continue
                 lo, hi = boxes[j]
                 if all(lo[k] <= p[k] <= hi[k] for k in range(3)):
                     d = self._facet_distance(p, facets[j][2], facets[j][3])
                     if d is not None and d <= tol:
                         near.append((d, j, vdot(vsub(p, facets[j][4]), facets[j][5])))
             if near:
-                fronts[n] = {min(near)[1]} | {j for _d, j, side in near if side >= -1e-6 * tol}
-                behinds[n] = {j for _d, j, side in near if j not in fronts[n]}
+                # a face of another sheet than the node's nearest face(s) is one ccx may tie it to
+                # wrongly where the node lies behind it (through the master: a thin body, a
+                # wedge's other face at any angle) or where it faces the nearest one across the
+                # slave (through the slave: a tongue between two walls)
+                base = {j for d, j, _s in near if d <= min(near)[0] + 1e-6 * tol}
+                own_sheets = {home(j) for j in base}
+                behinds[n] = {j for _d, j, side in near if j not in base and home(j) not in own_sheets
+                              and (side < -1e-6 * tol or any(vdot(facets[j][5], facets[g][5]) < -0.5
+                                                             for g in base))}
+                fronts[n] = base | {j for _d, j, side in near if side >= -1e-6 * tol} - behinds[n]
         front = set().union(*fronts.values()) if fronts else set()
         drop = set().union(*behinds.values()) - front if behinds else set()
-        # (a node can be tied through only to a face that opposes one it faces — the far side of
-        # a thin body; a face at an edge, normal across the faced one's, takes no slave node of
-        # it: a block butted to a plate's end face is exact as given)
-        for n in fronts:
-            behinds[n] = {j for j in behinds[n] if any(
-                vdot(facets[j][5], facets[g][5]) < -0.5 for g in fronts[n])}
         clash = [n for n in fronts if behinds[n] - drop]    # (behind a face another node faces)
+        if len(inner) < len(facets):
+            drop |= inner
         if not drop and not clash:
             return master, []
 
@@ -10585,12 +10634,17 @@ class _Mesh:
             self._mem_surfaces[key] = name
             return name, [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + [
                 f"{e}, {lab}" for j, (e, lab, *_r) in enumerate(facets) if j not in drop]
+        inside = (f"the {len(inner)} face(s) between two of its elements (no node outside the body "
+                  f"is nearest to one; ccx's search can end there)") if inner and inner <= drop else ""
         if not clash:
             name, cards = surface(drop)
-            self.report.note(f"{label}: master surface {master} -> {name}, without the {len(drop)} "
-                             f"face(s) that slave nodes of {slave} lie behind within the position "
-                             f"tolerance (the far side of a thin body): ccx ties a node to the first "
-                             f"face it finds within the tolerance, Abaqus to its nearest point. Exact.")
+            far = len(drop - inner)
+            what = " and ".join(x for x in (
+                f"the {far} face(s) that slave nodes of {slave} lie behind within the position "
+                f"tolerance (the far side of a thin body)" if far else "", inside) if x)
+            self.report.note(f"{label}: master surface {master} -> {name}, without {what}: ccx ties a "
+                             "node to the face its search from the nearest face centre ends on, Abaqus "
+                             "to its nearest point. Exact.")
             return name, cards
         # slave nodes on both sides of a thin master (a clamp): one tie per side — the slave nodes
         # (in turn) that lie behind no face another of them faces and face no face another lies
@@ -10608,15 +10662,21 @@ class _Mesh:
         cards: List[str] = []
         pairs: List[Tuple[str, str]] = []
         self._reserve_names()
-        for k, (ns, back, _face) in enumerate(parts, 1):
-            name, more = surface(back | drop, str(k))
+        for k, (ns, back, face) in enumerate(parts, 1):
+            # (nor the faces of the sheets only the other parts face: ccx walks from the nearest
+            # face centre, and such a face just past the tolerance stopped its search, the node
+            # left untied)
+            mine = {home(j) for j in face}
+            others = {j for q in parts if q[2] is not face for j in q[2] if home(j) not in mine}
+            name, more = surface(back | drop | others, str(k))
             sname = self._fresh_name(slave[:CCX_NAME_LIMIT - len(f"_SIDE{k}")] + f"_SIDE{k}")
             cards += more + [f"*SURFACE, NAME={sname}, TYPE=NODE"] + [str(n) for n in sorted(ns)]
             pairs.append((sname, name))
         self.report.note(f"{label}: slave surface {slave} lies on {len(parts)} sides of master surface "
-                         f"{master} (a clamp on a thin body): written as {len(parts)} ties, each of the "
-                         f"slave nodes on one side to the master faces they face — ccx tied some through "
-                         f"to the far face; Abaqus ties each node to its nearest point. Exact.")
+                         f"{master} (a clamp on a thin body, a wedge, a slot): written as {len(parts)} "
+                         f"ties, each of the slave nodes on one side to the master faces they face"
+                         + (f", without {inside}" if inside else "") + " — ccx tied some through "
+                         "to the far face; Abaqus ties each node to its nearest point. Exact.")
         return pairs, cards
 
     def _note_untied(self, slave: str, master: str, tol: float, label: str) -> None:

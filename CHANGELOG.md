@@ -661,16 +661,22 @@ entries. The GitHub release notes use the same section.
   faces slave nodes lie behind within the tolerance (both faces of a thin plate) is written
   without them: ccx tied half the slave nodes of a block through a plate 0.05 thick onto its
   fixed far face, Abaqus ties each to its nearest point; a slave surface on both sides of such a
-  master (a clamp, a block wrapped around a plate's end) is split into ties whose slave nodes
-  lie behind no face opposed to one they face, each to the master without those faces: exact
-  against the twins, and no node keeps a face it could be tied through to. A cyclic-symmetry
-  tie keeps ccx's own pairing tolerance, noted. Cyclic symmetry ties
+  master (a clamp, a wedge, a tongue between two plates) is split into ties, each to the master
+  without the faces its nodes must not reach: faces of another smooth sheet of the master
+  (faces joined across edges within 25 degrees) than a node's nearest face, where the node lies
+  behind them or they face its nearest face across the slave, and the sheets only other parts
+  face. Faces two elements share are left out of such masters. Exact against per-side twins on
+  wedges of 20 to 150 degrees (with and without a tip face), rings, slots, clamps, L-plates and
+  butt joints, on 2.23 and 2.24 (a sharp wedge of 70 degrees was 19 % off, a ring 0.01 off its
+  master 111 %). Cyclic symmetry ties
   keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance
   (Abaqus ties only the nodes in contact without one). The tie cascade (membrane node surface,
   shell form, shared nodes, trimmed slave) of `*TIE` and tied contact pairs is one helper now.
   The note that a node-based master stops ccx is printed only for a node-based master.
   `validate_with_ccx.py tie_default_tolerance`: blocks 0.02 apart against the merged mesh, 5e-15
-  (was 3e14).
+  (was 3e14); a thin plate, a clamp, a butt joint, a sharp wedge of 70 degrees, a wedge of 120
+  degrees with its tip face, a thin quarter ring and a tongue between two plates against their
+  per-side twins, 0 difference.
 * **Abaqus/Explicit contact pairs** — the data line is "first surface, second surface", the roles
   set by the surfaces and `WEIGHT` ("Contact formulations for contact pairs in
   Abaqus/Explicit"); ccx reads slave, master. Each line is written slave, master: a node-based
