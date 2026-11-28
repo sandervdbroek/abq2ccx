@@ -148,6 +148,14 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **Safer command line.** The converter no longer overwrites an Abaqus deck (with `-o`, or two
+  inputs writing one output name), no longer converts its own output again, and reports a
+  misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion), exiting with 3. Scripts:
+  a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
+  with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
+  full list is below.
+* **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
+  gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
 
 ### Details
 
@@ -571,6 +579,40 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **No output overwrites an Abaqus deck** — `-o` equal to an input, or naming an existing `.inp`
+  that abq2ccx did not write (an empty file aside), is a usage error (exit 2; `abq2ccx deck.inp
+  -o deck.inp` replaced the deck); a default output `<input>_ccx.inp` that holds another deck is
+  not written (that deck fails, exit 1). Inputs whose outputs share a name (`a/m.inp b/m.inp
+  --outdir out` left one) are a usage error; an input given twice is converted once.
+* **Converted decks are not converted again** — an input with the converter's header (a rerun of
+  `'*.inp'` wrote `one_ccx_ccx.inp`) is skipped with one line (status `skipped`), or fails with
+  exit 1 when it is the only input.
+* **Unknown keywords** — a keyword that is none of Abaqus' or ccx's (before, "has no CalculiX
+  equivalent", exit 0) is reported as unknown with the closest keywords, commented out and
+  flagged (`unknown keyword *X`); the command line then exits with 3, with or without `--strict`,
+  and `--json` lists them (`unknown_keywords`). A bare `*END` that ends a deck is dropped with a
+  note. The `kinematic_all_dofs` example's heading no longer starts a line with `*KINEMATIC`,
+  which was read as a keyword.
+* **Exit codes** — a `--run` that could not run ccx or did not solve the deck exits with 5 (was
+  1). In a batch a pattern no file matches now fails (exit 1, with a `--json` line and a summary
+  row; was 0). A converted model without a node (an LS-DYNA deck, a part file without an
+  `*INSTANCE`, a `*PART` without `NAME`) has status `empty`, exits with 1 and is not run (was
+  "converted", 0); its deck is still written. When every input is skipped
+  or unmatched the exit code is 1. `--help` and the user guide list the codes.
+* **`--json`** — every line has `exit_code`; a failed run has `run.error`; `ok` is false for any
+  failure. `--summary /dev/stdout` (or stdout's file) with `--json` is a usage error (the CSV
+  rows mixed into the JSON lines). The batch line counts converted, failed and skipped decks,
+  failed ccx runs and decks with findings.
+* **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
+  without `--run` print a line; `--strict --run` says why ccx was not run; a negative
+  `--max-ply-elements` is a usage error.
+* **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
+  fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
+* **API** — `convert_text` reads the text through `read_blocks(name, report, text=, base_dir=)`
+  instead of a temporary file in `base_dir`; the report names it `<text>` (`name=`).
+  `Options`, `convert_file` and `convert_text` take `max_ply_elements`; `Result.reduced_physics`
+  lists what `report.reduced` does. A second `convert()` on one `Converter`, which gave another
+  deck, raises `RuntimeError`.
 
 ## 1.7.0 (November 2026)
 
