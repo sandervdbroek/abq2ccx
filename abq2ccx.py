@@ -845,6 +845,10 @@ def principal_section(p: BeamSection) -> Tuple[float, float, float]:
     return alpha, ia, ib
 
 MAX_ENTRIES_PER_LINE = 16  # CalculiX hard limit for entries on a data line
+# the ccx versions the converter targets (--ccx-version; validated on both), oldest first, and
+# the one it converts for unless told otherwise (Options.ccx_version; --run: the binary's)
+CCX_VERSIONS = ("2.23", "2.24")
+CCX_TARGET_DEFAULT = "2.23"
 
 # ---------------------------------------------------------------------------
 # Conversion report
@@ -887,6 +891,8 @@ class Report:
         # deck unless warn / note give another; entry index -> "file:line"
         self.card: Optional["Block"] = None
         self.where: Dict[int, str] = {}
+        # the ccx version the conversion targets (Converter.ccx_target), for the header
+        self.ccx_target: Optional[str] = None
 
     def reduce(self, what: str) -> None:
         """Record reduced physics: ``what`` part of the Abaqus model the ccx model drops or
@@ -957,7 +963,8 @@ class Report:
 
     def header_comment_lines(self) -> List[str]:
         lines = ["** ====================================================================",
-                 f"{CONVERTED_MARK} v{__version__}",
+                 f"{CONVERTED_MARK} v{__version__}"
+                 + (f" for CalculiX {self.ccx_target}" if self.ccx_target else ""),
                  f"** {self.summary()} — review below; find commented cards with '** abq2ccx:'.",
                  "** --------------------------------------------------------------------"]
         if not self.entries:
@@ -2689,10 +2696,37 @@ def hyper_values(block: Block) -> Optional[int]:
     return next((v for k, v in counts.items() if block.has(k)), n * (n + 5) // 2)   # POLYNOMIAL
 
 
-# ccx 2.23 replaces a *HYPERELASTIC compressibility coefficient D_i below this — an absolute
-# value, so the deck's units decide — by 0.1^i / mu0: D1 then makes the bulk modulus 20 mu0, a
-# Poisson's ratio of 0.475 (hyperelastics.f, meant for an incompressible material: D = 0)
-HYPER_D_MIN = 1e-10
+# per ccx version, the *HYPERELASTIC D1 below which ccx replaces it by 0.1 / mu0, a bulk modulus
+# of 20 mu0, a Poisson's ratio of 0.475 (hyperelastics.f, meant for an incompressible material:
+# D = 0): ccx 2.23 any D_i whose absolute value is below 1e-10 (by 0.1^i / mu0) — the deck's
+# units decide —, ccx 2.24 a D1 below 1e-30, negative ones too (and it stops on a higher D_i
+# below 1e-30: handle_hyperelastic writes a zero one as HYPER_D_OFF)
+HYPER_D_MIN = {"2.23": 1e-10, "2.24": 1e-30}
+# a zero (blank) D2 / D3 as written: its term (J - 1)^(2i) / D_i vanishes, as Abaqus drops it
+HYPER_D_OFF = "1.E30"
+
+
+def hyper_higher_ds(block: Block) -> List[int]:
+    """The positions in a data row of a *HYPERELASTIC card (its model spelled out) of the
+    compressibility coefficients ccx reads after D1: D2, D3 of YEOH and of OGDEN, POLYNOMIAL
+    and REDUCED POLYNOMIAL of N 2 or 3 (hyperelastics.f, jcoef)."""
+    if block.has("YEOH"):
+        return [4, 5]
+    try:
+        n = int(float(block.param("N") or "1"))
+    except ValueError:
+        return []
+    if n not in (2, 3) or block.has("TEST DATA INPUT"):
+        return []
+    if block.has("OGDEN"):
+        d1 = 2 * n
+    elif block.has("REDUCED POLYNOMIAL"):
+        d1 = n
+    elif block.has("POLYNOMIAL"):
+        d1 = n * (n + 3) // 2
+    else:
+        return []
+    return [d1 + i for i in range(1, n)]
 
 
 def hyper_d1(block: Block) -> Optional[List[Tuple[float, float]]]:
@@ -2726,6 +2760,125 @@ def hyper_d1(block: Block) -> Optional[List[Tuple[float, float]]]:
     except ValueError:
         return None
     return [(v[at], mu(v)) for v in vals]
+
+
+# the material cards whose first value ccx stores as a material's first constant, elcon(1,1,imat)
+# (elastics.f, hyperelastics.f, hyperfoams.f, usermaterials.f, deformationplasticitys.f)
+CCX_FIRST_CONSTANT_CARDS = ("ELASTIC", "HYPERELASTIC", "HYPERFOAM", "USER MATERIAL",
+                            "DEFORMATION PLASTICITY")
+
+
+def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
+    """(name, first constant) of material 1 of a ccx deck (``lines``, no *INCLUDE) as ccx reads
+    it: the first *MATERIAL in the deck (ccx reads the material cards before the surface
+    interactions, which it numbers after them), its first constant elcon(1,1,1) the first value
+    of the first data line of its last card in CCX_FIRST_CONSTANT_CARDS (not a *USER MATERIAL,
+    TYPE=THERMAL, which ccx keeps in cocon: usermaterials.f) — for *ELASTIC,
+    TYPE=ENGINEERING CONSTANTS the D1111 elastics.f makes of E1 .. nu23 — and 0 without one
+    (a *DENSITY-only material).  (None, 0.0) without a *MATERIAL."""
+    name: Optional[str] = None
+    value = 0.0
+    card = ""
+    eng = False
+    first = False                           # the next data line is the card's first
+    for raw in lines:
+        t = raw.strip()
+        if not t or t.startswith("**"):
+            continue
+        if t.startswith("*"):
+            kw, params = parse_keyword_line(t)
+            if kw == "MATERIAL":
+                if name is not None:
+                    break
+                name = (params.get("NAME") or "").strip()
+            elif kw == "STEP" and name is not None:
+                break
+            card = kw if name is not None and kw in CCX_FIRST_CONSTANT_CARDS and not (
+                kw == "USER MATERIAL" and "".join((params.get("TYPE") or "").split()).upper() == "THERMAL") \
+                else ""
+            eng = card == "ELASTIC" and "".join((params.get("TYPE") or "").split()).upper() \
+                .startswith("ENGINEERINGCONSTANTS")
+            first = bool(card)
+            continue
+        if not first:
+            continue
+        first = False
+        f = [x.strip() for x in t.split(",")]
+        try:
+            v = [pf(x[:20]) if x else 0.0 for x in f[:6 if eng else 1]]
+            if eng:
+                e1, e2, e3, n12, n13, n23 = (v + [0.0] * 6)[:6]
+                n21, n31, n32 = n12 * e2 / e1, n13 * e3 / e1, n23 * e3 / e2
+                gam = 1.0 / (1.0 - n12 * n21 - n23 * n32 - n31 * n13 - 2.0 * n21 * n32 * n13)
+                value = e1 * (1.0 - n23 * n32) * gam
+            else:
+                value = v[0]
+        except (ValueError, ZeroDivisionError, IndexError):
+            value = 0.0
+    return name, value
+
+
+def ccx_state_count(lines: Sequence[str], final: bool = False) -> int:
+    """The number of state variables per integration point ccx reads *INITIAL CONDITIONS,
+    TYPE=SOLUTION with, nstate_, for a ccx deck (``lines``, no *INCLUDE): the model data's
+    largest *DEPVAR (allocation.f, depvars.f), at least 1 with *DEFORMATION PLASTICITY, raised
+    by the material and interaction cards ccx reads before the initial conditions (readinput.c's
+    MATERIAL and INTERACTION groups; 2.23 and 2.24 alike): a *FRICTION, a *GAP HEAT GENERATION,
+    a *SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED, a Johnson-Cook *PLASTIC or *RATE DEPENDENT
+    to 9; a *PLASTIC on an isotropic *ELASTIC to 13, on an orthotropic one to 20 (not
+    HARDENING=USER); a *CREEP on an isotropic *ELASTIC to 14, on an orthotropic one without
+    *PLASTIC to 20 (LAW=USER: 7) (frictions.f, gapheatgenerations.f, surfacebehaviors.f,
+    plastics.f, ratedependents.f, creeps.f).  ``final``: the count ccx ends with, also raised by
+    the cards it reads after them: a *MOHR COULOMB (HARDENING) to 7 (mohrcoulombs.f,
+    mohrcoulombhardenings.f), a *FRICTION or TIED *SURFACE BEHAVIOR in a step to 9."""
+    n = 0
+    state: Optional[str] = None                 # the material's elastic form (nelcon(1, nmat))
+    depvar = False
+    for raw in lines:
+        t = raw.strip()
+        if not t or t.startswith("**"):
+            continue
+        if not t.startswith("*"):
+            if depvar:
+                head = t.split(",")[0].strip()
+                if _INT_TOKEN(head):
+                    n = max(n, int(head))
+            depvar = False
+            continue
+        kw, params = parse_keyword_line(t)
+        if kw == "STEP" and not final:
+            break
+        depvar = kw == "DEPVAR"
+
+        def flat(name: str) -> str:
+            return "".join((params.get(name) or "").split()).upper()
+        typ = flat("TYPE")
+        if kw == "MATERIAL":
+            state = None
+        elif kw == "ELASTIC":
+            state = "ortho" if typ.startswith(("ORTHO", "ENGINEERINGCONSTANTS")) else \
+                "aniso" if typ.startswith("ANISO") else "iso"
+        elif kw in ("HYPERELASTIC", "HYPERFOAM") or kw == "USER MATERIAL" and typ != "THERMAL":
+            state = None
+        elif kw == "PLASTIC" and flat("HARDENING") != "USER":
+            if flat("HARDENING") == "JOHNSONCOOK":
+                n = max(n, 9) if state == "iso" else n
+            elif state in ("iso", "ortho"):
+                n = max(n, 13 if state == "iso" else 20)
+                state += "-plastic"
+        elif kw == "CREEP":
+            if state in ("iso", "iso-plastic"):
+                n = max(n, 14)
+            elif state == "ortho":
+                n = max(n, 7 if flat("LAW") == "USER" else 20)
+        elif kw == "RATE DEPENDENT" and typ == "JOHNSONCOOK" or kw in ("FRICTION", "GAP HEAT GENERATION") \
+                or kw == "SURFACE BEHAVIOR" and flat("PRESSURE-OVERCLOSURE") == "TIED":
+            n = max(n, 9)
+        elif kw in ("MOHR COULOMB", "MOHR COULOMB HARDENING") and final:
+            n = max(n, 7)
+        elif kw == "DEFORMATION PLASTICITY":
+            n = max(n, 1)
+    return n
 
 
 # *ELASTIC TYPE -> its property values per data row (before the temperature)
@@ -5050,9 +5203,12 @@ MASS_SECTION_CARDS = {"SOLID SECTION", "SHELL SECTION", "SHELL GENERAL SECTION",
 # shells, membranes and plane elements are sized as the bricks ccx expands them into
 # (gen3delem.f): through their thickness, a truss's square section, or the 2-degree
 # sector of an axisymmetric element.  The factors were probed on one element of each type
-# (ccx 2.23 prints the estimate): C3D8R's is 0.625 there (0.938 in later sources).
+# (ccx prints the estimate); ccx 2.24 raised C3D8I's from 0.125 to 0.9 and C3D8R's from 0.625
+# to 0.938 (probed: 7.2 and 1.5 times 2.23's increment), so per target (courant_length).
 COURANT_FACTOR = (("C3D20", 0.3), ("C3D10", 0.3), ("C3D15", 0.3), ("C3D8I", 0.125),
                   ("C3D8R", 0.625), ("C3D8", 0.9), ("C3D4", 1.0), ("C3D6", 1.0))
+COURANT_FACTORS = {"2.23": COURANT_FACTOR,
+                   "2.24": tuple((p, {"C3D8I": 0.9, "C3D8R": 0.938}.get(p, f)) for p, f in COURANT_FACTOR)}
 COURANT_BRICK = (("S3", "C3D6"), ("M3D3", "C3D6"), ("CPS3", "C3D6"), ("CPE3", "C3D6"),
                  ("CAX3", "C3D6"), ("S4R", "C3D8R"), ("M3D4R", "C3D8R"), ("CPS4R", "C3D8R"),
                  ("CPE4R", "C3D8R"), ("CAX4R", "C3D8R"), ("S4", "C3D8I"), ("M3D4", "C3D8"),
@@ -5140,19 +5296,21 @@ def max_normal_stiffness(typ: str, v: Sequence[float]) -> Optional[float]:
     return k if math.isfinite(k) and k > 0 else None
 
 
-_COURANT_KINDS: Dict[str, Tuple[str, Optional[float]]] = {}     # ccx type -> (its brick, factor)
+# (ccx type, version) -> (its brick, factor)
+_COURANT_KINDS: Dict[Tuple[str, str], Tuple[str, Optional[float]]] = {}
 
 
-def courant_length(ctype: str, pts: Sequence[Vec], section: dict) -> Optional[float]:
-    """h * f of ccx's explicit increment estimate (COURANT_FACTOR) for an element of ccx
-    type ``ctype`` with node coordinates ``pts``; ``section``: 't' (shell, membrane or
-    plane thickness), 'area' (truss), 'rect' (a, b), 'circ' (diameter).  None for
+def courant_length(ctype: str, pts: Sequence[Vec], section: dict,
+                   ccx: str = CCX_TARGET_DEFAULT) -> Optional[float]:
+    """h * f of ccx's explicit increment estimate (COURANT_FACTORS of ccx version ``ccx``) for
+    an element of ccx type ``ctype`` with node coordinates ``pts``; ``section``: 't' (shell,
+    membrane or plane thickness), 'area' (truss), 'rect' (a, b), 'circ' (diameter).  None for
     elements ccx does not size (springs, masses...) or that cannot be measured."""
-    kind = _COURANT_KINDS.get(ctype)
+    kind = _COURANT_KINDS.get((ctype, ccx))
     if kind is None:
         brick = next((b for p, b in COURANT_BRICK if ctype.startswith(p)), ctype)
-        kind = _COURANT_KINDS[ctype] = (brick, next((v for p, v in COURANT_FACTOR
-                                                     if brick.startswith(p)), None))
+        kind = _COURANT_KINDS[(ctype, ccx)] = (brick, next((v for p, v in COURANT_FACTORS[ccx]
+                                                            if brick.startswith(p)), None))
     brick, f = kind
     if f is None or not pts:
         return None
@@ -5209,7 +5367,7 @@ def courant_length(ctype: str, pts: Sequence[Vec], section: dict) -> Optional[fl
             return None
         normal = vscale(normal, 0.5 * t / vnorm(normal))
         sides = [[vsub(q, normal) for q in poly], [vadd(q, normal) for q in poly]]
-    return courant_length(brick, sides[0] + sides[1], section)
+    return courant_length(brick, sides[0] + sides[1], section, ccx)
 
 
 def ccx_label_ok(label: str, allowed: set) -> bool:
@@ -22001,45 +22159,103 @@ class _Materials:
             params = OrderedDict([("POLYNOMIAL", None)] + list(params.items()))
             self.report.note("*HYPERELASTIC without a model keyword -> POLYNOMIAL (the Abaqus "
                              "default; ccx requires it explicitly).", once=True)
-        self._check_hyper_d1(b, Block(b.keyword, params, list(b.data)))
-        return [emit_keyword("HYPERELASTIC", params)] + list(b.data)
+        data = self._hyper_higher_ds(Block(b.keyword, params, list(b.data)))
+        self._check_hyper_d1(b, Block(b.keyword, params, data))
+        return [emit_keyword("HYPERELASTIC", params)] + data
+
+    def _hyper_higher_ds(self, b: Block) -> List[str]:
+        """The data lines of *HYPERELASTIC card ``b`` (its model spelled out) with a zero or
+        blank D2 / D3 (hyper_higher_ds) written as HYPER_D_OFF: Abaqus drops the term of a
+        zero D_i, while ccx 2.24 stops on it ('compressibility coefficient D2 is smaller than
+        1.e-30') and ccx 2.23 replaced it by (0.1 / mu0)^i, a stiffer volume response (probed:
+        a Yeoh cube at 20 % confined compression 69 % stiffer); with 1e30 both versions give
+        the deck's own (probed: the same stress).  Rows that do not read stay as written."""
+        at = hyper_higher_ds(b)
+        nvals = hyper_values(b)
+        rows = material_rows(b, nvals) if at and nvals else None
+        if not rows:
+            return list(b.data)
+        changed = False
+        bad: List[str] = []                       # a negative or tiny one: as given, warned
+        for r in rows:
+            for k, i in enumerate(at, 2):
+                try:
+                    d = pf(r[i]) if r[i] else 0.0
+                except ValueError:
+                    continue
+                if d == 0.0:
+                    r[i] = HYPER_D_OFF
+                    changed = True
+                elif d < 1e-30:
+                    bad.append(f"D{k} = {r[i]}")
+        if bad:
+            what = ("ccx 2.24 stops on a D2 / D3 below 1e-30 ('compressibility coefficient ... is "
+                    "smaller than 1.e-30')" if self.ccx_at_least("2.24") else
+                    "ccx 2.23 replaces one whose absolute value is below 1e-10 by (0.1 / mu0)^i and "
+                    "takes a larger negative one as given")
+            self.report.warn(f"*HYPERELASTIC: {', '.join(dedup(bad))}: a compressibility coefficient "
+                             f"must be positive (0 drops the term in Abaqus); {what}. Correct the "
+                             f"deck.", once=True)
+        if not changed:
+            return list(b.data)
+        self.report.note(f"*HYPERELASTIC: a zero or blank D{'2 / D3' if len(at) > 1 else '2'} written "
+                         f"as {HYPER_D_OFF}, so its term vanishes as in Abaqus (ccx 2.24 stops on a "
+                         f"zero one; ccx 2.23 put a stiffer default in its place).", once=True)
+        out: List[str] = []
+        for r in rows:
+            for k in range(0, len(r), 8):
+                part = r[k:k + 8]
+                if k + 8 >= len(r):
+                    while part and not part[-1]:
+                        part.pop()
+                out.append(", ".join(part))
+        return out
 
     def _check_hyper_d1(self, b: Block, emitted: Block) -> None:
-        """Warn where ccx 2.23 replaces the D1 of *HYPERELASTIC card ``b`` (as ``emitted``,
-        its model spelled out): below HYPER_D_MIN — an absolute value — it reads D1 as
-        incompressible (meant for D1 = 0) and uses 0.1 / mu0, a bulk modulus of 20 mu0 (a
-        Poisson's ratio of 0.475), probed on one cube: exact moduli at D1 >= 1e-10, at 9.9e-11
-        a bulk modulus of 20 mu0, for NEO HOOKE, MOONEY-RIVLIN, (REDUCED) POLYNOMIAL, OGDEN
-        and YEOH alike.  So a deck in small units with a stiff material loses its
-        compressibility: a neo-Hooke steel cantilever in Pa (D1 1.1e-11) deflects 0.86 of beam
-        theory (its bulk modulus 9.2 times the deck's, E as for an incompressible one).  A
-        higher D_i ccx replaces alike (0.01 / mu0, 0.001 / mu0) only adds a negligible higher
-        order term.  Reduced physics where the material is used."""
+        """Warn where the target ccx replaces the D1 of *HYPERELASTIC card ``b`` (as
+        ``emitted``, its model spelled out) by 0.1 / mu0, a bulk modulus of 20 mu0 (a
+        Poisson's ratio of 0.475), reading it as incompressible (meant for D1 = 0): ccx 2.23
+        any D1 whose absolute value is below 1e-10, ccx 2.24 a D1 below 1e-30 (HYPER_D_MIN).
+        Probed on 2.23, one cube: exact moduli at D1 >= 1e-10, at 9.9e-11 a bulk modulus of
+        20 mu0, for NEO HOOKE, MOONEY-RIVLIN, (REDUCED) POLYNOMIAL, OGDEN and YEOH alike.  So
+        on 2.23 a deck in small units with a stiff material loses its compressibility: a
+        neo-Hooke steel cantilever in Pa (D1 1.1e-11) deflects 0.86 of beam theory (its bulk
+        modulus 9.2 times the deck's, E as for an incompressible one); 2.24 keeps that D1.
+        Reduced physics where the material is used."""
         mat = self._card_material.get(id(b))
         if mat is not None and mat.upper() not in self._used_materials:
             return
         rows = hyper_d1(emitted)
-        bad = [(d, mu) for d, mu in rows or () if abs(d) < HYPER_D_MIN and mu > 0]
+        new = self.ccx_at_least("2.24")
+        low = HYPER_D_MIN[self.ccx_target]
+        bad = [(d, mu) for d, mu in rows or () if (d < low if new else abs(d) < low) and mu > 0]
         if not bad:
             return
         d, mu = min(bad, key=lambda r: abs(r[0]))
-        if d:
+        if d > 0 or (d and not new):
             k = 2.0 / abs(d)
             nu = (3.0 * k - 2.0 * mu) / (2.0 * (3.0 * k + mu))
             given = (f"D1 = {d:g}, a bulk modulus 2 / D1 = {k:.3g} (a Poisson's ratio of "
                      f"{nu:.3g}); ccx's is {20.0 * mu / k:.3g} times that")
+        elif d < 0:
+            given = f"D1 = {d:g}, a negative bulk modulus"
         else:
             given = "D1 = 0, an incompressible material, which ccx does not model"
-        self.report.warn(f"*HYPERELASTIC of material {mat or '?'}: {given}. ccx 2.23 replaces a "
-                         f"compressibility coefficient below {HYPER_D_MIN:g} — an absolute value, "
-                         f"so the deck's units decide — by 0.1 / mu0 for D1, a bulk modulus of 20 "
-                         f"mu0 (here {20.0 * mu:.3g}), a Poisson's ratio of 0.475 (probed: a "
-                         f"neo-Hooke cantilever with the moduli of steel in Pa deflects 0.86 of "
-                         f"beam theory). " + ("Rescale the deck's units (e.g. to MPa and mm) "
-                                              "so D1 is at least 1e-10." if d else "Verify."),
-                         once=True)
-        self._reduces("*HYPERELASTIC compressibility (ccx 2.23 replaces a D1 below 1e-10 by a "
-                      "Poisson's ratio of 0.475)")
+        if new:
+            self.report.warn(f"*HYPERELASTIC of material {mat or '?'}: {given}. ccx {self.ccx_target} "
+                             f"replaces a D1 below {low:g} by 0.1 / mu0, a bulk modulus of 20 mu0 "
+                             f"(here {20.0 * mu:.3g}), a Poisson's ratio of 0.475. Verify.", once=True)
+        else:
+            self.report.warn(f"*HYPERELASTIC of material {mat or '?'}: {given}. ccx 2.23 replaces a "
+                             f"compressibility coefficient below {low:g} — an absolute value, "
+                             f"so the deck's units decide — by 0.1 / mu0 for D1, a bulk modulus of 20 "
+                             f"mu0 (here {20.0 * mu:.3g}), a Poisson's ratio of 0.475 (probed: a "
+                             f"neo-Hooke cantilever with the moduli of steel in Pa deflects 0.86 of "
+                             f"beam theory). " + ("Rescale the deck's units (e.g. to MPa and mm) "
+                                                  "so D1 is at least 1e-10." if d else "Verify."),
+                             once=True)
+        self._reduces(f"*HYPERELASTIC compressibility (ccx {self.ccx_target} replaces a D1 below "
+                      f"{low:g} by a Poisson's ratio of 0.475)")
 
     def handle_hyperfoam(self, b: Block) -> List[str]:
         """``*HYPERFOAM``.  ccx 2.23 gives an N=1 one (the default) no stiffness: it stops
@@ -22351,6 +22567,12 @@ class _Materials:
                                        reduces=False)
             return self._commented(b, f"{what}: {why}, so ccx solves the model without that strain. "
                                       f"Commented out.", reduces="*EXPANSION, FIELD (field expansion)")
+        typ = "".join((b.param("TYPE") or "ISO").split()).upper()
+        if not typ.startswith(("ISO", "ORTHO", "ANISO")):
+            # (ccx compares the first 3 / 5 characters: ISOTROPIC, ORTHOTROPIC pass)
+            return self._commented(b, f"*EXPANSION, TYPE={b.param('TYPE')} has no ccx form (ccx knows "
+                                      f"ISO, ORTHO and ANISO; 2.24 stops on another type, 2.23 read "
+                                      f"it as ISO), so the material has no thermal expansion in ccx.")
         out = self.handle_dependent_material(b)
         mat = self._expansion_as_ortho.get(id(b))
         if mat is None:
@@ -23509,8 +23731,9 @@ class _Materials:
         """``*FRICTION``: the ccx card is ``mu, stick slope`` with no parameters, mu > 0
         (zero/empty is a hard error; no card = frictionless).  Abaqus' second field is a
         slip rate (rate tables) or mu_kinetic (EXPONENTIAL DECAY) — ccx would take it as the
-        stick slope (verified: friction force off by ~15x), so only mu is emitted and ccx
-        picks its default stick slope.  ROUGH (no slip) has no ccx equivalent."""
+        stick slope (verified: friction force off by ~15x), so only mu is emitted here and
+        _friction_slopes writes ccx 2.23's default stick slope after it.  ROUGH (no slip) has
+        no ccx equivalent."""
         if b.has("ROUGH"):
             self.report.warn("*FRICTION, ROUGH (no slip once in contact) has no ccx equivalent; "
                              "dropped, so this interaction becomes FRICTIONLESS. Re-add *FRICTION "
@@ -41087,7 +41310,8 @@ class _Loads:
         """``*VISCO`` without CETOL: Abaqus then takes fixed increments of the initial one
         (Keywords *VISCO), ccx stops ('no strictly positive value for the parameter CETOL').
         DIRECT gives ccx's fixed increments, with a CETOL no creep increment reaches: under
-        DIRECT ccx 2.23 stops once one exceeds it ('solution seems to diverge'; probed).
+        DIRECT ccx stops once one exceeds it (2.23 '*ERROR: solution seems to diverge'; 2.24
+        ' Divergence due to exceedance of CETOL', exit code 201; probed).
         A creep increment cap goes on as handle_step planned it (_creep_visco); Abaqus'
         stabilization parameters do not (_stabilize_dropped)."""
         if b is self._visco_capped[0]:
@@ -41735,23 +41959,14 @@ class _Loads:
                                       f"not have (it reads the section point number as the first "
                                       f"component; probed).",
                                    reduces=f"*INITIAL CONDITIONS, TYPE={typ}, SECTION POINTS")
-        out: List[str] = [emit_keyword("INITIAL CONDITIONS", b.params)]
+        head = emit_keyword("INITIAL CONDITIONS", b.params)
+        out: List[str] = [head]
         expanded = skipped = 0
         # fields by position: Abaqus reads a blank value as 0
         records = [r for r in merged_data_records(b) if any(r)]
         if typ == "SOLUTION":
-            # one record = label + nsdv values: 7 on the first line, 8 per continuation
-            # line; without the count, continuation lines would read as new records
-            nsdv = next(iter(self._depvar_counts)) if len(self._depvar_counts) == 1 else None
-            if nsdv and nsdv > 7:
-                per = 1 + -(-(nsdv - 7) // 8)
-                records = [sum(records[i:i + per], []) for i in range(0, len(records), per)]
-            elif nsdv is None and any(len(r) >= 8 for r in records):
-                self.report.warn("*INITIAL CONDITIONS, TYPE=SOLUTION: records may continue over "
-                                 "several lines, but the deck has no single *DEPVAR size to tell "
-                                 "them apart — each line was taken as its own record. Verify.",
-                                 once=True)
-                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION records misread")
+            records = self._solution_records(b, records)
+            self._solution_cards.append(b)          # (_solution_layout: where its warning is)
         tensor = typ in ("STRESS", "PLASTIC STRAIN")
         unrotated: Dict[Tuple[str, str], int] = {}
         general = 0
@@ -41784,7 +41999,9 @@ class _Loads:
                     continue
                 rows = self._ic_rows(typ, eid, ctype, v, n, unrotated) if v else None
                 for k in range(1, n + 1):
-                    out.extend(reflow([str(eid), str(k)] + (rows[k - 1] if rows else vals),
+                    # (a SOLUTION point on one line: _solution_layout lays it out as ccx reads it)
+                    out.extend([", ".join([str(eid), str(k)] + vals)] if typ == "SOLUTION" else
+                               reflow([str(eid), str(k)] + (rows[k - 1] if rows else vals),
                                       MAX_ENTRIES_PER_LINE))
                 expanded += 1
         if general:
@@ -41807,9 +42024,36 @@ class _Loads:
                              f"integration-point mapping (shells/beams/unknown types); set those "
                              f"manually.", once=True)
             self._reduces(f"*INITIAL CONDITIONS, TYPE={typ} on shells / beams dropped")
-        if len(out) == 1:
+        if len(out) <= 1:
             return self._commented(b, f"*INITIAL CONDITIONS TYPE={typ} had no expandable records.")
         return out
+
+    def _solution_records(self, b: Block, records: List[List[str]]) -> List[List[str]]:
+        """The records of *INITIAL CONDITIONS, TYPE=SOLUTION card ``b`` (label, values), for
+        handle_initial_conditions: Abaqus gives the label and 7 values on the first line, 8 on
+        each further line of a record, to the material's *DEPVAR count (one count in the deck
+        tells the records apart; a blank field is a 0, also at the end of a line).  Each
+        integration point goes out on one line, which _solution_layout writes as ccx reads it."""
+        nsdv = next(iter(self._depvar_counts)) if len(self._depvar_counts) == 1 else None
+        if nsdv and nsdv > 7:
+            per = 1 + -(-(nsdv - 7) // 8)
+            lines = [[x.strip() for x in ln.split(",")] for ln in b.data if ln.strip()]
+            records = []
+            for i in range(0, len(lines), per):
+                rec: List[str] = []
+                part = lines[i:i + per]
+                for j, f in enumerate(part):
+                    width = 8 if j < len(part) - 1 else len(f)
+                    rec += (f + [""] * 8)[:width]
+                records.append(rec)
+            records = [r for r in records if any(r)]
+        elif nsdv is None and any(len(r) >= 8 for r in records):
+            self.report.warn("*INITIAL CONDITIONS, TYPE=SOLUTION: records may continue over "
+                             "several lines, but the deck has no single *DEPVAR size to tell "
+                             "them apart — each line was taken as its own record. Verify.",
+                             once=True)
+            self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION records misread")
+        return records
 
     def _geostatic_stresses(self, b: Block) -> List[str]:
         """*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC ``b`` as ccx's stresses at each integration
@@ -43687,7 +43931,7 @@ class _Loads:
         return 1.96 / math.sqrt(1.0 - alpha * (1.0 + alpha * (2.0 + alpha)))
 
     def _explicit_stable_increment(self, blocks: List[Block], proc: Optional[Block]) -> Optional[float]:
-        """The increment ccx picks for an explicit step (calcstabletimeincvol.f; COURANT_FACTOR):
+        """The increment ccx picks for an explicit step (calcstabletimeincvol.f; COURANT_FACTORS):
         0.8 / 1.3 * critom * min(h f / c) / 2 over the elements it can size; None when it
         can size none (no material with a density and elastic constants: ccx then runs the
         step in a single increment)."""
@@ -43750,7 +43994,7 @@ class _Loads:
                 types[typ] = ccx_type(typ)
             if any(n not in self.geom.nodes for n in conn):
                 continue
-            hf = courant_length(types[typ], [self.geom.nodes[n] for n in conn], sec)
+            hf = courant_length(types[typ], [self.geom.nodes[n] for n in conn], sec, self.ccx_target)
             if hf and c > 0.0 and (best is None or hf / c < best[0]):    # (c 0: density inf)
                 best = (hf / c, e)
         return best
@@ -46353,6 +46597,195 @@ class _PostPasses:
         self.report.warn(msg, once=True)
         return deck.edited()
 
+    # the cards with a node (or node set) first on each data line that ccx 2.24 stops on where
+    # the node does not exist ('*ERROR ... does not exist'); 2.23 skipped such a line with a
+    # warning (initialconditionss.f, temperatures.f, cloads.f; probed): *INITIAL CONDITIONS of
+    # these types
+    ORPHAN_NODE_IC_TYPES = {"TEMPERATURE", "VELOCITY", "DISPLACEMENT", "FLUID VELOCITY", "MASS FLOW",
+                            "PRESSURE", "TOTAL PRESSURE"}
+
+    def _orphan_node_lines(self, out: List[str]) -> List[str]:
+        """The converted deck without the *CLOAD, *TEMPERATURE and node-based *INITIAL
+        CONDITIONS lines on a node number that no *NODE card of it defines: such a line acts
+        on nothing (a load or temperature of a node without elements), ccx 2.23 skipped it
+        with a warning and ccx 2.24 stops on it (probed).  Warned."""
+        cand: List[int] = []
+        kw = ""
+        for i, ln in enumerate(out):
+            c = ln[:1]
+            if c == "*":
+                if ln[1:2] == "*":
+                    continue
+                head = ln[1:].split(",")[0].strip().upper()
+                kw = head if head in ("CLOAD", "TEMPERATURE") else ""
+                if head == "INITIAL CONDITIONS":
+                    typ = (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper()
+                    kw = head if typ in self.ORPHAN_NODE_IC_TYPES else ""
+            elif kw and _INT_TOKEN(ln.split(",")[0].strip()):
+                cand.append(i)
+        if not cand:
+            return out
+        nodes: set = set()
+        on = False
+        for ln in out:
+            if ln[:1] == "*":
+                on = ln[1:2] != "*" and ln[1:].split(",")[0].strip().upper() == "NODE"
+            elif on:
+                head = ln.split(",")[0].strip()
+                if _INT_TOKEN(head):
+                    nodes.add(int(head))
+        drop = [i for i in cand if int(out[i].split(",")[0]) not in nodes]
+        if not drop:
+            return out
+        cards = []
+        for i in drop:
+            j = i
+            while out[j][:1] != "*" or out[j][1:2] == "*":
+                j -= 1
+            cards.append(out[j][1:].split(",")[0].strip().upper())
+        first = int(out[drop[0]].split(",")[0])
+        self.report.warn(f"{len(drop)} line(s) of {', '.join('*' + k for k in dedup(cards))} on nodes the "
+                         f"converted deck does not have (node {first}, ...) left out: they act on "
+                         f"nothing; ccx 2.23 skipped such a line with a warning, ccx 2.24 stops on it.")
+        gone = set(drop)
+        return [ln for i, ln in enumerate(out) if i not in gone]
+
+    def _state_depvar(self, out: List[str], count: int) -> bool:
+        """``out`` (the converted deck, edited in place) with its largest *DEPVAR raised to
+        ``count`` (ccx_state_count, final), where that is higher: ccx sizes the state variables
+        from the *DEPVAR cards (and *DEFORMATION PLASTICITY: allocation.f; CalculiX.c), reads
+        *INITIAL CONDITIONS, TYPE=SOLUTION with the count the material and interaction cards
+        raised it to, and widens the array to the final count afterwards, zeroing what lies
+        beyond the old size (probed: *DEPVAR 4 and *FRICTION gave state variables 0; with 10
+        elements and a count of 13 the run diverged; with *DEPVAR at the count both read right).
+        ccx keeps one count for all materials (depvars.f; a UMAT's NSTATV is that count:
+        umat_abaqus.f), which these cards raise to the same value anyway, so the larger
+        *DEPVAR changes nothing else.  Without a *DEPVAR, one goes into the first material.
+        Whether ``out`` changed."""
+        alloc, at, defplast = 0, None, False
+        for i, ln in enumerate(out):
+            if ln[:1] != "*" or ln[1:2] == "*":
+                continue
+            kw = ln[1:].split(",")[0].strip().upper()
+            if kw == "STEP":
+                break
+            if kw == "DEPVAR" and i + 1 < len(out) and _INT_TOKEN(out[i + 1].split(",")[0].strip()):
+                if at is None or int(out[i + 1].split(",")[0]) > alloc:
+                    alloc, at = int(out[i + 1].split(",")[0]), i + 1
+            defplast = defplast or kw == "DEFORMATION PLASTICITY"
+        if count <= max(alloc, 1 if defplast else 0):
+            return False
+        mats = [i for i, ln in enumerate(out) if ln[:1] == "*" and
+                ln[1:].split(",")[0].strip().upper() == "MATERIAL"]
+        if not mats:
+            return False
+        j = max([m for m in mats if at is not None and m < at] or [mats[0]])
+        name = (parse_keyword_line(out[j].strip())[1].get("NAME") or "").strip()
+        if at is not None:
+            out[at] = f"{count},"
+        else:
+            out[j + 1:j + 1] = ["*DEPVAR", f"{count},"]
+        self.report.note(f"*DEPVAR of material {name} written as {count}, the number of state variables "
+                         f"ccx gives every material of this deck (cards such as *FRICTION, *PLASTIC and "
+                         f"*CREEP raise it above the deck's {alloc}): ccx sizes the state from *DEPVAR, so "
+                         f"it would lose the *INITIAL CONDITIONS, TYPE=SOLUTION values otherwise. It changes "
+                         f"nothing else.", once=True)
+        return True
+
+    def _solution_layout(self, out: List[str]) -> List[str]:
+        """The converted deck with its *INITIAL CONDITIONS, TYPE=SOLUTION cards (one line per
+        integration point: handle_initial_conditions) as ccx reads them: element, point and 6
+        values, then 8 a line, up to its number of state variables (initialconditionss.f;
+        ccx_state_count: the largest *DEPVAR, raised by *FRICTION, *PLASTIC, *CREEP and others),
+        a value Abaqus does not give 0 (probed on 2.24); the count is the one ccx ends with, which
+        _state_depvar makes the deck's *DEPVAR too.  Up to 6: one line (16 entries at most).
+        ccx 2.23 reads a point's first line only and stops reading the card there (the rest of
+        its lines 'cannot be interpreted', probed: one card fills point 1 only); so for 2.23 each
+        point gets a card of its own, its further lines only where they hold a value other than
+        0 (2.23 skips them with a warning, 2.24 reads them): warned, as 2.23 then starts those
+        at 0."""
+        heads = [i for i, ln in enumerate(out) if ln[:1] == "*" and ln[1:2] != "*" and
+                 ln[1:].split(",")[0].strip().upper() == "INITIAL CONDITIONS" and
+                 (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper() == "SOLUTION"]
+        if not heads:
+            return out
+        count = ccx_state_count(out, final=True)
+        if self._state_depvar(out, count):
+            heads = [i for i, ln in enumerate(out) if ln[:1] == "*" and ln[1:2] != "*" and
+                     ln[1:].split(",")[0].strip().upper() == "INITIAL CONDITIONS" and
+                     (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper() == "SOLUTION"]
+        new = self.ccx_at_least("2.24")
+        res: List[str] = list(out[:heads[0]])
+        cards = self._solution_cards if len(self._solution_cards) == len(heads) else [None] * len(heads)
+        for h, nxt, card in zip(heads, heads[1:] + [len(out)], cards):
+            end = next((j for j in range(h + 1, nxt) if out[j][:1] == "*"), nxt)
+            rows = [[x.strip() for x in ln.split(",")] for ln in out[h + 1:end] if ln.strip()]
+            if count <= 6:
+                res.append(out[h])
+                res += [ln for f in rows for ln in reflow(f, MAX_ENTRIES_PER_LINE)]
+                res += out[end:nxt]
+                continue
+            res += [] if not new else [out[h]]
+            lost = False
+            for f in rows:
+                v = (f[2:] + ["0."] * count)[:count]
+                first = [", ".join(f[:2] + v[:6])]
+                rest = [", ".join(v[i:i + 8]) for i in range(6, count, 8)]
+                if new:
+                    res += first + rest
+                    continue
+                try:
+                    keep = any(pf(x) != 0.0 for x in v[6:] if x)
+                except ValueError:
+                    keep = True
+                lost = lost or keep
+                res += [out[h]] + first + (rest if keep else [])
+            res += out[end:nxt]
+            if lost:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 of the {count} "
+                                 f"state variables of a point (it skips the further lines with a "
+                                 f"warning), so state variables 7-{count} start at 0 there; ccx 2.24 "
+                                 f"reads them all (--ccx-version 2.24).", once=True, at=card)
+                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
+                              "(ccx 2.23)")
+        return res
+
+    def _friction_slopes(self, out: List[str]) -> List[str]:
+        """The converted deck with the stick slope of every *FRICTION line that has none
+        (handle_friction writes mu only) written as ccx 2.23 filled it in: half the first
+        constant of material 1 (frictions.f: elcon(1,1,1) / 2, with a warning; ccx_first_material
+        — the first *MATERIAL in the deck, which can be one the converter writes, as the knot
+        beams' ABQ2CCX_KNOT).  ccx 2.24 fills it in only once the contact type is known, and
+        reads *FRICTION before any *CONTACT PAIR, so without the slope the interaction is
+        frictionless there without a message (probed: a block pushed sideways under pressure,
+        a tangential reaction mu N on 2.23 and 0 on 2.24; with the slope written both mu N).
+        Where that first constant is not positive, ccx 2.23's slope was 0 and the interaction
+        frictionless in both: warned, the card left as it is."""
+        at = [i for i, ln in enumerate(out) if ln[:1] == "*" and
+              ln[1:].split(",")[0].strip().upper() == "FRICTION"]
+        rows = [i + 1 for i in at if i + 1 < len(out) and out[i + 1][:1] not in ("*", "")]
+        rows = [i for i in rows if len(out[i].split(",")) < 2 or not out[i].split(",")[1].strip()]
+        if not rows:
+            return out
+        mat, e = ccx_first_material(out)
+        if not (e > 0 and math.isfinite(e)):
+            why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
+                   if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
+                   "first material (") + f"{mat or 'none'}, which is {e:g} here)"
+            self.report.warn(f"*FRICTION without a stick slope: {why}, so the interaction is "
+                             f"frictionless in ccx. Give a stick slope (the second field of the ccx "
+                             f"*FRICTION line).", once=True)
+            self._reduces("*FRICTION (no stick slope: frictionless in ccx)")
+            return out
+        x = e / 2.0
+        slope = repr(x) if len(repr(x)) <= 20 else short_real(x, 13)
+        for i in rows:
+            out[i] = f"{out[i].split(',')[0].strip()}, {slope}"
+        self.report.note(f"*FRICTION: stick slope {slope} written, the value ccx 2.23 took when none "
+                         f"is given (half the first constant of the deck's first material, {mat}); "
+                         f"ccx 2.24 takes none and would lose the friction.", once=True)
+        return out
+
     def _short_fields(self, out: List[str]) -> List[str]:
         """The converted deck with every real number longer than 20 characters (blanks
         removed, as ccx reads a field) rewritten to 12 significant digits (short_real): ccx
@@ -48243,6 +48676,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self.opt = options
         self._approx = bool(getattr(options, "approximate", False))
         self._abaqus_umat = bool(getattr(options, "abaqus_umat", False))
+        # the ccx version the deck is for (ccx_at_least)
+        self.ccx_target = getattr(options, "ccx_version", None) or CCX_TARGET_DEFAULT
+        if self.ccx_target not in CCX_VERSIONS:
+            raise ValueError(f"ccx version {self.ccx_target!r}: abq2ccx converts for "
+                             f"{', '.join(CCX_VERSIONS)}")
+        report.ccx_target = self.ccx_target
         self._umat_explicit = False      # an Abaqus/Explicit deck: user materials are VUMATs
         self.geom = Geometry()
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
@@ -48281,6 +48720,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._has_sensitivity = False
         self._initial_stresses = False
         self._freq_contact = False                  # contact (plain *FREQUENCY / *BUCKLE drop it)
+        self._solution_cards: List[Block] = []      # the *INITIAL CONDITIONS, TYPE=SOLUTION written
         self._overclosed = False                    # one of them starts overclosed
         self._tdep_material = False                 # moduli or density tabulated over temperature
         self._expansion = False
@@ -49494,6 +49934,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
         out = self._short_fields(deck.render())     # last: every card is written
+        out = self._friction_slopes(out)            # after it: the numbers as ccx reads them
+        out = self._solution_layout(out)            # (the deck's state variable count, as written)
+        out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
         if self.reduced_physics:
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
@@ -50551,6 +50994,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         if re.fullmatch(r"[-+]?\d+", token):
             return [int(token)]
         return self.geom.elset(token)
+
+    def ccx_at_least(self, version: str) -> bool:
+        """Whether the ccx the deck is for (ccx_target: --ccx-version, Options.ccx_version, or
+        with --run the binary's) is ``version`` or later: where ccx versions read a card
+        differently."""
+        return _version_key(self.ccx_target) >= _version_key(version)
 
     def _reduces(self, what: str) -> None:
         """Record that the ccx model drops or replaces ``what`` — part of the physics the
@@ -51968,10 +52417,11 @@ class Options:
     """Conversion options (the CLI argparse namespace also satisfies this contract)."""
 
     def __init__(self, solid_dof: bool = False, approximate: bool = False,
-                 abaqus_umat: bool = False) -> None:
+                 abaqus_umat: bool = False, ccx_version: Optional[str] = None) -> None:
         self.solid_dof = solid_dof
         self.approximate = approximate
         self.abaqus_umat = abaqus_umat
+        self.ccx_version = ccx_version      # the ccx the deck is for (CCX_VERSIONS; None: the default)
 
 
 class Result:
@@ -51989,11 +52439,12 @@ class Result:
 
 
 def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
-                 abaqus_umat: bool = False) -> Result:
-    """One-call module API: convert an Abaqus deck file to CalculiX text."""
+                 abaqus_umat: bool = False, ccx_version: Optional[str] = None) -> Result:
+    """One-call module API: convert an Abaqus deck file to CalculiX text (for ccx
+    ``ccx_version``, one of CCX_VERSIONS; None: CCX_TARGET_DEFAULT)."""
     report = Report()
     blocks = read_blocks(path, report)
-    conv = Converter(report, Options(solid_dof, approximate, abaqus_umat))
+    conv = Converter(report, Options(solid_dof, approximate, abaqus_umat, ccx_version))
     try:
         body = conv.convert(blocks) if blocks else []
     except DeckError as exc:                # an error in the deck: no deck, ``ok`` False
@@ -52004,14 +52455,15 @@ def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
 
 
 def convert_text(text: str, solid_dof: bool = False, base_dir: str = ".",
-                 approximate: bool = False, abaqus_umat: bool = False) -> Result:
+                 approximate: bool = False, abaqus_umat: bool = False,
+                 ccx_version: Optional[str] = None) -> Result:
     """Convert Abaqus deck text; ``*INCLUDE`` paths resolve relative to ``base_dir``."""
     import tempfile
     fd, p = tempfile.mkstemp(suffix=".inp", dir=base_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        return convert_file(p, solid_dof, approximate, abaqus_umat)
+        return convert_file(p, solid_dof, approximate, abaqus_umat, ccx_version)
     finally:
         os.unlink(p)
 
@@ -52072,9 +52524,36 @@ def _ccx_env(exe: str) -> Dict[str, str]:
     return {"PATH": os.pathsep.join(dirs + [os.environ.get("PATH", "")])} if dirs else {}
 
 
+# upstream's executable names: ccx_2.24, ccx_2.24_MT (its multithreaded build), ccx_2.24.exe
+_CCX_EXE_RE = re.compile(r"ccx_(\d+)\.(\d+)(_MT)?(?:\.exe)?", re.IGNORECASE)
+
+
+def _path_ccx_candidates() -> List[str]:
+    """The CalculiX executables on PATH in the order find_ccx takes them: ``ccx``, then
+    upstream's versioned names (ccx_<version>, ccx_<version>_MT) newest first, then
+    ``CalculiX``; a name in two PATH folders, the first."""
+    found = [p for p in [shutil.which("ccx")] if p]
+    versioned = []
+    for folder in dedup(os.environ.get("PATH", "").split(os.pathsep)):
+        try:
+            names = sorted(os.listdir(folder or "."))
+        except OSError:
+            continue
+        for name in names:
+            m = _CCX_EXE_RE.fullmatch(name)
+            full = os.path.join(folder, name)
+            if m and os.path.isfile(full) and os.access(full, os.X_OK):
+                versioned.append(((-int(m.group(1)), -int(m.group(2)), bool(m.group(3))), full))
+    versioned.sort(key=lambda v: v[0])      # (stable: PATH order within a version)
+    found += [full for _key, full in versioned]
+    found += [p for p in [shutil.which("CalculiX")] if p]
+    return dedup(found)
+
+
 def find_ccx(override: Optional[str] = None) -> Tuple[Optional[str], Dict[str, str]]:
     """Locate a CalculiX executable: --ccx/$CCX override (a file, else a command on PATH),
-    PATH, then known install spots (FreeCAD, PrePoMax and bConverged on Windows; FreeCAD's
+    PATH (_path_ccx_candidates: ccx, ccx_2.24, ccx_2.23, ...), then known install spots
+    (FreeCAD, PrePoMax and bConverged on Windows; FreeCAD's
     macOS bundle, whose dylibs need the ../lib fallback path, Homebrew and MacPorts
     elsewhere).  On Windows a ccx of a conda environment, found or given, runs with the
     environment's folders on PATH, as `conda activate` sets them."""
@@ -52085,10 +52564,8 @@ def find_ccx(override: Optional[str] = None) -> Tuple[Optional[str], Dict[str, s
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return os.path.abspath(cand), _ccx_env(cand)   # --run starts it in the output folder
         return None, {}
-    for name in ("ccx", "ccx_2.23", "ccx_2.22", "ccx_2.21", "CalculiX"):
-        p = shutil.which(name)
-        if p:
-            return p, _ccx_env(p)
+    for p in _path_ccx_candidates()[:1]:
+        return p, _ccx_env(p)
     if os.name == "nt":
         return next(iter(_windows_ccx_candidates()), None), {}
     candidates = (glob.glob("/Applications/FreeCAD*.app/Contents/Resources/bin/ccx")
@@ -52253,7 +52730,9 @@ def classify_ccx_run(returncode, stdout: str, stderr: str, job: Optional[str] = 
     * ``"failed"``    - anything else, including a crash after "Job finished".
 
     The per-iteration "no convergence" message is normal in nonlinear solves and is not
-    a failure; a run that really gives up prints ``*ERROR``."""
+    a failure; a run that really gives up prints ``*ERROR`` or exits with another code than 0
+    (ccx 2.24 ends a diverging step of fixed increments with " Divergence due to exceedance of
+    CETOL" and exit code 201, no *ERROR)."""
     if returncode != 0:
         return "failed"
     if "*ERROR" in stdout or "*ERROR" in stderr:
@@ -53303,24 +53782,43 @@ def free_rotations(path: str, holds: Dict[int, tuple]) -> List[str]:
     return free
 
 
-CCX_VERSIONS = ("2.22", "2.23")      # the ccx versions the converter targets (validated on 2.23)
-CCX_INSTALL = "conda install -c conda-forge calculix=2.23"     # (Linux, macOS and Windows)
+# what a ccx built from CalculiX's git sources prints for its version (its tags 2.23 and 2.24
+# alike): no number, so the converter cannot tell which ccx it is
+CCX_DEVELOPMENT = "DEVELOPMENT"
+CCX_INSTALL = "conda install -c conda-forge calculix"     # (Linux, macOS and Windows)
 ISSUES_URL = "https://github.com/sandervdbroek/abq2ccx/issues"
 _ccx_versions: Dict[str, Optional[str]] = {}
 _ccx_warned: set = set()
+_CCX_VERSION_RE = re.compile(r"Version\s+(\d+\.\d+|" + CCX_DEVELOPMENT + r")")
 
 
 def ccx_version(exe: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """The version that ``exe -v`` prints (``"2.23"``), or None."""
+    """The version that ``exe -v`` prints (``"2.23"``; CCX_DEVELOPMENT for a build of the git
+    sources), or None."""
     if exe not in _ccx_versions:
         try:                    # 60 s and 1 MB at most: --ccx may name any program
             r = run_ccx_job([exe, "-v"], env=env, timeout=60, log_limit=1 << 20,
                             stop_at_limit=True)
-            m = re.search(r"Version\s+(\d+\.\d+)", r.stdout + r.stderr)
+            m = _CCX_VERSION_RE.search(r.stdout + r.stderr)
         except (OSError, subprocess.SubprocessError):
             m = None
         _ccx_versions[exe] = m.group(1) if m else None
     return _ccx_versions[exe]
+
+
+def _version_key(version: str) -> Tuple[int, ...]:
+    return tuple(int(x) for x in version.split("."))
+
+
+def ccx_target_for(version: Optional[str]) -> str:
+    """The target (CCX_VERSIONS) for a ccx that says it is ``version``: that version, the
+    nearest one for a version before or after them, CCX_TARGET_DEFAULT when it is unknown
+    (None, CCX_DEVELOPMENT)."""
+    if not version or not re.fullmatch(r"\d+\.\d+", version):
+        return CCX_TARGET_DEFAULT
+    if version in CCX_VERSIONS:
+        return version
+    return CCX_VERSIONS[0] if _version_key(version) < _version_key(CCX_VERSIONS[0]) else CCX_VERSIONS[-1]
 
 
 # The exit codes (NTSTATUS) of a Windows program that could not start or that crashed
@@ -53336,15 +53834,27 @@ def _exit_code_text(code: int) -> str:
     return f"exit code 0x{code & 0xFFFFFFFF:08X} ({what})" if what else f"exit code {code}"
 
 
-def _warn_ccx_version(exe: str, version: Optional[str]) -> None:
+def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = None) -> None:
+    """Say once per executable that ``exe`` is not a ccx version the converter targets, or
+    that its version is unknown; ``target``: the version the deck was converted for."""
     if version in CCX_VERSIONS or exe in _ccx_warned:
         return
     _ccx_warned.add(exe)
-    what = f"{exe} is ccx {version}" if version else f"could not tell which ccx version {exe} is"
-    sys.stderr.write(f"abq2ccx: warning: {what}; abq2ccx targets ccx {CCX_VERSIONS[0]}-"
-                     f"{CCX_VERSIONS[-1]} (validated on {CCX_VERSIONS[-1]}), and other versions may "
-                     f"stop on or solve some converted cards differently ({CCX_INSTALL} installs "
-                     f"ccx {CCX_VERSIONS[-1]}).\n")
+    known = f"abq2ccx targets ccx {CCX_VERSIONS[0]}-{CCX_VERSIONS[-1]}"
+    used = f"; the deck was converted for ccx {target}" if target else ""
+    if version == CCX_DEVELOPMENT or not version:
+        what = (f"{exe} says it is 'Version {CCX_DEVELOPMENT}' (a build of CalculiX's git sources)"
+                if version else f"could not tell which ccx version {exe} is")
+        sys.stderr.write(f"abq2ccx: warning: {what}, so abq2ccx cannot tell which ccx it is{used} "
+                         f"(--ccx-version names it: {', '.join(CCX_VERSIONS)}).\n")
+    elif _version_key(version) > _version_key(CCX_VERSIONS[-1]):
+        sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, newer than the versions {known} "
+                         f"is validated on{used}; ccx may stop on or solve some converted cards "
+                         f"differently.\n")
+    else:
+        sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}; {known}{used}, and older "
+                         f"versions may stop on or solve some converted cards differently "
+                         f"({CCX_INSTALL} installs a current ccx).\n")
 
 
 def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
@@ -53365,8 +53875,8 @@ def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
 def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = True,
             instances: Sequence[dict] = (), model: Optional[Tuple[int, int]] = None,
             expanded: Optional[Dict[int, int]] = None, timeout: Optional[float] = None,
-            holds: Optional[Dict[int, tuple]] = None) -> dict:
-    """Run CalculiX on a converted deck.  Returns ``{"code", "ccx", "ccx_version", "status",
+            holds: Optional[Dict[int, tuple]] = None, target: Optional[str] = None) -> dict:
+    """Run CalculiX on a converted deck (converted for ccx ``target``).  Returns ``{"code", "ccx", "ccx_version", "status",
     "log", "results"}``: ``code`` 0 if the analysis solves with finite results (or ccx accepts
     a mesh-only deck that has nothing to solve, or writes a matrix generation step's
     matrices), else 1; ``status`` as CcxRun.status (None
@@ -53374,7 +53884,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
     solved run's ccx_results_digest (``instances``, ``model``), which is also printed unless
     ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING lines end the report unless
-    ``quiet``.  Warns once per executable when its version is not one the converter targets.
+    ``quiet``.  Warns once per executable when its version is not one the converter targets,
+    and when it is not ``target``.
     ``holds`` (Converter.rotation_holds): the rotations its job's .12d must show mean-rotation
     MPCs for; those it lacks (free_rotations, ``"free_rotations"``) are reported, and make
     ``code`` 1."""
@@ -53392,8 +53903,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         return run
     if not exe:
         sys.stderr.write(f"abq2ccx: no CalculiX executable found (searched PATH and the usual "
-                         f"install folders); install ccx {CCX_VERSIONS[-1]} ({CCX_INSTALL}) or "
-                         f"pass --ccx PATH.\n")
+                         f"install folders); install ccx {' or '.join(CCX_VERSIONS)} ({CCX_INSTALL}) "
+                         f"or pass --ccx PATH.\n")
         return run
     env = dict(os.environ)
     env.update(extra_env)
@@ -53410,10 +53921,16 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
                          f"it.\n")
         log = None
     if not quiet:
+        others = [] if given else [p for p in _path_ccx_candidates() if p != exe]
         sys.stderr.write(f"abq2ccx: running {exe} {stem}" + (f" (ccx {version})" if version else "")
-                         + (f"; its output also goes to {log}" if log else "") + "\n")
+                         + (f"; its output also goes to {log}" if log else "")
+                         + (f" (also on PATH: {', '.join(others)}; --ccx picks one)" if others else "")
+                         + "\n")
     if version:
-        _warn_ccx_version(exe, version)
+        _warn_ccx_version(exe, version, target)
+        if target and version in CCX_VERSIONS and version != target:
+            sys.stderr.write(f"abq2ccx: warning: the deck was converted for ccx {target} (--ccx-version), "
+                             f"but {exe} is ccx {version}.\n")
     try:                                        # (it echoes UTF-8 deck lines)
         r = run_ccx_job([exe, stem], cwd, env, log, timeout, None if quiet else sys.stderr)
     except OSError as exc:
@@ -53426,9 +53943,9 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     run["log"] = log = r.log
     out = r.stdout + r.stderr
     if not version:                             # the banner of the run: "CalculiX Version 2.23"
-        m = re.search(r"CalculiX Version\s+(\d+\.\d+)", r.stdout)
+        m = re.search(r"CalculiX " + _CCX_VERSION_RE.pattern, r.stdout)
         run["ccx_version"] = version = m.group(1) if m else None
-        _warn_ccx_version(exe, version)
+        _warn_ccx_version(exe, version, target)
     job = os.path.join(cwd, stem)
     status = run["status"] = r.status(job)
     free = free_rotations(job + ".12d", holds) if holds and "Job finished" in r.stdout and \
@@ -53461,7 +53978,13 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     elif status == "failed":
         errs = [ln.strip() for ln in out.splitlines() if "*ERROR" in ln][:3]
         aborts = [s.strip() for s in CCX_ABORT_SIGNS if s in out]
+        # ccx 2.24 stops a diverging step of fixed increments (DIRECT) with exit code 201 and
+        # no *ERROR, its last line " Divergence due to exceedance of CETOL" (or DELTMX)
+        tail = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()][-3:]
+        div = next((ln for ln in reversed(tail) if ln.startswith("Divergence")), None)
         why = (" | ".join(errs) if errs else
+               f"'{div}' in a step of fixed increments (DIRECT), {_exit_code_text(r.returncode)}"
+               if div and r.returncode != 0 else
                _exit_code_text(r.returncode) if r.returncode != 0 else
                f"crash after 'Job finished' ({aborts[0]})" if aborts else
                "no 'Job finished'")
@@ -53674,7 +54197,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
-        "instances": report.instances,
+        "instances": report.instances, "ccx_target": report.ccx_target,
     }
     if error:
         doc["error"] = error
@@ -53750,9 +54273,23 @@ def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict
     return 4, doc
 
 
+def _target_options(args):
+    """``args`` for the Converter: with --run and no --ccx-version, the version of the ccx that
+    will run (ccx_target_for: a version it does not know, CCX_TARGET_DEFAULT)."""
+    if not args.run or args.check or getattr(args, "ccx_version", None):
+        return args
+    exe, extra = find_ccx(args.ccx)
+    if not exe:
+        return args                             # (run_ccx says so)
+    opts = argparse.Namespace(**vars(args))
+    opts.ccx_version = ccx_target_for(ccx_version(exe, {**os.environ, **extra}))
+    return opts
+
+
 def _convert_one(path: str, args) -> Tuple[int, dict]:
     """Convert (and with --run solve) one deck: its exit code and _deck_doc."""
     report = Report()
+    args = _target_options(args)
     try:
         blocks = read_blocks(path, report)
         if blocks:
@@ -53830,7 +54367,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
     strict = args.strict and (report.n_warnings > 0 or report.n_commented > 0)
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds) if args.run and wrote and not strict else None
+                  holds=conv.rotation_holds, target=conv.ccx_target) if args.run and wrote and not strict else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
     if run is not None:
         doc["run"] = {k: run.get(k) for k in ("ccx", "ccx_version", "status", "log")}
@@ -53972,6 +54509,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="opt-in: write *USER MATERIAL materials for ccx's Abaqus-UMAT interface "
                          "(ABAQUS<name>, ABAQUSNL<name> under NLGEOM), for a ccx rebuilt with the "
                          "deck's UMAT; a stock ccx runs its linear-elastic example instead")
+    ap.add_argument("--ccx-version", choices=CCX_VERSIONS, default=None,
+                    help=f"the ccx version to convert for (default {CCX_TARGET_DEFAULT}; with --run, "
+                         f"the version of the ccx that runs)")
     ap.add_argument("--max-ply-elements", type=int, default=PLY_SPLIT_LIMIT, metavar="N",
                     help="largest number of solids a composite continuum-shell model may be split "
                          "into, one per ply (default %(default)s; 0: no limit)")

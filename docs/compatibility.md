@@ -196,8 +196,22 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 
 ## Version notes
 
-* Written for CalculiX 2.22–2.23 and validated on **2.23** (conda-forge's `calculix` 2.23 build 2). There
-  is no 2.24 as of October 2026.
+* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.23; `--run` takes the binary's)
+  and validated on both: 2.23 is conda-forge's `calculix` 2.23 build 2, 2.24 a build of the
+  v2.24 sources (it says "Version DEVELOPMENT"; conda-forge's 2.24 build carries patches and was
+  not tried). Per target: the explicit stable-increment factors (2.24 raised C3D8R's from 0.625
+  to 0.938 and C3D8I's from 0.125 to 0.9, so S4R / B31R increments 1.5 times and S4 / B31 7.2
+  times larger), the hyperelastic D1 that ccx replaces (2.23 |D1| < 1e-10, 2.24 D1 < 1e-30), and
+  `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state variables (2.23 reads the first line
+  of a card only, so one card per integration point, values 7+ lost; 2.24 one card).
+* For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
+  constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
+  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24); a zero `*HYPERELASTIC` D2 / D3 is
+  written as 1e30 (2.24 stops on it; 2.23 put (0.1/mu0)^i there: a Yeoh cube at 20 % confined
+  compression S11 -68.87 against the closed form's -40.71, now on both); `*CLOAD`, `*TEMPERATURE`
+  and node-based `*INITIAL CONDITIONS` lines on nodes the deck lacks are left out (2.23 skipped
+  them, 2.24 stops); an `*EXPANSION` TYPE other than ISO / ORTHO / ANISO is commented out (2.24
+  stops, 2.23 read it as ISO).
 * ccx 2.23 segfaults where a card it rejects (step data outside a `*STEP`, a section naming
   an undefined material) is the deck's last card and has a data line (CalculiX PR #190), and
   builds without the fix of PR #200 crash on DOFs 4–6 of plane-element nodes; the converter
