@@ -1125,6 +1125,7 @@ MULTIWORD_PARAMS = (
     "FILLET RADIUS", "FIXED INTERVAL", "FREQUENCY DEPENDENCE", "FRICTION DAMPING", "HOST ELSET",
     "HYBRID FORMULATION", "IMPROVED DT METHOD", "INFLUENCE RADIUS", "INITIAL GAP OPENING",
     "KINEMATIC SPLIT", "LAST ITERATIONS", "LAST MODE", "LENGTH RATIO", "LOAD CASE", "MAX DEGRADATION",
+    "MECHANICAL CONSTRAINT",
     "MEMBRANE THICKNESS", "MODE LIST", "NEO HOOKE", "NEW SET", "NO ROTATION", "NO SEPARATION",
     "NO THICKNESS", "NODAL THICKNESS", "NUMBER INTERVAL", "OLD SET", "OUTPUT ALL",
     "PARTIAL EMBED", "PARTICLE THICKNESS", "PIN NSET", "POSITION TOLERANCE", "PROJECT ORIENTATION",
@@ -9797,8 +9798,6 @@ class _Mesh:
                 pass                                # (below: _tied_nset_slave)
             else:
                 self.report.note(f"*TIE parameter {k} dropped (unsupported by ccx).", once=True)
-        self.report.note("*TIE: in ccx the MASTER (independent, 2nd) surface must be element-based; "
-                         "a node-based master will be rejected — verify surface roles.", once=True)
         lines = [ln for ln in b.data if ln.strip()]
         if len(lines) > 1:
             self.report.note("*TIE with several slave / master lines -> one *TIE per line: ccx reads "
@@ -9836,55 +9835,30 @@ class _Mesh:
                 line = ", ".join(f)
                 card = Block(b.keyword, OrderedDict(b.params), b.data)
                 card.params["POSITION TOLERANCE"] = short_real(tied[2], 6)
-            name, cards = self._membrane_node_surface(
-                f[0], "*TIE slave", exclude=set(self._surface_member_nodes(master))) \
-                if plain else (None, [])
-            membrane = name is not None
-            shell = self._shell_tie_slave(f[0], master, card, False) if plain and not membrane else None
-            reach = None
-            if shell is not None and shell[0] is None:
-                reach, shell = shell[2], None   # (the deck's surfaces, with a tolerance ccx reaches)
-            if shell is not None:                   # (a solid master: counted above)
-                name, cards = shell[0], shell[1]
-            elif plain and not membrane:
-                name, cards = self._shared_tie_slave(f[0], master, tol=self._membrane_tie_tolerance(
-                    b.param("POSITION TOLERANCE"), f[0], master, b, False))
+            label = f"*TIE {params.get('NAME') or ''}".rstrip()
+            name, cards, tol = self._tie_slave_form(f[0], master, card, False, label, tied is not None) \
+                if plain else (None, [], None)
             if name == "?":
-                out += self._comment_out(
-                    f"*TIE {params.get('NAME') or ''}: slave surface {f[0]} shares nodes with the "
-                    f"faces of master surface {master}. Abaqus does not tie those nodes; ccx 2.23 "
-                    f"ties each one to the face it lies on and loops without end ('zero coefficient "
-                    f"on the dependent side of an equation'; probed). The converter has no node "
-                    f"form for this element family, so the line is left out: leave the shared "
-                    f"nodes out of the slave surface.", [emit_keyword("TIE", params), line],
-                    "*TIE whose slave surface shares nodes with its master (left out)")
+                out += self._comment_out(self._tie_shared_text(label, f[0], master),
+                                         [emit_keyword("TIE", params), line],
+                                         "*TIE whose slave surface shares nodes with its master (left out)")
                 continue
             if name == "":
-                out.append(f"** abq2ccx: *TIE {params.get('NAME') or ''}: every slave node of {f[0]} is a "
-                           f"node of {master}, which joins them already")
+                out.append(f"** abq2ccx: {label}: every slave node of {f[0]} is a node of {master}, "
+                           f"which joins them already")
                 continue
-            if plain and not membrane and shell is None and name is None and tied is None:
-                try:
-                    given = pf(b.param("POSITION TOLERANCE") or "")
-                except ValueError:
-                    given = None
-                name, cards = self._trimmed_tie_slave(f[0], master, reach if reach is not None else given,
-                                                      f"*TIE {params.get('NAME') or ''}".rstrip())
-            if name and shell is not None:
-                params["POSITION TOLERANCE"] = short_real(shell[2], 6)
+            if name:
                 line = ", ".join([name] + f[1:])
-            elif name and not membrane:
-                line = ", ".join([name] + f[1:])
-            elif name:
-                tol = self._membrane_tie_tolerance(b.param("POSITION TOLERANCE"), f[0], master, b, False)
-                params["POSITION TOLERANCE"] = short_real(tol, 6)
-                line = ", ".join([name] + f[1:])
-                self._plane_tie_checks(f[0], name, master, b, False, tol)
             elif tied is not None:                  # (the line names the set's node surface)
                 cards = tied[1]
-                params["POSITION TOLERANCE"] = short_real(tied[2], 6)
-            if reach is not None:
-                params["POSITION TOLERANCE"] = short_real(reach, 6)
+            if tol is None and tied is not None:
+                tol = tied[2]
+            if tol is not None:
+                params["POSITION TOLERANCE"] = short_real(tol, 6)
+            if plain and self._is_node_surface(master):
+                self.report.note(f"{label}: master surface {master} is node-based; ccx accepts only an "
+                                 f"element-based master (the second surface of the line) and stops "
+                                 f"('master surface does not exist').", once=True)
             out += cards + [emit_keyword("TIE", params), line]
         if b.has("NO ROTATION") and rotation_free < len(lines):
             self.report.warn("*TIE, NO ROTATION dropped: ccx ties the surfaces' expanded faces, "
@@ -10082,6 +10056,102 @@ class _Mesh:
         return any(ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS or
                    (ccx_type(self.geom.elements[e][0]) in BEAM_TYPES and
                     not self.geom.elements[e][0].upper().startswith(("T2D", "T3D"))) for e in es)
+
+    def _tie_slave_form(self, slave: str, master: str, b: Block, pair: bool, label: str,
+                        tied: bool = False) -> Tuple[Optional[str], List[str], Optional[float]]:
+        """The slave surface ccx gets for line ``slave, master`` of tie ``b`` (a *TIE; with
+        ``pair`` a TIED *CONTACT PAIR, which the converter writes as a *TIE; ``label`` names it)
+        and the POSITION TOLERANCE to write: (name, its *SURFACE cards, tolerance).  Name None:
+        the line's own slave; "": no slave node left to tie; "?": a slave sharing nodes with its
+        master on an element family the converter has no node form for (the caller comments the
+        line out, _tie_shared_text).  Tolerance None: the card's own, if any.  In turn: a slave
+        on membranes, plane or axisymmetric elements -> its nodes (_membrane_node_surface); on
+        conventional shells (_shell_tie_slave); sharing nodes with the master
+        (_shared_tie_slave); reaching far beyond it (_trimmed_tie_slave; not for ``tied``, a
+        TIED NSET's node surface).  A *TIE without POSITION TOLERANCE gets Abaqus' default
+        (_membrane_tie_tolerance): ccx's own, 2.5 % of a master triangle's centroid-to-edge
+        distance, is 10 to 20 times smaller (probed: two blocks 0.01 apart, every slave node
+        untied, displacements 1e12).  A TIED contact pair's tolerance is its ADJUST, else
+        ccx's default: Abaqus ties only the slave nodes in contact at the start ("Defining tied
+        contact")."""
+        given = b.param("ADJUST" if pair else "POSITION TOLERANCE")
+        what = "*CONTACT PAIR, TIED" if pair else "*TIE"
+        name, cards = self._membrane_node_surface(slave, f"{what} slave",
+                                                  exclude=set(self._surface_member_nodes(master)))
+        if name is not None:
+            if not name:
+                return "", [], None
+            tol = self._membrane_tie_tolerance(given, slave, master, b, pair)
+            self._plane_tie_checks(slave, name, master, b, pair, tol)
+            return name, cards, tol
+        shell = self._shell_tie_slave(slave, master, b, pair)
+        if shell is not None and shell[0] is not None:
+            return shell[0], shell[1], shell[2]
+        reach = shell[2] if shell is not None else None   # (the deck's surfaces, a tolerance ccx reaches)
+        tol = self._membrane_tie_tolerance(given, slave, master, b, pair,
+                                           node_based=self._is_node_surface(slave))
+        if reach is None and not pair and not tied and not (given or "").strip() and tol > 0.0 and \
+                master.upper() in self.surfaces and not self._is_node_surface(master):
+            reach = tol                             # (Abaqus' default, written out)
+        name, cards = self._shared_tie_slave(slave, master, what, tol)
+        if name is None and not tied:
+            try:
+                g: Optional[float] = pf(given or "")
+            except ValueError:
+                g = None
+            name, cards = self._trimmed_tie_slave(slave, master, reach if reach is not None else g,
+                                                  label)
+        if name != "?" and name != "" and not tied:
+            try:
+                within = reach if reach is not None else pf(given or "")
+            except ValueError:
+                within = 0.0
+            if within > 0.0:
+                self._note_untied(slave, master, within, label)
+        return name, cards, reach
+
+    def _note_untied(self, slave: str, master: str, tol: float, label: str) -> None:
+        """Note how many slave nodes of a tie lie farther than its position tolerance ``tol``
+        from master surface ``master`` (its nearest facet), where both are on solids (the slave
+        possibly node-based): neither Abaqus nor ccx ties them ("Slave nodes that do not satisfy
+        the position tolerance are not tied", *TIE)."""
+        sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
+        if not sd or not md or md[0].startswith("NODE"):
+            return
+        types: Dict[str, str] = {}
+        facets: List[Tuple[int, List[int], int]] = []
+        for token, face in md[1]:
+            for e in self._resolve_elements(token):
+                info = self.geom.elements.get(e)
+                if info is None or not ccx_type(info[0]).startswith("C3D"):
+                    return
+                fn, corners = self._facet(e, face, types)
+                if corners not in (3, 4):
+                    return
+                facets.append((e, fn, corners))
+        if not facets:
+            return
+        if not sd[0].startswith("NODE") and not all(
+                ccx_type(self.geom.elements[e][0]).startswith("C3D") for e in self._surface_elements(slave)):
+            return
+        own = set(self._surface_member_nodes(master))
+        nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in self.geom.nodes and n not in own]
+        gaps = self._surface_gaps(nodes, facets, tol)
+        far = sum(1 for n in nodes if gaps[n][0] > tol * (1.0 + 1e-9))
+        if far:
+            self.report.note(f"{label}: {far} of the {len(nodes)} nodes of slave surface {slave} lie "
+                             f"farther than the position tolerance {short_real(tol, 6)} from master "
+                             f"surface {master}; neither Abaqus (a warning in its .dat file) nor ccx "
+                             f"ties them.")
+
+    @staticmethod
+    def _tie_shared_text(label: str, slave: str, master: str) -> str:
+        """Why a tie line whose slave shares nodes with its master is left out (_tie_slave_form)."""
+        return (f"{label}: slave surface {slave} shares nodes with the faces of master surface "
+                f"{master}. Abaqus does not tie those nodes; ccx 2.23 ties each one to the face it "
+                f"lies on and loops without end ('zero coefficient on the dependent side of an "
+                f"equation'; probed). The converter has no node form for this element family, so "
+                f"the line is left out: leave the shared nodes out of the slave surface.")
 
     def _trimmed_tie_slave(self, slave: str, master: str, tol: Optional[float], tie: str
                            ) -> Tuple[Optional[str], List[str]]:
@@ -12188,7 +12258,21 @@ class _Mesh:
         if empty:
             return ["** abq2ccx: *CONTACT PAIR " + (b.param("INTERACTION") or "") + ": its slave "
                     "nodes are members of the rigid body of its master surface"] + comments
-        return self._contact_pair_lines(nb, id(b) in self._n2s_pairs) + comments
+        n2s = id(b) in self._n2s_pairs or id(b) in self._node_slave_pairs
+        if id(b) not in self._pair_changes:
+            return self._contact_pair_lines(nb, n2s, self._pair_roles.get(id(b))) + comments
+        used, changes = self._pair_changes[id(b)]      # (_plan_contact_pairs)
+        rest = [ln for ln in nb.data if ln.strip() and record_key(ln.split(",")) not in used]
+        if b.uparam("OP") == "DELETE":
+            if rest:
+                changes = changes + self._comment_out(
+                    "*CONTACT PAIR, OP=DELETE: no pair of an earlier step is active on these surfaces, "
+                    "so there is nothing to remove; left out.", rest, False)
+            return changes + comments
+        if not rest:
+            return changes + comments
+        return self._contact_pair_lines(Block(nb.keyword, nb.params, rest), n2s,
+                                        self._pair_roles.get(id(b))) + changes + comments
 
     # ccx's 'S, S' surface-to-surface self-contact against symmetric pairs (Abaqus' self-contact),
     # measured on 2.23: a C-shaped strip whose arm tip closes a gap 0.2 by 0.05 / 0.2 / 0.4,
@@ -13234,9 +13318,11 @@ class _Mesh:
                                      list(b.data), False, warn=False)
         return self.passthrough(b)
 
-    def _contact_pair_lines(self, b: Block, n2s: bool = False) -> List[str]:
+    def _contact_pair_lines(self, b: Block, n2s: bool = False,
+                            roles: Optional[Dict[Tuple[str, ...], str]] = None) -> List[str]:
         """``*CONTACT PAIR`` card ``b`` as ccx lines (``n2s``: as NODE TO SURFACE,
-        _plan_table_pairs)."""
+        _plan_table_pairs, _plan_contact_pairs; ``roles``: an Abaqus/Explicit card's lines as
+        slave, master, _plan_contact_pairs)."""
         if b.has("TIED"):
             out: List[str] = []
             adj = (b.param("ADJUST") or "").strip()
@@ -13252,43 +13338,20 @@ class _Mesh:
                     params["POSITION TOLERANCE"] = adj
                 except ValueError:
                     pass
-                slave, cards = self._membrane_node_surface(f[0].strip(), "*CONTACT PAIR, TIED slave",
-                                                           exclude=set(self._surface_member_nodes(f[1].strip())))
-                shell = None if slave is not None else self._shell_tie_slave(f[0].strip(), f[1].strip(), b, True)
-                if shell is not None:
-                    slave, cards = shell[0], shell[1]
-                    params["POSITION TOLERANCE"] = short_real(shell[2], 6)
-                    shell = shell if slave is not None else None
-                if slave == "":
-                    out.append(f"** abq2ccx: *CONTACT PAIR, TIED: every slave node of {f[0].strip()} is a "
-                               f"node of {f[1].strip()}, which joins them already")
+                label = "*CONTACT PAIR, TIED"
+                slave, cards, tol = self._tie_slave_form(f[0].strip(), f[1].strip(), b, True, label)
+                if slave == "?":
+                    out += self._comment_out(self._tie_shared_text(label, f[0].strip(), f[1].strip()),
+                                             [emit_keyword("TIE", params), f"{f[0]}, {f[1]}"],
+                                             f"{label} whose slave surface shares nodes with its master "
+                                             f"(left out)")
                     continue
-                if slave and shell is None:
-                    tol = self._membrane_tie_tolerance(adj, f[0].strip(), f[1].strip(), b, True)
+                if slave == "":
+                    out.append(f"** abq2ccx: {label}: every slave node of {f[0].strip()} is a node of "
+                               f"{f[1].strip()}, which joins them already")
+                    continue
+                if tol is not None:
                     params["POSITION TOLERANCE"] = short_real(tol, 6)
-                    self._plane_tie_checks(f[0].strip(), slave, f[1].strip(), b, True, tol)
-                if slave is None:                   # (a slave sharing master nodes: as a *TIE's)
-                    slave, cards = self._shared_tie_slave(f[0].strip(), f[1].strip(), "*CONTACT PAIR, TIED",
-                                                          self._membrane_tie_tolerance(adj, f[0].strip(),
-                                                                                       f[1].strip(), b, True))
-                    if slave == "?":
-                        out += self._comment_out(
-                            f"*CONTACT PAIR, TIED: slave surface {f[0].strip()} shares nodes with the faces "
-                            f"of master surface {f[1].strip()}. Abaqus does not tie those nodes; ccx 2.23 ties "
-                            f"each one to the face it lies on and loops without end ('zero coefficient on "
-                            f"the dependent side of an equation'; probed). The converter has no node form "
-                            f"for this element family, so the line is left out: leave the shared nodes out "
-                            f"of the slave surface.", [emit_keyword("TIE", params), f"{f[0]}, {f[1]}"],
-                            "*CONTACT PAIR, TIED whose slave surface shares nodes with its master (left out)")
-                        continue
-                    if slave == "":
-                        out.append(f"** abq2ccx: *CONTACT PAIR, TIED: every slave node of {f[0].strip()} is "
-                                   f"a node of {f[1].strip()}, which joins them already")
-                        continue
-                if slave is None:                   # (the deck's surfaces: as a *TIE's)
-                    tol = params.get("POSITION TOLERANCE")
-                    slave, cards = self._trimmed_tie_slave(f[0].strip(), f[1].strip(),
-                                                           pf(tol) if tol else None, "*CONTACT PAIR, TIED")
                 out += cards + [emit_keyword("TIE", params), f"{slave or f[0]}, {f[1]}"]
             if out:
                 self.report.note("*CONTACT PAIR, TIED -> *TIE (same slave/master surfaces; ccx "
@@ -13300,7 +13363,7 @@ class _Mesh:
         for k, v in b.params.items():
             if k in ccx_ok:
                 keep[k] = v
-            else:
+            elif not (k == "WEIGHT" and roles is not None):     # (it set the roles)
                 self.report.note(f"*CONTACT PAIR parameter {k} dropped (Abaqus-only; not read by "
                                  f"ccx).", once=True)
         if "TYPE" not in keep:
@@ -13319,7 +13382,37 @@ class _Mesh:
             self.report.note("*CONTACT PAIR SMALL SLIDING dropped for SURFACE TO SURFACE contact "
                              "(ccx supports it only for node-to-surface and would ignore it).",
                              once=True)
-        return [emit_keyword("CONTACT PAIR", keep)] + list(b.data)
+        return [emit_keyword("CONTACT PAIR", keep)] + [
+            roles.get(record_key(ln.split(",")), ln) if roles else ln for ln in b.data]
+
+    def _warn_mixed_contact_types(self, blocks: List[Block]) -> None:
+        """Warn where the *CONTACT PAIR cards ccx gets are of more than one TYPE: ccx takes the
+        last card's for every pair (contactpairs.f: one flag for the run), so the others run in
+        a formulation the deck did not ask for, and laws keyed to a formulation are misread."""
+        kinds: List[Tuple[str, bool]] = []
+        last_card: Optional[Block] = None
+        for b in blocks:
+            if b.keyword != "CONTACT PAIR" or b.has("TIED") or not any(x.strip() for x in b.data) or \
+                    (self._explicit_deck and b.uparam("OP") == "DELETE"):
+                continue
+            t = b.uparam("TYPE").replace(" ", "")
+            t = "SURFACE TO SURFACE" if self._ccx_f2f(b) else \
+                "NODE TO SURFACE" if t in ("", "NODETOSURFACE", "SURFACETOSURFACE") else b.uparam("TYPE")
+            nodes = any(self._is_node_surface(r[0]) for r in (trimmed_fields(x) for x in merged_data_records(b))
+                        if len(r) > 1)
+            kinds.append((t, nodes))
+            last_card = b
+        if len({t for t, _ in kinds}) < 2:
+            return
+        last = kinds[-1][0]
+        stop = last != "NODE TO SURFACE" and any(n for _, n in kinds)
+        with self.report.about(last_card):
+            self.report.warn(f"*CONTACT PAIR: the deck has {' and '.join(sorted({t for t, _ in kinds}))} "
+                             f"pairs; ccx takes the type of the last card, {last}, for every pair"
+                             + (", and stops on the node-based slave surfaces ('element slave surface "
+                                "does not exist')." if stop else ".") +
+                             " Give every pair the same TYPE.", once=True)
+        self._reduces("*CONTACT PAIR of mixed types (ccx uses one for all pairs)")
 
     def handle_surface(self, b: Block) -> List[str]:
         if b.uparam("TYPE").startswith("ANALYTICAL"):
@@ -13668,9 +13761,206 @@ class _Mesh:
 
     def _ccx_f2f(self, b: Block) -> bool:
         """Whether ccx gets *CONTACT PAIR card ``b`` as face-to-face contact: TYPE=SURFACE TO
-        SURFACE, unless _plan_table_pairs writes it node-to-surface."""
-        return id(b) not in self._n2s_pairs and \
+        SURFACE, unless _plan_table_pairs or _plan_contact_pairs (a node-based slave) writes it
+        node-to-surface."""
+        return id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
             b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE"
+
+    def _is_node_surface(self, name: str) -> bool:
+        return (self.surfaces.get(name.strip().upper()) or ("",))[0].startswith("NODE")
+
+    def _plan_contact_pairs(self, blocks: List[Block]) -> None:
+        """The *CONTACT PAIR cards that are no ties, as ccx gets them:
+        * TYPE=SURFACE TO SURFACE on lines whose slave is node-based: Abaqus ignores the setting
+          for such a pair ("ignored for contact pairs that include a node-based surface"; a
+          node-based surface "always uses node-to-surface contact"), ccx stops ('element slave
+          surface ... does not exist'): written NODE TO SURFACE (``_node_slave_pairs``).
+        * In an Abaqus/Explicit deck (_pair_roles, _pair_changes): the data line names a first
+          and a second surface whose roles the surfaces and WEIGHT set ('Contact formulations
+          for contact pairs in Abaqus/Explicit'), ccx reads slave, master: a node-based surface
+          is the slave, a rigid one (any rigid surface with kinematic contact, an analytical one
+          with penalty contact) the master, else WEIGHT=1 makes the first surface the master and
+          WEIGHT=0 the second, else with kinematic contact a continuum surface is the master of
+          a shell or membrane one; else Abaqus weights the pair both ways (balanced), which ccx
+          has not: the master is the surface _explicit_pair_rank ranks higher (warned, reduced
+          physics).  Probed: a rigid plate named first and pushed onto a block passed through it
+          (u3 0), named second it pressed it (-0.098).  OP=DELETE removes a pair from its step
+          on: ccx's *MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE does (probed in explicit dynamics:
+          the block springs back), where the card as given would add the pair again; a pair
+          added again after it: *MODEL CHANGE, ADD (probed).  ccx reads every *CONTACT PAIR
+          before the first step, so a pair a later step defines is active from step 1
+          (warned)."""
+        self._pair_roles, self._pair_changes, self._node_slave_pairs = {}, {}, set()
+        cards = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")]
+        for b in cards:
+            if b.uparam("TYPE").replace(" ", "") != "SURFACETOSURFACE":
+                continue
+            slaves = [r[0] for r in (trimmed_fields(x) for x in merged_data_records(b)) if len(r) > 1]
+            hits = [s for s in slaves if self._is_node_surface(s)]
+            with self.report.about(b):
+                if hits and len(hits) == len(slaves):
+                    self._node_slave_pairs.add(id(b))
+                    self.report.note(f"*CONTACT PAIR, TYPE=SURFACE TO SURFACE with node-based slave "
+                                     f"surface {hits[0]} -> NODE TO SURFACE: Abaqus uses node-to-surface "
+                                     f"contact for a node-based surface, ccx stops on it ('element slave "
+                                     f"surface does not exist').", once=True)
+                elif hits:
+                    self.report.warn(f"*CONTACT PAIR, TYPE=SURFACE TO SURFACE: slave surface {hits[0]} is "
+                                     f"node-based and ccx stops on it ('element slave surface does not "
+                                     f"exist'); give such pairs a *CONTACT PAIR card with TYPE=NODE TO "
+                                     f"SURFACE.", once=True)
+        if not cards or not self._explicit_deck:
+            return
+        step, facts = 0, None
+        active: Dict[frozenset, List] = {}          # pair -> [slave, master, active]
+        swapped: Dict[str, List[str]] = OrderedDict()
+        balanced: List[str] = []
+        where: Dict[str, Block] = {}                # (the first card of each message)
+        for b in blocks:
+            if b.keyword == "STEP":
+                step += 1
+            if b.keyword != "CONTACT PAIR" or b.has("TIED") or id(b) in self._gc_pairs:
+                continue                            # (general contact's pairs: their own roles)
+            delete = b.uparam("OP") == "DELETE"
+            roles: Dict[Tuple[str, ...], str] = {}
+            used: set = set()
+            changes: List[str] = []
+            with self.report.about(b):
+                for rec in merged_data_records(b):
+                    f = trimmed_fields(rec)
+                    if len(f) < 2 or f[0].upper() == f[1].upper() or \
+                            f[0].upper() in self._analytic_skipped or f[1].upper() in self._analytic_skipped:
+                        continue                    # (self-contact: _plan_self_contact; _pair_lines)
+                    pair = frozenset((f[0].upper(), f[1].upper()))
+                    known = active.get(pair)
+                    if delete or (known is not None and not known[2]):
+                        if known is None or known[2] == (not delete):
+                            continue                # (a delete of no active pair: commented out)
+                        known[2] = not delete
+                        used.add(record_key(rec))
+                        changes += [f"*MODEL CHANGE, TYPE=CONTACT PAIR, {'REMOVE' if delete else 'ADD'}",
+                                    f"{known[0]}, {known[1]}"]
+                        continue
+                    if known is not None:
+                        roles[record_key(rec)] = f"{known[0]}, {known[1]}"
+                        continue
+                    if facts is None:
+                        facts = self._explicit_pair_facts(blocks)
+                    slave, master, why = self._explicit_pair_roles(b, f[0], f[1], facts)
+                    active[pair] = [slave, master, True]
+                    roles[record_key(rec)] = f"{slave}, {master}"
+                    if why == "balanced":
+                        balanced.append(f"{slave}, {master}")
+                        where.setdefault(why, b)
+                    elif slave != f[0]:
+                        swapped.setdefault(why, []).append(f"{f[0]}, {f[1]}")
+                        where.setdefault(why, b)
+                    if step > 1:
+                        self.report.warn(f"*CONTACT PAIR {f[0]}, {f[1]} is first defined in step {step}: "
+                                         f"ccx reads every *CONTACT PAIR before the first step, so the "
+                                         f"pair is active from step 1.")
+                        self._reduces("*CONTACT PAIR defined in a later Abaqus/Explicit step")
+            self._pair_roles[id(b)] = roles
+            if used or delete:
+                self._pair_changes[id(b)] = (used, changes)
+        for why, lines in swapped.items():
+            with self.report.about(where[why]):
+                self.report.note(f"Abaqus/Explicit *CONTACT PAIR: {why}, so ccx (which reads slave, "
+                                 f"master) gets {len(lines)} line(s) the other way round ({lines[0]}"
+                                 f"{', ...' if len(lines) > 1 else ''}).", once=True)
+        if balanced:
+            with self.report.about(where["balanced"]):
+                self.report.warn(f"Abaqus/Explicit *CONTACT PAIR: {len(balanced)} pair(s) that Abaqus "
+                                 f"weights both ways (balanced master-slave) are one-way in ccx: slave, "
+                                 f"master = {balanced[0]}{', ...' if len(balanced) > 1 else ''} (the "
+                                 f"master is the rigid, driven, non-yielding or coarser surface, else "
+                                 f"the first named).", once=True)
+            self._reduces("*CONTACT PAIR balanced master-slave contact (Abaqus/Explicit)")
+
+    def _explicit_pair_facts(self, blocks: List[Block]) -> dict:
+        """What _explicit_pair_rank reads: the elements of rigid bodies and of yielding
+        materials (_GC_YIELDING), the connected meshes (node -> its mesh's root) and those the
+        deck drives (_gc_driven_nodes)."""
+        rigid_el: set = set()
+        for b in blocks:
+            if b.keyword == "RIGID BODY" and (b.param("ELSET") or "").strip():
+                rigid_el.update(self.geom.elset(b.param("ELSET").strip()))
+        yielding = {g[0].uparam("NAME") for g in self._material_groups(blocks)
+                    if any(c.keyword in self._GC_YIELDING for c in g[1:])}
+        soft = {e for b in blocks if b.keyword.endswith("SECTION") and b.uparam("MATERIAL") in yielding
+                for e in self.geom.elset((b.param("ELSET") or "").strip())}
+        parent: Dict[int, int] = {}
+
+        def find(x: int) -> int:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for _e, (_t, conn) in self.geom.elements.items():
+            for n in conn[1:]:
+                parent[find(n)] = find(conn[0])
+        driven = {find(n) for n in self._gc_driven_nodes(blocks)}
+        return {"rigid": rigid_el, "soft": soft, "find": find, "driven": driven}
+
+    def _explicit_pair_roles(self, b: Block, first: str, second: str, facts: dict
+                             ) -> Tuple[str, str, str]:
+        """(slave, master, why) of Abaqus/Explicit contact-pair line ``first, second`` of card
+        ``b`` (_plan_contact_pairs); why "balanced" where Abaqus weights the pair both ways."""
+        penalty = b.uparam("MECHANICAL CONSTRAINT") == "PENALTY"
+
+        def kind(s: str) -> Tuple[bool, bool, bool, bool]:
+            u = s.strip().upper()
+            els = self._surface_elements(s)
+            analytic = u in self._analytic
+            rigid = analytic or u in self._rigid_faces or bool(els) and all(
+                e in facts["rigid"] or self.geom.elements[e][0].upper() in RIGID_ELEMENTS for e in els)
+            sheet = bool(els) and all(ccx_type(self.geom.elements[e][0]) in SHELL_TYPES or
+                                      self.geom.elements[e][0].upper().startswith("M3D") for e in els)
+            return self._is_node_surface(s), rigid, analytic, sheet
+        (n1, r1, a1, s1), (n2, r2, a2, s2) = kind(first), kind(second)
+        first_master = None
+        if n1 != n2:
+            first_master, why = n2, "a node-based surface is always the slave"
+        elif not n1 and (a1 != a2 or (not penalty and r1 != r2)):
+            first_master, why = (a1 if a1 != a2 else r1), "a rigid surface is always the master"
+        elif not n1 and not (r1 or r2):
+            try:
+                w: Optional[float] = pf(b.param("WEIGHT") or "")
+            except ValueError:
+                w = None
+            if w in (0.0, 1.0):
+                first_master, why = w == 1.0, f"WEIGHT={b.param('WEIGHT')} makes the " \
+                    f"{'first' if w == 1.0 else 'second'} surface the master"
+            elif not penalty and s1 != s2:
+                first_master, why = s2, "a continuum surface is the master of a shell or membrane one"
+        if first_master is None:
+            if n1 or (r1 and r2):
+                return first, second, ""            # (no Abaqus input: left as given)
+            first_master = self._explicit_pair_rank(first, r1, facts) >= \
+                self._explicit_pair_rank(second, r2, facts)
+            why = "balanced"
+        return (second, first, why) if first_master else (first, second, why)
+
+    def _explicit_pair_rank(self, s: str, rigid: bool, facts: dict) -> Tuple[bool, bool, bool, float]:
+        """How fit surface ``s`` is to be the master of a balanced Abaqus/Explicit contact pair,
+        as _plan_general_contact ranks bodies: rigid, then on a body the deck drives (the
+        striker: as slave it crashed ccx or bounced off, probed), then not yielding (a yielding
+        surface distorts and traps the other's nodes), then the coarser mesh (its mean facet
+        edge, to 6 digits); ``rigid``: whether ``s`` is."""
+        els = self._surface_elements(s)
+        sd = self.surfaces.get(s.strip().upper())
+        edges = []
+        for token, face in (sd[1] if sd and not sd[0].startswith("NODE") else []):
+            for e in self._resolve_elements(token):
+                if e in self.geom.elements:
+                    q = self._face_points(e, face)
+                    edges += [vnorm(vsub(q[(i + 1) % len(q)], q[i])) for i in range(len(q))] \
+                        if len(q) > 2 else [vnorm(vsub(q[1], q[0]))] if len(q) == 2 else []
+        find = facts["find"]
+        nodes = {n for e in els for n in self.geom.elements[e][1]}
+        return (rigid, any(find(n) in facts["driven"] for n in nodes),
+                not any(e in facts["soft"] for e in els),
+                float(short_real(sum(edges) / len(edges), 6)) if edges else 0.0)
 
     @staticmethod
     def _tabular_line(pts: Sequence[Tuple[float, float]]) -> float:
@@ -13824,9 +14114,25 @@ class _Mesh:
           TABULAR table, ccx's own law is kept, as reduced physics."""
         si = self._card_si.get(id(b))
         law = (b.param("PRESSURE-OVERCLOSURE") or "").replace(" ", "").upper()
+        nosep = b.has("NO SEPARATION")
+        if nosep:
+            self.report.warn("*SURFACE BEHAVIOR, NO SEPARATION dropped: ccx has no such option, so "
+                             "surfaces in contact can separate again.", once=True)
+            self._reduces("*SURFACE BEHAVIOR, NO SEPARATION")
+            b = Block(b.keyword, OrderedDict((k, v) for k, v in b.params.items() if k != "NO SEPARATION"),
+                      b.data).placed(b)
+        if law in ("", "SCALEFACTOR"):
+            # (none: Abaqus' default hard contact; SCALE FACTOR: hard contact too, with a scaled
+            # penalty stiffness) ccx stops without a law it reads ('no PRESSURE-OVERCLOSURE')
+            gone = [k if v is None else f"{k}={v}" for k, v in b.params.items()]
+            self.report.note(f"*SURFACE BEHAVIOR{', ' + ', '.join(gone) if gone else ''} -> PRESSURE-"
+                             f"OVERCLOSURE=HARD (Abaqus' default; ccx stops without a pressure-"
+                             f"overclosure law){' and its data line dropped' if b.data else ''}: ccx "
+                             f"enforces hard contact its own way, a stiff linear penalty.", once=True)
+            return ["*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD"]
         recs = [r for r in merged_data_records(b) if r]
         if si is None or law not in ("TABULAR", "EXPONENTIAL") or not recs or \
-                b.has("NO SEPARATION") or has_field_dependence(b):
+                nosep or has_field_dependence(b):
             return self.passthrough(b)
         kinds = self._si_kinds(si)
         params = OrderedDict((k, v) for k, v in b.params.items() if k != "DEPENDENCIES")
@@ -48051,6 +48357,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
         self._si_pairs: Dict[str, List[Tuple[str, str]]] = {}   # -> (N2F / F2F, slave)
         self._n2s_pairs: set = set()        # face-to-face pairs written node-to-surface (_plan_table_pairs)
+        # _plan_contact_pairs: ids of face-to-face cards whose slaves are node-based (written
+        # node-to-surface); id(card) -> {record_key(line): its slave, master line} in an
+        # Abaqus/Explicit deck; id(card) -> (record keys of its lines written as *MODEL CHANGE,
+        # those cards)
+        self._node_slave_pairs: set = set()
+        self._pair_roles: Dict[int, Dict[Tuple[str, ...], str]] = {}
+        self._pair_changes: Dict[int, Tuple[set, List[str]]] = {}
         # *BOUNDARY on rigid-coupling members (see _plan_coupled_bcs)
         self._bc_drop: Dict[int, set] = {}         # id(*BOUNDARY) -> (node, dof) taken off it
         self._bc_lines: Dict[int, List[List[str]]] = {}   # id(*BOUNDARY) -> its records after that
@@ -48613,10 +48926,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                       "on limit) has no ccx equivalent, and ccx's *FILTER — a "
                                       "sensitivity-smoothing card — is an error outside a "
                                       "*SENSITIVITY step. Commented out.", reduces=b.has("HALT"))
-        if kw == "SURFACE BEHAVIOR" and b.has("NO SEPARATION"):
-            self.report.warn("*SURFACE BEHAVIOR, NO SEPARATION: ccx has no such option (it ignores "
-                             "the parameter), so surfaces in contact can separate again.", once=True)
-            self._reduces("*SURFACE BEHAVIOR, NO SEPARATION")
         if kw in SEMANTIC_TRAP:
             self.report.warn(SEMANTIC_TRAP[kw], once=True)
         elif kw == "USER ELEMENT":
@@ -48923,7 +49232,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_s8r_strips()                     # _plan_s8r_strips' strips
         self._warn_dashpot_steps(blocks)            # after _plan_dashpots: its rows
         self._plan_circ_explicit_increment(blocks)
+        self._plan_contact_pairs(blocks)        # after _plan_rigid: rigid surfaces; before:
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
+        self._warn_mixed_contact_types(blocks)  # after both: the TYPEs ccx gets
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
         self._plan_output(blocks)               # last: it reads the final mesh (knot beams too)

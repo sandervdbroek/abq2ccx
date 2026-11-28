@@ -1157,7 +1157,8 @@ def test_tie_slave_surface_trimmed_to_the_faces_near_its_master():
     body, conv, rep = convert_str(text)
     faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
     assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
-    assert "*TIE, NAME=BlockOnPlate, ADJUST=no\nPLATETOP_NEAR, BLOCKBASE\n" in body
+    assert "*TIE, NAME=BlockOnPlate, ADJUST=no, POSITION TOLERANCE=0.707107\nPLATETOP_NEAR, BLOCKBASE\n" in body
+    assert "112 of the 121 nodes of slave surface PLATETOP lie farther than the position tolerance" in rep.text()
     assert re.search(r"\*SURFACE, (?:TYPE=ELEMENT, )?NAME=PLATETOP", body)
     assert "slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces with a node near master" in rep.text()
     assert not conv.reduced_physics
@@ -1268,7 +1269,8 @@ def test_tie_tied_nset_ties_the_sets_slave_nodes_whatever_their_distance():
     # an undefined set: warned, the line kept
     body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
         z="1.", slave="\nUP, S1", tie="*TIE, NAME=GLUE, TIED NSET=NOPE\nSL, MA\n"))
-    assert "*TIE, NAME=GLUE\nSL, MA\n" in body and "its TIED NSET NOPE is not a node set" in rep.text()
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.141421\nSL, MA\n" in body and \
+        "its TIED NSET NOPE is not a node set" in rep.text()
     # a plane element's node off the master: ccx's ADJUST moves the node, not the solid it expands
     # the element to (11 % off), so flagged; ADJUST=NO ties it where it is, as Abaqus (exact)
     plane = ("*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, 0., 1.1\n6, 1., 1.1\n7, 1., 2.1\n"
@@ -3259,6 +3261,9 @@ def test_tabular_overclosure_continues_on_its_last_slope():
     assert interaction_cards(body).count("*GAP CONDUCTANCE") == 1
 
 
+MIXED_CONTACT_TYPES = "*CONTACT PAIR of mixed types (ccx uses one for all pairs)"
+
+
 def test_tabular_overclosure_on_a_face_to_face_pair():
     # ccx 2.23's face-to-face contact reads no TABULAR table (no contact force: springforc_f2f
     # reads the point count from plconloc(81)): a straight line through the origin is ccx's
@@ -3280,7 +3285,7 @@ def test_tabular_overclosure_on_a_face_to_face_pair():
     body, conv, _ = cubes("*Surface Behavior, pressure-overclosure=TABULAR\n0., 0.\n100., 0.01\n",
                           s2s + "\nUBOT, LTOP\n*Contact Pair, interaction=SI")
     assert "PRESSURE-OVERCLOSURE=TABULAR\n0., 0.\n100., 0.01\n" in body
-    assert conv.reduced_physics == flagged
+    assert conv.reduced_physics == [MIXED_CONTACT_TYPES] + flagged     # (ccx: one type for both)
 
 
 def test_exponential_overclosure_as_abaqus_curve():
@@ -6108,8 +6113,9 @@ def test_material_and_procedure_options_ccx_lacks():
     body, conv, rep = convert_str(deck)
     # a creep law ccx has no built-in form of: its user law (creep.f)
     assert "*CREEP, LAW=USER\n1e-3, 0.1, 2., 1e4, 8.314\n" in body
-    # NO SEPARATION is kept, though ccx ignores it; *RESTART keeps the parameters ccx reads
-    assert "*SURFACE BEHAVIOR, NO SEPARATION\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
+    # NO SEPARATION dropped (ccx stops on a card without a pressure-overclosure law: Abaqus'
+    # default, hard); *RESTART keeps the parameters ccx reads
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
     assert "*STATIC\n" in body and "\n*DYNAMIC\n0.1, 1.\n" in body
     assert "*STATIC STABILIZE dropped" in rep.text() and "*RESTART parameter OVERLAY dropped" in rep.text()
     assert conv.reduced_physics == ["*CREEP, LAW=HYPERBOLIC SINE", "*SURFACE BEHAVIOR, NO SEPARATION",
@@ -9253,7 +9259,8 @@ def test_self_contact_approximate_and_tied():
                                                           "S, S\n*Material"), approximate=True)
     assert ("*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nT, S\n*CONTACT PAIR, "
             "INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n*MATERIAL") in body
-    assert conv.reduced_physics == [flag]
+    # (ccx takes the last card's type, surface-to-surface, for 'T, S' too: warned)
+    assert sorted(conv.reduced_physics) == sorted([flag, MIXED_CONTACT_TYPES])
     _, conv, rep = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\n*Material"))
     assert "rerun with --approximate to write it as 'S, S'" in rep.text()
     assert conv.reduced_physics == ["*CONTACT PAIR self-contact"]
@@ -19518,7 +19525,8 @@ def test_tie_to_a_rigid_surface_with_elements_of_no_rigid_body():
             "*STEP\n*STATIC\n*BOUNDARY\n9, 1, 6\n*END STEP\n")
     for faces in ("LOOSE, SPOS\nPLATE, SPOS\n", "PLATE, SPOS\nLOOSE, SPOS\n"):
         body, _, rep = convert_str(deck.format(faces))
-        assert "*TIE, NAME=GLUE\nTOP, TOOL\n" in body and "belong to no *RIGID BODY" in rep.text()
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.141421\nTOP, TOOL\n" in body and \
+            "belong to no *RIGID BODY" in rep.text()
 
 
 def test_instanced_analytical_surface_moves_with_its_instance():
@@ -24261,6 +24269,189 @@ def test_tie_tolerance_rules_shared():
     assert A.pair_tie_tolerance(edges) == 0.025 * (sum(edges) / 3) and A.pair_tie_tolerance([]) == 0.0
 
 
+def test_tie_without_a_tolerance_gets_abaqus_default():
+    # ccx's default tolerance (2.5 % of a master triangle's centroid-to-edge distance) is 10 to 20
+    # times smaller than Abaqus' (5 % / 10 % of the typical master facet diagonal for the node- /
+    # surface-to-surface formulation, Mesh tie constraints): two blocks 0.02 apart were not tied
+    # at all ('no tied MPC generated', displacements 1e12; validate_with_ccx tie_default_tolerance)
+    up = dict(z="1.02", slave="\nUP, S1")
+    body, conv, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up))
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.141421\nSL, MA\n" in body
+    assert not conv.reduced_physics and "lie farther than" not in rep.text()
+    # the node-to-surface formulation, a node-based slave, Abaqus/Explicit: 5 %
+    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE, TYPE=NODE TO SURFACE\nSL, MA\n", **up))
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
+    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(
+        z="1.02", slave=", TYPE=NODE\n15\n16\n17\n18", tie="*TIE, NAME=GLUE\nSL, MA\n"))
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
+    explicit = TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up).replace(
+        "*ELASTIC\n100., 0.3\n", "*ELASTIC\n100., 0.3\n*DENSITY\n1e-3\n").replace(
+        "*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-3\n")
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in convert_str(explicit)[0]
+    # a tolerance given stays; slave nodes beyond it are counted (neither code ties them)
+    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
+        tie="*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n", **up))
+    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n" in body
+    assert ("*TIE GLUE: 4 of the 4 nodes of slave surface SL lie farther than the position tolerance "
+            "0.01 from master surface MA") in rep.text()
+    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", z="1.2",
+                                                       slave="\nUP, S1"))
+    assert "4 of the 4 nodes of slave surface SL lie farther than the position tolerance 0.141421" in rep.text()
+    # the note on node-based masters only where the master is one (it was printed for every tie)
+    assert "node-based" not in rep.text()
+    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
+        z="1.", slave="\nUP, S1", tie="*NSET, NSET=MN\n5, 6, 7, 8\n*SURFACE, NAME=MN, TYPE=NODE\nMN\n"
+                                      "*TIE, NAME=GLUE\nSL, MN\n"))
+    assert "*TIE, NAME=GLUE\nSL, MN\n" in body
+    assert "*TIE GLUE: master surface MN is node-based; ccx accepts only an element-based master" in rep.text()
+
+
+def test_tie_cascade_is_one_helper():
+    # the *TIE and the TIED *CONTACT PAIR (written as a *TIE) take one cascade: membrane node
+    # surface, shell form, shared nodes, trimmed slave (it was written out twice)
+    src = open(A.__file__, encoding="utf-8").read()
+    assert src.count("self._shared_tie_slave(") == 1 and src.count("self._trimmed_tie_slave(") == 1
+    assert src.count("Abaqus does not tie those nodes; ccx 2.23 ties each one") == 1
+    # a tied contact pair's tolerance: its ADJUST (Abaqus ties only the slave nodes within it, or
+    # without one only those in contact at the start: no default distance)
+    pair = ("*SURFACE INTERACTION, NAME=I\n*CONTACT PAIR, INTERACTION=I, TIED{}\nSL, MA\n")
+    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.02", slave="\nUP, S1", tie=pair.format(", ADJUST=0.05")))
+    assert "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.05\nSL, MA\n" in body
+    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.", slave="\nUP, S1", tie=pair.format("")))
+    assert "*TIE, NAME=ABQ2CCX_TIED1\nSL, MA\n" in body
+
+
+# an Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (the master) first
+EXPLICIT_PAIR = (
+    "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+    "7, 1., 1., 1.\n8, 0., 1., 1.\n11, -1., -1., 1.1\n12, 2., -1., 1.1\n13, 2., 2., 1.1\n14, -1., 2., 1.1\n"
+    "100, 0.5, 0.5, 1.1\n*ELEMENT, TYPE=C3D8R, ELSET=BLOCK\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+    "*ELEMENT, TYPE={plate}, ELSET=PLATE\n2, 11, 14, 13, 12\n*NSET, NSET=BOT\n1, 2, 3, 4\n"
+    "*NSET, NSET=RP\n100\n*SOLID SECTION, ELSET=BLOCK, MATERIAL=M\n{body}*MATERIAL, NAME=M\n*ELASTIC\n"
+    "210000., 0.3\n*DENSITY\n7.8e-9\n*SURFACE, NAME=Surf-master\nPLATE, SPOS\n*SURFACE, NAME=Surf-slave\n"
+    "BLOCK, S2\n*SURFACE INTERACTION, NAME=I\n*BOUNDARY\nBOT, 1, 3\nRP, 1, 2\nRP, 4, 6\n"
+    "*AMPLITUDE, NAME=RAMP\n0., 0., 1.e-4, 1.\n*STEP\n*DYNAMIC, EXPLICIT\n, 1.e-4\n"
+    "*BOUNDARY, AMPLITUDE=RAMP\nRP, 3, 3, -0.2\n*CONTACT PAIR, INTERACTION=I{params}\n{line}\n*END STEP\n{more}")
+EXPLICIT_RIGID = dict(plate="R3D4", body="*RIGID BODY, REF NODE=RP, ELSET=PLATE\n", more="")
+
+
+def explicit_pair(line="Surf-master, Surf-slave", params=", MECHANICAL CONSTRAINT=KINEMATIC, CPSET=Int-1",
+                  **kw):
+    return convert_str(EXPLICIT_PAIR.format(**dict(EXPLICIT_RIGID, line=line, params=params, **kw)))
+
+
+def pair_lines(body):
+    return re.findall(r"\*CONTACT PAIR[^\n]*\n([^\n]*)", body)
+
+
+BALANCED = "*CONTACT PAIR balanced master-slave contact (Abaqus/Explicit)"
+
+
+def test_explicit_contact_pair_roles():
+    # Abaqus/Explicit: 'first surface, second surface', the roles from the surfaces and WEIGHT
+    # (Contact formulations for contact pairs in Abaqus/Explicit); ccx reads slave, master.  A rigid
+    # plate named first passed through the block (u3 0; validate_with_ccx explicit_pair_rigid_first)
+    body, conv, rep = explicit_pair()
+    assert pair_lines(body) == ["Surf-slave, Surf-master"] and not conv.reduced_physics
+    assert "a rigid surface is always the master, so ccx (which reads slave, master) gets 1 line(s) " \
+           "the other way round (Surf-master, Surf-slave)" in rep.text()
+    assert "WEIGHT dropped" not in rep.text()
+    body, conv, _ = explicit_pair(line="Surf-slave, Surf-master")
+    assert pair_lines(body) == ["Surf-slave, Surf-master"] and not conv.reduced_physics
+    # a node-based surface is always the slave
+    nodes = dict(plate="C3D8R", body="", more="")
+    deck = EXPLICIT_PAIR.format(line="Surf-master, TOPN", params="", **nodes).replace(
+        "*SURFACE INTERACTION", "*NSET, NSET=TOPN\n5, 6, 7, 8\n*SURFACE, NAME=TOPN, TYPE=NODE\nTOPN\n"
+        "*SURFACE INTERACTION").replace("*ELEMENT, TYPE=C3D8R, ELSET=PLATE\n2, 11, 14, 13, 12",
+                                        "*ELEMENT, TYPE=S4R, ELSET=PLATE\n2, 11, 14, 13, 12")
+    deck = deck.replace("*MATERIAL, NAME=M", "*SHELL SECTION, ELSET=PLATE, MATERIAL=M\n0.1\n*MATERIAL, NAME=M")
+    assert pair_lines(convert_str(deck)[0]) == ["TOPN, Surf-master"]
+    # two deformable surfaces: WEIGHT=1 makes the first the master, WEIGHT=0 the second
+    plate = dict(plate="S4R", body="*SHELL SECTION, ELSET=PLATE, MATERIAL=M\n0.1\n", more="")
+    for weight, want in (("1.0", "Surf-slave, Surf-master"), ("0.", "Surf-master, Surf-slave")):
+        body, conv, rep = explicit_pair(params=f", WEIGHT={weight}", **plate)
+        assert pair_lines(body) == [want] and BALANCED not in conv.reduced_physics
+    # kinematic contact of a continuum surface and a shell: the continuum one is the master
+    body, conv, _ = explicit_pair(line="Surf-slave, Surf-master", **plate)
+    assert pair_lines(body) == ["Surf-master, Surf-slave"] and BALANCED not in conv.reduced_physics
+    # balanced (penalty contact of a shell and a continuum surface): one-way in ccx, the driven
+    # plate the master; warned, reduced physics
+    body, conv, rep = explicit_pair(line="Surf-slave, Surf-master", params=", MECHANICAL CONSTRAINT=PENALTY",
+                                    **plate)
+    assert pair_lines(body) == ["Surf-slave, Surf-master"] and BALANCED in conv.reduced_physics
+    assert "1 pair(s) that Abaqus weights both ways (balanced master-slave) are one-way in ccx" in rep.text()
+    # an Abaqus/Standard pair keeps its line: slave, master
+    std = EXPLICIT_PAIR.format(line="Surf-master, Surf-slave", params=", TYPE=NODE TO SURFACE", **EXPLICIT_RIGID)
+    std = std.replace("*DYNAMIC, EXPLICIT\n, 1.e-4\n", "*STATIC\n1e-4, 1e-4\n")
+    assert pair_lines(convert_str(std)[0]) == ["Surf-master, Surf-slave"]
+
+
+def test_explicit_contact_pair_op_delete_removes_the_pair():
+    # *CONTACT PAIR, OP=DELETE removed nothing (a second identical pair was written): ccx's *MODEL
+    # CHANGE, TYPE=CONTACT PAIR, REMOVE takes it out from that step on, ADD puts it back (probed in
+    # explicit dynamics on 2.23 and 2.24)
+    step = ("*STEP\n*DYNAMIC, EXPLICIT\n, 1.e-4\n*CONTACT PAIR, INTERACTION=I{op}\n{line}\n*END STEP\n")
+    more = step.format(op=", OP=DELETE", line="Surf-master, Surf-slave") + step.format(
+        op="", line="Surf-master, Surf-slave")
+    body, conv, rep = explicit_pair(more=more)
+    assert pair_lines(body) == ["Surf-slave, Surf-master"]
+    assert ("*DYNAMIC, EXPLICIT\n, 1.e-4\n*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE\nSurf-slave, "
+            "Surf-master\n" in body and "*DYNAMIC, EXPLICIT\n, 1.e-4\n*MODEL CHANGE, TYPE=CONTACT PAIR, "
+            "ADD\nSurf-slave, Surf-master\n" in body)
+    assert body.index("REMOVE") < body.index(", ADD") and not conv.reduced_physics
+    # a pair no earlier step defines: nothing to remove
+    body, _, rep = explicit_pair(more=step.format(op=", OP=DELETE", line="Surf-master, OTHER"))
+    assert "** Surf-master, OTHER" in body and "nothing to remove" in rep.text()
+    assert body.count("*CONTACT PAIR, INTERACTION") == 1
+    # a pair a later step defines first: active from step 1 in ccx (warned)
+    deck = EXPLICIT_PAIR.format(line="Surf-master, Surf-slave", params="", **dict(
+        EXPLICIT_RIGID, more=step.format(op="", line="Surf-master, Surf-side")))
+    body, conv, rep = convert_str(deck.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\n"
+                                                                       "BLOCK, S3\n*SURFACE INTERACTION"))
+    assert pair_lines(body) == ["Surf-slave, Surf-master", "Surf-side, Surf-master"]
+    assert "Surf-master, Surf-side is first defined in step 2: ccx reads every *CONTACT PAIR before " \
+           "the first step" in rep.text()
+    assert conv.reduced_physics == ["*CONTACT PAIR defined in a later Abaqus/Explicit step"]
+
+
+def test_surface_behavior_without_a_pressure_overclosure_ccx_reads():
+    # PENALTY, AUGMENTED LAGRANGE, DIRECT, NO SEPARATION, PENALTY=LINEAR, SCALE FACTOR without a
+    # law ccx reads stopped ccx ('no PRESSURE-OVERCLOSURE defined'): Abaqus' default, hard contact
+    for card, flagged in (("*Surface Behavior, penalty\n", False), ("*Surface Behavior, augmented lagrange\n", False),
+                          ("*Surface Behavior, direct\n", False), ("*Surface Behavior, penalty=linear\n5000., 0., 1.\n", False),
+                          ("*Surface Behavior, pressure-overclosure=SCALE FACTOR\n0.01, 0.001\n", False),
+                          ("*Surface Behavior, no separation\n", True)):
+        body, conv, rep = cubes(card)
+        assert interaction_cards(body).splitlines()[1:] == ["*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD"], card
+        assert "enforces hard contact its own way" in rep.text()
+        assert conv.reduced_physics == (["*SURFACE BEHAVIOR, NO SEPARATION"] if flagged else []), card
+    # NO SEPARATION beside a law ccx reads: dropped from the card, warned
+    body, conv, rep = cubes("*Surface Behavior, no separation, pressure-overclosure=HARD\n")
+    assert interaction_cards(body).splitlines()[1:] == ["*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD"]
+    assert "NO SEPARATION dropped: ccx has no such option" in rep.text()
+    assert conv.reduced_physics == ["*SURFACE BEHAVIOR, NO SEPARATION"]
+
+
+def test_surface_to_surface_pair_with_a_node_based_slave():
+    # Abaqus uses node-to-surface contact for a pair with a node-based surface; ccx stopped on it
+    # ('element slave surface does not exist')
+    deck = STACKED_CUBES.replace("*Surface, name=UBOT\nUP, S1\n", "*Nset, nset=UB\n9, 10, 11, 12\n"
+                                 "*Surface, name=UBOT, type=NODE\nUB\n")
+    body, conv, rep = convert_str(deck.format(si="", pair=", type=SURFACE TO SURFACE", proc="*Static", el="C3D8"))
+    assert "*CONTACT PAIR, INTERACTION=SI, TYPE=NODE TO SURFACE\nUBOT, LTOP\n" in body
+    assert "node-based slave surface UBOT -> NODE TO SURFACE" in rep.text() and not conv.reduced_physics
+
+
+def test_mixed_contact_pair_types_warned():
+    # ccx takes the TYPE of the last *CONTACT PAIR card for every pair (contactpairs.f)
+    body, conv, rep = cubes("", ", type=SURFACE TO SURFACE\nUBOT, LTOP\n*Contact Pair, interaction=SI")
+    assert ("the deck has NODE TO SURFACE and SURFACE TO SURFACE pairs; ccx takes the type of the "
+            "last card, NODE TO SURFACE, for every pair") in rep.text()
+    assert conv.reduced_physics == [MIXED_CONTACT_TYPES]
+    body, conv, rep = cubes("", ", type=SURFACE TO SURFACE")
+    assert not conv.reduced_physics and "ccx takes the type of the last card" not in rep.text()
+
+
 def test_boundary_line_with_a_non_numeric_last_dof():
     # one reading for every *BOUNDARY parser: a last DOF that is not an integer names no DOF
     # (ccx 2.23 stops on the line, as Abaqus reads an integer there); passed through, warned
@@ -26345,7 +26536,8 @@ def test_tie_on_one_surface_or_on_shared_nodes():
            "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n"
            "*Solid Section, elset=B, material=M\n")
     body, conv, rep = convert_str(two)
-    assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n*TIE, NAME=T1\nBBOT_NODES, ATOP\n" in body
+    assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n*TIE, NAME=T1, POSITION TOLERANCE=0.141421\n" \
+        "BBOT_NODES, ATOP\n" in body
     assert "shares 2 node(s) with the faces of master surface ATOP" in rep.text()
     assert not conv.reduced_physics
     # a TIED contact pair, written as a *TIE, likewise (ccx looped without end on it; probed)

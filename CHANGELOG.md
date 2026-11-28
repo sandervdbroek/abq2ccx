@@ -138,6 +138,22 @@ entries. The GitHub release notes use the same section.
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
 
+* **More correct answers.** A `*TIE` without a position tolerance, as Abaqus/CAE writes it, now
+  gets Abaqus' default (10 % of the typical master facet size, 5 % node-to-surface). ccx's own is
+  10 to 20 times smaller: two blocks 0.01 apart were not tied at all, and the answers were some
+  1e12 times too large, without a message. The report counts slave nodes beyond the tolerance,
+  which neither code ties.
+* **More correct answers.** Abaqus/Explicit contact pairs now get the roles Abaqus gives them: a
+  rigid or analytical surface the master, a node-based surface the slave, `WEIGHT` as given. The
+  line was written as it stood, which ccx reads as slave, master, so a rigid plate named first
+  (as Abaqus/CAE writes it) passed through the block it was pushed onto. Pairs Abaqus weights
+  both ways are one-way in ccx (warned). `*CONTACT PAIR, OP=DELETE` now removes the pair; it
+  added it a second time.
+* **Fewer ccx failures.** `*SURFACE BEHAVIOR` with `PENALTY`, `AUGMENTED LAGRANGE`, `DIRECT`, `NO
+  SEPARATION` or `PRESSURE-OVERCLOSURE=SCALE FACTOR` (hard contact in Abaqus), and a
+  surface-to-surface contact pair with a node-based slave, no longer stop ccx. A deck whose
+  contact pairs are of two types is warned: ccx uses the last card's type for all of them.
+
 ### Details
 
 * **Terminal report wrapping** — lines are wrapped one column short of the terminal's width: a
@@ -529,6 +545,41 @@ entries. The GitHub release notes use the same section.
   Without the option the warning names it. `validate_with_ccx.py contact_property_tables
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
+* **Ties without a position tolerance** — a `*TIE` line without `POSITION TOLERANCE` gets
+  Abaqus' default, 10 % (surface-to-surface, Abaqus/Standard's default) or 5 % (node-to-surface:
+  `TYPE=NODE TO SURFACE`, a node-based slave, Abaqus/Explicit) of the typical master facet
+  diagonal ("Mesh tie constraints"); ccx's default, 2.5 % of a master triangle's centroid-to-edge
+  distance, tied nothing across a gap of 0.01 to 0.02 on unit blocks (exit 0, displacements
+  1e12, on 2.23 and 2.24). Where both surfaces are on solids, the slave nodes farther than the
+  tolerance from the master are counted in a note: neither code ties them. Cyclic symmetry ties
+  keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance
+  (Abaqus ties only the nodes in contact without one). The tie cascade (membrane node surface,
+  shell form, shared nodes, trimmed slave) of `*TIE` and tied contact pairs is one helper now.
+  The note that a node-based master stops ccx is printed only for a node-based master.
+  `validate_with_ccx.py tie_default_tolerance`: blocks 0.02 apart against the merged mesh, 5e-15
+  (was 3e14).
+* **Abaqus/Explicit contact pairs** — the data line is "first surface, second surface", the roles
+  set by the surfaces and `WEIGHT` ("Contact formulations for contact pairs in
+  Abaqus/Explicit"); ccx reads slave, master. Each line is written slave, master: a node-based
+  surface the slave; a rigid surface the master (kinematic contact; an analytical one with
+  penalty contact); `WEIGHT=1` makes the first surface the master, `WEIGHT=0` the second; with
+  kinematic contact a continuum surface the master of a shell or membrane one. A pair Abaqus
+  weights both ways (balanced) is one-way in ccx, the master the rigid, driven, non-yielding or
+  coarser surface, else the first named (warned, reduced physics). `OP=DELETE` →
+  `*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE` in that step, a pair defined again later →
+  `ADD` (both probed in explicit dynamics on 2.23 and 2.24); a delete of no active pair is
+  commented out. ccx reads every `*CONTACT PAIR` before the first step, so a pair first defined
+  in a later step is warned (active from step 1). `validate_with_ccx.py
+  explicit_pair_rigid_first`: a rigid plate named first presses the block by 0.0984 as when named
+  second (it passed through it: u3 = 0).
+* **Contact cards ccx stopped on** — `*SURFACE BEHAVIOR` without a pressure-overclosure law ccx
+  reads (`PENALTY`, `PENALTY=LINEAR` with its data line, `AUGMENTED LAGRANGE`, `DIRECT`, `NO
+  SEPARATION`, `PRESSURE-OVERCLOSURE=SCALE FACTOR`) → `PRESSURE-OVERCLOSURE=HARD`, Abaqus'
+  default; the enforcement is ccx's own. `NO SEPARATION` is dropped from any card (warned,
+  reduced physics; the message said ccx ignores it, where the card then stopped ccx). A `TYPE=
+  SURFACE TO SURFACE` card whose slaves are node-based → `NODE TO SURFACE`, as Abaqus runs it
+  (ccx: 'element slave surface does not exist'). Contact pairs of more than one type are warned
+  (reduced physics): ccx takes the last card's type for every pair.
 
 ## 1.7.0 (November 2026)
 

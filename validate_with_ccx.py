@@ -12959,6 +12959,114 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
     return failures
 
 
+def tie_gap_blocks(gap, merged=False):
+    """Two blocks of 2 x 2 C3D8 (0.5 x 0.5 x 1), the upper one ``gap`` above the lower, tied
+    as Abaqus/CAE writes a *TIE (no POSITION TOLERANCE, ADJUST by default); ``merged``: the
+    upper block on the lower one's top nodes instead, its top where the tie's leaves it."""
+    nodes, elems = [], []
+    for k, z in enumerate((0.0, 1.0)):
+        for j in range(3):
+            for i in range(3):
+                nodes.append(f"{1 + i + 3 * j + 9 * k}, {0.5 * i}, {0.5 * j}, {z}")
+                if not (merged and k == 0):
+                    nodes.append(f"{101 + i + 3 * j + 9 * k}, {0.5 * i}, {0.5 * j}, {z + 1.0 + gap}")
+    for base, el in ((1, "LOW"), (101, "UP")):
+        conn = []
+        for j in range(2):
+            for i in range(2):
+                c = [base + i + 3 * j, base + i + 1 + 3 * j, base + i + 1 + 3 * (j + 1), base + i + 3 * (j + 1)]
+                c += [n + 9 for n in c]
+                if merged and base == 101:
+                    c = [n - 100 + 9 if m < 4 else n for m, n in enumerate(c)]
+                conn.append(f"{base + 2 * j + i}, " + ", ".join(map(str, c)))
+        elems.append(f"*ELEMENT, TYPE=C3D8, ELSET={el}\n" + "\n".join(conn))
+    tie = "" if merged else "*SURFACE, NAME=LTOP\nLOW, S2\n*SURFACE, NAME=UBOT\nUP, S1\n*TIE, NAME=GLUE\nUBOT, LTOP\n"
+    return ("*HEADING\ntwo blocks tied across a gap\n*NODE\n" + "\n".join(nodes) + "\n" + "\n".join(elems) +
+            "\n*NSET, NSET=BOT, GENERATE\n1, 9, 1\n*NSET, NSET=TOP, GENERATE\n110, 118, 1\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n" + tie + "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n")
+
+
+@check("tie_default_tolerance", "a *TIE without POSITION TOLERANCE across a gap: Abaqus' default")
+def check_tie_default_tolerance(ccx, env, tmp, shared):
+    # --- a *TIE without POSITION TOLERANCE across a small gap ------------------------------------
+    # Abaqus' default tolerance is 10 % of the typical master facet diagonal (surface-to-surface,
+    # Abaqus/Standard's default formulation; Mesh tie constraints), 0.0707 here; ccx's own is 2.5 %
+    # of a master triangle's centroid-to-edge distance, which ties no node across the gap of 0.02
+    # ('no tied MPC generated', displacements 1e12).  The tie moves the slave nodes onto the
+    # master (ADJUST): the answer is that of the upper block on the lower one's top nodes.
+    res = {}
+    for kind, merged in (("tied", False), ("merged", True)):
+        src = os.path.join(tmp, f"tie_gap_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(tie_gap_blocks(0.02, merged))
+        inp = os.path.join(tmp, f"tie_gap_{kind}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
+                     out.count("no tied MPC"))
+        shutil.rmtree(d, ignore_errors=True)
+    (a, wa), (b, _) = res["tied"], res["merged"]
+    nodes = sorted(set(a) & set(b))
+    if len(nodes) != 9:
+        print(f"FAIL  tie_default_tolerance: did not solve ({len(a)} / {len(b)} nodes printed)")
+        return 1
+    scale = max(abs(x) for n in nodes for x in b[n])
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
+    ok = err < 1e-9 and scale > 1e-3 and wa == 0
+    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (blocks 0.02 apart, Abaqus' default "
+          f"tolerance): top nodes vs the merged mesh, max difference {err:.1e} of max |u| {scale:.4f}; "
+          f"'no tied MPC' warnings {wa}")
+    return 0 if ok else 1
+
+
+EXPLICIT_RIGID_FIRST = (
+    "*HEADING\nan Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (master) first\n"
+    "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+    "7, 1., 1., 1.\n8, 0., 1., 1.\n11, -1., -1., 1.1\n12, 2., -1., 1.1\n13, 2., 2., 1.1\n14, -1., 2., 1.1\n"
+    "100, 0.5, 0.5, 1.1\n*ELEMENT, TYPE=C3D8R, ELSET=BLOCK\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+    "*ELEMENT, TYPE=R3D4, ELSET=PLATE\n2, 11, 14, 13, 12\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=RP\n100\n"
+    "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M\n*RIGID BODY, REF NODE=RP, ELSET=PLATE\n*MATERIAL, NAME=M\n"
+    "*ELASTIC\n210000., 0.3\n*DENSITY\n7.8e-9\n*SURFACE, NAME=Surf-master\nPLATE, SPOS\n"
+    "*SURFACE, NAME=Surf-slave\nBLOCK, S2\n*SURFACE INTERACTION, NAME=I\n*BOUNDARY\nBOT, 1, 3\nRP, 1, 2\n"
+    "RP, 4, 6\n*AMPLITUDE, NAME=RAMP\n0., 0., 1.e-4, 1.\n*STEP\n*DYNAMIC, EXPLICIT\n, 1.e-4\n"
+    "*BOUNDARY, AMPLITUDE=RAMP\nRP, 3, 3, -0.2\n*CONTACT PAIR, INTERACTION=I, MECHANICAL CONSTRAINT="
+    "KINEMATIC, CPSET=Int-1\nSurf-master, Surf-slave\n*END STEP\n")
+
+
+@check("explicit_pair_rigid_first", "an Abaqus/Explicit contact pair naming its rigid master first")
+def check_explicit_pair_rigid_first(ccx, env, tmp, shared):
+    # --- an Abaqus/Explicit contact pair with the rigid surface first ---------------------------
+    # Abaqus/Explicit's data line is 'first surface, second surface', a rigid surface always the
+    # master (Contact formulations for contact pairs in Abaqus/Explicit); Abaqus/CAE writes the
+    # master first.  ccx reads slave, master: as given, the rigid plate (pushed 0.2 onto a block
+    # 0.1 below it) was ccx's slave and passed through the block (u3 = 0).  Against the twin that
+    # names the block first: the same answer, the block pressed by about 0.1.
+    res = {}
+    twin = EXPLICIT_RIGID_FIRST.replace("Surf-master, Surf-slave", "Surf-slave, Surf-master")
+    assert twin != EXPLICIT_RIGID_FIRST
+    for kind, deck in (("first", EXPLICIT_RIGID_FIRST), ("second", twin)):
+        src = os.path.join(tmp, f"pair_rigid_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        inp = os.path.join(tmp, f"pair_rigid_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        last = frd_last(os.path.join(d, "job.frd"), "DISP") if status == "solved" else {}
+        res[kind] = [last[n][2] for n in (5, 6, 7, 8) if n in last]
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["first"], res["second"]
+    if len(a) != 4 or len(b) != 4:
+        print(f"FAIL  explicit_pair_rigid_first: did not solve ({len(a)} / {len(b)} nodes)")
+        return 1
+    err = ccx_ratio(max(abs(x - y) for x, y in zip(a, b)), max(abs(y) for y in b))
+    ok = err < 1e-9 and all(-0.11 < y < -0.08 for y in b)
+    print(f"{'PASS' if ok else 'FAIL'}  explicit_pair_rigid_first (rigid plate named first): block "
+          f"top u3 {a[0]:.5f} against {b[0]:.5f} with the plate named second, max difference {err:.1e}")
+    return 0 if ok else 1
+
+
 @check("assembly_rotated_instances",
        "assembly flattening: a turned instance against the same model written flat")
 def check_assembly_rotated_instances(ccx, env, tmp, shared):
