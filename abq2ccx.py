@@ -10763,7 +10763,7 @@ class _Mesh:
                 sides.setdefault(frozenset((a, b)), []).append(j)
         for js in sides.values():
             for i, j in itertools.combinations(js, 2):
-                if vdot(facets[i][5], facets[j][5]) > self._SHEET_COS:
+                if vdot(facets[i][5], facets[j][5]) > self._SHEET_COS + 1e-9:   # (25 exactly: apart)
                     sheet[home(i)] = home(j)
         boxes = []
         for _e, _l, fn, _c, _cc, _n in facets:

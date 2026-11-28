@@ -24872,11 +24872,11 @@ def test_tie_split_by_the_masters_sharp_edges():
     assert "without the 2 face(s) between two of its elements" in rep.text()
 
 
-def test_tie_through_a_thin_master_only_across_opposed_faces():
+def test_tie_butt_joint_and_shell_slave_on_a_thin_master():
     # a block butted to the end face of a plate thinner than the tolerance: its edge nodes lie
-    # behind the far one of the top / bottom faces, which other edge nodes face; that is no
-    # conflict for the faces at the edge, and was flagged "a folded or very thin master" (the
-    # tie is exact): now split, each part without the faces opposed to the ones it faces
+    # behind the far one of the top / bottom faces, which other edge nodes face; it was flagged
+    # "a folded or very thin master" (the tie is exact): now split, each part without the faces
+    # its nodes must not reach
     body, conv, rep = convert_str(thin_side_tie("butt"))
     assert not conv.reduced_physics and "folded" not in rep.text()
     assert body.count("*TIE, NAME=T") >= 1
