@@ -5312,7 +5312,9 @@ def test_kinematic_rotation_lines():
     lines = body.splitlines()
     ki = lines.index("*KINEMATIC")
     assert ki == len(lines) - 1 or lines[ki + 1].startswith("*")
-    assert "rotations are NOT coupled" in rep.text() and "synthesized" not in rep.text()
+    # (solid nodes have no rotations: nothing to couple, noted — no warning, no flag)
+    assert "nothing to couple" in rep.text() and "synthesized" not in rep.text()
+    assert "NOT coupled" not in rep.text()
     # a *KINEMATIC COUPLING rotation line on shell nodes is tied once a translation line
     # couples the same reference node
     body, _, rep = convert_str(S4 + "*Kinematic Coupling, ref node=100\nR, 1, 3\nR, 4, 6\n")
@@ -5323,7 +5325,8 @@ def test_kinematic_rotation_lines():
     # only, and none when nothing is converted
     body, _, rep = convert_str(HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6\n"
                                "*Kinematic Coupling, ref node=100\nTOP, 1, 3\nTOP, 4, 6\n")
-    assert "NOT coupled" in rep.text() and "every member line kept" not in rep.text()
+    assert "nothing to couple" in rep.text() and "NOT coupled" not in rep.text()
+    assert "every member line kept" not in rep.text()
     _, _, rep = convert_str(HEX + "*Node\n100,0.5,0.5,2.\n*Kinematic Coupling, ref node=100\n5, 4, 6\n")
     assert "couples no translational DOF" in rep.text() and "per DOF range" not in rep.text()
 
@@ -21301,7 +21304,7 @@ def test_report_entries_about_one_card_start_with_its_line():
           ("Step 2 (*MODAL DYNAMIC): *MODAL DAMPING (Rayleigh) left out", "*Modal Damping, viscous=RAYLEIGH")]),
         (G54_MODEL + "*Node\n201, 3., 0., 0.\n*Element, type=CONN3D2, elset=CON\n301, 2, 201\n"
          "*Connector Section, elset=CON, behavior=NOSUCH\nBUSHING\n" + static,
-         [("*CONNECTOR SECTION, BEHAVIOR=NOSUCH: the behaviour defines nothing", "*Connector Section"),
+         [("*CONNECTOR SECTION, BEHAVIOR=NOSUCH: no *CONNECTOR BEHAVIOR of that name", "*Connector Section"),
           ("Connector of type BUSHING: it constrains no relative motion", "*Connector Section")]),
         ("*Heading\n*System, foo=1\n,,, abc, 1\n" + G54_MODEL + static,
          [("Skipped a *SYSTEM card with non-numeric data", "*System, foo=1")]),
@@ -24413,6 +24416,204 @@ def test_tie_tolerance_rules_shared():
     assert A.tie_fraction("SURFACETOSURFACE", False, True) == 0.10
     edges = [0.1, 0.2, 0.3000000000000001]
     assert A.pair_tie_tolerance(edges) == 0.025 * (sum(edges) / 3) and A.pair_tie_tolerance([]) == 0.0
+
+
+# two B31 beams end to end (nodes 1-5 and 11-15, the joint at x = 1), clamped at x = 0
+BEAM_JOINT = ("*NODE, NSET=NALL\n" + "".join(f"{1 + i}, {0.25 * i}, 0., 0.\n" for i in range(5)) +
+              "".join(f"{11 + i}, {1.0 + 0.25 * i}, 0., 0.\n" for i in range(5)) +
+              "*ELEMENT, TYPE=B31, ELSET=EALL\n1, 1, 2\n2, 2, 3\n3, 3, 4\n4, 4, 5\n11, 11, 12\n12, 12, 13\n"
+              "13, 13, 14\n14, 14, 15\n*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n"
+              "0., 0., -1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1e-3\n{join}*BOUNDARY\n1, 1, 6\n"
+              "15, 1, 3\n15, 4, 4\n*STEP\n{proc}*CLOAD\n5, 2, -1.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+EQ_JOIN = "*EQUATION\n" + "".join(f"2\n11, {d}, 1., 5, {d}, -1.\n" for d in range(1, 7))
+
+
+def test_equation_on_rotations_of_beam_nodes_gets_knots():
+    # ccx takes *EQUATION terms on DOFs 4-6 only at knots: two beams joined by equations on DOFs
+    # 1-6 acted as hinged (-39.6 for the *MPC TIE twin's -8.51; validate_with_ccx
+    # equation_rotation_joint), shells a mechanism
+    body, conv, rep = convert_str(BEAM_JOINT.format(join=EQ_JOIN, proc="*STATIC\n"))
+    assert sorted(conv._knots) == [5, 11] and A.KNOT_SET in body
+    assert "*EQUATION terms on DOFs 4-6 of shell/beam nodes: ccx ignores them at a plain shell/beam " \
+           "node, so the 2 such node(s) got force-free knot beams" in rep.text()
+    assert "11, 4, 1., 5, 4, -1." in body and not conv.reduced_physics
+    # an explicit deck: ccx's explicit solver stops on knots, so the terms are lost (warned)
+    body, conv, rep = convert_str(BEAM_JOINT.format(join=EQ_JOIN, proc="*DYNAMIC, EXPLICIT\n, 1e-3\n"))
+    assert A.KNOT_SET not in body and "ccx takes them only at a knot, which stops its explicit solver" \
+        in rep.text()
+    assert "*EQUATION terms on rotations of shell/beam nodes in an explicit deck" in conv.reduced_physics
+    # translations only: no knot
+    trans = "*EQUATION\n" + "".join(f"2\n11, {d}, 1., 5, {d}, -1.\n" for d in range(1, 4))
+    body, _, _ = convert_str(BEAM_JOINT.format(join=trans, proc="*STATIC\n"))
+    assert A.KNOT_SET not in body
+
+
+TWO_KC = (HEX + "*NODE\n100, 0.5, 0.5, 1.5\n*NSET, NSET=NALL, GENERATE\n1, 8, 1\n*MATERIAL, NAME=M\n*ELASTIC\n"
+          "1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n{cards}*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n"
+          "4, 1, 3\n*STEP\n*STATIC\n*CLOAD\n100, 1, 5.\n100, 5, 2.\n*END STEP\n")
+
+
+SHELL_SOLID_KC = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                  "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, -1., 0., 1.\n13, -1., 1., 1.\n"
+                  "14, 0., 1., 1.\n100, 0., 0.5, 1.5\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+                  "*ELEMENT, TYPE=S4, ELSET=SH\n2, 11, 12, 13, 14\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+                  "*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n{cards}"
+                  "*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n12, 1, 6\n13, 1, 6\n*STEP\n*STATIC\n*CLOAD\n"
+                  "100, 1, 5.\n100, 5, 2.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+def test_legacy_kinematic_couplings_on_one_reference_node_become_one():
+    # two legacy cards on one reference node: two ccx couplings, which do not move as one body
+    # (u_x 0.0831 for 0.0615, the face not rigid; validate_with_ccx kinematic_coupling_cards_merged)
+    two = "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"
+    body, conv, rep = convert_str(TWO_KC.format(cards=two))
+    assert body.count("*COUPLING,") == 1 and "\n5\n6\n7\n8\n" in body
+    assert "2 *KINEMATIC COUPLING cards on reference node 100 (e.g.) -> one card" in rep.text()
+    assert not conv.reduced_physics
+    # a legacy card and a *COUPLING + *KINEMATIC of the same DOFs: one coupling
+    mixed = ("*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*SURFACE, NAME=SB, TYPE=NODE\n7\n8\n"
+             "*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n")
+    body, conv, rep = convert_str(TWO_KC.format(cards=mixed))
+    assert body.count("*COUPLING,") == 1 and "SURFACE=ABQ2CCX_REF100_COUPLED" in body
+    assert "*SURFACE, NAME=ABQ2CCX_REF100_COUPLED, TYPE=NODE\n5\n6\n7\n8\n" in body
+    assert "2 kinematic coupling cards on reference node 100" in rep.text() and not conv.reduced_physics
+    # other DOFs on the second card: warned, reduced physics
+    # CAE's per-DOF lines ('5, 1, 1' ... '5, 6, 6') beside a *COUPLING; one card of '1, 3' lines and
+    # one of '1, 6' lines on solid nodes, which have no rotations: one coupling each (35 % off)
+    perdof = "".join(f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7))
+    for cards in ("*KINEMATIC COUPLING, REF NODE=100\n" + perdof + mixed.split("\n", 3)[3],
+                  two.replace("5, 1, 6\n6, 1, 6", "5, 1, 3\n6, 1, 3")):
+        body, conv, rep = convert_str(TWO_KC.format(cards=cards))
+        assert body.count("*COUPLING,") == 1 and not conv.reduced_physics, cards
+    # solid members with other lines ('5, 1, 3' / '6, 1, 6') beside a *COUPLING: one coupling too
+    body, conv, _ = convert_str(TWO_KC.format(cards=mixed.replace("5, 1, 6\n6, 1, 6", "5, 1, 3\n6, 1, 6")))
+    assert body.count("*COUPLING,") == 1 and not conv.reduced_physics
+    # one card of '1, 6' lines on solid and shell members is never split (it gave two couplings,
+    # 27 % off): the solid members join the shells' group
+    body, conv, _ = convert_str(SHELL_SOLID_KC.format(cards="*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
+        f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))))
+    assert body.count("*COUPLING,") == 1 and not conv.reduced_physics
+    other = two.replace("7, 1, 6\n8, 1, 6", "7, 1, 2\n8, 1, 2")
+    _, conv, rep = convert_str(TWO_KC.format(cards=other))
+    assert any("kinematic couplings of different DOFs" in r for r in conv.reduced_physics)
+
+
+def test_rotation_lines_of_a_coupling_on_solid_nodes_are_no_reduced_physics():
+    # CAE writes a partial DOF selection as lines '1, 1' ... '6, 6': on solid nodes there are no
+    # rotations to couple, the output is exact — no 'rotations are NOT coupled' warning or flag
+    lines = "".join(f"{d}, {d}\n" for d in range(1, 7))
+    deck = (TWO_KC.format(cards="*NSET, NSET=TOPN\n5, 6, 7, 8\n*SURFACE, NAME=TOP, TYPE=NODE\nTOPN\n"
+                                "*COUPLING, CONSTRAINT NAME=C, REF NODE=100, SURFACE=TOP\n*KINEMATIC\n" + lines))
+    body, conv, rep = convert_str(deck)
+    assert not conv.reduced_physics and "rotations are NOT coupled" not in rep.text()
+    assert "line of DOFs 4-6 on nodes without rotations" in rep.text()
+    legacy = TWO_KC.format(cards="*NSET, NSET=TOPN\n5, 6, 7, 8\n*KINEMATIC COUPLING, REF NODE=100\n"
+                                 "TOPN, 1, 3\nTOPN, 4, 6\n")
+    _, conv, rep = convert_str(legacy)
+    assert not conv.reduced_physics and "rotations are NOT coupled" not in rep.text()
+
+
+# a 10-element beam, a connector at its end node 11 to node 21 of another, an orientation OH
+BEAM_PAIR = ("*NODE\n" + "".join(f"{1 + i}, {float(i)}, 0., 0.\n" for i in range(11)) +
+             "".join(f"{21 + i}, {11.0 + i}, 0., 0.\n" for i in range(11)) +
+             "*ELEMENT, TYPE=B31, ELSET=BEAMS\n" + "".join(f"{1 + i}, {1 + i}, {2 + i}\n" for i in range(10)) +
+             "".join(f"{21 + i}, {21 + i}, {22 + i}\n" for i in range(10)) +
+             "*BEAM SECTION, ELSET=BEAMS, MATERIAL=STEEL, SECTION=RECT\n0.5, 0.5\n0., 1., 0.\n*MATERIAL, "
+             "NAME=STEEL\n*ELASTIC\n210000., 0.3\n*ORIENTATION, NAME=OH\n0., 1., 0., -1., 0., 0.\n"
+             "*ELEMENT, TYPE=CONN3D2, ELSET=CH\n101, 11, 21\n{conn}*BOUNDARY\n1, 1, 6\n31, 2, 4\n"
+             "*STEP{nl}\n*STATIC\n*CLOAD\n21, 3, 1.\n*END STEP\n")
+# two blocks 0.5 apart joined at four node pairs by connectors
+CONN_BLOCKS = (HEX + "*NODE\n" + "".join(f"{11 + i}, {x}., {y}., 1.5\n{15 + i}, {x}., {y}., 2.5\n"
+                                        for i, (x, y) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))) +
+               "*ELEMENT, TYPE=C3D8, ELSET=UP\n2, 11, 12, 13, 14, 15, 16, 17, 18\n*SOLID SECTION, ELSET=EALL, "
+               "MATERIAL=STEEL\n*SOLID SECTION, ELSET=UP, MATERIAL=STEEL\n*MATERIAL, NAME=STEEL\n*ELASTIC\n"
+               "210000., 0.3\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n15, 16, 17, 18\n"
+               "*ELEMENT, TYPE=CONN3D2, ELSET=CJ\n101, 5, 11\n102, 6, 12\n103, 7, 13\n104, 8, 14\n{conn}"
+               "*BOUNDARY\nBOT, 1, 3\n*STEP{nl}\n*STATIC\n*CLOAD\nTOP, 1, 10.\n*END STEP\n")
+LOST = "connector behaviour, motion or load on the rotation components of a LINK or rigid AXIAL connector"
+
+
+def test_connector_leftovers_warned():
+    # LINK, ROTATION: the link is written, its rotation springs are not (they were said written)
+    beh = ("*CONNECTOR BEHAVIOR, NAME=B1\n" + "".join(f"*CONNECTOR ELASTICITY, COMPONENT={c}\n1000.,\n"
+                                                      for c in (4, 5, 6)))
+    body, conv, rep = convert_str(BEAM_PAIR.format(conn="*CONNECTOR SECTION, ELSET=CH, BEHAVIOR=B1\n"
+                                                        "LINK, ROTATION\nOH,\n" + beh, nl=""))
+    assert LOST in conv.reduced_physics and "written as its distance constraint" in rep.text()
+    assert "written with the *CONNECTOR SECTIONs that use it" not in rep.text()
+    body, conv, rep = convert_str(BEAM_PAIR.format(conn="*CONNECTOR SECTION, ELSET=CH\nLINK,\n", nl=""))
+    assert not conv.reduced_physics
+    # connectors without a section, an undefined behaviour, a section on a set without connectors
+    _, conv, rep = convert_str(CONN_BLOCKS.format(conn="", nl=""))
+    assert "4 connector element(s) (e.g. 101) in no *CONNECTOR SECTION" in rep.text()
+    assert "connector elements without a *CONNECTOR SECTION" in conv.reduced_physics
+    _, conv, rep = convert_str(CONN_BLOCKS.format(conn="*CONNECTOR SECTION, ELSET=CJ, BEHAVIOR=MISSING\n"
+                                                       "CARTESIAN,\n", nl=""))
+    assert "BEHAVIOR=MISSING: no *CONNECTOR BEHAVIOR of that name" in rep.text()
+    assert "*CONNECTOR SECTION naming an undefined *CONNECTOR BEHAVIOR" in conv.reduced_physics
+    _, conv, _ = convert_str(CONN_BLOCKS.format(conn="*ELSET, ELSET=NONE\n1\n*CONNECTOR SECTION, "
+                                                     "ELSET=NONE\nJOIN,\n*CONNECTOR SECTION, ELSET=CJ\n"
+                                                     "JOIN,\n", nl=""))
+    assert "connector section on an element set without connector elements" in conv.reduced_physics
+    # rotation springs on rotations only the connector has: left out, noted
+    coupled = ("*CONNECTOR SECTION, ELSET=CJ, BEHAVIOR=B\nCARTESIAN, CARDAN\n*CONNECTOR BEHAVIOR, NAME=B\n"
+               "*CONNECTOR ELASTICITY, COMPONENT=1\n100.,\n*CONNECTOR ELASTICITY, COMPONENT=4\n70.,\n")
+    _, conv, rep = convert_str(CONN_BLOCKS.format(conn=coupled, nl=""))
+    assert "on a rotation only the connector has (a node without rotations of its own) left out" in rep.text()
+
+
+def test_connector_springs_between_solid_nodes_under_nlgeom():
+    # a CARTESIAN spring between nodes without rotations of their own under NLGEOM: Abaqus gives
+    # node a connector-only rotations its directions follow and asks for BCs on them; without
+    # them the directions are kept fixed, as those BCs do (it was commented out)
+    spring = ("*CONNECTOR SECTION, ELSET=CJ, BEHAVIOR=BEH\nCARTESIAN,\n*CONNECTOR BEHAVIOR, NAME=BEH\n"
+              "*CONNECTOR ELASTICITY, COMPONENT=1\n100.,\n")
+    body, conv, rep = convert_str(CONN_BLOCKS.format(conn=spring, nl=", NLGEOM"))
+    assert "** *CONNECTOR SECTION" not in body and "TYPE=SPRINGA" in body
+    assert "the directions are kept fixed, as such BCs keep them" in rep.text()
+    assert not conv.reduced_physics
+    # ... but where the deck turns node a's connector-only rotation (prescribed nonzero, a moment,
+    # an equation on it), Abaqus' directions turn with it (0.5 rad: 37 % off with fixed ones):
+    # commented out, reduced physics, as before
+    for turn in ("*BOUNDARY\n5, 6, 6, 0.5\n", "*EQUATION\n2\n5, 6, 1., 11, 1, -1.\n",
+                 "*ELEMENT, TYPE=CONN3D2, ELSET=C3\n105, , 5\n*CONNECTOR SECTION, ELSET=C3\nREVOLUTE,\n"):
+        deck = CONN_BLOCKS.format(conn=spring + turn, nl=", NLGEOM")
+        if "REVOLUTE" in turn:              # (another connector's motion turns node a)
+            deck = deck.replace("*CLOAD\nTOP, 1, 10.\n", "*CLOAD\nTOP, 1, 10.\n*CONNECTOR MOTION\n105, 4, 0.5\n")
+        body, conv, rep = convert_str(deck)
+        assert "** *CONNECTOR SECTION, ELSET=CJ" in body and conv.reduced_physics, turn
+    # nothing turns node a: a zero rotation BC from step 2 on, a zero velocity: written
+    for later in ("*BOUNDARY\n5, 4, 6\n", "*BOUNDARY, TYPE=VELOCITY\n5, 6, 6, 0.\n"):
+        deck = CONN_BLOCKS.format(conn=spring, nl=", NLGEOM") + f"*STEP, NLGEOM\n*STATIC\n{later}*END STEP\n"
+        body, conv, rep = convert_str(deck)
+        assert "** *CONNECTOR SECTION" not in body and not conv.reduced_physics, later
+        assert "the directions are kept fixed" in rep.text()
+    # a HINGE under NLGEOM is commented out; its knot beams stay, said so (not 'got knot beams')
+    _, _, rep = convert_str(BEAM_PAIR.format(conn="*CONNECTOR SECTION, ELSET=CH\nHINGE,\nOH,\n", nl=", NLGEOM"))
+    assert "knot beams made for connectors that are then left out stay" in rep.text()
+    assert "whose rotations a connector constrains got force-free knot beams" not in rep.text()
+
+
+def test_mpc_continuation_and_odd_constraint_cards():
+    # an *MPC line whose first field is 0 continues the line before (*MPC: 'enter 0 on the next
+    # line to indicate that it is a continuation line'); it was read as a user MPC of type 0
+    deck = TWO_KC.format(cards="*MPC\nBEAM, 100,\n0, 5\n")
+    body, conv, rep = convert_str(deck)
+    assert "user type 0" not in rep.text() and "*RIGID BODY, NSET=" in body
+    # (a user MPC's too: 'enter 0 on the next line' holds for the user form as well)
+    assert convert_str(TWO_KC.format(cards="*MPC, USER\n5, 100, 5\n0, 6, 7\n"))[1]._mpc_fields(
+        A.Block("MPC", A.OrderedDict([("USER", None)]), ["5, 100, 5", "0, 6, 7"])) == [["5", "100", "5", "6", "7"]]
+    # two *RIGID BODY cards on one reference node (Abaqus rejects it): warned
+    rb = "*NSET, NSET=A\n5, 6\n*NSET, NSET=B\n7, 8\n*RIGID BODY, REF NODE=100, TIE NSET=A\n" \
+         "*RIGID BODY, REF NODE=100, TIE NSET=B\n"
+    _, _, rep = convert_str(TWO_KC.format(cards=rb))
+    assert "Two *RIGID BODY cards on one REF NODE (e.g. node 100; Abaqus rejects this)" in rep.text()
+    # a *COUPLING with no *KINEMATIC / *DISTRIBUTING (ccx stops on it): commented out, warned
+    alone = "*NSET, NSET=TOPN\n5, 6, 7, 8\n*SURFACE, NAME=TOP, TYPE=NODE\nTOPN\n" \
+            "*COUPLING, CONSTRAINT NAME=C, REF NODE=100, SURFACE=TOP\n"
+    body, _, rep = convert_str(TWO_KC.format(cards=alone))
+    assert "** *COUPLING, CONSTRAINT NAME=C" in body and \
+        "*COUPLING without a *KINEMATIC or *DISTRIBUTING card after it" in rep.text()
 
 
 def test_boundary_line_with_a_non_numeric_last_dof():
