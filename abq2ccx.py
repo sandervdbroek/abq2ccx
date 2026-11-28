@@ -26884,6 +26884,12 @@ class _Axes:
         not define that axis (frame_defined)."""
         ori = b.uparam("ORIENTATION")
         where = f"*{b.keyword} {(b.param('ELSET') or '').strip()}, STACK DIRECTION=ORIENTATION"
+        if b.keyword == "SOLID SECTION":
+            # (Keywords *SOLID SECTION: STACK DIRECTION=1, 2 or 3; "Solid (continuum) elements":
+            # Abaqus/CAE's "From orientation", not described)
+            self.report.note(f"{where}: the Keywords guide gives a composite solid section 1, 2 or 3 "
+                             f"only; stacked as a continuum shell is, along the element direction "
+                             f"closest to the orientation's rotation axis.", once=True)
         src = self._point_axes.get(ori)        # (a per-element copy: its system's axes)
         if ori in self._orient_axes or src:
             a, bb, system = src[:3] if src else self.orientations[ori]
