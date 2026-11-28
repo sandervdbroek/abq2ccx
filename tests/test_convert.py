@@ -30416,6 +30416,79 @@ def test_no_output_overwrites_an_abaqus_deck():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_a_log_abq2ccx_did_not_write_is_kept():
+    # -o model.inp overwrote a model.log of another program's
+    d = tempfile.mkdtemp()
+    real = A.Converter.convert
+    try:
+        deck, = _write_decks(d, deck=HEX_MODEL)
+        out, log = os.path.join(d, "model.inp"), os.path.join(d, "model.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("my job's log\n")
+        code, err, _ = _cli([deck, "-o", out])
+        assert code == 0 and _read(log) == "my job's log\n", err
+        assert "is no log abq2ccx wrote" in err and "Full report: at the top of the converted deck" in err, err
+
+        def boom(self, blocks):
+            raise RuntimeError("boom")
+        A.Converter.convert = boom
+        code, err, _ = _cli([deck, "-o", out])
+        A.Converter.convert = real
+        assert code == 4 and _read(log) == "my job's log\n" and "rerun with --debug" in err, err
+        # a log of abq2ccx's, an older one too, an empty one and a new one are written
+        for ours in ("[NOTE] an older report\n", "No conversion issues were flagged.\n",
+                     "abq2ccx 1.7.0 (Python 3.12.1) failed converting x\n", "", None):
+            if ours is None:
+                os.remove(log)
+            else:
+                with open(log, "w", encoding="utf-8") as fh:
+                    fh.write(ours)
+            assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx "), ours
+        assert _cli([deck, "-o", out, "--quiet"])[0] == 0 and _read(log).startswith("abq2ccx ")
+    finally:
+        A.Converter.convert = real
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_output_to_stdout_is_a_usage_error():
+    # "-o -" wrote a file named "-" and its "-.log"
+    d = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    try:
+        deck, = _write_decks(d, deck=HEX_MODEL)
+        os.chdir(d)
+        code, err, out = _cli([deck, "-o", "-"])
+        assert code == 2 and "-o - (stdout) is not taken" in err and out == "", err
+        assert sorted(os.listdir(d)) == ["deck.inp"]
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_fortran_comments_that_name_keywords_stay_in_the_source():
+    # "*     NODE, element numbers" or "*STEP, uses" ended the *USER SUBROUTINE's source, and
+    # the Fortran after it was read as cards
+    source = ("*User Subroutines\n      SUBROUTINE X\n*     NODE, element numbers\n*STEP, uses\n"
+              "*NODE, element numbers\n      END\n")
+    deck = HEX_MODEL + source + "*Material, name=MX\n*Elastic\n1., 0.\n*Step\n*Static\n*End Step\n"
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    i = [b.keyword for b in blocks].index("USER SUBROUTINES")
+    assert len(blocks[i].data) == 5 and blocks[i + 1].keyword == "MATERIAL", blocks[i:i + 3]
+    for line in ("*Node", "*Step, nlgeom", "*STEP, NLGOEM=YES", "*Material, name=M",
+                 "*Restart,write,frequency=10", "*ENDSTEP"):
+        assert A._ends_source(line), line
+    for line in ("*     NODE, element numbers", "* STEP", "     *STEP", "*STEP, uses", "*-----",
+                 "*NODE, element numbers", "*SOME text"):
+        assert not A._ends_source(line), line
+
+
 def test_two_inputs_with_one_output_name_are_a_usage_error():
     # a/m.inp b/m.inp --outdir out left one out/m_ccx.inp and "converted 2/2"
     d = tempfile.mkdtemp()

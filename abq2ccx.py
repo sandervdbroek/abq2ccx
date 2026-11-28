@@ -1682,10 +1682,19 @@ SOURCE_CARDS = frozenset({"USER SUBROUTINE", "USER SUBROUTINES"})
 
 def _ends_source(line: str) -> bool:
     """Whether ``line``, which begins with "*" after any blanks, is the next keyword line where
-    it stands among the Fortran of a *USER SUBROUTINE: one with a keyword known, in column 1.
+    it stands among the Fortran of a *USER SUBROUTINE: a known keyword right after the "*" in
+    column 1, whose parameters, if it gives any, include one it takes or one with a value.
     Else it is a line of the source: a continuation has its "*" in column 6, and a "*" in
-    column 1 also starts a Fortran comment."""
-    return line.startswith("*") and known_keyword(parse_keyword_line(line, {})[0])
+    column 1 also starts a Fortran comment ("*     NODE, element numbers", "*STEP, uses")."""
+    if not line.startswith("*") or not line[1:2].isalpha():
+        return False
+    keyword = parse_keyword_line(line, {})[0]
+    if not known_keyword(keyword):
+        return False
+    given = [t.strip() for t in _split_commas(line)[1:] if t.strip()]
+    takes = ABAQUS_PARAMS.get(keyword)
+    return not given or takes is None or any("=" in t or _abbreviation(t, tuple(takes))[0]
+                                             for t in given)
 
 
 def known_keyword(keyword: str) -> bool:
@@ -55069,7 +55078,7 @@ def _imperfection_run(path: str, args, job: str, step: int, group: List[dict], p
     try:
         with open(p1, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as fh:
             fh.write("\n".join(lines) + "\n")
-        if not args.no_log:
+        if not args.no_log and not _log_problem(os.path.splitext(p1)[0] + ".log"):
             with open(os.path.splitext(p1)[0] + ".log", "w", encoding="utf-8",
                       errors="backslashreplace", newline="\n") as fh:
                 fh.write(rep.text())
@@ -55182,6 +55191,24 @@ def _output_problem(out: str, inputs: Sequence[str]) -> Optional[str]:
         return ("exists and is no deck abq2ccx wrote, so it is not overwritten: name another "
                 "output, or remove the file first")
     return None
+
+
+# how a .log of abq2ccx's begins (before 1.7 with the report itself)
+_OWN_LOG = re.compile(r"abq2ccx \d+\.|\[(?:NOTE|WARNING)\] |No conversion issues were flagged\.")
+
+
+def _log_problem(path: str) -> Optional[str]:
+    """Why the report must not be written to the .log file ``path``, or None: it holds
+    something abq2ccx did not write."""
+    if not os.path.isfile(path) or not os.path.getsize(path):
+        return None                             # (new or empty; a folder: said when written)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(64)
+    except OSError:
+        head = ""
+    return None if _OWN_LOG.match(head) else \
+        "exists and is no log abq2ccx wrote, so it is not overwritten"
 
 
 def _unreadable(path: str) -> Optional[str]:
@@ -55320,7 +55347,8 @@ def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict
     trace = traceback.format_exc()
     place = _crash_place(exc, report)
     log = None
-    if not (args.check or args.no_log):
+    if not (args.check or args.no_log) and \
+            not _log_problem(os.path.splitext(_output_path(path, args))[0] + ".log"):
         log = os.path.splitext(_output_path(path, args))[0] + ".log"
         try:
             if args.outdir and not args.output:
@@ -55413,7 +55441,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             return _crashed(path, args, report, exc)
     text = "\n".join(report.header_comment_lines() + body) + "\n"
 
-    wrote = False
+    wrote = logged = False
     if not args.check:
         try:
             with open(out_path, "w", encoding="utf-8", errors="backslashreplace",
@@ -55422,14 +55450,18 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             wrote = True
         except OSError as exc:
             return _failed(path, args, report, 1, f"cannot write {out_path}: {exc}")
-        if not args.no_log:
-            log_path = os.path.splitext(out_path)[0] + ".log"
+        log_path = os.path.splitext(out_path)[0] + ".log"
+        why = None if args.no_log else _log_problem(log_path)
+        if why:
+            sys.stderr.write(f"abq2ccx: {log_path} {why}; the report is at the top of {out_path}.\n")
+        elif not args.no_log:
             try:
                 with open(log_path, "w", encoding="utf-8", errors="backslashreplace",
                           newline="\n") as fh:
                     fh.write(f"abq2ccx {__version__}: {path} -> {out_path} ({len(conv.geom.nodes)} "
                              f"nodes, {len(conv.geom.elements)} elements, {report.summary()})\n\n")
                     fh.write(report.text())
+                logged = True
             except OSError as exc:
                 sys.stderr.write(f"abq2ccx: cannot write {log_path}: {exc}\n")
 
@@ -55437,7 +55469,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         verb = "checked" if args.check else f"wrote {out_path} from"
         where = ([] if args.check else
                  [f"  Full report: {os.path.splitext(out_path)[0]}.log (and at the top of the "
-                  f"converted deck)"] if not args.no_log else
+                  f"converted deck)"] if logged else
                  ["  Full report: at the top of the converted deck"])
         width = report_width()
         head = [f"abq2ccx {__version__}: {verb} {path}",
@@ -55702,6 +55734,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     continue
                 seen.add(_path_key(p))
             inputs.append(p)
+    if args.output == "-":
+        ap.error("-o - (stdout) is not taken: the converted deck goes to a file, which ccx reads "
+                 "as <job>.inp, with its .log beside it; name the output file")
     if args.output and len(inputs) - len(done) > 1:
         ap.error("-o/--output is only valid with a single input; use --outdir for batches")
     if args.run and args.output and not args.output.endswith(".inp"):
