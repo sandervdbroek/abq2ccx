@@ -963,6 +963,11 @@ entries. The GitHub release notes use the same section.
     have (also part 1's and PR 44's 2.23-only ones); the report's last line counts them,
     `--json` has `reduced_physics_ccx_223`.
   - `validate_with_ccx.py dynamic_from_stressed_state` (E1, converted for the running ccx).
+  - For a 2.24 target an explicit-step hold or a zero velocity on a `*TRANSFORM` node's
+    translation is written FIXED (`_holds_for_target`; 2.24 reads the local value), and cards
+    that rely on 2.24 (that FIXED, a `*DAMAGE INITIATION` 2.23 would give to the last material)
+    carry a "** abq2ccx: needs ccx 2.24" line; `--run` warns once when the ccx is older than the
+    deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
 
