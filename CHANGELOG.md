@@ -185,6 +185,16 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **Reaction forces at supports the converter ties extra nodes to.** Where the converter gives a
+  node copies tied to it (`CPS4I` / `CPE4I` slabs, composite elements split into plies, a truss
+  end moved off a beam node, embedded elements, quadratic membranes), ccx's reaction at that
+  node left out the copies' share: a `CPS4I` edge printed half its reaction, a layered solid's
+  support a wrong total. A `*NODE PRINT` of RF over a node set now prints those copies with the
+  set, so its total is the applied load; where a copy is tied to nodes outside the set too, or a
+  spring or connector acts through a helper node, the converter says the total is short.
+* **`*MODEL CHANGE` on a layered element.** Removing (or adding) a composite element split into
+  plies by its number took its first ply only; it now takes every ply (2.6 % off on a two-ply
+  strip).
 
 ### Details
 
@@ -759,6 +769,25 @@ entries. The GitHub release notes use the same section.
   a cube corner, the same displacements as the load on that corner).
 * **Set-based `*EQUATION`s on numeric-looking set names** — node sets named `E1`, `E2` passed for
   node numbers and went to ccx unexpanded, which stops on them; they are now expanded.
+* **RF over node sets with tied copies** (task 193) — ccx's RF at a node of an element is its
+  elements' forces alone, without what an `*EQUATION` carries there (a node of no element but a
+  `MASS` gets the whole reaction). The routes that tie converter nodes to deck nodes register
+  them (`_rf_ties`: slab top nodes, ply interface nodes of composite solids, continuum-shell
+  edges and 20-node plies, truss end copies and hubs, pre-tension cut copies, quadratic
+  membrane solid nodes; embedded nodes from `_embed_rows`). A `*NODE PRINT` of RF over a set
+  prints `<set>_RF` instead: the set and every copy whose ties reach only its nodes of an
+  element (`_rf_print_set`, noted); the BCs keep the deck's set. Copies tied to the set and to
+  other nodes, and nodes a helper's scalar DOF carries a force to (springs and connector
+  components through helper nodes, `_rf_lost`), are warned. Where the deck asks for RF, held
+  nodes with such copies get one note (the `.frd`'s RF there is the node's own share); it
+  replaces the quadratic membranes' warning. `validate_with_ccx.py tied_node_reactions`: the
+  totals balance the applied load to 1e-13 on five routes (were 50 %, 120 %, 50 %, 48 % and
+  100 % off), on ccx 2.23 and 2.24.
+* **Split elements named by number** — `_element_pieces` maps a deck element's label to the
+  ccx elements it became (the plies of `_plan_ply_split`); `*MODEL CHANGE, TYPE=ELEMENT` data
+  lines use it (`_pieces_data`), as do element-labelled initial conditions and body loads.
+  `validate_with_ccx.py ply_model_change`: a split element removed by label equals the plies
+  written by hand (0 difference; was 2.7e-2).
 
 ## 1.7.0 (November 2026)
 
