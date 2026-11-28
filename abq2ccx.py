@@ -2701,7 +2701,8 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
     """(name, first constant) of material 1 of a ccx deck (``lines``, no *INCLUDE) as ccx reads
     it: the first *MATERIAL in the deck (ccx reads the material cards before the surface
     interactions, which it numbers after them), its first constant elcon(1,1,1) the first value
-    of the first data line of its last card in CCX_FIRST_CONSTANT_CARDS — for *ELASTIC,
+    of the first data line of its last card in CCX_FIRST_CONSTANT_CARDS (not a *USER MATERIAL,
+    TYPE=THERMAL, which ccx keeps in cocon: usermaterials.f) — for *ELASTIC,
     TYPE=ENGINEERING CONSTANTS the D1111 elastics.f makes of E1 .. nu23 — and 0 without one
     (a *DENSITY-only material).  (None, 0.0) without a *MATERIAL."""
     name: Optional[str] = None
@@ -2721,7 +2722,9 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
                 name = (params.get("NAME") or "").strip()
             elif kw == "STEP" and name is not None:
                 break
-            card = kw if name is not None and kw in CCX_FIRST_CONSTANT_CARDS else ""
+            card = kw if name is not None and kw in CCX_FIRST_CONSTANT_CARDS and not (
+                kw == "USER MATERIAL" and "".join((params.get("TYPE") or "").split()).upper() == "THERMAL") \
+                else ""
             eng = card == "ELASTIC" and "".join((params.get("TYPE") or "").split()).upper() \
                 .startswith("ENGINEERINGCONSTANTS")
             first = bool(card)
@@ -2742,6 +2745,67 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
         except (ValueError, ZeroDivisionError, IndexError):
             value = 0.0
     return name, value
+
+
+def ccx_state_count(lines: Sequence[str]) -> int:
+    """The number of state variables per integration point ccx reads *INITIAL CONDITIONS,
+    TYPE=SOLUTION with, nstate_, for a ccx deck (``lines``, no *INCLUDE): the model data's
+    largest *DEPVAR (allocation.f, depvars.f), at least 1 with *DEFORMATION PLASTICITY, raised
+    by the material and interaction cards ccx reads before the initial conditions (2.23 and 2.24
+    alike): a *FRICTION, a *GAP HEAT GENERATION, a *SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED,
+    a Johnson-Cook *PLASTIC or *RATE DEPENDENT to 9; a *PLASTIC on an isotropic *ELASTIC to 13,
+    on an orthotropic one to 20 (not HARDENING=USER); a *CREEP on an isotropic *ELASTIC to 14,
+    on an orthotropic one without *PLASTIC to 20 (LAW=USER: 7); a *MOHR COULOMB (HARDENING) to
+    7 (frictions.f, gapheatgenerations.f, surfacebehaviors.f, plastics.f, ratedependents.f,
+    creeps.f, mohrcoulombs.f, mohrcoulombhardenings.f)."""
+    n = 0
+    state: Optional[str] = None                 # the material's elastic form (nelcon(1, nmat))
+    depvar = False
+    for raw in lines:
+        t = raw.strip()
+        if not t or t.startswith("**"):
+            continue
+        if not t.startswith("*"):
+            if depvar:
+                head = t.split(",")[0].strip()
+                if _INT_TOKEN(head):
+                    n = max(n, int(head))
+            depvar = False
+            continue
+        kw, params = parse_keyword_line(t)
+        if kw == "STEP":
+            break
+        depvar = kw == "DEPVAR"
+
+        def flat(name: str) -> str:
+            return "".join((params.get(name) or "").split()).upper()
+        typ = flat("TYPE")
+        if kw == "MATERIAL":
+            state = None
+        elif kw == "ELASTIC":
+            state = "ortho" if typ.startswith(("ORTHO", "ENGINEERINGCONSTANTS")) else \
+                "aniso" if typ.startswith("ANISO") else "iso"
+        elif kw in ("HYPERELASTIC", "HYPERFOAM") or kw == "USER MATERIAL" and typ != "THERMAL":
+            state = None
+        elif kw == "PLASTIC" and flat("HARDENING") != "USER":
+            if flat("HARDENING") == "JOHNSONCOOK":
+                n = max(n, 9) if state == "iso" else n
+            elif state in ("iso", "ortho"):
+                n = max(n, 13 if state == "iso" else 20)
+                state += "-plastic"
+        elif kw == "CREEP":
+            if state in ("iso", "iso-plastic"):
+                n = max(n, 14)
+            elif state == "ortho":
+                n = max(n, 7 if flat("LAW") == "USER" else 20)
+        elif kw == "RATE DEPENDENT" and typ == "JOHNSONCOOK" or kw in ("FRICTION", "GAP HEAT GENERATION") \
+                or kw == "SURFACE BEHAVIOR" and flat("PRESSURE-OVERCLOSURE") == "TIED":
+            n = max(n, 9)
+        elif kw in ("MOHR COULOMB", "MOHR COULOMB HARDENING"):
+            n = max(n, 7)
+        elif kw == "DEFORMATION PLASTICITY":
+            n = max(n, 1)
+    return n
 
 
 # *ELASTIC TYPE -> its property values per data row (before the temperature)
@@ -21695,15 +21759,26 @@ class _Materials:
         if not rows:
             return list(b.data)
         changed = False
+        bad: List[str] = []                       # a negative or tiny one: as given, warned
         for r in rows:
-            for i in at:
+            for k, i in enumerate(at, 2):
                 try:
-                    zero = not r[i] or pf(r[i]) == 0.0
+                    d = pf(r[i]) if r[i] else 0.0
                 except ValueError:
-                    zero = False
-                if zero:
+                    continue
+                if d == 0.0:
                     r[i] = HYPER_D_OFF
                     changed = True
+                elif d < 1e-30:
+                    bad.append(f"D{k} = {r[i]}")
+        if bad:
+            what = ("ccx 2.24 stops on a D2 / D3 below 1e-30 ('compressibility coefficient ... is "
+                    "smaller than 1.e-30')" if self.ccx_at_least("2.24") else
+                    "ccx 2.23 replaces one whose absolute value is below 1e-10 by (0.1 / mu0)^i and "
+                    "takes a larger negative one as given")
+            self.report.warn(f"*HYPERELASTIC: {', '.join(dedup(bad))}: a compressibility coefficient "
+                             f"must be positive (0 drops the term in Abaqus); {what}. Correct the "
+                             f"deck.", once=True)
         if not changed:
             return list(b.data)
         self.report.note(f"*HYPERELASTIC: a zero or blank D{'2 / D3' if len(at) > 1 else '2'} written "
@@ -41462,11 +41537,9 @@ class _Loads:
         expanded = skipped = 0
         # fields by position: Abaqus reads a blank value as 0
         records = [r for r in merged_data_records(b) if any(r)]
-        sol_lines: Optional[Callable[[int, int, List[str]], List[str]]] = None
         if typ == "SOLUTION":
-            records, sol_lines = self._solution_records(b, head, records)
-            if sol_lines and not self.ccx_at_least("2.24"):
-                out = []                        # (a card per point: _solution_records)
+            records = self._solution_records(b, records)
+            self._solution_cards.append(b)          # (_solution_layout: where its warning is)
         tensor = typ in ("STRESS", "PLASTIC STRAIN")
         unrotated: Dict[Tuple[str, str], int] = {}
         general = 0
@@ -41499,7 +41572,8 @@ class _Loads:
                     continue
                 rows = self._ic_rows(typ, eid, ctype, v, n, unrotated) if v else None
                 for k in range(1, n + 1):
-                    out.extend(sol_lines(eid, k, vals) if sol_lines else
+                    # (a SOLUTION point on one line: _solution_layout lays it out as ccx reads it)
+                    out.extend([", ".join([str(eid), str(k)] + vals)] if typ == "SOLUTION" else
                                reflow([str(eid), str(k)] + (rows[k - 1] if rows else vals),
                                       MAX_ENTRIES_PER_LINE))
                 expanded += 1
@@ -41527,21 +41601,12 @@ class _Loads:
             return self._commented(b, f"*INITIAL CONDITIONS TYPE={typ} had no expandable records.")
         return out
 
-    def _solution_records(self, b: Block, head: str, records: List[List[str]]
-                          ) -> Tuple[List[List[str]], Optional[Callable[[int, int, List[str]], List[str]]]]:
-        """The records of *INITIAL CONDITIONS, TYPE=SOLUTION card ``b`` (label, values) and the
-        lines that write one integration point's values in ccx's layout (None: as before,
-        reflowed), for handle_initial_conditions.
-
-        Abaqus: label and 7 values on the first line, 8 on each further line of a record, to
-        the material's *DEPVAR count (one count in the deck tells the records apart; a blank
-        field is a 0, also at the end of a line).  ccx reads element, point and 6 values,
-        then 8 per line up to its number of state variables (the largest *DEPVAR; probed on
-        2.24, initialconditionss.f).  ccx 2.23 reads a point's first line only and stops
-        reading the card there (the rest of its lines 'cannot be interpreted', probed: one
-        card fills point 1 only); so for 2.23 each point gets its own card, and its further
-        lines only where they hold a value other than 0 (2.23 skips them with a warning, 2.24
-        reads them): warned, as 2.23 then starts those at 0."""
+    def _solution_records(self, b: Block, records: List[List[str]]) -> List[List[str]]:
+        """The records of *INITIAL CONDITIONS, TYPE=SOLUTION card ``b`` (label, values), for
+        handle_initial_conditions: Abaqus gives the label and 7 values on the first line, 8 on
+        each further line of a record, to the material's *DEPVAR count (one count in the deck
+        tells the records apart; a blank field is a 0, also at the end of a line).  Each
+        integration point goes out on one line, which _solution_layout writes as ccx reads it."""
         nsdv = next(iter(self._depvar_counts)) if len(self._depvar_counts) == 1 else None
         if nsdv and nsdv > 7:
             per = 1 + -(-(nsdv - 7) // 8)
@@ -41561,30 +41626,7 @@ class _Loads:
                              "them apart — each line was taken as its own record. Verify.",
                              once=True)
             self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION records misread")
-        count = max(self._depvar_counts) if self._depvar_counts else 0
-        if count <= 6:
-            return records, None
-        new = self.ccx_at_least("2.24")
-
-        def write(eid: int, k: int, vals: List[str]) -> List[str]:
-            v = (list(vals) + ["0."] * count)[:count]
-            first = [", ".join([str(eid), str(k)] + v[:6])]
-            rest = [", ".join(v[i:i + 8]) for i in range(6, count, 8)]
-            if new:
-                return first + rest
-            try:
-                keep = any(pf(x) != 0.0 for x in v[6:])
-            except ValueError:
-                keep = True
-            if keep:
-                self.report.warn(f"*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 of the {count} "
-                                 f"state variables of a point (it skips the further lines with a "
-                                 f"warning), so state variables 7-{count} start at 0 there; ccx 2.24 "
-                                 f"reads them all (--ccx-version 2.24).", once=True)
-                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
-                              "(ccx 2.23)")
-            return [head] + first + (rest if keep else [])
-        return records, write
+        return records
 
     def _geostatic_stresses(self, b: Block) -> List[str]:
         """*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC ``b`` as ccx's stresses at each integration
@@ -46153,6 +46195,59 @@ class _PostPasses:
         gone = set(drop)
         return [ln for i, ln in enumerate(out) if i not in gone]
 
+    def _solution_layout(self, out: List[str]) -> List[str]:
+        """The converted deck with its *INITIAL CONDITIONS, TYPE=SOLUTION cards (one line per
+        integration point: handle_initial_conditions) as ccx reads them: element, point and 6
+        values, then 8 a line, up to its number of state variables (initialconditionss.f;
+        ccx_state_count: the largest *DEPVAR, raised by *FRICTION, *PLASTIC, *CREEP and others),
+        a value Abaqus does not give 0 (probed on 2.24).  Up to 6: one line (16 entries at most).
+        ccx 2.23 reads a point's first line only and stops reading the card there (the rest of
+        its lines 'cannot be interpreted', probed: one card fills point 1 only); so for 2.23 each
+        point gets a card of its own, its further lines only where they hold a value other than
+        0 (2.23 skips them with a warning, 2.24 reads them): warned, as 2.23 then starts those
+        at 0."""
+        heads = [i for i, ln in enumerate(out) if ln[:1] == "*" and ln[1:2] != "*" and
+                 ln[1:].split(",")[0].strip().upper() == "INITIAL CONDITIONS" and
+                 (parse_keyword_line(ln.strip())[1].get("TYPE") or "").strip().upper() == "SOLUTION"]
+        if not heads:
+            return out
+        count = ccx_state_count(out)
+        new = self.ccx_at_least("2.24")
+        res: List[str] = list(out[:heads[0]])
+        cards = self._solution_cards if len(self._solution_cards) == len(heads) else [None] * len(heads)
+        for h, nxt, card in zip(heads, heads[1:] + [len(out)], cards):
+            end = next((j for j in range(h + 1, nxt) if out[j][:1] == "*"), nxt)
+            rows = [[x.strip() for x in ln.split(",")] for ln in out[h + 1:end] if ln.strip()]
+            if count <= 6:
+                res.append(out[h])
+                res += [ln for f in rows for ln in reflow(f, MAX_ENTRIES_PER_LINE)]
+                res += out[end:nxt]
+                continue
+            res += [] if not new else [out[h]]
+            lost = False
+            for f in rows:
+                v = (f[2:] + ["0."] * count)[:count]
+                first = [", ".join(f[:2] + v[:6])]
+                rest = [", ".join(v[i:i + 8]) for i in range(6, count, 8)]
+                if new:
+                    res += first + rest
+                    continue
+                try:
+                    keep = any(pf(x) != 0.0 for x in v[6:] if x)
+                except ValueError:
+                    keep = True
+                lost = lost or keep
+                res += [out[h]] + first + (rest if keep else [])
+            res += out[end:nxt]
+            if lost:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 of the {count} "
+                                 f"state variables of a point (it skips the further lines with a "
+                                 f"warning), so state variables 7-{count} start at 0 there; ccx 2.24 "
+                                 f"reads them all (--ccx-version 2.24).", once=True, at=card)
+                self._reduces("*INITIAL CONDITIONS, TYPE=SOLUTION state variables after the 6th "
+                              "(ccx 2.23)")
+        return res
+
     def _friction_slopes(self, out: List[str]) -> List[str]:
         """The converted deck with the stick slope of every *FRICTION line that has none
         (handle_friction writes mu only) written as ccx 2.23 filled it in: half the first
@@ -46172,10 +46267,12 @@ class _PostPasses:
             return out
         mat, e = ccx_first_material(out)
         if not (e > 0 and math.isfinite(e)):
-            self.report.warn(f"*FRICTION without a stick slope: ccx takes half the first elastic "
-                             f"constant of its first material ({mat or 'none'}), which is "
-                             f"{e:g}, so the interaction is frictionless in ccx. Give a stick slope "
-                             f"(the second field of the ccx *FRICTION line).", once=True)
+            why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
+                   if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
+                   "first material (") + f"{mat or 'none'}, which is {e:g} here)"
+            self.report.warn(f"*FRICTION without a stick slope: {why}, so the interaction is "
+                             f"frictionless in ccx. Give a stick slope (the second field of the ccx "
+                             f"*FRICTION line).", once=True)
             self._reduces("*FRICTION (no stick slope: frictionless in ccx)")
             return out
         x = e / 2.0
@@ -48088,6 +48185,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._has_sensitivity = False
         self._initial_stresses = False
         self._freq_contact = False                  # contact (plain *FREQUENCY / *BUCKLE drop it)
+        self._solution_cards: List[Block] = []      # the *INITIAL CONDITIONS, TYPE=SOLUTION written
         self._overclosed = False                    # one of them starts overclosed
         self._tdep_material = False                 # moduli or density tabulated over temperature
         self._expansion = False
@@ -49295,6 +49393,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
         out = self._short_fields(deck.render())     # last: every card is written
         out = self._friction_slopes(out)            # after it: the numbers as ccx reads them
+        out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
         if self.reduced_physics:
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "

@@ -170,8 +170,9 @@ entries. The GitHub release notes use the same section.
 * **`*FRICTION` stick slope** — `_friction_slopes`, a pass over the written deck: a `*FRICTION`
   line without a stick slope gets ccx 2.23's default, `elcon(1,1,1) / 2` (frictions.f): half the
   first constant of the deck's first `*MATERIAL` (`ccx_first_material`: the first value of its
-  last `*ELASTIC`, `*HYPERELASTIC`, `*HYPERFOAM`, `*USER MATERIAL` or `*DEFORMATION PLASTICITY`
-  card; D1111 for ENGINEERING CONSTANTS; 0 without one), which can be a material the converter
+  last `*ELASTIC`, `*HYPERELASTIC`, `*HYPERFOAM`, `*USER MATERIAL` (not `TYPE=THERMAL`) or
+  `*DEFORMATION PLASTICITY` card; D1111 for ENGINEERING CONSTANTS; 0 without one), which can be a
+  material the converter
   writes first (the knot beams'). ccx 2.24 applies the default only once the contact type is
   known, and reads `*FRICTION` before `*CONTACT PAIR`: the slope stayed 0 and the friction
   force 0. Checked against the default 2.23 printed for ten first materials. Where that
@@ -183,7 +184,7 @@ entries. The GitHub release notes use the same section.
   REDUCED POLYNOMIAL with N 2 or 3 is written as `1.E30` (`hyper_higher_ds`): ccx 2.24 stops on a
   D_i below 1e-30 ("compressibility coefficient D2 is smaller than 1.e-30"); ccx 2.23 replaced it
   by (0.1 / mu0)^i. The D1 warning follows the target: 2.23 replaces |D1| < 1e-10, 2.24 D1 < 1e-30
-  (negative ones too) (`HYPER_D_MIN`).
+  (negative ones too) (`HYPER_D_MIN`). A negative D2 / D3 (an input error) is warned, as given.
 * **Explicit stable increment** — `COURANT_FACTORS` per version: 2.24 raised C3D8R's factor from
   0.625 to 0.938 and C3D8I's from 0.125 to 0.9 (calcstabletimeincvol.f), so for 2.24 the output
   FREQUENCY of explicit steps is set from increments 1.5 (C3D8R, S4R, CPS4R, CPE4R, CAX4R,
@@ -193,8 +194,10 @@ entries. The GitHub release notes use the same section.
   node-based `*INITIAL CONDITIONS` lines on a node number no `*NODE` card of the written deck
   defines are left out, warned (ccx 2.23 skipped them with a warning, 2.24 stops: "does not
   exist"). `*EXPANSION` with a TYPE other than ISO / ORTHO / ANISO (SHORT FIBER) is commented out.
-* **`*INITIAL CONDITIONS, TYPE=SOLUTION`** — written as ccx reads it: element, point, 6 values,
-  then 8 a line up to the largest `*DEPVAR` (the converter wrote all values on one line, 16 to a
+* **`*INITIAL CONDITIONS, TYPE=SOLUTION`** — written as ccx reads it (`_solution_layout`, a pass
+  over the written deck): element, point, 6 values, then 8 a line up to ccx's number of state
+  variables (`ccx_state_count`: the largest `*DEPVAR`, raised to 9 by `*FRICTION`, to 13 or 20 by
+  `*PLASTIC`, to 14 or 20 by `*CREEP`, and by a few other cards) (the converter wrote all values on one line, 16 to a
   line, which ccx 2.24 read as values of the next record and 2.23 as nothing after point 1's
   sixth value). Abaqus' continuation lines keep their blank fields (a trimmed one shifted the
   values after it). For 2.23, whose reader stops reading the card after a point's first line,

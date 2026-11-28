@@ -28432,7 +28432,9 @@ def test_ccx_first_material_matches_the_default_ccx_223_printed():
               "*ELASTIC\n3000., 0.3\n*CREEP\n1e-10, 3., 0.": 1500.0,
               "*ELASTIC\n3000., 0.3\n*PLASTIC\n10.,0.\n20.,1.": 1500.0,
               "*ELASTIC, TYPE=ANISO\n1500.,200.,900.,300.,250.,800.,0.,0.\n0.,100.,0.,0.,0.,0.,110.,0."
-              "\n0.,0.,0.,0.,120.,20.": 750.0}
+              "\n0.,0.,0.,0.,120.,20.": 750.0,
+              # a thermal user material is ccx's cocon, not elcon (usermaterials.f; PR 44 review)
+              "*HYPERELASTIC, NEO HOOKE\n80., 0.001\n*USER MATERIAL, TYPE=THERMAL, CONSTANTS=1\n45.": 40.0}
     for cards, half in firsts.items():
         lines = ["*NODE", "1, 0., 0., 0.", "** a comment", "*MATERIAL, NAME=AAA"] + cards.split("\n") + steel
         name, e = A.ccx_first_material(lines)
@@ -28452,7 +28454,10 @@ def test_friction_gets_ccx_223s_default_stick_slope():
     first = deck.replace("*Material, name=M\n", "*Material, name=A\n*Density\n1.\n*Material, name=M\n")
     body, conv, rep = convert_str(first)
     assert "*FRICTION\n0.3,\n" in body and "*FRICTION (no stick slope: frictionless in ccx)" in \
-        conv.reduced_physics and "first material (A), which is 0" in rep.text(), rep.text()
+        conv.reduced_physics and "ccx 2.23 takes half the first constant of its first material (A, " \
+        "which is 0 here)" in rep.text(), rep.text()
+    _, _, rep = convert_str(first, ccx_version="2.24")
+    assert "ccx 2.24 takes none (ccx 2.23 took half the first constant" in rep.text(), rep.text()
     # a slope given in Abaqus' second field is a slip rate etc.: never passed on (handle_friction)
     body, _, _ = convert_str(deck.replace("0.3\n*Step", "0.3, 0.1\n*Step"))
     assert "*FRICTION\n0.3, 105000.0\n" in body
@@ -28479,6 +28484,11 @@ def test_hyperelastic_zero_higher_d_written_as_1e30():
                        ("*Hyperelastic, ogden", "1., 2., 0.")):
         rows, _, rep = hyper(card, data)
         assert rows == [data] and "1.E30" not in rep.text(), (card, rows)
+    # a negative (or tiny) D2: an input error, warned per target, not rewritten
+    for v, what in (("2.23", "takes a larger negative one as given"), ("2.24", "ccx 2.24 stops on a D2 / D3")):
+        rows, _, rep = hyper("*Hyperelastic, yeoh", "0.5, -0.01, 0.001, 0.02, -1e-3, 0.", ccx_version=v)
+        assert rows == ["0.5, -0.01, 0.001, 0.02, -1e-3, 1.E30"] and "D2 = -1e-3: a compressibility " \
+            "coefficient must be positive" in rep.text() and what in rep.text(), (v, rep.text())
 
 
 def test_hyperelastic_d1_warning_follows_the_target():
@@ -28623,6 +28633,35 @@ def test_initial_solution_written_in_ccxs_layout():
     # up to 6 state variables: one line per point, as before
     body, _, _ = convert_str(deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3."))
     assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3.\n1, 2, 1., 2., 3.\n" in body
+    # ccx reads as many as its state variable count, which *FRICTION raises to 9 (PR 44 review:
+    # 2.24 took the next point's line as the continuation)
+    fric = deck.replace("*Depvar\n10", "*Depvar\n3").format("EALL, 1., 2., 3.").replace(
+        "*Step", "*Surface Interaction, name=SI\n*Friction\n0.2\n*Step")
+    body, _, _ = convert_str(fric, ccx_version="2.24")
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 0., 0., 0.\n0., 0., 0.\n1, 2, " in body, body
+
+
+def test_ccx_state_count_follows_the_cards_that_raise_it():
+    # ccx's nstate_ when it reads *INITIAL CONDITIONS, TYPE=SOLUTION: the largest *DEPVAR, and
+    # what material and interaction cards raise it to (the same in 2.23 and 2.24)
+    def count(*cards):
+        return A.ccx_state_count(["*NODE", "1, 0., 0., 0.", "*MATERIAL, NAME=M", *cards, "*STEP",
+                                  "*DEPVAR", "99"])
+    assert count() == 0 and count("*DEPVAR", "4,") == 4 and count("*DEFORMATION PLASTICITY", "1., 2.") == 1
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC", "1., 0.") == 13
+    assert count("*ELASTIC, TYPE=ORTHO", "1.,1.,1.,1.,1.,1.,1.,1.", "1.", "*PLASTIC", "1., 0.") == 20
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC, HARDENING=JOHNSON COOK", "1., 1., 1., 1., 1., 1.") == 9
+    assert count("*ELASTIC", "1., 0.3", "*PLASTIC, HARDENING=USER") == 0
+    assert count("*ELASTIC", "1., 0.3", "*CREEP", "1e-9, 3., 0.") == 14
+    assert count("*ELASTIC, TYPE=ENGINEERING CONSTANTS", "1.,1.,1.,0.,0.,0.,1.,1.", "1.", "*CREEP",
+                 "1e-9, 3., 0.") == 20
+    assert count("*ELASTIC, TYPE=ORTHO", "1.,1.,1.,1.,1.,1.,1.,1.", "1.", "*CREEP, LAW=USER") == 7
+    assert count("*ELASTIC, TYPE=ANISO", "1.", "*CREEP", "1e-9, 3., 0.") == 0
+    assert count("*SURFACE INTERACTION, NAME=I", "*FRICTION", "0.2,") == 9
+    assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TIED", "1e6") == 9
+    assert count("*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1e6") == 0
+    assert count("*ELASTIC", "1., 0.3", "*RATE DEPENDENT, TYPE=JOHNSON COOK", "1., 1.") == 9
+    assert count("*DEPVAR", "25", "*ELASTIC", "1., 0.3", "*PLASTIC", "1., 0.") == 25
 
 
 def test_run_names_a_divergence_without_error_line():
