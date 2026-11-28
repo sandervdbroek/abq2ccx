@@ -1,6 +1,6 @@
 *HEADING
  C3D8 cantilever whose end face is kinematically coupled to a loaded reference node with a bare
- *KINEMATIC (Abaqus: all DOFs constrained); the check swaps in *RIGID BODY on the same face.
+ KINEMATIC card (Abaqus: all DOFs constrained); the check swaps in a rigid body on the same face.
 *NODE
 1, 0.0, 0.0, 0.0
 2, 1.0, 0.0, 0.0

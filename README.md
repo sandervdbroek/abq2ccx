@@ -79,7 +79,7 @@ references: [keywords](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/k
 constitutive behaviour ccx lacks (concrete damaged plasticity, user hardening, Chaboche
 back-stresses, field-dependent properties), an element formulation, a section control, a
 constraint or interaction, a load — is named in a "Reduced physics" warning at the end of
-the report (`Converter.reduced_physics` in the API): ccx then runs, but not the deck's own
+the report (`result.reduced_physics` in the API): ccx then runs, but not the deck's own
 problem.
 
 **`--approximate`** (off by default) lets the converter reframe what ccx cannot run exactly

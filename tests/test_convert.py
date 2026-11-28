@@ -6085,7 +6085,7 @@ def test_perturbation_static_before_general_step_warns():
 
 def test_eigen_data_line_layouts():
     body, _, _ = convert_str(HEX + "*Step\n*Frequency, eigensolver=subspace\n4, 20000.\n*End Step\n")
-    assert "*FREQUENCY\n4, \n" in body + "\n" or "*FREQUENCY\n4,\n" in body + "\n"
+    assert "*FREQUENCY\n4, , 22500.\n" in body + "\n"   # (Abaqus' maximum, raised by 12.5 %: ccx's upper bound)
     body, _, _ = convert_str(HEX + "*Step\n*Buckle, eigensolver=lanczos\n5, 0., 100., 7\n*End Step\n")
     assert "*BUCKLE\n5\n" in body + "\n"
     body, _, _ = convert_str(HEX + "*Step\n*Frequency\n, 0., 60.\n*End Step\n")
@@ -6338,9 +6338,9 @@ def test_report_says_where_each_card_is():
         text = rep.text()
         assert "[WARNING] model/mesh.inp:16: *INCLUDE without INPUT= ignored.\n" in text
         assert "[NOTE] model/mesh.inp:14: *NGEN increment 0 read as the default 1.\n" in text
-        assert "[WARNING] main.inp:10: *FOOBAR has no CalculiX equivalent" in text
+        assert "[WARNING] main.inp:10: *FOOBAR: unknown keyword" in text
         assert "[NOTE] main.inp:3: *PARAMETER: resolved 1 parameter(s)" in text   # (its card)
-        assert "** [WARNING] main.inp:10: *FOOBAR has no CalculiX equivalent" in \
+        assert "** [WARNING] main.inp:10: *FOOBAR: unknown keyword" in \
             "\n".join(rep.header_comment_lines())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -16574,9 +16574,10 @@ def test_shell_beam_rotations_in_steps_ccx_runs_nonlinear_warned():
         _, conv, _ = convert_str(frame.replace("*Step", "*Boundary\n" + bc + "*Step"))
         assert conv.reduced_physics == [FINITE_ROT], bc
     # held in the model data, released by a later *BOUNDARY, OP=NEW before the NLGEOM step
+    # (a plastic model: the release also differs from Abaqus' ramped reaction, _warn_released_bcs)
     _, conv, _ = convert_str(held.replace("*End Step\n", "*End Step\n*Step\n*Static\n*Boundary, "
                                           "op=NEW\n1, 1, 6\n*End Step\n"))
-    assert conv.reduced_physics == [FINITE_ROT]
+    assert [r for r in conv.reduced_physics if not r.startswith("BCs released at once")] == [FINITE_ROT]
 
 
 def test_kinematic_coupling_rotation_line_in_a_linear_rigid_deck():
@@ -20088,14 +20089,14 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
         with open(log, "rb") as fh:
             assert fh.read() == out
         text = err.getvalue()
-        assert code == 1 and f"its output also goes to {log}\n" + out.decode() in text, text
+        assert code == 5 and f"its output also goes to {log}\n" + out.decode() in text, text
         assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR line and 2 *WARNING lines (all its "
                              f"output: {log}):\n  *ERROR in e_c3d: nonpositive jacobian determinant\n"
                              f"  *WARNING in gen3dnor: a node normal  (2 times)\n"), text
         ccx = _fake_ccx(d, _CCX_START, "import time\ntime.sleep(120)")
         with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as js:
             code = A.main([deck, "--run", "--ccx", ccx, "--timeout", "1", "--quiet", "--json"])
-        assert code == 1 and json.loads(js.getvalue())["run"]["status"] == "timeout"
+        assert code == 5 and json.loads(js.getvalue())["run"]["status"] == "timeout"
         assert json.loads(js.getvalue())["run"]["log"] == log
         assert f"ccx did not finish within --timeout 1 s and was stopped (its output so far: " \
             f"{log})" in err.getvalue(), err.getvalue()
@@ -20137,7 +20138,7 @@ def test_run_fails_on_a_step_that_solves_nothing():
             code = A.main([deck, "--run", "--ccx", ccx, "--quiet"])
     finally:
         shutil.rmtree(d, ignore_errors=True)
-    assert code == 1
+    assert code == 5
     assert "step 2 set up no system of equations: ccx solved nothing there" in err.getvalue(), \
         err.getvalue()
     # with step 2's system set up, the same run solves
@@ -21054,7 +21055,7 @@ def test_run_runs_ccx_when_its_log_cannot_be_written():
     finally:
         shutil.rmtree(d, ignore_errors=True)
     run, text = json.loads(js.getvalue())["run"], err.getvalue()
-    assert code == 1 and run["status"] == "failed" and run["log"] is None, (code, run)
+    assert code == 5 and run["status"] == "failed" and run["log"] is None, (code, run)
     assert f"abq2ccx: cannot write {log} (" in text and "ccx runs without it" in text, text
     assert "could not run ccx" not in text and "its output also goes to" not in text, text
     assert "\n *ERROR in e_c3d: nonpositive jacobian determinant\n" in text, text
@@ -28606,7 +28607,7 @@ def test_stabilize_dropped_from_visco_and_coupled_steps():
             ("", "*VISCO, CETOL=1e-3, STABILIZE", "*VISCO, CETOL=1e-3\n", False),     # ccx: linear
             (creep, "*VISCO, CETOL=1e-3, STABILIZE=0.", "*VISCO, CETOL=1e-3\n", False),
             ("", "*COUPLED TEMPERATURE-DISPLACEMENT, STABILIZE, ALLSDTOL=0.05",
-             "*COUPLED TEMPERATURE-DISPLACEMENT\n", True),
+             "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT\n", True),      # (no DELTMX: DIRECT added)
             ("", "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, STABILIZE=1e-4, CONTINUE=YES",
              "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n", True)):
         text = deck.format(mat=mat, proc=proc)
@@ -29067,6 +29068,238 @@ def test_output_planning_once():
     # reasons once for the output planning, once for the solver facts)
     assert calls["card"] <= 5 and calls["iter"] <= 2, calls
     assert "*NODE PRINT, NSET=MON\nU\n" in body
+
+
+# --- task 184: step cards and loads ---------------------------------------------------------
+
+def _freq_line(card, data):
+    body, conv, rep = convert_str(HEX + STEEL + f"*Boundary\n1, 1, 3\n*Step\n{card}\n{data}\n*End Step\n")
+    return body.split("*FREQUENCY")[1].split("\n")[1], conv, rep
+
+
+def test_frequency_line_holds_what_ccx_reads():
+    # ccx reads number, lower, upper and a 4th field as a mass-scaling increment: SUBSPACE's
+    # vectors there gave 0.00996 Hz for 62,776 Hz, a LANCZOS shift point stopped ccx
+    line, conv, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30")
+    assert line == "5," and "shift point, number of vectors" not in rep.text() and \
+        "number of vectors, maximum number of iterations dropped" in rep.text() and not conv.reduced_physics
+    line, _, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, 1000.")
+    assert line == "5, , 1125." and "raised by 12.5 %" in rep.text(), line
+    line, conv, rep = _freq_line("*Frequency, eigensolver=LANCZOS", "5, , , -1.E6, 7")
+    assert line == "5," and "shift point, block size dropped" in rep.text() and not conv.reduced_physics
+    line, conv, rep = _freq_line("*Frequency, eigensolver=LANCZOS", "5, , , 1.E6")
+    assert line == "5," and "*FREQUENCY shift point (ccx extracts the lowest modes)" in conv.reduced_physics
+    _, _, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, 1000.")
+    assert "Abaqus may report more: the modes that converge in the same iteration" in rep.text()
+    assert _freq_line("*Frequency", "10.")[0] == "10," and _freq_line("*Frequency", "10., , 100.")[0] == "10, , 100."
+    line, conv, _ = _freq_line("*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")
+    assert line == "5, 0., 100." and "1, 1, 3" not in _freq_line(
+        "*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")[0]
+    for data in ("5,", "10, 1., 100.", "6"):
+        assert _freq_line("*Frequency", data)[0] == data, data
+
+
+def test_frequency_lower_bound_warned():
+    # Abaqus: the number asked for above the bound; ccx computes the lowest and lists those
+    # above it (probed: 2 of 8)
+    line, conv, rep = _freq_line("*Frequency", "8, 1000.")
+    assert line == "8, 1000." and "fewer come out" in rep.text() and \
+        "*FREQUENCY lower bound (ccx lists fewer modes)" in conv.reduced_physics
+    assert not _freq_line("*Frequency", "8, 0., 1000.")[1].reduced_physics
+
+
+FLUX_HEX = (HEX + "*Nset, nset=BOT\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Density\n1e-3\n*Conductivity\n10.\n*Specific Heat\n1.\n*Expansion\n"
+            "1e-5\n*Solid Section, elset=EALL, material=M\n*Boundary\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n"
+            "*Initial Conditions, type=TEMPERATURE\n1, 0.\n2, 0.\n3, 0.\n4, 0.\n5, 0.\n6, 0.\n7, 0.\n8, 0.\n"
+            "*Boundary\nBOT, 11, 11, 0.\n*Step\n*Coupled Temperature-Displacement, steady state\n"
+            "*Cflux\nTOP, 11, 2.5\n*Dflux\nEALL, S2, 1.\n*Cload\nTOP, 3, 2.5\n*End Step\n")
+STEADY_COUPLED_STEP = "*Step\n*Coupled Temperature-Displacement, steady state\n{}*End Step\n"
+
+
+def test_cload_op_new_gives_the_fluxes_again():
+    # ccx's *CLOAD, OP=NEW zeroes every concentrated entry, fluxes too (cloads.f); Abaqus'
+    # *CFLUX has its own OP: they are given again at the end of the step
+    body, _, rep = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload, op=NEW\nTOP, 3, 5.\n"))
+    step = _step(body, 2)
+    assert step.index("*CLOAD, OP=NEW") < step.index("*CFLUX\nTOP, 11, 2.5\n") and \
+        "*DFLUX" not in step and "ccx also removes the concentrated heat fluxes" in rep.text()
+    # a flux the step gives before its *CLOAD, OP=NEW comes again too; one after it does not
+    body, _, _ = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cflux\n5, 11, 1.\n*Cload, op=NEW\nTOP, 3, 5.\n"))
+    tail = _step(body, 2).split("*CLOAD, OP=NEW\n", 1)[1]
+    assert "*CFLUX\n5, 11, 1.\nTOP, 11, 2.5\n" in tail, tail
+    body, _, _ = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload, op=NEW\nTOP, 3, 5.\n*Cflux\nTOP, 11, 4.\n"))
+    tail = _step(body, 2).split("*CFLUX\nTOP, 11, 4.")[1]
+    assert "*CFLUX" not in tail, _step(body, 2)
+    # no *CLOAD, OP=NEW: nothing given again
+    body, _, rep = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload\nTOP, 3, 5.\n"))
+    assert "*CFLUX" not in _step(body, 2) and "ccx also removes" not in rep.text()
+
+
+def test_base_state_restore_gives_the_heat_loads_back():
+    # after a *FREQUENCY step the restore's *CLOAD, OP=NEW removes the *CFLUX in ccx; after a
+    # *BUCKLE ccx has none of the heat loads (nforc = nload = 0): given back with the base state
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Frequency\n2\n*End Step\n" + STEADY_COUPLED_STEP.format(""))
+    step = _step(body, 3)
+    assert "*CLOAD, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD" in step and "*CFLUX\nTOP, 11, 2.5\n" in step and \
+        "*DFLUX" not in step
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
+                             STEADY_COUPLED_STEP.format(""))
+    step = _step(body, 3)
+    assert "*CFLUX\nTOP, 11, 2.5\n" in step and "*DFLUX\nEALL, S2, 1.\n" in step
+    # a source the step gives again itself is not given twice
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
+                             STEADY_COUPLED_STEP.format("*Cflux\nTOP, 11, 3.\n"))
+    step = _step(body, 3)
+    assert step.count("*CFLUX") == 1 and "TOP, 11, 2.5" not in step and "*DFLUX\nEALL, S2, 1.\n" in step
+
+
+def test_modal_dynamic_initial_velocity_warned():
+    # ccx removes initial velocities during the deck's *FREQUENCY step (2.24 manual; probed on
+    # 2.23 and 2.24): the modal step starts at rest
+    deck = MODAL.format("", "").replace("*Step\n*Static\n*End Step\n", "")
+    ic = "*Initial Conditions, type=VELOCITY\n{}\n*Step"
+    _, conv, rep = convert_str(deck.replace("*Step", ic.format("7, 3, 100."), 1))
+    assert "starts at rest" in rep.text() and \
+        "initial velocities of a *MODAL DYNAMIC step (ccx starts it at rest)" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.replace("*Step", ic.format("7, 3, 0."), 1))
+    assert "starts at rest" not in rep.text()
+    _, conv, rep = convert_str(HEX + STEEL + "*Initial Conditions, type=VELOCITY\n7, 3, 100.\n"
+                               "*Step\n*Dynamic\n0.01, 0.1\n*End Step\n")
+    assert "starts at rest" not in rep.text()
+
+
+def test_cards_with_another_meaning_in_ccx():
+    deck = HEX + STEEL + "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step\n*Static\n{}*Cload\n7, 3, 1.\n*End Step\n"
+    # *CONTROLS, FIELD=: ccx has one set of field controls (the last card wins)
+    body, conv, rep = convert_str(deck.format("*Controls, parameters=FIELD, field=ROTATION\n0.5, 1.\n"
+                                              "*Controls, parameters=FIELD, field=DISPLACEMENT\n0.005, 0.01\n"
+                                              "*Controls, parameters=FIELD\n0.006, 0.01\n"))
+    # kept in a heat step, FIELD=TEMPERATURE's values carry into a later mechanical step in ccx
+    heat = FLUX_HEX.split("*Step")[0]
+    _, _, rep = convert_str(heat + "*Step\n*Heat Transfer, steady state\n*Controls, parameters=FIELD, "
+                            "field=TEMPERATURE\n0.01, 0.02\n*End Step\n*Step\n*Static\n*End Step\n")
+    assert "ccx keeps field controls for the later steps too" in rep.text()
+    _, _, rep = convert_str(heat + "*Step\n*Heat Transfer, steady state\n*Controls, parameters=FIELD, "
+                            "field=TEMPERATURE\n0.01, 0.02\n*End Step\n")
+    assert "ccx keeps field controls" not in rep.text()
+    assert "** *CONTROLS, PARAMETERS=FIELD, FIELD=ROTATION" in body and \
+        "\n*CONTROLS, PARAMETERS=FIELD, FIELD=DISPLACEMENT\n0.005, 0.01\n" in body and \
+        "\n*CONTROLS, PARAMETERS=FIELD\n0.006, 0.01\n" in body and not conv.reduced_physics
+    # *STATIC, LONG TERM: the answer changes with *VISCOELASTIC; a note without one
+    visco = deck.replace("*Density", "*Viscoelastic, time=PRONY\n0.5, 0.5, 1.\n*Density")
+    _, conv, rep = convert_str(visco.format("").replace("*Static", "*Static, long term"))
+    assert "*STATIC, LONG TERM dropped: Abaqus solves with the fully relaxed" in rep.text() and \
+        "*STATIC, LONG TERM" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.format("").replace("*Static", "*Static, long term"))
+    assert "no card it acts on here" in rep.text() and not conv.reduced_physics
+    # *CONTACT DAMPING with a fraction of critical damping
+    pair = ("*Surface, name=S1\nEALL, S1\n*Surface, name=S2\nEALL, S2\n*Surface Interaction, name=I\n"
+            "*Contact Damping, definition={}\n0.1\n*Contact Pair, interaction=I\nS1, S2\n")
+    body, conv, rep = convert_str(deck.format("").replace("*Step", pair.format("CRITICAL DAMPING FRACTION")
+                                                          + "*Step"))
+    assert "** *CONTACT DAMPING, DEFINITION=CRITICAL DAMPING FRACTION" in body and \
+        "*CONTACT DAMPING" in conv.reduced_physics
+    body, conv, rep = convert_str(deck.format("").replace("*Step", pair.format("DAMPING COEFFICIENT") + "*Step"))
+    assert "\n*CONTACT DAMPING, DEFINITION=DAMPING COEFFICIENT\n0.1\n" in body
+    # a transient coupled step without DELTMX and CETOL: fixed increments in Abaqus
+    heat = FLUX_HEX.split("*Step")[0]
+    body, _, rep = convert_str(heat + "*Step\n*Coupled Temperature-Displacement\n0.1, 1.\n*End Step\n")
+    assert "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT\n" in body and "without DELTMX and CETOL" in rep.text()
+    for card in ("*Coupled Temperature-Displacement, deltmx=5.", "*Coupled Temperature-Displacement, steady state"):
+        body, _, _ = convert_str(heat + f"*Step\n{card}\n0.1, 1.\n*End Step\n")
+        assert "DIRECT" not in body, card
+
+
+def test_bc_released_in_a_static_step():
+    # Abaqus replaces a removed BC by its reaction and takes that off over the step; ccx frees
+    # the DOF at once: the same end state unless the path matters
+    deck = (HEX + "{}*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step, nlgeom\n*Static\n*Boundary\n7, 3, 3, 0.1\n"
+            "*End Step\n*Step, nlgeom\n*Static\n*Boundary, op=NEW\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*End Step\n")
+    _, conv, rep = convert_str(deck.format(STEEL))
+    assert "releases held DOFs in step(s) 2, whose amplitude is a ramp" in rep.text() and \
+        "the end state is the same here" in rep.text() and not other_reduced(conv)
+    plastic = STEEL.replace("*Density", "*Plastic\n250., 0.\n300., 0.1\n*Density")
+    _, conv, rep = convert_str(deck.format(plastic))
+    assert "With plasticity or creep the path matters" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(deck.format(STEEL).replace("*Step, nlgeom\n*Static\n*Boundary, op",
+                                                          "*Step, nlgeom, amplitude=STEP\n*Static\n*Boundary, op"))
+    assert "releases held DOFs" not in rep.text()
+    # per procedure, Abaqus' default amplitude (Analysis 6.1.2, Table 6.1.2-1; PR 50 review): *VISCO
+    # Step (Ramp with *STEP, AMPLITUDE=RAMP), a steady-state coupled step Ramp, *DYNAMIC Step
+    creep = STEEL.replace("*Density", "*Creep\n1e-12, 3., 0.\n*Density")
+    visco = deck.format(creep).replace("*Step, nlgeom\n*Static\n*Boundary, op",
+                                       "*Step, nlgeom\n*Visco, cetol=1e-3\n0.1, 1.\n*Boundary, op")
+    _, conv, rep = convert_str(visco)
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(visco.replace("*Step, nlgeom\n*Visco", "*Step, nlgeom, amplitude=RAMP\n*Visco"))
+    assert "With plasticity or creep the path matters" in rep.text()
+    heat = plastic.replace("*Density", "*Conductivity\n10.\n*Specific Heat\n1.\n*Density")
+    td = deck.format(heat).replace("*Static", "*Coupled Temperature-Displacement, steady state\n1., 1.")
+    _, conv, rep = convert_str(td.replace("C3D8,", "C3D8T,"))
+    assert "releases held DOFs in step(s) 2" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    dyn = deck.format(STEEL).replace("*Step, nlgeom\n*Static\n*Boundary, op", "*Step\n*Dynamic\n0.01, 0.1\n"
+                                     "*Boundary, op")
+    _, conv, rep = convert_str(dyn)
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(dyn.replace("*Step\n*Dynamic", "*Step, amplitude=RAMP\n*Dynamic"))
+    assert "With inertia the path matters" in rep.text()
+    # a plastic material that no section uses: elastic
+    unused = STEEL + "*Material, name=P\n*Elastic\n1000., 0.3\n*Plastic\n1., 0.\n"
+    _, conv, rep = convert_str(deck.format(unused))
+    assert "the end state is the same here" in rep.text()
+    # DOFs a plane model does not have (an ENCASTRE's 3-6) carry no reaction: nothing released
+    plane = Q4 + "*Boundary\nL, ENCASTRE\n*Step\n*Static\n*Cload\n2, 1, 1.\n*End Step\n*Step\n*Static\n" \
+        "*Boundary, op=NEW\nL, {}\n*End Step\n"
+    _, conv, rep = convert_str(plane.format("1, 2"))
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(plane.format("1, 1"))
+    assert "releases held DOFs in step(s) 2" in rep.text()
+    # a user material with state variables (a plasticity UMAT) is path-dependent; without, not
+    umat = STEEL.replace("*Elastic\n210000., 0.3\n", "*Depvar\n{}\n*User Material, constants=2\n210000., 0.3\n")
+    _, conv, rep = convert_str(deck.format(umat.format("13,")))
+    assert "With a user material with state variables the path matters" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(deck.format(umat.replace("*Depvar\n{}\n", "")))
+    # (the converter cannot tell a path-dependent user material without state variables: the
+    # note says so; PR #50 re-review)
+    assert "the end state is the same here" in rep.text() and \
+        "a user material that depends on the path without state variables" in rep.text()
+    _, conv, rep = convert_str(deck.format(unused))
+    assert "a user material that depends on the path" not in rep.text()
+
+
+def test_resolved_base_flagged_where_not_one_static_solve():
+    model = MODAL.split("*Step")[0]
+    sp = ("*Step, perturbation\n*Static\n*Load Case, name=A\n*Cload\n3, 1, 1.\n*End Load Case\n"
+          "*Load Case, name=B\n*Boundary\n6, 2, 2\n*Cload\n8, 1, 1.\n*End Load Case\n*End Step\n")
+    _, conv, rep = convert_str(model + "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "ccx step(s) 3 solve the base state again" in rep.text() and "come to another state" not in rep.text()
+    _, conv, rep = convert_str(model + "*Step\n*Dynamic\n0.01, 0.1\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "the base step is a *DYNAMIC step" in rep.text() and any(
+        r.startswith("base state solved again in one static step") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(model.replace("*Density", "*Plastic\n10., 0.\n*Density") +
+                               "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "a material in use yields or creeps" in rep.text()
+    # a linear *GEOSTATIC base is written as *STATIC (PR 50 review); a plastic material no
+    # section uses is no reason
+    _, conv, rep = convert_str(model.replace("*Step", "*Material, name=P\n*Elastic\n1., 0.\n*Plastic\n1., 0.\n"
+                                             "*Step", 1) + "*Step\n*Geostatic\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "ccx step(s) 3 solve the base state again" in rep.text() and "come to another state" not in rep.text()
+    _, conv, rep = convert_str(model.replace("*Elastic\n1000., 0.\n", "*Depvar\n5,\n*User Material, constants=2\n"
+                                             "1000., 0.\n") + "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "a material in use is a user material with state variables" in rep.text()
+
+
+def test_perturbation_before_general_step_says_results_are_totals():
+    deck = (HEX + STEEL + "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+            "*Step, perturbation\n*Static\n*Cload\n7, 3, 2.\n*End Step\n*Step\n*Static\n*End Step\n")
+    _, _, rep = convert_str(deck)
+    assert "its results are the base state plus the perturbation, where Abaqus reports the " \
+        "perturbation alone" in rep.text()
+    assert "ccx's results there are the base state plus the perturbation" in rep.text()
 
 
 # --- task 177: ccx 2.24 ---------------------------------------------------------------------
@@ -30136,6 +30369,374 @@ def test_equation_on_sets_whose_names_look_numeric():
     body, _, rep = convert_str(deck)
     assert "*EQUATION\n2\n5, 1, 1., 7, 1, -1.\n2\n6, 1, 1., 8, 1, -1." in body, body[body.index("*EQUATION"):]
     assert "set-name terms resolved to node numbers" in rep.text()
+
+# -- command line and API edges --------------------------------------------------------
+def _cli(argv):
+    """(exit code, stderr, stdout) of main(argv); a usage error's exit code too."""
+    from contextlib import redirect_stderr, redirect_stdout
+    err, out = io.StringIO(), io.StringIO()
+    with redirect_stderr(err), redirect_stdout(out):
+        try:
+            code = A.main(argv)
+        except SystemExit as exc:
+            code = exc.code
+    return code, err.getvalue(), out.getvalue()
+
+
+def _write_decks(folder, **decks):
+    paths = []
+    for name, text in decks.items():
+        paths.append(os.path.join(folder, name.replace("__", os.sep) + ".inp"))
+        os.makedirs(os.path.dirname(paths[-1]), exist_ok=True)
+        with open(paths[-1], "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    return paths
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def test_no_output_overwrites_an_abaqus_deck():
+    # -o replaced the input deck, or any other Abaqus deck, without a word; the positional
+    # form guarded both
+    d = tempfile.mkdtemp()
+    try:
+        deck, other = _write_decks(d, deck=HEX_MODEL, other=HEX_MODEL)
+        for out in (deck, other, os.path.join(d, ".", "deck.inp")):
+            code, err, _ = _cli([deck, "-o", out])
+            assert code == 2 and ("is an input deck" in err or "is no deck abq2ccx wrote" in err), err
+        assert _read(deck) == HEX_MODEL and _read(other) == HEX_MODEL
+        # whatever its name: any file abq2ccx did not write
+        for name in ("notes.txt", "notes", "old.INP.bak"):
+            mine = os.path.join(d, name)
+            with open(mine, "w", encoding="utf-8") as fh:
+                fh.write("my notes\n")
+            code, err, _ = _cli([deck, "-o", mine, "--quiet", "--no-log"])
+            assert code == 2 and "is no deck abq2ccx wrote" in err and _read(mine) == "my notes\n", (name, err)
+        out = os.path.join(d, "out.txt")
+        assert [_cli([deck, "-o", out, "--quiet", "--no-log"])[0] for _ in range(2)] == [0, 0]
+        # an empty file, a new one and a deck abq2ccx wrote are written
+        empty = os.path.join(d, "empty.inp")
+        open(empty, "w").close()
+        for out in (empty, os.path.join(d, "new.inp"), empty):
+            code, err, _ = _cli([deck, "-o", out, "--quiet", "--no-log"])
+            assert code == 0 and _read(out).startswith("**"), (out, err)
+        # nor a default output <input>_ccx.inp that holds another deck
+        x, mine = _write_decks(d, x=HEX_MODEL, x_ccx=HEX_MODEL)
+        code, err, _ = _cli([x, "--quiet"])
+        assert code == 1 and "cannot write" in err and _read(mine) == HEX_MODEL, (code, err)
+        assert _cli([x, "--check", "--quiet"])[0] == 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_two_inputs_with_one_output_name_are_a_usage_error():
+    # a/m.inp b/m.inp --outdir out left one out/m_ccx.inp and "converted 2/2"
+    d = tempfile.mkdtemp()
+    try:
+        a, b = _write_decks(d, a__m=HEX_MODEL, b__m=HEX_MODEL)
+        out = os.path.join(d, "out")
+        code, err, _ = _cli([a, b, "--outdir", out])
+        assert code == 2 and a in err and b in err and "would both be written to" in err, err
+        assert not os.path.exists(os.path.join(out, "m_ccx.inp"))
+        # the same deck twice is converted once; --check writes nothing, so nothing collides
+        code, err, _ = _cli([a, os.path.join(d, "a", ".", "m.inp"), "--outdir", out, "--quiet"])
+        assert code == 0 and "is given twice; converted once" in err, err
+        assert _cli([a, b, "--outdir", out, "--check", "--quiet"])[0] == 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_fortran_of_a_user_subroutine_is_no_keyword():
+    # "     *   ROTATE(3,3)" (a continuation in column 6) and "*" comments among inline
+    # Fortran were read as unknown keywords
+    source = ("*User subroutine\n      SUBROUTINE UMAT(STRESS, STATEV,\n     * DDSDDE, SSE=1,\n"
+              "     *          ROTATE(3,3), IWKDIR(3,24)\n*  a comment of the source\n"
+              "     *      'There is no slip direction normal to the slip planes!'\n      END\n")
+    deck = HEX_MODEL + source + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+    body, conv, rep = convert_str(deck)
+    assert rep.unknown_keywords == [] and "unknown keyword" not in rep.text(), rep.text()
+    card = body[body.index("** *USER SUBROUTINE"):body.index("*STEP")]
+    assert "** *          ROTATE(3,3), IWKDIR(3,24)\n** *  a comment of the source" in card, card
+    assert "*STEP\n*STATIC\n*CLOAD\n7, 3, 1." in body, body[-600:]
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    i = [b.keyword for b in blocks].index("USER SUBROUTINE")
+    assert len(blocks[i].data) == 6 and blocks[i + 1].keyword == "STEP", blocks[i].data
+    # the cards of free text are all keywords
+    for kw in ("HEADING", "PARAMETER", "PARAMETER TABLE", "PARAMETER TABLE TYPE", "PROPERTY TABLE",
+               "PROPERTY TABLE TYPE", "USER SUBROUTINE", "USERSUBROUTINES", "DEPVAR"):
+        assert A.known_keyword(kw), kw
+
+
+def test_a_terminal_gets_no_raw_bytes():
+    # a file that is no text was echoed on stderr, control characters and all
+    d = tempfile.mkdtemp()
+    try:
+        junk = os.path.join(d, "junk.inp")
+        with open(junk, "wb") as fh:
+            fh.write(b"#\xe9\xff\x1b[31mred\x07\x08\nmore \x9b\xfe\n")
+        escape = _write_decks(d, esc=HEX_MODEL + "*\x1b[31mX\n")[0]
+        for args in ([junk, "--check"], [escape, "--check"], [escape, "--check", "--strict"]):
+            code, err, _ = _cli(args)
+            assert not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]", err), (args, repr(err))
+        code, err, _ = _cli([escape, "--check"])
+        assert "\\x1b[31M" in err or "\\x1b[31m" in err.lower(), err
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_paths_are_compared_as_their_file_system_does():
+    # macOS' case was ignored on every volume, a case-sensitive one's too
+    d = tempfile.mkdtemp()
+    try:
+        _write_decks(d, a=HEX_MODEL)
+        blind = os.path.exists(os.path.join(d, "A.INP"))
+        assert A._case_blind(os.path.realpath(d)) == blind
+        for folder in (d, os.path.join(d, "new", "empty")):
+            same = A._path_key(os.path.join(folder, "m.inp")) == A._path_key(os.path.join(folder, "M.INP"))
+            assert same == blind, folder
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_a_converted_deck_is_not_converted_again():
+    # a second run of '*.inp' converted the converter's own output (one_ccx_ccx.inp)
+    import json
+    d = tempfile.mkdtemp()
+    try:
+        _write_decks(d, one=HEX_MODEL)
+        pattern = os.path.join(d, "*.inp")
+        assert _cli([pattern, "--quiet"])[0] == 0
+        code, err, out = _cli([pattern, "--quiet", "--json"])
+        docs = [json.loads(ln) for ln in out.splitlines()]
+        assert code == 0 and sorted(os.listdir(d)) == ["one.inp", "one_ccx.inp", "one_ccx.log"], os.listdir(d)
+        assert [(x["status"], x["exit_code"]) for x in docs] == [("converted", 0), ("skipped", 0)], docs
+        assert err.count("is a deck abq2ccx wrote") == 1
+        # alone it fails, and so does a batch of nothing but converted decks
+        made = os.path.join(d, "one_ccx.inp")
+        code, err, _ = _cli([made])
+        assert code == 1 and "is a deck abq2ccx wrote" in err and "nothing to convert" in err, err
+        shutil.copy(made, os.path.join(d, "two_ccx.inp"))
+        assert _cli([made, os.path.join(d, "two_ccx.inp")])[0] == 1
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
+    # *BOUNDRY was "no CalculiX equivalent", and the deck lost its BCs without saying why
+    import json
+    deck = HEX_MODEL.replace("*Boundary\n", "*Boundry\n") + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+    body, conv, rep = convert_str(deck)
+    assert "*BOUNDRY: unknown keyword (did you mean *BOUNDARY?); commented out" in rep.text(), rep.text()
+    assert rep.unknown_keywords == ["BOUNDRY"] and "unknown keyword *BOUNDRY" in conv.reduced_physics
+    assert "** abq2ccx: unknown keyword *BOUNDRY: commented out\n** *BOUNDRY\n" in body
+    assert rep.n_commented == 1 and "no CalculiX equivalent" not in rep.text()
+    # one warning, its own; beside other reduced physics the summary names it too
+    assert rep.n_warnings == 1 and "Reduced physics" not in rep.text(), rep.text()
+    both = convert_str(deck.replace("*Step\n", "*Include, input=nowhere.inc\n*Step\n"))[2]
+    assert both.n_warnings >= 3 and "Reduced physics" in both.text(), both.text()
+    # a keyword Abaqus has that ccx lacks is not unknown; a card of an instance is flagged too
+    assert convert_str(HEX_MODEL + "*Viscoelastic\n")[2].unknown_keywords == []
+    assert convert_str(_instanced(HEX + "*Boundry\n1, 1\n"))[2].unknown_keywords == ["BOUNDRY"]
+    # a bare *END ending a deck (SfePy writes one) takes nothing from the model
+    _, conv, rep = convert_str(HEX_MODEL + "*End\n")
+    assert rep.unknown_keywords == [] and conv.reduced_physics == [] and \
+        "*END at the end of the deck dropped" in rep.text()
+    assert convert_str(HEX_MODEL.replace("*Boundary\n", "*End\n*Boundary\n"))[2].unknown_keywords == ["END"]
+    d = tempfile.mkdtemp()
+    try:
+        path = _write_decks(d, typo=deck)[0]
+        for extra, want in (([], 0), (["--strict"], 3), (["--check"], 0)):
+            code, err, out = _cli([path, "--json"] + extra)
+            doc = json.loads(out)
+            assert code == want and doc["exit_code"] == want and not doc["ok"], (extra, code)
+            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 1
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_no_example_has_an_unknown_keyword():
+    # a heading line starting with "*KINEMATIC" was read as a keyword (kinematic_all_dofs)
+    for name in sorted(os.listdir(EXAMPLES)):
+        if name.endswith(".inp"):
+            rep = A.Report()
+            A.Converter(rep, Opt()).convert(A.read_blocks(os.path.join(EXAMPLES, name), rep))
+            assert rep.unknown_keywords == [], (name, rep.unknown_keywords)
+
+
+def test_exit_codes_and_json_tell_the_outcomes_apart():
+    import json
+    d = tempfile.mkdtemp()
+    saved = os.environ.pop("CCX", None)
+    try:
+        good = _write_decks(d, good=HEX_MODEL)[0]
+        empty = _write_decks(d, dyna="*KEYWORD\n*NODE_X\n1, 0., 0., 0.\n")[0]
+        # --run that cannot run ccx: exit 5, with the reason in the JSON
+        code, err, out = _cli([good, "--run", "--ccx", os.path.join(d, "none"), "--json", "--quiet"])
+        doc = json.loads(out)
+        assert code == 5 and doc["exit_code"] == 5 and doc["status"] == "converted" and not doc["ok"], doc
+        assert "neither an executable file nor a command on PATH" in doc["run"]["error"], doc["run"]
+        # a model without a node: status "empty", exit 1, not run
+        code, err, out = _cli([empty, "--run", "--ccx", os.path.join(d, "none"), "--json"])
+        doc = json.loads(out)
+        assert code == 1 and doc["status"] == "empty" and "run" not in doc and "has no node" in err, (doc, err)
+        # a pattern without a match fails its batch, with a JSON line and a summary row
+        summary = os.path.join(d, "s.csv")
+        nomatch = os.path.join(d, "nomatch*.inp")
+        code, err, out = _cli([good, nomatch, "--json", "--summary", summary])
+        docs = [json.loads(ln) for ln in out.splitlines()]
+        assert code == 1 and [x["status"] for x in docs] == ["converted", "failed"], (code, docs)
+        assert docs[1]["error"] == f"no files match {nomatch}" and docs[1]["exit_code"] == 1
+        assert len(_read(summary).splitlines()) == 3
+        code, err, out = _cli([nomatch, "--json"])
+        assert code == 1 and json.loads(out)["status"] == "failed" and "nothing to convert" in err
+        # the batch line counts each outcome
+        code, err, _ = _cli([good, empty, nomatch, "--check", "--ccx", "x"])
+        assert code == 1 and "abq2ccx: converted 1/3 deck(s); 2 failed\n" in err, err
+
+        def fail(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
+                 holds=None, target=None):
+            with open(out_path + ".ccx.log", "w") as fh:
+                fh.write(" *ERROR reading *STEP: bad\n")
+            return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
+                    "log": out_path + ".ccx.log", "results": None}
+        real = A.run_ccx
+        A.run_ccx = fail
+        try:
+            code, err, out = _cli([good, "--run", "--json"])
+            batch = _cli([good, empty, "--run"])
+        finally:
+            A.run_ccx = real
+        assert code == 5 and json.loads(out)["run"]["error"] == "*ERROR reading *STEP: bad", out
+        # a batch's code is the most serious of its decks': a deck not converted (1) over a ccx
+        # failure (5), and a converter crash (4) over both
+        assert batch[0] == 1 and "converted 1/2 deck(s); 1 failed, ccx failed on 1\n" in batch[1], batch
+        crash = _write_decks(d, crash=HEX_MODEL + "** crash\n*Nset, nset=CRASH\n1\n")[0]
+        planner = A.Converter._plan_deck_facts
+
+        def boom(self, blocks):
+            if any(b.param("NSET") == "CRASH" for b in blocks):
+                raise ZeroDivisionError("boom")
+            return planner(self, blocks)
+        A.run_ccx, A.Converter._plan_deck_facts = fail, boom
+        try:
+            codes = [_cli(args + ["--quiet"])[0] for args in
+                     ([good, crash, "--run"], [crash, empty, good, "--run"], [good, "--run"])]
+        finally:
+            A.run_ccx, A.Converter._plan_deck_facts = real, planner
+        assert codes == [4, 4, 5], codes
+    finally:
+        if saved is not None:
+            os.environ["CCX"] = saved
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_summary_to_stdout_with_json_is_a_usage_error():
+    # the CSV rows went between the JSON lines
+    import subprocess
+    d = tempfile.mkdtemp()
+    try:
+        deck = _write_decks(d, deck=HEX_MODEL)[0]
+        mixed = os.path.join(d, "out.txt")
+        with open(mixed, "w") as fh:
+            run = subprocess.run([sys.executable, os.path.join(ROOT, "abq2ccx.py"), deck, "--json",
+                                  "--summary", mixed], stdout=fh, stderr=subprocess.PIPE, text=True)
+        assert run.returncode == 2 and "writes to stdout" in run.stderr, run.stderr
+        if os.path.exists("/dev/stdout"):
+            run = subprocess.run([sys.executable, os.path.join(ROOT, "abq2ccx.py"), deck, "--json",
+                                  "--summary", "/dev/stdout"], capture_output=True, text=True)
+            assert run.returncode == 2 and "writes to stdout" in run.stderr, run.stderr
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_flags_that_do_nothing_say_so():
+    d = tempfile.mkdtemp()
+    try:
+        deck, warned = _write_decks(d, deck=HEX_MODEL, warned=HEX_MODEL + "*Foo\n")
+        code, err, _ = _cli([deck, "--check", "--run", "--quiet"])
+        assert code == 0 and "--run does nothing with --check" in err, err
+        code, err, _ = _cli([deck, "-o", os.path.join(d, "x.inp"), "--outdir", d, "--quiet"])
+        assert code == 0 and "--outdir does nothing with -o" in err, err
+        code, err, _ = _cli([deck, "--ccx", "ccx", "--quiet"])
+        assert code == 0 and "--ccx does nothing without --run" in err, err
+        code, err, _ = _cli([warned, "--strict", "--run", "--quiet", "--ccx", "none"])
+        assert code == 3 and "ccx not run on" in err and "--strict findings" in err, err
+        code, err, _ = _cli([deck, "--max-ply-elements", "-5"])
+        assert code == 2 and "--max-ply-elements needs 0" in err, err
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_an_unreadable_input_says_why():
+    d = tempfile.mkdtemp()
+    try:
+        folder = os.path.join(d, "folder.inp")
+        os.mkdir(folder)
+        binary, wide, locked = (os.path.join(d, n) for n in ("bin.inp", "wide.inp", "locked.inp"))
+        with open(binary, "wb") as fh:
+            fh.write(b"\x89HDF\r\n\x1a\n\x00\x00\x03*\x00\x01")
+        with open(wide, "w", encoding="utf-16") as fh:
+            fh.write(HEX_MODEL)
+        cases = [(folder, "it is a folder"), (binary, "binary file"), (wide, "UTF-16 text")]
+        _write_decks(d, locked=HEX_MODEL)
+        os.chmod(locked, 0)
+        if not os.access(locked, os.R_OK):              # (root and Windows read it all the same)
+            cases.append((locked, "Permission denied"))
+        for path, why in cases:
+            code, err, _ = _cli([path])
+            assert code == 1 and err.startswith(f"abq2ccx: cannot read {path}: ") and why in err, err
+            assert "keywords" not in err and "\x00" not in err, err
+    finally:
+        os.chmod(os.path.join(d, "locked.inp"), 0o600)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_convert_text_writes_no_file_and_repeats_itself():
+    text = HEX_MODEL + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+    cwd = os.getcwd()
+    d = tempfile.mkdtemp()
+    try:
+        os.chdir(d)
+        os.chmod(d, 0o500)
+        try:
+            first, again = A.convert_text(text), A.convert_text(text)
+        finally:
+            os.chmod(d, 0o700)
+        assert first.ok and first.text == again.text and os.listdir(d) == []
+        assert all(w.startswith("<text>:") for w in first.report.where.values()), first.report.where
+        named = A.convert_text(text, name="beam", base_dir=os.path.join(d, "none"))
+        assert named.ok and all(w.startswith("beam:") for w in named.report.where.values())
+        assert first.reduced_physics == [] == first.report.reduced
+        typo = A.convert_text(text.replace("*Boundary", "*Boundry"))
+        assert typo.reduced_physics == ["unknown keyword *BOUNDRY"]
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_options_take_max_ply_elements_and_a_converter_converts_once():
+    assert A.Options().max_ply_elements == A.PLY_SPLIT_LIMIT and A.Options(max_ply_elements=3).max_ply_elements == 3
+    assert A.convert_text(HEX_MODEL, max_ply_elements=0).ok
+    rep = A.Report()
+    conv = A.Converter(rep, A.Options())
+    path = os.path.join(EXAMPLES, "kinematic_all_dofs.inp")
+    conv.convert(A.read_blocks(path, rep))
+    try:
+        conv.convert(A.read_blocks(path, A.Report()))
+    except RuntimeError as exc:
+        assert "converts one deck" in str(exc)
+    else:
+        raise AssertionError("a second convert() ran")
 
 
 T187_CUBE = """*NODE, NSET=NALL
