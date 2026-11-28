@@ -28418,6 +28418,9 @@ def test_frequency_line_holds_what_ccx_reads():
     assert line == "5," and "shift point, block size dropped" in rep.text() and not conv.reduced_physics
     line, conv, rep = _freq_line("*Frequency, eigensolver=LANCZOS", "5, , , 1.E6")
     assert line == "5," and "*FREQUENCY shift point (ccx extracts the lowest modes)" in conv.reduced_physics
+    _, _, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, 1000.")
+    assert "Abaqus may report more: the modes that converge in the same iteration" in rep.text()
+    assert _freq_line("*Frequency", "10.")[0] == "10," and _freq_line("*Frequency", "10., , 100.")[0] == "10, , 100."
     line, conv, _ = _freq_line("*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")
     assert line == "5, 0., 100." and "1, 1, 3" not in _freq_line(
         "*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")[0]
@@ -28501,6 +28504,14 @@ def test_cards_with_another_meaning_in_ccx():
     body, conv, rep = convert_str(deck.format("*Controls, parameters=FIELD, field=ROTATION\n0.5, 1.\n"
                                               "*Controls, parameters=FIELD, field=DISPLACEMENT\n0.005, 0.01\n"
                                               "*Controls, parameters=FIELD\n0.006, 0.01\n"))
+    # kept in a heat step, FIELD=TEMPERATURE's values carry into a later mechanical step in ccx
+    heat = FLUX_HEX.split("*Step")[0]
+    _, _, rep = convert_str(heat + "*Step\n*Heat Transfer, steady state\n*Controls, parameters=FIELD, "
+                            "field=TEMPERATURE\n0.01, 0.02\n*End Step\n*Step\n*Static\n*End Step\n")
+    assert "ccx keeps field controls for the later steps too" in rep.text()
+    _, _, rep = convert_str(heat + "*Step\n*Heat Transfer, steady state\n*Controls, parameters=FIELD, "
+                            "field=TEMPERATURE\n0.01, 0.02\n*End Step\n")
+    assert "ccx keeps field controls" not in rep.text()
     assert "** *CONTROLS, PARAMETERS=FIELD, FIELD=ROTATION" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD, FIELD=DISPLACEMENT\n0.005, 0.01\n" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD\n0.006, 0.01\n" in body and not conv.reduced_physics
@@ -28535,7 +28546,7 @@ def test_bc_released_in_a_static_step():
     deck = (HEX + "{}*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step, nlgeom\n*Static\n*Boundary\n7, 3, 3, 0.1\n"
             "*End Step\n*Step, nlgeom\n*Static\n*Boundary, op=NEW\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*End Step\n")
     _, conv, rep = convert_str(deck.format(STEEL))
-    assert "releases held DOFs in general static step(s) 2" in rep.text() and \
+    assert "releases held DOFs in step(s) 2, whose amplitude is a ramp" in rep.text() and \
         "the end state is the same here" in rep.text() and not other_reduced(conv)
     plastic = STEEL.replace("*Density", "*Plastic\n250., 0.\n300., 0.1\n*Density")
     _, conv, rep = convert_str(deck.format(plastic))
@@ -28544,6 +28555,30 @@ def test_bc_released_in_a_static_step():
     _, conv, rep = convert_str(deck.format(STEEL).replace("*Step, nlgeom\n*Static\n*Boundary, op",
                                                           "*Step, nlgeom, amplitude=STEP\n*Static\n*Boundary, op"))
     assert "releases held DOFs" not in rep.text()
+    # per procedure, Abaqus' default amplitude (Analysis 6.1.2, Table 6.1.2-1; PR 50 review): *VISCO
+    # Step (Ramp with *STEP, AMPLITUDE=RAMP), a steady-state coupled step Ramp, *DYNAMIC Step
+    creep = STEEL.replace("*Density", "*Creep\n1e-12, 3., 0.\n*Density")
+    visco = deck.format(creep).replace("*Step, nlgeom\n*Static\n*Boundary, op",
+                                       "*Step, nlgeom\n*Visco, cetol=1e-3\n0.1, 1.\n*Boundary, op")
+    _, conv, rep = convert_str(visco)
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(visco.replace("*Step, nlgeom\n*Visco", "*Step, nlgeom, amplitude=RAMP\n*Visco"))
+    assert "With plasticity or creep the path matters" in rep.text()
+    heat = plastic.replace("*Density", "*Conductivity\n10.\n*Specific Heat\n1.\n*Density")
+    td = deck.format(heat).replace("*Static", "*Coupled Temperature-Displacement, steady state\n1., 1.")
+    _, conv, rep = convert_str(td.replace("C3D8,", "C3D8T,"))
+    assert "releases held DOFs in step(s) 2" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    dyn = deck.format(STEEL).replace("*Step, nlgeom\n*Static\n*Boundary, op", "*Step\n*Dynamic\n0.01, 0.1\n"
+                                     "*Boundary, op")
+    _, conv, rep = convert_str(dyn)
+    assert "releases held DOFs" not in rep.text()
+    _, conv, rep = convert_str(dyn.replace("*Step\n*Dynamic", "*Step, amplitude=RAMP\n*Dynamic"))
+    assert "With inertia the path matters" in rep.text()
+    # a plastic material that no section uses: elastic
+    unused = STEEL + "*Material, name=P\n*Elastic\n1000., 0.3\n*Plastic\n1., 0.\n"
+    _, conv, rep = convert_str(deck.format(unused))
+    assert "the end state is the same here" in rep.text()
 
 
 def test_resolved_base_flagged_where_not_one_static_solve():
@@ -28557,7 +28592,12 @@ def test_resolved_base_flagged_where_not_one_static_solve():
         r.startswith("base state solved again in one static step") for r in conv.reduced_physics)
     _, conv, rep = convert_str(model.replace("*Density", "*Plastic\n10., 0.\n*Density") +
                                "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
-    assert "the material yields or creeps" in rep.text()
+    assert "a material in use yields or creeps" in rep.text()
+    # a linear *GEOSTATIC base is written as *STATIC (PR 50 review); a plastic material no
+    # section uses is no reason
+    _, conv, rep = convert_str(model.replace("*Step", "*Material, name=P\n*Elastic\n1., 0.\n*Plastic\n1., 0.\n"
+                                             "*Step", 1) + "*Step\n*Geostatic\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "ccx step(s) 3 solve the base state again" in rep.text() and "come to another state" not in rep.text()
 
 
 def test_perturbation_before_general_step_says_results_are_totals():

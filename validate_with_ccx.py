@@ -21620,8 +21620,10 @@ FREQ_BAR = ("*Heading\nA clamped bar of four C3D8 (task 184)\n*Node\n" +
 def check_frequency_card_fields(ccx, env, tmp, shared):
     # ccx reads number, lower and upper frequency and takes a 4th field as a selective mass
     # scaling increment: SUBSPACE's number of vectors there gave 0.00996 Hz for 62,776 Hz and a
-    # LANCZOS shift point stopped ccx.  The converter writes what ccx reads; SUBSPACE's maximum
-    # frequency (raised by 12.5 %, as Abaqus does) becomes ccx's upper bound.
+    # positive LANCZOS shift point stopped ccx (a 4th field <= 0 it ignores).  The converter
+    # writes what ccx reads (the shift dropped: warned, Abaqus extracts the modes nearest it, so
+    # ccx's are the plain card's); SUBSPACE's maximum frequency (raised by 12.5 %, as Abaqus
+    # does) becomes ccx's upper bound.
     review_run = shared["review_run"]
     read = lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")  # noqa: E731
     plain = review_run(FREQ_BAR.format("*Frequency", "5,"), "frequency_plain", read)
@@ -21631,7 +21633,7 @@ def check_frequency_card_fields(ccx, env, tmp, shared):
     failures = 0
     for tag, card, data, want in (
             ("subspace", "*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30", plain),
-            ("lanczos_shift", "*Frequency, eigensolver=LANCZOS", "5, , , -1.E6, 7", plain),
+            ("lanczos_shift", "*Frequency, eigensolver=LANCZOS", "5, , , 1.E6, 7", plain),
             ("subspace_max", "*Frequency, eigensolver=SUBSPACE", "5, 1.E5", [f for f in plain if f <= 1.125e5])):
         got = review_run(FREQ_BAR.format(card, data), "frequency_" + tag, read)
         ok = bool(got) and len(got) == len(want) and all(abs(a / b - 1) < 1e-6 for a, b in zip(got, want))

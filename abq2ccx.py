@@ -22340,14 +22340,46 @@ class _Materials:
                              f"ply angle or a shell's plane turns it so that it has shear in global "
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
 
+    @staticmethod
+    def _release_ramps(st: "Step") -> bool:
+        """Whether Abaqus takes the reaction of a BC that step ``st`` removes off over the step:
+        "the corresponding reaction force or moment is reduced to zero according to the amplitude
+        defined for the step" (2016 Analysis 6.1.2), the step's AMPLITUDE= or its procedure's
+        default (its Table 6.1.2-1): *STATIC (not Riks) and a steady-state *COUPLED TEMPERATURE-
+        DISPLACEMENT Ramp, *VISCO, a transient coupled step and an implicit *DYNAMIC Step
+        (APPLICATION=QUASI-STATIC: Ramp).  Other procedures move no displacement ccx keeps, or
+        Abaqus/Explicit, whose rule is not this one."""
+        p = st.procedure
+        if p is None or st.perturbation:
+            return False
+        kw = p.keyword
+        if kw == "STATIC" and not p.has("RIKS") or kw == "COUPLED TEMPERATURE-DISPLACEMENT" and \
+                p.has("STEADY STATE"):
+            default = "RAMP"
+        elif kw in ("VISCO", "COUPLED TEMPERATURE-DISPLACEMENT"):
+            default = "STEP"
+        elif kw == "DYNAMIC" and not p.has("EXPLICIT"):
+            default = "RAMP" if "".join(p.uparam("APPLICATION").split()) == "QUASI-STATIC" else "STEP"
+        else:
+            return False
+        return (st.cards[0].uparam("AMPLITUDE") or default) == "RAMP"
+
+    def _inelastic_in_use(self, blocks: List[Block]) -> bool:
+        """Whether a material that a section uses yields or creeps in ccx (a *PLASTIC card the
+        converter keeps, or *CREEP: _yielding_materials), after _plan_material_cards."""
+        return any((b.keyword == "PLASTIC" and self._plastic_kept(b) or b.keyword == "CREEP") and
+                   (self._card_material.get(id(b)) or "").upper() in self._used_materials
+                   for b in blocks)
+
     def _warn_released_bcs(self, blocks: List[Block]) -> None:
-        """A *BOUNDARY, OP=NEW that releases held DOFs in a general static step after the first
-        (*STATIC, *VISCO; not a Riks step nor one with *STEP, AMPLITUDE=STEP): Abaqus replaces
-        each removed BC by a force equal to its reaction at the end of the step before and
-        removes that force with the step's amplitude, linearly over the step in a static analysis
-        (2016 Keywords *BOUNDARY, OP; the first step's has none); ccx frees the DOF at the step
-        start (probed: the DOF at 1e-18 from the first increment).  The end state is the same where the response does not depend on
-        the path: noted; warned, reduced physics, with plasticity, creep, contact or friction."""
+        """A *BOUNDARY, OP=NEW that releases held DOFs in a general step after the first whose
+        amplitude Abaqus ramps (_release_ramps): Abaqus replaces each removed BC by a force equal
+        to its reaction at the end of the step before and takes that force off with the step's
+        amplitude (2016 Keywords *BOUNDARY, OP; the first step's has none), ccx frees the DOF at
+        the step start (probed: the DOF at 1e-18 from the first increment).  The end state is the
+        same where the response does not depend on the path: noted; warned, reduced physics,
+        with plasticity or creep in a material a section uses, contact, friction, or inertia (a
+        *DYNAMIC step)."""
         if not self.steps.steps:
             return
         given = {id(b): [((n, d), True) for spec, dofs, *_ in self._rate_lines(b)
@@ -22358,25 +22390,25 @@ class _Materials:
         released: List[int] = []
         for s, active in zip(range(1, len(self.steps.steps) + 1), folds):
             st = self.steps.steps[s - 1]
-            if s > 1 and st.proc in ("STATIC", "VISCO") and not st.perturbation and before - set(active) and \
-                    not (st.procedure is not None and st.procedure.has("RIKS")) and \
-                    st.cards[0].uparam("AMPLITUDE") != "STEP":
+            if s > 1 and before - set(active) and self._release_ramps(st):
                 released.append(s)
             if s not in self._pert_idx:
                 before = set(active)
         if not released:
             return
-        path = [w for w, has in (("plasticity or creep", self._yielding_materials(blocks)),
+        dynamic = any(self.steps.steps[s - 1].procedure.keyword == "DYNAMIC" for s in released)
+        path = [w for w, has in (("plasticity or creep", self._inelastic_in_use(blocks)),
                                  ("contact", self._freq_contact or "CONTACT" in self._deck_kws),
-                                 ("friction", "FRICTION" in self._deck_kws)) if has]
-        text = (f"*BOUNDARY, OP=NEW releases held DOFs in general static step(s) "
-                f"{', '.join(map(str, released))}: Abaqus replaces each removed BC by its reaction "
-                f"force and takes that off over the step, ccx frees the DOF at the step start")
+                                 ("friction", "FRICTION" in self._deck_kws),
+                                 ("inertia", dynamic)) if has]
+        text = (f"*BOUNDARY, OP=NEW releases held DOFs in step(s) {', '.join(map(str, released))}, "
+                f"whose amplitude is a ramp: Abaqus replaces each removed BC by its reaction force and "
+                f"takes that off over the step, ccx frees the DOF at the step start")
         if path:
             self.report.warn(f"{text}. With {' and '.join(path)} the path matters, so the end state "
                              f"differs too.", once=True)
-            self._reduces("BCs released at once by *BOUNDARY, OP=NEW in a static step (Abaqus takes "
-                          "their reactions off over the step)")
+            self._reduces("BCs released at once by *BOUNDARY, OP=NEW (Abaqus takes their reactions "
+                          "off over the step)")
         else:
             self.report.note(f"{text}; the end state is the same here (no plasticity, creep or "
                              f"contact), the increments in between differ.", once=True)
@@ -40699,11 +40731,13 @@ class _Loads:
         increment there, arpack.c: SUBSPACE's number of vectors in it gave a first frequency of
         0.00996 Hz for 62,776 Hz, a LANCZOS shift point stopped ccx; probed).  Abaqus' fields
         per ``solver`` (_FREQ_FIELDS): SUBSPACE's maximum frequency, which Abaqus raises by
-        12.5 % (Keywords *FREQUENCY), goes to ccx's upper bound so raised; the rest is dropped
+        12.5 % (Keywords *FREQUENCY; Abaqus also reports the modes that converge in the same
+        iteration, above it), goes to ccx's upper bound so raised; the rest is dropped
         (noted), and AMS's residual-mode lines.  A positive shift point (Abaqus: the eigenvalues
         nearest it; ccx: the lowest) and a positive lower bound (Abaqus: the number of
         eigenvalues above it; ccx computes the lowest ones and lists those above it, so fewer:
-        probed, 2 of 8) are warned, reduced physics.  The deck's line where nothing changes."""
+        probed, 2 of 8) are warned, reduced physics.  A count written as a real ('10.', which ccx
+        stops on; probed) is written as an integer.  The deck's line where nothing changes."""
         data = list(b.data)
         if not data:
             return data
@@ -40717,8 +40751,14 @@ class _Loads:
                 upper = fmt_num(1.125 * pf(upper))
             except ValueError:
                 pass
-        if dropped or len(data) > 1 or kind == "SUBSPACE" and named.get("upper"):
-            vals = [f[0], named.get("lower", ""), upper]
+        count = f[0]
+        try:                                    # ccx stops on a real count ('10.'; probed)
+            if count and float(count) == int(float(count)) and not _INT_TOKEN(count):
+                count = str(int(float(count)))
+        except ValueError:
+            pass
+        if dropped or len(data) > 1 or kind == "SUBSPACE" and named.get("upper") or count != f[0]:
+            vals = [count, named.get("lower", ""), upper]
             while len(vals) > 1 and not vals[-1]:
                 vals.pop()
             data = [", ".join(vals) + ("," if len(vals) == 1 else "")]
@@ -40727,7 +40767,8 @@ class _Loads:
                              f"and a lower and upper frequency (a 4th field is a mass-scaling "
                              f"increment there)" + (f"; {what} dropped" if what else "")
                              + ("; the maximum frequency raised by 12.5 %, as Abaqus does, is ccx's "
-                                "upper bound" if kind == "SUBSPACE" and named.get("upper") else "")
+                                "upper bound (Abaqus may report more: the modes that converge in the "
+                                "same iteration)" if kind == "SUBSPACE" and named.get("upper") else "")
                              + ".", once=True)
         try:
             shift = pf(named["shift point"]) if named.get("shift point") else 0.0
@@ -41087,6 +41128,12 @@ class _Loads:
                                       f"one set of field controls and does not read FIELD=, so this "
                                       f"card would set the displacement field's (the last card "
                                       f"wins). Commented out (numerical only).", reduces=False)
+        if b.uparam("PARAMETERS") == "FIELD" and field == "TEMPERATURE" and any(
+                st.proc not in ("HEAT TRANSFER", "") for st in self.steps.steps[self.emit.no:]):
+            self.report.note("*CONTROLS, PARAMETERS=FIELD, FIELD=TEMPERATURE kept in a heat transfer "
+                             "step: ccx keeps field controls for the later steps too, where they act on "
+                             "the displacements (Abaqus: the temperatures only); give those steps a "
+                             "*CONTROLS, RESET to restore the defaults.", once=True)
         if b.uparam("ANALYSIS") != "DISCONTINUOUS" or b.has("PARAMETERS") or b.has("RESET"):
             return self.passthrough(b)
         self.report.note("*CONTROLS, ANALYSIS=DISCONTINUOUS -> *CONTROLS, PARAMETERS=TIME "
@@ -48052,6 +48099,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._initial_stresses = False
         self._freq_contact = False                  # contact (plain *FREQUENCY / *BUCKLE drop it)
         self._deck_kws: set = set()                 # the deck's keywords (_plan_deck_facts)
+        # the load-case steps that solve the base state again: (the base step's procedure,
+        # their ccx step numbers) (_split_load_cases, _warn_resolved_base)
+        self._lc_bases: List[Tuple[Optional[str], List[int]]] = []
         self._overclosed = False                    # one of them starts overclosed
         self._tdep_material = False                 # moduli or density tabulated over temperature
         self._expansion = False
@@ -49128,6 +49178,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._check_nlgeom_expansion(blocks)
         self._plan_coupled_inertia(blocks)
         self._warn_released_bcs(blocks)
+        self._warn_resolved_base(blocks)
         self._plan_explicit_mass_scaling(blocks)    # after it: the deck's masses scaled once
         self._plan_load_facts(blocks)           # after the mesh planners: the final element types
         self._plan_carried_tractions(blocks)
@@ -49484,25 +49535,28 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                 f"again before a load case that holds a DOF at zero (ccx's "
                                 f"*BOUNDARY, FIXED holds the end of the step before)" if again else "")
                              + ". Later step numbers in this report count the ccx steps.", at=cards[0])
-            if again:
-                self._warn_resolved_base(blocks, procs[max(j for j in range(1, s) if j not in pert)], again)
+            if again:                             # (_warn_resolved_base, once the materials are known)
+                self._lc_bases.append((procs[max(j for j in range(1, s) if j not in pert)], again))
         return out
 
-    def _warn_resolved_base(self, blocks: List[Block], base: Optional[str], again: List[int]) -> None:
-        """The ccx steps that solve the base state again before a load case (_split_load_cases)
-        are one linear static solve of the base state's loads and BCs (BaseStateRestore): the
-        base step's state only where that step was static and the material elastic; not after
-        a *DYNAMIC or *VISCO base step, nor with plasticity or creep (path-dependent), where it
-        comes out another state (warned, reduced physics)."""
-        why = [w for w, has in ((f"the base step is a *{base} step", base not in (None, "STATIC")),
-                                ("the material yields or creeps", any(b.keyword in ("PLASTIC", "CREEP")
-                                                                      for b in blocks))) if has]
-        if why:
-            self.report.warn(f"ccx step(s) {', '.join(map(str, again))} solve the base state again "
-                             f"before a load case in one static solve, but {' and '.join(why)}, so "
-                             f"they come to another state than the base step's end.", once=True)
-            self.report.reduce("base state solved again in one static step (a dynamic, viscous, "
-                               "plastic or creeping base step)")
+    def _warn_resolved_base(self, blocks: List[Block]) -> None:
+        """The ccx steps that solve the base state again before a load case (_split_load_cases:
+        ``_lc_bases``, the base step's procedure and those steps) are one linear static solve of
+        the base state's loads and BCs (BaseStateRestore): the base step's state only where that
+        step was static (a linear *GEOSTATIC one is written as *STATIC: _geostatic_steps) and
+        the materials in use elastic; after another procedure (*DYNAMIC, *VISCO, a coupled
+        step) or with plasticity or creep in a material a section uses (path-dependent) it comes
+        out another state (warned, reduced physics)."""
+        inelastic = self._inelastic_in_use(blocks)
+        for base, again in self._lc_bases:
+            why = [w for w, has in ((f"the base step is a *{base} step", base not in (None, "STATIC", "GEOSTATIC")),
+                                    ("a material in use yields or creeps", inelastic)) if has]
+            if why:
+                self.report.warn(f"ccx step(s) {', '.join(map(str, again))} solve the base state again "
+                                 f"before a load case in one static solve, but {' and '.join(why)}, so "
+                                 f"they come to another state than the base step's end.", once=True)
+                self._reduces("base state solved again in one static step (a base step that is not "
+                              "static, or a plastic or creeping material)")
 
     def _ssd_bands(self, blocks: List[Block]) -> List[Block]:
         """Mode-based *STEADY STATE DYNAMICS steps as ccx 2.23 reads them.
