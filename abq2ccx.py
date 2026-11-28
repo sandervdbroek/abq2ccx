@@ -821,6 +821,18 @@ MAX_ENTRIES_PER_LINE = 16  # CalculiX hard limit for entries on a data line
 CONVERTED_MARK = "** Converted from Abaqus to CalculiX by abq2ccx"
 
 
+class DeckError(Exception):
+    """A deck the converter cannot convert because of an error in it that stops Abaqus too:
+    an input problem (exit 1, no traceback), not a converter bug (exit 4)."""
+
+
+def _note_crash_card(exc: BaseException, card: Optional["Block"]) -> None:
+    """Remember on ``exc`` the card that was being read when it was raised, the innermost one,
+    for the crash report (_crash_place)."""
+    if card is not None and not hasattr(exc, "abq2ccx_card"):
+        exc.abq2ccx_card = card
+
+
 class Report:
     """Collects warnings / notes emitted during conversion."""
 
@@ -881,10 +893,14 @@ class Report:
 
     @contextlib.contextmanager
     def about(self, card: Optional["Block"]) -> Iterator[None]:
-        """What is reported meanwhile is at ``card``'s place (Report.card)."""
+        """What is reported meanwhile is at ``card``'s place (Report.card), and so is a crash
+        (_note_crash_card)."""
         outer, self.card = self.card, card
         try:
             yield
+        except Exception as exc:
+            _note_crash_card(exc, card)
+            raise
         finally:
             self.card = outer
 
@@ -2391,6 +2407,15 @@ def fields_at(rec: Sequence[str], n: int, default: float = 0.0) -> List[float]:
     return [pf(x) if x else default for x in f] + [default] * (n - len(f))
 
 
+def finite_at(rec: Sequence[str], n: int) -> List[float]:
+    """fields_at for coordinates, directions, angles and inertias: ValueError too for a value
+    that is none of them (inf, nan, 1e308: _NODE_LIMIT)."""
+    values = fields_at(rec, n)
+    if not all(abs(x) < _NODE_LIMIT for x in values):
+        raise ValueError("not a finite number")
+    return values
+
+
 def has_field_dependence(block: Block) -> bool:
     """Whether a material card's DEPENDENCIES= names field variables (an unreadable value
     counts): DEPENDENCIES=0 is a plain table."""
@@ -2729,15 +2754,18 @@ def expand_generate(fields: Sequence[str]) -> List[int]:
     """A GENERATE data line (*NSET / *ELSET) ``first, last[, increment]`` -> its ids, read by
     position (Abaqus 2017 Keywords: the increment's default is 1; here a blank or 0 one is 1,
     a negative one counts down); fields after the third are not read.  The one reader of these
-    lines, for the handlers and the planners alike.  ValueError for a blank first or last or
-    a non-integer field: the caller reports the line and goes on, as *NODE / *ELEMENT skip
-    one bad line rather than abort the file."""
+    lines, for the handlers and the planners alike.  ValueError for a blank first or last, a
+    non-integer field or a range of a billion members or more (no memory holds it): the
+    caller reports the line and goes on, as *NODE / *ELEMENT skip one bad line rather than
+    abort the file."""
     g = [x.strip() for x in fields[:3]] + ["", ""]
     if not g[0] or not g[1]:
         raise ValueError("a GENERATE line needs its first and last member")
     start, end, inc = pint(g[0]), pint(g[1]), pint(g[2]) if g[2] else 1
     if inc == 0:
         inc = 1
+    if (end - start) // inc >= 10 ** 9:
+        raise ValueError("a GENERATE range of a billion members or more")
     return list(range(start, end + (1 if inc > 0 else -1), inc))
 
 
@@ -2768,11 +2796,20 @@ def _ply_angle(field: str) -> Optional[float]:
 def pint(token) -> int:
     """Parse an integer that may be written in float form (``2.0``, ``1.0E2``) or with a
     Fortran 'D' exponent — both common in exporter output, where bare ``int('2.0')``
-    would raise.  Used for the count/increment/id fields of the mesh-generation cards."""
-    return int(pf(token))
+    would raise.  Used for the count/increment/id fields of the mesh-generation cards.
+    ValueError for a field that is no finite number (``inf``, ``1e400``) too, so that the
+    callers report it like any other unreadable field."""
+    value = pf(token)
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite number: {token!r}")
+    return int(value)
 
 
 _INT_TOKEN = re.compile(r"[-+]?\d+").fullmatch     # an integer field (re.fullmatch, compiled once)
+
+# no node coordinate or label is this large (inf, nan, 1e308 are not either): beyond it, squared
+# lengths overflow
+_NODE_LIMIT = 1e100
 
 
 def dof_number(token: str) -> Optional[int]:
@@ -3318,7 +3355,7 @@ def analytic_profile(b: Block) -> Tuple[Optional[dict], str]:
     while i < len(recs) and i < {"CYLINDER": 2, "REVOLUTION": 1}.get(typ, 0) and \
             recs[i][0].strip().upper() != "START":
         try:                    # by position, a blank or left-out coordinate 0
-            v = fields_at(recs[i], -(-len(recs[i]) // 3) * 3)
+            v = finite_at(recs[i], -(-len(recs[i]) // 3) * 3)
         except ValueError:
             return None, f"its coordinate line '{', '.join(recs[i])}' is not numeric"
         frame += [(v[k], v[k + 1], v[k + 2]) for k in range(0, len(v), 3)]
@@ -3329,7 +3366,7 @@ def analytic_profile(b: Block) -> Tuple[Optional[dict], str]:
         return None, "it has no START line"
 
     def nums(rec: List[str], n: int) -> List[float]:
-        return fields_at(rec[1:], n)        # by position, a blank or left-out coordinate 0
+        return finite_at(rec[1:], n)        # by position, a blank or left-out coordinate 0
 
     segs: List[tuple] = []
     try:
@@ -3622,6 +3659,8 @@ def inertia_star(inertia: Sequence[Sequence[float]], mass: float
         return None
     p = [max(0.0, x) for x in p]
     r = math.sqrt(sum(p) / mass)
+    if not r * r > 0.0:                     # (a mass of inf, or beyond any real one)
+        return None
     return [(vscale(vecs[k], s * r), p[k] / (2.0 * r * r)) for k in range(3) for s in (1.0, -1.0)]
 
 
@@ -6961,11 +7000,11 @@ def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
         try:
             head = amplitude_values(b.data[:1])
             ab = amplitude_values(b.data[1:])
-        except ValueError:
+            if len(head) < 2:
+                return None
+            n = int(head[0])
+        except (ValueError, OverflowError):     # (a non-numeric field, N nan or infinite)
             return None
-        if len(head) < 2:
-            return None
-        n = int(head[0])
         w, t0, a0 = (head + [0.0, 0.0])[1:4]
         ab = ab[:2 * n]
         if n < 0 or len(ab) < 2 * n:
@@ -8457,15 +8496,39 @@ class _Mesh:
         """The element types of the mesh (as it spells them) that pass ``test``."""
         return {t for t in {t for t, _c in self.geom.elements.values()} if test(t)}
 
-    def _warn_undefined_element_nodes(self) -> None:
-        """Warn on elements that name an undefined node (Abaqus stops on them)."""
+    def _check_element_nodes(self) -> None:
+        """Stop (DeckError) where an element names an undefined node, as Abaqus does: the
+        planners read every element's nodes, and ccx 2.23 reads such a node at the origin.
+        Elements of a type whose records the converter cannot read for certain (_loose_types:
+        an unknown node count, as a C3D27's with midface nodes left out, or a gasket's or
+        cohesive element's *ELEMENT, OFFSET=) are warned instead."""
         nodes = self.geom.nodes
-        bad = [e for e, (_t, conn) in self.geom.elements.items() if not all(map(nodes.__contains__, conn))]
-        if bad:
-            n = next(k for k in self.geom.elements[bad[0]][1] if k not in nodes)
-            self.report.warn(f"{len(bad)} element(s) name an undefined node (element {bad[0]}: "
-                             f"node {n}); Abaqus stops on this, and ccx 2.23 reads the node at the "
-                             f"origin. Tractions and line loads on them are not converted.")
+        first, count, loose = None, 0, None
+        for e, (t, conn) in self.geom.elements.items():
+            if all(map(nodes.__contains__, conn)):
+                continue
+            n = next(k for k in conn if k not in nodes)
+            if t in self._loose_types:
+                loose = loose or (e, t, n)
+            else:
+                first, count = first or (e, t, n), count + 1
+        if loose is not None:
+            e, t, n = loose
+            self.report.warn(f"*ELEMENT, TYPE={t} elements name undefined nodes (element {e}: node "
+                             f"{n}); the converter cannot read this card's records for certain, so "
+                             f"it goes on: check the deck.")
+        if first is None:
+            return
+        e, t, n = first
+        element, node = f"element {e}", f"node {n}"
+        for inst in self.report.instances:              # (a flattened assembly: Abaqus' labels)
+            if inst["elements"] and inst["elements"][0] <= e <= inst["elements"][1]:
+                element = f"element {inst['name']}.{e - inst['element_offset']}"
+                node = f"node {n - inst['node_offset']}"
+        more = f" (and {count - 1} more element(s) name one)" if count > 1 else ""
+        raise DeckError(f"{element} ({t.upper()}) names {node}, which the deck does not "
+                        f"define{more}; Abaqus stops on such a deck. Define the node (check "
+                        f"*INCLUDE files and generated nodes) or remove the element.")
 
     def _warn_degenerate_elements(self) -> None:
         """Warn on elements whose repeated nodes leave fewer distinct corners than an area
@@ -8650,6 +8713,9 @@ class _Mesh:
                 if len(g) != 4:
                     raise ValueError
                 vals += map(float, g)
+            if vals and not (math.isfinite(sum(vals)) and
+                             -_NODE_LIMIT < min(vals) and max(vals) < _NODE_LIMIT):
+                raise ValueError
             nids: Optional[List[int]] = list(map(int, vals[0::4]))
         except (ValueError, OverflowError):
             nids = None
@@ -8671,7 +8737,9 @@ class _Mesh:
                         coords = (pf(f[1]), pf(f[2]), pf(f[3]))
                 else:
                     coords = [pf(x) if x else 0.0 for x in (f[1:4] + ["", "", ""])[:3]]
-            except ValueError:              # one malformed line should not abort the file
+                if not all(-_NODE_LIMIT < x < _NODE_LIMIT for x in coords):    # (inf, nan, 1e308)
+                    raise ValueError
+            except (ValueError, OverflowError):     # one malformed line should not abort the file
                 self.report.warn("Skipped a *NODE record with non-numeric data; verify the deck.", once=True)
                 continue
             if len(f) > 4:
@@ -8710,6 +8778,9 @@ class _Mesh:
     def _register_elements(self, b: Block) -> None:
         typ = b.uparam("TYPE")
         self._type_cards.setdefault(typ, b)
+        if element_node_count(typ) is None and typ not in self._uel_nodes or \
+                b.has("OFFSET") and typ.startswith(("GK", "COH")):
+            self._loose_types.add(typ)              # (_check_element_nodes)
         if typ in CONN_TYPES or typ == "JOINTC":
             self._register_connectors(b, typ)
             return
@@ -11319,13 +11390,7 @@ class _Mesh:
             if b.keyword != "SPRING" or not b.has("NONLINEAR") or id(b) in self._joint_cards or \
                     not self._elset_types(b):
                 continue
-            groups: Dict[Tuple[str, ...], List[Tuple[float, float]]] = {}
-            for ln in b.data[1:] if b.data and dof_line(b.data[0]) else b.data:
-                f = trimmed_fields(ln.split(","))
-                try:
-                    groups.setdefault(tuple(x.strip() for x in f[2:]), []).append((pf(f[0]), pf(f[1])))
-                except (ValueError, IndexError):
-                    continue
+            groups = self._spring_table(b)
 
             def straight(pts: List[Tuple[float, float]]) -> bool:
                 """The points (force, displacement) lie on one line through zero."""
@@ -11976,6 +12041,11 @@ class _Mesh:
         ORIENTATION=; one whose elements it all left out is commented out."""
         if id(b) in self._joint_cards:
             return self._joint_subcard(b)
+        if b.has("NONLINEAR") and not self._spring_table(b):
+            self.report.warn(f"*SPRING, NONLINEAR (ELSET={b.param('ELSET') or ''}): no data line "
+                             f"gives both a force and a relative displacement, so there is no table "
+                             f"to follow; written as it is (ccx reads a blank value as 0). Check "
+                             f"the card.")
         if id(b) in self._spring_cards:         # (_plan_springs: SPRINGAs now)
             if not self._elset_types(b):
                 kept = OrderedDict((k, v) for k, v in b.params.items()       # (_settle_instance_axes)
@@ -11998,6 +12068,20 @@ class _Mesh:
                 first = 1                           # (SPRING1 / SPRING2 / a JOINTC's: its DOFs)
         lines[first:] = [",".join(map(dotted_number, ln.split(","))) for ln in lines[first:]]
         return self.passthrough(Block(b.keyword, b.params, lines))
+
+    @staticmethod
+    def _spring_table(b: Block) -> Dict[Tuple[str, ...], List[Tuple[float, float]]]:
+        """A *SPRING, NONLINEAR card's (force, relative displacement) points, by their
+        temperature and field values; a line without both numbers gives none."""
+        groups: Dict[Tuple[str, ...], List[Tuple[float, float]]] = {}
+        for ln in b.data[1:] if b.data and dof_line(b.data[0]) else b.data:
+            f = trimmed_fields(ln.split(","))
+            try:                            # (an unreadable line makes no group)
+                point = pf(f[0]), pf(f[1])
+            except (ValueError, IndexError):
+                continue
+            groups.setdefault(tuple(x.strip() for x in f[2:]), []).append(point)
+        return groups
 
     @staticmethod
     def _scaled_spring_line(ln: str, s: float, nonlinear: bool) -> str:
@@ -17964,8 +18048,6 @@ class _Mesh:
         lmin = math.inf
         for e in eids:
             conn = self.geom.elements[e][1]
-            if conn[0] not in self.geom.nodes or conn[-1] not in self.geom.nodes:
-                continue                # (warned: _warn_undefined_element_nodes)
             t = vsub(self.geom.nodes[conn[-1]], self.geom.nodes[conn[0]])
             length = vnorm(t)
             if length == 0.0:
@@ -17982,6 +18064,8 @@ class _Mesh:
             key = tuple(round(x, 9) + 0.0 for x in d)
             dirs.setdefault(key, (d, []))[1].append(e)
         need = 12.0 * e_mod * max(ia, ib) / (g_u1 * p.area * lmin * lmin * U1_PHI)
+        if not math.isfinite(need):
+            return f"{label}: its section or material data are not finite numbers"
         k = 10.0 ** math.ceil(math.log10(max(need, 1.0)))
         name = mat
         out = [f"** abq2ccx: {label} -> ccx U1 beam elements, *BEAM SECTION, SECTION=GENERAL: A, "
@@ -19877,6 +19961,8 @@ class _Rigid:
                 m = pf([x for r in merged_data_records(b) for x in r if x != ""][0])
             except (IndexError, ValueError):
                 continue
+            if not math.isfinite(m):
+                continue
             for e in self.geom.elset((b.param("ELSET") or "").strip()):
                 info = self.geom.elements.get(e)
                 if info and info[0].upper() == "MASS" and info[1]:
@@ -19921,7 +20007,8 @@ class _Rigid:
             for _, e in items:
                 card = cards[e]
                 try:
-                    v = [pf(x) if x else 0.0 for r in merged_data_records(card) for x in r][:6]
+                    v = [x for r in merged_data_records(card) for x in r][:6]
+                    v = finite_at(v, len(v))
                 except ValueError:
                     ok = False
                     break
@@ -24053,9 +24140,16 @@ class _Axes:
             try:
                 axis = pint(f[0]) if f[0] else 1
                 try:
-                    rot = (axis, pf(f[1]) if f[1] else 0.0)
+                    angle = pf(f[1]) if f[1] else 0.0
                 except ValueError:                 # an angle distribution: not converted
-                    rot = (axis, 0.0)
+                    angle = 0.0
+                if not math.isfinite(angle):       # (1e400)
+                    self.report.warn(f"*ORIENTATION {name}: its additional rotation's angle '{f[1]}' "
+                                     f"is not a finite number; the rotation is left out.", once=True,
+                                     at=b)
+                    self._reduces("*ORIENTATION additional rotation left out")
+                    angle = 0.0
+                rot = (axis, angle)
             except ValueError:
                 rot = None
         self._orient_rotation[name] = rot
@@ -24232,6 +24326,8 @@ class _Axes:
                 try:
                     rots.append((pint(recs[1][0]), pf(recs[1][1]) if len(recs[1]) > 1 else 0.0))
                 except ValueError:
+                    return None
+                if not math.isfinite(rots[-1][1]):
                     return None
         rots.append((3, angle))
         for k, deg in rots:
@@ -24931,7 +25027,7 @@ class _Axes:
             if toks:
                 toks += ["0."] * (6 - len(toks))
             try:
-                vals = [pf(x) for x in toks]
+                vals = finite_at(toks, len(toks))
             except ValueError:
                 vals = []
             if len(vals) < 6:
@@ -25743,7 +25839,7 @@ class _Dofs:
         typ = (b.uparam("TYPE") or "R")[0]
         rec = next((r for r in merged_data_records(b) if any(r)), None)
         try:
-            v = fields_at(rec, 6) if rec else None
+            v = finite_at(rec, 6) if rec else None
         except ValueError:
             v = None
         if v is None:
@@ -28605,7 +28701,7 @@ class _Constraints:
         eqs = self._equation_terms(b)
         if not eqs:
             return unchanged
-        if all(re.fullmatch(r"[-+]?[\d.eE+-]+", tok) for eq in eqs for tok, _, _ in eq):
+        if all(_INT_TOKEN(tok) for eq in eqs for tok, _, _ in eq):  # (E1, E2 are set names)
             return unchanged                                    # all-numeric: untouched
         eqs, why = self._expanded_equations(b)
         if why:
@@ -30246,7 +30342,7 @@ class _Constraints:
             if step.proc == "FREQUENCY" and step.proc_card is not None:
                 recs = merged_data_records(step.proc_card)
                 try:
-                    freq.append((step.no, int(pf(recs[0][0]))))
+                    freq.append((step.no, pint(recs[0][0])))
                 except (IndexError, ValueError):
                     continue
         if not freq:
@@ -31705,11 +31801,11 @@ class _Constraints:
             # the nodes whose rotations its rows use: both for a rotation constraint or rotation
             # components; node a for an offset that turns with it (JOIN, CARTESIAN), both for one
             # that turns with both (PROJECTION CARTESIAN)
-            uses = it.get("uses", ())
+            comps = it.get("uses", ())         # its components (not ``uses``, which turns() reads)
             offset = vnorm(it["d"]) > 0.0 and (
                 it["trans"] == "JOIN" or (it["ttype"] in ("CARTESIAN", "PROJECTION CARTESIAN") and
-                                          any(c <= 3 for c in uses)))
-            ends = [a, b] if it["rot"] is not None or any(c >= 4 for c in uses) or (
+                                          any(c <= 3 for c in comps)))
+            ends = [a, b] if it["rot"] is not None or any(c >= 4 for c in comps) or (
                 offset and it["ttype"] == "PROJECTION CARTESIAN") else [a] if offset else []
             if any(n in rotn and free_rotation(n, dim) and n in self._transformed for n in ends):
                 it["route"], it["reason"] = "skip", self._CONN_OWN_ROTATION
@@ -32543,15 +32639,15 @@ class _Constraints:
             it["soft"] = self._conn_soft(it)
         # rotations that show beyond one connector get a rotation node of their own
         uses: Dict[int, int] = {}
-        turning = {id(it) for it in rows_items if it["rot"] is not None or
-                   any(c >= 4 for c in it.get("uses", ()))}
+        rotational = {id(it) for it in rows_items if it["rot"] is not None or
+                      any(c >= 4 for c in it.get("uses", ()))}
         for it in rows_items:
-            if id(it) in turning:
+            if id(it) in rotational:
                 for n in {k[0] for rw in natives(it, True) for k in rw if k[1] >= 4}:
                     uses[n] = uses.get(n, 0) + 1
         for it in rows_items:                 # a JOIN offset turns with rotations node a has
             a = it["a"]
-            if id(it) not in turning and a in uses and \
+            if id(it) not in rotational and a in uses and \
                     any(k[0] == a and k[1] >= 4 for rw in natives(it, True) for k in rw):
                 uses[a] += 1
         synth = sorted(n for n, c in uses.items() if carrier(n) is None and
@@ -43305,7 +43401,7 @@ class _Loads:
             if any(n not in self.geom.nodes for n in conn):
                 continue
             hf = courant_length(types[typ], [self.geom.nodes[n] for n in conn], sec)
-            if hf and (best is None or hf / c < best[0]):
+            if hf and c > 0.0 and (best is None or hf / c < best[0]):    # (c 0: density inf)
                 best = (hf / c, e)
         return best
 
@@ -44986,7 +45082,7 @@ class _Output:
             for key in ("FREQUENCY", "FREQ", "NUMBER INTERVAL"):
                 if key in p:
                     try:
-                        n = int(pf((p[key] or "").strip()))
+                        n = pint((p[key] or "").strip())
                     except ValueError:
                         continue
                     if n <= 0:
@@ -45360,6 +45456,7 @@ class _PostPasses:
         name = self._u1_name("ABQ2CCX_MASS_HOLD")
         nid, eid = self._next_ids()
         nodes, elems, rows = ["*NODE"], [f"*ELEMENT, TYPE=SPRINGA, ELSET={name}"], []
+        new: List[int] = []
         for n in cure:
             nid += 1
             eid += 1
@@ -45367,12 +45464,18 @@ class _PostPasses:
             self.geom.add_node(nid, x)
             self.geom.add_element(eid, "SPRINGA", [n, nid])
             nodes.append(node_line(nid, *x))
+            new.append(nid)
             elems.append(f"{eid}, {n}, {nid}")
             rows += [[(nid, k, 1.0)] for k in (1, 2, 3)] + \
                 ([[(nid, 11, 1.0), (n, 11, -1.0)]] if self._mpc_thermal else [])
+        # a deck with initial temperatures: its fill (_complete_temperature_ic) came before these
+        # nodes, and ccx stops on an element node without one (checktemp); the default, 0
+        temps = ["*INITIAL CONDITIONS, TYPE=TEMPERATURE"] + [f"{n}, 0." for n in new] \
+            if any(c.keyword == "INITIAL CONDITIONS" and c.uparam("TYPE") == "TEMPERATURE"
+                   for c in deck.cards) else []
         at = next((c.line for c in deck.cards if c.keyword == "STEP"), len(deck.lines))
         deck.insert_at(at, ["** abq2ccx: zero springs to held nodes on point masses that only "
-                            "*EQUATIONs tie (ccx stops on them otherwise)"] + nodes + elems +
+                            "*EQUATIONs tie (ccx stops on them otherwise)"] + nodes + temps + elems +
                        [f"*SPRING, ELSET={name}", "0."] + self._equation_lines(rows))
         self.report.note(f"{len(cure)} node(s) on MASS elements alone that *EQUATIONs tie (e.g. node "
                          f"{cure[0]}): a SPRINGA of stiffness 0 to a held node added. ccx 2.23 stops on "
@@ -46370,6 +46473,34 @@ class _PostPasses:
                              "as in Abaqus.", once=True)
 
     # -- dependent DOFs of the converted deck ------------------------------------
+    def _drop_zero_terms(self, deck: EmittedDeck) -> EmittedDeck:
+        """``deck`` without the zero coefficients ccx cannot take: 2.23 and 2.24 stop (exit
+        255, no message) on one on an equation's first, eliminated term and on an equation of
+        zeros (probed on a C3D8).  Such an equation is written without its zero terms, or not
+        at all.  A zero on a later term of any other equation stays as written: ccx takes it
+        (cascade.c drops it; the same answer)."""
+        eqs = self._emitted_equations(deck)
+        final: List[Optional[List[Tuple[int, int, str]]]] = []
+        first = empty = 0
+        for _, terms in eqs:
+            try:
+                kept = terms if pf(terms[0][2]) != 0.0 else [t for t in terms if pf(t[2]) != 0.0]
+            except ValueError:
+                kept = terms                    # (unreadable: as written, for ccx to refuse)
+            if not kept:
+                empty += 1
+            elif len(kept) < len(terms):
+                first += 1
+            final.append(kept or None)
+        if first:
+            self.report.note(f"*EQUATION: {first} equation(s) whose first term has a zero "
+                             f"coefficient written without their zero terms: those constrain "
+                             f"nothing, and ccx stops on a zero on the first (eliminated) term.")
+        if empty:
+            self.report.note(f"*EQUATION: {empty} redundant equation(s) with only zero "
+                             f"coefficients dropped: they constrain nothing (ccx stops on one).")
+        return self._with_equations(deck, eqs, final)
+
     def _settle_dependents(self, deck: EmittedDeck) -> EmittedDeck:
         """Choose the eliminated (first) term of every *EQUATION of the converted deck.
 
@@ -46684,6 +46815,8 @@ class _PostPasses:
                 continue
             tol = 1e-9 * max(abs(c) for c in coef.values())
             res = reduce(coef, tol)
+            if res is not None:
+                res = {q: v for q, v in res.items() if v}       # (a DOF whose terms cancel)
             if res is not None and all(q in held for q in res):
                 final.append(None)                 # 0 = 0 in every step
                 redundant += 1
@@ -46714,7 +46847,7 @@ class _PostPasses:
                 if n in transformed)
             alt = None if several else \
                 next((k for k in (res or {}) if k not in taken and k not in accepted and
-                      ccx_pick(k, res) is not None), None)
+                      abs(res[k]) > tol and ccx_pick(k, res) is not None), None)
             # (a DOF whose BCs can just go first, then one whose BCs move)
             rel = None if alt is not None or res is None else \
                 next((k for move in (False, True) for k in order + [q for q in res if q not in dofs]
@@ -47142,15 +47275,15 @@ class _PostPasses:
     @staticmethod
     def _emitted_equations(deck: EmittedDeck) -> List[Tuple[int, List[Tuple[int, int, str]]]]:
         """The equations of the converted deck's *EQUATION cards: (card index in
-        ``deck.cards``, [(node, DOF, coefficient text), ...]); a card that names a set or does
-        not read is left out (it stays as written)."""
+        ``deck.cards``, [(node, DOF, coefficient text), ...]), the fields by position (a blank
+        coefficient is "0.", as ccx reads it); a card that names a set or does not read is
+        left out (it stays as written)."""
         isint = re.compile(r"[-+]?\d+").fullmatch
         eqs: List[Tuple[int, List[Tuple[int, int, str]]]] = []
         for ci, card in enumerate(deck.cards):
             if card.keyword != "EQUATION" or card.params:
                 continue
-            toks = [t for j in card.rows for t in (x.strip() for x in deck.lines[j].split(","))
-                    if t]
+            toks = [t for j in card.rows for t in trimmed_fields(deck.lines[j].split(","))]
             parsed: List[List[Tuple[int, int, str]]] = []
             pos = 0
             try:
@@ -47161,7 +47294,7 @@ class _PostPasses:
                     if cnt < 1 or len(trip) < 3 * cnt or \
                             not all(isint(trip[q]) and isint(trip[q + 1]) for q in range(0, len(trip), 3)):
                         raise ValueError
-                    parsed.append([(int(trip[q]), int(trip[q + 1]), trip[q + 2])
+                    parsed.append([(int(trip[q]), int(trip[q + 1]), trip[q + 2] or "0.")
                                    for q in range(0, len(trip), 3)])
             except (ValueError, IndexError):
                 continue
@@ -48084,6 +48217,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._uel_cards: List[Block] = []          # the deck's *USER ELEMENT cards (emit_geometry)
         self._uel_written: set = set()             # those written before their elements
         self._type_cards: Dict[str, Block] = {}    # element type -> its first *ELEMENT card
+        self._loose_types: set = set()             # types whose node count is not known for sure
         self._param_values: set = set()            # the deck's parameter values (_plan_material_facts)
         self._sc_types: Dict[str, set] = {}        # *SECTION CONTROLS name -> its Abaqus types
         self._sc_damage = False
@@ -48433,11 +48567,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                     out.extend(self._default_temperature_ic())
                 out.extend(self.emit.out_tp_cards)      # ccx: *TIME POINTS before any *STEP
                 self.emit.out_tp_cards = []
-                self.report.card = b                    # (translate_one: its cards' own)
-                try:
+                with self.report.about(b):              # (translate_one: its cards' own)
                     out.extend(self.handle_step(cards))
-                finally:
-                    self.report.card = None
                 self.emit.proc = None                   # (no step's after its *END STEP)
                 self._warn_loose_midside_temperatures()
             elif b.keyword in ("HEADING", "END STEP") or b.keyword in GEOM_KW:
@@ -48562,11 +48693,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
     def translate_one(self, b: Block) -> List[str]:
         """The ccx lines of card ``b``; what it reports is at ``b``'s place (Report.card)."""
-        outer, self.report.card = self.report.card, b
-        try:
+        with self.report.about(b):
             return self._translate_one(b)
-        finally:
-            self.report.card = outer
 
     def _translate_one(self, b: Block) -> List[str]:
         kw = b.keyword
@@ -48778,11 +48906,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._order_gap_conductance(blocks)  # before anything reads interaction cards
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)
+        self._check_element_nodes()             # before any planner reads an element's nodes
         blocks = self._split_coupling_refs(blocks)
         self._plan_embedded(blocks)             # before anything reads node coordinates
         self._plan_offset_orientations(blocks)  # adds *DISTRIBUTION cards: before their readers
         blocks = self._plan_value_distributions(blocks)     # before any reader of sections, materials
-        self._warn_undefined_element_nodes()
         self._warn_degenerate_elements()
         self._check_sections(blocks)            # the deck's own mesh: before any planner retypes it
         self._check_numeric_data(blocks)
@@ -48976,6 +49104,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *END STEP (close_open_steps); a pass's edits on another step's cards would mislead ccx
         assert len(deck.steps) == len(self.emit.written) and \
             all(st.end is not None for st in deck.steps), "a step written inside another"
+        deck = self._drop_zero_terms(deck)      # before every pass that reads the equations
         self._plan_fixed_helpers(blocks, deck)  # before the restore, which asks _fixed_holds
         deck = self._settle_dependents(deck)
         deck = self._hold_tied_masses(deck)     # after it: the equations as written
@@ -50709,11 +50838,11 @@ def _instance_transform(inst: dict, report: Report) -> Tuple[Vec, Optional[Tuple
     dl = [ln for ln in inst["data"] if ln.strip()]
     try:
         if dl:
-            T = tuple(fields_at(fields(dl[0]), 3))
+            T = tuple(finite_at(fields(dl[0]), 3))
         if len(dl) > 1:
             rec = fields(dl[1])
             if len(rec) >= 7:
-                v = fields_at(rec, 7)
+                v = finite_at(rec, 7)
                 rot = ((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6])
     except ValueError:
         report.warn(f"*INSTANCE {inst['name']}: could not fully parse the transform "
@@ -51489,7 +51618,11 @@ def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
     report = Report()
     blocks = read_blocks(path, report)
     conv = Converter(report, Options(solid_dof, approximate, abaqus_umat))
-    body = conv.convert(blocks) if blocks else []
+    try:
+        body = conv.convert(blocks) if blocks else []
+    except DeckError as exc:                # an error in the deck: no deck, ``ok`` False
+        report.warn(str(exc), at="")
+        body = []
     text = ("\n".join(report.header_comment_lines() + body) + "\n") if body else ""
     return Result(text, body, report, conv.geom)
 
@@ -53040,6 +53173,8 @@ def _imperfection_run(path: str, args, job: str, step: int, group: List[dict], p
         conv = Converter(rep, args)
         conv.keep_deck_coords = True
         body = conv.convert(blocks)
+    except DeckError as exc:                    # the job deck's own error: runs, unshifted
+        return f"converting {name} failed: {exc}"
     except Exception as exc:                    # a bug: the deck still runs, unshifted
         return f"converting {name} failed ({type(exc).__name__}: {exc}; a bug in abq2ccx: please report it)"
     heads = [i for i, ln in enumerate(body) if ln[:5].upper() == "*STEP"]
@@ -53187,11 +53322,28 @@ def _home_as_tilde(text: str) -> str:
     return text
 
 
+def _crash_place(exc: BaseException, report: Report) -> str:
+    """Where the converter raised ``exc``, as far as known, to cut a deck down by: the card
+    being read ("on *KEYWORD at file:line", _note_crash_card) and the pass of
+    Converter._convert (else the function _convert_one called) that raised."""
+    names = [frame.f_code.co_name for frame, _ in traceback.walk_tb(exc.__traceback__)]
+    card = getattr(exc, "abq2ccx_card", None) or report.card
+    out = ""
+    if card is not None:
+        out = f" on *{card.keyword}" + (f" at {card.where}" if card.where else "")
+    if "_convert" in names[:-1]:
+        out += f" in pass {names[names.index('_convert') + 1]}"
+    elif len(names) > 1:
+        out += f" in {names[1]}"
+    return out
+
+
 def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict]:
-    """Exit 4: the converter raised ``exc`` on ``path``, a bug.  Its traceback goes into the
-    deck's .log (not with --check or --no-log; the home folder written ~) and, with --debug,
-    to stderr."""
+    """Exit 4: the converter raised ``exc`` on ``path``, a bug.  The message names the card
+    and the pass where it did (_crash_place).  Its traceback goes into the deck's .log (not
+    with --check or --no-log; the home folder written ~) and, with --debug, to stderr."""
     trace = traceback.format_exc()
+    place = _crash_place(exc, report)
     log = None
     if not (args.check or args.no_log):
         log = os.path.splitext(_output_path(path, args))[0] + ".log"
@@ -53201,10 +53353,10 @@ def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict
             with open(log, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as fh:
                 fh.write(_home_as_tilde(
                     f"abq2ccx {__version__} (Python {sys.version.split()[0]}) failed converting "
-                    f"{path}; no deck was written. Please report it at {ISSUES_URL} with this "
-                    f"traceback and the deck (or a cut-down one that fails the same way). Before "
-                    f"posting, check it for paths and deck text you would rather keep private "
-                    f"(your home folder is written ~).\n\n{trace}\nThe report up to the "
+                    f"{path}{place}; no deck was written. Please report it at {ISSUES_URL} with "
+                    f"this traceback and the deck (or a cut-down one that fails the same way). "
+                    f"Before posting, check it for paths and deck text you would rather keep "
+                    f"private (your home folder is written ~).\n\n{trace}\nThe report up to the "
                     f"failure:\n{report.text()}"))
         except OSError:
             log = None
@@ -53214,7 +53366,7 @@ def _crashed(path: str, args, report: Report, exc: Exception) -> Tuple[int, dict
              f"the traceback is in {log}" if log else "rerun with --debug for the traceback")
     if log:
         where += " (check it for private paths before posting)"
-    msg = f"conversion failed for {path} ({type(exc).__name__}: {exc})"
+    msg = f"conversion failed for {path}{place} ({type(exc).__name__}: {exc})"
     sys.stderr.write(f"abq2ccx: {msg}. This is a bug in abq2ccx: please report it at {ISSUES_URL} "
                      f"with the deck (or a cut-down one that fails the same way); {where}.\n")
     doc = _deck_doc(path, args, report, error=msg)
@@ -53230,6 +53382,11 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         if blocks:
             conv = Converter(report, args)
             body = conv.convert(blocks)
+    except DeckError as exc:                # an error in the deck, which stops Abaqus too
+        code, doc = _failed(path, args, report, 1, f"cannot convert {path}: {exc}")
+        if report.entries and not (args.quiet or args.json_out):   # (an unread *INCLUDE, say)
+            sys.stderr.write(report.text())
+        return code, doc
     except Exception as exc:                # a clean message, the traceback in the .log
         return _crashed(path, args, report, exc)
     if not blocks:
@@ -53413,9 +53570,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="abq2ccx",
         description="Convert Abaqus .inp file(s) to CalculiX (ccx) .inp files.",
-        epilog="Exit codes: 0 converted; 1 cannot read/write, or --run failed; 2 usage error; "
-               "3 --strict findings; 4 internal conversion error (a bug: please report it at "
-               f"{ISSUES_URL}). "
+        epilog="Exit codes: 0 converted; 1 cannot read, convert or write a deck, or --run failed; "
+               "2 usage error; 3 --strict findings; 4 internal conversion error (a bug: please "
+               f"report it at {ISSUES_URL}). "
                "The output is a starting point: always review the [WARNING]/[NOTE] lines.")
     ap.add_argument("input", nargs="+",
                     help="Abaqus input deck(s) (.inp); glob patterns allowed. With two, "
