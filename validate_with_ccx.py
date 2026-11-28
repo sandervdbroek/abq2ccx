@@ -12963,6 +12963,137 @@ def check_ssd_prestressed_bar(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+def beam_joint_deck(join, n=8):
+    """Two B31 beams of ``n`` elements each end to end over x = 0 .. 1 and 1 .. 2 (nodes 1 ..
+    n + 1 and 101 .. 101 + n, the joint at x = 1), clamped at x = 0 and pinned at x = 2, a load of
+    1 across them at the joint; ``join``: the cards that join nodes n + 1 and 101."""
+    a, b = n + 1, 101
+    nodes = [f"{1 + i}, {i / n}, 0., 0." for i in range(n + 1)] + \
+        [f"{101 + i}, {1.0 + i / n}, 0., 0." for i in range(n + 1)]
+    elems = [f"{1 + i}, {1 + i}, {2 + i}" for i in range(n)] + [f"{101 + i}, {101 + i}, {102 + i}" for i in range(n)]
+    return ("*HEADING\ntwo beams joined at x = 1\n*NODE, NSET=NALL\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=B31, ELSET=EALL\n" + "\n".join(elems) +
+            "\n*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., -1.\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n" + join.format(a=a, b=b) +
+            f"*BOUNDARY\n1, 1, 6\n{101 + n}, 1, 3\n{101 + n}, 4, 4\n*STEP\n*STATIC\n*CLOAD\n{a}, 2, -1.\n"
+            f"*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("equation_rotation_joint", "two beams joined by *EQUATION on DOFs 1-6 (knots for the rotations)")
+def check_equation_rotation_joint(ccx, env, tmp, shared):
+    # --- *EQUATION terms on the rotations of beam nodes ------------------------------------------
+    # ccx takes *EQUATION terms on DOFs 4-6 only at knots and ignored them on the plain beam
+    # nodes: the joint acted as a hinge (deflection P L^3 / 3 EI = 40 instead of the rigid joint's
+    # 7 P (2L)^3 / 768 EI = 8.75).  The converter knots those nodes, as for *MPC TIE: the same
+    # deflection as the *MPC TIE twin, and beam theory's rigid joint.
+    eq = "*EQUATION\n" + "".join(f"2\n{{b}}, {d}, 1., {{a}}, {d}, -1.\n" for d in range(1, 7))
+    res = {}
+    for kind, join in (("equation", eq), ("tie", "*MPC\nTIE, {b}, {a}\n")):
+        src = os.path.join(tmp, f"eq_rot_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(beam_joint_deck(join))
+        inp = os.path.join(tmp, f"eq_rot_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        u = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        res[kind] = u.get(9, [None, None])[1]
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["equation"], res["tie"]
+    if a is None or b is None:
+        print(f"FAIL  equation_rotation_joint: did not solve ({a} / {b})")
+        return 1
+    theory = 7.0 * 8.0 / (768.0 * 1000.0 * 0.1 ** 4 / 12.0)
+    err = ccx_ratio(abs(a - b), abs(b))
+    ok = err < 1e-9 and abs(-a - theory) < 0.03 * theory
+    print(f"{'PASS' if ok else 'FAIL'}  equation_rotation_joint (beams joined by *EQUATION on DOFs "
+          f"1-6): joint deflection {a:.4f} against {b:.4f} joined by *MPC TIE (difference {err:.1e}), "
+          f"beam theory's rigid joint -{theory:.4f} (hinge -40)")
+    return 0 if ok else 1
+
+
+KC_CUBE = ("*HEADING\ncube top face coupled to a reference node above it\n*NODE, NSET=NALL\n"
+           "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n100, 0.5, 0.5, 1.5\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n"
+           "1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n"
+           "*ELASTIC\n1000., 0.3\n{cards}*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n"
+           "*CLOAD\n100, 1, 5.\n100, 5, 2.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+@check("kinematic_coupling_cards_merged",
+       "two legacy *KINEMATIC COUPLING cards (or one and a *COUPLING) on one reference node")
+def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
+    # --- kinematic coupling cards on one reference node ------------------------------------------
+    # Abaqus moves every node coupled to one reference node with it as one rigid body; ccx turns
+    # each coupling about a rotation of its own: a cube's top face coupled as two legacy cards of
+    # two nodes each moved 35 % off one card (u_x 0.0831 for 0.0615), the face not rigid.  The
+    # converter makes one card / coupling of them: the one-card deck's answer.
+    one = "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n7, 1, 6\n8, 1, 6\n"
+    decks = (("one", one),
+             ("two", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n"
+                     "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"),
+             ("mixed", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*SURFACE, NAME=SB, "
+                       "TYPE=NODE\n7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n"
+                       "*KINEMATIC\n"),
+             ("perdof", "*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
+                 f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7)) + "*SURFACE, NAME=SB, TYPE=NODE\n"
+                 "7\n8\n*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n"),
+             ("solid13", "*KINEMATIC COUPLING, REF NODE=100\n5, 1, 3\n6, 1, 3\n"
+                         "*KINEMATIC COUPLING, REF NODE=100\n7, 1, 6\n8, 1, 6\n"))
+    res = {}
+    for kind, cards in decks:
+        src = os.path.join(tmp, f"kc_merge_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(KC_CUBE.format(cards=cards))
+        inp = os.path.join(tmp, f"kc_merge_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    ref = res["one"]
+    if 100 not in ref or any(100 not in res[k] for k in ("two", "mixed", "perdof", "solid13")):
+        print(f"FAIL  kinematic_coupling_cards_merged: did not solve "
+              f"({', '.join(k for k in res if 100 not in res[k])})")
+        return 1
+    nodes = sorted(set(ref))
+    scale = max(abs(x) for n in nodes for x in ref[n])
+    errs = {k: ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(res[k][n], ref[n])), scale)
+            for k in ("two", "mixed", "perdof", "solid13")}
+    ok = all(e < 1e-9 for e in errs.values()) and ref[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (two cards on one reference "
+          f"node): against the one-card deck (u_x(100) {ref[100][0]:.5f}), max difference "
+          + ", ".join(f"{k} {e:.1e}" for k, e in errs.items()))
+    failures = 0 if ok else 1
+    # one card of per-node '1, 6' lines on solid and shell members (an S4 plate beside the cube's
+    # top face): one coupling, the answer of the card on a node set of them all
+    shell = ("*NODE\n11, 0., 0., 1.\n12, -1., 0., 1.\n13, -1., 1., 1.\n14, 0., 1., 1.\n"
+             "*ELEMENT, TYPE=S4, ELSET=SH\n2, 11, 12, 13, 14\n*SHELL SECTION, ELSET=SH, MATERIAL=M\n0.1\n"
+             "*BOUNDARY\n12, 1, 6\n13, 1, 6\n")
+    res = {}
+    for kind, cards in (("lines", "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))),
+                        ("set", "*NSET, NSET=KCN\n5, 6, 7, 8, 11, 14\n*KINEMATIC COUPLING, REF NODE=100\nKCN, 1, 6\n")):
+        deck = KC_CUBE.format(cards=shell + (cards if kind == "set" else
+                                             "*KINEMATIC COUPLING, REF NODE=100\n" + cards))
+        src = os.path.join(tmp, f"kc_shsol_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck.replace("100, 0.5, 0.5, 1.5", "100, 0., 0.5, 1.5"))
+        inp = os.path.join(tmp, f"kc_shsol_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        res[kind] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["lines"], res["set"]
+    if 100 not in a or 100 not in b:
+        print("FAIL  kinematic_coupling_cards_merged (solid and shell members): did not solve")
+        return failures + 1
+    nodes = sorted(set(a) & set(b))
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])),
+                    max(abs(x) for n in nodes for x in b[n]))
+    ok = err < 1e-9 and b[100][0] > 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  kinematic_coupling_cards_merged (one card, solid and shell members): "
+          f"u_x(100) {a[100][0]:.5f} against {b[100][0]:.5f} on a node set, max difference {err:.1e}")
+    return failures + (0 if ok else 1)
+
+
 @check("tie_slave_trimmed", "a *TIE slave surface far larger than its master, trimmed")
 def check_tie_slave_trimmed(ccx, env, tmp, shared):
     # --- a *TIE slave surface trimmed to the faces near its master --------------------------------
