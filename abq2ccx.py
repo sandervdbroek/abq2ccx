@@ -6024,16 +6024,22 @@ def step_procedure(cards: Sequence[Block]) -> Optional[Block]:
     return next((b for b in cards[1:] if b.keyword in STEP_PROCS), None)
 
 
-def direct_added(card: Optional[Block]) -> bool:
+def direct_added(card: Optional[Block], made: Union[set, dict] = frozenset()) -> bool:
     """Whether the procedure card the converter writes for ``card`` has a DIRECT the deck's
-    lacks: a transient *HEAT TRANSFER without DELTMX (handle_heat_transfer) and a *VISCO
-    without CETOL (handle_visco), which Abaqus runs at fixed increments of the initial one.
+    lacks: a transient *HEAT TRANSFER without DELTMX (handle_heat_transfer), a transient
+    *COUPLED TEMPERATURE-DISPLACEMENT without DELTMX and CETOL (Keywords: "fixed time
+    increments will be used"; handle_coupled_temperature_displacement) other than one the
+    converter made (``made``: their ids, Converter._td_steps), and a *VISCO without CETOL
+    (handle_visco), which Abaqus runs at fixed increments of the initial one.
     _step_timing reads the procedure as written: ccx stops on TIME POINTS output under
     DIRECT ('the DIRECT option collides with a TIME POINTS specification', probed)."""
     if card is None:
         return False
     if card.keyword == "HEAT TRANSFER":
         return not card.has("STEADY STATE") and not card.param("DELTMX") and not card.has("DIRECT")
+    if card.keyword == "COUPLED TEMPERATURE-DISPLACEMENT":
+        return id(card) not in made and not card.has("STEADY STATE") and not card.param("DELTMX") \
+            and not (card.param("CETOL") or "").strip() and not card.has("DIRECT")
     return card.keyword == "VISCO" and not (card.param("CETOL") or "").strip() and \
         not card.has("DIRECT")
 
@@ -7218,6 +7224,15 @@ class EmitState:
         self.heat_state: "OrderedDict[tuple, List[Tuple[str, tuple, frozenset, Optional[tuple]]]]" = \
             OrderedDict()
         self.heat_fresh: set = set()
+        # the step's ccx *CLOAD, OP=NEW, which removes the *CFLUX in force too (cloads.f): its
+        # fresh *CFLUX sources then -> the number of their lines written before it (None: none);
+        # the steps with one (handle_cload, _flush_heat)
+        self.flux_wiped: Optional[Dict[tuple, int]] = None
+        self.flux_wiped_steps: set = set()
+        # per step written, at its end: the heat loads in force (keyword, source, entries, the
+        # line in later steps: heat_state), and its fresh sources and entries (BaseStateRestore)
+        self.heat_end: Dict[int, List[Tuple[str, tuple, frozenset, Optional[tuple]]]] = {}
+        self.heat_by_step: Dict[int, Tuple[set, set]] = {}
         # the deck's temperatures in force, node -> its values (temperature, then gradients;
         # none: 0, Abaqus' default), for the nodes the converter put between two
         # (Converter._midside_temperatures): the initial conditions', the general steps' up to
@@ -7293,7 +7308,7 @@ class EmitState:
         self.nodal_fresh, self.nodal_reset, self.cload_new = set(), set(), False
         self.dl_fresh, self.dl_wiped, self.dl_taken = set(), False, {}
         self.cl_fresh, self.cl_taken = set(), {}
-        self.heat_taken, self.heat_fresh = {}, set()
+        self.heat_taken, self.heat_fresh, self.flux_wiped = {}, set(), None
         self.temps_now, self.temps_amp = {} if step.perturbation else self.temps, {}
         self.temps_loose = set()
         if step.perturbation and (self.prev is None or not self.prev.perturbation):
@@ -7643,7 +7658,56 @@ class BaseStateRestore:
                 continue
             res += self._cards(kw, s, entries)
         self._warn_reset(s, regiven, between)
-        return res
+        return res + self._heat_again(s, res)
+
+    # the heat loads a perturbation procedure removes in ccx: *BUCKLE sets nforc = nload = 0
+    # (buckles.f), *STEP, PERTURBATION nforc = 0 (steps.f: *CFLUX with *CLOAD); a *CLOAD, OP=NEW
+    # zeroes every concentrated entry, fluxes too (cloads.f)
+    _HEAT_KINDS = ("CFLUX", "DFLUX", "FILM", "RADIATE")
+
+    def _heat_again(self, s: int, res: List[str]) -> List[str]:
+        """The heat loads of the base state (the end of the last general step: EmitState.heat_end,
+        as later steps hold them) that ccx lost before step ``s`` and that the step's own
+        lines do not give again (EmitState.heat_by_step: their sources, and the entries
+        _flush_heat gives the earlier ones again on): after a *BUCKLE or another procedure of
+        _RESETS all of them, after a *STEP, PERTURBATION or under the restore's *CLOAD, OP=NEW
+        (``res``) the *CFLUX ones (Abaqus keeps them all).  None where the step's own *CLOAD,
+        OP=NEW had _flush_heat give them again.  A load whose value is not known (a film on an
+        amplitude) is warned, reduced physics."""
+        emit = self.conv.emit
+        base = emit.heat_end.get(self.restore_from[s], [])
+        if not base:
+            return []
+        killed: set = set()
+        for k in range(self.restore_from[s] + 1, s):
+            if self.procs.get(k) in self.conv._RESETS["CLOAD"]:
+                killed |= set(self._HEAT_KINDS)
+            if k in self.written and "PERTURBATION" in self.written[k].params:
+                killed.add("CFLUX")
+        if any(ln.startswith("*CLOAD") and "OP=NEW" in ln.replace(" ", "").upper() for ln in res):
+            killed.add("CFLUX")
+        if s in emit.flux_wiped_steps:
+            killed.discard("CFLUX")
+        fresh, taken = emit.heat_by_step.get(s, (set(), set()))
+        groups: "OrderedDict[Tuple[str, tuple], List[str]]" = OrderedDict()
+        lost: List[str] = []
+        for kw, key, ents, later in base:
+            if kw not in killed or key in fresh or ents & taken:
+                continue
+            if later is None:
+                lost.append(f"*{kw} {key[1]}")
+                continue
+            groups.setdefault((kw, later[1]), []).append(later[0])
+        if lost:
+            self.report.warn(f"Step {s}: ccx removed heat loads of the base state in the perturbation "
+                             f"step(s) before it ({'; '.join(lost[:3])}{'; ...' if len(lost) > 3 else ''}), "
+                             f"which Abaqus keeps; they cannot be given again (a value on an amplitude "
+                             f"the converter does not follow), so they are lost there.", once=True)
+            self.conv._reduces("heat loads of the base state lost after a perturbation step")
+        out: List[str] = []
+        for (kw, params), lines in groups.items():
+            out += [emit_keyword(kw, OrderedDict(params))] + lines
+        return out
 
     def _restore_skipped(self, kw: str, s: int) -> bool:
         """Whether step ``s`` gets no base-state ``kw`` lines: where the step's own first card of
@@ -8128,7 +8192,8 @@ class BaseStateRestore:
                              f"temperature value given on what the base state also loads as a change "
                              f"of the base value (temperatures: of the initial ones where no general "
                              f"step gave any), ccx 2.23 as its new value (probed), so the base value "
-                             f"is added to it.", once=True)
+                             f"is added to it. ccx's results there are the base state plus the "
+                             f"perturbation; Abaqus reports the perturbation alone.", once=True)
         if self.stopped:
             self.report.note(f"Static perturbation step{'s' if len(self.stopped) > 1 else ''} "
                              f"{', '.join(map(str, self.stopped))}: ccx 2.23 runs such a step as a "
@@ -22275,6 +22340,47 @@ class _Materials:
                              f"ply angle or a shell's plane turns it so that it has shear in global "
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
 
+    def _warn_released_bcs(self, blocks: List[Block]) -> None:
+        """A *BOUNDARY, OP=NEW that releases held DOFs in a general static step after the first
+        (*STATIC, *VISCO; not a Riks step nor one with *STEP, AMPLITUDE=STEP): Abaqus replaces
+        each removed BC by a force equal to its reaction at the end of the step before and
+        removes that force with the step's amplitude, linearly over the step in a static analysis
+        (2016 Keywords *BOUNDARY, OP; the first step's has none); ccx frees the DOF at the step
+        start (probed: the DOF at 1e-18 from the first increment).  The end state is the same where the response does not depend on
+        the path: noted; warned, reduced physics, with plasticity, creep, contact or friction."""
+        if not self.steps.steps:
+            return
+        given = {id(b): [((n, d), True) for spec, dofs, *_ in self._rate_lines(b)
+                         for n in (self._resolve_nodes(spec) or [spec.upper()]) for d in dofs if d <= 6]
+                 for b in blocks if b.keyword == "BOUNDARY"}
+        folds = self.steps.states(lambda b: given[id(b)], skip=self.steps.lc2, model=True, blocks=blocks)
+        before = set(next(folds))
+        released: List[int] = []
+        for s, active in zip(range(1, len(self.steps.steps) + 1), folds):
+            st = self.steps.steps[s - 1]
+            if s > 1 and st.proc in ("STATIC", "VISCO") and not st.perturbation and before - set(active) and \
+                    not (st.procedure is not None and st.procedure.has("RIKS")) and \
+                    st.cards[0].uparam("AMPLITUDE") != "STEP":
+                released.append(s)
+            if s not in self._pert_idx:
+                before = set(active)
+        if not released:
+            return
+        path = [w for w, has in (("plasticity or creep", self._yielding_materials(blocks)),
+                                 ("contact", self._freq_contact or "CONTACT" in self._deck_kws),
+                                 ("friction", "FRICTION" in self._deck_kws)) if has]
+        text = (f"*BOUNDARY, OP=NEW releases held DOFs in general static step(s) "
+                f"{', '.join(map(str, released))}: Abaqus replaces each removed BC by its reaction "
+                f"force and takes that off over the step, ccx frees the DOF at the step start")
+        if path:
+            self.report.warn(f"{text}. With {' and '.join(path)} the path matters, so the end state "
+                             f"differs too.", once=True)
+            self._reduces("BCs released at once by *BOUNDARY, OP=NEW in a static step (Abaqus takes "
+                          "their reactions off over the step)")
+        else:
+            self.report.note(f"{text}; the end state is the same here (no plasticity, creep or "
+                             f"contact), the increments in between differ.", once=True)
+
     def _plan_coupled_inertia(self, blocks: List[Block]) -> None:
         """Abaqus/Standard's transient *COUPLED TEMPERATURE-DISPLACEMENT neglects inertia
         ("Fully coupled thermal-stress analysis"); ccx 2.23 solves it as a dynamic step: the
@@ -23141,6 +23247,20 @@ class _Materials:
                              f"be read as ccx's stick slope.", once=True)
             self._reduces("*FRICTION table reduced to one coefficient")
         return ["*FRICTION", f"{short_real(mu, 12)},"]
+
+    def handle_contact_damping(self, b: Block) -> List[str]:
+        """``*CONTACT DAMPING``: ccx reads the data value as a damping coefficient (pressure per
+        velocity) and only TANGENT FRACTION of the parameters (contactdampings.f), Abaqus' DEFINITION=
+        DAMPING COEFFICIENT (the only one in Abaqus/Standard).  DEFINITION=CRITICAL DAMPING
+        FRACTION (Abaqus/Explicit) gives a unitless fraction of critical damping, which ccx would
+        take as a coefficient of that number: commented out, reduced physics."""
+        d = "".join((b.param("DEFINITION") or "").split()).upper()
+        if d and d != "DAMPINGCOEFFICIENT":
+            return self._commented(b, f"*CONTACT DAMPING, DEFINITION={b.param('DEFINITION')}: Abaqus' "
+                                      f"value is a fraction of critical damping, which ccx would read as "
+                                      f"a damping coefficient (pressure per velocity). Commented out, so "
+                                      f"the contact is undamped in ccx; give a coefficient to damp it.")
+        return self.passthrough(b)
 
     # _plan_field_materials: a warning above this many states of one material, and no copies
     # at all above FIELD_COPY_MAX in the deck
@@ -30229,6 +30349,32 @@ class _Constraints:
                              f"tetrahedron there (ccx 2.23 exits 255 on it in such a step; without "
                              f"it the step runs).", once=True)
 
+    def _warn_modal_initial_velocity(self, blocks: List[Block]) -> None:
+        """Initial velocities with a *MODAL DYNAMIC step: Abaqus starts the modal step with them
+        (and zero displacements; Analysis 6.3.7, "Initial conditions"); ccx removes initial
+        displacements and velocities during the deck's *FREQUENCY step (its 2.24 manual, *MODAL
+        DYNAMIC: run the frequency step in a deck of its own with STORAGE=YES; probed on 2.23
+        and 2.24: a bar given a velocity stays at rest, also after a static step, and moves in
+        the two-deck form), so the modal step starts at rest.  Warned, reduced physics."""
+        if not any(st.proc == "MODAL DYNAMIC" for st in self.steps):
+            return
+        for b in blocks:
+            if b.keyword != "INITIAL CONDITIONS" or b.uparam("TYPE") != "VELOCITY":
+                continue
+            try:
+                moving = any(pf(r[2]) != 0.0 for r in merged_data_records(b) if len(r) > 2 and r[2])
+            except ValueError:
+                moving = True
+            if moving:
+                self.report.warn("*INITIAL CONDITIONS, TYPE=VELOCITY with a *MODAL DYNAMIC step: ccx "
+                                 "removes the initial velocities during the *FREQUENCY step of the "
+                                 "same deck, so the modal step starts at rest, where Abaqus starts it "
+                                 "with them. Run the *FREQUENCY step (STORAGE=YES) in a deck of its own "
+                                 "and the *MODAL DYNAMIC step with the initial conditions in a second "
+                                 "deck.", once=True, at=b)
+                self._reduces("initial velocities of a *MODAL DYNAMIC step (ccx starts it at rest)")
+                return
+
     def _warn_massless_frequency(self, blocks: List[Block]) -> None:
         """ccx 2.23 extracts eigenvalues with ARPACK on 5 x the requested number of Lanczos
         vectors (frequencys.f; at most the number of equations), which cannot exceed the
@@ -35566,8 +35712,10 @@ class _Loads:
                     self.report.warn("*STEP, PERTURBATION on a static step dropped: ccx runs it as a "
                                      "general step, so the next general step starts from its deformed "
                                      "state (its loads and boundary conditions are given back there) "
-                                     "— an Abaqus perturbation leaves the base state untouched. Move "
-                                     "the perturbation load case after the last general step.", once=True)
+                                     "— an Abaqus perturbation leaves the base state untouched — and "
+                                     "its results are the base state plus the perturbation, where "
+                                     "Abaqus reports the perturbation alone. Move the perturbation "
+                                     "load case after the last general step.", once=True)
                     self._reduces("*STEP, PERTURBATION on a static step before a general step (its "
                                   "response stays)")
                 elif self.steps.steps[cur.no:] and cur.no + 1 not in self._restore_from:
@@ -35798,6 +35946,9 @@ class _Loads:
         out.extend(self._flush_dloads())
         out.extend(self._flush_cloads())
         out.extend(self._flush_heat())
+        self.emit.heat_end[self.emit.no] = [(k[0], k, ents, later) for k, entries in self.emit.heat_state.items()
+                                            for _, _, ents, later in entries]
+        self.emit.heat_by_step[self.emit.no] = (set(self.emit.heat_fresh), set(self.emit.heat_taken))
         out.extend(self._flush_nodal_loads())
         out.extend(self._dashpot_cloads())
         if self.emit.no not in self._pert_idx:
@@ -37450,6 +37601,9 @@ class _Loads:
             self.emit.cload_new = True    # it also removes the converted nodal forces (ccx)
             for k in [k for k in self.emit.cl_state if k not in self.emit.cl_fresh]:
                 del self.emit.cl_state[k]
+            if self.emit.flux_wiped is None:    # ... and the *CFLUX in force (_flush_heat)
+                self.emit.flux_wiped = {k: len(v) for k, v in self.emit.heat_state.items()
+                                        if k[0] == "CFLUX" and k in self.emit.heat_fresh}
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
         for k, v in b.params.items():
             if k == "OP" and (self.emit.sp_adds or id(b) in self._op_new_drop):
@@ -40478,9 +40632,8 @@ class _Loads:
 
     def handle_frequency(self, b: Block) -> List[str]:
         """``*FREQUENCY``: ccx's card knows SOLVER / STORAGE / GLOBAL / CYCMPC.  Abaqus'
-        EIGENSOLVER, NORMALIZATION, SIM, ACOUSTIC COUPLING, ... are dropped.  With
-        EIGENSOLVER=SUBSPACE the second data field is Abaqus' maximum frequency of
-        interest, which ccx would read as the LOWER bound of the search — blanked."""
+        EIGENSOLVER, NORMALIZATION, SIM, ACOUSTIC COUPLING, ... are dropped.  The data line
+        holds what ccx reads of each eigensolver's (_frequency_line)."""
         if id(b) in self._matrix_steps:
             return self._matrix_storage(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
@@ -40502,11 +40655,11 @@ class _Loads:
             self.report.note("*FREQUENCY: STORAGE=YES added — a later modal / steady-state "
                              "dynamics step reads the eigenmodes from the .eig file ccx writes "
                              "only then.", once=True)
-        data = list(b.data)
+        data = self._frequency_line(b, solver)
         if data and self.emit.no in self._freq_read:
             f = [x.strip() for x in data[0].split(",")] + ["", ""]
             try:
-                bounded = any(pf(x) > 0.0 for x in (f[1:2] if solver.startswith("SUB") else f[1:3]) if x)
+                bounded = any(pf(x) > 0.0 for x in f[1:3] if x)
             except ValueError:
                 bounded = False
             if bounded:
@@ -40519,14 +40672,6 @@ class _Loads:
                                  "to match it.", once=True)
                 self._reduces("modal step on every computed mode, not only those in the *FREQUENCY "
                               "range")
-        if solver.startswith("SUB") and data:
-            f = [x.strip() for x in data[0].split(",")]
-            if len(f) > 1 and f[1]:
-                f[1] = ""
-                data[0] = ", ".join(f)
-                self.report.warn("*FREQUENCY, EIGENSOLVER=SUBSPACE: the maximum frequency of "
-                                 "interest (field 2) was blanked — ccx reads that field as the lower "
-                                 "frequency bound.", once=True)
         if data:
             f = [x.strip() for x in data[0].split(",")]
             if not f[0] and any(f[1:3]):
@@ -40538,6 +40683,68 @@ class _Loads:
                 self.report.note(f"*FREQUENCY: no number of modes given (Abaqus: all modes in the "
                                  f"frequency range) -> {f[0]} requested (ccx needs a count).", once=True)
         return [emit_keyword("FREQUENCY", keep)] + data
+
+    # Abaqus' *FREQUENCY data fields after the number of eigenvalues, per eigensolver (2016
+    # Keywords *FREQUENCY): those ccx reads (lower, upper frequency) by name, the rest dropped
+    _FREQ_FIELDS = {
+        "LANCZOS": ("lower", "upper", "shift point", "block size",
+                    "maximum number of block Lanczos steps", "acoustic range factor"),
+        "AMS": ("lower", "upper", "first AMS cut-off multiplier", "second AMS cut-off multiplier",
+                "third AMS cut-off multiplier", "acoustic range factor"),
+        "SUBSPACE": ("upper", "shift point", "number of vectors", "maximum number of iterations")}
+
+    def _frequency_line(self, b: Block, solver: str) -> List[str]:
+        """The data line of *FREQUENCY card ``b`` as ccx reads it: number of eigenvalues, lower
+        and upper frequency (frequencys.f; a 4th field is a selective mass scaling time
+        increment there, arpack.c: SUBSPACE's number of vectors in it gave a first frequency of
+        0.00996 Hz for 62,776 Hz, a LANCZOS shift point stopped ccx; probed).  Abaqus' fields
+        per ``solver`` (_FREQ_FIELDS): SUBSPACE's maximum frequency, which Abaqus raises by
+        12.5 % (Keywords *FREQUENCY), goes to ccx's upper bound so raised; the rest is dropped
+        (noted), and AMS's residual-mode lines.  A positive shift point (Abaqus: the eigenvalues
+        nearest it; ccx: the lowest) and a positive lower bound (Abaqus: the number of
+        eigenvalues above it; ccx computes the lowest ones and lists those above it, so fewer:
+        probed, 2 of 8) are warned, reduced physics.  The deck's line where nothing changes."""
+        data = list(b.data)
+        if not data:
+            return data
+        kind = next((k for k in self._FREQ_FIELDS if solver.startswith(k[:3])), "LANCZOS")
+        f = [x.strip() for x in data[0].split(",")]
+        named = dict(zip(self._FREQ_FIELDS[kind], f[1:]))
+        dropped = [n for n in self._FREQ_FIELDS[kind] if n not in ("lower", "upper") and named.get(n)]
+        upper = named.get("upper", "")
+        if kind == "SUBSPACE" and upper:
+            try:
+                upper = fmt_num(1.125 * pf(upper))
+            except ValueError:
+                pass
+        if dropped or len(data) > 1 or kind == "SUBSPACE" and named.get("upper"):
+            vals = [f[0], named.get("lower", ""), upper]
+            while len(vals) > 1 and not vals[-1]:
+                vals.pop()
+            data = [", ".join(vals) + ("," if len(vals) == 1 else "")]
+            what = ", ".join(dropped + (["residual-mode lines"] if len(b.data) > 1 else []))
+            self.report.note(f"*FREQUENCY, EIGENSOLVER={kind}: ccx reads the number of eigenvalues "
+                             f"and a lower and upper frequency (a 4th field is a mass-scaling "
+                             f"increment there)" + (f"; {what} dropped" if what else "")
+                             + ("; the maximum frequency raised by 12.5 %, as Abaqus does, is ccx's "
+                                "upper bound" if kind == "SUBSPACE" and named.get("upper") else "")
+                             + ".", once=True)
+        try:
+            shift = pf(named["shift point"]) if named.get("shift point") else 0.0
+            lower = pf(named["lower"]) if named.get("lower") else 0.0
+        except ValueError:
+            shift = lower = 0.0
+        if shift > 0.0:
+            self.report.warn("*FREQUENCY with a positive shift point: Abaqus extracts the eigenvalues "
+                             "nearest it, ccx the lowest ones, so other modes come out.", once=True)
+            self._reduces("*FREQUENCY shift point (ccx extracts the lowest modes)")
+        if lower > 0.0:
+            self.report.warn("*FREQUENCY with a lower frequency bound: Abaqus extracts the number of "
+                             "eigenvalues asked for above it, ccx computes that many lowest ones and "
+                             "lists only those above the bound, so fewer come out. Ask for more "
+                             "(that number plus the modes below the bound).", once=True)
+            self._reduces("*FREQUENCY lower bound (ccx lists fewer modes)")
+        return data
 
     # what of a *MATRIX GENERATE card's other parameters the MATRIXSTORAGE step drops, and why
     _MATRIX_DROPPED = {
@@ -40868,13 +41075,35 @@ class _Loads:
         hold for the rest of the analysis or until reset) -> ccx's *CONTROLS, PARAMETERS=TIME
         INCREMENTATION with those two first on its line (2.23 manual: I0, IR, IP, IC, ...;
         controlss.f keeps a field left out), which ccx keeps likewise until a RESET.  Numerical
-        only.  Any other card as given (ANALYSIS with PARAMETERS or RESET: Abaqus rejects it)."""
+        only.  PARAMETERS=FIELD for another field than the displacements (FIELD=, Abaqus: one set
+        per field; ccx reads one set for all) commented out, but TEMPERATURE in a heat transfer
+        step.  Any other card as given (ANALYSIS with PARAMETERS or RESET: Abaqus rejects it)."""
+        field = b.uparam("FIELD") or "GLOBAL"
+        if b.uparam("PARAMETERS") == "FIELD" and field not in ("GLOBAL", "DISPLACEMENT") and \
+                not (field == "TEMPERATURE" and self.emit.proc == "HEAT TRANSFER"):
+            # ccx has one set of field controls and reads no FIELD= (controlss.f): the last card
+            # would set the displacement field's
+            return self._commented(b, f"*CONTROLS, PARAMETERS=FIELD, FIELD={b.param('FIELD')}: ccx has "
+                                      f"one set of field controls and does not read FIELD=, so this "
+                                      f"card would set the displacement field's (the last card "
+                                      f"wins). Commented out (numerical only).", reduces=False)
         if b.uparam("ANALYSIS") != "DISCONTINUOUS" or b.has("PARAMETERS") or b.has("RESET"):
             return self.passthrough(b)
         self.report.note("*CONTROLS, ANALYSIS=DISCONTINUOUS -> *CONTROLS, PARAMETERS=TIME "
                          "INCREMENTATION with I0 = 8, IR = 10, the values Abaqus sets (numerical "
                          "only).", once=True)
         return ["*CONTROLS, PARAMETERS=TIME INCREMENTATION", "8, 10"]
+
+    # *STATIC parameters ccx lacks that change the answer where the deck has one of the cards
+    # (2016 Keywords *STATIC), and what Abaqus does with them
+    _STATIC_EFFECTS = {
+        "LONG TERM": ({"VISCOELASTIC", "VISCOUS"}, "Abaqus solves with the fully relaxed long-term "
+                      "moduli of time-domain viscoelasticity (and the long-term response of "
+                      "two-layer viscoplasticity), ccx with the instantaneous ones"),
+        "ADIABATIC": ({"INELASTIC HEAT FRACTION"}, "Abaqus heats a Mises-plastic material by its "
+                      "plastic work in this step (adiabatic analysis), ccx does not"),
+        "FULLY PLASTIC": ({"DEFORMATION PLASTICITY"}, "Abaqus ends the step once the named element "
+                          "set is fully plastic, ccx runs its whole time period")}
 
     def handle_static(self, b: Block) -> List[str]:
         """``*STATIC, RIKS``: ccx has no arc-length solver, and passed through it would
@@ -40893,8 +41122,13 @@ class _Loads:
                 params[k] = v
             elif k in self._STABILIZE_PARAMS:
                 self._warn_stabilize_param(b, k)
+            elif k in self._STATIC_EFFECTS and self._STATIC_EFFECTS[k][0] & self._deck_kws:
+                self.report.warn(f"*STATIC, {k} dropped: {self._STATIC_EFFECTS[k][1]}.", once=True)
+                self._reduces(f"*STATIC, {k}")
             else:
-                self.report.note(f"*STATIC parameter {k} dropped (not a ccx parameter).", once=True)
+                self.report.note(f"*STATIC parameter {k} dropped (not a ccx parameter"
+                                 + ("; no card it acts on here" if k in self._STATIC_EFFECTS else "")
+                                 + ").", once=True)
         self._warn_stabilized(b)
         data = list(b.data)
         freed = self._direct_freed(b, self.emit.step.ccx_period)     # (b: the step's procedure)
@@ -40971,7 +41205,14 @@ class _Loads:
 
     def handle_coupled_temperature_displacement(self, b: Block) -> List[str]:
         """``*COUPLED TEMPERATURE-DISPLACEMENT``: as given, without Abaqus' stabilization
-        parameters (_stabilize_dropped)."""
+        parameters (_stabilize_dropped).  A transient one without DELTMX and CETOL runs fixed
+        increments of its initial increment in Abaqus (Keywords *COUPLED TEMPERATURE-
+        DISPLACEMENT), automatic ones in ccx unless DIRECT: DIRECT is added (direct_added)."""
+        if direct_added(b, self._td_steps):
+            b = Block(b.keyword, OrderedDict(list(b.params.items()) + [("DIRECT", None)]), b.data).placed(b)
+            self.report.note("Transient *COUPLED TEMPERATURE-DISPLACEMENT without DELTMX and CETOL -> "
+                             "DIRECT: Abaqus then takes fixed time increments equal to the initial "
+                             "increment, ccx would choose its own.", once=True)
         return self.passthrough(self._stabilize_dropped(b))
 
     @staticmethod
@@ -41776,21 +42017,33 @@ class _Loads:
         one, h1 + h2 at sink (h1 T1 + h2 T2) / (h1 + h2) (exact), written after the step's line,
         which ccx replaces with it.  Lost (warned): a flux on another amplitude, a film on other
         amplitudes or not plain numbers, a radiation condition."""
-        if not self.emit.heat_taken:
-            return []
+        wiped = self.emit.flux_wiped
+        if not self.emit.heat_taken and not wiped:
+            if wiped is None or not any(k[0] == "CFLUX" for k in self.emit.heat_state):
+                return []
         state, fresh = self.emit.heat_state, self.emit.heat_fresh
         out: List[str] = []
         lost: List[str] = []
         for kw in ("CFLUX", "DFLUX"):
             taken = {x: a for x, a in self.emit.heat_taken.items() if x[0] == kw}
+            every = kw == "CFLUX" and wiped is not None
+            groups: "OrderedDict[tuple, List[str]]" = OrderedDict()
+            if every:                               # the step's own lines before the *CLOAD, OP=NEW
+                for k, n in wiped.items():
+                    for line, params, _, _ in state.get(k, [])[:n]:
+                        groups.setdefault(tuple((p, v) for p, v in params if p != "OP"), []).append(line)
             left = [((k, i), ents, later) for k, entries in state.items() if k[0] == kw and k not in fresh
                     for i, (_, _, ents, later) in enumerate(entries)]
-            again, gone = self._loads_again(left, taken, False) if taken else ([], [])
+            again, gone = self._loads_again(left, taken, every) if taken or every else ([], [])
             lost += [state[k][i][0] for k, i in gone]
-            groups: "OrderedDict[tuple, List[str]]" = OrderedDict()
             for k, i in again:
                 line, params, _ = state[k][i][3]
                 groups.setdefault(params, []).append(line)
+            if every and groups:
+                self.emit.flux_wiped_steps.add(self.emit.no)
+                self.report.note("*CLOAD, OP=NEW: ccx also removes the concentrated heat fluxes in "
+                                 "force (*CFLUX; Abaqus keeps them: OP of their own card), so they "
+                                 "are given again at the end of the step.", once=True)
             for params, data in groups.items():
                 out += [emit_keyword(kw, OrderedDict(params))] + data
         for kw in ("FILM", "RADIATE"):
@@ -41819,7 +42072,10 @@ class _Loads:
             lost += [state[k][i][0] for k, i in olds if (k, i) in bad]
             for params, data in combined.items():
                 out += [emit_keyword(kw, OrderedDict(params))] + data
-        if out:
+        if out and self.emit.no in self.emit.flux_wiped_steps:
+            out.insert(0, "** abq2ccx: the concentrated heat fluxes in force, given again after the "
+                          "step's *CLOAD, OP=NEW (ccx removes them too, Abaqus keeps them)")
+        elif out:
             out.insert(0, "** abq2ccx: heat loads of earlier steps on what the step loads above, from "
                           "another source, given again / combined (Abaqus adds them up; ccx would "
                           "replace them)")
@@ -44966,7 +45222,7 @@ class _Output:
         if period is not None and math.isfinite(period) and period > 0.0:
             t["period"] = period
         direct = (proc.has("DIRECT") or proc.has("DIRECT USER CONTROL")) and \
-            not self._direct_freed(proc, step.ccx_period) or direct_added(proc)
+            not self._direct_freed(proc, step.ccx_period) or direct_added(proc, self._td_steps)
         if proc.keyword == "DYNAMIC" and proc.has("EXPLICIT"):
             t.update(kind="explicit", dt=num(0) if direct else None, dtmax=num(3))
         elif proc.keyword == "MODAL DYNAMIC" or direct:
@@ -47795,6 +48051,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._has_sensitivity = False
         self._initial_stresses = False
         self._freq_contact = False                  # contact (plain *FREQUENCY / *BUCKLE drop it)
+        self._deck_kws: set = set()                 # the deck's keywords (_plan_deck_facts)
         self._overclosed = False                    # one of them starts overclosed
         self._tdep_material = False                 # moduli or density tabulated over temperature
         self._expansion = False
@@ -48526,6 +48783,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         "HEAT TRANSFER": "handle_heat_transfer",
         "VISCO": "handle_visco",
         "COUPLED TEMPERATURE-DISPLACEMENT": "handle_coupled_temperature_displacement",
+        "CONTACT DAMPING": "handle_contact_damping",
         "PLASTIC": "handle_plastic",
         "DAMAGE INITIATION": "handle_damage_initiation",
         "DEPVAR": "handle_depvar",
@@ -48869,6 +49127,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_elastic_expansion(blocks)
         self._check_nlgeom_expansion(blocks)
         self._plan_coupled_inertia(blocks)
+        self._warn_released_bcs(blocks)
         self._plan_explicit_mass_scaling(blocks)    # after it: the deck's masses scaled once
         self._plan_load_facts(blocks)           # after the mesh planners: the final element types
         self._plan_carried_tractions(blocks)
@@ -48886,6 +49145,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_partial_couplings_nlgeom(blocks)
         self._plan_member_mass_tets(blocks)     # after _plan_rot_nodes: the *MPC BEAM bodies
         self._warn_massless_frequency(blocks)   # after it: its massless tetrahedra
+        self._warn_modal_initial_velocity(blocks)
         self._warn_two_d_mass(blocks)           # after the mesh planners: the final element types
         self._plan_surface_heat(blocks)
         self._plan_load_cases(blocks)
@@ -49138,11 +49398,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         pert = self._perturbation_steps(blocks)
         out: List[Block] = []
         s = extra = 0                             # the deck's steps so far, the steps added
+        procs: Dict[int, Optional[str]] = {}       # step -> its procedure's keyword
         for step, cards in deck_parts(blocks):
             if not step:
                 out += cards
                 continue
             s += 1
+            procs[s] = getattr(step_procedure(cards), "keyword", None)
             owner: Dict[int, int] = {}            # id of a card in a load case -> its case
             names: List[str] = []
             case: Optional[int] = None
@@ -49222,7 +49484,25 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                 f"again before a load case that holds a DOF at zero (ccx's "
                                 f"*BOUNDARY, FIXED holds the end of the step before)" if again else "")
                              + ". Later step numbers in this report count the ccx steps.", at=cards[0])
+            if again:
+                self._warn_resolved_base(blocks, procs[max(j for j in range(1, s) if j not in pert)], again)
         return out
+
+    def _warn_resolved_base(self, blocks: List[Block], base: Optional[str], again: List[int]) -> None:
+        """The ccx steps that solve the base state again before a load case (_split_load_cases)
+        are one linear static solve of the base state's loads and BCs (BaseStateRestore): the
+        base step's state only where that step was static and the material elastic; not after
+        a *DYNAMIC or *VISCO base step, nor with plasticity or creep (path-dependent), where it
+        comes out another state (warned, reduced physics)."""
+        why = [w for w, has in ((f"the base step is a *{base} step", base not in (None, "STATIC")),
+                                ("the material yields or creeps", any(b.keyword in ("PLASTIC", "CREEP")
+                                                                      for b in blocks))) if has]
+        if why:
+            self.report.warn(f"ccx step(s) {', '.join(map(str, again))} solve the base state again "
+                             f"before a load case in one static solve, but {' and '.join(why)}, so "
+                             f"they come to another state than the base step's end.", once=True)
+            self.report.reduce("base state solved again in one static step (a dynamic, viscous, "
+                               "plastic or creeping base step)")
 
     def _ssd_bands(self, blocks: List[Block]) -> List[Block]:
         """Mode-based *STEADY STATE DYNAMICS steps as ccx 2.23 reads them.
@@ -49324,6 +49604,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         cards are not (the planners up to _plan_free_ref_nodes rewrite some), but its deck
         aggregates are, and the planners before _read_steps read only those (StepModel)."""
         self.steps = StepModel(blocks, explicit_td=self._td_steps)
+        self._deck_kws = {b.keyword for b in blocks}
         # NAME -> its *DISTRIBUTION card ("" for one without a name), as the planners look them
         # up (_plan_distributions leaves the "" one out of _dists)
         self._dist_cards = {b.uparam("NAME"): b for b in blocks if b.keyword == "DISTRIBUTION"}

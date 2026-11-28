@@ -6069,7 +6069,7 @@ def test_perturbation_static_before_general_step_warns():
 
 def test_eigen_data_line_layouts():
     body, _, _ = convert_str(HEX + "*Step\n*Frequency, eigensolver=subspace\n4, 20000.\n*End Step\n")
-    assert "*FREQUENCY\n4, \n" in body + "\n" or "*FREQUENCY\n4,\n" in body + "\n"
+    assert "*FREQUENCY\n4, , 22500.\n" in body + "\n"   # (Abaqus' maximum, raised by 12.5 %: ccx's upper bound)
     body, _, _ = convert_str(HEX + "*Step\n*Buckle, eigensolver=lanczos\n5, 0., 100., 7\n*End Step\n")
     assert "*BUCKLE\n5\n" in body + "\n"
     body, _, _ = convert_str(HEX + "*Step\n*Frequency\n, 0., 60.\n*End Step\n")
@@ -16557,9 +16557,10 @@ def test_shell_beam_rotations_in_steps_ccx_runs_nonlinear_warned():
         _, conv, _ = convert_str(frame.replace("*Step", "*Boundary\n" + bc + "*Step"))
         assert conv.reduced_physics == [FINITE_ROT], bc
     # held in the model data, released by a later *BOUNDARY, OP=NEW before the NLGEOM step
+    # (a plastic model: the release also differs from Abaqus' ramped reaction, _warn_released_bcs)
     _, conv, _ = convert_str(held.replace("*End Step\n", "*End Step\n*Step\n*Static\n*Boundary, "
                                           "op=NEW\n1, 1, 6\n*End Step\n"))
-    assert conv.reduced_physics == [FINITE_ROT]
+    assert [r for r in conv.reduced_physics if not r.startswith("BCs released at once")] == [FINITE_ROT]
 
 
 def test_kinematic_coupling_rotation_line_in_a_linear_rigid_deck():
@@ -28234,7 +28235,7 @@ def test_stabilize_dropped_from_visco_and_coupled_steps():
             ("", "*VISCO, CETOL=1e-3, STABILIZE", "*VISCO, CETOL=1e-3\n", False),     # ccx: linear
             (creep, "*VISCO, CETOL=1e-3, STABILIZE=0.", "*VISCO, CETOL=1e-3\n", False),
             ("", "*COUPLED TEMPERATURE-DISPLACEMENT, STABILIZE, ALLSDTOL=0.05",
-             "*COUPLED TEMPERATURE-DISPLACEMENT\n", True),
+             "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT\n", True),      # (no DELTMX: DIRECT added)
             ("", "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, STABILIZE=1e-4, CONTINUE=YES",
              "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n", True)):
         text = deck.format(mat=mat, proc=proc)
@@ -28396,6 +28397,176 @@ def test_s8r_strips_written_as_s8_under_approximate():
     body, conv, rep = convert_str(rigid, approximate=True)
     assert "TYPE=S8R" in body and "S8R strips" not in rep.text()
 
+
+
+# --- task 184: step cards and loads ---------------------------------------------------------
+
+def _freq_line(card, data):
+    body, conv, rep = convert_str(HEX + STEEL + f"*Boundary\n1, 1, 3\n*Step\n{card}\n{data}\n*End Step\n")
+    return body.split("*FREQUENCY")[1].split("\n")[1], conv, rep
+
+
+def test_frequency_line_holds_what_ccx_reads():
+    # ccx reads number, lower, upper and a 4th field as a mass-scaling increment: SUBSPACE's
+    # vectors there gave 0.00996 Hz for 62,776 Hz, a LANCZOS shift point stopped ccx
+    line, conv, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30")
+    assert line == "5," and "shift point, number of vectors" not in rep.text() and \
+        "number of vectors, maximum number of iterations dropped" in rep.text() and not conv.reduced_physics
+    line, _, rep = _freq_line("*Frequency, eigensolver=SUBSPACE", "5, 1000.")
+    assert line == "5, , 1125." and "raised by 12.5 %" in rep.text(), line
+    line, conv, rep = _freq_line("*Frequency, eigensolver=LANCZOS", "5, , , -1.E6, 7")
+    assert line == "5," and "shift point, block size dropped" in rep.text() and not conv.reduced_physics
+    line, conv, rep = _freq_line("*Frequency, eigensolver=LANCZOS", "5, , , 1.E6")
+    assert line == "5," and "*FREQUENCY shift point (ccx extracts the lowest modes)" in conv.reduced_physics
+    line, conv, _ = _freq_line("*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")
+    assert line == "5, 0., 100." and "1, 1, 3" not in _freq_line(
+        "*Frequency, eigensolver=AMS", "5, 0., 100., 5., 1.7, 1.1\n1, 1, 3")[0]
+    for data in ("5,", "10, 1., 100.", "6"):
+        assert _freq_line("*Frequency", data)[0] == data, data
+
+
+def test_frequency_lower_bound_warned():
+    # Abaqus: the number asked for above the bound; ccx computes the lowest and lists those
+    # above it (probed: 2 of 8)
+    line, conv, rep = _freq_line("*Frequency", "8, 1000.")
+    assert line == "8, 1000." and "fewer come out" in rep.text() and \
+        "*FREQUENCY lower bound (ccx lists fewer modes)" in conv.reduced_physics
+    assert not _freq_line("*Frequency", "8, 0., 1000.")[1].reduced_physics
+
+
+FLUX_HEX = (HEX + "*Nset, nset=BOT\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Density\n1e-3\n*Conductivity\n10.\n*Specific Heat\n1.\n*Expansion\n"
+            "1e-5\n*Solid Section, elset=EALL, material=M\n*Boundary\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n"
+            "*Initial Conditions, type=TEMPERATURE\n1, 0.\n2, 0.\n3, 0.\n4, 0.\n5, 0.\n6, 0.\n7, 0.\n8, 0.\n"
+            "*Boundary\nBOT, 11, 11, 0.\n*Step\n*Coupled Temperature-Displacement, steady state\n"
+            "*Cflux\nTOP, 11, 2.5\n*Dflux\nEALL, S2, 1.\n*Cload\nTOP, 3, 2.5\n*End Step\n")
+STEADY_COUPLED_STEP = "*Step\n*Coupled Temperature-Displacement, steady state\n{}*End Step\n"
+
+
+def test_cload_op_new_gives_the_fluxes_again():
+    # ccx's *CLOAD, OP=NEW zeroes every concentrated entry, fluxes too (cloads.f); Abaqus'
+    # *CFLUX has its own OP: they are given again at the end of the step
+    body, _, rep = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload, op=NEW\nTOP, 3, 5.\n"))
+    step = _step(body, 2)
+    assert step.index("*CLOAD, OP=NEW") < step.index("*CFLUX\nTOP, 11, 2.5\n") and \
+        "*DFLUX" not in step and "ccx also removes the concentrated heat fluxes" in rep.text()
+    # a flux the step gives before its *CLOAD, OP=NEW comes again too; one after it does not
+    body, _, _ = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cflux\n5, 11, 1.\n*Cload, op=NEW\nTOP, 3, 5.\n"))
+    tail = _step(body, 2).split("*CLOAD, OP=NEW\n", 1)[1]
+    assert "*CFLUX\n5, 11, 1.\nTOP, 11, 2.5\n" in tail, tail
+    body, _, _ = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload, op=NEW\nTOP, 3, 5.\n*Cflux\nTOP, 11, 4.\n"))
+    tail = _step(body, 2).split("*CFLUX\nTOP, 11, 4.")[1]
+    assert "*CFLUX" not in tail, _step(body, 2)
+    # no *CLOAD, OP=NEW: nothing given again
+    body, _, rep = convert_str(FLUX_HEX + STEADY_COUPLED_STEP.format("*Cload\nTOP, 3, 5.\n"))
+    assert "*CFLUX" not in _step(body, 2) and "ccx also removes" not in rep.text()
+
+
+def test_base_state_restore_gives_the_heat_loads_back():
+    # after a *FREQUENCY step the restore's *CLOAD, OP=NEW removes the *CFLUX in ccx; after a
+    # *BUCKLE ccx has none of the heat loads (nforc = nload = 0): given back with the base state
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Frequency\n2\n*End Step\n" + STEADY_COUPLED_STEP.format(""))
+    step = _step(body, 3)
+    assert "*CLOAD, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD" in step and "*CFLUX\nTOP, 11, 2.5\n" in step and \
+        "*DFLUX" not in step
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
+                             STEADY_COUPLED_STEP.format(""))
+    step = _step(body, 3)
+    assert "*CFLUX\nTOP, 11, 2.5\n" in step and "*DFLUX\nEALL, S2, 1.\n" in step
+    # a source the step gives again itself is not given twice
+    body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
+                             STEADY_COUPLED_STEP.format("*Cflux\nTOP, 11, 3.\n"))
+    step = _step(body, 3)
+    assert step.count("*CFLUX") == 1 and "TOP, 11, 2.5" not in step and "*DFLUX\nEALL, S2, 1.\n" in step
+
+
+def test_modal_dynamic_initial_velocity_warned():
+    # ccx removes initial velocities during the deck's *FREQUENCY step (2.24 manual; probed on
+    # 2.23 and 2.24): the modal step starts at rest
+    deck = MODAL.format("", "").replace("*Step\n*Static\n*End Step\n", "")
+    ic = "*Initial Conditions, type=VELOCITY\n{}\n*Step"
+    _, conv, rep = convert_str(deck.replace("*Step", ic.format("7, 3, 100."), 1))
+    assert "starts at rest" in rep.text() and \
+        "initial velocities of a *MODAL DYNAMIC step (ccx starts it at rest)" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.replace("*Step", ic.format("7, 3, 0."), 1))
+    assert "starts at rest" not in rep.text()
+    _, conv, rep = convert_str(HEX + STEEL + "*Initial Conditions, type=VELOCITY\n7, 3, 100.\n"
+                               "*Step\n*Dynamic\n0.01, 0.1\n*End Step\n")
+    assert "starts at rest" not in rep.text()
+
+
+def test_cards_with_another_meaning_in_ccx():
+    deck = HEX + STEEL + "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step\n*Static\n{}*Cload\n7, 3, 1.\n*End Step\n"
+    # *CONTROLS, FIELD=: ccx has one set of field controls (the last card wins)
+    body, conv, rep = convert_str(deck.format("*Controls, parameters=FIELD, field=ROTATION\n0.5, 1.\n"
+                                              "*Controls, parameters=FIELD, field=DISPLACEMENT\n0.005, 0.01\n"
+                                              "*Controls, parameters=FIELD\n0.006, 0.01\n"))
+    assert "** *CONTROLS, PARAMETERS=FIELD, FIELD=ROTATION" in body and \
+        "\n*CONTROLS, PARAMETERS=FIELD, FIELD=DISPLACEMENT\n0.005, 0.01\n" in body and \
+        "\n*CONTROLS, PARAMETERS=FIELD\n0.006, 0.01\n" in body and not conv.reduced_physics
+    # *STATIC, LONG TERM: the answer changes with *VISCOELASTIC; a note without one
+    visco = deck.replace("*Density", "*Viscoelastic, time=PRONY\n0.5, 0.5, 1.\n*Density")
+    _, conv, rep = convert_str(visco.format("").replace("*Static", "*Static, long term"))
+    assert "*STATIC, LONG TERM dropped: Abaqus solves with the fully relaxed" in rep.text() and \
+        "*STATIC, LONG TERM" in conv.reduced_physics
+    _, conv, rep = convert_str(deck.format("").replace("*Static", "*Static, long term"))
+    assert "no card it acts on here" in rep.text() and not conv.reduced_physics
+    # *CONTACT DAMPING with a fraction of critical damping
+    pair = ("*Surface, name=S1\nEALL, S1\n*Surface, name=S2\nEALL, S2\n*Surface Interaction, name=I\n"
+            "*Contact Damping, definition={}\n0.1\n*Contact Pair, interaction=I\nS1, S2\n")
+    body, conv, rep = convert_str(deck.format("").replace("*Step", pair.format("CRITICAL DAMPING FRACTION")
+                                                          + "*Step"))
+    assert "** *CONTACT DAMPING, DEFINITION=CRITICAL DAMPING FRACTION" in body and \
+        "*CONTACT DAMPING" in conv.reduced_physics
+    body, conv, rep = convert_str(deck.format("").replace("*Step", pair.format("DAMPING COEFFICIENT") + "*Step"))
+    assert "\n*CONTACT DAMPING, DEFINITION=DAMPING COEFFICIENT\n0.1\n" in body
+    # a transient coupled step without DELTMX and CETOL: fixed increments in Abaqus
+    heat = FLUX_HEX.split("*Step")[0]
+    body, _, rep = convert_str(heat + "*Step\n*Coupled Temperature-Displacement\n0.1, 1.\n*End Step\n")
+    assert "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT\n" in body and "without DELTMX and CETOL" in rep.text()
+    for card in ("*Coupled Temperature-Displacement, deltmx=5.", "*Coupled Temperature-Displacement, steady state"):
+        body, _, _ = convert_str(heat + f"*Step\n{card}\n0.1, 1.\n*End Step\n")
+        assert "DIRECT" not in body, card
+
+
+def test_bc_released_in_a_static_step():
+    # Abaqus replaces a removed BC by its reaction and takes that off over the step; ccx frees
+    # the DOF at once: the same end state unless the path matters
+    deck = (HEX + "{}*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step, nlgeom\n*Static\n*Boundary\n7, 3, 3, 0.1\n"
+            "*End Step\n*Step, nlgeom\n*Static\n*Boundary, op=NEW\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*End Step\n")
+    _, conv, rep = convert_str(deck.format(STEEL))
+    assert "releases held DOFs in general static step(s) 2" in rep.text() and \
+        "the end state is the same here" in rep.text() and not other_reduced(conv)
+    plastic = STEEL.replace("*Density", "*Plastic\n250., 0.\n300., 0.1\n*Density")
+    _, conv, rep = convert_str(deck.format(plastic))
+    assert "With plasticity or creep the path matters" in rep.text() and \
+        any(r.startswith("BCs released at once") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(deck.format(STEEL).replace("*Step, nlgeom\n*Static\n*Boundary, op",
+                                                          "*Step, nlgeom, amplitude=STEP\n*Static\n*Boundary, op"))
+    assert "releases held DOFs" not in rep.text()
+
+
+def test_resolved_base_flagged_where_not_one_static_solve():
+    model = MODAL.split("*Step")[0]
+    sp = ("*Step, perturbation\n*Static\n*Load Case, name=A\n*Cload\n3, 1, 1.\n*End Load Case\n"
+          "*Load Case, name=B\n*Boundary\n6, 2, 2\n*Cload\n8, 1, 1.\n*End Load Case\n*End Step\n")
+    _, conv, rep = convert_str(model + "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "ccx step(s) 3 solve the base state again" in rep.text() and "come to another state" not in rep.text()
+    _, conv, rep = convert_str(model + "*Step\n*Dynamic\n0.01, 0.1\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "the base step is a *DYNAMIC step" in rep.text() and any(
+        r.startswith("base state solved again in one static step") for r in conv.reduced_physics)
+    _, conv, rep = convert_str(model.replace("*Density", "*Plastic\n10., 0.\n*Density") +
+                               "*Step\n*Static\n*Cload\n6, 2, 1.\n*End Step\n" + sp)
+    assert "the material yields or creeps" in rep.text()
+
+
+def test_perturbation_before_general_step_says_results_are_totals():
+    deck = (HEX + STEEL + "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n"
+            "*Step, perturbation\n*Static\n*Cload\n7, 3, 2.\n*End Step\n*Step\n*Static\n*End Step\n")
+    _, _, rep = convert_str(deck)
+    assert "its results are the base state plus the perturbation, where Abaqus reports the " \
+        "perturbation alone" in rep.text()
+    assert "ccx's results there are the base state plus the perturbation" in rep.text()
 
 if __name__ == "__main__":
     import inspect

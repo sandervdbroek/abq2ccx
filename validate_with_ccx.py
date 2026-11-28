@@ -21605,6 +21605,83 @@ def check_table_temperatures(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+FREQ_BAR = ("*Heading\nA clamped bar of four C3D8 (task 184)\n*Node\n" +
+            "".join(f"{4 * i + j + 1}, {float(i)}, {y}, {z}\n" for i in range(5)
+                    for j, (y, z) in enumerate(((0., 0.), (0., 1.), (1., 0.), (1., 1.)))) +
+            "*Element, type=C3D8, elset=EALL\n" +
+            "".join(f"{e + 1}, {4 * e + 1}, {4 * e + 5}, {4 * e + 7}, {4 * e + 3}, {4 * e + 2}, {4 * e + 6}, "
+                    f"{4 * e + 8}, {4 * e + 4}\n" for e in range(4)) +
+            "*Nset, nset=FIX\n1, 2, 3, 4\n*Solid Section, elset=EALL, material=M\n*Material, name=M\n"
+            "*Elastic\n210000., 0.3\n*Density\n7.8e-9\n*Boundary\nFIX, 1, 3\n*Step\n{}\n{}\n*End Step\n")
+
+
+@check("frequency_card_fields", "*FREQUENCY data lines of each eigensolver: the eigenfrequencies of "
+       "the plain card (ccx reads a 4th field as a mass-scaling increment)")
+def check_frequency_card_fields(ccx, env, tmp, shared):
+    # ccx reads number, lower and upper frequency and takes a 4th field as a selective mass
+    # scaling increment: SUBSPACE's number of vectors there gave 0.00996 Hz for 62,776 Hz and a
+    # LANCZOS shift point stopped ccx.  The converter writes what ccx reads; SUBSPACE's maximum
+    # frequency (raised by 12.5 %, as Abaqus does) becomes ccx's upper bound.
+    review_run = shared["review_run"]
+    read = lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")  # noqa: E731
+    plain = review_run(FREQ_BAR.format("*Frequency", "5,"), "frequency_plain", read)
+    if not plain or len(plain) != 5:
+        print(f"FAIL  frequency_card_fields: the plain card gave {plain}")
+        return 1
+    failures = 0
+    for tag, card, data, want in (
+            ("subspace", "*Frequency, eigensolver=SUBSPACE", "5, , , 12, 30", plain),
+            ("lanczos_shift", "*Frequency, eigensolver=LANCZOS", "5, , , -1.E6, 7", plain),
+            ("subspace_max", "*Frequency, eigensolver=SUBSPACE", "5, 1.E5", [f for f in plain if f <= 1.125e5])):
+        got = review_run(FREQ_BAR.format(card, data), "frequency_" + tag, read)
+        ok = bool(got) and len(got) == len(want) and all(abs(a / b - 1) < 1e-6 for a, b in zip(got, want))
+        print(f"{'PASS' if ok else 'FAIL'}  frequency_card_fields ({card[12:] or 'LANCZOS'}: {data}): "
+              f"{', '.join(f'{x:.6g}' for x in got or [])} Hz (plain card: "
+              f"{', '.join(f'{x:.6g}' for x in want)})")
+        failures += 0 if ok else 1
+    return failures
+
+
+HEAT_CUBE = ("*Heading\nA cube heated at the top, held at 0 at the bottom (task 184)\n*Node, nset=NALL\n"
+             "1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+             "7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E1\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+             "*Nset, nset=BOT\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+             "*Solid Section, elset=E1, material=MAT\n*Material, name=MAT\n*Elastic\n1000., 0.\n"
+             "*Density\n1.E-6\n*Conductivity\n10.\n*Specific Heat\n1.\n*Expansion\n0.\n"
+             "*Boundary\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n*Initial Conditions, type=TEMPERATURE\nNALL, 0.\n"
+             "*Boundary\nBOT, 11, 11, 0.\n*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n"
+             "{}*Cload\nTOP, 3, 2.5\n*Node Print, nset=TOP\nNT\n*End Step\n{}"
+             "*Step\n*Coupled Temperature-Displacement, steady state\n1., 1.\n{}*Node Print, nset=TOP\nNT\n"
+             "*End Step\n")
+
+
+def dat_last_temperatures(dat_path):
+    """{node: temperature} of the last temperature *NODE PRINT table of a ccx .dat file."""
+    rows = (dat_tables(dat_path, "temperatures") or [[]])[-1]
+    return {int(r[0]): r[1] for r in rows if len(r) == 2}
+
+
+@check("heat_loads_kept", "heat fluxes across a *CLOAD, OP=NEW and after *FREQUENCY / *BUCKLE "
+       "steps: the top temperature of a heated cube stays q L / k")
+def check_heat_loads_kept(ccx, env, tmp, shared):
+    # ccx's *CLOAD, OP=NEW also removes the *CFLUX in force (cloads.f), Abaqus' *CFLUX has its
+    # own OP; *BUCKLE removes every load in ccx.  The cube conducts the flux q = 10 at its top
+    # (a *CFLUX of 2.5 on each top node, or a *DFLUX of 10 on the top face) to its bottom, held
+    # at 0: T = q L / k = 1 at the top in each step.  Before: 0 in the last step.
+    review_run = shared["review_run"]
+    failures = 0
+    for tag, flux, between, last in (
+            ("cload_op_new", "*Cflux\nTOP, 11, 2.5\n", "", "*Cload, op=NEW\nTOP, 3, 5.\n"),
+            ("after_frequency", "*Cflux\nTOP, 11, 2.5\n", "*Step\n*Frequency\n2\n*End Step\n", ""),
+            ("after_buckle", "*Dflux\nE1, S2, 10.\n", "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n", "")):
+        got = review_run(HEAT_CUBE.format(flux, between, last), "heat_loads_kept_" + tag, dat_last_temperatures)
+        ok = bool(got) and all(abs(got.get(n, 0.0) - 1.0) < 1e-6 for n in (5, 6, 7, 8))
+        print(f"{'PASS' if ok else 'FAIL'}  heat_loads_kept ({tag}): top temperature in the last step "
+              f"{', '.join(f'{got[n]:.6f}' for n in sorted(got)) if got else 'none'} (q L / k = 1)")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
