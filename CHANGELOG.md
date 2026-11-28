@@ -156,6 +156,10 @@ entries. The GitHub release notes use the same section.
   temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
   took the data's first row (a test cube came out twice as soft), without a message.
 
+* **Testing on ccx 2.23 and 2.24.** The validation suite now also runs on ccx 2.24 and says
+  which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
+  which test decks change their outcome or results between two ccx binaries.
+
 * **Fewer ccx failures.** Fourteen kinds of Abaqus input on which ccx stopped or crashed, with
   no word from the converter, now convert or are commented out with the reason: rate-dependent
   yield other than Johnson-Cook, trusses without an area, `*NORMAL` lines naming sets, combined
@@ -627,6 +631,19 @@ entries. The GitHub release notes use the same section.
   contact_tabular_s2s_approx` / `contact_exponential_s2s_approx`: 754.67 for Abaqus' 754.72 (was
   0) and 431.20 for 431.41 (ccx's own law did not converge).
 
+* **Test tooling for two ccx versions** — CI runs `validate_with_ccx.py` and `--run` on
+  conda-forge's calculix 2.24 too (legs that may fail without failing the workflow; every
+  validate leg keeps its `validate.log`), runs the unit tests also under pytest and the offline
+  corpus tests, runs on pull requests and pushes to `main` only, and cancels a pull request's
+  older run. `validate_with_ccx.py` and `tests/test_corpus.py` print ccx's version and warn
+  outside `CCX_VERSIONS`; `inclined_shell_expansion` expects the full stretch under NLGEOM from
+  ccx 2.24 on (or an unreadable version); ccx runs with one thread (a shell's
+  `OMP_NUM_THREADS=4` failed a buckling check) and eigenvalues of two decks are compared to
+  1e-6. The unit-test script shows every failure's traceback and runs the other tests;
+  `test_corpus_solves` names every failing deck. `tools/corpus_census.py` runs the gated decks
+  in each given ccx, one result file each, and compares verdicts and result fingerprints.
+  `corpus/fetch.py` fetches a deck's companion files from subfolders on Windows too (it asked
+  for `sub%5Cmesh.inp`).
 * **Cards that stopped ccx without a word (task 180)** — each now converts, or is commented
   out with a warning and a reduced-physics flag:
   * `*RATE DEPENDENT` other than TYPE=JOHNSON COOK (POWER LAW, Abaqus' default, and YIELD RATIO;
