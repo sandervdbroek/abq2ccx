@@ -4,8 +4,8 @@
 (`ccx`) deck. It is one Python 3 file with no dependencies.
 
 CalculiX copies most of Abaqus' keyword syntax, so much of a deck passes through as it is;
-the work is in the parts that differ. The converter knows the complete CalculiX 2.22 + 2.23
-keyword set and does one of three things with every Abaqus card: passes it through,
+the work is in the parts that differ. The converter knows the complete CalculiX keyword set
+(2.22 to 2.24) and does one of three things with every Abaqus card: passes it through,
 translates it into the CalculiX construct that does the same, or comments it out with a
 warning that says what to do. Nothing is dropped silently, and nothing that changes the
 physics happens unless you ask for it with `--approximate`.
@@ -18,7 +18,7 @@ command (`abq2ccx model.inp`, same options):
 ```bash
 pipx install abq2ccx                                       # from PyPI
 pipx install git+https://github.com/sandervdbroek/abq2ccx  # the latest main
-conda install -c conda-forge calculix                      # CalculiX, to run the decks
+conda install -c conda-forge calculix                      # CalculiX 2.24, to run the decks
 ```
 
 ```bash
@@ -48,7 +48,7 @@ print(result.report.summary())               # "N warning(s), M note(s), K comme
   and part-level sections, constraints and orientations copied per instance.
 * **Elements** → CalculiX types, keeping the node count. Incompatible-mode `CPS4I`/`CPE4I`
   become exact one-element-thick `C3D8I` slabs (ccx has no such plane element); beams under
-  circular, pipe and box sections get the midside nodes ccx 2.23 needs; planar beams and
+  circular, pipe and box sections get the midside nodes ccx needs; planar beams and
   trusses are held in their plane; surface elements leave the mesh and their loads become
   nodal forces; connector elements become their kinematic constraints. A substitution that
   changes the element formulation (hybrid, modified or thin-shell elements run as ccx's
@@ -59,8 +59,8 @@ print(result.report.summary())               # "N warning(s), M note(s), K comme
   composite `S4R`/`S4`/`S3` shells run as `S8R`/`S6`, composite continuum shells (`SC8R`,
   `SC6R`) as one solid per ply.
 * **Constraints** — `*MPC`, kinematic couplings and rigid bodies (with *knot beams* where
-  ccx 2.23 rejects rigid constraints on shell and beam nodes), and the overconstraints ccx
-  rejects but Abaqus resolves.
+  ccx cannot couple shell and beam nodes: 2.23 rejects the constraint, 2.24 does not couple
+  it reliably), and the overconstraints ccx rejects but Abaqus resolves.
 * **Rigid tools** — rigid elements (`R3D3`, `R3D4`, `R2D2`, `RAX2`, …) become force-free
   solid skins carried by their rigid body, so contact against them works; analytical rigid
   surfaces are meshed the same way, curved ones only with `--approximate`; a `*TIE` to a
@@ -93,10 +93,10 @@ with the reason, so ccx never silently runs a different model.
 
 ## Validation
 
-`python validate_with_ccx.py` converts the bundled examples, runs them in CalculiX (it finds
-`ccx`, including FreeCAD's copy) and compares each result with an independent reference. It
-prints one `PASS` line per result, about 830 from 99 checks: `--list` names the checks,
-`--only` runs some of them, and [testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) describes them.
+In a clone of the repository, `python validate_with_ccx.py` converts the bundled examples for
+the ccx it finds (as `--run` does), runs them and compares each result with an independent
+reference. It prints one `PASS` line per result, about 950 from 138 checks: `--list` names the
+checks, `--only` runs some of them, and [testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) describes them.
 
 | Check | Reference | Agreement |
 | --- | --- | --- |
@@ -163,18 +163,19 @@ The [architecture guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs
   integration, without Abaqus' selectively reduced volume terms (on a coarse bending mesh
   Abaqus' `CPE4` deflects 9–19 % more for ν 0–0.3), and its `CPS4` is a 3-D slab with a free
   thickness, not 2-D plane stress ([compatibility](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/compatibility.md)).
-* Explicit coupled temperature–displacement steps do not run; Riks steps, NLGEOM follower
-  tractions and curved analytical rigid surfaces run only with `--approximate`.
+* Riks steps, explicit coupled temperature–displacement steps (as ccx's implicit coupled
+  step), NLGEOM follower tractions and curved analytical rigid surfaces run only with
+  `--approximate`.
 * Contact is translated card by card, but ccx's penalty contact behaves differently from
   Abaqus' — check it.
-* ccx 2.23 gets some valid input wrong without an error. The converter works around what it
-  can and warns about the rest ([compatibility](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/compatibility.md),
+* ccx gets some valid input wrong without an error (2.24 fixes only a few of 2.23's such
+  defects). The converter works around what it can and warns about the rest ([compatibility](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/compatibility.md),
   [troubleshooting](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/troubleshooting.md)).
 * The converter checks structure, and physics on its benchmarks — not on your model. Run ccx
   and sanity-check the results.
 
 Validated on CalculiX 2.23 (conda-forge's `calculix` 2.23 build 2) and 2.24 (built from its
-sources). The converter writes for 2.24, what `conda install -c conda-forge calculix`
+sources, and conda-forge's build). The converter writes for 2.24, what `conda install -c conda-forge calculix`
 installs; on ccx 2.23 pass `--ccx-version 2.23` (`--run` converts for the ccx it runs).
 
 ## Examples
@@ -188,6 +189,8 @@ installs; on ccx 2.23 pass `--ccx-version 2.23` (`--run` converts for the ccx it
 | [`composite_inplane_s4r`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/composite_inplane_s4r.inp), [`composite_inplane_sc8r`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/composite_inplane_sc8r.inp) | an angle-ply laminate's in-plane stiffness; BCs interpolated onto the new nodes |
 | [`assembly_two_blocks`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/assembly_two_blocks.inp) | two-instance assembly, an `instance.node` reference in a step |
 | [`assembly_comma_names`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/assembly_comma_names.inp) | part, instance, material and set names that hold a comma (as CAD imports name them) → written with `_` |
+| [`beam_u1_general`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_u1_general.inp), [`beam_u1_ibeam`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_u1_ibeam.inp), [`beam_u1_unsymmetric_i`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_u1_unsymmetric_i.inp), [`beam_u1_hex`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_u1_hex.inp), [`beam_u1_portal`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_u1_portal.inp) | general, I and hexagonal beam sections → ccx's `U1` beam (the I-section in space with `--approximate`) |
+| [`beam_general_rect`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_general_rect.inp), [`beam_general_rect_nl6`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_general_rect_nl6.inp) | `*BEAM GENERAL SECTION, SECTION=RECT` → ccx's rectangular beam; NAFEMS NL6 |
 | [`beam_circ_cantilever`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_circ_cantilever.inp) | `B31` + `SECTION=CIRC` → `B32R` with midside nodes, radius → diameters |
 | [`beam_pipe_box_cantilever`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_pipe_box_cantilever.inp) | `PIPE31` + `SECTION=PIPE` and `B32` + `SECTION=BOX` → `B32R` |
 | [`beam_circ_rotation_bcs`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_circ_rotation_bcs.inp) | circular-section beams with a held twist and a prescribed rotation → knot beams |
@@ -198,6 +201,8 @@ installs; on ccx 2.23 pass `--ccx-version 2.23` (`--run` converts for the ccx it
 | [`beam_output_requests`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/beam_output_requests.inp) | output at `B32` nodes → `OUTPUT=2D`, `*NODE PRINT`, `*TIME POINTS` |
 | [`coupling_shell_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/coupling_shell_plate.inp), [`coupling_solid_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/coupling_solid_plate.inp) | a rigid coupling on `S8R` nodes (knot beams) and its `C3D20R` reference |
 | [`coupling_bc_bars`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/coupling_bc_bars.inp) | BCs on coupled nodes that the reference point imposes → taken off |
+| [`rigid_ref_member_contact`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/rigid_ref_member_contact.inp) | a rigid body whose reference node is one of its own nodes → a free copy of it, so ccx reports the reaction |
+| [`equation_tie`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/equation_tie.inp) | `*EQUATION`s with repeated terms and in local axes → each DOF once |
 | [`distributing_mass_ref`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distributing_mass_ref.inp) | a test mass (`MASS` element) on a distributing coupling's reference node: a static step and modes |
 | [`shaker_assembly`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/shaker_assembly.inp) | a CAE shaker-table model: C3D10 parts whose names hold a comma, an S8R + STRI65 shroud tied on, `AXIAL` bolts preloaded under NLGEOM, a test mass on a distributing coupling, modes and `*STEADY STATE DYNAMICS` under `*BASE MOTION, SCALE` |
 | [`ssd_prestressed_bar`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/ssd_prestressed_bar.inp) | a bar stretched under NLGEOM: modes about the preload and a steady-state dynamics step on them (`*STEP, PERTURBATION`) |
@@ -209,9 +214,11 @@ installs; on ccx 2.23 pass `--ccx-version 2.23` (`--run` converts for the ccx it
 | [`connector_transform_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/connector_transform_plate.inp), [`connector_transform_join`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/connector_transform_join.inp) | `JOIN` / `LINK` connectors on nodes with a `*TRANSFORM` |
 | [`mpc_transform`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/mpc_transform.inp) | `*MPC` `PIN`, `TIE` and `LINK` on nodes with a `*TRANSFORM` → local DOFs, twin nodes |
 | [`op_new_respecify`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/op_new_respecify.inp), [`op_new_remove`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/op_new_remove.inp) | `*BOUNDARY, OP=NEW` after rotational BCs on beams and shells |
-| [`distribution_solid_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_solid_plate.inp), [`distribution_shell_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_shell_plate.inp) | per-element `*DISTRIBUTION` orientations (solid, composite S8R); `*_explicit` are their one-orientation-per-element twins |
+| [`distribution_solid_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_solid_plate.inp), [`distribution_shell_plate`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_shell_plate.inp) | per-element `*DISTRIBUTION` orientations (solid, composite S8R); [`…_solid_…_explicit`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_solid_plate_explicit.inp) and [`…_shell_…_explicit`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/distribution_shell_plate_explicit.inp) are their one-orientation-per-element twins |
 | [`thermal_expansion_cubes`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/thermal_expansion_cubes.inp) | isotropic `*Elastic` beside ORTHO / ANISO `*Expansion` |
 | [`thermal_no_initial_temperature`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/thermal_no_initial_temperature.inp) | `*Temperature` without initial temperatures |
+| [`coupled_quasistatic_bars`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/coupled_quasistatic_bars.inp) | transient coupled temperature–displacement steps without inertia, as Abaqus/Standard runs them |
+| [`dload_blank_fields`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/dload_blank_fields.inp) | `GRAV` and `CENTRIF` lines with blank fields |
 | [`cook_membrane_traction`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/cook_membrane_traction.inp), [`cylinder_traction_cax`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/cylinder_traction_cax.inp) | `*DSLOAD TRVEC` on `CPS8` and `CAX8` edges → nodal forces |
 | [`traction_transformed_face`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/traction_transformed_face.inp), [`transform_spherical_rigid`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/transform_spherical_rigid.inp) | loads on `*TRANSFORM`ed nodes; a spherical transform; a transformed rigid-body reference point |
 | [`transform_rotations`](https://github.com/sandervdbroek/abq2ccx/blob/main/examples/transform_rotations.inp) | rotational BCs and moments on a transformed kinematic reference point (→ `*RIGID BODY` with a `ROT NODE` in its axes) and beam tip (→ knot, global components) |
@@ -235,15 +242,15 @@ python corpus/fetch.py && python tests/test_corpus.py   # the corpus
 ```
 
 [Testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) describes the three layers; GitHub Actions run the first two on
-every push, the unit tests on Linux, macOS and Windows and the CalculiX checks on Linux and
-Windows.
+every pull request and push to `main`: the unit tests on Linux, macOS and Windows, the
+CalculiX checks on Linux and Windows with ccx 2.23 and 2.24.
 
 ## Documentation
 
 * [User guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/user-guide.md) — options, workflow, reading the report, the Python API.
 * [Troubleshooting](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/troubleshooting.md) — ccx errors and results that look wrong.
 * [Compatibility](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/compatibility.md) — the Abaqus/CalculiX facts the converter relies
-  on, ccx 2.23 issues, and what does not convert.
+  on, ccx 2.23 and 2.24 issues, and what does not convert.
 * [Testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) · [Architecture](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/architecture.md) ·
   [Changelog](https://github.com/sandervdbroek/abq2ccx/blob/main/CHANGELOG.md)
 * Generated references: [keywords](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/keyword-reference.md) ·

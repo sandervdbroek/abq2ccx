@@ -95,8 +95,10 @@ Converter._audit_loads()     load audit: step_load_audit() on the Abaqus blocks 
 `block.param("ELSET")`, `block.has("GENERATE")`.
 
 **`Geometry`** — the live registry built during Pass A: `nodes` (id → xyz),
-`elements` (id → (type, conn)), `nsets`/`elsets` (name → id list). Mesh-generation
-and flattening write into it; `emit_geometry()` reads from it.
+`elements` (id → (type, conn)), `nsets`/`elsets` (name → id list; a `SetTable`, which holds a
+`GENERATE` range naming labels the mesh lacks, and sets made from one, as segments that
+`MeshLabels` resolves). Mesh-generation and flattening write into it; `emit_geometry()` reads
+from it.
 
 **`Report`** — collects `[NOTE]`/`[WARNING]` entries (`once=True` de-duplicates),
 each at its card's `file:line` (`at=`, else `Report.card`: the card `translate_one` or
@@ -108,6 +110,14 @@ and inherits one class per concern: `_Mesh`, `_Rigid`, `_Materials`, `_Axes`, `_
 `_Constraints`, `_Loads`, `_Output`, `_PostPasses`. A new method goes with the state it
 writes, else with its callers; `test_attribute_owners` fails where two of these classes write
 one attribute (`__init__` aside) unless its allow list says why.
+
+## ccx versions
+
+The target version (`Options.ccx_version`; with `--run` that of the binary, `ccx_target_for`;
+else `CCX_TARGET_DEFAULT`) is `Converter.ccx_target`, and a handler whose form or message
+depends on it asks `ccx_at_least("2.24")`. A card that only 2.24 reads as written follows a
+`NEEDS_224_MARK` comment, and a ccx 2.23 defect that 2.24 fixes is recorded with
+`_reduces_223`, for a 2.23 target only.
 
 ## Why two passes
 
@@ -184,7 +194,7 @@ subroutine magnitudes count in the Abaqus deck but not in ccx's (its stock subro
 run). `_audit_loads` compares the two and fills `unloaded_steps` / `source_unloaded`, which
 `tests/test_corpus.py` gates on.
 
-The **BCs in force per step** come from `bc_steps()` as ccx 2.23 reads them: `OP=NEW` acts on
+The **BCs in force per step** come from `bc_steps()` as ccx reads them: `OP=NEW` acts on
 a step's first `*BOUNDARY` only (`op_new_cards()`, which the other step walkers use too).
 
 The **reduced-physics record** (`Converter.reduced_physics`, kept on the `Report` as
@@ -280,8 +290,8 @@ so the converter does it in three places, each exact:
 
 ## Rigid elements and analytical rigid surfaces
 
-ccx has no rigid element and no analytical surface, and its `*RIGID BODY` refuses shell and
-beam nodes, so `_plan_rigid()` — right after `_drop_surface_elements`, before the other
+ccx has no rigid element and no analytical surface, and its `*RIGID BODY` cannot couple shell
+and beam nodes, so `_plan_rigid()` — right after `_drop_surface_elements`, before the other
 planners, which then see an ordinary mesh and ordinary rigid bodies — turns each rigid
 element into a force-free solid *skin* (`_plan_skin_elements`: `R3D3`/`R3D4` → `C3D6`/`C3D8`
 behind the facet, `R2D2`/`RB2D2`/`RAX2` → `C3D8` across ccx's expansion of the 2-D model via
@@ -367,11 +377,14 @@ ones (`convert_str(text)` converts an inline deck), an example plus a check in
 `validate_with_ccx.py` when the result can be compared with a reference, and run the corpus.
 [Testing](testing.md) describes the three layers and the gates a change must pass. Give every
 `open()` of a deck or document `encoding="utf-8"`: CI runs the tests on Windows, where the
-default is the code page.
+default is the code page. A change lands as a pull request against `main`: CI's required checks
+pass on a branch up to date with `main`, and it is squash-merged. A change users notice gets a
+line in the changelog's "Unreleased" overview and an entry in its details.
 
 ## Releasing
 
-Set `__version__` and the changelog heading (the version's section opens with an overview in
+Between releases `main` carries a `.devN` version (`1.7.1.dev0`). To release, set
+`__version__` and the changelog heading (the version's section opens with an overview in
 plain language, then the detailed entries: see the top of the changelog), then publish a GitHub
 release tagged `v` + `__version__` (`v1.2.0`) with that section as its notes.
 [`release.yml`](../.github/workflows/release.yml) checks the tag, runs the unit tests, builds
