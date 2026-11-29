@@ -56,6 +56,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--ccx PATH` | the CalculiX executable for `--run` (`$CCX` works too) |
 | `--timeout SECONDS` | stop ccx after `SECONDS` of wall-clock time (`--run`; default: no limit) |
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
+| `--brief` | on stderr, each message's first sentence only (the `.log` and the deck's header keep the full text) |
 | `--version`, `-h` | version; help |
 
 **Exit codes** (of a batch, the most serious of its decks': `4`, else `1`, else `5`, else `3`):
@@ -80,12 +81,18 @@ equations — ccx 2.23 ends a diverged solution, and such a step, with "Job fini
 same, so `--run` reads the results and names the first NaN/Inf value, or the step.
 
 **Outputs:** `<output>.inp`, the CalculiX deck, with the report as `**` comments at the
-top; `<output>.log`, the same report as text, one line per entry under a line with the
+top; `<output>.log`, the same report as text, one line per message under a line with the
 converter's version; and the report on stderr, laid out for reading: a header with the version,
-the model's size, the counts and where the full report is, then what the ccx model drops or
-replaces (reduced physics) as a list, the warnings numbered, the notes, each under its file and
-line and wrapped to the terminal's width (an `Output variable ...` entry repeated for several
-variables of one card is shown once, listing them), and the instance map of an assembly. Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
+the model's size, the counts and where the full report is, then the messages wrapped to the
+terminal's width. All three give the messages in one order: what the ccx model drops or
+replaces (reduced physics; a list on stderr), then the warnings (numbered on stderr), then the
+notes, each in the order the deck gave rise to them, and the instance map of an assembly. A
+message given at several places is listed once, with its places (`f.inp: lines 120, 340, 512
+and 14 more`), and an `Output variable ...` message for several variables of one card once,
+listing them. `--brief` shortens each message on stderr to its first sentence. Some messages end
+with a link into [compatibility](compatibility.md), where the evidence for them is.
+
+Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
 to stderr as it comes and to `<output>.ccx.log` (its first 100 MB, then its last lines), and
 ends with ccx's own `*ERROR` and `*WARNING` lines.
 A `<output>.ccx.log` that is no ccx log is kept too, and ccx then runs without one; ccx's own
@@ -112,7 +119,8 @@ and an input skipped:
 | `reduced_physics` | what ccx's model drops or replaces of the deck's |
 | `reduced_physics_ccx_223` | those of them that ccx 2.24 would not have (ccx 2.23 defects; always an empty list for a 2.24 target) |
 | `ccx_target` | the ccx version the deck was written for |
-| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them to other results |
+| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them differently (the line and the report say how) |
+| `ccx_223_defects` | for a 2.24 target: the known ccx 2.23 defects the model would hit on 2.23, where the deck's cards are the 2.23 deck's (`--ccx-version 2.23` warns about and flags them) |
 | `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
@@ -341,7 +349,8 @@ must be ported to a UMAT, and the option leaves it alone.
 An entry about one card starts with where the card is: `[WARNING] mesh/part.inp:120: ...`
 (an `*INCLUDE` file relative to the deck's folder; lines count as the file has them). A card
 the converter makes from another, such as an instance's copy of its part's cards, points to
-that card. Messages are de-duplicated. A clean conversion says *"No conversion issues were flagged."*
+that card. A message is given once, with every place it applies to. A clean conversion says
+*"No conversion issues were flagged."*
 
 | Message | Meaning and action |
 | --- | --- |

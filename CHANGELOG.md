@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section.
   `*FRICTION` ran frictionless on ccx 2.24, without a message: the converter left the stick
   slope to ccx, and 2.24 no longer fills one in. The slope is now written, the value ccx 2.23
   used, so results on 2.23 do not change and 2.24 gives the same.
+* **Contact that was soft and barely held on ccx 2.23 either.** ccx takes a contact's default
+  stiffness (Abaqus' "hard" contact) and its friction stick slope from the first constant of
+  the deck's first material, whichever that is. Where that is a material the converter adds
+  (the soft one of the knot beams for rigid couplings), has no stiffness, or is below 1 % of the
+  bodies in contact, the surfaces sank into each other and slid far before friction held.
+  Both are now taken from the softest body in contact there, giving what ccx gives with that
+  material first, with a note giving the old values; results on ccx 2.23 change for such decks
+  (3 of the corpus decks).
 * **Hyperelastic materials with a zero D2 or D3** (the usual Abaqus Yeoh card, and Ogden or
   polynomial forms of order 2 or 3) stopped ccx 2.24. Such a D is now written as 1e30, so its
   term vanishes as in Abaqus. On ccx 2.23 this changes results: 2.23 put a stiffer default in
@@ -310,6 +318,25 @@ entries. The GitHub release notes use the same section.
   of conda-forge's 2.24 on Linux and Windows). A
   face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
   2.24, which conda-forge's build reads correctly.
+
+* **Review follow-ups.** Inputs on which ccx stopped now run: a dashpot card whose elements were
+  all left out, a composite solid section on an untwisted cylindrical orientation or with layers
+  naming another orientation, and the contact laws HERTZ, JKR and SCALE FACTOR (written as hard
+  contact; HERTZ and JKR marked as reduced physics). Two inputs that gave wrong answers without
+  a word now give the deck's own: a plastic table over temperature in a model without
+  temperatures (ccx yielded at the table's first row), and a Mohr-Coulomb material that was not
+  the deck's last (ccx gave the Mohr-Coulomb data to another material). Membranes in an explicit
+  step and a modal base motion on beams or shells, which ccx gets wrong, are now marked as
+  reduced physics, and a mode count that is not a whole number is warned.
+* **A report that is easier to read.** The terminal, the `.log` and the converted deck's header
+  now give the messages in the same order: what ccx solves differently first, then the
+  warnings, then the notes. A message that applies at several places is given once, with the
+  places listed. `--brief` shows each message's first sentence only. The ten long messages that
+  converted decks print most are short now, with a link to the evidence in the documentation.
+  Some exact conversions are no longer marked as reduced physics or warned, so `--strict` no
+  longer fails on them: a velocity boundary condition on a node with local axes, a `C3D8T`
+  element, a spring between two corners of a shell edge, and connector behaviours the
+  connectors carry.
 
 ### Details
 
@@ -1225,6 +1252,43 @@ entries. The GitHub release notes use the same section.
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
 
+* **Review follow-ups** (task 197; the list with each item's state is in the hand-over)
+  - `handle_dashpot`: a `*DASHPOT` card whose DASHPOT1 / DASHPOT2 elements were all left out is
+    commented out (ccx stopped on the empty set).
+  - Composite solid sections on the per-element orientation route: on a cylindrical system
+    without a turn (`3, 0.` or no rotation line), those whose layers turn the axes by an angle
+    (`_layers_turn`; layers naming the section's orientation or leaving it blank keep ccx's own
+    `CYLINDRICAL` card, exact), and a layup whose layers name another orientation (ccx exited
+    201 on both).
+  - `_check_mode_count`: a `*FREQUENCY` / `*BUCKLE` count that is not a positive whole number is
+    warned (Abaqus rejects it, ccx stops).
+  - `_warn_explicit_membranes`, `_warn_structural_base_motion`: membranes in an explicit dynamic
+    step (a strip in free fall drops 0.36 of g t^2 / 2 on 2.23 and 2.24) and a modal
+    `*BASE MOTION` on beam or shell nodes (no response on either) are flagged.
+  - `_overclosure_as_hard`: `PRESSURE-OVERCLOSURE=HERTZ / JKR` (flagged) and `SCALE FACTOR` (a
+    note) are written as HARD; ccx stopped for want of a law.
+  - `handle_normal`: `*NORMAL, TYPE=CONTACT SURFACE` is commented out with what it is (it was
+    reported as lines naming an element or node set).
+  - `_table_temperatures` / `temperature_dependent` cover `*PLASTIC` (not Johnson-Cook or user
+    hardening): without temperatures every node gets 0, so ccx reads the table at 0 as Abaqus
+    (yield 10 at -100 and 30 at 100: 10 before, 20 now, on 2.23 and 2.24).
+  - `_mohr_coulomb_last`: ccx gives `*MOHR COULOMB` to the last material it counts, so the
+    Mohr-Coulomb material is written after the others (-100 before, -17.32 now on 2.23); with a
+    `*SURFACE INTERACTION` (a material for ccx, counted after them) or two used Mohr-Coulomb
+    materials it cannot be, warned and flagged. A Mohr-Coulomb material no section uses: its
+    Mohr-Coulomb cards commented out (a note). ccx 2.23 gives `*DAMAGE INITIATION` to the last
+    material too: for a 2.23 target another material's Johnson-Cook card is left out with its
+    `DUCT` output (`_mc_last`), for a 2.24 one it is marked as needing 2.24.
+  - `by_size` / `size_key`: equation terms ordered by size to 10 significant digits, equal ones
+    in their given order (symmetric coupling nodes came in another order on Windows).
+  - No false weights flag on the sources of a `*SURFACE, COMBINE` that only a distributing
+    coupling reads (the combined lines carry the weights).
+  - docs/compatibility.md: the unverified "rotation line from about 2.15" claim is removed.
+  - Corpus: 2 decks change cards, neither gated: idaholab_fundation_norsand and
+    idaholab_hopper_hypoplastic, whose Mohr-Coulomb material no section uses (its cards
+    commented out: ccx gave them to the NorSand user material, and to a surface interaction);
+    2 more only in a note's wording; no flag changes.
+
 * **ccx 2.24 is the default target** (task 194) — `CCX_TARGET_DEFAULT = "2.24"`; a build that
   says "Version DEVELOPMENT", or whose version cannot be read, gets it too (the git sources have
   been 2.24 or later since its tag). A deck written for 2.24 and run on 2.23:
@@ -1250,6 +1314,81 @@ entries. The GitHub release notes use the same section.
     `TYPE=SOLUTION` card is the same for both targets, values 7+ not 0; 59 decks lose a 2.23-only flag (`TYPE=SOLUTION` 48, E3 7, E1
     2, E2 1, E4 1), none gains a 2.24-only one, 2 keep the hyperelastic D1 flag under 2.24's
     limit; no gated deck's flags change.
+
+* **Report: one order, grouped texts, `--brief`, false flags** (task 192)
+  - `Report.groups()`: the terminal (`console`), the `.log` (`text`) and the deck header
+    (`header_comment_lines`) give the reduced-physics summary, then the warnings, then the
+    notes, each in the order reported; an equal text is one item with its places
+    (`places_text`: "f.inp: lines 5, 9, 12 and 2 more"); `summary()` counts those items. The
+    JSON `entries` keep one entry per report call.
+  - `--brief` / `Options.brief` (`Report.brief`): on stderr each message's first sentence
+    (`first_sentence`) and a line saying where the full text is.
+  - Ten long messages (assembly flattening, the PRESELECT energy totals, fixed mass scaling, the
+    explicit coupled step, `*KINEMATIC` without DOF lines, loads not exact under NLGEOM, the
+    planar model, redundant equations, rigid-element skins, `*ELASTIC, DEPENDENCIES` with field
+    variables) end with their `docs/compatibility.md` row (`DOCS_ROWS`), the evidence moved
+    there.
+  - No warning or flag on exact conversions: a velocity / acceleration BC on a `*TRANSFORM`
+    node (ccx 2.23 and 2.24 follow each DOF's own amplitude there; probed: two amplitudes on
+    local DOFs 1-2, exact); `C3D8T` -> `C3D8` (a note: the step decides); a spring, dashpot,
+    gap, connector or point mass between two corners of an upgraded shell edge
+    (`EDGELESS_TYPES`); `<x> used but not defined` from `*HEADING` text. `*CONNECTOR BEHAVIOR`
+    and `*CONNECTOR MOTION` cards the connectors carry, or that change nothing, are commented
+    without counting as commented cards (`_commented(counted=False)`).
+  - Notes left out where nothing is lost: `*END ASSEMBLY dropped` (the flattening's note says
+    it), XFEM output variables in a deck without `*ENRICHMENT`.
+  - Already gone on main: the `*KINEMATIC` rotation-line flag (PR 49), the heading of
+    `kinematic_all_dofs` (reworded; Abaqus too reads a line whose first non-blank character is
+    `*` as a keyword), the springs note on connectors without springs, the `*EL PRINT`
+    POSITION note, the additional-rotation note; the `*TIE` node-based-master note goes with
+    the tie work.
+  - Test: the bundled examples carry only the flags and warnings their names or headings show
+    (`EXAMPLES_WITH_FINDINGS`, with their counts); every other example passes `--strict`.
+  - Corpus (1052 decks) and examples (76) against 8cb2305: no card changes (the decks compared
+    without their comment lines); 964 decks change only in their report (order, grouping,
+    wording); no reduced-physics flag changes; 60 decks lose the coupled-element (`T` suffix)
+    warning, now a note, and one of them now passes `--strict`.
+* **Contact defaults repaired where ccx's material-1 value is degenerate** (task 195) —
+  `_contact_defaults` (was `_friction_slopes`) writes the stick slope ccx 2.23 takes,
+  `elcon(1,1,1) / 2`, but where material 1 is one of the converter's force-free helpers
+  (`HELPER_MATERIALS`: `ABQ2CCX_KNOT`, `ABQ2CCX_RIGID`), its first constant is not positive
+  (one that is no number, a template's `#E`, is left: ccx stops on it), or it is below
+  `STICK_SLOPE_FLOOR` (1 %) of the smallest first constant of the materials under the
+  interaction's `*CONTACT PAIR` surfaces (`_contact_bodies`; helpers and `*USER MATERIAL`s are
+  no reference), both of ccx's material-1 defaults come from that softest body (no such body:
+  the deck's softest own material): the slope half its first constant, and a
+  `PRESSURE-OVERCLOSURE=HARD` card without data (ccx: LINEAR, K 50 elcon(1,1,1), a tension
+  elcon / 70000, c0 1e-3; surfacebehaviors.f, the same in 2.23 and 2.24, set before the pair
+  type is known) written as LINEAR with those constants. One note per interaction names ccx's
+  values and the ones written (for a 2.23 target: the results change against earlier
+  versions). An interaction no pair names, a deck's own LINEAR / EXPONENTIAL / TABULAR / TIED
+  card and a HARD card with data stay. `ccx_material_constants` reads every material's first
+  constant as ccx does (`ccx_first_material` uses it). Probed (a block pressed and slid,
+  slopes 1e-3 to 1e13 on 2.23 and 2.24): the friction force is slope x slip x area up to mu N
+  on both; a slope of E / 210 reaches mu N within 20 Abaqus elastic slips, E / 2100 reaches 75 %
+  of it after a tenth of the element; a large slope stopped node-to-surface contact only
+  beyond 5e3 x E; with a soft first material (K 50 x 0.21) the block sank in by p / K and
+  rocked on its normal springs, whatever the slope. A twin with the materials in the other
+  order gives the repaired deck's numbers to every digit (node-to-surface and
+  surface-to-surface, 2.23 and 2.24). `validate_with_ccx.py friction_slope_knot_first` (new): a
+  block on HARD contact, the knot material first, against that twin: normal approach 1.19e-6,
+  side movement 2.1e-5 under half its friction limit, mu N sliding, all the twin's, on 2.23 and
+  2.24; the converter before stopped on both ("too many cutbacks": the block sank in and slid
+  off). Corpus: 3 decks change, none gated: `torkian_tennis_surfcav` (the knot material first:
+  slope 0.5 -> 50, K 50 -> 5000; it stops on both ccx anyway, explicit with knot MPCs),
+  `sahmotaman_coldforging` / `_upsetting` (a one-constant user material first: slope 0.5 ->
+  105000, K 50 -> 1.05e7; a stock ccx stops on the user material). `wang_s_lab_kirisoro`
+  (5e-21) and `jasiuk_research_group_boundarycond_2` keep theirs: no contact pair uses their
+  interaction (their general contact is dropped); `lcharleux_indentation_axi_target` (`#E`)
+  is left.
+* **PR 60's review on a 2.24 target** — `_check_223` runs the `_warn_223_*` checks (E1-E7) for a
+  2.24 target as for 2.23, takes their warnings and flags back and keeps what they found in
+  `Report.would_223`: one note "On ccx 2.23 this model would hit k known defect(s) ...: convert
+  with --ccx-version 2.23 to see them", `--json` `ccx_223_defects`. A one-point
+  `TYPE=SOLUTION` card with state variables after the 6th (the same card for both targets: 2.23
+  loses them in either) is marked "in any form" and gets no advice to convert for 2.23
+  (`Report.needs_224_any`). The note on marked cards and `--run`'s warning say per kind what
+  2.23 does (`Report.needs_224_effects`: for an explicit output FREQUENCY only more frames).
 
 ## 1.7.0 (November 2026)
 
