@@ -10181,8 +10181,8 @@ class _Mesh:
             if record is not None:
                 what = "node" if kw == "NSET" else "element"
                 self._empty_sets[(kw, name.upper())] = (
-                    f"its elements are all connector elements, which the converter writes as "
-                    f"constraints" if whole and not raw else
+                    "its elements are all connector elements, which the converter writes as "
+                    "constraints" if whole and not raw else
                     f"none of its labels names {'an' if what == 'element' else 'a'} {what} of "
                     f"the converted model" + (
                         f" (a set of an instance holds that instance's {what}s only)"
