@@ -124,7 +124,7 @@ physics**; 65 more solve but stay out of that count — 14 load nothing in the s
 (8 of them also unloaded) solve a model with reduced physics, and two (one also reduced) converge to solutions
 that are not the deck's (a part that only contact holds drifts away in ccx; a plate pushed far past
 its buckling load, whose lowest factors ccx's `*BUCKLE` does not return) — and 221 mesh-only
-decks are accepted. The other 585 need what ccx cannot run — mostly user materials (349) and
+decks are accepted. On ccx 2.24 each of these 467 decks gives the same outcome. The other 585 need what ccx cannot run — mostly user materials (349) and
 user elements (66). **30 benchmark decks are checked against their published answer**: 23
 match Abaqus' result for the same mesh (within 0.5 % for temperatures and frequencies, 1 % for
 stresses and displacements), 7 differ for reasons traced to ccx (its nodal extrapolation,
