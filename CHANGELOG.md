@@ -286,6 +286,16 @@ entries. The GitHub release notes use the same section.
   face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
   2.24, which conda-forge's build reads correctly.
 
+* **A report that is easier to read.** The terminal, the `.log` and the converted deck's header
+  now give the messages in the same order: what ccx solves differently first, then the
+  warnings, then the notes. A message that applies at several places is given once, with the
+  places listed. `--brief` shows each message's first sentence only. The ten long messages that
+  converted decks print most are short now, with a link to the evidence in the documentation.
+  Some exact conversions are no longer marked as reduced physics or warned, so `--strict` no
+  longer fails on them: a velocity boundary condition on a node with local axes, a `C3D8T`
+  element, a spring between two corners of a shell edge, and connector behaviours the
+  connectors carry.
+
 ### Details
 
 * **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
@@ -1154,6 +1164,40 @@ entries. The GitHub release notes use the same section.
     `TYPE=SOLUTION` card is the same for both targets, values 7+ not 0; 59 decks lose a 2.23-only flag (`TYPE=SOLUTION` 48, E3 7, E1
     2, E2 1, E4 1), none gains a 2.24-only one, 2 keep the hyperelastic D1 flag under 2.24's
     limit; no gated deck's flags change.
+
+* **Report: one order, grouped texts, `--brief`, false flags** (task 192)
+  - `Report.groups()`: the terminal (`console`), the `.log` (`text`) and the deck header
+    (`header_comment_lines`) give the reduced-physics summary, then the warnings, then the
+    notes, each in the order reported; an equal text is one item with its places
+    (`places_text`: "f.inp: lines 5, 9, 12 and 2 more"); `summary()` counts those items. The
+    JSON `entries` keep one entry per report call.
+  - `--brief` / `Options.brief` (`Report.brief`): on stderr each message's first sentence
+    (`first_sentence`) and a line saying where the full text is.
+  - Ten long messages (assembly flattening, the PRESELECT energy totals, fixed mass scaling, the
+    explicit coupled step, `*KINEMATIC` without DOF lines, loads not exact under NLGEOM, the
+    planar model, redundant equations, rigid-element skins, `*ELASTIC, DEPENDENCIES` with field
+    variables) end with their `docs/compatibility.md` row (`DOCS_ROWS`), the evidence moved
+    there.
+  - No warning or flag on exact conversions: a velocity / acceleration BC on a `*TRANSFORM`
+    node (ccx 2.23 and 2.24 follow each DOF's own amplitude there; probed: two amplitudes on
+    local DOFs 1-2, exact); `C3D8T` -> `C3D8` (a note: the step decides); a spring, dashpot,
+    gap, connector or point mass between two corners of an upgraded shell edge
+    (`EDGELESS_TYPES`); `<x> used but not defined` from `*HEADING` text. `*CONNECTOR BEHAVIOR`
+    and `*CONNECTOR MOTION` cards the connectors carry, or that change nothing, are commented
+    without counting as commented cards (`_commented(counted=False)`).
+  - Notes left out where nothing is lost: `*END ASSEMBLY dropped` (the flattening's note says
+    it), XFEM output variables in a deck without `*ENRICHMENT`.
+  - Already gone on main: the `*KINEMATIC` rotation-line flag (PR 49), the heading of
+    `kinematic_all_dofs` (reworded; Abaqus too reads a line whose first non-blank character is
+    `*` as a keyword), the springs note on connectors without springs, the `*EL PRINT`
+    POSITION note, the additional-rotation note; the `*TIE` node-based-master note goes with
+    the tie work.
+  - Test: the bundled examples carry only the flags and warnings their names or headings show
+    (`EXAMPLES_WITH_FINDINGS`, with their counts); every other example passes `--strict`.
+  - Corpus (1052 decks) and examples (76) against 8cb2305: no card changes (the decks compared
+    without their comment lines); 964 decks change only in their report (order, grouping,
+    wording); no reduced-physics flag changes; 60 decks lose the coupled-element (`T` suffix)
+    warning, now a note, and one of them now passes `--strict`.
 
 ## 1.7.0 (November 2026)
 
