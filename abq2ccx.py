@@ -420,8 +420,11 @@ def ccx_element_type(typ: str, report: "Report") -> str:
     base, dropped = split_suffixes(typ)
     if dropped:
         if "T" in dropped:
-            report.warn(f"Element {typ} -> {base} (CalculiX uses the base element for coupled "
-                        f"temperature-displacement; the temperature DOF comes from the step).", once=True)
+            # (temperatures are lost only in a step ccx has no counterpart for, *DYNAMIC
+            # TEMPERATURE-DISPLACEMENT, which that step's own warning reports)
+            report.note(f"Element {typ} -> {base}, the same element: in ccx the step, not the "
+                        f"element's name, decides whether temperatures are solved for (*COUPLED "
+                        f"TEMPERATURE-DISPLACEMENT, *HEAT TRANSFER).", once=True)
         if "H" in dropped and typ in EXACT_SUBSTITUTIONS:
             report.note(f"Element {typ} -> {base}: the same solution — {EXACT_SUBSTITUTIONS[typ]}.",
                         once=True)
@@ -903,6 +906,7 @@ class Report:
         self.where: Dict[int, str] = {}
         # the ccx version the conversion targets (Converter.ccx_target), for the header
         self.ccx_target: Optional[str] = None
+        self.brief = False      # console(): first sentences only (--brief, Options.brief)
 
     def reduce(self, what: str, ccx_223: bool = False) -> None:
         """Record reduced physics: ``what`` part of the Abaqus model the ccx model drops or
@@ -971,8 +975,43 @@ class Report:
         return sum(1 for level, _ in self.entries if level == "NOTE")
 
     def summary(self) -> str:
-        return (f"{self.n_warnings} warning(s), {self.n_notes} note(s), "
+        """The counts the report's head gives: its warnings and notes as listed (groups()),
+        the reduced-physics summary one of the warnings."""
+        shown = [level for level, _, _ in self.groups()]
+        return (f"{shown.count('WARNING')} warning(s), {shown.count('NOTE')} note(s), "
                 f"{self.n_commented} commented card(s)")
+
+    def _is_summary(self, level: str, msg: str) -> bool:
+        return level == "WARNING" and bool(self.reduced) and msg.startswith("Reduced physics")
+
+    def groups(self) -> List[Tuple[str, List[str], str]]:
+        """The entries in the one order the terminal, the .log and the deck header give them:
+        the reduced-physics summary, the warnings, then the notes, each in the order reported.
+        An entry whose text an earlier one of its level has is not repeated: that one lists
+        both places (places_text); entries 'Output variable X <the same rest>' of one card are
+        one, 'Output variables X, Y, ...'.  (level, places, text)."""
+        keyed: "OrderedDict[tuple, Tuple[List[str], List[str]]]" = OrderedDict()
+        for k, (level, msg) in enumerate(self.entries):
+            where = self.where.get(k, "")
+            m = re.fullmatch(r"Output variable (\S+) (.+)", msg, re.S)
+            key = (level, where, m.group(2)) if m else (level, msg)
+            places, names = keyed.setdefault(key, ([], []))
+            if where and where not in places:
+                places.append(where)
+            if m and m.group(1) not in names:
+                names.append(m.group(1))
+        out = []
+        for key, (places, names) in keyed.items():
+            text = (f"Output variable{'s' if len(names) > 1 else ''} {', '.join(names)} {key[2]}"
+                    if len(key) == 3 else key[1])
+            out.append((key[0], places, text))
+        rank = {"WARNING": 1, "NOTE": 2}
+        return sorted(out, key=lambda g: 0 if self._is_summary(g[0], g[2]) else rank.get(g[0], 3))
+
+    def _shown_groups(self) -> List[Tuple[str, str]]:
+        """groups() as (level, "places: text") lines."""
+        return [(level, f"{places_text(places)}: {text}" if places else text)
+                for level, places, text in self.groups()]
 
     def header_comment_lines(self) -> List[str]:
         lines = ["** ====================================================================",
@@ -982,8 +1021,8 @@ class Report:
                  "** --------------------------------------------------------------------"]
         if not self.entries:
             lines.append("** No conversion issues were flagged.")
-        for k, (level, _msg) in enumerate(self.entries):
-            for i, chunk in enumerate(_wrap(self.shown(k), 66)):
+        for level, shown in self._shown_groups():
+            for i, chunk in enumerate(_wrap(shown, 66)):
                 prefix = f"** [{level}] " if i == 0 else "**          "
                 lines.append(prefix + chunk)
         for line in self.instance_lines():
@@ -995,50 +1034,52 @@ class Report:
         return lines
 
     def text(self) -> str:
-        lines = [f"[{level}] {self.shown(k)}" for k, (level, _) in enumerate(self.entries)] or \
+        """The .log's report: one line per groups() item, in its order."""
+        lines = [f"[{level}] {shown}" for level, shown in self._shown_groups()] or \
             ["No conversion issues were flagged."]
         return "\n".join(lines + self.instance_lines()) + "\n"
 
-    def console(self, width: Optional[int] = None) -> str:
-        """The report as the terminal shows it (text(), the .log, keeps one line per entry):
-        the reduced-physics summary as a list, the warnings numbered and then the notes, each
-        under its place in the deck and wrapped to ``width`` (the terminal's, 60-120 columns);
-        entries 'Output variable X <the same rest>' of one card in one, 'Output variables X,
-        Y, ...'; then the instance map."""
+    def console(self, width: Optional[int] = None, brief: Optional[bool] = None) -> str:
+        """The report as the terminal shows it, in groups()' order: the reduced-physics summary
+        as a list, the warnings numbered and then the notes, each under its places in the deck
+        and wrapped to ``width`` (the terminal's, 60-120 columns); then the instance map.
+        ``brief`` (by default the --brief option, Report.brief): each message's first sentence
+        only (first_sentence), and a last line saying where the full text is."""
         width = max(60, min(120, report_width() if width is None else width))
+        brief = self.brief if brief is None else brief
         out: List[str] = []
+        cut = False
 
         def para(text: str, first: str, rest: str) -> None:
             out.extend(wrap_for_terminal(text, width, first, rest))
-        groups: "OrderedDict[tuple, list]" = OrderedDict()
-        for k, (level, msg) in enumerate(self.entries):
-            if level == "WARNING" and self.reduced and msg.startswith("Reduced physics"):
-                continue                        # (the list below)
-            m = re.fullmatch(r"Output variable (\S+) (.+)", msg, re.S)
-            key = (level, self.where.get(k, ""), m.group(2)) if m else (level, k)
-            groups.setdefault(key, []).append(m.group(1) if m else msg)
+        groups = [g for g in self.groups() if not self._is_summary(g[0], g[2])]
         if self.reduced:
             out.append("Reduced physics (ccx solves another model than the deck):")
             for what in self.reduced:
                 para(what, "  - ", "    ")
             out.append("")
         for level, title, mark in (("WARNING", "Warnings", "{n}. "), ("NOTE", "Notes", "- ")):
-            items = [(key, vals) for key, vals in groups.items() if key[0] == level]
+            items = [(places, text) for lvl, places, text in groups if lvl == level]
             if not items:
                 continue
             out.append(f"{title} ({len(items)}" + (", and the reduced-physics summary above)"
                                                    if level == "WARNING" and self.reduced else ")"))
-            for n, (key, vals) in enumerate(items, 1):
+            for n, (places, text) in enumerate(items, 1):
                 head = "  " + mark.format(n=n)
                 pad = " " * len(head)
-                where = key[1] if len(key) == 3 else self.where.get(key[1], "")
-                text = (f"Output variable{'s' if len(vals) > 1 else ''} {', '.join(vals)} {key[2]}"
-                        if len(key) == 3 else vals[0])
-                if where:                       # (a path with blanks can be long too)
-                    para(where, head, pad)
+                if brief:
+                    short = first_sentence(text)
+                    cut = cut or short != text
+                    text = short + (" [...]" if short != text else "")
+                if places:                      # (a path with blanks can be long too)
+                    para(places_text(places), head, pad)
                     para(text, pad, pad)
                 else:
                     para(text, head, pad)
+            out.append("")
+        if cut:
+            para("--brief: messages cut after their first sentence ([...]); the full text is in "
+                 "the .log beside the converted deck and in the deck's header.", "", "")
             out.append("")
         if not out:
             out = ["No conversion issues were flagged.", ""]
@@ -1134,6 +1175,50 @@ def _wrap(text: str, width: int) -> List[str]:
     if cur:
         lines.append(cur)
     return lines or [""]
+
+
+def _listed(items: List[str], show: int) -> str:
+    """'a, b and c', or 'a, b, c and 4 more' past ``show`` items."""
+    shown, more = items[:show], len(items) - show
+    if more > 0:
+        return ", ".join(shown) + f" and {more} more"
+    return shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+
+
+def places_text(places: List[str], show: int = 3) -> str:
+    """The places ("file:line") a message is reported at: one as it is; several in one file
+    'f.inp: lines 120, 340, 512 and 14 more'; else 'a.inp:3, b.inp:9 and 2 more'."""
+    if len(places) <= 1:
+        return places[0] if places else ""
+    split = [p.rpartition(":") for p in places]
+    files = {f for f, _, line in split}
+    if len(files) == 1 and all(f and line.isdigit() for f, _, line in split):
+        return f"{split[0][0]}: lines " + _listed([line for _, _, line in split], show)
+    return _listed(places, show)
+
+
+_NOT_SENTENCE_END = ("e.g", "i.e", "etc", "vs", "cf", "approx", "no", "resp", "incl")
+
+
+def first_sentence(text: str) -> str:
+    """``text`` up to the end of its first sentence: a '.' outside brackets and quotes that a
+    blank and a capital, a digit, a '*' or an opening bracket follow (not one that ends 'e.g.'
+    and the like); the whole text where there is none."""
+    depth, quote = 0, False
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "'" and (i == 0 or not text[i - 1].isalnum()):
+            quote = True
+        elif ch == "'" and quote and (i + 1 == len(text) or not text[i + 1].isalnum()):
+            quote = False
+        elif ch == "." and not depth and not quote and text[i + 1:i + 2] == " " and \
+                (text[i + 2:i + 3].isupper() or text[i + 2:i + 3].isdigit() or text[i + 2:i + 3] in "*(\"'") \
+                and not text[:i].lower().endswith(_NOT_SENTENCE_END):
+            return text[:i + 1]
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -2103,8 +2188,8 @@ def apply_parameters(lines: List[str], report: Report, params: Dict[str, object]
             continue
         if s.startswith("*"):
             head = s
-        if "<" not in s:
-            continue
+        if "<" not in s or not s.startswith("*") and re.match(r"\*\s*HEADING\b", head, re.I):
+            continue                        # (a heading's text is no parameter's place)
         toks = [m.group(0) for m in _PARAM_TOKEN_RE.finditer(s) if m.group(1) not in params]
         undefined += toks
         if toks and not s.startswith("*"):
@@ -3943,6 +4028,9 @@ def tensor_to_global(frame: Tuple[Vec, Vec, Vec], s: Sequence[float]) -> List[fl
 # (2017 element libraries, "Numbering of integration points for output"): their material
 # directions are those at the centre, where ccx takes a shell or membrane orientation too
 ONE_POINT_SHEETS = {"S3", "S3R", "S3RS", "S4R", "S4R5", "S4RS", "S4RSW", "M3D3", "M3D4R"}
+# element families between nodes without an edge (springs, dashpots, gaps, connectors, point
+# masses): two of their nodes at a shell edge's ends do not make them share that edge
+EDGELESS_TYPES = ("SPRING", "DASHPOT", "GAP", "CONN", "JOINTC", "MASS", "ROTARYI", "DCOUP", "ITS")
 
 
 def shell_local_axes(normal: Vec, frame: Optional[Tuple[Vec, Vec, Vec]] = None,
@@ -17106,8 +17194,8 @@ class _Mesh:
             ends.setdefault(a, []).append((c, m))
             ends.setdefault(c, []).append((a, m))
         for e, (typ, conn) in list(els.items()):
-            if e in comp or e in self._midside:
-                continue
+            if e in comp or e in self._midside or typ.upper().startswith(EDGELESS_TYPES):
+                continue                # (a spring between two corners has no edge to share)
             members = set(conn)
             hit = [(n, c, m) for n in conn for c, m in ends.get(n, ()) if c in members]
             if not hit:
@@ -30459,11 +30547,12 @@ class _Constraints:
         if name is not None and self._conn_section_written(secs):
             return self._commented(b, f"*{b.keyword} of connector behaviour {name}: written with the "
                                       f"*CONNECTOR SECTIONs that use it (springs, dashpots and "
-                                      f"constraints on the connectors' components).", reduces=False)
+                                      f"constraints on the connectors' components).", reduces=False,
+                                   counted=False)
         if name is not None and not secs:
             return self._commented(b, f"*{b.keyword} of connector behaviour {name}, which no "
                                       f"*CONNECTOR SECTION uses: commented out, which changes "
-                                      f"nothing.", reduces=False)
+                                      f"nothing.", reduces=False, counted=False)
         return self.passthrough(b)
 
     def handle_connector_motion(self, b: Block) -> List[str]:
@@ -30478,7 +30567,7 @@ class _Constraints:
                    if it["eid"] in eids):
                 return self._commented(b, "*CONNECTOR MOTION in the model data fixes the components it "
                                           "names: written with the connectors (constraint "
-                                          "*EQUATIONs that hold them).", reduces=False)
+                                          "*EQUATIONs that hold them).", reduces=False, counted=False)
         return self.passthrough(b)
 
     def _tie_rows(self, a: int, b: int, plan: bool = False) -> \
@@ -39320,12 +39409,8 @@ class _Loads:
                                              "after the jump (it decays); the motion it imposes and "
                                              "the rest of the model are unaffected (probed on "
                                              "2.23).", once=True)
-                    if any(n in self._transformed and (d <= 3 or n not in self._rb_rot)
-                           for n, d in members):
-                        self.report.warn("*BOUNDARY, TYPE=VELOCITY/ACCELERATION on a node with a "
-                                         "*TRANSFORM: ccx allows only one amplitude for all DOFs of "
-                                         "such a node; check its other BCs.", once=True)
-                        self._reduces("velocity / acceleration BC on a *TRANSFORM node")
+                    # (a node with a *TRANSFORM follows each DOF's own amplitude: two amplitudes
+                    # and a ramp on local DOFs 1-3 of one node, exact on 2.23 and 2.24, task 192)
 
             def mean_entry(terms: List[Tuple[float, tuple]], m: int, d: int, shapes: Dict[tuple, str],
                            amp_lines: List[str]) -> Optional[Tuple[object, str]]:
@@ -39648,11 +39733,9 @@ class _Loads:
                              f"*STEP, AMPLITUDE=STEP, ccx's default for the step, is written "
                              f"where the step has none).", once=True)
         if "transform" in seen:
-            self.report.warn("A displacement BC ramped on a node with a *TRANSFORM: ccx allows "
-                             "only one amplitude for all DOFs of such a node, so its zero "
-                             "displacement BCs in that step were ramped too (from zero, so they "
-                             "stay there); check that none of its BCs there has another "
-                             "amplitude.", once=True)
+            self.report.note("A displacement BC ramped on a node with a *TRANSFORM: the node's zero "
+                             "displacement BCs in that step are written ramped too (from zero, so "
+                             "they stay there: the same motion).", once=True)
         if "step!" in seen:
             self.report.warn(f"*BOUNDARY (displacement) without AMPLITUDE in a {seen['step!']} step "
                              f"on a node with a *TRANSFORM, on a DOF that had no BC before the "
@@ -51331,6 +51414,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             raise ValueError(f"ccx version {self.ccx_target!r}: abq2ccx converts for "
                              f"{', '.join(CCX_VERSIONS)}")
         report.ccx_target = self.ccx_target
+        report.brief = bool(getattr(options, "brief", False))
         self._umat_explicit = False      # an Abaqus/Explicit deck: user materials are VUMATs
         self.geom = Geometry()
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
@@ -52263,29 +52347,32 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             self._reduces(f"*{kw}, DEPENDENCIES (field-variable dependence)")
         return [emit_keyword(kw, params)] + list(b.data)
 
-    def _commented(self, b: Block, msg: str, reduces: Union[bool, str] = True) -> List[str]:
+    def _commented(self, b: Block, msg: str, reduces: Union[bool, str] = True,
+                   counted: bool = True) -> List[str]:
         """``b`` as comment lines, with ``msg`` reported.  A commented-out card is physics the
         Abaqus deck has and the ccx model lacks (reduced physics, named by the card or by
         ``reduces``) unless ``reduces`` is False: an output request, a numerical control, or a
         card Abaqus itself would not apply (reported as a NOTE).  So is a material option of a
-        material that no section or composite ply uses: it changes nothing in the analysis."""
+        material that no section or composite ply uses: it changes nothing in the analysis.
+        ``counted`` False: a card whose content other cards carry, or one that changes nothing,
+        is not one of the report's commented cards (which --strict counts)."""
         if reduces is not False and b.keyword in MATERIAL_OPTION_CARDS:
             mat = self._card_material.get(id(b))
             if mat and mat.upper() not in self._used_materials:
                 reduces = False
                 msg += f" No section uses material {mat}, so this changes nothing."
         return self._comment_out(msg, [emit_keyword(b.keyword, b.params)] + list(b.data),
-                                 reduces, warn=reduces is not False, at=b)
+                                 reduces, warn=reduces is not False, at=b, counted=counted)
 
     def _comment_out(self, msg: str, lines: Sequence[str], reduces: Union[bool, str],
                      comment: Optional[str] = None, warn: bool = True,
-                     at: Optional[Block] = None) -> List[str]:
+                     at: Optional[Block] = None, counted: bool = True) -> List[str]:
         """Card text ``lines`` as comment lines under '** abq2ccx: ' + ``comment`` (else
         ``msg``), with ``msg`` reported as a warning (a note unless ``warn``; about card
         ``at``, by default the card being converted) and, unless ``reduces`` is False,
         ``reduces`` recorded as reduced physics (True: the card's keyword, else ``msg``).
-        One commented card."""
-        self.report.n_commented += 1
+        One commented card (unless not ``counted``: _commented)."""
+        self.report.n_commented += counted
         if warn:
             self.report.warn(msg, once=True, at=at)
         else:
@@ -55229,12 +55316,13 @@ class Options:
 
     def __init__(self, solid_dof: bool = False, approximate: bool = False,
                  abaqus_umat: bool = False, ccx_version: Optional[str] = None,
-                 max_ply_elements: int = PLY_SPLIT_LIMIT) -> None:
+                 max_ply_elements: int = PLY_SPLIT_LIMIT, brief: bool = False) -> None:
         self.solid_dof = solid_dof
         self.approximate = approximate
         self.abaqus_umat = abaqus_umat
         self.ccx_version = ccx_version      # the ccx the deck is for (CCX_VERSIONS; None: the default)
         self.max_ply_elements = max_ply_elements     # (0: no limit)
+        self.brief = brief          # Report.console() gives each message's first sentence only
 
 
 class Result:
@@ -57610,6 +57698,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "(use for solid-only models that have no rotational DOFs)")
     ap.add_argument("--no-log", action="store_true", help="do not write a .log report file")
     ap.add_argument("--quiet", action="store_true", help="suppress the report on stderr")
+    ap.add_argument("--brief", action="store_true",
+                    help="on stderr, each message's first sentence only (the .log and the deck's "
+                         "header keep the full text)")
     ap.add_argument("--approximate", action="store_true",
                     help="opt-in: reframe what ccx cannot run exactly as a close equivalent it "
                          "can, e.g. a Riks step as plain static, nu >= 0.5 as 0.475, S4R as S4 or "
