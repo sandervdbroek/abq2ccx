@@ -5145,7 +5145,7 @@ def test_sections_on_undefined_sets_and_elements_without_one_warned():
     # a set that exists but holds no element (its elements in an *INCLUDE file not read)
     _, _, rep = convert_str(Q4.replace("elset=E,material", "elset=F,material") +
                             "*Element,type=CPS4,elset=F\n" + step)
-    assert "*SOLID SECTION, ELSET=F: that element set holds no element" in rep.text()
+    assert "*SOLID SECTION card on element set F left out: the set is empty" in " ".join(rep.text().split())
     nosec = Q4.replace("*Solid Section,elset=E,material=M\n1.,\n", "")
     _, _, rep = convert_str(nosec + step)
     assert "have no section" in rep.text() and "never defines that element set" not in rep.text()
@@ -23789,7 +23789,8 @@ def test_tie_on_quadratic_membranes_ties_their_own_nodes():
                                   "*Tie, name=T1, position tolerance=0.02\nMS, BS\n" + QM_STEP)
     assert _card_at(body, "*SURFACE, NAME=MS_NODES, TYPE=NODE") == ["1", "3", "13", "11", "2", "8", "12", "6"]
     assert _card_at(body, "*TIE, NAME=T1") == ["MS_NODES, BS"] and "node surface MS_NODES" in rep.text()
-    assert not conv.reduced_physics
+    # (the strip's held edge is on the slave surface: ccx does not tie it, Abaqus stops on it)
+    assert conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"], conv.reduced_physics
 
 
 LM4_SKIN = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 1., 0.\n5, 1., 1., 0.\n6, 2., 1., 0.\n"
@@ -23812,7 +23813,9 @@ def test_tie_on_linear_membranes_ties_their_nodes():
     assert _card_at(body, "*SURFACE, NAME=MS_NODES, TYPE=NODE") == ["1", "2", "5", "4"]
     # Abaqus' default, written out (ccx's is far smaller): 10 % of the master facet diagonal
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["MS_NODES, BS"]
-    assert "node surface MS_NODES" in rep.text() and not conv.reduced_physics
+    # (its held edge LEFT is on the slave surface: ccx does not tie it there, Abaqus would hold
+    # the master under it)
+    assert "node surface MS_NODES" in rep.text() and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
     body, _, _ = convert_str(LM4_SKIN + "*Tie, name=T1, position tolerance=0.02\nMS, BS\n" + LM4_STEP)
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.02") == ["MS_NODES, BS"]
     body, _, _ = convert_str(LM4_SKIN + "*Tie, name=T1, type=NODE TO SURFACE\nMS, BS\n" + LM4_STEP)
@@ -35075,6 +35078,8 @@ def test_exact_conversions_carry_no_false_flag_or_warning():
 # heading says it), with their numbers of flags, warnings and commented cards (a change in
 # them is seen); every other example converts with none of these: --strict passes
 EXAMPLES_WITH_FINDINGS = {
+    "equation_overconstraint": ("RF at a held node an *EQUATION ties to a free one (the preselected output asks RF)",
+                                0, 1, 0),
     "beam_circ_cantilever": ("a circular section on B31 beams, which ccx runs as B32R", 1, 2, 0),
     "beam_circ_explicit": ("a circular section on B31 beams (B32R) in an explicit step", 1, 2, 0),
     "beam_circ_rotation_bcs": ("circular-section B31 beams (B32R) with rotational BCs", 1, 2, 0),
@@ -35533,6 +35538,79 @@ def test_cards_on_a_set_left_empty_are_left_out():
     assert "GHOST" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
     assert "on node set GHOST left out: the set is empty, as none of its labels names a node of the " \
         "converted model, so" in rep.text(), rep.text()
+
+
+TWO_BLOCKS_DECK = """*Heading
+*Node
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+21,0,0,1
+22,1,0,1
+23,1,1,1
+24,0,1,1
+25,0,0,2
+26,1,0,2
+27,1,1,2
+28,0,1,2
+*Element, type=C3D8, elset=A
+1, 1,2,3,4,5,6,7,8
+*Element, type=C3D8, elset=B
+2, 21,22,23,24,25,26,27,28
+*Material, name=S
+*Elastic
+1000., 0.3
+*Solid Section, elset=A, material=S
+*Solid Section, elset=B, material=S
+*Nset, nset=ABOT
+1,2,3,4
+*Nset, nset=ATOP
+5,6,7,8
+*Nset, nset=BBOT
+21,22,23,24
+*Nset, nset=BTOP
+25,26,27,28
+{con}*Step
+*Static
+*Boundary
+{held}, 1, 3
+*Cload
+{load}, 1, 1.
+{load}, 3, -.5
+*Node print, nset={held}, totals=YES
+RF
+*End Step
+"""
+
+
+def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
+    # PR 65's review: ccx's RF at a held node leaves out what a deck's own constraint carries to
+    # it (probed on 2.23 and 2.24: the total over the held face 0 for (-4, 0, 2)): a *TIE's held
+    # master face, either face of an *EQUATION or *MPC PIN; not where the held face is no term
+    # (the total right). A held *TIE slave is not tied by ccx at all (the loaded block floats,
+    # |u| 3e14): reduced physics
+    eq = "*Equation\n" + "".join(f"2\n{d}, {k}, 1., {i}, {k}, -1.\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8))
+                                  for k in (1, 2, 3))
+    mpc = "*MPC\n" + "".join(f"PIN, {d}, {i}\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8)))
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    short = "is short: part of their reaction goes through equations"
+    for con, held, load, what in ((eq, "ATOP", "BTOP", "(*EQUATION terms)"), (eq, "BBOT", "ABOT", "(*EQUATION terms)"),
+                                  (mpc, "ATOP", "BTOP", "(*MPC nodes)"), (mpc, "BBOT", "ABOT", "(*MPC nodes)"),
+                                  (tie, "ATOP", "BTOP", "(a *TIE's master nodes)"), (eq, "ABOT", "BTOP", None),
+                                  (mpc, "ABOT", "BTOP", None), (tie, "ABOT", "BTOP", None)):
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=con, held=held, load=load))
+        text = " ".join(rep.text().split())
+        assert (short in text) == (what is not None) and (what is None or what in text), (held, con[:9], text)
+        assert not conv.reduced_physics, conv.reduced_physics
+    _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT"))
+    text = " ".join(rep.text().split())
+    assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB (node 21, ...) in a displacement" in text, text
+    assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
 
 
 if __name__ == "__main__":

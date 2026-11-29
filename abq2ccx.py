@@ -49444,15 +49444,95 @@ class _Output:
                 ref = self._ref_node(b)
                 if ref in held and ref in carried and ref not in self._free_refs:
                     why.setdefault(ref, "coupling reference nodes that belong to an element")
+        for what, terms, lose in self._deck_constraint_terms(blocks):
+            # (every term held: the constraint carries nothing between free nodes)
+            if not terms <= held:
+                for n in sorted(lose & held & carried):
+                    why.setdefault(n, what)
         if why:
             nodes = list(why)
             self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
                              f"{' ...' if len(nodes) > 8 else ''} ({', '.join(dedup(why.values()))}) "
                              f"is short: part of their reaction goes through equations (ccx's "
-                             f"knots between shells, beams or trusses and solids, a coupling's rigid body or "
-                             f"*EQUATIONs) that ccx's RF leaves out, and no node the converter "
-                             f"writes holds the rest, so the RF printed there and the totals of "
-                             f"sets holding them miss it. The solution is not affected.", once=True)
+                             f"knots between shells, beams or trusses and solids, a coupling's rigid "
+                             f"body, a *TIE's, *EQUATIONs or *MPCs) that ccx's RF leaves out, and no "
+                             f"node the converter writes holds the rest, so the RF printed there and "
+                             f"the totals of sets holding them miss it. The solution is not affected.",
+                             once=True)
+
+    def _deck_constraint_terms(self, blocks: List[Block]) -> List[Tuple[str, set, set]]:
+        """(what, its nodes, those of them where ccx's RF leaves out what it carries) of each
+        constraint of the deck whose force ccx's RF at a held node leaves out (PR #65's review; probed on 2.23 and 2.24, two C3D8 blocks on coincident nodes, (4, 0,
+        -2) applied across the constraint, the total RF printed over the held face): a *TIE's
+        master nodes (0 where held; a held slave node is not tied at all: _warn_held_tie_slaves),
+        an *EQUATION's terms (0 where the held face is the independent one, and the dependent
+        one, which _settle_dependents makes independent), an *MPC line's nodes (PIN: 0 either
+        way).  A *TIE that the rigid-tie planner took, and cyclic-symmetry / multistage ties, are
+        not among them."""
+        out: List[Tuple[str, set, set]] = []
+
+        def nodes(toks) -> set:
+            return {n for tok in toks if tok.strip() for n in (
+                [pint(tok)] if _INT_TOKEN(tok.strip()) else self._resolve_nodes(tok.strip())) if n > 0}
+        for b in blocks:
+            if b.keyword == "TIE" and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE")):
+                for r in merged_data_records(b):
+                    f = [x.strip() for x in r]
+                    if len(f) >= 2 and f[1] and (id(b), record_key(r)) not in self._tie_to_rigid:
+                        master = set(self._surface_member_nodes(f[1]))
+                        out.append(("a *TIE's master nodes", master | set(self._surface_member_nodes(f[0])),
+                                    master))
+            elif b.keyword == "EQUATION":
+                for eq in self._equation_terms(b):
+                    terms = nodes(tok for tok, _d, _c in eq)
+                    out.append(("*EQUATION terms", terms, terms))
+            elif b.keyword == "MPC":
+                for r in merged_data_records(b):
+                    terms = nodes(r[1:])
+                    out.append(("*MPC nodes", terms, terms))
+        return out
+
+    def _warn_held_tie_slaves(self, blocks: List[Block]) -> None:
+        """Warn of slave nodes of a *TIE that a *BOUNDARY holds in a displacement DOF: ccx
+        generates no tie equation at a DOF with an SPC ('*WARNING in gentiedmpc: DOF ... is not
+        active; no tied constraint is generated'; gentiedmpc.f), so the slave side is held and
+        the master side free there.  Abaqus (2017 "Overconstraint checks", tie constraints and
+        boundary conditions) moves the boundary condition of a tie-dependent node onto its
+        independent node where there is one, and where there are several stops unless they all
+        have the same boundary conditions ("nodes on the slave surface should not be used to
+        apply boundary conditions", "Mesh tie constraints").  Probed on 2.23 and 2.24: an S4 skin
+        tied as slave to a C3D8 and held at its nodes, and a C3D8 tied as slave to another and
+        held on its tied face (both on coincident nodes: Abaqus holds the master), left the
+        loaded block unsupported (|u| 3e14).  Moving the BC to the master nodes is left to the
+        user: reduced physics (ccx's model is neither Abaqus' solution nor its stop)."""
+        held = {n for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
+                for r in merged_data_records(b) if r and r[0].strip()
+                # (a named type, ENCASTRE to XASYMM, holds a translation too)
+                for g in [[x.strip() for x in r]]
+                if (bc_dof_range(g) or (1, 1))[0] <= 3 and len(g) > 1
+                for n in self._resolve_nodes(r[0].strip())}
+        if not held:
+            return
+        for b in blocks:
+            if b.keyword != "TIE" or b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"):
+                continue
+            for r in merged_data_records(b):
+                f = [x.strip() for x in r]
+                if not f or not f[0] or (id(b), record_key(r)) in self._tie_to_rigid:
+                    continue
+                hit = sorted(set(self._surface_member_nodes(f[0])) & held)
+                if hit:
+                    self.report.warn(f"*TIE {b.param('NAME') or ''}: a *BOUNDARY holds {len(hit)} node(s) "
+                                     f"of its slave surface {f[0]} (node {hit[0]}{', ...' if len(hit) > 1 else ''}) "
+                                     f"in a displacement: ccx ties no slave DOF that a boundary "
+                                     f"condition holds, so there the slave side is held and the "
+                                     f"master side is not tied. Abaqus moves the boundary condition "
+                                     f"onto the master node where the slave node follows one, and "
+                                     f"stops where it follows several whose boundary conditions "
+                                     f"differ (its documentation: slave nodes should not carry "
+                                     f"boundary conditions). Hold the master surface's nodes instead "
+                                     f"(or swap the roles).", once=True, at=b)
+                    self._reduces(f"*TIE {b.param('NAME') or f[0]}: slave nodes held by a *BOUNDARY")
 
     def _note_tied_reactions(self, blocks: List[Block]) -> None:
         """Note where the deck asks for RF and a node a *BOUNDARY holds takes forces through the
@@ -54778,6 +54858,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_offset_solid_knots(blocks)   # likewise
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
         self._plan_tie_masters(blocks)
+        self._warn_held_tie_slaves(blocks)
         self._plan_op_new_rotations(blocks)     # after the planar BCs, which OP=NEW removes too
         self._plan_transformed_rotations(blocks)    # after every other planner adding knot beams
         self._plan_transformed_corners(blocks)      # after it: its 'keep' nodes
