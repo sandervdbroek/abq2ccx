@@ -228,24 +228,27 @@ def census(args, parser):
         base = {"name": entry["name"], "converter": converter, "timeout": args.timeout,
                 "kind": "solve" if entry["expect_solve"] else
                 "parse" if entry.get("parse_only") else "other"}
-        text = want = error = None
-        try:
-            with converting:                # (one at a time: the GIL would serialize them)
-                text = T.convert(entry["name"])[0]
-            want = [T.expected_solve(text)] if entry["expect_solve"] else \
-                ["accepted", "solved"] if entry.get("parse_only") else None
-        except Exception as exc:  # noqa: BLE001
-            error = f"{type(exc).__name__}: {exc}"[:300]
+        texts, wants, errors = {}, {}, {}     # per target: each binary gets the deck for its
+        for target in sorted({A.ccx_target_for(b.version) for b in runs}):     # version (--run's)
+            try:
+                with converting:            # (one at a time: the GIL would serialize them)
+                    texts[target] = T.convert(entry["name"], ccx_version=target)[0]
+                wants[target] = [T.expected_solve(texts[target])] if entry["expect_solve"] else \
+                    ["accepted", "solved"] if entry.get("parse_only") else None
+            except Exception as exc:  # noqa: BLE001
+                errors[target] = f"{type(exc).__name__}: {exc}"[:300]
         out = []
         for b in runs:
-            if error is None:
-                rec = run_binary(entry, b, text, want, args.timeout)
+            target = A.ccx_target_for(b.version)
+            want = wants.get(target)
+            if target not in errors:
+                rec = run_binary(entry, b, texts[target], want, args.timeout)
             else:
-                rec = {"status": "convert-error", "errors": [error], "nwarn": 0, "sec": 0.0,
-                       "ok": False}
+                rec = {"status": "convert-error", "errors": [errors[target]], "nwarn": 0,
+                       "sec": 0.0, "ok": False}
             if stop.is_set():
                 raise Interrupted
-            rec = {**base, "ccx": b.version, "ccx_id": b.ident,
+            rec = {**base, "ccx": b.version, "target": target, "ccx_id": b.ident,
                    "want": want[0] if want else None, **rec}
             with writing:
                 append(files[b.name], rec)

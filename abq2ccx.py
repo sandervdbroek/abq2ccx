@@ -851,12 +851,15 @@ MAX_ENTRIES_PER_LINE = 16  # CalculiX hard limit for entries on a data line
 # the ccx versions the converter targets (--ccx-version; validated on both), oldest first, and
 # the one it converts for unless told otherwise (Options.ccx_version; --run: the binary's)
 CCX_VERSIONS = ("2.23", "2.24")
-CCX_TARGET_DEFAULT = "2.23"
+CCX_TARGET_DEFAULT = "2.24"     # (since 29 Nov 2026; conda-forge's calculix is 2.24)
 
 # ---------------------------------------------------------------------------
 # Conversion report
 # ---------------------------------------------------------------------------
 
+
+# The comment the converter writes before a card that relies on ccx 2.24 (Report.needs_224)
+NEEDS_224_MARK = "** abq2ccx: needs ccx 2.24"
 
 # The second line of every deck abq2ccx writes (Report.header_comment_lines).
 CONVERTED_MARK = "** Converted from Abaqus to CalculiX by abq2ccx"
@@ -885,6 +888,8 @@ class Report:
         # kept here so deck reading, mesh generation and assembly flattening record it too)
         self.reduced: List[str] = []
         self.reduced_223: List[str] = []    # those ccx 2.24 would not have (Converter._reduces_223)
+        # the cards that rely on ccx 2.24 (Converter._needs_224_cards): "*BOUNDARY, FIXED (2)"
+        self.needs_224: List[str] = []
         # the instances of a flattened assembly (flatten_assembly): name, part, ccx label
         # ranges, offsets and renamed sets and surfaces
         self.instances: List[dict] = []
@@ -15161,14 +15166,21 @@ class _Mesh:
                                  f"reads no TABULAR table).", once=True)
                 params["PRESSURE-OVERCLOSURE"] = "LINEAR"
                 return [emit_keyword("SURFACE BEHAVIOR", params), short_real(k, 12)]
+            # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
+            # upstream's 2.24 sources do not: probed, a contact force there only)
+            builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
+                      "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
             self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
-                             f"on a SURFACE TO SURFACE pair: ccx 2.23's face-to-face contact reads "
-                             f"no TABULAR table (probed: no contact force), so that pair transmits "
-                             f"no pressure. A NODE TO SURFACE pair reads it"
+                             f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
+                             f"contact force), so that pair transmits no pressure"
+                             + ("" if not self.ccx_at_least("2.24") else
+                                "; conda-forge's 2.24 build is fixed and reads it") +
+                             f". A NODE TO SURFACE pair reads it"
                              f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
                              once=True)
-            self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
-                          "(no contact pressure in ccx 2.23)")
+            if not self.ccx_at_least("2.24"):
+                self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
+                              "(no contact pressure in ccx 2.23)")
         # pressure at a clearance (soft contact from a negative overclosure on): up to the
         # point before the first positive pressure; ccx's node-to-surface springs reach less far
         first = next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)
@@ -38752,9 +38764,10 @@ class _Loads:
                              "stress/plane-strain/axisymmetric elements were dropped: those nodes "
                              "have no rotations in Abaqus (their active DOFs are 1 and 2; Abaqus 2017 "
                              "two-dimensional solid element library), so such a BC constrains "
-                             "nothing there, while ccx treats it as a rotational constraint, on "
-                             "which ccx 2.23 builds without a fix (CalculiX PR #200) crash or stop "
-                             "in usermpc. Exact.", once=True)
+                             "nothing there, while ccx treats it as a rotational constraint: ccx "
+                             "2.23 crashes on it or stops in usermpc, varying from run to run; ccx "
+                             "2.24 warns and goes on (upstream's build: 'no MPC is generated'; "
+                             "conda-forge's: 'the SPC is ignored'). Exact.", once=True)
         if self._n_inactive_rot_truss:
             self.report.warn("Rotational DOFs (4-6) prescribed on nodes that only belong to truss "
                              "elements (or trusses and plane elements) were dropped: those nodes have "
@@ -46251,20 +46264,22 @@ class _Loads:
             alpha = -0.05
         return 1.96 / math.sqrt(1.0 - alpha * (1.0 + alpha * (2.0 + alpha)))
 
-    def _explicit_stable_increment(self, blocks: List[Block], proc: Optional[Block]) -> Optional[float]:
-        """The increment ccx picks for an explicit step (calcstabletimeincvol.f; COURANT_FACTORS):
-        0.8 / 1.3 * critom * min(h f / c) / 2 over the elements it can size; None when it
-        can size none (no material with a density and elastic constants: ccx then runs the
-        step in a single increment)."""
-        if self._courant is None:
-            self._courant = self._courant_min(blocks) or False
-        if not self._courant:
+    def _explicit_stable_increment(self, blocks: List[Block], proc: Optional[Block],
+                                   version: Optional[str] = None) -> Optional[float]:
+        """The increment ccx ``version`` (None: the target) picks for an explicit step
+        (calcstabletimeincvol.f; COURANT_FACTORS): 0.8 / 1.3 * critom * min(h f / c) / 2 over
+        the elements it can size; None when it can size none (no material with a density and
+        elastic constants: ccx then runs the step in a single increment)."""
+        v = version or self.ccx_target
+        if v not in self._courant:
+            self._courant[v] = self._courant_min(blocks, v) or False
+        if not self._courant[v]:
             return None
-        return self._critom(proc) * (0.8 / 1.3) / 2.0 * self._courant[0]
+        return self._critom(proc) * (0.8 / 1.3) / 2.0 * self._courant[v][0]
 
-    def _courant_min(self, blocks: List[Block]) -> Optional[Tuple[float, int]]:
+    def _courant_min(self, blocks: List[Block], version: str) -> Optional[Tuple[float, int]]:
         """(smallest h f / c, its element) over the elements under a section whose material
-        has a wave speed (_all_wave_speeds); courant_length gives h f."""
+        has a wave speed (_all_wave_speeds); courant_length gives h f (for ccx ``version``)."""
         speeds = self._all_wave_speeds(blocks)
         if not speeds:
             return None
@@ -46315,7 +46330,7 @@ class _Loads:
                 types[typ] = ccx_type(typ)
             if any(n not in self.geom.nodes for n in conn):
                 continue
-            hf = courant_length(types[typ], [self.geom.nodes[n] for n in conn], sec, self.ccx_target)
+            hf = courant_length(types[typ], [self.geom.nodes[n] for n in conn], sec, version)
             if hf and c > 0.0 and (best is None or hf / c < best[0]):    # (c 0: density inf)
                 best = (hf / c, e)
         return best
@@ -46939,7 +46954,13 @@ class _Output:
                 if self.emit.out_ctl_step != self.emit.no:
                     self.emit.out_ctl_step = self.emit.no
                     ctl = self._out_ctl.get(self.emit.no)
-                    if ctl and ctl != self.emit.out_ctl_now:
+                    old = self._out_freq_223.get(self.emit.no)
+                    if ctl and (ctl != self.emit.out_ctl_now or old):
+                        if old:
+                            out.append(f"{NEEDS_224_MARK}: FREQUENCY={ctl[1]} from ccx 2.24's stable "
+                                       f"increment; ccx 2.23's is smaller here, so it writes this "
+                                       f"output more often than the deck asks (FREQUENCY={old} for "
+                                       f"2.23)")
                         if kw == "SECTION PRINT" and ctl[0] == "FREQUENCY":
                             # (ccx's *SECTION PRINT reads FREQUENCYF, the fluid output's, only;
                             # its own *OUTPUT sets the frequency the print cards share)
@@ -47147,6 +47168,9 @@ class _Output:
             else [False] * len(steps)
         for (k, timing, reqs), lin in zip(steps, linear):
             self._out_ctl[k] = self._step_output_control(k, timing, reqs, lin)
+            ctl = self._out_ctl[k]
+            if ctl and ctl[0] == "FREQUENCY" and ctl[1] in timing.get("freq_223", {}):
+                self._out_freq_223[k] = timing["freq_223"][ctl[1]]
             pairs: Dict[tuple, set] = {}        # (slave, master) -> whole-surface labels printed
             for r in reqs:
                 if k == 1 and r["live"] and "SECTION FORCES" in r["params"]:
@@ -47187,6 +47211,8 @@ class _Output:
             timing = self._step_timing(step)
             if timing["kind"] == "explicit":
                 timing["dtstable"] = self._explicit_stable_increment(blocks, proc)
+                if self.ccx_at_least("2.24"):           # (2.23's increment, for _group_control)
+                    timing["dtstable_223"] = self._explicit_stable_increment(blocks, proc, "2.23")
                 timing["dtmax"] = self._circ_capped_max(proc, timing["dtmax"])
             pert = timing["pert"] = step.perturbation
             # ccx computes element energies in every implicit dynamic and transient (un)coupled
@@ -48382,6 +48408,11 @@ class _Output:
         if sizes:
             inc, what = min(sizes)
             n = max(1, int(spacing / inc + 1e-9))
+            old = min((v for v in (timing["dtmax"], timing.get("dtstable_223")) if v), default=None)
+            if what.startswith("ccx's") and old and max(1, int(spacing / old + 1e-9)) != n:
+                # (ccx 2.24's stable increment: 2.23's is smaller for C3D8R- / C3D8I-based
+                # elements, so this FREQUENCY gives 2.23 more frames: _emit_output_cards marks it)
+                timing.setdefault("freq_223", {})[str(n)] = max(1, int(spacing / old + 1e-9))
             how = ("" if what.startswith("the") else " as abq2ccx estimates it with ccx's "
                    "Courant formula (calcstabletimeincvol.f)")
             msgs.append(f"Explicit output every {fmt_num(spacing)} of step time -> FREQUENCY={n} "
@@ -49407,7 +49438,15 @@ class _PostPasses:
                 res += [ln for f in rows for ln in reflow(f, MAX_ENTRIES_PER_LINE)]
                 res += out[end:nxt]
                 continue
-            res += [] if not new else [out[h]]
+            if new:
+                # (ccx 2.23 reads the first point's first line: right only for one point whose
+                # state variables after the 6th are 0)
+                try:
+                    lossy = len(rows) > 1 or any(pf(x) != 0.0 for f in rows for x in f[8:] if x)
+                except ValueError:
+                    lossy = True
+                res += ([f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state "
+                         f"variables of its first point)"] if lossy else []) + [out[h]]
             lost = False
             for f in rows:
                 v = (f[2:] + ["0."] * count)[:count]
@@ -50525,6 +50564,60 @@ class _PostPasses:
                              f"-10 / -11; one of about 300 runs that finished printed other results). No "
                              f"ccx form avoids it: rerun a run that crashes, and compare two that finish.",
                              once=True)
+
+    def _warn_dynamic_knot_amplitude(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn of a *DYNAMIC step after another step whose *BOUNDARY holds a knot or a beam node
+        (any DOF) or a rotation of a shell node, in a deck with an amplitude (an *AMPLITUDE, or a
+        *STEP's AMPLITUDE=, which the converter writes for Abaqus' ramp).  ccx (2.23, and 2.24:
+        knotmpc.f is unchanged) adds SPCs for the knot without setting their amplitude numbers,
+        which from step 2 on are memory RENEW leaves uninitialised, and tempload.f reads
+        amname at them: a crash at the step's start (bus error / segmentation fault) wherever
+        the memory holds a positive number.  Probed: at random on macOS (2.23 and both 2.24
+        builds, 10-40 % of runs); conda-forge's 2.24 builds on Linux and Windows every time in CI
+        (validate_with_ccx.py transform_knot_dynamic, its twin too).  No input form avoids it
+        (the knot and the ramp are the deck's): warned, not flagged (a run that finishes is
+        right)."""
+        if not self._mechanical or not self._rot_nodes or len(deck.steps) < 2 or not any(
+                c.keyword == "AMPLITUDE" or (c.keyword == "STEP" and c.has("AMPLITUDE")) for c in deck.cards):
+            return
+        sets = self._mesh_sets.read(deck)
+        known: List[Optional[Tuple[Dict[int, tuple], Dict[int, List[int]]]]] = [None]
+
+        def knot(n: int) -> bool:
+            """A knot in ccx, or a beam node (expanded through one in that step: probed)."""
+            if n in self._knots:
+                return True
+            if known[0] is None:
+                known[0] = (self._knot_sections(blocks), self._elements_at(self._rot_nodes))
+            if any(ccx_type(self.geom.elements[e][0]).startswith("B") for e in known[0][1].get(n, [])):
+                return True
+            return self._ccx_knot(n, *known[0]) is not False
+        for k in range(2, len(deck.steps) + 1):
+            cards = [c for c in deck.cards if c.step == k]
+            if not any(c.keyword == "DYNAMIC" for c in cards):
+                continue
+            for c in cards:
+                if c.keyword != "BOUNDARY":
+                    continue
+                for rec in c.records():
+                    if not rec or not rec[0]:
+                        continue
+                    try:
+                        first = pint(rec[1]) if len(rec) > 1 and rec[1] else 1
+                        last = pint(rec[2]) if len(rec) > 2 and rec[2] else first
+                    except ValueError:
+                        continue
+                    for n in sets.members("NSET", rec[0]) or []:
+                        if n in self._rot_nodes and (last >= 4 or knot(n)):
+                            self.report.warn(
+                                f"Step {k} (*DYNAMIC, after another step) prescribes a DOF of node "
+                                f"{n} (a knot, a beam node or a shell rotation) in a deck with an amplitude: "
+                                f"ccx (2.23 and 2.24) then reads amplitude numbers it never set at "
+                                f"the step's start and can crash there (bus error or segmentation "
+                                f"fault: probed at random, in one to two of five runs on macOS, and "
+                                f"in every run of conda-forge's 2.24 on Linux and Windows). A run "
+                                f"that finishes is right; rerun one that crashes.", once=True)
+                            return
 
     # ccx 2.23's flag for a nonlinear calculation, iperturb(1), as it reads a deck
     # (_warn_strain_free_adds): a nonlinear material option sets 3
@@ -51690,7 +51783,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._out_notes: Dict[int, List[str]] = {}  # id(*OUTPUT card) -> notes it triggers
         self._out_ctl: Dict[int, Tuple[str, str]] = {}  # step -> output control (FREQUENCY= ...)
         self._out_contact = {"abaqus": False, "pairs": 0, "nts": False, "flat": False, "axi": False}
-        self._courant: Optional[Tuple[float, int]] = None   # (min h f / c, element), _courant_min
+        # ccx version -> (min h f / c, element) or False, _courant_min
+        self._courant: Dict[str, Union[Tuple[float, int], bool]] = {}
+        # step -> the explicit output FREQUENCY ccx 2.23 would need where the one written comes
+        # from ccx 2.24's stable increment (_group_control): that card is marked NEEDS_224_MARK
+        self._out_freq_223: Dict[int, int] = {}
         self._si_missing_behavior: set = set()        # (_plan_surface_behavior)
         self._si_cards: Dict[str, List[Block]] = {}     # interaction -> its *SURFACE BEHAVIOR /
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
@@ -52695,6 +52792,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_modal_knot_mpcs(blocks, deck)
+        self._warn_dynamic_knot_amplitude(blocks, deck)
         self._warn_strain_free_adds(deck)       # (reads the cards as written)
         self._warn_truss_heat_mass(deck)
         deck = self._initial_gradients_back(deck)   # after the audit: the initial state is no load
@@ -52712,6 +52810,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._friction_slopes(out)            # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
+        self._needs_224_cards(out)                  # (every card as written)
         # (an unknown keyword's own warning says it, so alone it gets no summary besides)
         if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
@@ -52720,9 +52819,39 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         if self.report.reduced_223:
             k, n = len(self.report.reduced_223), len(self.reduced_physics)
             self.report.note(f"{k} of these {n} reduced-physics item(s) are ccx 2.23 defects that ccx "
-                             f"2.24 does not have: converted with --ccx-version 2.24, for ccx 2.24, "
-                             f"the deck {'keeps none' if k == n else f'keeps {n - k}'}.")
+                             f"2.24 does not have: converted for ccx 2.24 (the default target) and "
+                             f"run on it, the deck {'keeps none' if k == n else f'keeps {n - k}'}.")
         return out
+
+    def _needs_224_cards(self, out: List[str]) -> None:
+        """Report.needs_224: the cards of the converted deck that follow a "** abq2ccx: needs ccx
+        2.24" line (a form ccx 2.23 reads otherwise or runs to other results, without an
+        error), by keyword and the parameter that makes them so (TYPE=, FIXED, FREQUENCY), with
+        their number; and, when there are any, one note that says so (a deck written for 2.24
+        and run on 2.23 is the common mistake since 2.24 became the default target; --run's
+        warning names them too).  The cards: *INITIAL CONDITIONS, TYPE=SOLUTION in one card
+        (_solution_layout), an explicit step's output FREQUENCY from 2.24's stable increment
+        (_group_control), *BOUNDARY, FIXED on a *TRANSFORM translation (NEEDS_224_FIXED) and a
+        *DAMAGE INITIATION that 2.23 gives another material (handle_damage_initiation)."""
+        found: "OrderedDict[str, int]" = OrderedDict()
+        for i, ln in enumerate(out):
+            if not ln.startswith(NEEDS_224_MARK):
+                continue
+            card = next((x for x in out[i + 1:] if x[:1] == "*" and x[1:2] != "*"), None)
+            if card is None:
+                continue
+            kw, params = parse_keyword_line(card.strip())
+            name = "*" + kw + "".join(f", {k}" if not v or k != "TYPE" else f", {k}={v.upper()}"
+                                      for k, v in params.items() if k in ("TYPE", "FIXED", "FREQUENCY"))
+            found[name] = found.get(name, 0) + 1
+        self.report.needs_224 = [f"{k} ({n})" if n > 1 else k for k, n in found.items()]
+        if found:
+            n = sum(found.values())
+            self.report.note(f"Written for ccx {self.ccx_target}: {n} card(s) rely on ccx 2.24 "
+                             f"({', '.join(self.report.needs_224)}), each after an "
+                             f"'{NEEDS_224_MARK[3:]}' line that says how ccx 2.23 differs: on ccx "
+                             f"2.23 they give other results, without an error. For ccx 2.23, "
+                             f"convert with --ccx-version 2.23.", at="")
 
     def _one_case_names(self, blocks: List[Block]) -> List[Block]:
         """The deck with the letters outside ASCII in its cards' names and data in capitals
@@ -56850,19 +56979,24 @@ def _exit_code_text(code: int) -> str:
     return f"exit code 0x{code & 0xFFFFFFFF:08X} ({what})" if what else f"exit code {code}"
 
 
-def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = None) -> None:
+def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = None,
+                      needs: Sequence[str] = ()) -> None:
     """Say once per executable that ``exe`` is not a ccx version the converter targets, or
-    that its version is unknown; ``target``: the version the deck was converted for."""
+    that its version is unknown or older than ``target``, the version the deck was converted
+    for (``needs``: its cards that need ccx 2.24, Report.needs_224)."""
     if exe in _ccx_warned:
         return
+    cards = (f"its card(s) that need ccx 2.24 ({', '.join(needs)}; the '{NEEDS_224_MARK[3:]}' "
+             f"lines)" if needs else "")
     if version in CCX_VERSIONS:
         if target and _version_key(version) < _version_key(target):
             _ccx_warned.add(exe)
+            what = (f"ccx {version} gives other results with {cards}, without an error" if cards else
+                    f"no card in it needs ccx {target}, but it leaves out the warnings and "
+                    f"reduced-physics flags of ccx {version}'s own defects")
             sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, but the deck was converted "
-                             f"for ccx {target} (--ccx-version): where ccx {target} reads a card "
-                             f"right that {version} does not (the deck's '** abq2ccx: needs ccx "
-                             f"{target}' lines), ccx {version} gives other results without an error. "
-                             f"Convert for {version}, or run a ccx {target}.\n")
+                             f"for ccx {target} (--ccx-version): {what}. Convert with --ccx-version "
+                             f"{version}, or run a ccx {target}.\n")
         return
     _ccx_warned.add(exe)
     known = f"abq2ccx targets ccx {CCX_VERSIONS[0]}-{CCX_VERSIONS[-1]}"
@@ -56870,8 +57004,10 @@ def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = 
     if version == CCX_DEVELOPMENT or not version:
         what = (f"{exe} says it is 'Version {CCX_DEVELOPMENT}' (a build of CalculiX's git sources)"
                 if version else f"could not tell which ccx version {exe} is")
+        old = (f"; if it is a ccx 2.23, convert with --ccx-version 2.23: ccx 2.23 gives other "
+               f"results with {cards}" if cards and target and _version_key(target) >= (2, 24) else "")
         sys.stderr.write(f"abq2ccx: warning: {what}, so abq2ccx cannot tell which ccx it is{used} "
-                         f"(--ccx-version names it: {', '.join(CCX_VERSIONS)}).\n")
+                         f"(--ccx-version names it: {', '.join(CCX_VERSIONS)}){old}.\n")
     elif _version_key(version) > _version_key(CCX_VERSIONS[-1]):
         sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, newer than the versions {known} "
                          f"is validated on{used}; ccx may stop on or solve some converted cards "
@@ -56900,8 +57036,10 @@ def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
 def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = True,
             instances: Sequence[dict] = (), model: Optional[Tuple[int, int]] = None,
             expanded: Optional[Dict[int, int]] = None, timeout: Optional[float] = None,
-            holds: Optional[Dict[int, tuple]] = None, target: Optional[str] = None) -> dict:
-    """Run CalculiX on a converted deck (converted for ccx ``target``).  Returns ``{"code", "ccx", "ccx_version", "status",
+            holds: Optional[Dict[int, tuple]] = None, target: Optional[str] = None,
+            needs: Sequence[str] = ()) -> dict:
+    """Run CalculiX on a converted deck (converted for ccx ``target``; ``needs``: its cards that
+    need ccx 2.24, Report.needs_224).  Returns ``{"code", "ccx", "ccx_version", "status",
     "log", "results"}``: ``code`` 0 if the analysis solves with finite results (or ccx accepts
     a mesh-only deck that has nothing to solve, or writes a matrix generation step's
     matrices), else 1; ``status`` as CcxRun.status (None
@@ -56957,8 +57095,9 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
                          + (f" (also on PATH: {', '.join(others)}; --ccx picks one)" if others else "")
                          + "\n")
     if version:
-        _warn_ccx_version(exe, version, target)
-        if target and version in CCX_VERSIONS and version != target:
+        _warn_ccx_version(exe, version, target, needs)
+        if target and version in CCX_VERSIONS and _version_key(version) > _version_key(target):
+            # (an older one: _warn_ccx_version said so)
             sys.stderr.write(f"abq2ccx: warning: the deck was converted for ccx {target} (--ccx-version), "
                              f"but {exe} is ccx {version}.\n")
     try:                                        # (it echoes UTF-8 deck lines)
@@ -56976,7 +57115,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     if not version:                             # the banner of the run: "CalculiX Version 2.23"
         m = re.search(r"CalculiX " + _CCX_VERSION_RE.pattern, r.stdout)
         run["ccx_version"] = version = m.group(1) if m else None
-        _warn_ccx_version(exe, version, target)
+        _warn_ccx_version(exe, version, target, needs)
     job = os.path.join(cwd, stem)
     status = run["status"] = r.status(job)
     free = free_rotations(job + ".12d", holds) if holds and "Job finished" in r.stdout and \
@@ -57411,6 +57550,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
         "reduced_physics_ccx_223": [] if error else list(report.reduced_223),
+        "needs_ccx_224": [] if error else list(report.needs_224),
         "unknown_keywords": list(report.unknown_keywords),
         "instances": report.instances, "ccx_target": report.ccx_target,
     }
@@ -57572,8 +57712,9 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
             try:
                 with open(log_path, "w", encoding="utf-8", errors="backslashreplace",
                           newline="\n") as fh:
-                    fh.write(f"abq2ccx {__version__}: {path} -> {out_path} ({len(conv.geom.nodes)} "
-                             f"nodes, {len(conv.geom.elements)} elements, {report.summary()})\n\n")
+                    fh.write(f"abq2ccx {__version__}: {path} -> {out_path} for ccx {conv.ccx_target} "
+                             f"({len(conv.geom.nodes)} nodes, {len(conv.geom.elements)} elements, "
+                             f"{report.summary()})\n\n")
                     fh.write(report.text())
                 logged = True
             except OSError as exc:
@@ -57586,7 +57727,10 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
                   f"converted deck)"] if logged else
                  ["  Full report: at the top of the converted deck"])
         width = report_width()
-        head = [f"abq2ccx {__version__}: {verb} {path}",
+        head = [f"abq2ccx {__version__}: {verb} {path} for ccx {conv.ccx_target}"
+                + ("" if getattr(args, "ccx_version", None) else
+                   f" (the default; --ccx-version {CCX_VERSIONS[0]} for ccx {CCX_VERSIONS[0]})"
+                   if conv.ccx_target == CCX_TARGET_DEFAULT != CCX_VERSIONS[0] else ""),
                 f"  {len(conv.geom.nodes):,} nodes, {len(conv.geom.elements):,} elements | "
                 f"{report.summary()}"] + where
         sys.stderr.write("\n".join(x for line in head for x in wrap_for_terminal(
@@ -57603,7 +57747,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         sys.stderr.write(f"abq2ccx: ccx not run on {out_path}: --strict findings (exit 3).\n")
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds, target=conv.ccx_target) \
+                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224) \
         if args.run and wrote and not strict and not empty else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
     code = 1 if empty else 3 if strict else 5 if run and run["code"] else 0
