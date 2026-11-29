@@ -22034,9 +22034,12 @@ def check_friction_stick_slope(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
-# FRICTION_BLOCKS held by friction under a side load, with two beams tied by an *MPC TIE far
-# away: their nodes become knots, so the converter's knot material is the deck's first (task 195)
-FRICTION_KNOT_FIRST = FRICTION_BLOCKS.replace("*Material, name=STEEL", """*Node
+# FRICTION_BLOCKS with HARD contact (the Abaqus default) held by friction under a side load,
+# then slid, with two beams tied by an *MPC TIE far away: their nodes become knots, so the
+# converter's knot material is the deck's first (task 195).  FRICTION_KNOT_TWIN: the same model
+# without the TIE (no knots) and the beams' material after the steel: ccx's own defaults from
+# the steel, unrepaired
+_BEAMS = """*Node
 101, 5., 5., 5.
 102, 6., 5., 5.
 103, 6., 5., 5.
@@ -22047,34 +22050,61 @@ FRICTION_KNOT_FIRST = FRICTION_BLOCKS.replace("*Material, name=STEEL", """*Node
 *Beam Section, elset=BEAMS, material=BM, section=RECT
 1., 1.
 0., 0., 1.
-*Material, name=BM
-*Elastic
-500000., 0.3
-*MPC
-TIE, 103, 102
-*Material, name=STEEL""").replace("NTOP, 2, 2\n", "NTOP, 2, 2\n101, 1, 6\n104, 1, 6\n").replace(
-    "*Boundary\nNTOP, 1, 1, 0.001\n", "*Cload\n15, 1, 0.375\n16, 1, 0.375\n17, 1, 0.375\n18, 1, 0.375\n").replace(
-    "*Node Print, nset=NTOP, totals=ONLY\nRF", "*Node Print, nset=NTOP\nU")
+"""
+_BM = "*Material, name=BM\n*Elastic\n500000., 0.3\n"
+_KNOT_BASE = FRICTION_BLOCKS.replace("*Surface Behavior, pressure-overclosure=LINEAR\n1.E6\n", "").replace(
+    "NTOP, 2, 2\n", "NTOP, 2, 2\n101, 1, 6\n104, 1, 6\n").replace(
+    "*Step, inc=100\n*Static\n0.5, 1.\n*Boundary\nNTOP, 1, 1, 0.001\n*Dload\n2, P2, 10.\n"
+    "*Node Print, nset=NTOP, totals=ONLY\nRF\n*End Step\n",
+    "*Step, inc=100\n*Static\n0.5, 1.\n*Dload\n2, P2, 10.\n*Cload\n15, 1, 0.375\n16, 1, 0.375\n"
+    "17, 1, 0.375\n18, 1, 0.375\n*Node Print, nset=NALL4\nU\n*End Step\n"
+    "*Step, inc=100\n*Static\n0.5, 1.\n*Cload, op=NEW\n*Boundary\nNTOP, 1, 1, 0.001\n"
+    "*Node Print, nset=NTOP, totals=ONLY\nRF\n*End Step\n").replace(
+    "*Nset, nset=NTOP\n", "*Nset, nset=NALL4\n5, 6, 7, 8, 11, 12, 13, 14\n*Nset, nset=NTOP\n")
+FRICTION_KNOT_FIRST = _KNOT_BASE.replace("*Material, name=STEEL", _BEAMS + _BM + "*MPC\nTIE, 103, 102\n"
+                                         "*Material, name=STEEL")
+FRICTION_KNOT_TWIN = _KNOT_BASE.replace("*Material, name=STEEL", _BEAMS + "*Material, name=STEEL").replace(
+    "*Solid Section, elset=EBOT", _BM + "*Solid Section, elset=EBOT")
 
 
-@check("friction_slope_knot_first", "a block held by friction under half its limit side load, the "
-       "converter's soft knot material first in the deck: holds (ccx 2.23's default slope from that "
-       "material lets it slide)")
+def _knot_first_results(dat):
+    """(the side-load step's U of the base top (5-8) and block bottom (11-14) nodes, the slide
+    step's RF totals) of a FRICTION_KNOT_* run."""
+    u = dat_node_blocks(dat)
+    rf = dat_totals(dat)
+    return (u[-1], rf[-1]) if u and rf else None
+
+
+@check("friction_slope_knot_first", "a block on HARD contact held by friction under half its limit "
+       "side load, then slid, the converter's soft knot material first in the deck: the normal "
+       "approach p / K and mu N of the twin with the steel first (ccx's defaults from that "
+       "material let it sink in and slide)")
 def check_friction_slope_knot_first(ccx, env, tmp, shared):
-    # ccx 2.23's default stick slope is half the first material's first constant; here that is
-    # the knot beams' ABQ2CCX_KNOT (1e-6 of the deck's largest modulus, 0.5: slope 0.25, so
-    # the side load of 1.5 = 0.5 mu N would need a slip of 6 for the friction to carry it:
-    # the block slides off).  The repaired slope is half the softest body's in contact
-    # (105000): the block holds, its bottom moving by the stick slip 1.5 / 105000 and its own
-    # shear, about 3e-5, far below Abaqus' default elastic slip (0.005 of the face, 0.005).
-    got = shared["review_run"](FRICTION_KNOT_FIRST, "friction_slope_knot_first", dat_node_blocks)
-    if not got:
+    # ccx takes the default stick slope (half) and HARD's stiffness K (50 times) from the first
+    # constant of its first material, here the knot beams' ABQ2CCX_KNOT (1e-6 of the deck's
+    # largest modulus, 0.5: slope 0.25, K 25, so the block would sink in by p / K = 0.4 and
+    # need a slip of 6 for the friction to carry the side load).  Repaired: both from the
+    # softest body in contact, the steel (slope 105000, K 1.05e7): as the twin with the steel
+    # first gives.  The approach of the block's bottom to the base's top of the order of
+    # p / K = 9.5e-7 (1.25 p / K on these node-to-surface springs, probed: 1.193e-6), its side
+    # movement the stick slip 1.5 / 105000 and its shear (about 2e-5), and sliding the
+    # friction force mu N = 3, all as the twin's.
+    got = shared["review_run"](FRICTION_KNOT_FIRST, "friction_slope_knot_first", _knot_first_results)
+    twin = shared["review_run"](FRICTION_KNOT_TWIN, "friction_slope_knot_twin", _knot_first_results)
+    if not got or not twin:
         return 1
-    ux = [got[-1].get(n, [math.inf])[0] for n in (11, 12, 13, 14)]
-    ok = all(0.0 < u < 1e-4 for u in ux)
-    print(f"{'PASS' if ok else 'FAIL'}  friction_slope_knot_first (*FRICTION mu 0.3, the knot material "
-          f"first, side load 0.5 mu N): the block's bottom moves {max(ux):.3g} in x (held: the stick slip "
-          f"1.5 / 105000 and its shear, about 3e-5; with ccx 2.23's slope 0.25 it would slide 6)")
+
+    def measures(res):
+        u, rf = res
+        approach = sum(u[n][2] - u[n - 6][2] for n in (11, 12, 13, 14)) / 4.0
+        return approach, max(u[n][0] for n in (11, 12, 13, 14)), rf[0]
+    (ap, ux, fx), (ap0, ux0, fx0) = measures(got), measures(twin)
+    ok = 0.5 < ap / (-10.0 / 1.05e7) < 2.0 and 0.0 < ux < 1e-4 and abs(fx / 3.0 - 1) < 1e-3 and \
+        all(abs(a - b) <= 1e-9 * max(abs(b), 1e-30) for a, b in ((ap, ap0), (ux, ux0), (fx, fx0)))
+    print(f"{'PASS' if ok else 'FAIL'}  friction_slope_knot_first (HARD contact, *FRICTION mu 0.3, the knot "
+          f"material first): normal approach {ap:.4g} (p / K -9.524e-07, as the twin {ap0:.4g}), side movement "
+          f"{ux:.3g} under 0.5 mu N (twin {ux0:.3g}), sliding {fx:.5f} (mu N 3; twin {fx0:.5f}); with ccx's "
+          f"defaults from the knot material: approach -0.4, a slip of 6")
     return 0 if ok else 1
 
 
