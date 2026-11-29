@@ -241,10 +241,22 @@ the row or the [version notes](#version-notes) say otherwise.
   times on `C3D8I`-based ones, so it writes that much more output: a bar probed with 20 frames
   asked, 32 and 158). Two more exist in the converter: `*BOUNDARY, FIXED` on a `*TRANSFORM`
   node's translation in an explicit step (2.23 holds the global component) and a `*DAMAGE
-  INITIATION` on another material than the deck's last (2.23 gives it to the last one).
+  INITIATION` on another material than the deck's last (2.23 gives it to the last one). A
+  one-point `TYPE=SOLUTION` card with state variables after the 6th is the same for both
+  targets and ccx 2.23 loses them in either: its mark says so, without the advice to convert
+  for 2.23. A deck written for 2.24 that ccx 2.23 would compute wrongly with the same cards
+  (the 2.23 defects flagged for a 2.23 target: implicit dynamics from a stressed state on
+  reduced elements, ...) says so in one note (`--json`: `ccx_223_defects`).
 * For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
   constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
-  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24); a zero `*HYPERELASTIC` D2 / D3 is
+  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24), except where that is degenerate:
+  the first material is the converter's own (knot beams, rigid skins), has no positive first
+  constant, or is below 1 % of the bodies in contact; there half the softest body's first
+  constant (ccx's friction force is slope x slip up to mu p: with a slope of 1/2000 of the
+  bodies' modulus a pressed block slid a tenth of an element and carried 75 % of mu N), and
+  `PRESSURE-OVERCLOSURE=HARD`, whose stiffness ccx takes from the same constant (K = 50 x it),
+  is written as LINEAR with ccx's HARD constants of that body (the deck then gives what it
+  gives with that body's material first); a zero `*HYPERELASTIC` D2 / D3 is
   written as 1e30 (2.24 stops on it; 2.23 put (0.1/mu0)^i there: a Yeoh cube at 20 % confined
   compression S11 -68.87 against the closed form's -40.71, now on both); `*CLOAD`, `*TEMPERATURE`
   and node-based `*INITIAL CONDITIONS` lines on nodes the deck lacks are left out (2.23 skipped
