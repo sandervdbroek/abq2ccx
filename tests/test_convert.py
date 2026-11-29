@@ -24933,6 +24933,11 @@ def test_tie_default_tolerance_only_in_a_deck_of_one_tie():
         assert conv.reduced_physics == [flag]
         # the second tie, in contact: every slave node within ccx's default, nothing to say
         assert "S2BOT / master M2TOP" not in text
+    # a line that is not written (every slave node a node of its master) is no tie to ccx
+    body, conv, _ = convert_str(one.replace("*NSET, NSET=BOT\n", "*SURFACE, NAME=LOWTOP\nLOW, S2\n*TIE, "
+                                            "NAME=T3\nLOWTOP, MAS\n*NSET, NSET=BOT\n"))
+    assert "every slave node of LOWTOP is a node of MAS" in body
+    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
     # a slave on both faces of a plate, one tie per face, in contact: ccx's default ties every node
     body, conv, rep = convert_str(thin_clamp_tie(True))
     assert not any("POSITION TOLERANCE" in ln for ln in body.splitlines() if ln.startswith("*TIE"))

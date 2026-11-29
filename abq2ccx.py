@@ -39274,9 +39274,11 @@ class _Constraints:
         leaves out the nodes of all of them on each line — Abaqus ties none of them; ccx 2.23,
         given a node of one master to tie to another, loops without end (probed: 'dependent
         node: 9 direction: 1').  And the masters of the *TIE cards ccx triangulates together
-        (_pooled_tie_check): each such line not joined to a rigid body (_plan_rigid_ties) — a
-        line later left out (no slave node left, a slave sharing nodes with its master, an
-        empty TIED NSET) is counted too, so a deck is never taken for one of a single tie."""
+        (_pooled_tie_check): each such line but one joined to a rigid body (_plan_rigid_ties) or
+        with no slave node (of its TIED NSET) that is not a node of its master, which is not
+        written; a line left out for another reason (a shell slave sharing nodes with its
+        master, every slave node a node of another master) is counted, so a deck of more than
+        one tie is never taken for one of a single tie."""
         self._tie_masters = {}
         self._pooled_masters: List[str] = []
         for b in blocks:
@@ -39287,8 +39289,15 @@ class _Constraints:
                 f = [x.strip().upper() for x in rec if x.strip()]
                 if len(f) >= 2 and f[0] != f[1]:
                     self._tie_masters.setdefault(f[0], set()).add(f[1])
-                    if (id(b), record_key(f)) not in self._tie_to_rigid:
-                        self._pooled_masters.append(f[1])
+                    if (id(b), record_key(f)) in self._tie_to_rigid:
+                        continue
+                    sl, ma = set(self._surface_member_nodes(f[0])), set(self._surface_member_nodes(f[1]))
+                    nset = "" if pair else (b.param("TIED NSET") or "").strip().upper()
+                    if nset in self.geom.nsets:     # (only the set's nodes are tied)
+                        sl &= set(self.geom.nset(nset))
+                    if (sl or nset in self.geom.nsets) and sl <= ma:
+                        continue                    # (no slave node left: the line is not written)
+                    self._pooled_masters.append(f[1])
         self._pooled_ties = len(self._pooled_masters)
 
     def _plan_offset_tie_knots(self, blocks: List[Block]) -> None:
