@@ -36519,6 +36519,52 @@ def test_tie_note_says_why_node_to_surface():
         assert f"Abaqus' node-to-surface rule: {why})" in " ".join(convert_str(d)[2].text().split()), why
 
 
+def _curved_tie(ns, nm):
+    """Two layers of a ring (r 10-11 and 11-12, 0.5 rad, 1 deep, C3D8): the outer one's inner face
+    (``ns`` segments) tied to the inner one's outer face (``nm`` segments), the slave nodes on the
+    master's arc."""
+    nodes, ids = [], {}
+
+    def ring(tag, n, r0, r1, eoff):
+        for k in range(2):
+            for j in range(n + 1):
+                for i in range(2):
+                    r, t = (r0, r1)[i], 0.5 * j / n
+                    ids[tag, i, j, k] = len(ids) + 1
+                    nodes.append(f"{ids[tag, i, j, k]}, {r * math.cos(t):.12g}, {r * math.sin(t):.12g}, {float(k)}")
+        return [f"{eoff + j}, " + ", ".join(str(ids[tag, i, jj, k]) for k in (0, 1) for i, jj in
+                                           ((0, j), (1, j), (1, j + 1), (0, j + 1))) for j in range(n)]
+    inner, outer = ring("I", nm, 10.0, 11.0, 1), ring("O", ns, 11.0, 12.0, 101)
+    held = [ids["I", 0, j, k] for j in range(nm + 1) for k in range(2)]
+    return ("*HEADING\ncurved tie\n*NODE, NSET=NALL\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=IN\n" +
+            "\n".join(inner) + "\n*ELEMENT, TYPE=C3D8, ELSET=OUT\n" + "\n".join(outer) + "\n*NSET, NSET=HELD\n" +
+            ", ".join(map(str, held)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=IN, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=OUT, MATERIAL=M\n*SURFACE, NAME=MAS\nIN, S4\n*SURFACE, NAME=SL\nOUT, S6\n*TIE, NAME=T\n"
+            "SL, MAS\n*BOUNDARY\nHELD, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
+    # a slave coarser than its curved master: each row's averaged point lies inside the master's
+    # chords (2 segments on 20: 0.05 off it, the tolerance 0.034), and ADJUST moved the nodes there
+    # (the review): a node whose row point lies farther than a quarter of the tolerance from its
+    # nearest master point keeps the node-to-surface row and ADJUST, counted; a finer slave does not.
+    # The tie's note says the slave is coarser (Abaqus advises the finer surface as the slave)
+    deck = _curved_tie(2, 20)
+    body, _, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    assert "6 slave node(s) tied within the position tolerance of their nearest master point, 0 with " \
+        "surface-to-surface weights" in text and "6 whose averaged point lies farther than a quarter of the " \
+        "position tolerance from the master" in text, text
+    src = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:4]) for ln in deck.split("*ELEMENT")[0].splitlines()[3:]}
+    xyz = _node_xyz(body)
+    assert all(math.dist(xyz[n], src[n]) < 1e-9 for n in src)          # (on the master already: not moved)
+    assert "the slave surface SL is coarser than its master MAS" in text
+    _, _, rep = convert_str(_curved_tie(16, 20))
+    text = " ".join(rep.text().split())
+    assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
+    assert "is coarser than its master" not in text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

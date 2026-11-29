@@ -39752,7 +39752,12 @@ class _Constraints:
                         s2s, why_n2s = False, "quadratic faces"
                     sfaces.append(fs)
         mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
-        s2s_nodes = fell = 0
+        s2s_nodes = fell = off_master = 0
+        coarse = None                               # (slave facets this many times the master's)
+        if s2s and sfaces:
+            r = self._mean_diagonal([[xyz[n] for n in f] for f in sfaces]) / \
+                max(self._mean_diagonal([fc[1] for fc in faces]), 1e-300)
+            coarse = r if r > 1.5 else None
         for n in keep:
             p = xyz[n]
             best: Optional[Tuple[float, int, float, float]] = None
@@ -39781,7 +39786,13 @@ class _Constraints:
             ws = [(m, w / s) for m, w in ws]
             move = ws                               # (ADJUST: the nearest point)
             if s2s:
-                if n in mortar:
+                row = None
+                if n in mortar:                     # (its row's point: within a quarter of the
+                    row = tuple(sum(w * xyz[m][k] for m, w in mortar[n]) for k in range(3))     # tolerance
+                    near_pt = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))        # of the
+                    if math.dist(row, near_pt) > 0.25 * tol or math.dist(row, p) > tol:         # master)
+                        row, off_master = None, off_master + 1
+                if row is not None:
                     ws = move = mortar[n]           # (ADJUST: onto the point the row reproduces)
                     s2s_nodes += 1
                 else:
@@ -39824,7 +39835,8 @@ class _Constraints:
             xyz[n] = q
         return {"nearest": nearest, "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": s2s_nodes,
-                "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s,
+                "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s, "off_master": off_master,
+                "coarse": coarse,
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
     def _mortar_weights(self, sfaces: List[List[int]], faces: list, grid: dict, cell: float, tol: float
@@ -39957,13 +39969,21 @@ class _Constraints:
              f"master averaged over each node's share of the slave surface, dual mortar), "
              f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
              f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
-             f"falls back, the others at the slave surface's edge or not integrable)"
+             f"falls back, {plan['off_master']} whose averaged point lies farther than a quarter of the "
+             f"position tolerance from the master (a slave coarser than its curved master), the others at "
+             f"the slave surface's edge or not integrable)"
              if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
              f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
             f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
             f"position tolerance {tol} left free, as in Abaqus" +
             (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
             " — the converter's choice, not ccx's master search.")
+        if plan.get("coarse"):
+            self.report.note(f"{label}: the slave surface {slave} is coarser than its master {master} (its "
+                             f"facets {plan['coarse']:.3g} times as large): Abaqus advises the finer surface "
+                             f"as the slave; a surface-to-surface tie is softer there (probed: a C3D8I strip "
+                             f"cut, 5 slave elements on 13, 4.9 % softer than a fine conforming mesh, node to "
+                             f"surface 2.0 % stiffer; at 10 on 26 0.23 % and 0.56 %).")
         if not plan["tied"] and plan["nearest"] is not None:
             self.report.warn(f"{label}: slave {slave} / master {master} ties no slave node: the nearest "
                              f"lies {short_real(plan['nearest'], 6)} from the master, beyond the position "

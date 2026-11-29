@@ -50,7 +50,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   (`polygon_points`, a degree-4 rule on a fan of triangles; `face_natural_2d`), giving
   u_s = Σ (∫ψ_s N_m / ∫ψ_s) u_m with ψ the slave face's dual basis, M and D integrated at the same
   points as the numerators (each row reproduces a linear field on any linear face); ADJUST moves
-  such a node onto the point its row reproduces. Applied on linear faces of an Abaqus/Standard deck without `TYPE=NODE TO
+  such a node onto the point its row reproduces, unless that point lies farther than a quarter of
+  the position tolerance from the master (a slave coarser than its curved master): then node to
+  surface. A note where the slave's facets are more than 1.5 times the master's (Abaqus advises
+  the finer surface as the slave; the surface-to-surface tie is softer there). Applied on linear faces of an Abaqus/Standard deck without `TYPE=NODE TO
   SURFACE` (a tied pair only with `TYPE=SURFACE TO SURFACE`); per slave node, node to surface
   where its projection along the slave normal misses the master (as Abaqus) or its share of the
   slave surface lies partly off it; counted in the tie's note. The tied nodes and ADJUST are
