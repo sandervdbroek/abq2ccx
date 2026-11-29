@@ -12541,6 +12541,7 @@ class _Mesh:
             self.geom.add_node(copy, self.geom.nodes[node])
             self.geom.elements[e] = (typ, list(conn[:-1]) + [copy])
             self._tied_nodes.append((node, node, copy, 0.0))
+            self._rf_ties[copy] = ("pre-tension cut copies", {node: 1.0})
             if node in self._node_normals:
                 self._node_normals[copy] = self._node_normals[node]
             done.add(e)
@@ -12663,10 +12664,13 @@ class _Mesh:
                 typ, conn = self.geom.elements[e]
                 self.geom.elements[e] = (typ, [copy if x == n else x for x in conn])
             if beam:
+                self._rf_ties[copy] = ("truss end copies", {n: 1.0})
                 self._truss_copies[n] = copy
                 knots.append(n)
                 moved += len(low)
             else:
+                self._rf_ties[hub] = ("truss end copies", {n: 1.0})
+                self._rf_ties[copy] = ("truss end copies", {hub: 1.0})
                 self._truss_hubs[n] = (hub, copy)
                 knots.append(hub)
                 shelled += len(low)
@@ -12823,6 +12827,8 @@ class _Mesh:
             first = next(t for t in rw if t[0] == g and t[1] == p[j] + 1)
             rows.append([first] + [t for t in rw if t is not first])
         self._tied_nodes.append((n, n, g, 0.0))
+        for x, _d, _c in far:
+            self._rf_lost[x] = "springs or dashpots written through a helper node"
         if self._mpc_thermal:
             rows.append([(g, 11, 1.0), (n, 11, -1.0)])
 
@@ -18736,11 +18742,13 @@ class _Mesh:
         dofs = ([1, 2, 3] if self._mechanical else []) + \
             ([11] if procs & TEMPERATURE_DOF_PROCS else [])
         for nid, (na, nb, w) in hanging.items():
+            self._rf_ties[nid] = ("ply interface nodes", {na: 1.0 - w, nb: w})
             for d in dofs:
                 self._ply_eq += ["3", f"{nid}, {d}, 1., {na}, {d}, {short_real(w - 1.0, 12)}, "
                                       f"{nb}, {d}, {short_real(-w, 12)}"]
         self._tied_nodes += [(exact[nid][0], exact[nid][1], nid, exact[nid][2]) for nid in hanging]
         for nid, (terms, ends) in ties20.items():
+            self._rf_ties[nid] = ("ply interface nodes", {n: c for n, c in terms})
             for d in dofs:
                 self._ply_eq += equation_rows([(nid, d, "1.")] + [(n, d, short_real(-c, 12))
                                                                   for n, c in terms])
@@ -18893,7 +18901,7 @@ class _Mesh:
                         e = int(f[0])
                         if e not in whole:
                             whole[e] = self._fresh_name(f"ABQ2CCX_PLIES_{e}")
-                            new_sets[whole[e]] = list(plies_of[e])
+                            new_sets[whole[e]] = self._element_pieces(e)
                         data.append(", ".join([whole[e]] + f[1:]))
                     else:
                         data.append(line)
@@ -19752,6 +19760,7 @@ class _Mesh:
                     next_n += 1
                     self.geom.add_node(next_n, vadd(nodes[n], vscale(v, sign * t)))
                     self._qmem_copies[next_n] = n
+                    self._rf_ties[next_n] = ("quadratic membrane solid nodes", {n: 1.0})
                     row.append(next_n)
                 axes = local(n) or unit                       # bottom + top = 2 x node
                 rows += equations([[(bot[-1], a), (top[-1], a), (n, vscale(a, -2.0))] for a in axes],
@@ -19763,6 +19772,7 @@ class _Mesh:
                     mid_of[n] = next_n
                     self.geom.add_node(next_n, nodes[n])
                     self._qmem_copies[next_n] = n
+                    self._rf_ties[next_n] = ("quadratic membrane solid nodes", {n: 1.0})
                     rows += equations([[(next_n, a), (n, vscale(a, -1.0))] for a in local(n) or unit],
                                       [next_n])
                 mids.append(mid_of[n])
@@ -19840,19 +19850,6 @@ class _Mesh:
             if d.param("TABLE"):
                 tables.setdefault(d.param("TABLE").strip().upper(), []).append(name)
         self._qmem_dist_tables = {t for t, names in tables.items() if set(names) <= self._qmem_dists}
-        # ccx's RF at a node of an element leaves out what an *EQUATION carries there (probed):
-        # at a held membrane node another element shares, the membranes' share is missing
-        shared = {n for e in self._qmem for n in els[e][1]} & \
-            {n for e, (_t, c) in els.items() if e not in self._qmem for n in c}
-        held = {n for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
-                for r in merged_data_records(b) if r and r[0].strip()
-                for n in self._resolve_nodes(r[0].strip())}
-        if shared & held:
-            self.report.warn(f"{len(shared & held)} node(s) held by a *BOUNDARY belong to quadratic "
-                             f"membranes written as solids and to other elements: ccx's RF there "
-                             f"leaves out the membranes' share (its RF at a node of an element omits "
-                             f"what an *EQUATION carries to it; probed). The solution is not "
-                             f"affected.", once=True)
         counts: "OrderedDict[str, int]" = OrderedDict()
         for e in self._qmem:
             kind = f"{els[e][0].upper()} -> {self._qmem[e][0]}"
@@ -20503,13 +20500,36 @@ class _Mesh:
         """*MODEL CHANGE: ccx 2.23 stops without TYPE= ('model change can only be used for
         contact pairs or elements', modelchanges.f), so Abaqus' default TYPE=ELEMENT is written
         (_warn_model_change_readds: what ccx cannot add back; _warn_strain_free_adds: where ccx
-        stops on a strain-free ADD)."""
+        stops on a strain-free ADD).  An element split into plies, named by its label, is all
+        its plies (_pieces_data), as its element sets are."""
+        data = b.data if b.uparam("TYPE") not in ("", "ELEMENT") else self._pieces_data(b.data)
         if b.has("TYPE"):
-            return self.passthrough(b)
+            return self.passthrough(Block(b.keyword, b.params, data))
         self.report.note("*MODEL CHANGE without TYPE: TYPE=ELEMENT written (Abaqus' default; ccx "
                          "2.23 stops without TYPE).", once=True)
         return self.passthrough(Block(b.keyword, OrderedDict([("TYPE", "ELEMENT"), *b.params.items()]),
-                                      b.data))
+                                      data))
+
+    def _element_pieces(self, eid: int) -> List[int]:
+        """The ccx elements deck element ``eid`` became: the ply solids of a composite element
+        split into plies (_plan_ply_split; ply 1 keeps the label), else ``eid`` itself.  Element
+        sets take all the pieces where the split is made; cards that name elements by label
+        (*MODEL CHANGE, *INITIAL CONDITIONS, body loads) map them here."""
+        return self._ply_ids.get(eid, [eid])
+
+    def _pieces_data(self, data: List[str]) -> List[str]:
+        """Data lines of element labels and element sets, each split element's label replaced
+        by its pieces (_element_pieces), at most 8 entries a line (ccx reads 132 characters)."""
+        out: List[str] = []
+        for line in data:
+            toks = [t.strip() for t in line.split(",") if t.strip()]
+            if not any(re.fullmatch(r"[-+]?\d+", t) and int(t) in self._ply_ids for t in toks):
+                out.append(line)
+                continue
+            ids = [str(e) for t in toks for e in (self._element_pieces(int(t)) if
+                                                   re.fullmatch(r"[-+]?\d+", t) else [t])]
+            out += [", ".join(ids[k:k + 8]) for k in range(0, len(ids), 8)]
+        return out
 
     def _plan_section_thick(self, blocks: List[Block]) -> None:
         """The plane elements' section thicknesses (a *SOLID SECTION's first data line; 1 where
@@ -20936,6 +20956,7 @@ class _Mesh:
         self.geom.nsets[SLAB_NODES_SET] = bottom + sorted(self._slab_top.values())
         self._slab_eq = ["*EQUATION"]
         for (n, _t), m in sorted(self._slab_top.items(), key=lambda kv: kv[1]):
+            self._rf_ties[m] = (f"{kinds} slab top nodes", {n: 1.0})
             for d in (1, 2):
                 self._slab_eq += ["2", f"{m}, {d}, 1., {n}, {d}, -1."]
         self._slab_bc = ["*BOUNDARY", f"{SLAB_NODES_SET}, 3, 3"]
@@ -36239,6 +36260,9 @@ class _Constraints:
         sets: List[str] = []
         for s in live:
             h = s["h"]
+            for x in (it["a"], it["b"]):           # (its force reaches them through h's row)
+                if x is not None:
+                    self._rf_lost[x] = "connector components written through a helper node"
             if not (s["k"] or s["c"]):
                 continue
             sc = s.get("scale", 1.0)
@@ -45675,7 +45699,7 @@ class _Loads:
         for f in records:
             tok, vals = f[0], [x or "0." for x in f[1:]]
             # a split continuum shell's label names all its ply solids, as its element sets do
-            eids = self._ply_ids.get(int(tok), [int(tok)]) if re.fullmatch(r"[-+]?\d+", tok) else \
+            eids = self._element_pieces(int(tok)) if re.fullmatch(r"[-+]?\d+", tok) else \
                 self.geom.elset(tok)
             if not eids:
                 self.report.warn(f"*INITIAL CONDITIONS TYPE={typ}: '{tok}' matches no element or "
@@ -45795,7 +45819,7 @@ class _Loads:
                                  f"linearly through both; record dropped.", once=True)
                 self._reduces("*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC record unread")
                 continue
-            eids = self._ply_ids.get(int(tok), [int(tok)]) if re.fullmatch(r"[-+]?\d+", tok) else \
+            eids = self._element_pieces(int(tok)) if re.fullmatch(r"[-+]?\d+", tok) else \
                 self.geom.elset(tok)
             if not eids:
                 self.report.warn(f"*INITIAL CONDITIONS TYPE=STRESS: '{tok}' matches no element or "
@@ -49256,12 +49280,21 @@ class _Output:
             params, labels, surface = self._contact_print_card(b, own)
         else:
             params, labels = self._output_card(b, cc, own, twin)
+        rf_notes: List[str] = []
+        rf_warns: List[str] = []
+        self._rf_asked = self._rf_asked or bool(labels and "RF" in labels)
+        if cc == "NODE PRINT" and labels and "RF" in labels and (params.get("NSET") or "").strip():
+            new, rf_notes, rf_warns = self._rf_print_set(params["NSET"])
+            if new:
+                params["NSET"] = new
         ctl, default = self._requested_control(b, ctx, timing)
         nset = (params.get("NSET") or "").strip().upper() or None if cc == "NODE FILE" else None
         r = self._request(b, cc, params, labels, set=nset, ctl=ctl, default=default,
                           live=labels is not None and ctl[0] != "OFF", surface=surface,
                           hist=ctx is not None and ctx.has("HISTORY"))
         r["card_entries"] = own.entries
+        r["notes"] += rf_notes
+        r["warnings"] += rf_warns
         r["twins"] = [self._twin_request(b, cc, dedup(twin), ctl, default)] if twin else []
         if cc == "EL FILE" and labels and set(labels) & {"S", "E", "ME", "THE"} and \
                 self._out_axes and "SECTION FORCES" not in params:
@@ -49299,6 +49332,151 @@ class _Output:
                     "would replace the step's field output, and it has no values at beam or "
                     "shell nodes or at reference points.")
         return r
+
+    def _rf_print_set(self, nset: str) -> Tuple[Optional[str], List[str], List[str]]:
+        """RF printed over node set ``nset``.  ccx's RF at a node of an element is that node's
+        element forces only, without what an *EQUATION carries to it (probed: the held edge of
+        a CPS4I slab printed half the reaction, a two-ply composite solid's support a wrong
+        total).  The converter nodes tied to the set's nodes of an element alone (_rf_tie_map;
+        a node of no element prints the whole reaction its equations carry) carry the missing
+        shares, so they join a set printed in its place (the BCs keep the deck's): its total is
+        the deck's (probed to round-off: validate_with_ccx.py tied_node_reactions), each node
+        prints its share.  A node tied to the set's nodes and others, and a force that reaches
+        the set through a helper's scalar DOF (_rf_lost), are warned.  -> (the set to print or
+        None, notes, warnings); a set printed again keeps the first answer."""
+        key = nset.strip().upper()
+        if key in self._rf_sets:
+            return self._rf_sets[key][0], [], []
+        members = set(self._resolve_nodes(nset.strip()))
+        ties, carried = self._rf_tie_map()
+        add: "OrderedDict[str, List[int]]" = OrderedDict()
+        part: "OrderedDict[str, List[int]]" = OrderedDict()
+        for c in sorted(ties):
+            if c in members or c not in self.geom.nodes:
+                continue
+            ends = self._rf_reach(ties, c, members)
+            short = [n for n in ends if n in members and n in carried]
+            if short:
+                (add if len(short) == len(ends) else part).setdefault(ties[c][0], []).append(c)
+        new, notes, warns = None, [], []
+        if add:
+            new = self._fresh_name(f"{nset.strip()}_RF")
+            self.geom.nsets[new] = list(self._resolve_nodes(nset.strip())) + \
+                sorted(c for cs in add.values() for c in cs)
+            notes.append(f"RF over node set {nset.strip()} printed over {new}: the set and the "
+                         f"{', '.join(f'{what} ({len(cs)})' for what, cs in add.items())} tied to "
+                         f"its nodes by *EQUATIONs. ccx's RF at a node leaves out what an equation "
+                         f"carries there, so each tied node prints its share; the total is the "
+                         f"deck's.")
+        if part:
+            warns.append(f"RF over node set {nset.strip()}: "
+                         f"{', '.join(f'{what} ({len(cs)})' for what, cs in part.items())} are tied "
+                         f"by *EQUATIONs to its nodes and to others; ccx's RF leaves out what an "
+                         f"equation carries, so the set's RF and its total miss their share.")
+        lost = sorted({why for n, why in self._rf_lost.items() if n in members and n in carried})
+        if lost:
+            warns.append(f"RF over node set {nset.strip()}: its nodes take the forces of "
+                         f"{' and '.join(lost)} through *EQUATIONs, which ccx's RF leaves out; the "
+                         f"set's RF and its total miss them.")
+        self._rf_sets[key] = (new, notes, warns)
+        return new, notes, warns
+
+    def _rf_tie_map(self) -> Tuple[Dict[int, Tuple[str, Dict[int, float]]], set]:
+        """(converter node -> (what it is, {node: share}) for every node whose forces reach
+        others through the converter's *EQUATIONs (_rf_ties, embedded nodes), the nodes of a ccx
+        element but a MASS / ROTARYI (not of the membranes written as solids on nodes of their own
+        or of the connectors): ccx's RF at such a node is its elements' forces alone, at any other
+        node the whole reaction its equations carry (_plan_free_ref_nodes; probed: a pre-tension
+        cut's node without another element prints the cut force))."""
+        ties = dict(self._rf_ties)
+        for rows in self._embed_rows.values():
+            for n, terms, _d in rows:
+                ties.setdefault(n, ("embedded nodes", {h: w for h, w in terms}))
+        carried = {n for e, (t, conn) in self.geom.elements.items() if t.upper() not in ("MASS", "ROTARYI")
+                   and e not in self._qmem and e not in self._conn for n in conn}
+        return ties, carried
+
+    def _rf_reach(self, ties: Dict[int, Tuple[str, Dict[int, float]]], c: int, stop: set,
+                  depth: int = 0) -> Dict[int, float]:
+        """The nodes tied node ``c``'s forces reach, with their shares: through other tied nodes
+        (not those in ``stop``) to the nodes they are tied to."""
+        out: Dict[int, float] = {}
+        for n, w in ties[c][1].items():
+            sub = self._rf_reach(ties, n, stop, depth + 1) if n in ties and n not in stop and \
+                depth < 8 else {n: 1.0}
+            for m, v in sub.items():
+                out[m] = out.get(m, 0.0) + w * v
+        return {n: w for n, w in out.items() if abs(w) > 1e-12}
+
+    def _warn_partial_reactions(self, blocks: List[Block], held: set) -> None:
+        """Warn, where the deck asks for RF, of held nodes part of whose reaction goes through
+        equations no converter node can print (PR #65 review; probed on 2.23 and 2.24): a node
+        that a shell, membrane, beam or truss shares with a solid element, which ccx joins to it
+        by its own knot equations (an S4 skin held where it meets a C3D8 printed RF 0 at every
+        node for an applied (4, 0, -2); a B31 end on a held solid node a total of (-2.85, 0.36,
+        -0.5) for (5, 0, -3), a T3D2 end the same for (1, 0, -2), its node the truss's (3, 0, 0)
+        alone) — not a quadratic membrane written as solids on nodes of its own (_qmem), whose
+        copies _rf_print_set prints with the set (exact) — and the reference node of a coupling
+        (written as a *RIGID BODY or *EQUATIONs) that belongs to an element: RF there is that
+        node's elements' forces alone (a beam's (0, 0, -1) for (-4, -2, -1)), unless
+        _plan_free_ref_nodes gave it a free node.  The solution is not affected: a warning, no reduced-physics flag."""
+        _ties, carried = self._rf_tie_map()
+        expanded, solid = set(), set()
+        for e, (t, conn) in self.geom.elements.items():
+            c = ccx_type(t)
+            if c.startswith("C3D"):
+                solid.update(conn)
+            elif (c in SHELL_TYPES or c.startswith("M3D") or c in BEAM_TYPES) and e not in self._qmem:
+                expanded.update(conn)
+        why: "OrderedDict[int, str]" = OrderedDict()
+        for n in sorted(held & expanded & solid):
+            why[n] = "shell, membrane, beam or truss nodes on a solid"
+        for b in blocks:
+            if b.keyword in ("COUPLING", "KINEMATIC COUPLING", "DISTRIBUTING COUPLING"):
+                ref = self._ref_node(b)
+                if ref in held and ref in carried and ref not in self._free_refs:
+                    why.setdefault(ref, "coupling reference nodes that belong to an element")
+        if why:
+            nodes = list(why)
+            self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
+                             f"{' ...' if len(nodes) > 8 else ''} ({', '.join(dedup(why.values()))}) "
+                             f"is short: part of their reaction goes through equations (ccx's "
+                             f"knots between shells, beams or trusses and solids, a coupling's rigid body or "
+                             f"*EQUATIONs) that ccx's RF leaves out, and no node the converter "
+                             f"writes holds the rest, so the RF printed there and the totals of "
+                             f"sets holding them miss it. The solution is not affected.", once=True)
+
+    def _note_tied_reactions(self, blocks: List[Block]) -> None:
+        """Note where the deck asks for RF and a node a *BOUNDARY holds takes forces through the
+        converter's *EQUATIONs (_rf_tie_map, _rf_lost): ccx's RF there, in the .frd and per
+        node, is its own elements' share; a *NODE PRINT of RF over a node set prints the tied
+        nodes too (_rf_print_set).  Held nodes whose reaction ccx's own equations carry are
+        warned (_warn_partial_reactions)."""
+        if not self._rf_asked:
+            return
+        held = {n for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
+                for r in merged_data_records(b) if r and r[0].strip()
+                for n in self._resolve_nodes(r[0].strip())}
+        self._warn_partial_reactions(blocks, held)
+        if not (self._rf_ties or self._embed_rows or self._rf_lost):
+            return
+        ties, carried = self._rf_tie_map()
+        hit: "OrderedDict[str, set]" = OrderedDict()
+        for c in sorted(ties):
+            for n in self._rf_reach(ties, c, set()):
+                if n in held and n in carried:
+                    hit.setdefault(ties[c][0], set()).add(n)
+        for n, why in self._rf_lost.items():
+            if n in held and n in carried:
+                hit.setdefault(why, set()).add(n)
+        if hit:
+            nodes = set().union(*hit.values())
+            self.report.note(f"{len(nodes)} node(s) held by a *BOUNDARY take forces through "
+                             f"*EQUATIONs ({', '.join(hit)}), which ccx's RF leaves out: RF at "
+                             f"such a node (the .frd, a single node) is its own elements' share. "
+                             f"A *NODE PRINT of RF over a node set prints the tied nodes too where "
+                             f"they are tied to the set alone (its total is then the deck's). The "
+                             f"solution is not affected.", once=True)
 
     def _rot_node_request(self, b: Block, cc: str, params: "OrderedDict[str, Optional[str]]",
                           ctl: tuple, default: bool) -> Tuple[Optional[dict], str]:
@@ -53414,6 +53592,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # ply interface nodes held by those *EQUATIONs: (stack edge end, end, node, fraction);
         # they take interpolated temperatures and initial conditions, not BCs or set membership
         self._tied_nodes: List[Tuple[int, int, int, float]] = []
+        # converter node -> (what it is, {node: share}): its forces reach those nodes through
+        # *EQUATIONs, which ccx's RF leaves out (_rf_print_set); node -> the force reaching it
+        # through an equation that no print set can add up (a helper node's scalar DOF)
+        self._rf_ties: Dict[int, Tuple[str, Dict[int, float]]] = {}
+        self._rf_lost: Dict[int, str] = {}
+        self._rf_sets: Dict[str, Tuple[Optional[str], List[str], List[str]]] = {}   # (_rf_print_set)
+        self._rf_asked = False                     # an output request of RF (_note_tied_reactions)
         # quadratic membranes written as solids (_plan_quadratic_membranes): element -> (solid
         # type, its nodes); the sections that become *SOLID SECTION; the *EQUATION lines that
         # hold the solids' nodes at the membrane nodes
@@ -54534,6 +54719,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
         self._plan_output(blocks)               # last: it reads the final mesh (knot beams too)
+        self._note_tied_reactions(blocks)
         self._plan_surface_behavior(blocks)
         out: List[str] = []
         for b in blocks:

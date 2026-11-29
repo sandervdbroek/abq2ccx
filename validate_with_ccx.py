@@ -12807,6 +12807,290 @@ def check_cps4i_slab(ccx, env, tmp, shared):
     return failures
 
 
+# Decks whose held nodes take forces from the converter's tied nodes (_rf_print_set): name ->
+# (deck, the applied load whose reaction the held set must print)
+_TIED_NODE_DECKS = {
+    "CPS4I slab": ("""*NODE
+1, 0., 0.
+2, 1., 0.
+3, 2., 0.
+4, 0., 1.
+5, 1., 1.
+6, 2., 1.
+*ELEMENT, TYPE=CPS4I, ELSET=A
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*NSET, NSET=LEFT
+1, 4
+*MATERIAL, NAME=STEEL
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=A, MATERIAL=STEEL
+0.1
+*STEP
+*STATIC
+*BOUNDARY
+LEFT, 1, 2
+*CLOAD
+3, 2, 1.
+6, 2, 1.
+*NODE PRINT, NSET=LEFT, TOTALS=YES
+RF
+*END STEP
+""", (0.0, 2.0, 0.0)),
+    "two-ply composite solid": ("""*NODE
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+9, 2., 0., 0.
+10, 2., 1., 0.
+11, 2., 0., 1.
+12, 2., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=LAM
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 2, 9, 10, 3, 6, 11, 12, 7
+*NSET, NSET=FIX
+1, 4, 5, 8
+*NSET, NSET=TIP
+9, 10, 11, 12
+*MATERIAL, NAME=M1
+*ELASTIC
+1000., 0.3
+*MATERIAL, NAME=M2
+*ELASTIC
+3000., 0.2
+*SOLID SECTION, ELSET=LAM, COMPOSITE
+0.5, 3, M1
+0.5, 3, M2
+*STEP
+*STATIC
+*BOUNDARY
+FIX, 1, 3
+*CLOAD
+TIP, 3, 1.
+TIP, 1, 2.
+*NODE PRINT, NSET=FIX, TOTALS=YES
+RF
+*END STEP
+""", (8.0, 0.0, 4.0)),
+    "truss end copy": ("""*NODE
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 1., 1., 0.
+*ELEMENT, TYPE=T3D2, ELSET=TR
+1, 4, 2
+*ELEMENT, TYPE=B31, ELSET=BM
+2, 1, 2
+3, 2, 3
+*NSET, NSET=SUP
+2
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=TR, MATERIAL=S
+0.1
+*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT
+0.1, 0.1
+0., 0., -1.
+*STEP
+*STATIC
+*BOUNDARY
+SUP, 1, 6
+4, 1, 1
+4, 3, 3
+*CLOAD
+4, 2, 1.
+3, 3, 1.
+1, 1, 2.
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+""", (2.0, 1.0, 1.0)),
+    "embedded truss end": ("""*NODE
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+11, 0., 0.5, 0.5
+12, 1., 0.5, 0.5
+*ELEMENT, TYPE=C3D8, ELSET=HOST
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=T3D2, ELSET=BAR
+2, 11, 12
+*NSET, NSET=FIX
+1, 4, 5, 8
+*NSET, NSET=TIP
+2, 3, 6, 7
+*MATERIAL, NAME=SOFT
+*ELASTIC
+100., 0.3
+*MATERIAL, NAME=STIFF
+*ELASTIC
+10000., 0.3
+*SOLID SECTION, ELSET=HOST, MATERIAL=SOFT
+*SOLID SECTION, ELSET=BAR, MATERIAL=STIFF
+0.01
+*EMBEDDED ELEMENT, HOST ELSET=HOST
+BAR
+*STEP
+*STATIC
+*BOUNDARY
+FIX, 1, 3
+*CLOAD
+TIP, 1, 1.
+*NODE PRINT, NSET=FIX, TOTALS=YES
+RF
+*END STEP
+""", (4.0, 0.0, 0.0)),
+    "membrane beside a shell": ("""*NODE
+1, 0., 0., 0.
+2, 0.5, 0., 0.
+3, 1., 0., 0.
+4, 1., 0.5, 0.
+5, 1., 1., 0.
+6, 0.5, 1., 0.
+7, 0., 1., 0.
+8, 0., 0.5, 0.
+9, 1.5, 0., 0.
+10, 2., 0., 0.
+11, 2., 0.5, 0.
+12, 2., 1., 0.
+13, 1.5, 1., 0.
+*ELEMENT, TYPE=S8R, ELSET=SH
+1, 1, 3, 5, 7, 2, 4, 6, 8
+*ELEMENT, TYPE=M3D8R, ELSET=MEM
+2, 3, 10, 12, 5, 9, 11, 13, 4
+*NSET, NSET=EDGE
+3, 4, 5
+*NSET, NSET=FAR
+10, 11, 12
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SHELL SECTION, ELSET=SH, MATERIAL=S
+0.1
+*MEMBRANE SECTION, ELSET=MEM, MATERIAL=S
+0.1
+*STEP
+*STATIC
+*BOUNDARY
+EDGE, 1, 6
+FAR, 3, 3
+*CLOAD
+FAR, 1, 1.
+*NODE PRINT, NSET=EDGE, TOTALS=YES
+RF
+*END STEP
+""", (3.0, 0.0, 0.0)),
+}
+
+
+@check("tied_node_reactions", "RF over a held set whose nodes the converter ties copies to: the applied load")
+def check_tied_node_reactions(ccx, env, tmp, shared):
+    # --- RF over a held set whose nodes the converter ties copies to --------------------
+    # ccx's RF at a node of an element leaves out what an *EQUATION carries to it, so a held
+    # set whose nodes the converter ties copies to (CPS4I slab top nodes, ply interface nodes,
+    # a truss's end copy, an embedded node, a quadratic membrane's solid) printed part of the
+    # reaction (the slab half of it).  abq2ccx prints those copies with the set: its total
+    # must balance the applied load.
+    failures = 0
+    for name, (deck, load) in _TIED_NODE_DECKS.items():
+        tag = name.replace(" ", "_").replace("-", "_")
+        src = os.path.join(tmp, f"tied_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("*HEADING\n" + name + "\n" + deck)
+        inp = os.path.join(tmp, f"tied_{tag}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        tot = dat_totals(os.path.join(d, "job.dat"))
+        shutil.rmtree(d, ignore_errors=True)
+        if status != "solved" or not tot:
+            print(f"FAIL  tied_node_reactions ({name}): did not solve ({status})")
+            failures += 1
+            continue
+        err = max(abs(t + f) for t, f in zip(tot[-1], load)) / max(abs(f) for f in load)
+        ok = err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  tied_node_reactions ({name}): total RF "
+              f"({', '.join(f'{t:.6g}' for t in tot[-1])}) for an applied load "
+              f"({', '.join(f'{f:g}' for f in load)}); deviation {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
+_PLY_STRIP_NODES = """1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 0.2
+6, 1, 0, 0.2
+7, 1, 1, 0.2
+8, 0, 1, 0.2
+9, 2, 0, 0
+10, 2, 1, 0
+11, 2, 0, 0.2
+12, 2, 1, 0.2
+"""
+
+
+@check("ply_model_change", "a split composite element removed by *MODEL CHANGE: as its plies written by hand")
+def check_ply_model_change(ccx, env, tmp, shared):
+    # --- a split composite element removed by *MODEL CHANGE -----------------------------
+    # A composite continuum shell becomes one solid per ply; a *MODEL CHANGE naming the
+    # element by its label removed ply 1 only (ply 2 kept: 2.6 % stiffer here).  Two-ply strip
+    # of two SC8R clamped at x = 0, the second removed, loaded at x = 1: the same deck with
+    # each ply an element of its own must give the same displacements.
+    head = "*NODE\n" + _PLY_STRIP_NODES
+    mats = "*MATERIAL, NAME=M1\n*ELASTIC\n1000., 0.3\n*MATERIAL, NAME=M2\n*ELASTIC\n3000., 0.2\n"
+    tail = "*CLOAD\nMID, 3, 0.01\n*NODE PRINT, NSET=MID\nU\n*END STEP\n"
+    decks = {
+        "split": head + "*ELEMENT, TYPE=SC8R, ELSET=LAM\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+                        "2, 2, 9, 10, 3, 6, 11, 12, 7\n*NSET, NSET=FIX\n1, 4, 5, 8\n*NSET, NSET=MID\n3, 7\n"
+                 + mats + "*SHELL SECTION, ELSET=LAM, COMPOSITE\n0.1, 3, M1, 0.\n0.1, 3, M2, 0.\n"
+                          "*STEP\n*STATIC\n*BOUNDARY\nFIX, 1, 3\n*MODEL CHANGE, REMOVE\n2\n" + tail,
+        "by hand": head + "13, 0., 0., 0.1\n14, 1., 0., 0.1\n15, 1., 1., 0.1\n16, 0., 1., 0.1\n"
+                          "17, 2., 0., 0.1\n18, 2., 1., 0.1\n*ELEMENT, TYPE=SC8R, ELSET=P1\n"
+                          "1, 1, 2, 3, 4, 13, 14, 15, 16\n2, 2, 9, 10, 3, 14, 17, 18, 15\n"
+                          "*ELEMENT, TYPE=SC8R, ELSET=P2\n3, 13, 14, 15, 16, 5, 6, 7, 8\n"
+                          "4, 14, 17, 18, 15, 6, 11, 12, 7\n*NSET, NSET=FIX\n1, 4, 5, 8, 13, 16\n"
+                          "*NSET, NSET=MID\n3, 7\n"
+                   + mats + "*SHELL SECTION, ELSET=P1, MATERIAL=M1\n0.1\n*SHELL SECTION, ELSET=P2, "
+                            "MATERIAL=M2\n0.1\n*STEP\n*STATIC\n*BOUNDARY\nFIX, 1, 3\n"
+                            "*MODEL CHANGE, REMOVE\n2, 4\n" + tail,
+    }
+    got = {}
+    for name, deck in decks.items():
+        tag = name.replace(" ", "_")
+        src = os.path.join(tmp, f"ply_mc_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"*HEADING\ntwo-ply strip, {name}\n" + deck)
+        inp = os.path.join(tmp, f"ply_mc_{tag}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        got[name] = [dat_displacement(os.path.join(d, "job.dat"), n) for n in (3, 7)] \
+            if status == "solved" else None
+        shutil.rmtree(d, ignore_errors=True)
+        if not got[name] or None in got[name]:
+            print(f"FAIL  ply_model_change ({name}): did not solve ({status})")
+            return 1
+    a, b = got["split"], got["by hand"]
+    err = max(abs(x - y) for p, q in zip(a, b) for x, y in zip(p, q)) / max(abs(x) for p in b for x in p)
+    ok = err < 1e-9
+    print(f"{'PASS' if ok else 'FAIL'}  ply_model_change (two-ply SC8R strip, element 2 removed by "
+          f"label): u_z(3) {a[0][2]:.6e}, plies by hand {b[0][2]:.6e}; max deviation {err:.1e} "
+          f"(ply 2 kept: 2.6 % stiffer)")
+    return 0 if ok else 1
+
+
 @check("shell_pressure_sides",
        "shell pressure on SPOS / SNEG faces and element-based P, against Navier")
 def check_shell_pressure_sides(ccx, env, tmp, shared):
