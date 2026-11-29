@@ -95,7 +95,7 @@ with the reason, so ccx never silently runs a different model.
 
 In a clone of the repository, `python validate_with_ccx.py` converts the bundled examples for
 the ccx it finds (as `--run` does), runs them and compares each result with an independent
-reference. It prints one `PASS` line per result, about 950 from 138 checks: `--list` names the
+reference. It prints one `PASS` line per result, about 950 from 139 checks: `--list` names the
 checks, `--only` runs some of them, and [testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) describes them.
 
 | Check | Reference | Agreement |
