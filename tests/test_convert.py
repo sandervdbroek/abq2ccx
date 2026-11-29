@@ -15830,6 +15830,8 @@ def test_attribute_owners():
                        "per-element ones of OFFSET TO NODES orientations (_plan_offset_orientations)",
         "_mem_thinning": "a membrane material's thinning ratio, which its copies take: the section "
                          "mass's (_Mesh) and the explicit mass scaling's (_mass_scaled_material)",
+        "_rf_lost": "the nodes a helper node's spring force reaches through an equation, which no "
+                    "RF print can add up: the springs' (_Mesh) and the connectors' (_Constraints)",
     }
     import ast
     with open(A.__file__, encoding="utf-8") as fh:
@@ -24237,12 +24239,14 @@ def test_quadratic_membrane_output_distributions_and_shared_supports():
            "*End Instance\n*End Assembly\n*Material, name=M\n*Elastic\n100000., 0.3\n")
     body, conv, rep = convert_str(asm)
     assert "C3D20R" in body and "no positive thickness" not in rep.text() and not conv.reduced_physics
-    # a held node a truss shares: ccx's RF there leaves out the membrane's share (warned)
+    # a held node a truss shares: ccx's RF there leaves out the membrane's share (noted; a
+    # *NODE PRINT over the set prints the membrane solids' nodes there too)
     body, conv, rep = convert_str(QM8_STRIP + "*Element, type=T3D2, elset=CABLE\n50, 1, 11\n"
                                   "*Solid Section, elset=CABLE, material=M\n0.01\n"
                                   "*Membrane Section, elset=SKIN, material=M\n0.01\n" + QM_STEP)
-    assert "2 node(s) held by a *BOUNDARY belong to quadratic membranes" in rep.text()
-    assert not conv.reduced_physics
+    assert "2 node(s) held by a *BOUNDARY take forces through *EQUATIONs (quadratic membrane " \
+        "solid nodes)" in rep.text()
+    assert not conv.reduced_physics and rep.n_warnings == 0
 
 
 def test_nine_node_membranes_lose_their_centre_node():
@@ -33869,6 +33873,159 @@ def test_224_target_names_the_223_defects_the_model_would_hit():
         os.remove(src)
 
 
+TIED_SLAB = """*Heading
+*Node
+1, 0., 0.
+2, 1., 0.
+3, 2., 0.
+4, 0., 1.
+5, 1., 1.
+6, 2., 1.
+*Element, type=CPS4I, elset=A
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*Nset, nset=LEFT
+1, 4
+*Material, name=Steel
+*Elastic
+1000., 0.3
+*Solid Section, elset=A, material=Steel
+0.1
+*Step
+*Static
+*Boundary
+LEFT, 1, 2
+*Cload
+3, 2, 1.
+6, 2, 1.
+*Node Print, nset=LEFT, totals=YES
+RF
+*End Step
+"""
+
+TIED_BLOCKS = """*Heading
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+9, 2., 0., 0.
+10, 2., 1., 0.
+11, 2., 0., 1.
+12, 2., 1., 1.
+*Element, type=C3D8, elset=LAM
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 2, 9, 10, 3, 6, 11, 12, 7
+*Nset, nset=FIX
+1, 4, 5, 8
+*Nset, nset=TIP
+9, 10, 11, 12
+*Material, name=M1
+*Elastic
+1000., 0.3
+*Material, name=M2
+*Elastic
+3000., 0.2
+*Solid Section, elset=LAM, composite
+0.5, 3, M1
+0.5, 3, M2
+*Step
+*Static
+*Boundary
+FIX, 1, 3
+*Cload
+TIP, 3, 1.
+TIP, 1, 2.
+*Node Print, nset=FIX, totals=YES
+RF
+*End Step
+"""
+
+
+def test_rf_print_sets_take_the_tied_copies():
+    # ccx's RF at a node of an element leaves out what an *EQUATION carries to it (a CPS4I
+    # slab's held edge printed half the reaction): a *NODE PRINT of RF over a set prints the
+    # converter's nodes tied to that set alone too, under a set of its own (the BCs keep the
+    # deck's); the held nodes' .frd RF is noted
+    body, conv, rep = convert_str(TIED_SLAB)
+    assert "*NODE PRINT, NSET=LEFT_RF, TOTALS=YES" in body and "LEFT, 1, 2" in _live(body)
+    assert conv.geom.nsets["LEFT_RF"] == [1, 4, 7, 10] and conv.geom.nsets["LEFT"] == [1, 4]
+    assert "RF over node set LEFT printed over LEFT_RF: the set and the CPS4I slab top nodes (2)" in rep.text()
+    assert "2 node(s) held by a *BOUNDARY take forces through *EQUATIONs (CPS4I slab top nodes)" \
+        in rep.text() and rep.n_warnings == 0 and not conv.reduced_physics
+    # composite solid split into plies: the interface nodes on the held face
+    body, conv, rep = convert_str(TIED_BLOCKS)
+    assert "*NODE PRINT, NSET=FIX_RF, TOTALS=YES" in body and conv.geom.nsets["FIX_RF"] == [1, 4, 5, 8, 13, 16]
+    # held on the bottom face only: an interface node is tied to it and to the top: warned
+    body, conv, rep = convert_str(TIED_BLOCKS.replace("1, 4, 5, 8\n", "1, 2, 3, 4\n"))
+    assert "*NODE PRINT, NSET=FIX, TOTALS=YES" in body and "FIX_RF" not in body
+    assert "RF over node set FIX: ply interface nodes (4) are tied by *EQUATIONs to its nodes and to " \
+        "others" in rep.text()
+    # a truss numbered below the beams at a held node they share ends at a copy of it
+    truss = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 1., 1., 0.\n"
+             "*Element, type=T3D2, elset=TR\n1, 4, 2\n*Element, type=B31, elset=BM\n2, 1, 2\n3, 2, 3\n"
+             "*Nset, nset=SUP\n2\n*Material, name=S\n*Elastic\n1000., 0.3\n"
+             "*Solid Section, elset=TR, material=S\n0.1\n*Beam Section, elset=BM, material=S, section=RECT\n"
+             "0.1, 0.1\n0., 0., -1.\n*Step\n*Static\n*Boundary\nSUP, 1, 6\n4, 1, 1\n4, 3, 3\n*Cload\n"
+             "4, 2, 1.\n3, 3, 1.\n1, 1, 2.\n*Node Print, nset=SUP, totals=YES\nRF\n*End Step\n")
+    body, conv, rep = convert_str(truss)
+    assert "*NODE PRINT, NSET=SUP_RF, TOTALS=YES" in body and "truss end copies (1)" in rep.text()
+    # a pre-tension cut leaves the held node no element: ccx prints the whole reaction there
+    pret = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 0., 0.\n*Element, type=T3D2, elset=B\n1, 1, 2\n"
+            "*Nset, nset=ENDS\n1, 2\n*Material, name=S\n*Elastic\n1000., 0.3\n*Solid Section, elset=B, "
+            "material=S\n0.1\n*Pre-tension Section, element=1, node=3\n*Step\n*Static\n*Boundary\n"
+            "ENDS, 1, 3\n*Cload\n3, 1, 10.\n*Node Print, nset=ENDS, totals=YES\nRF\n*End Step\n")
+    body, conv, rep = convert_str(pret)
+    assert "*NODE PRINT, NSET=ENDS, TOTALS=YES" in body and "ENDS_RF" not in body
+    # embedded: a node on the held face joins the set, one inside the host is warned
+    emb = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0.5, 0.5\n12, 1., 0.5, 0.5\n"
+           "*Element, type=C3D8, elset=HOST\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*Element, type=T3D2, elset=BAR\n"
+           "2, 11, 12\n*Nset, nset=FIX\n1, 4, 5, 8\n*Nset, nset=TIP\n2, 3, 6, 7\n*Material, name=SOFT\n"
+           "*Elastic\n100., 0.3\n*Material, name=STIFF\n*Elastic\n10000., 0.3\n*Solid Section, elset=HOST, "
+           "material=SOFT\n*Solid Section, elset=BAR, material=STIFF\n0.01\n*Embedded Element, "
+           "host elset=HOST\nBAR\n*Step\n*Static\n*Boundary\nFIX, 1, 3\n*Cload\nTIP, 1, 1.\n"
+           "*Node Print, nset=FIX, totals=YES\nRF\n*End Step\n")
+    body, conv, rep = convert_str(emb)
+    assert conv.geom.nsets["FIX_RF"] == [1, 4, 5, 8, 11] and "embedded nodes (1)" in rep.text()
+    body, conv, rep = convert_str(emb.replace("11, 0., 0.5, 0.5", "11, 0.25, 0.5, 0.5"))
+    assert "FIX_RF" not in body and "RF over node set FIX: embedded nodes (1) are tied" in rep.text()
+    # a connector's spring reaches its held node through a helper's DOF: warned
+    conn = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 0., 0.\n*Element, type=B31, elset=BM\n1, 1, 2\n"
+            "*Element, type=CONN3D2, elset=CN\n2, 2, 3\n*Nset, nset=HELD\n2\n*Material, name=S\n*Elastic\n"
+            "1000., 0.3\n*Beam Section, elset=BM, material=S, section=RECT\n0.1, 0.1\n0., 0., -1.\n"
+            "*Connector Section, elset=CN, behavior=BUSH\nCARTESIAN,\n*Connector Behavior, name=BUSH\n"
+            "*Connector Elasticity, component=1\n10.\n*Connector Elasticity, component=2\n10.\n"
+            "*Connector Elasticity, component=3\n10.\n*Step\n*Static\n*Boundary\nHELD, 1, 6\n1, 1, 6\n"
+            "*Cload\n3, 1, 1.\n*Node Print, nset=HELD, totals=YES\nRF\n*End Step\n")
+    body, conv, rep = convert_str(conn)
+    assert "RF over node set HELD: its nodes take the forces of connector components written through " \
+        "a helper node" in rep.text()
+
+
+def test_split_element_named_by_label_takes_all_its_plies():
+    # *MODEL CHANGE naming a composite continuum shell split into plies by its label removed
+    # ply 1 only; it takes every ply now, as element sets, loads and initial conditions do
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 0.2\n"
+            "6, 1., 0., 0.2\n7, 1., 1., 0.2\n8, 0., 1., 0.2\n9, 2., 0., 0.\n10, 2., 1., 0.\n11, 2., 0., 0.2\n"
+            "12, 2., 1., 0.2\n*Element, type=SC8R, elset=LAM\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "2, 2, 9, 10, 3, 6, 11, 12, 7\n*Nset, nset=FIX\n1, 4, 5, 8\n*Elset, elset=E2\n2\n"
+            "*Material, name=M\n*Elastic\n100., 0.3\n*Shell Section, elset=LAM, composite\n"
+            "0.1, 3, M, 0.\n0.1, 3, M, 90.\n*Initial Conditions, type=STRESS\n1, 10., 0., 0., 0., 0., 0.\n"
+            "*Step\n*Static\n*Boundary\nFIX, 1, 3\n*Model Change, remove\n2\n*Model Change, type=ELEMENT, add\n"
+            "E2, 1\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert conv._ply_ids == {1: [1, 3], 2: [2, 4]}
+    assert _card_at(body, "*MODEL CHANGE, TYPE=ELEMENT, REMOVE") == ["2, 4"]
+    assert _card_at(body, "*MODEL CHANGE, TYPE=ELEMENT, ADD") == ["E2, 1, 3"]
+    assert [l.split(",")[0] for l in _card_at(body, "*INITIAL CONDITIONS, TYPE=STRESS")] == ["1"] * 8 + ["3"] * 8
+    assert conv._pieces_data(["7, 8, 9, 10, 11, 12, 13, 1, 2"]) == ["7, 8, 9, 10, 11, 12, 13, 1", "3, 2, 4"]
+
+
 def test_contact_defaults_warned_between_1_and_3_percent():
     # PR 63's review, bound set by PR 66's (STICK_SLOPE_WARN 3 %): material 1 between 1 % and 3 %
     # of the softest contacting body: no repair (2.23's value stays), but warned and flagged
@@ -34323,6 +34480,233 @@ def test_notes_every_cae_deck_got_are_gone_where_nothing_is_lost():
     enr = "*Enrichment, name=Crack-1, type=PROPAGATION CRACK, elset=EALL\n"
     body, conv, rep = convert_str(HEX_MODEL + enr + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
     assert "Output variable STATUSXFEM dropped" in rep.text(), rep.text()
+
+
+T193_SKIN = """*HEADING
+skin plain
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*NSET, NSET=FAR
+2,3,6,7
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*ELEMENT, TYPE=S4, ELSET=SKIN
+2, 5,6,7,8
+*SHELL SECTION, ELSET=SKIN, MATERIAL=S
+0.2
+*NSET, NSET=SUP
+5,6,7,8
+*NSET, NSET=BOTF
+1,2,3,4
+*STEP
+*STATIC
+*BOUNDARY
+SUP, 1, 6
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+T193_COUP_BEAM = """*HEADING
+kin ref on beam
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*NSET, NSET=FAR
+2,3,6,7
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*NODE
+100, -1., .5, .5
+101, -2., .5, .5
+*ELEMENT, TYPE=B31, ELSET=BM
+5, 100, 101
+*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT
+0.2, 0.2
+0., 0., -1.
+*NSET, NSET=RP
+100
+*SURFACE, NAME=SF
+1, S6
+*COUPLING, REF NODE=100, SURFACE=SF, CONSTRAINT NAME=C1
+*KINEMATIC
+*STEP
+*STATIC
+*BOUNDARY
+RP, 1, 6
+*CLOAD
+FAR, 1, 1.
+FAR, 2, .5
+101, 3, 1.
+*NODE PRINT, NSET=RP, TOTALS=YES
+RF
+*END STEP
+"""
+
+
+def test_rf_warned_at_held_shell_nodes_on_a_solid():
+    """PR #65 review: an S4 skin sharing nodes 5-8 with a C3D8, held there, printed RF 0 at every
+    node for an applied (4, 0, -2) on ccx 2.23 and 2.24 (a B31 end on a held solid node: a total
+    of (-2.85, 0.36, -0.5) for (5, 0, -3)): ccx joins them by its own knot equations, which its RF
+    leaves out, and no converter node holds the rest: warned where the deck asks for RF, no
+    flag.  A solid held alone is not warned."""
+    body, conv, rep = convert_str(T193_SKIN)
+    assert "RF at held node(s) 5, 6, 7, 8 (shell, membrane, beam or truss nodes on a solid) is short" in rep.text()
+    assert not conv.reduced_physics, conv.reduced_physics
+    plain = T193_SKIN.replace("*ELEMENT, TYPE=S4, ELSET=SKIN\n2, 5,6,7,8\n*SHELL SECTION, ELSET=SKIN, "
+                              "MATERIAL=S\n0.2\n", "")
+    assert "RF at held node" not in convert_str(plain)[2].text()
+
+
+def test_rf_warned_at_a_held_coupling_reference_node_on_a_beam():
+    """PR #65 review: a kinematic (or distributing) coupling whose reference node is a beam node,
+    written as a *RIGID BODY (or *EQUATIONs) on that node: its RF printed the beam's (0, 0, -1)
+    for an applied (-4, -2, -1) on ccx 2.23 and 2.24, the coupling's share left out: warned,
+    no flag.  A free reference node prints the whole reaction: not warned."""
+    for kind in ("KINEMATIC", "DISTRIBUTING"):
+        body, conv, rep = convert_str(T193_COUP_BEAM.replace("*KINEMATIC\n", f"*{kind}\n"))
+        assert "RF at held node(s) 100 (coupling reference nodes that belong to an element)" in rep.text(), kind
+        assert not conv.reduced_physics, conv.reduced_physics
+    free = T193_COUP_BEAM.replace("*ELEMENT, TYPE=B31, ELSET=BM\n5, 100, 101\n", "").replace(
+        "*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT\n0.2, 0.2\n0., 0., -1.\n", "").replace("101, 3, 1.\n", "")
+    assert "RF at held node" not in convert_str(free)[2].text()
+
+
+T193_M3D8R_C3D20 = """*HEADING
+p4
+*NODE
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,0,0,1
+6,1,0,1
+7,1,1,1
+8,0,1,1
+9,.5,0,0
+10,1,.5,0
+11,.5,1,0
+12,0,.5,0
+13,.5,0,1
+14,1,.5,1
+15,.5,1,1
+16,0,.5,1
+17,0,0,.5
+18,1,0,.5
+19,1,1,.5
+20,0,1,.5
+*ELEMENT, TYPE=C3D20, ELSET=B
+1, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+17,18,19,20
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*ELEMENT, TYPE=M3D8R, ELSET=SKIN
+2, 5,6,7,8,13,14,15,16
+*MEMBRANE SECTION, ELSET=SKIN, MATERIAL=S
+0.2
+*NSET, NSET=SUP
+5,6,7,8,13,14,15,16
+*NSET, NSET=BOTF
+1,2,3,4,9,10,11,12
+*STEP
+*STATIC
+*BOUNDARY
+SUP, 1, 3
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+T193_TRUSS_ON_SOLID = """*HEADING
+p3
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*NODE
+9, -1.,0.,1.
+*ELEMENT, TYPE=T3D2, ELSET=TR
+2, 9, 5
+*SOLID SECTION, ELSET=TR, MATERIAL=S
+0.01
+*NSET, NSET=SUP
+5,6,7,8,9
+*NSET, NSET=BOTF
+1,2,3,4
+*STEP
+*STATIC
+*BOUNDARY
+5,1,3
+6,1,3
+7,1,3
+8,1,3
+9,2,3
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+9, 1, -3.
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+
+def test_rf_warning_not_on_quadratic_membranes_on_a_solid():
+    """PR #65 re-review: an M3D8R (or M3D8) on a C3D20, held at the shared nodes, was warned
+    although the converter writes the membrane as solids on nodes of their own and prints their
+    copies with the set: total (-8, 0, 4) exactly on ccx 2.23 and 2.24 -- not warned now."""
+    for typ in ("M3D8R", "M3D8"):
+        body, conv, rep = convert_str(T193_M3D8R_C3D20.replace("TYPE=M3D8R", f"TYPE={typ}"))
+        assert "RF at held node" not in rep.text(), (typ, rep.text())
+
+
+def test_rf_warning_on_trusses_on_a_solid():
+    """PR #65 re-review: a T3D2 on a held C3D8 node was left out of the warning, yet that node
+    prints the truss's (3, 0, 0) alone and the set (-2.85, 0.36, -0.5) for an applied (1, 0, -2),
+    on ccx 2.23 and 2.24: warned now (no converter copy there: ccx's own knot)."""
+    body, conv, rep = convert_str(T193_TRUSS_ON_SOLID)
+    assert "RF at held node(s) 5 (shell, membrane, beam or truss nodes on a solid) is short" in rep.text()
+    assert not conv.reduced_physics, conv.reduced_physics
 
 
 def test_review_66_e1_counts_every_load_that_leaves_stress():
