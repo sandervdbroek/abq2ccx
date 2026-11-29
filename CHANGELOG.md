@@ -13,7 +13,34 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Ties the converter decides itself.** A `*TIE` or a tied contact pair between solid parts,
+  and a solid part tied to a shell's face, is now written as equations that tie each slave node
+  within Abaqus' position tolerance to its nearest master point, the other nodes free, as
+  Abaqus does. CalculiX's own tie search is no longer used for them: it could tie an overhang
+  beyond the tolerance, tie nodes through a thin part, across a channel or to a wedge's other
+  face, mix the tolerances of a deck's ties, drop the tie at a node with a boundary condition,
+  and tie both sides of a shell to one face. Ties of shells, membranes and plane elements keep
+  their previous forms.
+
 ### Details
+
+* **Ties as equations** — a planner (`_plan_tie_equations`, `_tie_equation_plan`) takes every
+  `*TIE` line and tied `*CONTACT PAIR` line on solid elements (and a solid slave on a shell
+  master's sides) and writes per slave node within the tolerance (given; Abaqus' default; a
+  pair's `ADJUST`) one row per tied DOF to its nearest master point (`face_nearest`: Newton on
+  3-, 4-, 6- and 8-node faces, the face's edges where the point lies beyond it): u = Σ N_i u_i,
+  the temperature too where a step solves for it, a shell master through θ × d at knot beams;
+  the node moved onto the point unless `ADJUST=NO`; faces between two solid elements left out;
+  a held slave DOF settled by moving the dependent; one note per line with the counts and the
+  tolerance, no reduced-physics flag. Lines the rows cannot carry (shell, membrane and plane
+  slaves, `TIED NSET`, `ADJUST=NO` with a gap in an `NLGEOM` deck, a slave node within a shell
+  master, an Abaqus/Explicit deck with a shell master) keep the previous `*TIE` and its rules,
+  pooled with the deck's other `*TIE` cards only. 100,000 slave nodes on one tie convert in about
+  14 s. Validate: `tie_equations_nearest` (the shapes where ccx's search mis-tied, against an
+  independent nearest-point projection, and a soft shell master's closed-form slide) and
+  `tie_equation_procedures` (merged-mesh twins in frequency, buckling, implicit and explicit
+  dynamics, heat transfer, coupled steps). `docs/compatibility.md`: the node-to-surface
+  weights' patch-test error on unlike meshes (4.1 %, as ccx's tie).
 
 ## 1.8.0 (November 2026)
 
