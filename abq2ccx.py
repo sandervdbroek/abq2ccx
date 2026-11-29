@@ -24173,7 +24173,9 @@ class _Materials:
         an unconnected held C3D8 in the deck, 0.5077 with an S4 or a C3D20 instead (2.23: 0.383
         in all); review C1's CPS4R / CPE4R decks 4.42e-3 / 4.25e-3 alone, 5.30e-3 / 5.22e-3
         with the C3D8 (2.23 5.64e-3 / 5.37e-3; their static tip 6.20e-3 / 5.83e-3 on both).
-        In-plane wave dynamics of the S4R strip agree on both versions with and without.  No
+        conda-forge's 2.24 build gives the tag build's numbers to every digit (the same
+        allocation.f).  In-plane wave dynamics of the S4R strip agree on both versions with and
+        without.  No
         reference settles which of 2.23 and 2.24-with-an-element is right for these decks (the
         two integrate the step on other increment paths), so nothing is written: warned,
         reduced physics.  Rule: an implicit dynamic step (*DYNAMIC without EXPLICIT, a
