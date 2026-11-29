@@ -1033,8 +1033,6 @@ entries. The GitHub release notes use the same section.
 * **Flags that did nothing say so** — `--check` with `--run`, `-o` with `--outdir` and `--ccx`
   without `--run` print a line; `--strict --run` says why ccx was not run; a negative
   `--max-ply-elements` is a usage error.
-* **Unreadable inputs** — a folder, a file without read permission or a binary file now fails
-  with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
 * **Logs, `-o -` and Fortran comments** — a `.log` that abq2ccx did not write is not
   overwritten, with a message (its own: the whole first line of its logs and crash logs; a log
   from before 1.7, the report alone, only beside a deck it wrote); nor `--run`'s
@@ -1044,8 +1042,8 @@ entries. The GitHub release notes use the same section.
   only with the keyword right after the `*` and, when it gives parameters, one the keyword
   takes or a value (`*     NODE, element numbers` and `*STEP, uses` are comments), and one
   warning names a line that starts with a keyword but is read as source.
-* **Unreadable inputs** — a folder, a file without read permission, a binary or UTF-16 file now
-  fail with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
+* **Unreadable inputs** — a folder, a file without read permission or a binary file now fails
+  with "cannot read …: why" (was "no Abaqus keywords found", with binary bytes echoed).
   Control characters and bytes that are no UTF-8 reach the terminal as escapes.
 * **API** — `convert_text` reads the text through `read_blocks(name, report, text=, base_dir=)`
   instead of a temporary file in `base_dir`; the report names it `<text>` (`name=`).
