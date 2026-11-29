@@ -14334,6 +14334,182 @@ def check_tie_equation_procedures(ccx, env, tmp, shared):
     return failures
 
 
+def tie_skin_deck(merged, step, tri=False):
+    """An S4 skin (0.5 thick) on the top face of a C3D8 cantilever (20 x 4 x 2, 8 x 2 x 2): with
+    ``merged`` the skin on the block's own nodes, else on nodes of its own tied by a *TIE (slave
+    SKIN's SNEG side, master the block's top faces); ``step``: static, static_bc (a BC on the
+    skin's y = 0 edge, slave DOFs whose master is free), frequency, nlgeom (the fixed end turned
+    rigidly 30 degrees about y with a tip load), buckle (the tip pushed along -x); ``tri``: each
+    skin quadrilateral as two S3."""
+    nx, ny, nz = 8, 2, 2
+    X, nid = {}, {}
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                nid[(i, j, k)] = n = 1 + i + (nx + 1) * (j + (ny + 1) * k)
+                X[n] = (20.0 * i / nx, 4.0 * j / ny, 2.0 * k / nz)
+    els = []
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(nx):
+                c = [nid[(i + a, j + b, k + h)] for h in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                els.append((1 + i + nx * (j + ny * k), c))
+    sn = {(i, j): nid[(i, j, nz)] if merged else 10001 + i + (nx + 1) * j for j in range(ny + 1) for i in range(nx + 1)}
+    for (i, j), n in sn.items():
+        X[n] = (20.0 * i / nx, 4.0 * j / ny, 2.0)
+    skin = [(20001 + i + nx * j, [sn[(i, j)], sn[(i + 1, j)], sn[(i + 1, j + 1)], sn[(i, j + 1)]])
+            for j in range(ny) for i in range(nx)]
+    if tri:
+        skin = [t for e, c in skin for t in ((e, [c[0], c[1], c[2]]), (e + 1000, [c[0], c[2], c[3]]))]
+    root = [n for n in sorted(X) if n < 10001 and X[n][0] == 0.0]
+    tip = nid[(nx, ny, nz)]
+    out = ["*HEADING", "skin tied to a cantilever", "*NODE, NSET=NALL"] + \
+        [f"{n}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}" for n, p in sorted(X.items())]
+    out += ["*ELEMENT, TYPE=C3D8, ELSET=BLOCK"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in els]
+    out += [f"*ELEMENT, TYPE={'S3' if tri else 'S4'}, ELSET=SKIN"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in skin]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "210000., 0.3", "*DENSITY", "7.85e-9",
+            "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M", "*SHELL SECTION, ELSET=SKIN, MATERIAL=M", "0.5"]
+    if not merged:
+        out += ["*SURFACE, NAME=TOPF"] + [f"{e}, S2" for e, c in els if X[c[4]][2] == 2.0]
+        out += ["*SURFACE, NAME=SKINS", "SKIN, SNEG", "*TIE, NAME=T1", "SKINS, TOPF"]
+    out += ["*NSET, NSET=ROOT"] + [", ".join(map(str, root[i:i + 12])) for i in range(0, len(root), 12)]
+    load = ["*CLOAD", f"{tip}, 3, 100.", f"{tip}, 2, 30.", "*DLOAD", f"{skin[len(skin) // 2][0]}, P, 5."]
+    prt = ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]
+    if step == "nlgeom":
+        c, s = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+        out += ["*STEP, NLGEOM", "*STATIC", "0.1, 1.", "*BOUNDARY"]
+        for n in root:
+            x, _, z = X[n]
+            out += [f"{n}, 1, 1, {c * x + s * z - x:.12g}", f"{n}, 2, 2, 0.", f"{n}, 3, 3, {-s * x + c * z - z:.12g}"]
+        return "\n".join(out + load + prt) + "\n"
+    out += ["*BOUNDARY", "ROOT, 1, 3"]
+    if step == "static_bc":
+        out += [f"{sn[(i, 0)]}, 2, 2" for i in range(1, nx + 1)]
+    if step == "frequency":
+        return "\n".join(out + ["*STEP", "*FREQUENCY", "6", "*END STEP"]) + "\n"
+    if step == "buckle":
+        return "\n".join(out + ["*STEP", "*BUCKLE", "3", "*CLOAD", f"{tip}, 1, -1000.", "*END STEP"]) + "\n"
+    return "\n".join(out + ["*STEP", "*STATIC"] + load + prt) + "\n"
+
+
+def tie_matching_solid_deck(kind, merged, step):
+    """A C3D8 block (4 x 2 x 1 cells) under a block of C3D4 (six per cell) or C3D6 (two per cell)
+    ``kind`` whose base nodes sit on its top nodes: with ``merged`` the same nodes, else nodes of
+    their own tied by a *TIE (slave the upper block's base faces); ``step`` static or frequency."""
+    nx, ny = 4, 2
+    nid = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)
+    X = {nid(i, j, k): (float(i), float(j), float(k)) for k in range(3) for j in range(ny + 1) for i in range(nx + 1)}
+    bnid = (lambda i, j: nid(i, j, 1)) if merged else (lambda i, j: 5001 + i + (nx + 1) * j)
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            X[bnid(i, j)] = (float(i), float(j), 1.0)
+    lower, upper = [], []
+    for j in range(ny):
+        for i in range(nx):
+            lower.append([nid(i + a, j + b, k) for k in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))])
+            w = [bnid(i + a, j + b) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))] + \
+                [nid(i + a, j + b, 2) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            if kind == "C3D6":
+                upper += [[w[0], w[1], w[2], w[4], w[5], w[6]], [w[0], w[2], w[3], w[4], w[6], w[7]]]
+                continue
+            for t in ((0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)):
+                c = [w[q] for q in t]
+                d = [[X[c[r]][s] - X[c[0]][s] for s in range(3)] for r in (1, 2, 3)]
+                if d[0][0] * (d[1][1] * d[2][2] - d[1][2] * d[2][1]) - d[0][1] * (d[1][0] * d[2][2] - d[1][2] * d[2][0]) \
+                        + d[0][2] * (d[1][0] * d[2][1] - d[1][1] * d[2][0]) < 0:
+                    c[1], c[2] = c[2], c[1]
+                upper.append(c)
+    faces = {"C3D6": {1: (0, 1, 2)}, "C3D4": {1: (0, 1, 2), 2: (0, 3, 1), 3: (1, 3, 2), 4: (2, 3, 0)}}[kind]
+    base = [(1001 + e, f) for e, c in enumerate(upper) for f, ix in faces.items() if all(X[c[q]][2] == 1.0 for q in ix)]
+    out = ["*HEADING", "node-matching tie", "*NODE, NSET=NALL"] + [f"{n}, {p[0]:g}, {p[1]:g}, {p[2]:g}" for n, p in sorted(X.items())]
+    out += ["*ELEMENT, TYPE=C3D8, ELSET=LOWER"] + [f"{1 + e}, " + ", ".join(map(str, c)) for e, c in enumerate(lower)]
+    out += [f"*ELEMENT, TYPE={kind}, ELSET=UPPER"] + [f"{1001 + e}, " + ", ".join(map(str, c)) for e, c in enumerate(upper)]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "200000., 0.3", "*DENSITY", "7.8e-9",
+            "*SOLID SECTION, ELSET=LOWER, MATERIAL=M", "*SOLID SECTION, ELSET=UPPER, MATERIAL=M"]
+    if not merged:
+        out += ["*SURFACE, NAME=BASE"] + [f"{e}, S{f}" for e, f in base] + \
+               ["*SURFACE, NAME=TOPF", "LOWER, S2", "*TIE, NAME=T1", "BASE, TOPF"]
+    fix = [n for n in sorted(X) if X[n][0] == 0.0 and n < 5001]
+    tip = [n for n in sorted(X) if X[n][0] == nx and X[n][2] == 2.0]
+    out += ["*NSET, NSET=FIX", ", ".join(map(str, fix)), "*BOUNDARY", "FIX, 1, 3"]
+    if step == "frequency":
+        return "\n".join(out + ["*STEP", "*FREQUENCY", "6", "*END STEP"]) + "\n"
+    return "\n".join(out + ["*STEP", "*STATIC", "*CLOAD"] + [f"{n}, 3, -10." for n in tip] +
+                      [f"{n}, 2, 3." for n in tip] + ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]) + "\n"
+
+
+@check("tie_node_matching", "ties whose slave nodes all sit on master nodes: an S3 skin on C3D8 faces, C3D4 and "
+       "C3D6 on C3D8, the nodal identities vs merged")
+def check_tie_node_matching(ccx, env, tmp, shared):
+    # Every tied slave node on a master node: a node-matching interface, written as the nodal
+    # identities u_s = u_m of the merged mesh whatever the face shapes.  The surface-to-surface
+    # weights of triangles on quadrilaterals smeared such a node over four (probed on 2.23 and
+    # 2.24 against the merged mesh: the S3 skin 3.5e-3 off in static, 4.5e-2 in frequency, 2.6e-2
+    # in buckling; C3D4 on C3D8 9.9e-3 / 3.4e-2 / 1.3e-2; C3D6 6.6e-3 / 3.8e-2 / 8.8e-3); now 0.
+    review_run = shared["review_run"]
+    failures = 0
+    cases = [("S3 skin", step, lambda merged, step=step: tie_skin_deck(merged, step, tri=True))
+             for step in ("static", "frequency", "buckle")]
+    cases += [(f"{kind} on C3D8", step, lambda merged, kind=kind, step=step: tie_matching_solid_deck(kind, merged, step))
+              for kind in ("C3D4", "C3D6") for step in ("static", "frequency")]
+    for what, step, deck in cases:
+        title = "B U C K L I N G" if step == "buckle" else "E I G E N V A L U E   O U T P U T"
+        read = dat_displacements if step == "static" else (lambda p, title=title: dat_eigen_table(p, title))
+        tag = "tie_match_" + re.sub(r"\W+", "_", what) + "_" + step
+        got = [review_run(deck(merged), tag + ("_merged" if merged else ""), read) for merged in (False, True)]
+        if not all(got):
+            failures += 1
+            continue
+        a, b = got
+        written = open(os.path.join(tmp, f"{tag}.inp"), encoding="utf-8").read()
+        ident = "rule: matching nodes" in " ".join(written.split()) and not re.search(r"^\*TIE", written, re.M | re.I)
+        if step == "static":
+            nodes = [n for n in b if n < 5001]
+            scale = max(abs(x) for n in nodes for x in b[n])
+            err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a.get(n, [math.inf] * 3), b[n])), scale)
+        else:
+            err = eigen_apart(a, b)
+        ok = ident and err < 1e-7
+        print(f"{'PASS' if ok else 'FAIL'}  tie_node_matching ({what}, {step}): "
+              f"{'nodal identities' if ident else 'NOT the nodal identities'} vs merged, largest difference {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
+@check("tie_shell_skin_equations", "a shell skin tied to a solid face by equations vs merged: static, a BC "
+       "on slave DOFs, frequency, NLGEOM with a 30 degree rigid turn")
+def check_tie_shell_skin_equations(ccx, env, tmp, shared):
+    # Abaqus ties a shell slave node on a solid master face at its closest point, in the
+    # translations (a solid master has no rotations): u = sum N_i u_i, the merged mesh's answer
+    # (probed on 2.23 and 2.24: to the printed digits in static, frequency, buckling, implicit
+    # dynamics and NLGEOM).  ccx's own node-surface *TIE dropped the tie in a slave DOF with a
+    # BC (1.9e-3 off here); the equations keep both, as Abaqus moves such a BC to the master.
+    review_run = shared["review_run"]
+    failures = 0
+    for step in ("static", "static_bc", "frequency", "nlgeom"):
+        read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" \
+            else dat_displacements
+        got = [review_run(tie_skin_deck(merged, step), f"tie_skin_{step}" + ("_merged" if merged else ""), read)
+               for merged in (False, True)]
+        if not all(got):
+            failures += 1
+            continue
+        a, b = got
+        written = open(os.path.join(tmp, f"tie_skin_{step}.inp"), encoding="utf-8").read()
+        rows = "*EQUATION" in written and not re.search(r"^\*TIE", written, re.M | re.I)
+        if step == "frequency":
+            err = eigen_apart(a, b)
+        else:
+            nodes = [n for n in b if n < 10001]
+            scale = max(abs(x) for n in nodes for x in b[n])
+            err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a.get(n, [math.inf] * 3), b[n])), scale)
+        ok = rows and err < 1e-7
+        print(f"{'PASS' if ok else 'FAIL'}  tie_shell_skin_equations ({step}): tied by equations "
+              f"{'(no *TIE)' if rows else '(NOT as equations)'} vs merged, largest difference {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("explicit_pair_rigid_first", "an Abaqus/Explicit contact pair naming its rigid master first")
 def check_explicit_pair_rigid_first(ccx, env, tmp, shared):
     # --- an Abaqus/Explicit contact pair with the rigid surface first ---------------------------
@@ -21614,8 +21790,10 @@ def check_t129(ccx, env, tmp, shared):
         ok = all(runs) and len(runs[0][0]) == len(runs[1][0])
         if ok:
             err, moved = max(t124_apart(a, b) for a, b in zip(runs[0][0], runs[1][0]))
-            ok = err <= (2e-6 if kind == "offset" else 1e-9) * moved and moved > 1e-3 and \
-                "whose nodes lie on the solid master faces" in " ".join(runs[0][3].split())
+            note = " ".join(runs[0][3].split())     # (an OFFSET skin: the knotted node form; the
+            ok = err <= (2e-6 if kind == "offset" else 1e-9) * moved and moved > 1e-3 and (   # rest:
+                "whose nodes lie on the solid master faces" in note if kind == "offset" else    # equations)
+                "-> *EQUATIONs" in note and "in the shell nodes' translations" in note)
             print(f"{'PASS' if ok else 'FAIL'}  t129_{kind}_{typ} ({what}): the free nodes as the "
                   f"{'knotted nodes tied' if kind == 'offset' else 'merged mesh'} ({err:.1e} apart; |u| "
                   f"{moved:.6g}; before: {before})")

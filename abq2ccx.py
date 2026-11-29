@@ -6799,8 +6799,11 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
                 return False, a, b
             g1, g2 = vdot(xa, r), vdot(xb, r)
             sa, sb = -(h22 * g1 - h12 * g2) / det, -(h11 * g2 - h12 * g1) / det
-            if abs(sa) + abs(sb) < 1e-13:
-                return True, a, b
+            # (converged: a step of 1e-9 of the face; roundoff alone makes steps of some
+            # 1e-16 x coordinates / face size, which an absolute 1e-13 never reached where the
+            # coordinates were 500 times the face: a third of the points fell back to an edge)
+            if abs(sa) + abs(sb) < 1e-9:
+                return True, a + sa, b + sb
             for _h in range(12):            # (halved where it does not come nearer)
                 d2, r2, xa2, xb2 = at(a + sa, b + sb)
                 if d2 <= d + 1e-15:
@@ -6818,7 +6821,10 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
     ok, a, b = newton(*((1 / 3, 1 / 3) if tri else (0.0, 0.0)))
     if ok and inside(a, b):
         return at(a, b)[0], a, b
-    best: Tuple[float, float, float] = (math.inf, a, b)
+    # (not converged in 30 steps — roundoff beyond some 1e6 times the face size, a slowly
+    # converging curved face — or outside: the last iterate, if a point of the face, competes
+    # with the other starts and the edges; the nearest face point found is returned)
+    best: Tuple[float, float, float] = (at(a, b)[0], a, b) if inside(a, b) else (math.inf, a, b)
     if n in (6, 8):                         # (a curved face: other interior minima)
         for s in (((0.6, 0.2), (0.2, 0.6), (0.2, 0.2)) if tri else
                   ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))):
@@ -6898,6 +6904,25 @@ def linear_face_shape(n: int, a: float, b: float) -> List[float]:
     if n == 3:
         return [1.0 - a - b, a, b]
     return [(1 - a) * (1 - b) / 4, (1 + a) * (1 - b) / 4, (1 + a) * (1 + b) / 4, (1 - a) * (1 + b) / 4]
+
+
+def face_natural_map(P: Sequence[Tuple[float, float]]) -> Callable[[Tuple[float, float]], Tuple[float, float]]:
+    """face_natural_2d(P, x) as a function of x, a triangle's or a parallelogram's constants
+    worked out once (the same arithmetic, so the same numbers)."""
+    if len(P) == 3:
+        (x0, y0), (x1, y1), (x2, y2) = P
+        det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        return lambda x: (((x[0] - x0) * (y2 - y0) - (x2 - x0) * (x[1] - y0)) / det,
+                          ((x1 - x0) * (x[1] - y0) - (x[0] - x0) * (y1 - y0)) / det)
+    u = ((P[1][0] - P[0][0] + P[2][0] - P[3][0]) / 4, (P[1][1] - P[0][1] + P[2][1] - P[3][1]) / 4)
+    v = ((P[3][0] - P[0][0] + P[2][0] - P[1][0]) / 4, (P[3][1] - P[0][1] + P[2][1] - P[1][1]) / 4)
+    det = u[0] * v[1] - u[1] * v[0]
+    skew = abs(P[0][0] - P[1][0] + P[2][0] - P[3][0]) + abs(P[0][1] - P[1][1] + P[2][1] - P[3][1])
+    if skew <= 1e-12 * (abs(u[0]) + abs(u[1]) + abs(v[0]) + abs(v[1])) and det != 0.0:   # (a parallelogram)
+        cx, cy = (P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4, (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4
+        u0, u1, v0, v1 = u[0], u[1], v[0], v[1]
+        return lambda x: (((x[0] - cx) * v1 - (x[1] - cy) * v0) / det, (u0 * (x[1] - cy) - u1 * (x[0] - cx)) / det)
+    return lambda x: face_natural_2d(P, x)
 
 
 def face_natural_2d(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> Tuple[float, float]:
@@ -39587,7 +39612,7 @@ class _Constraints:
         modal dynamic, heat transfer and coupled steps).  Lines on solid elements: a master of
         solid element faces, or of conventional shells' sides (SPOS / SNEG: through a rigid
         offset, at knot beams), a slave of solid faces or a node surface of nodes of solid
-        elements; not CYCLIC SYMMETRY, MULTISTAGE or TIED NSET lines, nor a tie to a rigid
+        elements, or of conventional shells on solid faces; not CYCLIC SYMMETRY, MULTISTAGE or TIED NSET lines, nor a tie to a rigid
         surface (_plan_rigid_ties).  The DOFs: translations where a step is mechanical, the
         temperature (11) where one solves for temperatures (ccx's tie ties it there too).  The
         lines left keep ccx's *TIE (_tie_slave_form) and pool only with each other
@@ -39661,8 +39686,15 @@ class _Constraints:
         the thickness off the nodes, u = sum N (u_i + theta_i x d) with d = +-t/2 n at knot
         beams on its nodes (probed: a soft shell between two blocks, its shear slide 0.6 % off
         the closed form; ccx's tie of both sides to one face: 0); a slave node within the shell
-        (nearer its reference surface than a quarter thickness) has no side: None.  -> {rows,
-        tied, free, tol, moved, shared, knots}."""
+        (nearer its reference surface than a quarter thickness) has no side: None.  A slave of
+        conventional shells (_shell_tie_nodes) on solid faces, in a mechanical Abaqus/Standard
+        deck, its nodes no knots: rows on DOFs 1-3 (Abaqus ties no rotation to a solid master;
+        probed on 2.23 and 2.24, an S4 skin on a C3D8 cantilever: the merged mesh to the printed
+        digits, static to NLGEOM with a 30 degree turn), distances from the shell's side ("measured
+        from the actual top or bottom side", Mesh tie constraints; not with NO THICKNESS or a
+        node-based slave); a node within the tolerance but off the face (Abaqus' rigid offset),
+        or one off it with ADJUST=NO: None (_shell_tie_slave warns).  -> {rows, tied, free, tol,
+        moved, shared, knots}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
             return None
@@ -39692,8 +39724,18 @@ class _Constraints:
                 return None
         node_based = sd[0].startswith("NODE")
         nodes = self._surface_member_nodes(slave)
-        if not nodes or not all(solid.get(n, False) for n in nodes):
+        if not nodes:
             return None
+        flat: Dict[int, float] = {}                 # a slave on conventional shells: node -> how near is on the face
+        reach = 0.0                                 # (and how far a shell's side reaches)
+        mnodes = {n for fn, _c, _n, _d in facets for n in fn}
+        if not all(solid.get(n, False) for n in nodes):     # (a master node is not tied: any element)
+            flat = self._shell_tie_nodes(sd, [n for n in nodes if n not in mnodes])
+            if not flat or half or not on_solid or self._mpc_thermal or self._explicit_deck or \
+                    any(n in self._knots for n in flat):
+                return None                         # (_shell_tie_slave: its forms and warnings)
+            if not node_based and not b.has("NO THICKNESS"):
+                reach = max(self._shell_sec[e][0] for n in flat for e in self._node_elems().get(n, ())) / 2
         given = (b.param("ADJUST" if pair else "POSITION TOLERANCE") or "").strip()
         if given:
             try:
@@ -39717,12 +39759,12 @@ class _Constraints:
                           [max(p[k] for p in ps) for k in range(3)], d))
         if not faces:
             return None
-        mnodes = {n for fn, _c, _n, _d in facets for n in fn}
-        cell = max(sum(max(hi[k] - lo[k] for k in range(3)) for _, _, lo, hi, _ in faces) / len(faces), tol, 1e-30)
+        rad = tol + reach                           # (a shell's nodes: the side's distance, Abaqus')
+        cell = max(sum(max(hi[k] - lo[k] for k in range(3)) for _, _, lo, hi, _ in faces) / len(faces), rad, 1e-30)
         grid: Dict[Tuple[int, int, int], List[int]] = {}
         for i, (_, _, lo, hi, _) in enumerate(faces):
-            for key in itertools.product(*[range(math.floor((lo[k] - tol) / cell),
-                                                 math.floor((hi[k] + tol) / cell) + 1) for k in range(3)]):
+            for key in itertools.product(*[range(math.floor((lo[k] - rad) / cell),
+                                                 math.floor((hi[k] + rad) / cell) + 1) for k in range(3)]):
                 grid.setdefault(key, []).append(i)
         rows: List[List[Tuple[int, int, float]]] = []
         knots: set = set()
@@ -39749,11 +39791,15 @@ class _Constraints:
                 for e in self._resolve_elements(token):
                     fs, corners = self._facet(e, face, types)
                     if len(fs) != corners or corners not in (3, 4):
-                        s2s, why_n2s = False, "quadratic faces"
+                        s2s, why_n2s = False, "shell edges" if corners == 2 else "quadratic faces"
                     sfaces.append(fs)
         mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
         s2s_nodes = fell = off_master = 0
         coarse = None                               # (slave facets this many times the master's)
+        # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
+        # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
+        meps = 1e-4 * self._mean_diagonal([fc[1] for fc in faces])
+        match: Dict[int, int] = {}
         if s2s and sfaces:
             r = self._mean_diagonal([[xyz[n] for n in f] for f in sfaces]) / \
                 max(self._mean_diagonal([fc[1] for fc in faces]), 1e-300)
@@ -39765,18 +39811,24 @@ class _Constraints:
             for i in grid.get(tuple(math.floor(p[k] / cell) for k in range(3)), ()):
                 _, _, lo, hi, _ = faces[i]
                 box = math.sqrt(sum(max(lo[k] - p[k], 0.0, p[k] - hi[k]) ** 2 for k in range(3)))
-                if box <= tol:
+                if box <= rad:
                     cands.append((box, i))
             for box, i in sorted(cands):
                 if best is not None and box > best[0] + 1e-12 * cell:
                     break
                 d, a, c = face_nearest(faces[i][1], p)
-                if d <= tol and (best is None or d < best[0] - 1e-12 * cell):
+                if d <= rad and (best is None or d < best[0] - 1e-12 * cell):
                     best = (d, i, a, c)
             if best is None:
                 continue
             d, i, a, c = best
+            if flat and d > flat[n] and (reach or not adjust):
+                return None                         # (off the face: Abaqus ties it through a rigid offset)
             fn, off = faces[i][0], faces[i][4]
+            if not half:
+                dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
+                if dm <= meps:
+                    match[n] = m0
             N = _shape("area", len(fn), a, c)[0]
             if rigid and (n in rigid or any(fn[j] in rigid for j in range(len(fn)) if abs(N[j]) > 1e-9)):
                 return None                         # (a rigid body's or coupling's node: ccx's tie)
@@ -39824,20 +39876,55 @@ class _Constraints:
                     moved[n] = q
             else:
                 gap = max(gap, d)
+        if not half and ties and all(n in match for n in ties):
+            # (the mortar weights of unlike faces, triangles on quadrilaterals, smear a node that
+            # sits on a master node: probed, an S3 skin on C3D8 faces 1.6e-2 off the merged mesh)
+            mech = tuple(k for k in dofs if k <= 3)
+            rows, moved = [], {}
+            for n in ties:
+                m = match[n]
+                rows += [[(n, k, 1.0), (m, k, -1.0)] for k in mech]
+                if 11 in dofs:
+                    rows.append([(n, 11, 1.0), (m, 11, -1.0)])
+                ties[n] = {m: 1.0}
+                if adjust and tuple(xyz[m]) != tuple(xyz[n]):
+                    moved[n] = tuple(xyz[m])
+            s2s, s2s_nodes, fell, off_master = False, 0, 0, 0
+            why_n2s = ("matching nodes: each tied slave node on a master node, within 1e-4 of the "
+                       "master facet size, u = u_m as in a merged mesh")
         if gap > 1e-9 * cell and self._nl_any:
             return None
         nearest = None
         if not ties and keep:                       # (how far the line's nodes are: its warning)
             near = nearest_point_index([tuple(sum(p[k] for p in fc[1]) / len(fc[1]) for k in range(3))
                                         for fc in faces])
-            nearest = min(face_nearest(faces[near(xyz[n])][1], xyz[n])[0] for n in keep)
+            nearest = min(face_nearest(faces[near(xyz[n])][1], xyz[n])[0] for n in keep) - reach
         for n, q in moved.items():
             xyz[n] = q
         return {"nearest": nearest, "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": s2s_nodes,
                 "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s, "off_master": off_master,
-                "coarse": coarse,
+                "coarse": coarse, "shell": bool(flat),
                 "knots": sorted(n for n in knots if n not in self._knots)}
+
+    def _shell_tie_nodes(self, sd: Tuple[str, list], nodes: Sequence[int]) -> Dict[int, float]:
+        """The slave ``nodes`` of tie slave surface ``sd`` as conventional shells' (each node's
+        elements all SHEET_SHELLS of a read thickness, no section OFFSET; an element-based
+        surface of their sides or edges) -> node: the distance within which it lies on a face
+        (a thousandth of its thinnest shell, _shell_tie_slave's); {} otherwise."""
+        els, sec, ne = self.geom.elements, self._shell_sec, self._node_elems()
+        if not nodes or not sd[0].startswith("NODE") and any(
+                ccx_type(els[e][0]) not in SHEET_SHELLS for token, _ in sd[1]
+                for e in self._resolve_elements(token) if e in els):
+            return {}
+        out: Dict[int, float] = {}
+        for n in nodes:
+            es = ne.get(n, ())
+            if not es or any(ccx_type(els[e][0]) not in SHEET_SHELLS or e not in sec or sec[e][1] != 0.0
+                             or not sec[e][0] > 0.0 for e in es):
+                return {}
+            out[n] = 1e-3 * min(sec[e][0] for e in es)
+        return out
 
     def _mortar_weights(self, sfaces: List[List[int]], faces: list, grid: dict, cell: float, tol: float
                         ) -> Tuple[Dict[int, List[Tuple[int, float]]], set]:
@@ -39892,6 +39979,7 @@ class _Constraints:
             hi = [max(q[k] for q in P) + tol for k in range(3)]
             pts: List[Tuple[List[float], float, int, List[float]]] = []    # (phi, weight, master face, N)
             seen: set = set()
+            nats = face_natural_map(S)
             for key in itertools.product(*[range(math.floor(lo[k] / cell), math.floor(hi[k] / cell) + 1) for k in range(3)]):
                 for j in grid.get(key, ()):
                     if j in seen:
@@ -39906,13 +39994,20 @@ class _Constraints:
                         continue
                     for n in sf:
                         near.setdefault(n, set()).add(j)
-                    pts += [(linear_face_shape(k_s, *face_natural_2d(S, x)), w, j,
-                             linear_face_shape(len(fm), *face_natural_2d(Q, x))) for x, w in polygon_points(clip)]
+                    natq = face_natural_map(Q)
+                    pts += [(linear_face_shape(k_s, *nats(x)), w, j, linear_face_shape(len(fm), *natq(x)))
+                            for x, w in polygon_points(clip)]
             if abs(sum(w for _p, w, _j, _N in pts) - area) > 1e-9 * area:
                 partial.update(sf)                  # (not wholly on the master, or on it twice)
                 continue
-            M = [[sum(ph[i] * ph[k] * w for ph, w, _j, _N in pts) for k in range(k_s)] for i in range(k_s)]
-            D = [sum(ph[i] * w for ph, w, _j, _N in pts) for i in range(k_s)]
+            M = [[0.0] * k_s for _ in range(k_s)]  # (one pass, each sum in the points' order)
+            D = [0.0] * k_s
+            for ph, w, _j, _N in pts:
+                for i in range(k_s):
+                    Mi, pi = M[i], ph[i]
+                    D[i] += pi * w
+                    for k in range(k_s):
+                        Mi[k] += pi * ph[k] * w
             inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
             if any(col is None for col in inv):
                 partial.update(sf)
@@ -39920,10 +40015,11 @@ class _Constraints:
             A = [[D[i] * inv[k][i] for k in range(k_s)] for i in range(k_s)]   # (M symmetric)
             acc: Dict[Tuple[int, int], float] = {}
             for ph, w, j, Nm in pts:
+                fm = faces[j][0]
                 for i in range(k_s):
-                    psi = sum(A[i][k] * ph[k] for k in range(k_s)) * w
+                    psi = sum(map(operator.mul, A[i], ph)) * w
                     cov[sf[i]] = cov.get(sf[i], 0.0) + psi
-                    for jm, m in enumerate(faces[j][0]):
+                    for jm, m in enumerate(fm):
                         acc[i, m] = acc.get((i, m), 0.0) + psi * Nm[jm]
             for (i, m), v in acc.items():
                 row = num.setdefault(sf[i], {})
@@ -39974,6 +40070,8 @@ class _Constraints:
              f"the slave surface's edge or not integrable)"
              if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
              f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
+            (", in the shell nodes' translations (a solid master has no rotations to tie them to)"
+             if plan.get("shell") else "") +
             f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
             f"position tolerance {tol} left free, as in Abaqus" +
             (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
