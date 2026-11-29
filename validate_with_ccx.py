@@ -151,14 +151,20 @@ def find_ccx():
     return A.find_ccx()
 
 
+# The ccx version the checks convert for: the one of the ccx that runs (abq2ccx.ccx_target_for,
+# as --run converts; main sets it), so that each check tests the deck that ccx is meant to get
+TARGET = None
+
+
 def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx_version=None):
-    """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: the converter's default);
-    returns the report and the converter (``setup``: called with the converter before it
-    converts)."""
+    """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: TARGET, the running
+    ccx's); returns the report and the converter (``setup``: called with the converter before
+    it converts)."""
     rep = A.Report()
     blocks = A.read_blocks(path, rep)
     conv = A.Converter(rep, type("O", (), {"solid_dof": False, "approximate": approximate,
-                                           "abaqus_umat": abaqus_umat, "ccx_version": ccx_version})())
+                                           "abaqus_umat": abaqus_umat,
+                                           "ccx_version": ccx_version or TARGET})())
     if setup is not None:
         setup(conv)
     body = conv.convert(blocks)                     # convert first: the header lists warnings
@@ -15652,7 +15658,7 @@ def check_review1(ccx, env, tmp, shared):
     raw = A.read_blocks(src, A.Report())
     del raw[next(k for k, b in enumerate(raw) if b.keyword == "END STEP")]     # (read_blocks')
     rep = A.Report()
-    body = A.Converter(rep, type("O", (), {"solid_dof": False})()).convert(raw)
+    body = A.Converter(rep, type("O", (), {"solid_dof": False, "ccx_version": TARGET})()).convert(raw)
     with open(inp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(rep.header_comment_lines() + body) + "\n")
     d, status, out = run_ccx(ccx, env, inp)
@@ -22733,7 +22739,9 @@ def main(argv=()):
         print("CalculiX (ccx) not found — skipping end-to-end validation.")
         print(f"Install CalculiX {A.CCX_VERSIONS[-1]} to enable it: {A.CCX_INSTALL}")
         return 0
-    print("\n".join(ccx_header(ccx, env)) + "\n")
+    global TARGET
+    TARGET = A.ccx_target_for(A.ccx_version(ccx, {**os.environ, **env}))
+    print("\n".join(ccx_header(ccx, env)) + f"\nConverting for ccx {TARGET}.\n")
     if len(checks) < len(CHECKS):
         print(f"Running {len(checks)} of {len(CHECKS)} checks: "
               f"{', '.join(c.name for c in checks)}\n")

@@ -13,9 +13,11 @@
   environment's ccx on Windows needs no `conda activate`: it runs with the folders activation
   would put on `PATH` (`ccx` first, then upstream's `ccx_2.24`, `ccx_2.23`, ...). `--run` prints
   the ccx and version it runs, converts for that version, and warns if it is not 2.23 or 2.24,
-  the versions the converter targets. Without `--run` it converts for 2.23 unless
-  `--ccx-version 2.24` says otherwise; a few cards differ between them
-  ([compatibility](compatibility.md#version-notes)).
+  the versions the converter targets. Without `--run` it converts for 2.24 unless
+  `--ccx-version 2.23` says otherwise: a few cards differ between them, and a deck written for
+  2.24 marks each with `** abq2ccx: needs ccx 2.24` (ccx 2.23 gives other results with them,
+  without an error; [compatibility](compatibility.md#version-notes)). The report says which
+  version a deck was written for.
 
 ## Command line
 
@@ -42,7 +44,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--solid-dof` | expand `ENCASTRE`/`PINNED`/`*SYMM` to DOFs 1–3 only (solid-only models) |
 | `--approximate` | allow the physics approximations [below](#--approximate), each flagged `[APPROX]` |
 | `--abaqus-umat` | write `*USER MATERIAL` materials for ccx's Abaqus-UMAT interface, to run a ccx built with the deck's UMAT ([below](#--abaqus-umat)) |
-| `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.23; with `--run`, the version of the ccx that runs) |
+| `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.24; with `--run`, the version of the ccx that runs) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
 | `--check` | parse, convert and report; write nothing |
 | `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
@@ -107,6 +109,9 @@ and an input skipped:
 | `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
 | `ok` | no finding, no failure |
 | `reduced_physics` | what ccx's model drops or replaces of the deck's |
+| `reduced_physics_ccx_223` | those of them that ccx 2.24 would not have (ccx 2.23 defects; always an empty list for a 2.24 target) |
+| `ccx_target` | the ccx version the deck was written for |
+| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them to other results |
 | `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
@@ -372,7 +377,7 @@ the deck's materials and sections keep its name with a suffix (`_PLANE_STRESS`, 
 | `ABQ2CCX_BC*` | node subsets of a BC card that the converter partly moved or removed |
 | `ABQ2CCX_TR*`, `ABQ2CCX_OR*`, `ABQ2CCX_PLY*`, `ABQ2CCX_AXES*` | synthesized `*TRANSFORM` node sets and `*ORIENTATION`s (spherical transforms, rotation-node axes, composite ply angles and directions, shell, membrane and continuum-shell material directions) |
 | `<elset>_P<k>`, `<elset>_AX<k>` | the element groups of a composite / plain shell or membrane section whose material directions are written group by group |
-| `<elset>_PLY<k>`, `…_ORI`, `…_AXES`; `<set>_S<k>_PLIES` | the ply solids of a composite continuum-shell section from ply `k` on (one material and layer angle), their orientation and per-element axes (a plain section's: `<elset>_ORI`, `<elset>_AXES`); the ply faces a surface or face load names |
+| `<elset>_PLY<k>`, `…_ORI`, `…_AXES`; `<set>_S<k>_PLIES` | the ply solids of a composite continuum-shell section from ply `k` on (one material and layer angle), their orientation and per-element axes (a plain section's: `<elset>_ORI`, `<elset>_AXES`); the ply faces a surface or face load names by that set (a line naming an element by number names its ply solids by theirs) |
 | `ABQ2CCX_VEL*`, `ABQ2CCX_ACC*` | amplitudes that integrate velocity and acceleration BCs |
 | `ABQ2CCX_TP*`, `ABQ2CCX_OUTPUT*` | generated `*TIME POINTS` and output node sets |
 | `ABQ2CCX_<material>` | a `*USER MATERIAL` whose name would make ccx run one of its own routines, renamed so ccx stops instead |

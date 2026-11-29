@@ -174,8 +174,8 @@ The [architecture guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs
   and sanity-check the results.
 
 Validated on CalculiX 2.23 (conda-forge's `calculix` 2.23 build 2) and 2.24 (built from its
-sources). The converter writes for 2.23 unless told otherwise: `--ccx-version 2.24`, or
-`--run` with a 2.24 ccx.
+sources). The converter writes for 2.24, what `conda install -c conda-forge calculix`
+installs; on ccx 2.23 pass `--ccx-version 2.23` (`--run` converts for the ccx it runs).
 
 ## Examples
 

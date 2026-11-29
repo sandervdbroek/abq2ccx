@@ -207,7 +207,9 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 
 ## Version notes
 
-* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.23; `--run` takes the binary's)
+* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.24, before this release 2.23;
+  `--run` takes the binary's; a build that says "Version DEVELOPMENT" gets 2.24, as the git
+  sources have been 2.24 or later since its release)
   and validated on both: 2.23 is conda-forge's `calculix` 2.23 build 2, 2.24 a build of the
   v2.24 sources (it says "Version DEVELOPMENT"; conda-forge's 2.24 build carries patches and was
   not tried). Per target: the explicit stable-increment factors (2.24 raised C3D8R's from 0.625
@@ -215,6 +217,17 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   times larger), the hyperelastic D1 that ccx replaces (2.23 |D1| < 1e-10, 2.24 D1 < 1e-30), and
   `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state variables (2.23 reads the first line
   of a card only, so one card per integration point, values 7+ lost; 2.24 one card).
+* A deck written for 2.24 and run on 2.23: every card that 2.23 runs to other results is
+  marked `** abq2ccx: needs ccx 2.24`, saying what 2.23 does with it, and the report names
+  them (`--json`: `needs_ccx_224`; `--run` on an older ccx warns with them). Over the corpus
+  and the examples the targets differ in two kinds of card: `*INITIAL CONDITIONS,
+  TYPE=SOLUTION` in one card (50 decks; 2.23 reads 6 state variables of the first point and
+  starts the rest at 0) and an explicit step's output `FREQUENCY` from 2.24's stable
+  increment (35 decks; 2.23's increment is 1.5 times smaller on `C3D8R`-based elements and 7.2
+  times on `C3D8I`-based ones, so it writes that much more output: a bar probed with 20 frames
+  asked, 32 and 158). Two more exist in the converter: `*BOUNDARY, FIXED` on a `*TRANSFORM`
+  node's translation in an explicit step (2.23 holds the global component) and a `*DAMAGE
+  INITIATION` on another material than the deck's last (2.23 gives it to the last one).
 * For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
   constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
   a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24), except where that is degenerate:
