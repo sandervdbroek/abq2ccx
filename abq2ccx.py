@@ -11408,8 +11408,10 @@ class _Mesh:
         the reviews of this change found each (up to 80 % off a per-side twin, or ccx stopped),
         and no rule that splits the tie predicts ccx's search on every shape.  So the tie is
         ambiguous where some slave node has, within the tolerance, a master face more than
-        TIE_SAFE_DEG off its nearest face, or not joined to that face through faces within the
-        tolerance.  A master of solid element faces (S1-S6) or of shell, membrane, rigid or
+        TIE_SAFE_DEG off its nearest face, not joined to that face through faces within the
+        tolerance, or shared by two solid elements; and where ccx would tie a slave node that
+        lies farther than the tolerance from the master, which Abaqus leaves free
+        (_ccx_ties_beyond: ccx's walk followed node by node).  A master of solid element faces (S1-S6) or of shell, membrane, rigid or
         surface element sides (SPOS / SNEG) is analysed; any other ("unknown": shell edges,
         plane faces, node surfaces) is left as before, without the tolerance."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
@@ -11454,7 +11456,9 @@ class _Mesh:
             return "safe", ""
         # faces two solid elements share (a master given as S6 of a row of elements): no node
         # outside the body is nearest to one, but ccx's search can end there (a wedge 5 % off)
-        keys = {frozenset(facets[j][0][:facets[j][1]]): j for j in solid}
+        keys: Dict[frozenset, List[int]] = {}       # (a face listed twice: both its facets)
+        for j in solid:
+            keys.setdefault(frozenset(facets[j][0][:facets[j][1]]), []).append(j)
         touched = set().union(*keys) if keys else set()
         shared: Dict[frozenset, int] = {}
         for e, (typ, conn) in self.geom.elements.items():
@@ -11465,7 +11469,7 @@ class _Mesh:
                 key = frozenset(fn[:cs]) if cs in (3, 4) else None
                 if key in keys:
                     shared[key] = shared.get(key, 0) + 1
-        inner = {keys[k] for k, c in shared.items() if c > 1}
+        inner = {j for k, c in shared.items() if c > 1 for j in keys[k]}
         sides: Dict[frozenset, List[int]] = {}      # facet edge -> the facets on it
         for j, (fn, nc, _n) in enumerate(facets):
             cs = fn[:nc]
@@ -11516,7 +11520,164 @@ class _Mesh:
                 if not any(vdot(facets[j][2], facets[g][2]) > safe + 1e-9 for g in base):   # (60: off)
                     return "ambiguous", (f"slave node {n} lies within it of a master face more than "
                                          f"{fmt_num(self.TIE_SAFE_DEG)} degrees off its nearest one")
+        beyond = self._ccx_ties_beyond(nodes, md, tol)
+        if beyond:
+            return "ambiguous", (f"ccx would tie {len(beyond)} slave node(s) farther than it from the "
+                                 f"master (node {beyond[0]}), which Abaqus leaves free")
         return "safe", ""
+
+    # ccx's master faces (triangucont.f, gentiedmpc.f): the face's nodes by face number (hexahedra,
+    # tetrahedra, wedges; corners first) and their triangles (face-local node numbers)
+    _CCX_FACE_HEX = ((4, 3, 2, 1, 11, 10, 9, 12), (5, 6, 7, 8, 13, 14, 15, 16), (1, 2, 6, 5, 9, 18, 13, 17),
+                     (2, 3, 7, 6, 10, 19, 14, 18), (3, 4, 8, 7, 11, 20, 15, 19), (4, 1, 5, 8, 12, 17, 16, 20))
+    _CCX_FACE_TET = ((1, 3, 2, 7, 6, 5), (1, 2, 4, 5, 9, 8), (2, 3, 4, 6, 10, 9), (1, 4, 3, 8, 10, 7))
+    _CCX_FACE_WEDGE = ((1, 3, 2, 9, 8, 7), (4, 5, 6, 10, 11, 12), (1, 2, 5, 4, 7, 14, 10, 13),
+                       (2, 3, 6, 5, 8, 15, 11, 14), (3, 1, 4, 6, 9, 13, 12, 15))
+    _CCX_TRIANGLES = {3: ((1, 2, 3),), 4: ((1, 2, 4), (2, 3, 4)),
+                      6: ((1, 4, 6), (4, 2, 5), (6, 5, 3), (4, 5, 6)),
+                      8: ((1, 5, 8), (5, 2, 6), (7, 6, 3), (8, 7, 4), (8, 5, 7), (5, 6, 7))}
+
+    def _ccx_face_nodes(self, typ: str, conn: Sequence[int], k: int) -> Optional[List[int]]:
+        """The nodes of face ``k`` of an element as ccx 2.23 / 2.24 orders them for a tie master
+        (gentiedmpc.f reads the element's type from its label: 20-node, 8-node, 10-node,
+        4-node, 15-node, 6-node), or None."""
+        c = ccx_type(typ)
+        if c[3:4] == "2":
+            idx, m = self._CCX_FACE_HEX[k - 1], 8
+        elif c[3:4] == "8":
+            idx, m = self._CCX_FACE_HEX[k - 1], 4
+        elif c[3:5] == "10" and k <= 4:
+            idx, m = self._CCX_FACE_TET[k - 1], 6
+        elif c[3:4] == "4" and k <= 4:
+            idx, m = self._CCX_FACE_TET[k - 1], 3
+        elif c[3:5] == "15" and k <= 5:
+            idx, m = self._CCX_FACE_WEDGE[k - 1], 6 if k <= 2 else 8
+        elif c[3:4] == "6" and k <= 5:
+            idx, m = self._CCX_FACE_WEDGE[k - 1], 3 if k <= 2 else 4
+        else:
+            return None
+        if max(idx[:m]) > len(conn):
+            return None
+        return [conn[i - 1] for i in idx[:m]]
+
+    def _ccx_ties_beyond(self, nodes: Sequence[int], md: Tuple[str, list], tol: float) -> List[int]:
+        """The slave nodes (of ``nodes``) that ccx 2.23 / 2.24 ties to master ``md`` (an element
+        surface) with position tolerance ``tol`` though each lies farther than ``tol`` from it,
+        where Abaqus ties none ("Slave nodes that do not satisfy the position tolerance are not
+        tied").  ccx (gentiedmpc.f, the same in both): the master's faces split into triangles
+        (triangucont.f), each with the planes through its edges perpendicular to it
+        (straighteq3d.f) and its neighbour across each edge, a triangle sharing that edge's two
+        nodes (trianeighbor.f).  From the triangle whose centre is nearest (near3d) it walks:
+        the first edge (opposite vertex 1, 2, 3) the node lies outside of by more than tolloc
+        (2.5 % of the triangles' mean centre-to-edge distance) leads to the triangle across it;
+        none such: that triangle; no triangle across: the node is not tied; back to the
+        triangle it came from ("solution in between triangles"): the current one; a triangle
+        met before or 100 steps: not tied.  It ties the node to the triangle it stops on where
+        the node's distance to that triangle's PLANE is within ``tol``, and moves it onto the
+        face (ADJUST).  So a node beyond a convex edge of the master (outside both triangles'
+        edge planes there: the walk turns back) is tied where it lies near one triangle's
+        plane, however far from the edge: a tongue 0.5 outside a channel was pulled onto it
+        (ccx stopped: nonpositive jacobian), a lap joint 0.005 apart and a far overhang tied
+        nodes off the lower plate's edge (8 % / 17 % off).  This walk is followed here node by
+        node; a master of other than hexahedron, tetrahedron or wedge faces gives []."""
+        xyz = self.geom.nodes
+        tris: List[Tuple[int, int, int]] = []
+        quads: List[Tuple[List[int], int]] = []
+        types: Dict[str, str] = {}
+        for token, face in md[1]:
+            m = re.fullmatch(r"S([1-6])", (face or "").upper())
+            if not m:
+                return []
+            for e in self._resolve_elements(token):
+                typ, conn = self.geom.elements.get(e, ("", []))
+                fn = self._ccx_face_nodes(typ, conn, int(m.group(1))) if typ else None
+                if fn is None or any(n not in xyz for n in fn):
+                    return []
+                tris += [tuple(fn[i - 1] for i in t) for t in self._CCX_TRIANGLES[len(fn)]]
+                quads.append(self._facet(e, face, types))
+        if not tris:
+            return []
+        planes, cents, edges = [], [], []
+        for a, b, c in tris:
+            pa, pb, pc = xyz[a], xyz[b], xyz[c]
+            p12, p23, p31 = vsub(pb, pa), vsub(pc, pb), vsub(pa, pc)
+            nrm = vcross(p12, p23)
+            if vnorm(nrm) == 0.0:
+                return []
+            nrm = vunit(nrm)
+            e1, e2, e3 = (vunit(vcross(v, nrm)) for v in (p23, p31, p12))
+            edges.append(((e1, -vdot(e1, pb)), (e2, -vdot(e2, pc)), (e3, -vdot(e3, pa))))
+            planes.append((nrm, -vdot(nrm, pa)))
+            cents.append(vscale(vadd(vadd(pa, pb), pc), 1.0 / 3.0))
+        tolloc = 0.025 * sum(abs(vdot(edges[j][0][0], cents[j]) + edges[j][0][1])
+                             for j in range(len(tris))) / len(tris)
+        across: List[List[Optional[int]]] = [[None, None, None] for _ in tris]
+        seen: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        for j, t in enumerate(tris):
+            for k in range(3):
+                pos = (k - 1) % 3                   # (the vertex opposite the edge k, k+1)
+                key = tuple(sorted((t[k], t[(k + 1) % 3])))
+                if key in seen:
+                    i, q = seen[key]
+                    across[j][pos], across[i][q] = i, j
+                else:
+                    seen[key] = (j, pos)
+        h = sum(vnorm(vsub(xyz[a], xyz[b])) for a, b, _c in tris) / len(tris) or 1.0
+        cells: Dict[Tuple[int, ...], List[int]] = {}
+        for j, c in enumerate(cents):
+            cells.setdefault(tuple(math.floor(c[k] / h) for k in range(3)), []).append(j)
+        lo = [min(c[k] for c in cents) for k in range(3)]
+        hi = [max(c[k] for c in cents) for k in range(3)]
+
+        def nearest(p: Vec) -> int:
+            home = tuple(math.floor(p[k] / h) for k in range(3))
+            span = max(max(abs(p[k] - lo[k]), abs(p[k] - hi[k])) for k in range(3)) / h + 2
+            best, bd, r = 0, math.inf, 0
+            while r <= span:
+                for key in itertools.product(*[range(home[k] - r, home[k] + r + 1) for k in range(3)]):
+                    if max(abs(key[k] - home[k]) for k in range(3)) != r:
+                        continue
+                    for j in cells.get(key, ()):
+                        d = vnorm(vsub(cents[j], p))
+                        if d < bd or (d == bd and j < best):
+                            best, bd = j, d
+                if bd < r * h:
+                    break
+                r += 1
+            return best
+
+        boxes = [([min(xyz[n][k] for n in fn) - tol for k in range(3)],
+                  [max(xyz[n][k] for n in fn) + tol for k in range(3)]) for fn, _nc in quads]
+        out: List[int] = []
+        for n in nodes:
+            p = xyz[n]
+            itri, old, met, steps, stop = nearest(p), None, set(), 0, None
+            while stop is None:
+                for l in range(3):
+                    en, ed = edges[itri][l]
+                    if vdot(en, p) + ed > tolloc:
+                        new = across[itri][l]
+                        if new is None:
+                            stop = -1
+                        elif new == old:
+                            stop = itri
+                        elif new in met:
+                            stop = -1
+                        else:
+                            steps += 1
+                            stop = -1 if steps > 100 else None
+                            met.add(new)
+                            old, itri = itri, new
+                        break
+                else:
+                    stop = itri
+            if stop < 0 or abs(vdot(planes[stop][0], p) + planes[stop][1]) > tol:
+                continue
+            if not any(all(b[0][k] <= p[k] <= b[1][k] for k in range(3)) and
+                       (lambda d: d is not None and d <= tol)(self._facet_distance(p, fn, nc))
+                       for (fn, nc), b in zip(quads, boxes)):
+                out.append(n)
+        return out
 
     def _note_untied(self, slave: str, master: str, tol: float, label: str) -> None:
         """Note how many slave nodes of a tie lie farther than its position tolerance ``tol``

@@ -818,7 +818,12 @@ entries. The GitHub release notes use the same section.
   nodes through a plate 0.05 thick onto its fixed far face, a sharp wedge's or a stadium's other
   side (up to 80 % off) and a tongue across a channel (ccx stopped). Such a tie has a slave node
   with a master face within the tolerance that is more than 60 degrees off its nearest face, not
-  joined to that face through faces within the tolerance, or shared by two solid elements. Only
+  joined to that face through faces within the tolerance, or shared by two solid elements; or a
+  slave node farther than the tolerance from the master that ccx would tie all the same: its walk
+  turns back at a convex master edge and accepts the triangle it stands on by the distance to
+  that triangle's plane (gentiedmpc.f, the same in 2.23 and 2.24), followed node by node here; a
+  tongue 0.5 outside a channel was pulled onto it (ccx stopped), a lap joint 0.005 apart and a far
+  overhang 0.02 apart tied their overhang onto the edge (8 % / 17 % off). Only
   a master of solid faces or of element sides (SPOS / SNEG) is tested; any other keeps ccx's
   default, noted. Cyclic symmetry ties
   keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance

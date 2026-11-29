@@ -24833,6 +24833,55 @@ def test_tie_default_tolerance_only_where_ccx_search_is_safe():
     assert "the deck's surfaces are kept" in rep.text()
 
 
+def overhang_tie(gap, overhang=0.5, allfaces=True):
+    """A master block 2 x 2 x 1 (4 x 4 x 1 C3D8, below z = 0) and a slave block 0.5 thick on it,
+    ``gap`` above, reaching ``overhang`` past its x = 2 face (6 x 6 x 1 C3D8 from x = 0.5): its
+    bottom tied (no tolerance given) to the master's faces, all of them or the top only."""
+    nodes, nid = [], 0
+    def block(x0, x1, y0, y1, z0, z1, nx, ny, base_e):
+        nonlocal nid
+        ids = {}
+        for k in range(2):
+            for j in range(ny + 1):
+                for i in range(nx + 1):
+                    nid += 1
+                    ids[i, j, k] = nid
+                    nodes.append(f"{nid}, {x0 + (x1 - x0) * i / nx:.9g}, {y0 + (y1 - y0) * j / ny:.9g}, {(z0, z1)[k]:.9g}")
+        return [f"{base_e + i + nx * j}, " + ", ".join(str(ids[i + a, j + b, c]) for c in (0, 1)
+                                                     for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)))
+                for j in range(ny) for i in range(nx)]
+    low = block(0.0, 2.0, 0.0, 2.0, -1.0, 0.0, 4, 4, 1)
+    up = block(0.5, 2.0 + overhang, 0.5, 1.5, gap, gap + 0.5, 6, 6, 101)
+    faces = "".join(f"{1 + i + 4 * j}, S{k}\n" for j in range(4) for i in range(4) for k in range(1, 7)
+                    if k in (1, 2) or (k, i, j) in {(3, i, 0), (4, 3, j), (5, i, 3), (6, 0, j)}) \
+        if allfaces else "LOW, S2\n"
+    return ("*HEADING\noverhanging block\n*NODE, NSET=NALL\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=LOW\n" + "\n".join(low) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" +
+            "\n".join(up) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" + faces +
+            "*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*NSET, NSET=BOT\n1, 2, 3, 4, 5\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_ccx_would_tie_nodes_abaqus_leaves_free():
+    # ccx's walk turns back at a convex edge of the master and ties the node to the triangle it
+    # stands on where the node lies within the tolerance of its PLANE, however far from the edge:
+    # a block overhanging a master of all faces of another, 0.02 apart, had its overhang tied onto
+    # the edge (17 % off a twin of Abaqus' rule; a channel's tongue made ccx stop).  Abaqus leaves
+    # nodes beyond the tolerance free: such a tie is written as before, warned with their count
+    body, conv, rep = convert_str(overhang_tie(0.02))
+    assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
+    m = re.search(r"ccx would tie (\d+) slave node\(s\) farther than it from the master", " ".join(rep.text().split()))
+    assert m and int(m.group(1)) > 0 and conv.reduced_physics
+    # in contact (gap 0), and a master of the top face only (no edge to turn back at): safe
+    for deck in (overhang_tie(0.0), overhang_tie(0.02, allfaces=False)):
+        body, conv, rep = convert_str(deck)
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics, deck[:40]
+    # the walk as ccx takes it: from the triangle with the nearest centre; inside a face: no node
+    _, conv, _ = convert_str(overhang_tie(0.0, overhang=-0.25))
+    assert not conv.reduced_physics
+
+
 def thin_side_tie(kind):
     """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
     its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
