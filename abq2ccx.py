@@ -36340,7 +36340,10 @@ class _Constraints:
                              "rotations of its own: Abaqus gives it connector-only rotations and asks "
                              "for BCs on them, which the deck does not give for all three"
                              + (f" in step(s) {', '.join(map(str, free))}" if free else "") +
-                             "; the directions are kept fixed, as such BCs keep them — verify.", once=True)
+                             " (counted: *BOUNDARY cards, and a connector to ground that leaves "
+                             "the node no rotation; not a rotational *EQUATION or *MPC, nor "
+                             "connectors to other nodes); the directions are kept fixed, as such "
+                             "BCs keep them — verify.", once=True)
         live = [s for it in items if it["route"] == "rows" for s in it.get("live", ())]
         if any(s["k"] or s["c"] for s in live):
             self.report.note("Connector behaviour (*CONNECTOR ELASTICITY / DAMPING, linear) and JOINTC "
@@ -37040,6 +37043,13 @@ class _Constraints:
                 spun.update(n for f in self._mpc_fields(b) for tok in f[1:] for n in self._mpc_nodes(tok))
         spun.update(n for e, c in self._conn_act if c >= 4 and e in self._conn
                     for n in self._conn[e][1:] if n is not None)
+        # nodes whose connector-only rotations a connector to ground holds: a rotational type
+        # with no rotation component left free (ALIGN; a REVOLUTE whose component 4 a model-data
+        # *CONNECTOR MOTION or a rigid behaviour fixes): the directions cannot turn there
+        grounded = {n for it in rows_items if (it["a"] is None) != (it["b"] is None)
+                    and it["rtype"] in (CONN_COMPONENTS_2D if it["dim"] == 2 else CONN_COMPONENTS)
+                    and not {c for c in it.get("avail", ()) if c >= 4} - set(it.get("hard", ()))
+                    for n in (it["a"], it["b"]) if n is not None}
         for it in rows_items:
             a = it["a"]
             a_turns = it["rot"] is not None or (a is not None and (carrier(a) is not None or
@@ -37108,10 +37118,11 @@ class _Constraints:
                 still = all(n is None or n in kept or
                             all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
                             for n in ends) and it.get("ttype") != "AXIAL"
-                if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in kept):
+                loose = [n for n in kept if n not in grounded]
+                if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in loose):
                     # (warned where it is written, naming the steps that leave them free)
                     it["fixed_dirs"] = [k for k, now in enumerate(self._conn_held_steps, 1)
-                                        if any(not all((n, g) in now for g in (4, 5, 6)) for n in kept)]
+                                        if any(not all((n, g) in now for g in (4, 5, 6)) for n in loose)]
                 if not all(exact(eq) for eq in eqs) or (live and not still):
                     if self._approx and not explicit:
                         it["approx"] = True

@@ -35716,6 +35716,74 @@ def test_legacy_kinematic_coupling_beside_a_coupling_merges_per_member():
     assert conv.reduced_physics
 
 
+GROUNDED_REVOLUTE_DECK = """*HEADING
+cartesian connector with elasticity, its node a held by a REVOLUTE to ground
+*NODE
+1, 0., 0., 0.
+2, 0., 0., 0.
+3, 5., 0., 0.
+*ELEMENT, TYPE=MASS, ELSET=M
+1, 2
+2, 3
+*MASS, ELSET=M
+1.
+*ELEMENT, TYPE=CONN3D2, ELSET=C1
+101, 1, 2
+*ELEMENT, TYPE=CONN3D2, ELSET=C3
+103, , 1
+*ELEMENT, TYPE=CONN3D2, ELSET=C2
+102, , 3
+*ORIENTATION, NAME="Datum csys-1"
+0.8660254037844387, 0.5, 0., -0.5, 0.8660254037844387, 0.
+1, 0.
+*CONNECTOR SECTION, ELSET=C1, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR SECTION, ELSET=C2, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR BEHAVIOR, NAME=BEH
+*CONNECTOR ELASTICITY, COMPONENT=1
+100.,
+*CONNECTOR ELASTICITY, COMPONENT=2
+200.,
+*CONNECTOR ELASTICITY, COMPONENT=3
+400.,
+*NSET, NSET=NALL
+1, 2, 3
+*CONNECTOR SECTION, ELSET=C3
+REVOLUTE,
+*BOUNDARY
+1, 1, 3
+*CONNECTOR MOTION
+103, 4
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+2, 1, 10.
+2, 3, 10.
+3, 1, 10.
+3, 3, 10.
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+def test_connector_directions_warning_counts_a_grounded_connector():
+    # PR 67's review: the warning on a connector whose local directions follow a node without
+    # rotations of its own named the steps from *BOUNDARY cards alone, so a node whose rotations
+    # a REVOLUTE to ground holds (its component 4 fixed by a model-data *CONNECTOR MOTION) was
+    # named too; the cards are the same (both nodes' (0.0875, 0.0217, 0.025) on 2.23 and 2.24)
+    body, conv, rep = convert_str(GROUNDED_REVOLUTE_DECK)
+    assert "does not give for all three" not in rep.text() and not rep.n_warnings, rep.text()
+    # the revolute's rotation free: still named, saying what was counted
+    _, _, rep = convert_str(GROUNDED_REVOLUTE_DECK.replace("*CONNECTOR MOTION\n103, 4\n", ""))
+    text = " ".join(rep.text().split())
+    assert "does not give for all three in step(s) 1 (counted: *BOUNDARY cards, and a connector to " \
+        "ground that leaves the node no rotation;" in text, text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
