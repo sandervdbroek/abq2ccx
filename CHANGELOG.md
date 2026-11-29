@@ -65,7 +65,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   face keeps the line on `_shell_tie_slave` (Abaqus ties it through a rigid offset: warned there,
   as before), as does `ADJUST=NO` with such a node; with `NO THICKNESS` the nodes within the
   tolerance are moved onto the face and tied. A line that ties no node warns with the distance
-  from the shell's side. {SIZE} Validate `tie_shell_skin_equations` (an `S4` skin on a `C3D8`
+  from the shell's side. 100,000 shell slave nodes on an unlike mesh convert in about 56 s of
+  CPU time (node to surface 20 s; the previous `*TIE` 10 s). Validate `tie_shell_skin_equations` (an `S4` skin on a `C3D8`
   cantilever against the merged mesh: static, a BC on slave DOFs, frequency, NLGEOM with a 30°
   turn of the fixed end).
 * **Nearest master points far from the origin** — `face_nearest`'s Newton iteration took a step
