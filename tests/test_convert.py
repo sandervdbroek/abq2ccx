@@ -32655,6 +32655,22 @@ def test_face_to_face_tabular_flag_follows_the_target():
     assert any("TABULAR on a face-to-face pair" in x for x in conv.reduced_physics)
 
 
+def test_composite_solid_on_an_untwisted_cylinder_without_layer_angles_keeps_the_card():
+    """PR #61 review: layers that name the section's cylindrical orientation, or leave the field
+    blank (no angle), take the section's axes as they are, which ccx's own CYLINDRICAL card
+    gives at each integration point: exact (a 60-degree sector, tip u_x 0.2145 as a plain
+    section, on 2.23 and 2.24), where the per-element centre axes gave 0.0916 and a flag.  Only
+    a layer angle (turning the axes about fixed ones) takes the per-element route."""
+    cyl = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    for layers in ("O1", ""):
+        deck = T197_COMP.format(ori=cyl, l1=layers).replace("M, 45.", "M, " + layers).replace("M, 90.", "M, " + layers)
+        body, conv, rep = convert_str(deck)
+        assert not conv.reduced_physics and "_AXES" not in body, (layers, conv.reduced_physics)
+        assert "ORIENTATION=O1\n" in body and "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL" in body, body
+    body, conv, rep = convert_str(T197_COMP.format(ori=cyl, l1="0."))
+    assert "_AXES" in body, body                # (45 and 90 degrees: the per-element route)
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

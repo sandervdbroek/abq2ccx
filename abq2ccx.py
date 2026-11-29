@@ -17920,6 +17920,19 @@ class _Mesh:
         return dict(block=b, elset=elset, plies=plies, elems=elems, stack=self._stack_direction(b),
                     solid=True, npts=npts)
 
+    def _layers_turn(self, b: Block) -> bool:
+        """Whether a layer of composite solid section ``b`` turns the section's axes: a nonzero
+        angle, or a *DISTRIBUTION of angles (_solid_ply_axes needs fixed axes for those; a
+        blank field, angle 0 or an *ORIENTATION name take axes ccx's own card carries)."""
+        if not b.has("COMPOSITE"):
+            return False
+        for _t, _m, f in self._section_layers(b):
+            f = (f or "").strip().upper()
+            angle = _ply_angle(f) if f else 0.0
+            if angle or angle is None and f not in self.orientations and f in self._dist_cards:
+                return True
+        return False
+
     def _solid_ply_axes(self, b: Block, mat: str, field: str, elems: Sequence[int] = ()
                         ) -> Union[None, str, Tuple[Vec, Vec], Dict[int, Tuple[Vec, Vec]]]:
         """The axes a layer (material ``mat``, orientation field ``field``) of the composite solid
@@ -26299,8 +26312,9 @@ class _Axes:
                     ang_dist = rot[1].strip().upper()
             turned = bool(rot) and ang_dist is None and self._orient_rotation.get(name) and \
                 self._orient_rotation[name][1] != 0.0
-            # (a cylindrical system without a turn: ccx's own card is exact for plain sections,
-            # but a composite's ply split needs fixed axes, so its composite solid sections only)
+            # (a cylindrical system without a turn: ccx's own card is exact for plain sections and
+            # for plies that take the section's axes as they are, but a layer angle turns them
+            # about fixed axes (_solid_ply_axes), so only composite sections with such a layer)
             plies_only = system == "CYLINDRICAL" and not turned and not ang_dist
             if not (system == "SPHERICAL" or system == "CYLINDRICAL" or ang_dist):
                 continue
@@ -26313,7 +26327,7 @@ class _Axes:
             # card names it too (a shell or membrane section, whose own route turns it into axes
             # cards; a composite layer; a connector, spring or coupling): the deck's card stays
             # for them, and handle_orientation writes it or says why not
-            takers = [x for x in plain[name] if x.has("COMPOSITE")] if plies_only else plain[name]
+            takers = [x for x in plain[name] if self._layers_turn(x)] if plies_only else plain[name]
             if not takers:
                 continue
             shared = name in other or name in rest or len(takers) < len(plain[name])
@@ -26441,8 +26455,8 @@ class _Axes:
             self._orient_rotation[own] = (axis if rot else 1, 0.0)
             self._point_axes[own] = (a, bb, sysname, (axis if rot else 1, 0.0))
             what = ("a spherical system" if system == "SPHERICAL" else
-                    "a cylindrical system on composite solid sections (their ply split needs fixed "
-                    "axes)" if plies_only else
+                    "a cylindrical system on composite solid sections whose layers turn it (by "
+                    "an angle about fixed axes)" if plies_only else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
             whom = f" for its plain solid sections (as {own})" if shared else ""
