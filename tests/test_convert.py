@@ -29536,7 +29536,7 @@ def test_initial_solution_written_in_ccxs_layout():
     ic = body.split("*INITIAL CONDITIONS, TYPE=SOLUTION\n")[1].split("\n*")[0].split("\n")
     assert ic[:2] == ["1, 1, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."] and len(ic) == 16 and \
         ic[14:] == ["1, 8, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."], ic
-    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION") == 1 and "ccx 2.23 reads 6" not in rep.text()
+    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION") == 1 and "ccx 2.23 reads 6 of the" not in rep.text()
     # ccx 2.23 reads a point's first line and then stops reading the card: a card per point; its
     # second line kept only where it holds a value (2.24 reads it, 2.23 skips it: warned)
     body, conv, rep = convert_str(deck.format(rec))
@@ -32633,16 +32633,24 @@ def test_default_target_names_the_cards_that_need_224():
         "card (6 state variables of its first point)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
     assert rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], rep.needs_224
     said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
-    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24 (*INITIAL CONDITIONS, TYPE=SOLUTION), "
-                    "each after an 'abq2ccx: needs ccx 2.24' line that says how ccx 2.23 differs: on ccx "
-                    "2.23 they give other results, without an error. For ccx 2.23, convert with "
-                    "--ccx-version 2.23."], said
+    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24, each after an 'abq2ccx: needs ccx "
+                    "2.24' line (*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 state variables of the "
+                    "first point and starts the rest at 0), without an error on ccx 2.23. For ccx 2.23, "
+                    "convert with --ccx-version 2.23."], said
     _, _, rep = convert_str(deck, ccx_version="2.23")
     assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
-    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0
+    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0;
+    # with others, the 2.23 deck's card is the same and loses them too: no "convert" advice (PR 60)
     one = deck.replace("C3D8,", "C3D8R,")
     body, _, rep = convert_str(one, ccx_version=None)
-    assert "needs ccx 2.24" in body and rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+    assert "** abq2ccx: needs ccx 2.24: ccx 2.23 reads only 6 of these state variables, in any form (the " \
+        "deck converted for 2.23 loses the others too)\n*INITIAL CONDITIONS" in body and \
+        rep.needs_224 == rep.needs_224_any == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], body
+    said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
+    assert len(said) == 1 and said[0].endswith("(*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads only 6 "
+                                               "state variables of each point, in any form), without an error "
+                                               "on ccx 2.23. Converting for ccx 2.23 does not help: ccx 2.23 "
+                                               "reads them in no form."), said
     body, _, rep = convert_str(one.replace("EALL, 1., 2., , , , , ,\n8., 9., 10.",
                                            "EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."), ccx_version=None)
     assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6.\n0., 0., 0., 0.\n" in body \
@@ -32694,19 +32702,28 @@ def test_default_target_names_the_cards_that_need_224():
         A._ccx_warned.discard(exe)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24", ["*BOUNDARY, FIXED (2)"])
+        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24",
+                            ["*BOUNDARY, FIXED (2): ccx 2.23 holds the global component"])
         A._warn_ccx_version("ccx_plain_probe", "2.23", "2.24", [])
-        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24", ["*BOUNDARY, FIXED"])
+        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24",
+                            ["*NODE FILE, FREQUENCY: ccx 2.23 writes more output frames (the same results)"])
+        A._warn_ccx_version("ccx_any_probe", "2.23", "2.24", ["*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 "
+                                                              "reads only 6 state variables of each point, in any form"])
     lines = err.getvalue().splitlines()
     assert lines[0] == ("abq2ccx: warning: ccx_needs_probe is ccx 2.23, but the deck was converted for "
-                        "ccx 2.24 (--ccx-version): ccx 2.23 gives other results with its card(s) that "
-                        "need ccx 2.24 (*BOUNDARY, FIXED (2); the 'abq2ccx: needs ccx 2.24' lines), "
-                        "without an error. Convert with --ccx-version 2.23, or run a ccx 2.24."), lines[0]
+                        "ccx 2.24 (--ccx-version): ccx 2.23 runs its card(s) that need ccx 2.24 (*BOUNDARY, "
+                        "FIXED (2): ccx 2.23 holds the global component; the 'abq2ccx: needs ccx 2.24' "
+                        "lines) differently, without an error. Convert with --ccx-version 2.23, or run a "
+                        "ccx 2.24."), lines[0]
     assert "no card in it needs ccx 2.24, but it leaves out the warnings and reduced-physics flags of " \
         "ccx 2.23's own defects. Convert with --ccx-version 2.23" in lines[1], lines[1]
     assert lines[2].endswith("(--ccx-version names it: 2.23, 2.24); if it is a ccx 2.23, convert with "
-                             "--ccx-version 2.23: ccx 2.23 gives other results with its card(s) that "
-                             "need ccx 2.24 (*BOUNDARY, FIXED; the 'abq2ccx: needs ccx 2.24' lines)."), lines[2]
+                             "--ccx-version 2.23: ccx 2.23 runs its card(s) that need ccx 2.24 (*NODE FILE, "
+                             "FREQUENCY: ccx 2.23 writes more output frames (the same results); the "
+                             "'abq2ccx: needs ccx 2.24' lines) differently."), lines[2]
+    assert lines[3].endswith("Run a ccx 2.24: converting for 2.23 does not help there."), lines[3]
+    for exe in ("ccx_needs_probe", "ccx_plain_probe", "ccx_dev_probe", "ccx_any_probe"):
+        A._ccx_warned.discard(exe)
 
 
 def test_dynamic_step_after_another_with_a_knot_bc_and_an_amplitude_warned():
@@ -32744,6 +32761,215 @@ def test_face_to_face_tabular_flag_follows_the_target():
     assert "conda-forge's 2.24 build is fixed and reads it" in rep.text()
     body, conv, rep = convert_str(deck, ccx_version="2.23")
     assert any("TABULAR on a face-to-face pair" in x for x in conv.reduced_physics)
+
+FRICTION_PAIR = """*NODE
+1, 0., 0., -1.
+2, 1., 0., -1.
+3, 1., 1., -1.
+4, 0., 1., -1.
+5, 0., 0., 0.
+6, 1., 0., 0.
+7, 1., 1., 0.
+8, 0., 1., 0.
+11, 0., 0., 0.
+12, 1., 0., 0.
+13, 1., 1., 0.
+14, 0., 1., 0.
+15, 0., 0., 1.
+16, 1., 0., 1.
+17, 1., 1., 1.
+18, 0., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EBOT
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=ETOP
+2, 11, 12, 13, 14, 15, 16, 17, 18
+{first}*Material, name=STEEL
+*Elastic
+210000., 0.3
+*Material, name=TOPMAT
+*Elastic
+{top}, 0.3
+*Solid Section, elset=EBOT, material=STEEL
+*Solid Section, elset=ETOP, material=TOPMAT
+*Surface, name=SMAST
+1, S2
+*Surface, name=SSLAV
+2, S1
+*Surface Interaction, name=SI
+*Surface Behavior, pressure-overclosure=LINEAR
+1.E6
+*Friction
+0.3,
+*Contact Pair, interaction=SI
+SSLAV, SMAST
+*Boundary
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+*Step
+*Static
+*Dload
+2, P2, 10.
+*End Step
+"""
+# a first material on an element of its own (a dummy brick, held), before the deck's others
+SOFT_FIRST = ("*NODE\n31, 5., 5., 5.\n32, 6., 5., 5.\n33, 6., 6., 5.\n34, 5., 6., 5.\n35, 5., 5., 6.\n"
+              "36, 6., 5., 6.\n37, 6., 6., 6.\n38, 5., 6., 6.\n*ELEMENT, TYPE=C3D8, ELSET=EDUM\n"
+              "3, 31, 32, 33, 34, 35, 36, 37, 38\n*Material, name=AAA\n{card}\n"
+              "*Solid Section, elset=EDUM, material=AAA\n")
+
+
+def _friction_line(body):
+    return body.split("*FRICTION\n")[1].split("\n")[0]
+
+
+def test_friction_stick_slope_repaired_where_degenerate():
+    # task 195: ccx 2.23's default stick slope (half material 1's first constant) is kept, but
+    # repaired where it is degenerate: material 1 a converter helper (the knot beams'), its
+    # first constant not positive, or below 1 % of the softest body in contact's; then half
+    # that body's first constant (2.23's rule applied to it), with a note naming ccx's value
+    deck = FRICTION_PAIR.format(first="", top="210000.")
+    body, conv, rep = convert_str(deck)
+    assert _friction_line(body) == "0.3, 105000.0" and "the value ccx 2.23 took when none is given" in \
+        rep.text() and "Contact of interaction" not in rep.text()
+    # a soft material first: 1. (below 1 % of 210000): the bodies' 105000.0; the deck's own LINEAR
+    # behaviour stays
+    soft = FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"), top="210000.")
+    body, conv, rep = convert_str(soft)
+    assert _friction_line(body) == "0.3, 105000.0" and "PRESSURE-OVERCLOSURE=LINEAR\n1.E6\n" in body, body
+    said = [m for _, m in rep.entries if m.startswith("Contact of interaction SI")]
+    assert said == ["Contact of interaction SI: ccx takes its default stick slope (half) and HARD stiffness "
+                    "(50 times) from the first constant of its first material (AAA, first constant 1.0, "
+                    "below 1% of TOPMAT's: the surfaces sink in and slide far before the contact holds). "
+                    "Written from TOPMAT (the softest body in contact, first constant 210000.0) instead: "
+                    "stick slope 105000.0 (ccx's: 0.5); this changes the results against earlier abq2ccx "
+                    "versions on ccx 2.23 (the contact was soft and nearly frictionless there)."], said
+    assert not other_reduced(conv)
+    _, _, rep = convert_str(soft, ccx_version="2.24")
+    assert "Written from TOPMAT" in rep.text() and "earlier abq2ccx versions" not in rep.text()
+    # ... at 2 % it is not degenerate: 2.23's value stays
+    body, _, _ = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"),
+                                                  top="210000."))
+    assert _friction_line(body) == "0.3, 2100.0"
+    # the softest body decides: a top block of 1000.
+    body, _, rep = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"),
+                                                    top="1000."))
+    assert _friction_line(body) == "0.3, 500.0" and "Written from TOPMAT" in rep.text()
+    # material 1 stiffer than a body: not degenerate (2.23's 105000.0 on a body of 1000.)
+    body, _, _ = convert_str(FRICTION_PAIR.format(first="", top="1000."))
+    assert _friction_line(body) == "0.3, 105000.0"
+    # no positive first constant (a density-only first material): 2.23 frictionless, now repaired
+    body, conv, rep = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Density\n1."),
+                                                       top="210000."))
+    assert _friction_line(body) == "0.3, 105000.0" and "(AAA, which has no positive first constant)" \
+        in rep.text() and "stick slope 105000.0 (ccx's: 0, frictionless)" in rep.text() and \
+        not other_reduced(conv), rep.text()
+    # a user material first: its constants are no moduli; the elastic bodies decide
+    body, _, rep = convert_str(FRICTION_PAIR.format(
+        first=SOFT_FIRST.format(card="*User Material, constants=1\n1."), top="210000."))
+    assert _friction_line(body) == "0.3, 105000.0" and "(AAA, first constant 1.0, below 1%" in rep.text()
+    # the knot beams' material first (a TIE MPC of beam nodes makes knots): repaired, whatever
+    # its value
+    knots = FRICTION_PAIR.format(first=B2.replace("material=M", "material=BM").replace(
+        "name=M", "name=BM").replace("1000.,0.3", "500000.,0.3") + "*MPC\nTIE, 3, 2\n", top="210000.")
+    body, conv, rep = convert_str(knots)
+    assert conv._knots and body.index("*MATERIAL, NAME=ABQ2CCX_KNOT") < body.index("*MATERIAL, NAME=BM")
+    assert _friction_line(body) == "0.3, 105000.0" and "(ABQ2CCX_KNOT, first constant 0.5, a material the " \
+        "converter writes, not the deck's). Written from TOPMAT" in rep.text(), rep.text()
+    # an interaction that no contact pair names: its slope acts nowhere, left as before
+    free = soft.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", "")
+    body, _, rep = convert_str(free)
+    assert _friction_line(body) == "0.3, 0.5" and "Contact of interaction" not in rep.text()
+    # a slope the deck gives (ccx-style second field is not Abaqus'): Abaqus' second field is
+    # never passed on, so every *FRICTION gets one here; a ccx line with one is left alone
+    out = ["*MATERIAL, NAME=AAA", "*ELASTIC", "1., 0.3", "*SURFACE INTERACTION, NAME=SI", "*FRICTION",
+           "0.3, 77.", "*CONTACT PAIR, INTERACTION=SI, TYPE=NODE TO SURFACE", "S, M"]
+    _, conv, _ = convert_str(soft)
+    assert conv._contact_defaults(list(out)) == out
+
+
+def test_hard_contact_stiffness_repaired_with_the_stick_slope():
+    # task 195, option A: ccx reads PRESSURE-OVERCLOSURE=HARD as LINEAR K = 50 elcon(1,1,1), a
+    # tension elcon / 70000 and c0 1e-3 (surfacebehaviors.f, 2.23 and 2.24): the same material-1
+    # defect.  Where the slope is degenerate, HARD is written as LINEAR with those constants of
+    # the repaired body: what ccx gives with that body's material first (the twin below)
+    hard = FRICTION_PAIR.replace("*Surface Behavior, pressure-overclosure=LINEAR\n1.E6\n", "")
+    body, _, rep = convert_str(hard.format(first="", top="210000."))
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n*FRICTION\n0.3, 105000.0\n" in body, body
+    soft = hard.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"), top="210000.")
+    body, conv, rep = convert_str(soft)
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n10500000.0, 3.0, 1.E-3\n*FRICTION\n" \
+        "0.3, 105000.0\n" in body, body
+    said = [m for _, m in rep.entries if m.startswith("Contact of interaction SI")]
+    assert len(said) == 1 and "stick slope 105000.0 (ccx's: 0.5); PRESSURE-OVERCLOSURE=HARD as LINEAR " \
+        "10500000.0, 3.0, 1e-3, ccx's own HARD constants (ccx's: K 50.0)" in said[0], said
+    assert not other_reduced(conv), conv.reduced_physics     # (the slope is written: no flag)
+    # a first constant that is no number (a template's "#E": ccx stops on it): nothing repaired
+    body, _, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."))
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "Contact of interaction" not in rep.text()
+    # without friction too; the deck's own HARD card likewise, not one with a data line
+    nofric = soft.replace("*Friction\n0.3,\n", "")
+    body, _, rep = convert_str(nofric)
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n10500000.0, 3.0, 1.E-3\n" in body and \
+        "(the contact was soft there)" in rep.text()
+    own = nofric.replace("*Surface Interaction, name=SI\n", "*Surface Interaction, name=SI\n"
+                         "*Surface Behavior, pressure-overclosure=HARD\n")
+    body, _, _ = convert_str(own)
+    assert "PRESSURE-OVERCLOSURE=LINEAR\n10500000.0, 3.0, 1.E-3\n" in body.upper(), body
+    _, conv, _ = convert_str(soft)
+    given = ["*MATERIAL, NAME=AAA", "*ELASTIC", "1., 0.3", "*SURFACE INTERACTION, NAME=SI",
+             "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD", "2000., 0.1", "*CONTACT PAIR, INTERACTION=SI, "
+             "TYPE=NODE TO SURFACE", "S, M"]
+    assert conv._contact_defaults(list(given)) == given
+    # a sound first material, or no pair: HARD stays
+    body, _, _ = convert_str(soft.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", ""))
+    assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body
+    # the twin: the same deck with the steel first (unrepaired) -> ccx's own HARD constants are
+    # 50 x 210000 = 10500000.0 and 210000 / 70000 = 3.0, the ones written above
+    twin = hard.format(first="", top="210000.").replace("*Material, name=STEEL", SOFT_FIRST.format(
+        card="*Elastic\n1., 0.3").split("*Material, name=AAA")[0] + "*Material, name=STEEL") + \
+        "*Material, name=AAA\n*Elastic\n1., 0.3\n*Solid Section, elset=EDUM, material=AAA\n"
+    body, _, rep = convert_str(twin)
+    assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=AAA") and \
+        "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "Contact of interaction" not in rep.text()
+
+
+def test_224_target_names_the_223_defects_the_model_would_hit():
+    # PR 60's review: a deck written for 2.24 whose cards are the 2.23 deck's, but which ccx 2.23
+    # computes wrongly (E1-E7), says so once without --run: the checks run as for 2.23, their
+    # warnings and flags taken back (Converter._check_223)
+    import contextlib
+    import json
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n")
+    deck = model.replace("C3D8,", "C3D8R,") + "*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n*Step\n*Dynamic\n" \
+        "0.01, 0.1\n*Cload\n7, 2, 1.\n*End Step\n"
+    _, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert not conv.reduced_physics and not rep.reduced_223 and rep.would_223 == [
+        "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the "
+        "equilibrium)"] and rep.n_warnings == 0, (rep.would_223, rep.text())
+    said = [m for _, m in rep.entries if m.startswith("On ccx 2.23")]
+    assert said == ["On ccx 2.23 this model would hit 1 known defect(s) of that version (implicit dynamics "
+                    "from a stressed state on reduced-integration elements): convert with --ccx-version 2.23 "
+                    "to see them."], said
+    _, conv, rep = convert_str(deck, ccx_version="2.23")
+    assert not rep.would_223 and rep.reduced_223 and not any(m.startswith("On ccx 2.23") for _, m in rep.entries)
+    _, _, rep = convert_str(deck.replace("C3D8R,", "C3D8,"), ccx_version="2.24")
+    assert not rep.would_223 and not any(m.startswith("On ccx 2.23") for _, m in rep.entries)
+    fd, src = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main([src, "--check", "--json"])
+        doc = json.loads(out.getvalue())
+        assert doc["ccx_223_defects"] == ["implicit dynamics from a stressed state on reduced-integration "
+                                          "elements (ccx 2.23 loses the equilibrium)"] and \
+            doc["reduced_physics_ccx_223"] == [], doc
+    finally:
+        os.remove(src)
 
 
 if __name__ == "__main__":

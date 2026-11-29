@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section.
   `*FRICTION` ran frictionless on ccx 2.24, without a message: the converter left the stick
   slope to ccx, and 2.24 no longer fills one in. The slope is now written, the value ccx 2.23
   used, so results on 2.23 do not change and 2.24 gives the same.
+* **Contact that was soft and barely held on ccx 2.23 either.** ccx takes a contact's default
+  stiffness (Abaqus' "hard" contact) and its friction stick slope from the first constant of
+  the deck's first material, whichever that is. Where that is a material the converter adds
+  (the soft one of the knot beams for rigid couplings), has no stiffness, or is below 1 % of the
+  bodies in contact, the surfaces sank into each other and slid far before friction held.
+  Both are now taken from the softest body in contact there, giving what ccx gives with that
+  material first, with a note giving the old values; results on ccx 2.23 change for such decks
+  (3 of the corpus decks).
 * **Hyperelastic materials with a zero D2 or D3** (the usual Abaqus Yeoh card, and Ogden or
   polynomial forms of order 2 or 3) stopped ccx 2.24. Such a D is now written as 1e30, so its
   term vanishes as in Abaqus. On ccx 2.23 this changes results: 2.23 put a stiffer default in
@@ -1180,6 +1188,48 @@ entries. The GitHub release notes use the same section.
     `TYPE=SOLUTION` card is the same for both targets, values 7+ not 0; 59 decks lose a 2.23-only flag (`TYPE=SOLUTION` 48, E3 7, E1
     2, E2 1, E4 1), none gains a 2.24-only one, 2 keep the hyperelastic D1 flag under 2.24's
     limit; no gated deck's flags change.
+
+* **Contact defaults repaired where ccx's material-1 value is degenerate** (task 195) —
+  `_contact_defaults` (was `_friction_slopes`) writes the stick slope ccx 2.23 takes,
+  `elcon(1,1,1) / 2`, but where material 1 is one of the converter's force-free helpers
+  (`HELPER_MATERIALS`: `ABQ2CCX_KNOT`, `ABQ2CCX_RIGID`), its first constant is not positive
+  (one that is no number, a template's `#E`, is left: ccx stops on it), or it is below
+  `STICK_SLOPE_FLOOR` (1 %) of the smallest first constant of the materials under the
+  interaction's `*CONTACT PAIR` surfaces (`_contact_bodies`; helpers and `*USER MATERIAL`s are
+  no reference), both of ccx's material-1 defaults come from that softest body (no such body:
+  the deck's softest own material): the slope half its first constant, and a
+  `PRESSURE-OVERCLOSURE=HARD` card without data (ccx: LINEAR, K 50 elcon(1,1,1), a tension
+  elcon / 70000, c0 1e-3; surfacebehaviors.f, the same in 2.23 and 2.24, set before the pair
+  type is known) written as LINEAR with those constants. One note per interaction names ccx's
+  values and the ones written (for a 2.23 target: the results change against earlier
+  versions). An interaction no pair names, a deck's own LINEAR / EXPONENTIAL / TABULAR / TIED
+  card and a HARD card with data stay. `ccx_material_constants` reads every material's first
+  constant as ccx does (`ccx_first_material` uses it). Probed (a block pressed and slid,
+  slopes 1e-3 to 1e13 on 2.23 and 2.24): the friction force is slope x slip x area up to mu N
+  on both; a slope of E / 210 reaches mu N within 20 Abaqus elastic slips, E / 2100 reaches 75 %
+  of it after a tenth of the element; a large slope stopped node-to-surface contact only
+  beyond 5e3 x E; with a soft first material (K 50 x 0.21) the block sank in by p / K and
+  rocked on its normal springs, whatever the slope. A twin with the materials in the other
+  order gives the repaired deck's numbers to every digit (node-to-surface and
+  surface-to-surface, 2.23 and 2.24). `validate_with_ccx.py friction_slope_knot_first` (new): a
+  block on HARD contact, the knot material first, against that twin: normal approach 1.19e-6,
+  side movement 2.1e-5 under half its friction limit, mu N sliding, all the twin's, on 2.23 and
+  2.24; the converter before stopped on both ("too many cutbacks": the block sank in and slid
+  off). Corpus: 3 decks change, none gated: `torkian_tennis_surfcav` (the knot material first:
+  slope 0.5 -> 50, K 50 -> 5000; it stops on both ccx anyway, explicit with knot MPCs),
+  `sahmotaman_coldforging` / `_upsetting` (a one-constant user material first: slope 0.5 ->
+  105000, K 50 -> 1.05e7; a stock ccx stops on the user material). `wang_s_lab_kirisoro`
+  (5e-21) and `jasiuk_research_group_boundarycond_2` keep theirs: no contact pair uses their
+  interaction (their general contact is dropped); `lcharleux_indentation_axi_target` (`#E`)
+  is left.
+* **PR 60's review on a 2.24 target** — `_check_223` runs the `_warn_223_*` checks (E1-E7) for a
+  2.24 target as for 2.23, takes their warnings and flags back and keeps what they found in
+  `Report.would_223`: one note "On ccx 2.23 this model would hit k known defect(s) ...: convert
+  with --ccx-version 2.23 to see them", `--json` `ccx_223_defects`. A one-point
+  `TYPE=SOLUTION` card with state variables after the 6th (the same card for both targets: 2.23
+  loses them in either) is marked "in any form" and gets no advice to convert for 2.23
+  (`Report.needs_224_any`). The note on marked cards and `--run`'s warning say per kind what
+  2.23 does (`Report.needs_224_effects`: for an explicit output FREQUENCY only more frames).
 
 ## 1.7.0 (November 2026)
 
