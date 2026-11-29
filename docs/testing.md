@@ -236,7 +236,7 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 | `knot_axial`, `transformed_beam_moment` (generated) | a slender `B31` cantilever with a knotted tip pulled; a tip moment about a `*TRANSFORM` axis off the section axes | P L/E A; the moment's global components on a knot | 1e-6; 1e-7 of \|u\| (before: 1.3e-2; 4x) |
 | `composite_shell`, `assembly_two_blocks` | accepted and solved; a node moves | — | — |
 
-The table is not every check: `python validate_with_ccx.py --list` names all 138 with a line
+The table is not every check: `python validate_with_ccx.py --list` names all 139 with a line
 each, among them those of single ccx defects and of the differences between 2.23 and 2.24
 (friction, a zero hyperelastic D2, the explicit increment, material cards, orientations,
 rotations and springs).

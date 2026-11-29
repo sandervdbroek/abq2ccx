@@ -19921,13 +19921,13 @@ def test_run_explains_windows_exit_codes():
 
 
 def test_cli_output_on_a_cp1252_console():
-    # a Latin-1 byte reads as U+FFFD, which the report echoes: on a strict cp1252 stream (a
-    # Windows console or redirect) the CLI writes it as an escape instead of raising
+    # a character cp1252 lacks, which the report echoes: on a strict cp1252 stream (a Windows
+    # console or redirect) the CLI writes it as an escape instead of raising
     # UnicodeEncodeError, on stdout as on stderr
     d = tempfile.mkdtemp()
     deck = os.path.join(d, "latin1.inp")
     with open(deck, "wb") as fh:
-        fh.write(b"caf\xe9\n*NODE\n1, 0., 0., 0.\n")
+        fh.write("caf\u03bd\n*NODE\n1, 0., 0., 0.\n".encode("utf-8"))
     out, err = (io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")
                 for _ in range(2))
     saved = sys.stdout, sys.stderr
@@ -19941,7 +19941,7 @@ def test_cli_output_on_a_cp1252_console():
         sys.stdout, sys.stderr = saved
         shutil.rmtree(d, ignore_errors=True)
     assert code == 0
-    assert b"before any keyword ignored: 'caf\\ufffd'" in err.buffer.getvalue(), err.buffer.getvalue()
+    assert b"before any keyword ignored: 'caf\\u03bd'" in err.buffer.getvalue(), err.buffer.getvalue()
     assert out.buffer.getvalue() == b"ccx 2.23 \\u2192 \\u03bd\n", out.buffer.getvalue()
 
 
@@ -25124,15 +25124,18 @@ def test_keyword_reference_lists_only_cards_emitted_unchanged():
         assert f"`*{kw}`" not in unchanged, kw
 
 
-def test_parameter_integer_division_noted():
-    # Abaqus 2023 and older (Python 2) floor-divide two integers: 10/4 is 2 there
-    body, _, rep = convert_str("*Parameter\nn = 10/4\nm = 8/4\nk = 10./4\n*Node\n1, <n>, <m>, <k>\n")
-    assert "1, 2.5, 2, 2.5" in body
-    assert "'/' divides two integers in n (10/4 = 2.5): the converter divides as Abaqus 2024 and " \
-           "later do (Python 3); Abaqus 2023 and older evaluate parameters in Python 2, which " \
-           "floor-divides integers (10//4 = 2)." in rep.text()
-    _, _, rep = convert_str("*Parameter\nm = 8/4\nk = 10./4\nj = 10//4\n*Node\n1, <m>, <k>, <j>\n")
-    assert "divides two integers" not in rep.text()
+def test_parameter_integer_division_floors_and_is_noted():
+    # "n = 8/2" wrote 4.0 into integer fields, which ccx stops on; Abaqus 2023 and older
+    # (Python 2) divide two integers to an integer, floored
+    body, _, rep = convert_str("*Parameter\nn = 10/4\nm = 8/4\nk = 10./4\nj = -7/2\n*Node\n"
+                               "1, <n>, <m>, <k>\n2, <j>, 0, 0\n")
+    assert "1, 2, 2, 2.5" in body and "2, -4, 0, 0" in body, body
+    assert "n divides two integers with a remainder, 10/4 = 2 (and 1 more) as in Abaqus 2023 and " \
+           "older (Python 2); Abaqus 2024 and later give 2.5. Write 10./4 for the fraction." in rep.text()
+    deck = HEX_MODEL + "*Parameter\nninc = 100/4\ndof = 6/2\n*Step, inc=<ninc>\n*Static\n*Boundary\n" \
+        "7, 1, <dof>\n*End Step\n"
+    body, _, rep = convert_str(deck)
+    assert "*STEP, INC=25\n" in body and "7, 1, 3\n" in body and "divides two" not in rep.text(), body
 
 
 def test_undefined_parameter_in_model_data_is_reduced_physics():
@@ -30836,7 +30839,9 @@ def test_an_unreadable_input_says_why():
             fh.write(b"\x89HDF\r\n\x1a\n\x00\x00\x03*\x00\x01")
         with open(wide, "w", encoding="utf-16") as fh:
             fh.write(HEX_MODEL)
-        cases = [(folder, "it is a folder"), (binary, "binary file"), (wide, "UTF-16 text")]
+        cases = [(folder, "it is a folder"), (binary, "binary file")]
+        code, err, _ = _cli([wide, "--check", "--quiet"])       # UTF-16 text is read
+        assert code == 0 and "cannot read" not in err, (code, err)
         _write_decks(d, locked=HEX_MODEL)
         os.chmod(locked, 0)
         if not os.access(locked, os.R_OK):              # (root and Windows read it all the same)
@@ -30886,6 +30891,233 @@ def test_options_take_max_ply_elements_and_a_converter_converts_once():
         assert "converts one deck" in str(exc)
     else:
         raise AssertionError("a second convert() ran")
+
+
+def test_blank_lines_hold_their_place_on_positional_cards():
+    # a comment after a blank line lost the blank: ccx read the next line as the beam's n1
+    # (tip deflection 8.3e-5 for 3.0e-5), a *SPRING card stopped it; a blank *CONTROLS line
+    # was dropped, so the next moved up; a blank *INSTANCE translation made the rotation one
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n"
+            "*Element, type=SpringA, elset=S\n2, 2, 3\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "*Beam Section, section=RECT, elset=B, material=M\n1., 2.\n{n1}5, 5\n*Spring, elset=S\n{k}1000.\n"
+            "*Step\n*Static\n*Controls, parameters=FIELD\n\n** the default tolerances\n0.02, 1.5\n*End Step\n")
+    plain = convert_str(deck.format(n1="\n", k="\n"))[0]
+    for gap in ("\n** the default n1 above\n", "\n\n** two blanks\n**\n", "** a comment first\n\n"):
+        body = convert_str(deck.format(n1=gap, k=gap))[0]
+        beam = body.split("*BEAM SECTION")[1].split("*")[0].strip().split("\n")
+        assert beam[1:] == ["1., 2.", "0., 0., -1.", "5, 5"], (gap, body)
+        assert "*SPRING, ELSET=S\n1000.\n" in body, body
+    assert "*CONTROLS, PARAMETERS=FIELD\n,\n0.02, 1.5\n" in plain, plain
+    # trailing blank lines are no data, and a line after one on another card is read as ever
+    assert convert_str(deck.format(n1="", k="\n").replace("*Step", "\n\n*Step"))[0] == \
+        convert_str(deck.format(n1="", k="\n"))[0]
+    turned = _instanced(HEX, translation="** no translation\n", rotation="0.,0.,0., 0.,0.,1., 90.", tail=HEX_SEC)
+    body, conv, _ = convert_str(turned.replace("*Instance, name=I, part=P\n** no translation\n\n",
+                                               "*Instance, name=I, part=P\n\n** the rotation:\n"))
+    assert max(abs(a - b) for a, b in zip(conv.geom.nodes[2], (0.0, 1.0, 0.0))) < 1e-12, conv.geom.nodes
+
+
+def test_byte_order_marks_and_latin_1_decks_are_read():
+    # a UTF-8 byte-order mark destroyed the first card (0 nodes, exit 0), UTF-16 gave
+    # nothing, and Latin-1 letters all became one, merging TRÄGER and TRÖGER
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 2., 0., 0.\n6, 2., 1., 0.\n"
+            "*Element, type=CPS4, elset=Träger\n1, 1, 2, 3, 4\n*Element, type=CPS4, elset=Tröger\n2, 2, 5, 6, 3\n"
+            "*Material, name=Stahl\n*Elastic\n210000., 0.3\n*Solid Section, elset=TRÄGER, material=Stahl\n"
+            "*Solid Section, elset=tröger, material=Stahl\n*Boundary\n1, 1, 2\n4, 1, 1\n*Step\n*Static\n*End Step\n")
+    bodies = []
+    for encoded in (deck.encode("utf-8"), b"\xef\xbb\xbf" + deck.encode("utf-8"), deck.encode("utf-16"),
+                    deck.encode("latin-1")):
+        fd, path = tempfile.mkstemp(suffix=".inp")
+        os.close(fd)
+        try:
+            with open(path, "wb") as fh:
+                fh.write(encoded)
+            body, conv, rep = convert(path)
+        finally:
+            os.unlink(path)
+        assert len(conv.geom.nodes) == 6 and len(conv.geom.elements) == 2, rep.text()
+        bodies.append(body)
+    assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
+    # one case for ccx, which folds only ASCII's
+    folded = "".join(c.upper() if c.isascii() else c for c in bodies[0])
+    for name in ("TRÄGER", "TRÖGER"):
+        assert f"*ELSET, ELSET={name}\n" in folded and f"*SOLID SECTION, ELSET={name}, " in folded, bodies[0]
+    note = " ".join(convert_str(deck)[2].text().split())
+    assert "Names with letters outside ASCII written in capitals (Träger -> TRÄGER" in note, note
+    long = "ß" * 45                                  # 45 characters, 90 bytes in UTF-8
+    body = convert_str(deck.replace("Träger", long).replace("TRÄGER", long))[0]
+    assert body.count("ABQ2CCX_NAME1") >= 2 and "ẞ" not in body
+
+
+def test_element_records_go_on_only_after_a_trailing_comma():
+    # a beam's orientation node on the next line was lost, and the next element read from it
+    deck = ("*Node\n" + "".join(f"{i}, {i}., 0., 0.\n" for i in range(1, 6)) + "9, 0., 5., 0.\n"
+            "*Element, type=B31, elset=B\n10, 1, 2,\n9\n11, 2, 3,\n12, 3, 4, 9\n"
+            "*Element, type=T3D2, elset=T\n20, 4, 5,\n21, 1, 5\n22, 1,\n3\n23, 2\n24, 2, 4\n"
+            "*Beam Section, section=RECT, elset=B, material=M\n0.1, 0.1\n*Solid Section, elset=T, material=M\n1.\n"
+            "*Material, name=M\n*Elastic\n1000., 0.3\n")
+    body, conv, rep = convert_str(deck)
+    g = conv.geom
+    assert g.elements[10][1] == [1, 2] and g.onodes[10] == 9 and g.elements[11][1] == [2, 3]
+    assert g.elements[12][1] == [3, 4] and g.onodes[12] == 9
+    assert [g.elements[e][1] for e in (20, 21, 22, 24)] == [[4, 5], [1, 5], [1, 3], [2, 4]]
+    assert 23 not in g.elements and "element(s) 23 with too few nodes" in rep.text(), rep.text()
+    # a long element split after 16 entries without a comma (ccx's decks, the converter's own)
+    brick = ("*Node\n" + "".join(f"{i}, {i}., 0., 0.\n" for i in range(1, 21)) + "*Element, type=C3D20\n" +
+             ", ".join(map(str, [1] + list(range(1, 16)))) + "\n16, 17, 18, 19, 20\n")
+    assert convert_str(brick)[1].geom.elements[1][1] == list(range(1, 21))
+
+
+def test_a_parameter_given_twice_on_a_keyword_line_is_warned():
+    # the last setting won without a word: "element set E1 never defined"
+    deck = (HEX_MODEL.replace("*ELEMENT, TYPE=C3D8, ELSET=EALL", "*ELEMENT, TYPE=C3D8, ELSET=E1, ELSET=EALL, TYPE=c3d8"))
+    rep = convert_str(deck)[2]
+    assert "*ELEMENT: parameter ELSET given twice (ELSET=E1, then ELSET=EALL)" in rep.text(), rep.text()
+    assert "parameter TYPE given twice" not in rep.text()
+
+
+def test_a_wholly_held_rigid_model_is_warned_for_its_reactions():
+    deck = (HEX + "*Solid Section, elset=EALL, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "*Rigid Body, elset=EALL, ref node=1\n*Boundary\n1, 1, {last}\n*Step\n*Static\n*Cload\n7, 1, 10.\n"
+            "*End Step\n")
+    warned = "ccx has no free DOF and prints zero reaction forces"
+    assert warned in " ".join(convert_str(deck.format(last=6))[2].text().split())
+    assert warned not in " ".join(convert_str(deck.format(last=3))[2].text().split())
+    mesh_only = deck.format(last=6).split("*Step")[0]               # nothing to solve
+    assert warned not in " ".join(convert_str(mesh_only)[2].text().split())
+    # held in the first step: ccx has no free DOF there either; held later: it has in step 1
+    in_step = deck.format(last=6).replace("*Boundary\n1, 1, 6\n*Step\n*Static\n",
+                                          "*Step\n*Static\n*Boundary\n1, 1, 6\n")
+    assert warned in " ".join(convert_str(in_step)[2].text().split())
+    later = in_step.replace("*Boundary\n1, 1, 6\n", "") + "*Step\n*Static\n*Boundary\n1, 1, 6\n*End Step\n"
+    assert warned not in " ".join(convert_str(later)[2].text().split())
+
+
+def test_instance_positioning_lines_are_read_by_place_else_by_shape():
+    # a blank line moved the lines after it: a rotation line after a translation, a comment and
+    # a blank line, and a translation after a blank first line, were dropped without a word
+    def placed(lines):
+        body, conv, rep = convert_str(_instanced(HEX, translation=lines[0], rotation=lines[1],
+                                                 tail=HEX_SEC))
+        return conv.geom.nodes[2], " ".join(rep.text().split()), conv.reduced_physics
+    turn, move = "0., 0., 0., 0., 0., 1., 90.", "0., 0., 5."
+    both, _, _ = placed((move, turn))
+    assert _close(both, (0.0, 1.0, 5.0))
+    for lines in ((move, "** c\n\n" + turn), (move, "\n\n" + turn)):
+        node, text, reduced = placed(lines)
+        assert node == both and "read by their shape" in text and not reduced, (lines, text)
+    node, text, reduced = placed(("", turn))                    # a blank translation: zero
+    assert _close(node, (0.0, 1.0, 0.0)) and "by their shape" not in text and not reduced, text
+    node, text, _ = placed(("", move))
+    assert _close(node, (1.0, 0.0, 5.0)) and "read by their shape" in text, text
+    node, text, _ = placed((turn, ""))                          # a rotation line alone
+    assert _close(node, (0.0, 1.0, 0.0)) and "read by their shape" in text, text
+    for lines in ((move, "1., 0., 0."), (move, turn + "\n" + turn), (move, turn + ", 7.")):
+        node, text, reduced = placed(lines)
+        assert "not one translation line" in text and reduced, (lines, text)
+
+
+def test_blank_data_lines_of_orientation_surface_interaction_and_connector_section():
+    # *ORIENTATION: the line after a blank first one was read as its points, without a word
+    deck = HEX + "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, material=M\n"
+    body, conv, rep = convert_str(deck + "*Orientation, name=ORI\n\n3, 30.\n")
+    text = " ".join(rep.text().split())
+    assert "[WARNING]" in text and "*ORIENTATION ORI: its first data line is blank" in text, text
+    assert "\n*ORIENTATION," not in body, text
+    # *SURFACE INTERACTION: a blank first line is the default thickness, not the next line's value
+    plane = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n"
+             "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=E, material=M\n"
+             "*Surface Interaction, name=I, properties=1\n\n200.\n")
+    text = " ".join(convert_str(plane)[2].text().split())
+    assert "differs from the plane-element section thickness" not in text, text
+    # *CONNECTOR SECTION: the blank orientation line before a third line
+    join = (HEX + HEX_SEC + "*Node\n200, 2., 0.5, 0.5\n*Element, type=CONN3D2, elset=CE\n900, 6, 200\n"
+            "*Connector Section, elset=CE\n{}*Step\n*Static\n*End Step\n")
+    want = convert_str(join.format("HINGE,\n"))[0]
+    body, conv, rep = convert_str(join.format("HINGE,\n\n1.0\n"))       # (read as orientation "1.0")
+    assert body == want and "the connector is missing" not in rep.text(), rep.text()
+    path_blocks = []
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(join.format("\nHINGE,\n\n1.0\n"))
+        path_blocks = A.read_blocks(path, A.Report())
+    finally:
+        os.unlink(path)
+    [section] = [b for b in path_blocks if b.keyword == "CONNECTOR SECTION"]
+    assert section.data == ["HINGE,", "", "1.0"], section.data
+
+
+def test_assembly_sets_and_instances_read_as_abaqus_names_them():
+    # *NSET, INSTANCE=I naming a set of the instance stayed unqualified; a zero-length
+    # rotation axis collapsed the instance to a point; two instances of one name merged
+    part = HEX + "*Nset, nset=TOP\n5, 6, 7, 8\n" + HEX_SEC
+    deck = _instanced(part, tail="")
+    deck = deck.replace("*End Assembly\n", "*Nset, nset=PICK, instance=I\nTOP, 1\n*End Assembly\n")
+    body, conv, rep = convert_str(deck + "*Step\n*Static\n*End Step\n")
+    assert sorted(conv.geom.nset("PICK")) == [1, 5, 6, 7, 8] and "undefined when used" not in rep.text()
+    flat = convert_str(_instanced(part, rotation="0.,0.,0., 0.,0.,1., 0.", tail=""))[1].geom.nodes
+    body, conv, rep = convert_str(_instanced(part, rotation="1.,1.,1., 1.,1.,1., 90.", tail=""))
+    assert conv.geom.nodes == flat and "rotation axis has no length" in rep.text(), rep.text()
+    twice = deck.replace("*End Assembly\n", "*Instance, name=I, part=P\n5., 0., 0.\n*End Instance\n*End Assembly\n")
+    rep = convert_str(twice)[2]
+    assert "*INSTANCE, NAME=I given twice" in rep.text(), rep.text()
+
+
+def test_ngen_with_an_increment_that_misses_the_end_node_generates_nothing():
+    # "1, 5, 3" put node 4 on node 5, degenerating its elements without a word
+    deck = "*Node\n1, 0., 0.\n5, 4., 0.\n*Ngen, nset=ODD\n1, 5, 3\n"
+    body, conv, rep = convert_str(deck)
+    assert sorted(conv.geom.nodes) == [1, 5] and conv.geom.nset("ODD") == [1, 5]
+    assert "the increment 3 does not divide their difference" in rep.text()
+    assert sorted(convert_str(deck.replace("1, 5, 3", "1, 5, 2"))[1].geom.nodes) == [1, 3, 5]
+
+
+def test_midside_nodes_join_a_node_surface_with_the_mean_of_their_ends_weights():
+    native = ("*Node\n100, 0.5, 1., 0.\n*Surface, name=T, type=NODE\n1, 2.\n2, 4.\n"
+              "*Coupling, constraint name=C, ref node=100, surface=T\n*Kinematic\n")
+    body, conv, _ = convert_str(CIRC_BEAM + native)
+    assert conv.surfaces["T"][1][-1] == ("101", "3."), conv.surfaces["T"]
+
+
+def test_a_set_of_an_instance_holds_its_own_labels_only():
+    # a generated range past a part's labels took the next instance's nodes and elements
+    # (below 1: the one before), so its BCs and loads acted there; an *ASSEMBLY set with
+    # INSTANCE= did the same
+    part = HEX + "*Nset, nset=BOT, generate\n1, 20\n*Elset, elset=SOME, generate\n0, 5\n" + HEX_SEC
+    deck = ("*Part, name=P\n" + part + "*End Part\n*Assembly, name=A\n"
+            "*Instance, name=I, part=P\n*End Instance\n*Instance, name=J, part=P\n2., 0., 0.\n*End Instance\n"
+            "*Nset, nset=PICK, instance=I, generate\n5, 12\n*Elset, elset=PE, instance=J\n0, 1, 2\n"
+            "*End Assembly\n*Step\n*Static\n*Cload\nPICK, 1, 1.\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    g = conv.geom
+    assert sorted(g.nset("I_BOT")) == list(range(1, 9)) and sorted(g.nset("J_BOT")) == list(range(9, 17))
+    assert g.elset("I_SOME") == [1] and g.elset("J_SOME") == [2]
+    assert sorted(g.nset("PICK")) == [5, 6, 7, 8] and g.elset("PE") == [2]
+    text = " ".join(rep.text().split())
+    assert "*NSET PICK: 4 member(s) outside instance I's node labels 1-8 left out" in text, text
+    assert "*ELSET J_SOME: 5 member(s) outside instance J's element labels 1-1 left out" in text, text
+    # held (long) ranges too: up, down, and an *ASSEMBLY set's
+    for last in (9999999, 10 ** 9 - 1):
+        long = (deck.replace("1, 20\n", f"1, {last}\n").replace("0, 5\n", f"{last}, 1, -1\n")
+                .replace("5, 12\n", f"5, {last}\n"))
+        body, conv, rep = convert_str(long)
+        g = conv.geom
+        assert sorted(g.nset("I_BOT")) == list(range(1, 9)) and sorted(g.nset("J_BOT")) == list(range(9, 17))
+        assert g.elset("I_SOME") == [1] and g.elset("J_SOME") == [2] and sorted(g.nset("PICK")) == [5, 6, 7, 8]
+        text = " ".join(rep.text().split())
+        assert f"*NSET PICK: {last - 8} member(s) outside instance I's node labels 1-8" in text, text
+        assert f"*ELSET J_SOME: {last - 1} member(s) outside instance J's element labels 1-1" in text, text
+    # a set within the labels is written as before, its gaps warned as before
+    gappy = deck.replace("1, 20\n", "1, 8\n").replace("0, 5\n", "1, 1\n").replace("5, 12\n", "5, 8\n")
+    assert "outside instance I" not in convert_str(gappy)[2].text()
+    # a label 0 the part itself defines stays in its sets
+    zero = ("*Part, name=P\n*Node\n0, 0., 0.\n1, 1., 0.\n2, 1., 1.\n3, 0., 1.\n*Element, type=CPS4, elset=E\n"
+            "1, 0, 1, 2, 3\n*Nset, nset=LEFT\n0, 3\n*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n"
+            "*End Instance\n*End Assembly\n")
+    body, conv, rep = convert_str(zero)
+    assert sorted(conv.geom.nset("I_LEFT")) == [0, 3] and "outside instance" not in rep.text(), rep.text()
 
 
 def _events(deck):
@@ -30978,7 +31210,11 @@ def test_long_generate_ranges_of_parts_and_instances():
     assert peak < 5e7, peak
     assert body == short
     assert conv.geom.nset("AN") == list(range(9, 17))
-    assert f"*NSET AN: {10 ** 8 - 8} label(s)" in rep.text() and f"*NSET I2_PN: {10 ** 7 - 8} label(s)" in rep.text()
+    # a part's and an instance's sets keep to the instance's own labels, whatever the range
+    text = " ".join(rep.text().split())
+    assert f"*NSET AN: {10 ** 8 - 8} member(s) outside instance I2's node labels 1-8" in text, text
+    assert f"*NSET I2_PN: {10 ** 7 - 8} member(s) outside instance I2's node labels 1-8" in text, text
+    assert conv.geom.nset("I1_PN") == list(range(1, 9)) and conv.geom.nset("I2_PN") == list(range(9, 17))
 
 
 def test_a_generate_range_converts_alike_whatever_its_length():
@@ -31017,7 +31253,7 @@ def test_a_generate_range_converts_alike_whatever_its_length():
     for how, deck in decks.items():
         got = [convert_str(deck(n)) for n in (99999, 100001, 10 ** 7)]
         assert got[0][0] == got[1][0] == got[2][0], how
-        texts = [re.sub(r"\d+ label\(s\) of its", "N label(s) of its", r[2].text()) for r in got]
+        texts = [re.sub(r"\d+ (label\(s\) of its|member\(s\) outside)", r"N \1", r[2].text()) for r in got]
         texts = [re.sub(r"tmp\w+\.inp", "deck.inp", t) for t in texts]
         assert texts[0] == texts[1] == texts[2], (how, texts[0], texts[1])
 
@@ -31046,6 +31282,20 @@ def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
         _, conv, _ = convert_str(f"*Elset, elset=EE, {members}\n" + HEX +
                                  "*Elcopy, old set=EE, element shift=1, shift nodes=0, new set=EC\n")
         assert sorted(conv.geom.elements) == [1, 2] and conv.geom.elset("EC") == [2], (members, conv.geom.elements)
+
+
+def test_elcopy_onto_existing_labels_copies_the_originals_and_warns():
+    # a copy onto a label of the set copies the original there (Abaqus: the set's elements when
+    # the card is read, and an element's last definition), said once per card
+    base = HEX + "*Element, type=C3D8\n3, 2,3,4,1,6,7,8,5\n5, 3,4,1,2,7,8,5,6\n7, 4,1,2,3,8,5,6,7\n"
+    deck = base + "*Elset, elset=EE\n1, 3, 5, 7\n*Elcopy, old set=EE, element shift=2, shift nodes=0, new set=EC\n"
+    _, conv, rep = convert_str(deck)
+    was = convert_str(base)[1].geom.elements
+    assert [conv.geom.elements[e][1] for e in (3, 5, 7, 9)] == [was[e][1] for e in (1, 3, 5, 7)]
+    text = " ".join(rep.text().split())
+    assert "*ELCOPY, OLD SET=EE: its copies take the labels of 3 existing element(s) (3, 5, 7)" in text, text
+    assert text.count("its copies take the labels of") == 1
+    assert "take the labels" not in convert_str(deck.replace("element shift=2", "element shift=100"))[2].text()
 
 
 def test_a_held_sets_order_is_the_written_out_lists():
