@@ -1,0 +1,11 @@
+# The workflows pin each action by commit: Dependabot proposes the newer ones (and updates the
+# tag in the comment).  The pip tools pinned in the workflows are updated by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

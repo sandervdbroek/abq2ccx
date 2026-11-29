@@ -4,12 +4,15 @@
 
 Run after changing any of the keyword/element/output tables:
 
-    python docs/generate_reference.py
+    python docs/generate_reference.py            # write
+    python docs/generate_reference.py --check    # write nothing; exit 1 on a difference
 
-It (re)writes:  docs/keyword-reference.md, docs/element-reference.md,
-docs/output-reference.md
+It (re)writes docs/keyword-reference.md, docs/element-reference.md, docs/output-reference.md
+and the list of validate_with_ccx.py's checks in docs/testing.md, and fails where a keyword
+the converter handles has no row in TRANSLATED.
 """
 
+import argparse
 import os
 import re
 import sys
@@ -39,6 +42,9 @@ TRANSLATED = {
         "Abaqus. `*NMAP` maps the coordinates (`RECTANGULAR`, `CYLINDRICAL`, `SPHERICAL`, `ROTATION`, "
         "`TRANSLATION`, `SCALE`; `*NODE` normals turn with the local axes); `DIAMOND`, `TOROIDAL`, "
         "`BLENDED` are not converted (reduced physics).",
+    "*IMPERFECTION": "before the first step its node shifts (data lines, or the modes of the job `FILE=` "
+        "names, which `--run` computes first) are added to the `*NODE` coordinates; otherwise "
+        "commented out with why.",
     "*SYSTEM": "its frame (origin, a point on X1, one in the X1-Y1 plane; without the third Z1 stays Z, "
         "with the origin alone a translation) applied to the `*NODE` coordinates and normals and the "
         "`*NGEN` arc / parabola points after it, until the next `*SYSTEM` (one without data: global "
@@ -469,6 +475,12 @@ TRANSLATED = {
         "it, one per local component 1-6 (its `ORIENTATION`'s axes, else the global ones), become "
         "springs and dashpots on the relative displacements and small relative rotations, as a "
         "connector's; other options leave it commented out with the reason.",
+    "*CONNECTOR BEHAVIOR / *CONNECTOR ELASTICITY / *CONNECTOR DAMPING": "written with the `*CONNECTOR SECTION`s that use the behaviour where the converter "
+        "writes them all; commented out with a note where no section uses it (nothing "
+        "changes), else as unsupported (below).",
+    "*CONNECTOR MOTION / *CONNECTOR LOAD": "on components of `CONN3D2` / `CONN2D2` elements a `*BOUNDARY` / `*CLOAD` on a helper "
+        "node tied to the component (a `*CONNECTOR MOTION` in the model data holds the "
+        "component); otherwise commented out as unsupported: the motion or load is missing.",
     "*EQUATION": "set-name terms resolved to node numbers, multi-node sets paired in sorted order "
         "(as Abaqus does unless `UNSORTED`); terms reordered so the eliminated (first) DOF has no "
         "BC and is not eliminated elsewhere; an equation that follows from the others and zero "
@@ -579,12 +591,17 @@ TRANSLATED = {
     "*FILM / *DFLUX / *CFLUX / *RADIATE": "passed through, except loads from an Abaqus user "
         "subroutine (`USER`, a `...NU` label): commented, naming ccx's `film.f` / `dflux.f` / "
         "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead).",
+    "*FILM PROPERTY": "a table with one film coefficient is written into the `*FILM` / `*SFILM` lines that "
+        "name it; one whose coefficient varies is commented out with those lines (reduced "
+        "physics).",
     "*DSFLUX / *SFILM / *SRADIATE": "→ ccx's element-based `*DFLUX` / `*FILM` / `*RADIATE`: face "
         "`Sn` of the surface's solid or plane elements → label `Sn` / `Fn` / `Rn`, a blank value 0 "
         "(`validate_with_ccx.py surface_heat_loads_*`). Commented out where ccx would act "
         "differently: an `OP=NEW` with both card forms in the deck (Abaqus removes its own form "
         "only) or in a step with several cards, faces another card also loads (Abaqus adds them), "
         "shell faces, a `*FILM PROPERTY` table, `AVG` cavity radiation, `...NU` labels.",
+    "*CONTACT / *CONTACT INCLUSIONS / *CONTACT EXCLUSIONS / *CONTACT PROPERTY ASSIGNMENT": "Abaqus general contact: commented out (reduced physics); with `--approximate` "
+        "written as node-to-surface `*CONTACT PAIR` cards between the model's bodies.",
     "*CONTACT PAIR": "missing `TYPE` → `NODE TO SURFACE` (the Abaqus/Standard default; the note "
         "suggests `SURFACE TO SURFACE` if ccx struggles to converge); `TIED` → `*TIE` (on a rigid "
         "master: its slave nodes join the rigid body; on membranes their nodes, see `*TIE`); "
@@ -603,6 +620,9 @@ TRANSLATED = {
         "beside a `PRESSURE` card.",
     "*FRICTION":"only `mu` emitted (ccx would read Abaqus' slip-rate / mu_k field as its stick "
         "slope); tables / exponential decay / anisotropy warned; `ROUGH` and `mu<=0` dropped.",
+    "*FIELD": "ccx has no field variables: commented out without loss where nothing reads the field "
+        "(no material data depend on it; field-dependent ones are written as copies at each "
+        "element's values), else commented out as unsupported.",
     "*PLASTIC": "`HARDENING=JOHNSON COOK` kept (ccx's native law) and given the `*RATE "
         "DEPENDENT, TYPE=JOHNSON COOK` card ccx needs to switch it on (C = 0 if the deck has "
         "none); `HARDENING=USER` and `DATATYPE=PARAMETERS` commented (ccx would silently skip "
@@ -680,11 +700,23 @@ TRANSLATED = {
         "its elevation; `REBAR` and `SECTION POINTS` records and unknown types commented "
         "(`TYPE=FIELD` and `*FIELD` without reducing anything where no card left reads field values: "
         "see `*ELASTIC`).",
+    "*HYPERFOAM": "`N=1` written as `N=2` with µ1 halved in both terms (the same strain energy; ccx "
+        "2.23 gives an N=1 foam no stiffness); `N` of 2 or more with unequal exponents warned "
+        "in eigenvalue steps; `TEST DATA INPUT` commented out (ccx reads no test data).",
+    "*RATE DEPENDENT": "`TYPE=JOHNSON COOK` written in ccx's spelling; any other type (`POWER LAW`, `YIELD "
+        "RATIO`) commented out: the yield stress is then rate independent (reduced physics).",
+    "*VISCOELASTIC": "commented out (ccx has no viscoelastic material), saying which moduli the "
+        "converted material keeps (long-term ones, or instantaneous with `MODULI=INSTANTANEOUS`) "
+        "and the Prony factors; reduced physics where a step of the deck uses another stiffness "
+        "(frequency-domain data: where it has a steady-state dynamics step).",
     "*CREEP": "Abaqus `LAW=STRAIN/TIME` → ccx Norton (default, time hardening — warned for "
         "strain hardening with m ≠ 0); other laws → `LAW=USER`. `DEPENDENCIES` collapsed as on "
         "`*ELASTIC`; `TIME` dropped (ccx's law uses the total time, Abaqus' default `TIME=TOTAL`); "
         "`TIME=CREEP` warned with the factor, and flagged, where a step without creep runs before a "
         "creep step.",
+    "*VISCO": "without `CETOL` → `DIRECT, CETOL=1.E30` (Abaqus' fixed increments; ccx needs a "
+        "`CETOL`); where a creep increment would stop ccx its increments are capped; "
+        "stabilization parameters dropped (warned).",
     "*AMPLITUDE": "keeps `NAME`/`TIME`/`SHIFTX`/`SHIFTY`; `SCALEX`/`SCALEY` applied to the data; "
         "`SMOOTH STEP` sampled, `EQUALLY SPACED` expanded, `PERIODIC` / `MODULATED` / `DECAY` "
         "sampled over the steps' time (200 points a period), `VALUE=ABSOLUTE` warned, "
@@ -741,8 +773,8 @@ TRANSLATED = {
         "filtered against ccx's label list for that card (an unknown `*EL PRINT` label stops ccx); "
         "a print card without a set gets a whole-model set (Abaqus prints everything, ccx "
         "nothing).",
-    "*INTEGRATED OUTPUT / *INTEGRATED OUTPUT SECTION": "→ `*SECTION PRINT` on the surface "
-        "(.dat): ccx prints the total force and its moment about the origin in global axes (SOF, "
+    "*INTEGRATED OUTPUT / *INTEGRATED OUTPUT SECTION / *SECTION PRINT": "→ ccx's `*SECTION "
+        "PRINT` on the surface (.dat), for Abaqus' own `*SECTION PRINT` too: ccx prints the total force and its moment about the origin in global axes (SOF, "
         "SOM), the area (SOAREA), the centroid and the moment about it, for any of the three. A "
         "reference node's SOM, an orientation's axes and SOCF are noted (ccx has none); the "
         "section card is commented.",
@@ -958,7 +990,7 @@ def gen_elements():
                          "zero-energy hourglass; loads, faces and sets stay the membrane's "
                          "(`validate_with_ccx.py quad_membrane_*`). `M3D4R` is one `C3D8R` brick, "
                          "whose hourglass stiffness acts as a bending stiffness a membrane lacks (a "
-                         "stretched membrane under pressure, a/t 100: 0.16 of its deflection; "
+                         "stretched membrane under pressure, a/t 500: 0.008 of its deflection; "
                          "`one_point_m3d4r`).\n")
         if cat == "plane stress":
             parts.append("ccx has no incompatible-mode plane element. `CPS4I` and `CPE4I` (the "
@@ -1192,14 +1224,70 @@ def gen_output():
     return "\n".join(parts)
 
 
-def main():
-    for name, text in [("keyword-reference.md", gen_keywords()),
-                       ("element-reference.md", gen_elements()),
-                       ("output-reference.md", gen_output())]:
-        with open(os.path.join(HERE, name), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text.rstrip() + "\n")
+CHECKS_BEGIN = "<!-- checks: generated by docs/generate_reference.py from --list -->\n"
+CHECKS_END = "<!-- end of the generated checks -->\n"
+
+
+def rowless():
+    """The keywords the converter handles that no row of TRANSLATED names."""
+    rowed = {m for k in TRANSLATED for m in re.findall(r"\*([A-Z0-9][A-Z0-9 -]*[A-Z0-9])", k)}
+    return sorted(set(A.Converter._HANDLERS) - rowed)
+
+
+def testing_page(text):
+    """docs/testing.md (``text``) with the list of validate_with_ccx.py's checks, between its
+    two marker lines, as the script registers them."""
+    import validate_with_ccx as V
+    head, rest = text.split(CHECKS_BEGIN, 1)
+    tail = rest.split(CHECKS_END, 1)[1]
+
+    def line(c):
+        extra = [f"needs `{'`, `'.join(c.needs)}`"] if c.needs else []
+        extra += [f"group `{c.group}`"] if c.group else []
+        extra += [f"measures `{'`, `'.join(c.bugs)}`"] if c.bugs else []
+        doc = c.doc.replace("*", "\\*").replace("_", "\\_").replace("<", "&lt;")
+        return f"- `{c.name}`: {doc}" + (f" ({'; '.join(extra)})" if extra else "")
+    return (head + CHECKS_BEGIN + f"\n{len(V.CHECKS)} checks:\n\n"
+            + "".join(line(c) + "\n" for c in V.CHECKS) + "\n" + CHECKS_END + tail)
+
+
+def pages():
+    """(file name in docs/, its generated contents) of every generated page."""
+    with open(os.path.join(HERE, "testing.md"), encoding="utf-8") as fh:
+        testing = fh.read()
+    return [(name, text.rstrip() + "\n") for name, text in (
+        ("keyword-reference.md", gen_keywords()), ("element-reference.md", gen_elements()),
+        ("output-reference.md", gen_output()), ("testing.md", testing_page(testing)))]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", action="store_true",
+                    help="write nothing; exit 1 where a page differs from what would be written")
+    args = ap.parse_args(argv)
+    if rowless():
+        print("no row in TRANSLATED for the handled keyword(s): "
+              + ", ".join(f"*{k}" for k in rowless()), file=sys.stderr)
+        return 1
+    stale = []
+    for name, text in pages():
+        path = os.path.join(HERE, name)
+        if args.check:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    old = fh.read()
+            except OSError:
+                old = None
+            if old != text:
+                stale.append(name)
+            continue
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
         print("wrote", os.path.join("docs", name))
+    if stale:
+        print(f"not what docs/generate_reference.py writes: {', '.join(stale)}", file=sys.stderr)
+    return 1 if stale else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

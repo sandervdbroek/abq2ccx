@@ -2,17 +2,23 @@
 
 | Layer | Command | Needs | Checks |
 | --- | --- | --- | --- |
-| Unit tests | `python tests/test_convert.py` (or `pytest tests/`) | nothing | exact conversion behaviour on small inline decks and the bundled examples |
+| Unit tests | `python tests/test_convert.py` (or `pytest tests/`, which also converts the corpus decks where they are) | nothing | exact conversion behaviour on small inline decks and the bundled examples |
 | End-to-end | `python validate_with_ccx.py` | CalculiX | the converted examples solve and match independent references |
 | Corpus | `python corpus/fetch.py`, then `python tests/test_corpus.py` | network once; CalculiX for the solve test | 1052 real decks convert cleanly, keep their loads and solve; 30 benchmark decks are checked against their published answers |
 | UMAT tier | `python corpus/fetch.py --umat`, then `ABQ2CCX_CCX_SRC=<ccx 2.23 src> python tests/test_corpus.py` | the user guide's `--abaqus-umat` build environment | 13 user-material decks solve in a ccx built with their own UMAT and match a twin or a published curve |
 
 Each layer skips cleanly when its prerequisite is missing, so the unit tests always run
 offline. Before handing over a change, run all three and check that
-`python docs/generate_reference.py` leaves `git diff` empty (the reference docs are
-generated: edit the generator, not the `.md`). The corpus tests take about 20 minutes, most of
-it ccx solving the gated decks; run ccx under a file-size cap (`ulimit -f 4194304`) so
-that a runaway job cannot fill the disk.
+`python docs/generate_reference.py` leaves `git diff` empty (the reference docs and the list
+of checks below are generated: edit the generator, not those parts of the `.md`; `--check`
+writes nothing and fails on a difference). The corpus tests take about 20 minutes, most of it
+ccx solving the gated decks, which needs up to about 7 GB for one deck; run ccx under a
+file-size cap (`ulimit -f 4194304`) so that a runaway job cannot fill the disk. Under pytest
+the tests that run ccx on corpus decks run only when asked to:
+
+```bash
+ABQ2CCX_CORPUS_SOLVE=1 python -m pytest tests/test_corpus.py -q -rs
+```
 
 **CI.** GitHub Actions ([`ci.yml`](../.github/workflows/ci.yml)) run on every pull request
 and every push to `main` (a newer push to a pull request cancels its older run): the unit tests
@@ -31,11 +37,18 @@ suite on it locally the same way, `CCX=<env>/bin/ccx python3 validate_with_ccx.p
 29 Nov 2026: every check passes). Its Linux and Windows legs SKIP `transform_knot_dynamic`: ccx
 reads amplitude numbers it never set for a knot's SPCs at a `*DYNAMIC` step after another step
 (upstream's `knotmpc.f`, 2.23 and 2.24 alike), which there crashes every time, on macOS at
-random. Every leg keeps its `validate.log` as an artifact. The two 2.23 runs agree
+random. A macOS (arm64) leg runs 2.23 too and may fail like the 2.24 ones. Every leg keeps
+its `validate.log` as an artifact. The two 2.23 runs agree
 to every printed digit except how NaN is spelled (`-NAN` on Linux, `-NAN(IND)` on Windows)
 and the sixth digit of one buckling factor. ARPACK converges it only to `*BUCKLE`'s default
 accuracy of 1 %, so each platform's BLAS lands on its own value: 223458 on Linux, 223460 on
-Windows, 223459 on macOS. The corpus stays local: it downloads 1052 decks and needs about 20
+Windows, 223459 on macOS. A job builds the sdist and the wheel (build tools pinned,
+setuptools the oldest `pyproject.toml` allows), checks their metadata with `twine`, installs the
+wheel into a fresh environment and runs the tests from the unpacked sdist
+([`tools/check_dist.py`](../tools/check_dist.py); `MANIFEST.in` puts what they read into it), and
+a release does the same before it uploads. The actions are pinned by commit
+([Dependabot](../.github/dependabot.yml) proposes newer ones) and each leg's conda environment
+is cached. The corpus stays local: it downloads 1052 decks and needs about 20
 minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
 on a SKIP that is not on its `EXPECTED_SKIPS` list (its last line is the SKIP total): a SKIP can
 hide a regression.
@@ -78,7 +91,17 @@ They cover:
   (offsets, renamed sets, the capped listing) and `--json`.
 
 Every bundled example is also converted and checked for referential consistency: no
-dangling set, surface, material, orientation or amplitude reference.
+dangling set, surface, material, orientation or amplitude reference. One test feeds every
+keyword of the converter's tables through a small deck (no exception; a dropped card is named
+in a warning), with the cards whose messages are wrong listed in it.
+
+A test that needs what a conversion planned reads `conv.summary()`, a copy as plain data
+(knot beams, rotation nodes, the forms of transformed rotations, twin and midside nodes, the
+mass scale, the nodes and elements added, the reduced physics), not the converter's private
+attributes, so that the converter can be restructured under the tests. Some tests still read
+private attributes (most `_sect_axes`, `_free_refs`, `_sms_target`, `_conn_act`,
+`_dist_plans`): to move one over, add a field to `ConversionSummary` in `abq2ccx.py` (a copy of
+plain types, filled in `Converter.summary`) and read that.
 
 ## 2. End-to-end — `validate_with_ccx.py`
 
@@ -93,10 +116,19 @@ and held in memory only in part (ccx 2.23 can print without end), and is stopped
 600 s or 100 MB of output.
 
 Each check is a function `check_<name>(ccx, env, tmp, shared)` registered with
-`@check(name, description, needs=())`, run in the order registered; it returns its failure
-count. `--list` prints the names; `--only NAME[,NAME...]` (names or globs, e.g. `'t14*'`) runs
-those checks and the ones they `need`. `shared` holds `shared_helpers()` (`review_run`,
-`same`, ...) and the results a check leaves for later ones.
+`@check(name, description, needs=(), group=None, bug=())`, run in the order registered; it
+returns its failure count. `tmp` is a folder of its own; `shared` holds `shared_helpers()`
+(`review_run`, `same`, ...) for that folder and the results earlier checks left in it. A check
+that raises is printed with its traceback, counts as one failure, and the run goes on.
+`--list` prints the names; `--only NAME[,NAME...]` (names, groups or globs, e.g. `'t14*'`)
+runs those checks and the ones they `need` (`review1` is a group of checks). `--jobs N` runs
+them in N processes, those that need one another in one, and still prints them in order;
+`--times` adds each one's seconds.
+
+`--bugs` runs only the checks that measure a defect of ccx (`CCX_BUGS`; `bug=` names them)
+and ends with a table saying for each whether the ccx that runs still has it; it exits 0
+whatever the checks find. A check records what it measures with `bug_seen(defect, present)`.
+Most workarounds have no such measurement: their checks show the converted deck only.
 
 The run opens with ccx's path and version, and a warning when the version is not one of
 `abq2ccx.CCX_VERSIONS`. Every check converts for the ccx that runs (`TARGET`, as `--run`
@@ -214,9 +246,9 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 | `buckle_factors_near_one` (generated) | the `buckle_gravity_preload` column at about 10 times its buckling load | the factors of its spectrum (from a run at a low load) nearest 1; the `--run` digest's warning | 1e-5 (ccx returns those, not the lowest) |
 | `s4r_plate_static`, `_freq`, `_buckle` (generated) | a simply supported `S4R` plate, a/t 100, 20 × 20: pressure, frequency, a push at half the buckling load; flagged reduced physics, `--approximate` writes `S4` | Kirchhoff plate (Navier; π√(D/ρt)/a²; 4π²D/a²) | 3 % as `S4`: 0.8 %, 0.2 %, 0.8 % (as `S4R`: 0.046×, 4.6×, 43×) |
 | `s4r_coarse_plate_static`, `_freq`, `_buckle` (generated) | the same plate on 4 × 4 elements, 25 thicknesses wide: `--approximate` writes `S8R` (`S4` locks there) | the same | 3 % as `S8R`: 1.7 %, 0.9 %, 1.8 % |
-| `one_point_cps4r`, `_cpe4r`, `_m3d4r`, `_b31r` (generated) | one-point `C3D8R` expansions: a `CPS4R` cantilever 0.001 thick and a `CPE4R` one in mm (40 × 8, elements 12.5 times their brick's depth), a stretched `M3D4R` membrane under pressure (16 × 16, a/t 100), a `B31R` cantilever (10 elements, L/a 10); flagged, `--approximate` writes `CPS4` / `CPE4` / `M3D4` / `B31` | Timoshenko beam; the membrane's 0.07367 q a²/N | 4 %: 2.8 %, 3.0 %, 3.6 %, 0.4 % (as written: 0.46×, 0.49×, 0.16×, 2.8×) |
+| `one_point_cps4r`, `_cpe4r`, `_m3d4r`, `_b31r` (generated) | one-point `C3D8R` expansions: a `CPS4R` cantilever 0.001 thick and a `CPE4R` one in mm (40 × 8, elements 12.5 times their brick's depth), a stretched `M3D4R` membrane under pressure (16 × 16, a/t 500), a `B31R` cantilever (10 elements, L/a 10); flagged, `--approximate` writes `CPS4` / `CPE4` / `M3D4` / `B31` | Timoshenko beam; the membrane's 0.07367 q a²/N | 4 %: 2.8 %, 3.0 %, 0.1 %, 0.4 % (as written: 0.46×, 0.49×, 0.008×, 2.8×) |
 | `plastic_strip_cpe4`, `plastic_cylinder_cax4` (generated) | plastic `CPE4` / `CAX4`: a plane-strain strip of 4 × 4 elements bent to 20 times its first-yield rotation, a thick cylinder (b = 2a, 4 elements through the wall, ν 0.4999) at 0.9 times its limit pressure; flagged, `--approximate` writes `CPE8R` / `CAX8R` | the plastic moment; Hill's inner displacement | 1 %: 0.01 %, 0.006 % (as written: 1.63×, 0.044×) |
-| `plastic_strip_c3d8`, `creep_cylinder_cax4`, `incompressible_cylinder_c3d8` (generated) | `C3D8` / `CAX4` where the material keeps its volume: the strip above as `C3D8` bricks; the thick cylinder as 4 `CAX4` under Norton creep; a quarter cylinder of 4 × 4 `C3D8` at ν 0.499; flagged, `--approximate` writes `C3D8I` / `CAX8R` | the plastic moment; the steady creep rate; Lamé's displacement | 1 % (1.5 % on `C3D8I` at ν 0.499): 0.01 %, 0.01 %, 1.25 % (as written: 1.64×, 0.003×, 0.39×) |
+| `plastic_strip_c3d8`, `creep_cylinder_cax4`, `incompressible_cylinder_c3d8` (generated) | `C3D8` / `CAX4` where the material keeps its volume: the strip above as `C3D8` bricks; the thick cylinder as 4 `CAX4` under Norton creep; a quarter cylinder of 6 × 6 `C3D8` at ν 0.499; flagged, `--approximate` writes `C3D8I` / `CAX8R` | the plastic moment; the steady creep rate; Lamé's displacement | 1 % (1.5 % on `C3D8I` at ν 0.499): 0.01 %, 0.01 %, 0.57 % (as written: 1.64×, 0.003×, 0.58×) |
 | `s3_roof` (generated) | the Scordelis-Lo roof on 16 × 16 squares per quarter, two `S3` each; flagged, `--approximate` writes `S6` | the published 3.6288 in | 1 %: 0.4 % (as written: 0.21×) |
 | `plastic_shell_s6`, `plastic_shell_s4` (generated) | a plastic strip of `S6` / `S4` in 4-point bending pushed to 6 times its elastic deflection at the limit load; flagged, `--approximate` writes 2 equal layers (`S4` → `S8R`) | the limit load | 1 %: 0.2 %, 0.03 % (as written: 0.87×, 1.16×) |
 | `distributing_axi_weights`, `free_surface_trimmed`, `elcopy_reflect_faces`, `steady_blank_period` (generated) | a distributing coupling on the free surface (no face label: trimmed) of a `CAX4` annulus and of a `C3D8` layer; a `C3D20R` cube and its `*ELCOPY, REFLECT` mirror pressed on `P3` / `P6`; a steady-state heat transfer step with a blank period | the uniform pressure (Abaqus' `xcouplingd_std_tarea_cax4` / `_c3d8`); the mirror image; the period written out | 2e-4 (ccx's axisymmetric sector), exact; exact; identical (before: 0.26, 0.28 off; ccx `*ERROR`, step time NaN) |
@@ -236,10 +268,172 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 | `knot_axial`, `transformed_beam_moment` (generated) | a slender `B31` cantilever with a knotted tip pulled; a tip moment about a `*TRANSFORM` axis off the section axes | P L/E A; the moment's global components on a knot | 1e-6; 1e-7 of \|u\| (before: 1.3e-2; 4x) |
 | `composite_shell`, `assembly_two_blocks` | accepted and solved; a node moves | — | — |
 
-The table is not every check: `python validate_with_ccx.py --list` names all 142 with a line
-each, among them those of single ccx defects and of the differences between 2.23 and 2.24
-(friction, a zero hyperelastic D2, the explicit increment, material cards, orientations,
-rotations and springs).
+`python validate_with_ccx.py --list` names every check with a line each, as the list below
+does (single ccx defects and the differences between 2.23 and 2.24 among them).
+
+### All checks
+
+<!-- checks: generated by docs/generate_reference.py from --list -->
+
+155 checks:
+
+- `nle10_thickplate`: NAFEMS LE10: run and check the benchmark stress
+- `nle10_surface_elements`: the same plate, its pressure carried by SFM3D8 surface elements (needs `nle10_thickplate`)
+- `beam_circ_cantilever`: circular-section cantilever on linear beams: tip deflection vs beam theory
+- `beam_pipe_box_cantilever`: pipe and box cantilevers: tip deflections vs beam theory
+- `beam_u1_sections`: sections ccx's expanded beams cannot carry, as ccx's U1 beam element
+- `coupling_shell_plate`: rigid coupling on shell nodes vs the same plate as solids under \*Rigid Body
+- `coupling_bc_bars`: BCs on rigid-coupling members that the reference node's BCs impose
+- `beam_circ_rotation_bcs`: circular-section beams with rotational BCs: deflections vs beam theory
+- `beam_circ_explicit`: circular-section beam in an explicit dynamic step: end deflection vs beam theory
+- `beam_circ_explicit_uncapped`: the same beam without the cap: a diverged run, which the solve judge must catch (needs `beam_circ_explicit`; measures `explicit_beam`)
+- `planar_pinned_beams`: planar beams on pinned supports: frequencies and buckling vs beam theory
+- `planar_b22_two_elements`: two B22 elements: the mesh on which Abaqus' quadratic beam is exact
+- `distribution_orientations`: per-element \*DISTRIBUTION orientations vs one \*ORIENTATION per element
+- `mpc_lever_joints_link`: \*MPC: a rigid lever (BEAM), joints (PIN / TIE) and a rigid link (LINK)
+- `connector_elements`: connector elements (CONN3D2)
+- `boundary_op_new`: \*BOUNDARY, OP=NEW in a later step on a clamped beam and plate
+- `dload_op_new`: \*DSLOAD and \*DLOAD, OP=NEW in one step
+- `dload_op_new_body_force`: body forces after \*DLOAD, OP=NEW
+- `face_load_overlap`: face loads of different sources from different steps
+- `load_overlap`: concentrated and distributed loads of other sources, amplitudes
+- `thermal_expansion_aniso`: isotropic \*Elastic beside an orthotropic / anisotropic \*Expansion
+- `thermal_expansion_elastic_forms`: orthotropic / anisotropic \*Elastic forms beside an ANISO \*Expansion
+- `rigid_body_bc_bars`: BCs on \*RIGID BODY nodes, moved to the reference node
+- `nodal_force_loads`: distributed loads ccx has no card for, applied as consistent nodal forces
+- `dload_blank_fields`: body loads written with blank fields
+- `input_comment_blank_lines`: blank positional data lines with comments around them
+- `thermal_no_initial_temperature`: \*Temperature without initial temperatures
+- `connector_transform`: connector elements on nodes with a \*TRANSFORM
+- `mpc_transform`: \*MPC PIN / TIE / LINK on nodes with a \*TRANSFORM
+- `shell_rotation_bcs`: two rotational BCs on a shell node, the free axis in the shell plane
+- `s8r_corner_transform_bcs`: translational BCs on S8R corner nodes with a \*TRANSFORM
+- `rotations_nonlinear_solver`: shell/beam rotations in a step ccx runs nonlinear without NLGEOM (measures `nonlinear_rotations`)
+- `velocity_bcs`: \*BOUNDARY, TYPE=VELOCITY / ACCELERATION -> integrated displacement BCs
+- `default_amplitude_bars`: displacement BCs without AMPLITUDE: Abaqus' default amplitude
+- `coupled_quasistatic_bars`: transient coupled temperature-displacement steps without inertia
+- `beam_output_requests`: output requests at beam nodes: field output for a node set, history at a node
+- `preselected_output`: Abaqus' preselected and default field output
+- `cps4i_slab`: CPS4I / CPE4I as C3D8I slabs: pure bending, exactly
+- `tied_node_reactions`: RF over a held set whose nodes the converter ties copies to: the applied load
+- `ply_model_change`: a split composite element removed by \*MODEL CHANGE: as its plies written by hand
+- `shell_pressure_sides`: shell pressure on SPOS / SNEG faces and element-based P, against Navier
+- `kinematic_all_dofs`: \*KINEMATIC without DOF lines: all DOFs, like a rigid body
+- `assembly_comma_names`: part, instance, material and set names that hold a comma
+- `distributing_mass_ref`: a test mass on a distributing coupling's reference node
+- `shaker_assembly`: a CAE shaker-table model: bolts, a test mass, modes and base excitation
+- `ssd_prestressed_bar`: steady-state dynamics on the modes about an NLGEOM preload
+- `equation_rotation_joint`: two beams joined by \*EQUATION on DOFs 1-6 (knots for the rotations)
+- `kinematic_coupling_cards_merged`: two legacy \*KINEMATIC COUPLING cards (or one and a \*COUPLING) on one reference node
+- `tie_slave_trimmed`: a \*TIE slave surface far larger than its master, trimmed
+- `assembly_rotated_instances`: assembly flattening: a turned instance against the same model written flat
+- `pretension_one_member_set`: \*PRE-TENSION SECTION, NODE= / ELEMENT= a one-member set (as Abaqus allows)
+- `pretension_cut`: a truss / beam cut (ELEMENT=)
+- `coupling_ref_node_forms`: a coupling's REF NODE= at the assembly level
+- `distributing_coupling`: \*COUPLING + \*DISTRIBUTING
+- `truss_below_beams`: a truss numbered below the beams at a node they share
+- `truss_shell_node`: a truss at a shell node without a beam
+- `truss_spc_index`: ccx 2.23 overwrites one entry of its BC index per truss node (gen3dtruss.f) (measures `truss_bc_index`)
+- `dcoup3d_verification`: the legacy \*DISTRIBUTING COUPLING (DCOUP3D) vs Abaqus' own results
+- `distributing_plane_two_thicknesses`: \*COUPLING + \*DISTRIBUTING on plane-element edges of two section thicknesses (needs `distributing_coupling`)
+- `distributing_membrane_skin`: \*COUPLING + \*DISTRIBUTING on an M3D4 / M3D3 skin on the block's top (needs `distributing_coupling`)
+- `damage_johnson_cook`: Johnson-Cook damage initiation: ccx's indicator, the model unchanged
+- `rigid_elements`: rigid elements and analytical rigid surfaces
+- `umat`: user materials on a stock ccx: the name guard and --abaqus-umat (measures `umat_dfgrd`)
+- `matrix_generate`: \*MATRIX GENERATE: ccx's MATRIXSTORAGE files against the exact brick matrices
+- `t147`: task 147: \*IMPERFECTION, data lines and FILE= (--run's two passes)
+- `nodal_clash`: code check G1-1: 2-point / 2 x 2 loads whose nodal forces would clash keep their line
+- `nodal_clash_sp`: code check D1-1: ... and a static perturbation step's change of a TIME=TOTAL TIME load
+- `ssd_load_case`: code checks G1-2, D1-5, D1-6: steady-state dynamics BC values (ignored), DIRECT (stops)
+- `results_digest`: the --run results digest (abq2ccx.ccx\_results\_digest) against the references above (needs `planar_pinned_beams`)
+- `composite_shells`: composite shells: S4R -> S8R, SC8R / SC6R -> one solid per ply
+- `shell_material_axes`: material axes of plain shell and membrane sections, and \*DISTRIBUTION ones
+- `orientation_initial_states`: initial stresses and plastic strains given in an orientation's axes
+- `deformation_plasticity`: \*Deformation Plasticity on an orientation
+- `quad_membranes`: quadratic membranes
+- `shell_reference_pressure`: shell / membrane pressure on the reference surface
+- `membrane_ties`: a \*TIE / tied pair / kinematic coupling on membrane faces
+- `t150`: task 150: OFFSET TO NODES orientations, value distributions, integrated output
+- `review1`: decks the converter got wrong before the 19 Oct 2026 code review
+- `review1_linear_rigid`: review 1: rigid constraints in steps without NLGEOM that ccx runs through its nonlinear solver; \*DYNAMIC after a static step (group `review1`)
+- `review1_output`: review 1: \*EL FILE, \*EL PRINT ELKE, contact and energy output requests (group `review1`)
+- `review1_ties_input`: review 1: ties of layups, unterminated steps, blank fields, part-level constraints in instances (group `review1`)
+- `review1_perturbation`: review 1: the steps after a linear perturbation step: base state, BCs, moments, NLGEOM, equations (group `review1`)
+- `review1_eigen_modal`: review 1: contact output, Riks, complex frequency and print requests around eigenvalue and modal steps (group `review1`)
+- `review1_perturbation_loads`: review 1: loads after modal dynamic steps; a static perturbation step's loads, load cases and temperatures (group `review1`)
+- `review1_loads_base_state`: review 1: time periods, \*BUCKLE loads, load keys, shell and beam temperatures, the base state of \*FREQUENCY and \*BUCKLE (group `review1`; measures `s4_gradient`, `turned_expansion`)
+- `review1_elements`: review 1: reduced integration, locking, S3 and shell section integration (group `review1`)
+- `review1_cards_masses`: review 1: long numbers, parameter names, \*INCLUDE, knot BCs, added masses and beam materials (group `review1`)
+- `review1_materials_instances`: review 1: material cards, field variables, springs and dashpots in rotated instances (group `review1`)
+- `review1_damping`: review 1: \*DAMPING and \*MODAL DAMPING (group `review1`)
+- `review1_springs_connectors`: review 1: point masses, springs, connectors, JOINTC, shared reference nodes (group `review1`)
+- `review1_couplings_beams`: review 1: coupling orientations, a beam's pre-tension, beams in general directions (group `review1`)
+- `abbreviated_indented`: indented keyword lines and abbreviations, read as Abaqus reads them
+- `self_contact_approx`: self-contact under --approximate
+- `clearance_main_secondary`: Abaqus 2022+ MAIN / SECONDARY read as MASTER / SLAVE
+- `general_contact_approx`: general contact under --approximate
+- `shell_tie_fallback`: shell ties with no exact ccx form
+- `explicit_coupled_approx`: Abaqus/Explicit's coupled step under --approximate
+- `review2_r20`: cards ccx 2.23 stopped or crashed on as they were written (code review 2, R20)
+- `t91`: task 91: cards ccx 2.23 stopped on, or solved wrong, as they were written
+- `t95`: task 95: task 91's follow-ups
+- `step_rules`: one rule per step question (the walkers of the deck's steps agree)
+- `step_rule_leftovers`: step-rule leftovers (task 103)
+- `shell_body_forces`: \*DLOAD BX / BY / BZ on shells
+- `rotary_body_loads`: \*DLOAD CENT and ROTA, which ccx 2.23 lacks
+- `rigid_ref_nodes`: rigid-body reference nodes (task 115)
+- `eigen_modal_knots`: eigenvalue and modal steps with knots (code review 3, B08 / B17)
+- `t116`: task 116: cards ccx stopped on without a warning
+- `input_side`: input side (task 119) (measures `quadratic_2d_body`)
+- `t135`: task 135: output frequency, absolute amplitudes, flags (measures `explicit_dashpot`, `dashpot_current_line`)
+- `explicit_mass_scaling`: explicit mass scaling
+- `t124`: task 124: conversions ccx 2.23 stopped or looped on: exact forms
+- `t133`: task 133: \*BOUNDARY, FIXED on \*TRANSFORM translations
+- `fixed_helper`: \*BOUNDARY, FIXED on \*TRANSFORM translations moved by loads: helper nodes
+- `opnew_helper`: \*TRANSFORM node BCs before \*BOUNDARY, OP=NEW: equations and ties kept
+- `contact_property_tables`: contact property tables ccx reads otherwise than Abaqus
+- `t129`: task 129: \*TIE of conventional shells on solid faces: Abaqus ties the shell nodes
+- `tie_leftovers`: offset shells on solid nodes, \*TIE TIED NSET, tied pairs' slave trimming
+- `tie_offset_knots`: offset shells tied by their nodes: knot beams, as merged with the solid
+- `tie_2d_faces`: \*TIE slaves on plane / axisymmetric element faces: a node surface of their nodes
+- `tied_pair_shared`: a TIED \*CONTACT PAIR whose slave shares nodes with its master
+- `midside_bc`: a card that moves one end of an edge the converter put a node on
+- `t141`: task 141: \*EMBEDDED ELEMENT as host-interpolation \*EQUATIONs
+- `t139`: task 139: \*SYSTEM frames, \*CONTROLS ANALYSIS=DISCONTINUOUS, \*MODEL CHANGE w/o TYPE
+- `t145`: task 145: Norton creep past ccx's singular-matrix stop (an increment cap)
+- `t155`: task 155: unprobed suspects
+- `sc_stacks`: continuum shells stacked through the thickness: odd stacks flagged, bonded stacks not
+- `s8r_strip_s8`: S8R strips one element wide written as S8 under --approximate; \*BUCKLE flagged
+- `norton_creep_floor`: Norton creep below ccx's 1e-20 floor on A t^m: warned, reduced physics
+- `t123`: silently wrong answers (task 123)
+- `kinematic_rotation_only`: a \*KINEMATIC of rotations only on shell / beam nodes: knot ties to a ROT NODE
+- `connector_large_motion`: connector springs turned or moved past the model's span where ccx takes current lengths
+- `dashpot_nonlinear`: \*DASHPOT, NONLINEAR tables as linear dashpots
+- `spring_rotated_instance`: rotational springs of a part in a turned instance
+- `spring_dofs_masses`: SPRING1 / SPRING2 on rotations and constrained DOFs; point masses only constraints tie
+- `shell_knot_limits`: knot drilling holds: \*MODAL DYNAMIC decks, \*TRANSFORM nodes, BCs in some steps (a \*BOUNDARY on the normal's largest component)
+- `static_then_heat`: a \*STATIC step, then \*HEAT TRANSFER, no initial temperatures
+- `shell_finite_rotation`: shell-node rotations about two axes under NLGEOM: the rotation vector as ccx's mean-rotation angles
+- `table_temperatures`: temperature-dependent material data without initial temperatures
+- `frequency_card_fields`: \*FREQUENCY data lines of each eigensolver: the eigenfrequencies of the plain card (ccx reads a 4th field as a mass-scaling increment)
+- `heat_loads_kept`: heat fluxes across a \*CLOAD, OP=NEW and after \*FREQUENCY / \*BUCKLE steps: the top temperature of a heated cube stays q L / k
+- `history_output_global_axes`: history \*NODE OUTPUT on a \*TRANSFORM node: printed in global axes, as the .frd
+- `beam_section_forces`: beam SF / SM as ccx's \*EL FILE, SECTION FORCES: a cantilever against beam theory
+- `friction_stick_slope`: a block pushed sideways under pressure: the friction force mu N (ccx 2.24 has no default stick slope)
+- `friction_slope_knot_first`: a block on HARD contact held by friction under half its limit side load, then slid, the converter's soft knot material first in the deck: the normal approach p / K and mu N of the twin with the steel first (ccx's defaults from that material let it sink in and slide)
+- `hyperelastic_zero_higher_d`: a Yeoh cube with D2 = D3 = 0 in confined compression: the stresses against the closed form (ccx 2.24 stops on a zero D2)
+- `explicit_increment_by_version`: explicit C3D8R and C3D8I bars: ccx's stable increment against the converter's estimate for the ccx that runs (2.24 changed both elements' factors), and the C3D8R bar's 20 output frames against 1-D wave theory
+- `rigid_partial_shell_ref`: a \*KINEMATIC coupling of DOF 3 only on a shell reference node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs them without coupling it (the converter flags reduced physics for 2.24)
+- `dynamic_from_stressed_state`: a cantilever loaded at its tip in a \*STATIC step, then held in an implicit \*DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)
+- `surface_combine_union`: \*SURFACE, COMBINE=UNION of two surfaces that share a face: a pressure on it reacts once
+- `conductivity_aniso_order`: \*CONDUCTIVITY, TYPE=ANISO (Abaqus' constant order) on a cube under a uniform temperature gradient, plain and turned, against the closed form
+- `hyperelastic_parameter_order`: \*HYPERELASTIC, N=2, OGDEN (N before the model keyword) against the card written in ccx's order by hand
+- `johnson_cook_material_names`: two Johnson-Cook materials named alike in 9 characters (CAE's Material-1, Material-2) against the same deck with distinct names
+- `z_rectangular_orientation`: \*ORIENTATION, SYSTEM=Z RECTANGULAR on an orthotropic block vs the rectangular card of the same axes
+- `spherical_orientation_solid`: spherical and turned cylindrical \*ORIENTATION on orthotropic solids vs one hand-written orientation per element
+- `other_decks`: other decks: confirm they are accepted and solve
+
+<!-- end of the generated checks -->
 
 ## 3. Corpus — `corpus/` and `tests/test_corpus.py`
 
@@ -251,9 +445,24 @@ cards, `*Parameter` decks, across composites, geotechnics, biomechanics, fractur
 thermal analysis, FEA-tool test suites and teaching material. CalculiX-native decks are excluded on purpose: they would just
 pass through. The files are not committed (licenses vary); `corpus/fetch.py` downloads them
 into `corpus/files/` (gitignored), content-deduplicated, with the files their cards read by
-`INPUT=` (`*INCLUDE`, data cards) from next to them (`--companions` fetches only those).
+`INPUT=` (`*INCLUDE`, data cards) from next to them (`--companions` fetches only those). It
+writes the bytes as fetched and names a deck that differs from its `sha256`. 19 checksums were
+taken of copies that an earlier `fetch.py` had re-encoded (a byte that is no UTF-8 became
+U+FFFD), so a new download of those decks is expected to differ: `ashenoneme_*` (13),
+`chenyizh0u_c30` and `c30l`, `xzhang66_beam_cps4_10` and `cps4i_10`,
+`gut_aachen_cube_pp_subrtest` and `zhouchaunge_basic_20model`. The converter reads both
+forms alike. The checksums cover the decks, not the files they read.
 
-Each entry has its URL, license, what it exercises, and:
+Most URLs name a branch, which moves. [`tools/pin_corpus_urls.py`](../tools/pin_corpus_urls.py)
+asks GitHub (`gh api`) for the commit that holds each deck's local bytes and, with `--write`,
+puts that commit's URL into the manifest:
+
+```bash
+python3 tools/pin_corpus_urls.py --limit 20
+```
+
+Each entry has its URL, license, what it exercises, `sha256` (of its file in
+`corpus/files/`: `python corpus/fetch.py --verify` checks them), and:
 
 | Field | Meaning |
 | --- | --- |
@@ -281,7 +490,8 @@ its version, as `--run` converts), for 2.23 without one: the manifest's flags ar
   conversion records reduced physics (`Converter.reduced_physics`): no deck counts as a
   faithful solve while the converter drops its material model or replaces its element;
   `solver_differs` sits only on `expect_solve` decks. Always runs.
-* `test_corpus_solves` — runs every `expect_solve` and `parse_only` deck in ccx (300 s and
+* `test_corpus_solves` (under pytest, this one and the next two only with
+  `ABQ2CCX_CORPUS_SOLVE=1`) — runs every `expect_solve` and `parse_only` deck in ccx (300 s and
   100 MB of output each, one thread, as validate runs it) and names every deck that fails, after
   all have run. The judge, `classify_ccx_run` (shared with
   `--run` and `validate_with_ccx.py`), calls a run **solved** when ccx exits 0, prints "Job
@@ -303,7 +513,8 @@ its version, as `--run` converts), for 2.23 without one: the manifest's flags ar
 * `test_hood_hinge_keeps_one_mechanism_mode` — the hood-hinge deck's hinge leaves exactly
   one mechanism mode besides the six rigid-body modes.
 * `test_umat_manifest`, `test_fetch_umat` — the `umat` recipes and their pinned sources hang
-  together; `fetch.py --umat` saves only files with the pinned sha256. Always run.
+  together; `fetch.py --umat` saves only files with the pinned sha256. Always run, as do the
+  tests of the tools (`fetch.py`, `pin_corpus_urls.py`, `corpus_census.py`, `check_dist.py`).
 * `test_corpus_umat` — [the UMAT tier](#the-umat-tier), with `ABQ2CCX_CCX_SRC` set.
 
 **Results on ccx 2.23** (conda-forge's build 2): all 1052 decks convert with no dangling
@@ -456,8 +667,8 @@ temperatures of transient heat transfer.
 
 ### Adding a deck
 
-Append an entry to `corpus/manifest.py` (name, raw URL, license, what it exercises), run
-`python corpus/fetch.py`, then `python tests/test_corpus.py`. Gate a deck with
+Append an entry to `corpus/manifest.py` (name, raw URL, license, what it exercises; the
+`sha256` of the file `fetch.py` saves), run `python corpus/fetch.py`, then `python tests/test_corpus.py`. Gate a deck with
 `expect_solve=True` only when it solves under its own loads (add `reduced_physics` with the
 reason if the conversion report ends with "Reduced physics", and `solver_differs` if ccx's
 results are not the deck's — a part that flies away, contact that never closes), and give a
