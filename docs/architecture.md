@@ -383,7 +383,7 @@ line in the changelog's "Unreleased" overview and an entry in its details.
 
 ## Releasing
 
-Between releases `main` carries a `.devN` version (`1.7.1.dev0`). To release, set
+Between releases `main` carries a `.devN` version (`1.8.1.dev0`). To release, set
 `__version__` and the changelog heading (the version's section opens with an overview in
 plain language, then the detailed entries: see the top of the changelog), then publish a GitHub
 release tagged `v` + `__version__` (`v1.2.0`) with that section as its notes.
