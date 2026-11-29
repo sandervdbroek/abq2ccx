@@ -32711,6 +32711,271 @@ def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
     assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
 
 
+def test_dashpot_card_of_elements_all_left_out_commented():
+    """Task 197 (F2): a *DASHPOT card stayed on the element set of DASHPOT1 elements that were all
+    left out (here: the axes of its orientation, a spherical system, are not known), and ccx
+    stopped on the empty set ('*ERROR reading *DASHPOT: element set DP'): commented out, as a
+    *SPRING card of SPRING1 elements all left out is."""
+    deck = ("*NODE\n1, 1., 0., 1.\n2, 2., 0., 1.\n*ELEMENT, TYPE=T3D2, ELSET=T\n1, 1, 2\n"
+            "*SOLID SECTION, ELSET=T, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*ELEMENT, TYPE=DASHPOT1, ELSET=DP\n50, 2\n*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n"
+            "0., 0., 0., 0., 0., 1.\n*DASHPOT, ELSET=DP, ORIENTATION=O1\n1\n10.\n*BOUNDARY\n1, 1, 3\n"
+            "2, 2, 3\n*STEP\n*STATIC\n*CLOAD\n2, 1, 1.\n*END STEP\n")
+    body, conv, rep = convert_str(deck)
+    assert "\n** *DASHPOT, ELSET=DP" in body and "\n*DASHPOT" not in body, body
+    assert "*DASHPOT card of DASHPOT1 / DASHPOT2 elements all left out" in rep.text()
+
+
+T197_COMP = """*NODE, NSET=NALL
+1, 1.5, 0.3, 0.4
+2, 2.5, 0.3, 0.4
+3, 2.5, 1.3, 0.4
+4, 1.5, 1.3, 0.4
+5, 1.5, 0.3, 1.4
+6, 2.5, 0.3, 1.4
+7, 2.5, 1.3, 1.4
+8, 1.5, 1.3, 1.4
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1
+0.3333333333, 3, M, {l1}
+0.3333333333, 3, M, 45.
+0.3333333333, 3, M, 90.
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def test_composite_solid_on_an_untwisted_cylinder_and_a_mixed_layup():
+    """Task 197 (F3, F4): a composite *SOLID SECTION on a cylindrical system with '3, 0.' or no
+    rotation line, and one whose layer names another orientation, kept the deck's card for the
+    ply split, which needs fixed axes, and ccx stopped (exit 201).  Both take the per-element
+    copy now (validate twins: exact on ccx 2.23 and 2.24); the other layer keeps its own
+    orientation; a plain section on the cylinder keeps ccx's own card."""
+    cyl = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    for rot in ("3, 0.\n", ""):
+        body, conv, rep = convert_str(T197_COMP.format(ori=cyl + rot, l1="0."))
+        assert "*ORIENTATION, NAME=EALL_PLY2_ORI\n" in body, body
+        assert "a cylindrical system on composite solid sections" in rep.text()
+    plain = T197_COMP.format(ori=cyl, l1="0.").replace(
+        "*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1\n0.3333333333, 3, M, 0.\n"
+        "0.3333333333, 3, M, 45.\n0.3333333333, 3, M, 90.\n", "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n")
+    body, conv, rep = convert_str(plain)
+    assert "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n" in body and "O1_AXES" not in body, body
+    mix = ("*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n3, 0.\n"
+           "*ORIENTATION, NAME=O2\n1., 0.2, 0., -0.2, 1., 0.\n3, 30.\n")
+    body, conv, rep = convert_str(T197_COMP.format(ori=mix, l1="O2"))
+    assert "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    assert "ORIENTATION=O2" in body or "EALL_PLY1, MATERIAL=M, ORIENTATION=O2" in body.replace("\n", " ")
+    assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
+
+
+T197_STRIP = """*NODE, NSET=ALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 2., 0., 0.
+4, 0., 1., 0.
+5, 1., 1., 0.
+6, 2., 1., 0.
+*ELEMENT, TYPE={el}, ELSET=E
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*NSET, NSET=LEFT
+1, 4
+*NSET, NSET=TIPN
+3, 6
+*{sec} SECTION, ELSET=E, MATERIAL=M
+0.2
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1.e-3
+*AMPLITUDE, NAME=RAMP
+0., 0., 0.2, 0.02
+{steps}"""
+
+
+def test_mode_count_membranes_explicit_and_structural_base_motion():
+    """Task 197 (F1, F8, F9): a mode count that is no positive whole number ('2.5', '0', 'nan')
+    passed silently and ccx stopped: warned.  Membranes in an explicit dynamic step and a modal
+    *BASE MOTION on a base of beam or shell nodes give wrong answers on ccx 2.23 and 2.24 (a
+    strip in free fall drops a third of g t^2 / 2; B31 / S4 cantilevers do not move): warned
+    and flagged, not the implicit strip, nor a solid base."""
+    freq = "*BOUNDARY\nLEFT, 1, 6\n*STEP\n*FREQUENCY\n{n}\n*END STEP\n"
+    for n in ("2.5", "0", "nan"):
+        rep = convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=freq.format(n=n)))[2]
+        assert f"the number of modes '{n}' is not a positive whole number" in rep.text(), n
+    assert "number of modes" not in convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=freq.format(n="6")))[2].text()
+    fall = "*STEP\n*DYNAMIC, EXPLICIT\n, 0.1\n*DLOAD\nE, GRAV, 10., 0., -1., 0.\n*END STEP\n"
+    flag = "membrane elements in an explicit dynamic step (ccx moves them wrongly)"
+    _, conv, _ = convert_str(T197_STRIP.format(el="M3D4", sec="MEMBRANE", steps=fall))
+    assert flag in conv.reduced_physics, conv.reduced_physics
+    _, conv, _ = convert_str(T197_STRIP.format(el="M3D4", sec="MEMBRANE", steps=fall.replace(
+        "*DYNAMIC, EXPLICIT\n, 0.1", "*DYNAMIC\n0.001, 0.1")))
+    assert flag not in conv.reduced_physics
+    bm = ("*BOUNDARY\nLEFT, 1, 6\n*STEP\n*FREQUENCY\n6\n*END STEP\n*STEP\n*MODAL DYNAMIC\n0.002, 0.2\n"
+          "*MODAL DAMPING\n1, 6, 0.02\n*BASE MOTION, DOF=3, AMPLITUDE=RAMP, TYPE=DISPLACEMENT\n*END STEP\n")
+    flag = "*BASE MOTION on beam or shell nodes in a modal step (no response in ccx)"
+    _, conv, _ = convert_str(T197_STRIP.format(el="S4", sec="SHELL", steps=bm))
+    assert flag in conv.reduced_physics, conv.reduced_physics
+    solid = (T197_STRIP.replace("ELEMENT, TYPE={el}", "ELEMENT, TYPE=C3D8").replace(
+        "1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n", "1, 1, 2, 5, 4, 11, 12, 15, 14\n")
+        .replace("*NSET, NSET=LEFT\n1, 4", "*NODE\n11, 0., 0., 1.\n12, 1., 0., 1.\n14, 0., 1., 1.\n"
+                 "15, 1., 1., 1.\n*NSET, NSET=LEFT\n1, 4, 11, 14").replace("*{sec} SECTION, ELSET=E, MATERIAL=M\n0.2",
+                                                                           "*SOLID SECTION, ELSET=E, MATERIAL=M"))
+    _, conv, _ = convert_str(solid.format(steps=bm.replace("LEFT, 1, 6", "LEFT, 1, 3")))
+    assert flag not in conv.reduced_physics, conv.reduced_physics
+
+
+T197_PAIR = """*NODE, NSET=NALL
+1, 0., 0., 0.0
+2, 1., 0., 0.0
+3, 1., 1., 0.0
+4, 0., 1., 0.0
+5, 0., 0., 1.0
+6, 1., 0., 1.0
+7, 1., 1., 1.0
+8, 0., 1., 1.0
+101, 0., 0., 1.01
+102, 1., 0., 1.01
+103, 1., 1., 1.01
+104, 0., 1., 1.01
+105, 0., 0., 2.01
+106, 1., 0., 2.01
+107, 1., 1., 2.01
+108, 0., 1., 2.01
+*ELEMENT, TYPE=C3D8, ELSET=LO
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=HI
+2, 101, 102, 103, 104, 105, 106, 107, 108
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+105, 106, 107, 108
+*SOLID SECTION, ELSET=LO, MATERIAL=M
+*SOLID SECTION, ELSET=HI, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SURFACE, NAME=SLO, TYPE=ELEMENT
+LO, S2
+*SURFACE, NAME=SHI, TYPE=ELEMENT
+HI, S1
+*SURFACE INTERACTION, NAME=SI
+{sb}*CONTACT PAIR, INTERACTION=SI, TYPE=SURFACE TO SURFACE
+SHI, SLO
+*BOUNDARY
+BOT, 1, 3
+TOP, 1, 2
+*STEP, NLGEOM, INC=200
+*STATIC
+0.05, 1.
+*BOUNDARY
+TOP, 3, 3, -0.02
+*END STEP
+"""
+
+
+def test_discrete_element_overclosure_laws_and_contact_surface_normals():
+    """Task 197 (F5, F24): PRESSURE-OVERCLOSURE=HERTZ / JKR (Abaqus' discrete-element laws)
+    and SCALE FACTOR (Explicit general contact) passed through and ccx 2.23 / 2.24 stopped for
+    want of a law: written as HARD, HERTZ / JKR flagged, SCALE FACTOR a note.  *NORMAL,
+    TYPE=CONTACT SURFACE lines (a master surface's name first) were reported as lines 'naming
+    an element or node set': commented out, saying what they are."""
+    for law, data, flagged in (("HERTZ", "", True), ("JKR", "0.1, , \n", True),
+                               ("SCALE FACTOR", ", 0.001, 2., 1.\n", False)):
+        sb = f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}\n{data}"
+        body, conv, rep = convert_str(T197_PAIR.format(sb=sb))
+        assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n*CONTACT PAIR" in body, (law, body)
+        flag = f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law} taken as HARD (another contact law)"
+        assert (flag in conv.reduced_physics) == flagged, (law, conv.reduced_physics)
+    nm = "*NORMAL, TYPE=CONTACT SURFACE\nSLO, 5, 0., 0., 1.\n"
+    body, conv, rep = convert_str(T197_PAIR.format(sb="").replace("*CONTACT PAIR", nm + "*CONTACT PAIR"))
+    assert "** *NORMAL, TYPE=CONTACT SURFACE\n** SLO, 5, 0., 0., 1." in body, body
+    assert "naming an element or node set" not in rep.text(), rep.text()
+    assert "*NORMAL, TYPE=CONTACT SURFACE (ccx uses the master faces' own normals)" in conv.reduced_physics
+
+
+def test_temperature_dependent_plastic_table_without_temperatures():
+    """Task 197 (F20): a *PLASTIC table over temperature in a model without temperatures:
+    Abaqus reads it at 0, ccx 2.23 and 2.24 take its first row (yield 10 at -100, 30 at 100:
+    ccx yields at 10 for Abaqus' 20).  Every node gets the initial temperature 0, as for the
+    tabulated *ELASTIC; not for a temperature-free table nor the Johnson-Cook hardening."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n{pl}"
+            "*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n*STEP, INC=100\n*STATIC\n0.1, 1.\n*BOUNDARY\n"
+            "TOP, 3, 3, 0.1\n*END STEP\n")
+    ic = "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nABQ2CCX_TABLE_T, 0."
+    assert ic in convert_str(deck.format(pl="*PLASTIC\n10., 0., -100.\n30., 0., 100.\n"))[0]
+    assert ic not in convert_str(deck.format(pl="*PLASTIC\n10., 0.\n30., 1.\n"))[0]
+    assert ic not in convert_str(deck.format(pl="*PLASTIC, HARDENING=JOHNSON COOK\n10., 20., 0.5, 1., "
+                                                 "1000., 20.\n"))[0]
+
+
+def test_mohr_coulomb_material_written_last():
+    """Task 197 (F23): ccx gives a *MOHR COULOMB card to the last material it counts, whichever
+    *MATERIAL it follows (read in its last input group): on the first of two materials a cube
+    stayed elastic (-100 for -17.32, ccx 2.23 and 2.24).  The material is written last; with a
+    *SURFACE INTERACTION (a material for ccx, counted after them) or two Mohr-Coulomb
+    materials it cannot be: warned and flagged."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n{mats}{si}*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n"
+            "*STEP, INC=100\n*STATIC\n0.1, 1.\n*BOUNDARY\nTOP, 3, 3, -0.1\n*END STEP\n")
+    mc = "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*MOHR COULOMB\n30., 10.\n*MOHR COULOMB HARDENING\n5., 0.\n"
+    other = "*MATERIAL, NAME=OTHER\n*ELASTIC\n2000., 0.2\n"
+    body, conv, rep = convert_str(deck.format(mats=mc + other, si=""))
+    assert body.index("*MATERIAL, NAME=OTHER") < body.index("*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+                                                              "*MOHR COULOMB\n30., 10.\n*MOHR COULOMB "
+                                                              "HARDENING\n5., 0.\n*BOUNDARY"), body
+    assert not conv.reduced_physics, conv.reduced_physics
+    si = "*SURFACE INTERACTION, NAME=SI\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1000.\n"
+    body, conv, rep = convert_str(deck.format(mats=other + mc, si=si))
+    assert "*MOHR COULOMB of material M (ccx gives it to another material)" in conv.reduced_physics
+    two = other.replace("2000., 0.2\n", "2000., 0.2\n*MOHR COULOMB\n20., 0.\n*MOHR COULOMB HARDENING\n3., 0.\n")
+    body, conv, rep = convert_str(deck.format(mats=mc + two, si=""))      # (OTHER: no section)
+    assert not conv.reduced_physics, conv.reduced_physics
+    assert "*MOHR COULOMB of material OTHER, which no section uses: commented out" in rep.text()
+
+
+def test_combined_weighted_node_surfaces_under_a_coupling():
+    """Task 197 (F16): a COMBINE of weighted node surfaces lists their nodes with their weights,
+    which a distributing coupling on it reads (its equations equal those of the plain
+    surface), yet the sources' own cards warned 'weights other than 1 dropped' and flagged
+    reduced physics.  Not where something else uses a source surface."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n100, 0.5, 0.5, 2.\n"
+            "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SURFACE, NAME=SA, TYPE=NODE\n5, 1.\n7, 1.\n"
+            "*SURFACE, NAME=SB, TYPE=NODE\n6, 3.\n8, 3.\n*SURFACE, NAME=S, COMBINE=UNION\nSA, SB\n"
+            "*COUPLING, REF NODE=100, SURFACE=S, CONSTRAINT NAME=C\n*DISTRIBUTING\n1, 3\n{more}"
+            "*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n*CLOAD\n100, 3, 1.\n*END STEP\n")
+    body, conv, rep = convert_str(deck.format(more=""))
+    assert "node-based *SURFACE weights" not in conv.reduced_physics, rep.text()
+    assert "100, 1, 1, 5, 3, -0.5, 7, 3, 0.5, 6, 3, 0.5" in body, body
+    more = "*NODE\n101, 0.5, 0.5, 3.\n*COUPLING, REF NODE=101, SURFACE=SB, CONSTRAINT NAME=K\n*KINEMATIC\n1, 3\n"
+    body, conv, rep = convert_str(deck.format(more=more))
+    assert "node-based *SURFACE weights" in conv.reduced_physics, conv.reduced_physics
+
+
 def test_default_target_names_the_cards_that_need_224():
     # task 194: 2.24 is the default target, so a deck written for 2.24 and run on 2.23 is the
     # common mistake: the report lists the cards that rely on 2.24 (each after a "needs ccx
@@ -33062,6 +33327,189 @@ def test_224_target_names_the_223_defects_the_model_would_hit():
             doc["reduced_physics_ccx_223"] == [], doc
     finally:
         os.remove(src)
+
+
+def test_composite_solid_on_an_untwisted_cylinder_without_layer_angles_keeps_the_card():
+    """PR #61 review: layers that name the section's cylindrical orientation, or leave the field
+    blank (no angle), take the section's axes as they are, which ccx's own CYLINDRICAL card
+    gives at each integration point: exact (a 60-degree sector, tip u_x 0.2145 as a plain
+    section, on 2.23 and 2.24), where the per-element centre axes gave 0.0916 and a flag.  Only
+    a layer angle (turning the axes about fixed ones) takes the per-element route."""
+    cyl = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    for layers in ("O1", ""):
+        deck = T197_COMP.format(ori=cyl, l1=layers).replace("M, 45.", "M, " + layers).replace("M, 90.", "M, " + layers)
+        body, conv, rep = convert_str(deck)
+        assert not conv.reduced_physics and "_AXES" not in body, (layers, conv.reduced_physics)
+        assert "ORIENTATION=O1\n" in body and "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL" in body, body
+    body, conv, rep = convert_str(T197_COMP.format(ori=cyl, l1="0."))
+    assert "_AXES" in body, body                # (45 and 90 degrees: the per-element route)
+
+
+T197_MC_JC = """*HEADING
+mc order
+*NODE
+1, 0, 0, 0
+2, 1, 0, 0
+3, 0, 1, 0
+4, 1, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 0, 1, 1
+8, 1, 1, 1
+9, 2, 0, 0
+10, 3, 0, 0
+11, 2, 1, 0
+12, 3, 1, 0
+13, 2, 0, 1
+14, 3, 0, 1
+15, 2, 1, 1
+16, 3, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=E1
+1, 1, 2, 4, 3, 5, 6, 8, 7
+*ELEMENT, TYPE=C3D8, ELSET=E2
+2, 9, 10, 12, 11, 13, 14, 16, 15
+*NSET, NSET=BOT
+1,2,3,4,9,10,11,12
+*NSET, NSET=TOP
+5,6,7,8,13,14,15,16
+*NSET, NSET=X0
+1,3,5,7,9,11,13,15
+*NSET, NSET=Y0
+1,2,5,6,9,10,13,14
+*SOLID SECTION, ELSET=E1, MATERIAL=SOIL
+
+*SOLID SECTION, ELSET=E2, MATERIAL=STEEL
+
+*MATERIAL, NAME=SOIL
+*ELASTIC
+1000., 0.0
+*MOHR COULOMB
+30., 30.
+*MOHR COULOMB HARDENING
+5., 0.
+*MATERIAL, NAME=STEEL
+*ELASTIC
+1000., 0.0
+*PLASTIC
+10., 0.
+11., 1.
+*DAMAGE INITIATION, CRITERION=JOHNSON COOK
+0.05, 0., 0., 0., 0., 1878., 293., 1.
+*BOUNDARY
+BOT, 3, 3
+X0, 1, 1
+Y0, 2, 2
+*STEP, INC=100, NLGEOM
+*STATIC
+0.1, 1.
+*BOUNDARY
+TOP, 3, 3, -0.05
+*EL PRINT, ELSET=E1
+S
+*EL PRINT, ELSET=E2
+S, PEEQ, JCCRT
+*EL PRINT, ELSET=E1
+PEEQ, JCCRT
+*END STEP
+"""
+
+T197_MC_SI_UNUSED = """*HEADING
+mc order
+*NODE
+1, 0, 0, 0
+2, 1, 0, 0
+3, 0, 1, 0
+4, 1, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 0, 1, 1
+8, 1, 1, 1
+9, 2, 0, 0
+10, 3, 0, 0
+11, 2, 1, 0
+12, 3, 1, 0
+13, 2, 0, 1
+14, 3, 0, 1
+15, 2, 1, 1
+16, 3, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=E1
+1, 1, 2, 4, 3, 5, 6, 8, 7
+*ELEMENT, TYPE=C3D8, ELSET=E2
+2, 9, 10, 12, 11, 13, 14, 16, 15
+*NSET, NSET=BOT
+1,2,3,4,9,10,11,12
+*NSET, NSET=TOP
+5,6,7,8,13,14,15,16
+*NSET, NSET=X0
+1,3,5,7,9,11,13,15
+*NSET, NSET=Y0
+1,2,5,6,9,10,13,14
+*SOLID SECTION, ELSET=E1, MATERIAL=STEEL
+
+*SOLID SECTION, ELSET=E2, MATERIAL=STEEL
+
+*MATERIAL, NAME=STEEL
+*ELASTIC
+1000., 0.0
+*MATERIAL, NAME=SOIL
+*ELASTIC
+1000., 0.0
+*MOHR COULOMB
+30., 30.
+*MOHR COULOMB HARDENING
+5., 0.
+*SURFACE, NAME=SA
+E1, S2
+*SURFACE, NAME=SB
+E2, S1
+*SURFACE INTERACTION, NAME=I
+*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD
+*BOUNDARY
+BOT, 3, 3
+X0, 1, 1
+Y0, 2, 2
+*STEP, INC=100
+*STATIC
+0.1, 1.
+*BOUNDARY
+TOP, 3, 3, -0.05
+*EL PRINT, ELSET=E1
+S
+*EL PRINT, ELSET=E2
+S
+*END STEP
+"""
+
+
+def test_mohr_coulomb_last_with_a_damage_card_and_unused_mohr_coulomb():
+    """PR #61 review: ccx 2.23 gives *DAMAGE INITIATION and *MOHR COULOMB both to the last
+    material it reads.  Written last, the Mohr-Coulomb soil took the steel's Johnson-Cook
+    criterion (DUCT 3.90 on the soil, 0 on the steel); its behaviour changes the solution, so
+    for a 2.23 target the steel's damage card is left out (with its DUCT output; 2.23 and 2.24
+    run it, soil szz -17.32), for a 2.24 one it is kept and marked as needing 2.24.  A
+    Mohr-Coulomb material no section uses: its Mohr-Coulomb cards commented out, no flag (it
+    was flagged beside a *SURFACE INTERACTION).  The *PLASTIC temperature note names the
+    probe on both versions."""
+    body, conv, rep = convert_str(T197_MC_JC, ccx_version="2.23")
+    assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=SOIL"), body
+    assert "\n** *DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body and ", DUCT" not in body, body
+    assert "every *MOHR COULOMB card, to the last *MATERIAL it reads" in rep.text()
+    assert not any("MOHR" in x for x in conv.reduced_physics), conv.reduced_physics
+    body, conv, rep = convert_str(T197_MC_JC, ccx_version="2.24")
+    assert "needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material only\n" \
+           "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body and "DUCT" in body, body
+    assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=SOIL")
+    body, conv, rep = convert_str(T197_MC_SI_UNUSED)
+    assert not conv.reduced_physics and "\n** *MOHR COULOMB\n" in body, (conv.reduced_physics, body)
+    assert "which no section uses: commented out, which changes nothing" in rep.text()
+    two = T197_MC_JC.replace("*PLASTIC\n", "*MOHR COULOMB\n20., 0.\n*MOHR COULOMB HARDENING\n3., 0.\n*PLASTIC\n")
+    assert "*MOHR COULOMB on more than one material (ccx gives it to one)" in convert_str(two)[1].reduced_physics
+    rep = convert_str(T197_MC_JC.replace("10., 0.\n11., 1.\n", "10., 0., -100.\n30., 0., 100.\n"))[2]
+    assert "probed on 2.23 and 2.24: the first row's yield stress" in rep.text(), rep.text()
+    # the equation terms of a coupling: largest first, equal ones (but for round-off) as given
+    assert A.by_size([(1, 1, 0.49999999999999994), (2, 1, 0.5), (3, 1, 0.7)]) == \
+        [(3, 1, 0.7), (1, 1, 0.49999999999999994), (2, 1, 0.5)]
+    assert A.by_size([(1, 1, 0.5), (2, 1, 0.49999999999999994)]) == [(1, 1, 0.5), (2, 1, 0.49999999999999994)]
 
 
 def test_report_has_one_order_and_gives_equal_texts_once():

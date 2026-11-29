@@ -280,8 +280,8 @@ the row or the [version notes](#version-notes) say otherwise.
   for 2.23 only too: conda-forge's 2.24 build reads it, upstream's 2.24 does not (warned).
   The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
   INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
-* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
-  line from about 2.15, `C3D8R` hourglass control from 2.3.
+* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, `C3D8R` hourglass control from
+  2.3.
 
 ## What does not convert or solve
 
