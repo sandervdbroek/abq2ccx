@@ -13545,9 +13545,10 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
                                                            for i in range(0, len(near), 16)) +
         "\n*Surface, type=NODE, name=NEARS\nNEAR\n*Tie, name=BlockOnPlate")
     wide = text.replace("adjust=no", "adjust=no, position tolerance=1000.")
-    assert hand != text and wide != text
+    s2s = text.replace(", type=node to surface", "")        # (the default: surface-to-surface weights)
+    assert hand != text and wide != text and s2s != text
     res = {}
-    for kind, deck in (("default", text), ("hand", hand), ("wide", wide)):
+    for kind, deck in (("default", text), ("hand", hand), ("wide", wide), ("s2s", s2s)):
         src = os.path.join(tmp, f"tie_trim_{kind}_src.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(deck)
@@ -13561,7 +13562,7 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
         d, status, out = run_ccx(ccx, env, inp)
         res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}, tied)
         shutil.rmtree(d, ignore_errors=True)
-    (a, ta), (b, tb), (_, tw) = res["default"], res["hand"], res["wide"]
+    (a, ta), (b, tb), (_, tw), (c, tc) = res["default"], res["hand"], res["wide"], res["s2s"]
     nodes = sorted(set(a) & set(b))
     if len(nodes) == 25:
         scale = max(abs(x) for n in nodes for x in b[n])
@@ -13571,6 +13572,15 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
               f"block nodes vs the slave surface trimmed by hand, max difference {err:.1e} of max |u| "
               f"{scale:.4f}; slave nodes tied {ta} / {tb} (of {len(near)} under the block); at a "
               f"tolerance of 1000 {tw} (of {len(top)}: Abaqus' rule, distance alone)")
+        failures += 0 if ok else 1
+        # the default, surface-to-surface weights: the same nodes tied; the plate's node under the
+        # block's middle averages the block's base over its share (a plate face twice the block's
+        # elements), the others at the block's edge node to surface: close to the same reference
+        es = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(c[n], b[n])), scale) if \
+            len(set(c) & set(b)) == 25 else math.inf
+        ok = tc == tb and es < 0.1
+        print(f"{'PASS' if ok else 'FAIL'}  tie_slave_trimmed (the default weights, surface to surface): 25 "
+              f"block nodes vs the same reference, max difference {es:.1e}; slave nodes tied {tc}")
         failures += 0 if ok else 1
     else:
         print(f"FAIL  tie_slave_trimmed: did not solve ({len(a)} / {len(b)} nodes printed)")
@@ -14122,12 +14132,14 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
-def s2s_deck(shape, case, conforming=False, fine=False, n2s=False):
+def s2s_deck(shape, case, conforming=False, fine=False, n2s=False, skew=0.0):
     """Decks of tie_s2s_weights: "patch", a 3 x 3 x 3 C3D8 block tied on a 2 x 2 x 2 one (case "x",
     "y", "z": a uniform strain along it; "tx", "tz": a temperature gradient along it); "strip", a
     cantilever 20 x 2 x 2 cut at x = 10, the free half 3 x 3 across on 2 x 2 (``fine``: 3 x 3 both),
     a pressure on its top; "curved", a quarter tube of two layers, 12 outer segments on 8 inner
-    (``fine``: 12 both), a pressure inside. ``conforming``: the two parts share their nodes."""
+    (``fine``: 12 both), a pressure inside. ``conforming``: the two parts share their nodes;
+    ``skew``: the patch's upper block's inner nodes moved alternately along (0.6, 0.4) by that
+    fraction of its element size (quadrilaterals that are no parallelograms)."""
     nodes, keys, elems = [], {}, {}
 
     def node(p):
@@ -14142,7 +14154,11 @@ def s2s_deck(shape, case, conforming=False, fine=False, n2s=False):
         for k in range(n[2] + 1):
             for j in range(n[1] + 1):
                 for i in range(n[0] + 1):
-                    p = f(*[lo[a] + (hi[a] - lo[a]) * (i, j, k)[a] / n[a] for a in range(3)])
+                    q = [lo[a] + (hi[a] - lo[a]) * (i, j, k)[a] / n[a] for a in range(3)]
+                    if skew and name == "B" and 0 < i < n[0] and 0 < j < n[1]:
+                        t = (-1) ** (i + j) * skew * (hi[0] - lo[0]) / n[0]
+                        q = [q[0] + 0.6 * t, q[1] + 0.4 * t, q[2]]
+                    p = f(*q)
                     key = tuple(round(c, 6) for c in p)
                     if not conforming and name == "B":
                         key = key + ("B",)
@@ -14228,12 +14244,14 @@ def check_tie_s2s_weights(ccx, env, tmp, shared):
         ks = [k for k in got if k in ref]
         sc = max(math.sqrt(sum(x * x for x in ref[k])) for k in ks)
         return max(math.sqrt(sum((a - b) ** 2 for a, b in zip(got[k], ref[k]))) for k in ks) / sc
-    for case in ("x", "y", "z", "tx", "tz"):
+    # (along the interface, x / y / tx, node to surface passes too: controls; through it, z / tz,
+    # it does not; the skewed upper block, quadrilaterals that are no parallelograms, likewise)
+    for case, skew in (("x", 0.0), ("y", 0.0), ("z", 0.0), ("tx", 0.0), ("tz", 0.0), ("z", 0.2), ("tz", 0.2)):
         errs = []
         for n2s in (False, True):
-            text, xyz = s2s_deck("patch", case, n2s=n2s)
+            text, xyz = s2s_deck("patch", case, n2s=n2s, skew=skew)
             read = dat_last_temperatures if case.startswith("t") else dat_displacements
-            v = review_run(text, f"tie_s2s_patch_{case}_{'n2s' if n2s else 's2s'}", read)
+            v = review_run(text, f"tie_s2s_patch_{case}_{skew}_{'n2s' if n2s else 's2s'}", read)
             if not v:
                 errs.append(math.inf)
                 continue
@@ -14243,7 +14261,9 @@ def check_tie_s2s_weights(ccx, env, tmp, shared):
             errs.append(apart(keyed(xyz, v), exact))
         ok = errs[0] < 1e-6 and (errs[1] > 1e-2 if case in ("z", "tz") else errs[1] < 1e-6)
         print(f"{'PASS' if ok else 'FAIL'}  tie_s2s_weights (patch, {'a temperature gradient' if case.startswith('t') else 'a uniform strain'} "
-              f"along {case[-1]}): surface-to-surface {errs[0]:.1e} off the closed form, node to surface {errs[1]:.1e}")
+              f"along {case[-1]}{', the upper block skewed by %g' % skew if skew else ''}"
+              f"{' (a control: along the interface)' if case in ('x', 'y', 'tx') else ''}): "
+              f"surface-to-surface {errs[0]:.1e} off the closed form, node to surface {errs[1]:.1e}")
         failures += 0 if ok else 1
     for shape in ("strip", "curved"):
         ref_text, ref_xyz = s2s_deck(shape, "", conforming=True)

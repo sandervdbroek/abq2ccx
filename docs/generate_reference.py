@@ -429,7 +429,7 @@ TRANSLATED = {
         "deck, not `TYPE=NODE TO SURFACE` (a tied pair: `TYPE=SURFACE TO SURFACE`), surface-to-surface "
         "weights instead, the master averaged over the node's share of the slave surface (dual mortar), "
         "node to surface for a node whose projection along the slave normal misses the master or "
-        "whose share lies partly off it; the temperature too where a step "
+        "whose share lies partly off it, the note saying which and why; the temperature too where a step "
         "solves for it; to a shell master through the rigid offset θ × d at knot beams), moved onto "
         "it unless `ADJUST=NO`; the nodes beyond it stay free, as in Abaqus, and the master's own "
         "nodes are not tied; one note per line with the counts. ccx's master search, which starts "

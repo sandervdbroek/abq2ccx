@@ -6900,11 +6900,6 @@ def linear_face_shape(n: int, a: float, b: float) -> List[float]:
     return [(1 - a) * (1 - b) / 4, (1 + a) * (1 - b) / 4, (1 + a) * (1 + b) / 4, (1 - a) * (1 + b) / 4]
 
 
-# The dual basis of a linear triangle and of a parallelogram: psi_i = sum_k A_ik phi_k (A = D M^-1)
-_DUAL_TRI = ((3.0, -1.0, -1.0), (-1.0, 3.0, -1.0), (-1.0, -1.0, 3.0))
-_DUAL_PARALLELOGRAM = ((4.0, -2.0, 1.0, -2.0), (-2.0, 4.0, -2.0, 1.0), (1.0, -2.0, 4.0, -2.0), (-2.0, 1.0, -2.0, 4.0))
-
-
 def face_natural_2d(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> Tuple[float, float]:
     """The face coordinates (_shape "area") of 2-D point ``x`` in the linear face of corners ``P``
     (3: area coordinates, exact; 4: Newton on the bilinear map)."""
@@ -39742,6 +39737,11 @@ class _Constraints:
         form = (b.param("TYPE") or "").replace(" ", "").upper()
         s2s = not half and not node_based and not self._explicit_deck and all(len(fc[0]) in (3, 4) for fc in faces) \
             and (form == "SURFACETOSURFACE" if pair else form != "NODETOSURFACE")
+        why_n2s = ("a shell master (its rigid offsets)" if half else "a node-based slave" if node_based else
+                   "an Abaqus/Explicit deck (its default)" if self._explicit_deck else
+                   "quadratic faces" if not all(len(fc[0]) in (3, 4) for fc in faces) else
+                   "a tied contact pair (its default)" if pair and form != "SURFACETOSURFACE" else
+                   "TYPE=NODE TO SURFACE" if form == "NODETOSURFACE" else "")
         sfaces: List[List[int]] = []
         if s2s:
             types: Dict[str, str] = {}
@@ -39749,7 +39749,7 @@ class _Constraints:
                 for e in self._resolve_elements(token):
                     fs, corners = self._facet(e, face, types)
                     if len(fs) != corners or corners not in (3, 4):
-                        s2s = False
+                        s2s, why_n2s = False, "quadratic faces"
                     sfaces.append(fs)
         mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
         s2s_nodes = fell = 0
@@ -39782,7 +39782,7 @@ class _Constraints:
             move = ws                               # (ADJUST: the nearest point)
             if s2s:
                 if n in mortar:
-                    ws = mortar[n]
+                    ws = move = mortar[n]           # (ADJUST: onto the point the row reproduces)
                     s2s_nodes += 1
                 else:
                     fell += 1
@@ -39824,7 +39824,7 @@ class _Constraints:
             xyz[n] = q
         return {"nearest": nearest, "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": s2s_nodes,
-                "fell": fell, "missed": len(missed & set(ties)),
+                "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s,
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
     def _mortar_weights(self, sfaces: List[List[int]], faces: list, grid: dict, cell: float, tol: float
@@ -39833,31 +39833,35 @@ class _Constraints:
         ``sfaces`` on the linear master ``faces`` (_tie_equation_plan's, found through ``grid``):
         per slave node s, u_s = sum_m (int psi_s N_m dA / int psi_s dA) u_m, one slave node per
         row, as Abaqus' surface-to-surface constraint "involves only one slave node (and multiple
-        master nodes)" and is "enforced in an average sense over a finite region"; psi the dual
-        basis of the slave face (A = D M^-1), the integrals over each slave face's overlap with
-        the master faces facing it, both projected onto the slave face's plane (along its
-        normal), clipped (clip_convex) and integrated (polygon_points: exact for a uniform
-        field on parallelograms, the patch test).  -> ({node: [(master node, weight)]}, the
-        nodes whose projection along the slave normal misses the master, which Abaqus ties node
-        to surface).  A node without its whole share of slave face covered (an edge, a failed
-        clip, a degenerate face) gets no weights here: its node-to-surface row stays."""
+        master nodes)" and is "enforced in an average sense over a finite region".  Per slave
+        face: the master faces facing it projected onto its plane (along its normal), clipped
+        (clip_convex) and integrated (polygon_points, each point mapped back to both faces'
+        coordinates, face_natural_2d); psi its dual basis (A = D M^-1) from M and D integrated at
+        the SAME points: biorthogonal under that rule, so each row is a partition of unity that
+        reproduces a linear field exactly on any linear face (the patch test), skewed or not.
+        -> ({node: [(master node, weight)]}, the nodes whose projection along the slave normal
+        misses the master, which Abaqus ties node to surface).  A node with a slave face not
+        wholly covered once (an edge, a failed clip, a degenerate face, two master layers) gets
+        no weights here: its node-to-surface row stays."""
         xyz = self.geom.nodes
         num: Dict[int, Dict[int, float]] = {}
         cov: Dict[int, float] = {}
-        full: Dict[int, float] = {}
         normal: Dict[int, Vec] = {}
         near: Dict[int, set] = {}
+        partial: set = set()
         mn = []
         for fn, ps, _lo, _hi, _d in faces:
             v = vcross(vsub(ps[2], ps[0]), vsub(ps[3], ps[1])) if len(fn) == 4 else vcross(vsub(ps[1], ps[0]), vsub(ps[2], ps[0]))
             mn.append(vunit(v) if vnorm(v) > 0.0 else None)
         for sf in sfaces:
             P = [xyz[n] for n in sf]
-            v = vcross(vsub(P[2], P[0]), vsub(P[3], P[1])) if len(sf) == 4 else vcross(vsub(P[1], P[0]), vsub(P[2], P[0]))
+            k_s = len(sf)
+            v = vcross(vsub(P[2], P[0]), vsub(P[3], P[1])) if k_s == 4 else vcross(vsub(P[1], P[0]), vsub(P[2], P[0]))
             if vnorm(v) == 0.0:
+                partial.update(sf)
                 continue
             ns = vunit(v)
-            c = tuple(sum(p[k] for p in P) / len(P) for k in range(3))
+            c = tuple(sum(p[k] for p in P) / k_s for k in range(3))
             e1 = vsub(P[1], P[0])
             e1 = vunit(vsub(e1, vscale(ns, vdot(e1, ns))))
             e2 = vcross(ns, e1)
@@ -39866,27 +39870,15 @@ class _Constraints:
                 r = vsub(q, c)
                 return vdot(r, e1), vdot(r, e2)
             S = [flat(q) for q in P]
-            if polygon_area(S) <= 0.0:
-                continue
-            k_s = len(sf)
             area = polygon_area(S)
-            if k_s == 3 or abs(S[0][0] - S[1][0] + S[2][0] - S[3][0]) + abs(S[0][1] - S[1][1] + S[2][1] - S[3][1]) \
-                    <= 1e-12 * math.sqrt(area):
-                A = _DUAL_TRI if k_s == 3 else _DUAL_PARALLELOGRAM
-                D = [area / k_s] * k_s
-            else:                                   # (a general quadrilateral: M and D integrated)
-                pts = [(linear_face_shape(4, *face_natural_2d(S, x)), w) for x, w in polygon_points(S)]
-                M = [[sum(ph[i] * ph[j] * w for ph, w in pts) for j in range(4)] for i in range(4)]
-                D = [sum(ph[i] * w for ph, w in pts) for i in range(4)]
-                inv = [small_solve(M, [1.0 if r == j else 0.0 for r in range(4)]) for j in range(4)]
-                if any(col is None for col in inv):
-                    continue
-                A = [[D[i] * inv[k][i] for k in range(4)] for i in range(4)]   # (M symmetric)
-            for i, n in enumerate(sf):
-                full[n] = full.get(n, 0.0) + D[i]
+            if area <= 0.0:
+                partial.update(sf)
+                continue
+            for n in sf:
                 normal[n] = vadd(normal.get(n, (0.0, 0.0, 0.0)), ns)
             lo = [min(q[k] for q in P) - tol for k in range(3)]
             hi = [max(q[k] for q in P) + tol for k in range(3)]
+            pts: List[Tuple[List[float], float, int, List[float]]] = []    # (phi, weight, master face, N)
             seen: set = set()
             for key in itertools.product(*[range(math.floor(lo[k] / cell), math.floor(hi[k] / cell) + 1) for k in range(3)]):
                 for j in grid.get(key, ()):
@@ -39898,37 +39890,43 @@ class _Constraints:
                         continue                    # (a master face that does not face the slave face)
                     Q = [flat(q) for q in pm]
                     clip = clip_convex(Q, S)
-                    if len(clip) < 3 or abs(polygon_area(clip)) <= 1e-12 * polygon_area(S):
+                    if len(clip) < 3 or abs(polygon_area(clip)) <= 1e-12 * area:
                         continue
                     for n in sf:
                         near.setdefault(n, set()).add(j)
-                    k_m = len(fm)
-                    acc = [[0.0] * k_m for _ in range(k_s)]
-                    for x, w in polygon_points(clip):
-                        phi = linear_face_shape(k_s, *face_natural_2d(S, x))
-                        Nm = linear_face_shape(k_m, *face_natural_2d(Q, x))
-                        for i in range(k_s):
-                            Ai = A[i]
-                            psi = sum(Ai[k] * phi[k] for k in range(k_s)) * w
-                            ai = acc[i]
-                            for jm in range(k_m):
-                                ai[jm] += psi * Nm[jm]
-                    for i, n in enumerate(sf):
-                        cov[n] = cov.get(n, 0.0) + sum(acc[i])
-                        row = num.setdefault(n, {})
-                        for m, v in zip(fm, acc[i]):
-                            row[m] = row.get(m, 0.0) + v
+                    pts += [(linear_face_shape(k_s, *face_natural_2d(S, x)), w, j,
+                             linear_face_shape(len(fm), *face_natural_2d(Q, x))) for x, w in polygon_points(clip)]
+            if abs(sum(w for _p, w, _j, _N in pts) - area) > 1e-9 * area:
+                partial.update(sf)                  # (not wholly on the master, or on it twice)
+                continue
+            M = [[sum(ph[i] * ph[k] * w for ph, w, _j, _N in pts) for k in range(k_s)] for i in range(k_s)]
+            D = [sum(ph[i] * w for ph, w, _j, _N in pts) for i in range(k_s)]
+            inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
+            if any(col is None for col in inv):
+                partial.update(sf)
+                continue
+            A = [[D[i] * inv[k][i] for k in range(k_s)] for i in range(k_s)]   # (M symmetric)
+            acc: Dict[Tuple[int, int], float] = {}
+            for ph, w, j, Nm in pts:
+                for i in range(k_s):
+                    psi = sum(A[i][k] * ph[k] for k in range(k_s)) * w
+                    cov[sf[i]] = cov.get(sf[i], 0.0) + psi
+                    for jm, m in enumerate(faces[j][0]):
+                        acc[i, m] = acc.get((i, m), 0.0) + psi * Nm[jm]
+            for (i, m), v in acc.items():
+                row = num.setdefault(sf[i], {})
+                row[m] = row.get(m, 0.0) + v
         out: Dict[int, List[Tuple[int, float]]] = {}
         missed: set = set()
         for n, row in num.items():
+            if n in partial or not cov.get(n, 0.0) > 0.0:
+                continue
             # (Abaqus: node to surface where the projection along the slave normal misses the master)
             nrm = vunit(normal[n]) if vnorm(normal[n]) > 0.0 else None
             if nrm is None or not self._normal_hits(xyz[n], nrm, [faces[j][1] for j in near.get(n, ())]):
                 missed.add(n)
                 continue
-            if not (0.999999 * full[n] <= cov.get(n, 0.0) <= 1.000001 * full[n]):
-                continue                            # (part of its region off the master, or twice on it)
-            ws = [(m, v / cov[n]) for m, v in sorted(row.items()) if abs(v / cov[n]) > 1e-9]
+            ws = [(m, v / cov[n]) for m, v in sorted(row.items()) if abs(v / cov[n]) > 1e-12]
             t = sum(w for _, w in ws)
             out[n] = [(m, w / t) for m, w in ws]
         return out, missed
@@ -39960,7 +39958,8 @@ class _Constraints:
              f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
              f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
              f"falls back, the others at the slave surface's edge or not integrable)"
-             if plan["s2s"] else " (u = sum N_i u_i of that face, Abaqus' node-to-surface rule)") +
+             if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
+             f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
             f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
             f"position tolerance {tol} left free, as in Abaqus" +
             (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +

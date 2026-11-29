@@ -48,8 +48,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Surface-to-surface tie weights** — `_mortar_weights` (dual mortar): per linear slave face the
   master faces facing it are projected onto its plane, clipped (`clip_convex`) and integrated
   (`polygon_points`, a degree-4 rule on a fan of triangles; `face_natural_2d`), giving
-  u_s = Σ (∫ψ_s N_m / ∫ψ_s) u_m with ψ the slave face's dual basis (closed form on triangles and
-  parallelograms). Applied on linear faces of an Abaqus/Standard deck without `TYPE=NODE TO
+  u_s = Σ (∫ψ_s N_m / ∫ψ_s) u_m with ψ the slave face's dual basis, M and D integrated at the same
+  points as the numerators (each row reproduces a linear field on any linear face); ADJUST moves
+  such a node onto the point its row reproduces. Applied on linear faces of an Abaqus/Standard deck without `TYPE=NODE TO
   SURFACE` (a tied pair only with `TYPE=SURFACE TO SURFACE`); per slave node, node to surface
   where its projection along the slave normal misses the master (as Abaqus) or its share of the
   slave surface lies partly off it; counted in the tie's note. The tied nodes and ADJUST are

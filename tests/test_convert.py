@@ -36452,6 +36452,73 @@ def rows_ok(deck):
     return rows and all(len(ws) <= 4 for ws in rows.values())
 
 
+def _skewed_tie(skew, warp=0.0):
+    """A 4 x 4 C3D8 master block (2 x 2 x 1) and a 5 x 5 slave plate 0.5 thick on it, the plate's
+    inner nodes moved alternately by ``skew`` of its element size along (0.6, 0.4) (quadrilaterals
+    that are no parallelograms) and its bottom's inner nodes by ``warp`` of it out of plane."""
+    nodes, ids = [], {}
+
+    def grid(tag, n, z0, z1, eoff, sk):
+        h = 2.0 / n
+        for k, z in enumerate((z0, z1)):
+            for j in range(n + 1):
+                for i in range(n + 1):
+                    inner = 0 < i < n and 0 < j < n
+                    t = (-1) ** (i + j) * sk * h if inner else 0.0
+                    dz = (-1) ** (i + j) * warp * h if inner and k == 0 and tag == "U" else 0.0
+                    ids[tag, i, j, k] = len(ids) + 1
+                    nodes.append(f"{ids[tag, i, j, k]}, {i * h + 0.6 * t:.12g}, {j * h + 0.4 * t:.12g}, {z + dz:.12g}")
+        return [f"{eoff + i + n * j}, " + ", ".join(str(ids[tag, i + a, j + b, c]) for c in (0, 1)
+                                                  for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) for j in range(n) for i in range(n)]
+    low, up = grid("L", 4, -1.0, 0.0, 1, 0.0), grid("U", 5, 0.0, 0.5, 101, skew)
+    base = [ids["L", i, j, 0] for j in range(5) for i in range(5)]
+    return ("*HEADING\nskewed slave\n*NODE, NSET=NALL\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=LOW\n" +
+            "\n".join(low) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(up) + "\n*NSET, NSET=BOT\n" +
+            ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\nLOW, S2\n*SURFACE, NAME=SL\n"
+            "UP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_surface_to_surface_weights_on_skewed_and_warped_faces():
+    # M, D and the numerators integrated at the same points (the clipped pieces): biorthogonal
+    # under that rule, so a row reproduces a linear field on any linear face, a parallelogram or
+    # not (the review: 69 of 81 nodes fell back at 10 % skew, the rows kept 7e-6 off); ADJUST moves
+    # a node onto the point its row reproduces (a warped slave face: 2.1e-4 in a uniform stretch
+    # where the node went to its nearest point instead)
+    for skew in (0.1, 0.3):
+        deck = _skewed_tie(skew)
+        body, _, rep = convert_str(deck)
+        assert "36 slave node(s) tied within the position tolerance of their nearest master point, 36 with " \
+            "surface-to-surface weights" in " ".join(rep.text().split()), skew
+        src = {}
+        for ln in deck.split("*ELEMENT")[0].splitlines()[3:]:
+            f = ln.split(",")
+            src[int(f[0])] = tuple(float(x) for x in f[1:4])
+        for rw in _eq_rows(body):
+            if rw[0][1] == 1:
+                for k in range(3):
+                    assert abs(sum(-c * src[m][k] for m, _d, c in rw[1:]) - src[rw[0][0]][k]) < 1e-9, (skew, rw)
+    body, _, _ = convert_str(_skewed_tie(0.0, warp=0.08))
+    xyz = _node_xyz(body)
+    moved = 0
+    for rw in _eq_rows(body):
+        if rw[0][1] == 1:
+            for k in range(3):
+                assert abs(sum(-c * xyz[m][k] for m, _d, c in rw[1:]) - xyz[rw[0][0]][k]) < 1e-10, rw
+            moved += abs(xyz[rw[0][0]][2]) > 1e-10      # (every one on the master's plane)
+    assert moved == 0
+
+
+def test_tie_note_says_why_node_to_surface():
+    # the note of a tie written with node-to-surface weights says why
+    deck = overhang_tie(0.0, allfaces=False)
+    for d, why in ((deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"), "TYPE=NODE TO SURFACE"),
+                   (_quadratic_blocks(3), "quadratic faces"),
+                   (deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, "
+                                 "ADJUST=0.07\n"), "a tied contact pair (its default)")):
+        assert f"Abaqus' node-to-surface rule: {why})" in " ".join(convert_str(d)[2].text().split()), why
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
