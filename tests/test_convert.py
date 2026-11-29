@@ -35613,6 +35613,109 @@ def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
     assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
 
 
+LEGACY_BESIDE_COUPLING_DECK = """*HEADING
+legacy kinematic coupling beside a *COUPLING on one reference node
+*NODE, NSET=NALL
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+100, 0.5, 0.5, 1.5
+11, 0, 0, 1
+12, -1, 0, 1
+13, -1, 1, 1
+14, 0, 1, 1
+21, 1, 0, 1
+24, 1, 1, 1
+25, 1.5, 0, 1
+26, 1.5, 1, 1
+22, 2, 0, 1
+23, 2, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*ELEMENT, TYPE=S4, ELSET=SHA
+2, 11, 12, 13, 14
+*SHELL SECTION, ELSET=SHA, MATERIAL=M
+0.1
+*ELEMENT, TYPE=S4, ELSET=SHB
+3, 21, 25, 26, 24
+4, 25, 22, 23, 26
+*SHELL SECTION, ELSET=SHB, MATERIAL=M
+0.1
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1e-3
+*KINEMATIC COUPLING, REF NODE=100
+5, 1, 3
+6, 1, 3
+7, 1, 3
+8, 1, 3
+11, 1, 6
+14, 1, 6
+*SURFACE, NAME=SB2, TYPE=NODE
+21
+24
+*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2
+*KINEMATIC
+1, 3
+*BOUNDARY
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+12, 1, 6
+13, 1, 6
+22, 1, 3
+23, 1, 3
+*STEP
+*STATIC
+*CLOAD
+100, 1, 5.
+100, 3, 1.
+100, 4, 1.
+100, 5, 2.
+25, 3, -0.05
+26, 3, -0.05
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+def test_legacy_kinematic_coupling_beside_a_coupling_merges_per_member():
+    # PR 67's review: a legacy *KINEMATIC COUPLING whose shell members couple rotations, beside a
+    # *COUPLING of translations on the same reference node, stayed two couplings (warned,
+    # reduced physics; probed 2.35x max |u| off one card on 2.23 and 2.24): now one card of every
+    # member's DOFs, written as one coupling of the translations with each member's rotations
+    # tied on their own; the *COUPLING's shell nodes 21, 24 stay hinges (clamped: 23 % off)
+    body, conv, rep = convert_str(LEGACY_BESIDE_COUPLING_DECK)
+    assert not conv.reduced_physics, conv.reduced_physics
+    assert "coupling the same translations, their members different rotations" in " ".join(rep.text().split())
+    cpl = [ln for ln in body.splitlines() if ln.startswith("*COUPLING")]
+    assert len(cpl) == 1, cpl
+    name = A.parse_keyword_line(cpl[0])[1]["SURFACE"]
+    assert sorted(map(int, _card_at(body, f"*SURFACE, TYPE=NODE, NAME={name}"))) == [5, 6, 7, 8, 11, 14, 21, 24]
+    tied = {int(ln.split(",")[0]) for i, ln in enumerate(body.splitlines()) if body.splitlines()[i - 2:i - 1] == ["*EQUATION"]
+            and ", 100, " in ln}
+    assert tied == {11, 14}, tied
+    # the translations alike, the *COUPLING on the solid with '1, 6': the same merge
+    other = LEGACY_BESIDE_COUPLING_DECK.replace("5, 1, 3\n6, 1, 3\n7, 1, 3\n8, 1, 3\n", "").replace(
+        "14, 1, 6\n", "14, 1, 6\n21, 1, 3\n24, 1, 3\n").replace("SB2, TYPE=NODE\n21\n24\n", "SB2, TYPE=NODE\n5\n6\n7\n8\n").replace(
+        "*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 6\n")
+    _, conv, _ = convert_str(other)
+    assert not conv.reduced_physics, conv.reduced_physics
+    # other translations: still two couplings, warned
+    _, conv, _ = convert_str(LEGACY_BESIDE_COUPLING_DECK.replace("*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 2\n"))
+    assert conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

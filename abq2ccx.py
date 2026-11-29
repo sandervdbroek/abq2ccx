@@ -32264,9 +32264,33 @@ class _Constraints:
             trans = {frozenset(ds & {1, 2, 3}) for per in pers for ds in per.values()}
             turn = {frozenset(ds & {4, 5, 6}) for per in pers for n, ds in per.items()
                     if n in self._rot_nodes}
-            if any(0 in ds for ds in dofs) or len(trans) > 1 or len(turn) > 1 or \
-                    len({(b.param("ORIENTATION") or "").strip().upper() for _, b in group}) > 1:
+            axes = {(b.param("ORIENTATION") or "").strip().upper() for _, b in group}
+            if any(0 in ds for ds in dofs) or len(trans) > 1 or len(axes) > 1:
                 mixed.append(ref)
+                continue
+            if len(turn) > 1:
+                # the same translations, members with rotations coupling different ones: one
+                # legacy card of a line per member and its DOFs, which handle_coupling writes as
+                # one coupling of those translations, each member's rotations tied on their own
+                # (a member whose rotations no card lists stays a hinge); exact as one card
+                lines: "OrderedDict[int, set]" = OrderedDict()
+                for per in pers:
+                    for n, ds in per.items():
+                        lines.setdefault(n, set()).update(ds if n in self._rot_nodes else ds & {1, 2, 3})
+                ori = next(iter(axes))
+                card = Block("KINEMATIC COUPLING", OrderedDict(
+                    [("REF NODE", str(ref))] + ([("ORIENTATION", ori)] if ori else [])),
+                    [f"{n}, {lo}, {hi}" for n, ds in lines.items() for lo, hi in dof_runs(ds)]).placed(group[0][1])
+                inserts.append((group[0][0], card))
+                gone.update(x for i, b in group for x in
+                            ((id(b),) if b.keyword == "KINEMATIC COUPLING" else (id(b), id(blocks[i + 1]))))
+                self.report.note(f"{len(group)} kinematic coupling cards on reference node {ref} "
+                                 f"(e.g.) coupling the same translations, their members different "
+                                 f"rotations -> one *KINEMATIC COUPLING card of every member's DOFs "
+                                 f"(one coupling of the translations, each member's rotations tied "
+                                 f"on their own): ccx 2.23 turns each coupling about a rotation of "
+                                 f"its own, Abaqus moves them as one body (probed: 19 % apart).",
+                                 once=True)
                 continue
             want = set(next(iter(trans), frozenset())) | set(next(iter(turn), frozenset()))
             first = next((k for k, (_, b) in enumerate(group) if b.keyword == "COUPLING"), None)

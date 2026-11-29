@@ -23711,6 +23711,107 @@ def check_empty_instance_set_cards(ccx, env, tmp, shared):
     return 1
 
 
+LEGACY_BESIDE_COUPLING_DECK = """*HEADING
+legacy kinematic coupling beside a *COUPLING on one reference node
+*NODE, NSET=NALL
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+100, 0.5, 0.5, 1.5
+11, 0, 0, 1
+12, -1, 0, 1
+13, -1, 1, 1
+14, 0, 1, 1
+21, 1, 0, 1
+24, 1, 1, 1
+25, 1.5, 0, 1
+26, 1.5, 1, 1
+22, 2, 0, 1
+23, 2, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*ELEMENT, TYPE=S4, ELSET=SHA
+2, 11, 12, 13, 14
+*SHELL SECTION, ELSET=SHA, MATERIAL=M
+0.1
+*ELEMENT, TYPE=S4, ELSET=SHB
+3, 21, 25, 26, 24
+4, 25, 22, 23, 26
+*SHELL SECTION, ELSET=SHB, MATERIAL=M
+0.1
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1e-3
+*KINEMATIC COUPLING, REF NODE=100
+5, 1, 3
+6, 1, 3
+7, 1, 3
+8, 1, 3
+11, 1, 6
+14, 1, 6
+*SURFACE, NAME=SB2, TYPE=NODE
+21
+24
+*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2
+*KINEMATIC
+1, 3
+*BOUNDARY
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+12, 1, 6
+13, 1, 6
+22, 1, 3
+23, 1, 3
+*STEP
+*STATIC
+*CLOAD
+100, 1, 5.
+100, 3, 1.
+100, 4, 1.
+100, 5, 2.
+25, 3, -0.05
+26, 3, -0.05
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+@check("legacy_coupling_beside_coupling", "a legacy *KINEMATIC COUPLING (shell members with rotations) "
+       "beside a *COUPLING of translations on one reference node vs one legacy card of all their lines")
+def check_legacy_coupling_beside_coupling(ccx, env, tmp, shared):
+    # the two cards stayed two couplings (2.35x max |u| off); now one card's coupling, each
+    # member's rotations tied on their own, the *COUPLING's shell nodes hinges
+    one = LEGACY_BESIDE_COUPLING_DECK.replace(
+        "*SURFACE, NAME=SB2, TYPE=NODE\n21\n24\n*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2\n"
+        "*KINEMATIC\n1, 3\n", "").replace("14, 1, 6\n", "14, 1, 6\n21, 1, 3\n24, 1, 3\n")
+    assert one.count("*KINEMATIC") == 1, one
+    runs = [shared["review_run"](deck, tag, lambda p: dat_displacements(p))
+            for deck, tag in ((LEGACY_BESIDE_COUPLING_DECK, "legacy_beside"), (one, "legacy_one_card"))]
+    if None in runs:
+        return 1
+    got, ref = runs
+    err = max((abs(a - b) for n, v in ref.items() for a, b in zip(got.get(n, [math.inf] * 3), v)),
+              default=math.inf)
+    big = max(abs(x) for v in ref.values() for x in v)
+    if err <= 1e-6 * big:
+        print(f"PASS  legacy_coupling_beside_coupling: the same displacements as one card of all "
+              f"their lines (|u| {big:.4g}, difference {err:.2g})")
+        return 0
+    print(f"FAIL  legacy_coupling_beside_coupling: {err / big:.3g} of |u| off one card (|u| {big:.4g})")
+    return 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
