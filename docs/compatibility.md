@@ -5,6 +5,8 @@ Each was taken from a primary source — the CalculiX manual or sources, the Aba
 and the behavioural ones were **probed** on ccx 2.23 (conda-forge's build 2): small decks
 run against a hand calculation or an equivalent model. `validate_with_ccx.py` repeats many
 of the probes on the bundled examples ([testing](testing.md#2-end-to-end--validate_with_ccxpy)).
+A fact that names ccx 2.23 was probed on it; the converter handles ccx 2.24 the same way unless
+the row or the [version notes](#version-notes) say otherwise.
 
 ## Syntax and mesh
 
@@ -97,7 +99,7 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 | ccx 2.23's `*DAMAGE INITIATION` knows only `RICE TRACEY` and `JOHNSON COOK`. Its Johnson-Cook criterion is Abaqus' (d1–d5, melting and transition temperatures, reference strain rate) plus a second data line, the damage at which ccx deletes the element — and a deletion stops 2.23 under SPOOLES once nodes are left without elements, and crashes it with any solver when the last element goes; every card goes to the deck's last `*MATERIAL` (2.23; 2.24 reads it in its own material, a later card of the material overwriting it); ccx stops unless that material is plastic and every step a nonlinear `*STATIC` or `*DYNAMIC` | keeps Johnson-Cook where ccx reads it as meant, with `1E30` as the limit, so it only reports its indicator (`DUCT`, from `JCCRT`), as Abaqus does without `*DAMAGE EVOLUTION`; comments every other card (exact without an evolution); for a 2.24 target keeps one card per material | sources `damageinitiations.f`, `calcdamage.f`, `calinput.f`; probed (deletion on 1 and 3 elements, three materials, elastic, frequency and perturbation cases); `damage_johnson_cook_cubes` |
 | ccx's isotropic `*ELASTIC` needs E and ν on every line; Abaqus reads a blank field as 0 | writes ν = 0 on an E-only line | source `elastics.f`; a truss deck's reactions match statics |
 | ccx 2.23 raises a Norton law's A t^m to at least 1e-20 (t the total time) on an isotropic `*ELASTIC`, without a message: a deck in Pa and s creeps up to 1e24 times too fast; its orthotropic path has no such floor | warns with the factor where it raises a creep step's creep strain by more than 0.1 % (reduced physics) | source `incplas_lin.f`, `incplas.f`, `ortho_plas.f`; probed (m = 0, m > 0, m < 0 against the total time); `validate_with_ccx.py norton_creep_floor` |
-| ccx has no `*ELASTIC, TYPE=TRACTION` (cohesive stiffness) and reads its values as E and ν | comments it out in a material no section uses | probed |
+| ccx has no `*ELASTIC, TYPE=TRACTION` (cohesive stiffness): 2.23 reads its values as E and ν, 2.24 stops on the type | comments it out: no loss in a material no section uses, else reduced physics (ccx stops unless the material has another `*ELASTIC`) | probed |
 | ccx hands a mechanical `*USER MATERIAL` to the routine its name starts with (upper-cased, blanks dropped, quotes kept): `ABAQUS`/`ABAQUSNL` to its Abaqus-UMAT interface, a linear-elastic example in a stock build; `USER` and `@` to empty stubs (a static step exits with no message, an explicit one runs with zero stress); `ANISO_CREEP`, `CIARLET_EL`, `COMPRESSION_ONLY`, `ELASTIC_FIBER`, `IDEAL_GAS`, `JOHNSONCOOK`, `LIN_EL_COROT`, `LIN_ISO_EL`, `SINGLE_CRYSTAL`, `TENSION_ONLY`, `UNDO_NLGEOM_LIN_EL`, `UNDO_NLGEOM_LIN_ISO_EL` to its own laws. Any other name stops ccx: "no user material subroutine" | renames such a material `ABQ2CCX_<name>`; `--abaqus-umat` names every one `ABAQUS<name>` (`ABAQUSNL<name>` in a deck with NLGEOM steps) | source `umat_main.f` and the same compares in the 2.23 binary; ccx manual 8.5; probed (`abaqusTest` runs the example, `JohnsonCook_Steel` ccx's law, `UserMat` exits 255; `validate_with_ccx.py umat_guard`) |
 | ccx's Abaqus-UMAT interface calls `umat` with Abaqus' arguments, but leaves CELENT, LAYER, KSPT, PREDEF and DPRED undefined and ignores SSE, SPD, SCD, RPL, DDSDDT, DRPLDE and DRPLDT; TEMP is the end-of-increment temperature with DTEMP = 0; NTENS is always 6 (2-D, shell and beam elements run as 3-D); DDSDDE is symmetrized; PNEWDT comes in as −1 and any positive value redoes the increment; NSTATV is the largest `*DEPVAR`. `ABAQUS`: Green-Lagrange strain, second Piola-Kirchhoff stress, DROT = identity; `ABAQUSNL`: logarithmic strain and Cauchy stress in axes that turn with the material (Abaqus' with a local orientation), yet DROT is the rotation increment where Abaqus passes the unit matrix, so a UMAT that turns tensor state variables by DROT turns them away from STRESS, and DFGRD0 / DFGRD1 are global, so a UMAT that builds its stress from them is off where the material turns; COORDS is the undeformed position (Abaqus: the current one under NLGEOM). A UMAT's plane-stress branch (NDI = 2) never runs. ccx calls the UMAT in worker threads with the system's default stack (512 KB on macOS), which large local arrays overrun. On `C3D8R` (and `S4R`, run as one) ccx scales the hourglass control by E for a linear `*ELASTIC`, by the tangent's first term for a user material (Abaqus asks such a deck for `*HOURGLASS STIFFNESS`) | a note per argument with `--abaqus-umat` | sources `umat_abaqus.f`, `umat_abaqusnl.f`, `checkconvergence.c`; probed (the example UMAT gives exactly the results of the same `*ELASTIC` on `C3D8`, `S4`, `CPS4` and `B32`, in static, `*FREQUENCY` and `*DYNAMIC, EXPLICIT` steps; `validate_with_ccx.py umat_abaqus_interface`: S33 = E ε, and E ln(1 + ε) through `ABAQUSNL`); a ccx 2.23 built with an elastic and a J2 UMAT gives exactly the results of the same models with `*ELASTIC` and `*PLASTIC` (cantilevers of `C3D8`, `C3D8R`, `C3D20R`, `C3D10`, `CPS4`, `CPE4`, `CAX4`, `CPS8R`, `S4R` and `S8R` bent past yield; elastic `C3D8R` / `S4R` 9 % / 35 % stiffer, as with a never-reached `*PLASTIC`), and a UMAT that prints its arguments shows each note; under `ABAQUSNL` a stretched cube turned 90° keeps the UMAT's stress right, while a copy turned by DROT ends up turned 90° from it; a neo-Hookean UMAT in simple shear 0.4 is 37 % off `*HYPERELASTIC, NEO HOOKE` from DFGRD1, exact from its stretch U; a corpus UMAT with 400 KB of local arrays (RickAlb's DFD skin) made ccx crash after its first call until built with `-fmax-stack-var-size` |
 | ccx 2.23's `umat_abaqusnl.f` never sets U0, so the STRESS it passes in at the start of an increment is undefined: only a total-form UMAT (stress from the strain or DFGRD1) runs right; ccx 2.24 sets it | warns with `--abaqus-umat` in a deck with NLGEOM steps, for a 2.23 target | sources (unset since November 2023, still in the master branch of October 2026); the 2.23 binary reads U0 from a stack slot nothing writes; a ccx 2.23 build with a J2 UMAT: under NLGEOM a cantilever's tip reaction stays near its first increment's (70 % low at the end on `C3D8`, 85 % on `CPE4`; an incremental elastic UMAT 97 %), with U0 set within 4e-5 of ccx's own plasticity (`C3D8`, `CPE4`, `CAX4`) |
@@ -208,19 +210,19 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
 | ccx has no I, L or other open profile and no `*BEAM GENERAL SECTION`; its 2-node user element `U1` (`*BEAM SECTION, SECTION=GENERAL`: A, I1, I12, I2, k, then n1) takes a section by its properties. It bends as an exact Euler–Bernoulli beam on any mesh once k A is large; its shear term makes it stiffer than Euler–Bernoulli; its torsion is G (I1 + I2); I12 must be 0 and n1 normal to the element | writes such beams as `U1`: principal second moments with n1 turned onto the first principal axis and projected normal to each element (one card per direction), a large k; a material copy whose Poisson's ratio sets G (I1 + I2) to G J where ccx takes one (ν < 0.5), else `U1` only with `--approximate` or in a 2-D model, whose DOFs 3–5 it holds; Timoshenko beams (`B21`, `B31`) on `U1` are reduced physics | the 2.23 binary (`e_c3d_u1`, `resultsmech_u1`); probed (cantilevers of 1–100 elements: one element's tip flexibility is a Timoshenko beam's with φ(φ − 3)/(1 + φ)); `validate_with_ccx.py` `beam_u1_*` |
 | ccx 2.23 runs `U1` only in a linear elastic model with no element it expands (beams, trusses, shells, membranes, plane elements), in linear `*STATIC`, `*FREQUENCY`, `*MODAL DYNAMIC` and `*STEADY STATE DYNAMICS` steps. Its nodal forces are wrong (RF; a step ccx iterates diverges); `GRAV`/`CENTRIF` stop it and `P1`/`P2` do nothing; a thermal strain comes out n times too large; `S` holds section forces, the torque times k; `SECTION=GENERAL` reads `ELSET` to 20 characters | uses `U1` only where the whole deck allows it — otherwise the section card stays as before, with the reason; line loads and gravity on `U1` become nodal forces with consistent end moments; warns about RF and S; gives a longer set name a short alias | probed |
 | ccx prints axisymmetric reactions per 2° sector | — (× 180 gives Abaqus' whole-circumference value) | probed |
-| ccx has no preselected output; its `*NODE FILE` rejects `A`, and `V` in steady-state dynamics | writes Abaqus' preselected field output per procedure in ccx labels ([output reference](output-reference.md)) | Abaqus 2017 "Output to the output database"; probed |
+| ccx has no preselected output; its `*NODE FILE` rejects `A` (2.23; 2.24 writes it only in a `*DYNAMIC` step with a penalty contact pair, and the converter drops it for both) and `V` in steady-state dynamics | writes Abaqus' preselected field output per procedure in ccx labels ([output reference](output-reference.md)) | Abaqus 2017 "Output to the output database"; probed |
 | ccx has no contact stabilization: until contact closes, a body that only contact holds has no stiffness in those directions, and ccx's static solve lets it drift | converts the deck as written; such a corpus deck is flagged `solver_differs` | probed (`marcello_gori_snap_fit_tr1`: the insert slides out sideways and contact never forms; with its free DOFs held, it does) |
 | ccx 2.23 aborts writing contact output in a model with axisymmetric elements once `S` goes to the `.frd`, unless every pair is face-to-face; for 2-D models it writes node-to-surface contact at nodes the `.frd` lacks | writes contact output only where ccx can | probed on 23 element types |
 | In `*DYNAMIC` ccx 2.23 never moves a node of `MASS` elements only, and its `DASHPOTA` ignores the velocity of a node a BC moves; its modal steps superpose every mode the `*FREQUENCY` step computed (the range only filters the printed list) and apply a `*CLOAD` on a plane-element node wrongly | gives a free point mass a zero-stiffness spring to a held node (all-dynamic decks; warned otherwise); gives the dashpot force ccx leaves out, c (v . n) n, to the free end as a `*CLOAD` on the BC's velocity history (small-strain implicit steps, motions without a jump; at a later step's start on the change of the velocity ccx carries over; warned elsewhere); warns for the others | sources `arpack.c`; probed; `validate_with_ccx.py free_mass`, `dragged_mass` |
 
 ## Version notes
 
-* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.24, before this release 2.23;
-  `--run` takes the binary's; a build that says "Version DEVELOPMENT" gets 2.24, as the git
-  sources have been 2.24 or later since its release)
-  and validated on both: 2.23 is conda-forge's `calculix` 2.23 build 2, 2.24 a build of the
-  v2.24 sources (it says "Version DEVELOPMENT"; conda-forge's 2.24 build carries patches and was
-  not tried). Per target: the explicit stable-increment factors (2.24 raised C3D8R's from 0.625
+* Written for CalculiX 2.23 and 2.24 (`--ccx-version`, default 2.24; abq2ccx 1.7 and earlier
+  wrote for 2.23; `--run` takes the binary's; a build that says "Version DEVELOPMENT" gets 2.24,
+  as the git sources have been 2.24 or later since its release) and validated on both: 2.23 is
+  conda-forge's `calculix` 2.23 build 2; 2.24 a build of the v2.24 sources (it says "Version
+  DEVELOPMENT") and conda-forge's 2.24 build, which carries patches (face-to-face `TABULAR`
+  contact, plane-element rotations, malformed input; [testing](testing.md)). Per target: the explicit stable-increment factors (2.24 raised C3D8R's from 0.625
   to 0.938 and C3D8I's from 0.125 to 0.9, so S4R / B31R increments 1.5 times and S4 / B31 7.2
   times larger), the hyperelastic D1 that ccx replaces (2.23 |D1| < 1e-10, 2.24 D1 < 1e-30), and
   `*INITIAL CONDITIONS, TYPE=SOLUTION` with more than 6 state variables (2.23 reads the first line
@@ -258,7 +260,9 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   equilibrium); in modal steps a `*CLOAD` on an `*EQUATION`'s dependent DOF and base motion that
   starts with a velocity jump (half the response); an ABAQUSNL user material under an
   `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier
-  amplitude. The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
+  amplitude. A face-to-face contact pair with a `TABULAR` pressure-overclosure table is flagged
+  for 2.23 only too: conda-forge's 2.24 build reads it, upstream's 2.24 does not (warned).
+  The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
   INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
 * Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
   line from about 2.15, `C3D8R` hourglass control from 2.3.
@@ -295,7 +299,7 @@ errors.
 
 Each fact comes from a primary source and, where possible, a second one: the
 `calculix/new_keywords` and `calculix/cae` keyword lists, the community conversion guide, an
-existing importer (`gmsh2ccx`, FreeCAD, PrePoMax), or a probe. Two facts rest on indirect
+existing importer (`gmsh2ccx`, PrePoMax), or a probe. Two facts rest on indirect
 evidence: the midside edge-node sequence, which the manuals show only in figures (it is the
 universal Abaqus/Gmsh convention, and `gmsh2ccx` passes it through unpermuted), and the
 engineering shear measure of `*EXPANSION, TYPE=ANISO`, which no Abaqus page states in words
@@ -318,26 +322,26 @@ engineering shear measure of `*EXPANSION, TYPE=ANISO`, which no Abaqus page stat
 * Abaqus Analysis User's Guide (2016): "Coupling constraints" —
   <https://ceae-server.colorado.edu/v2016/books/usb/pt08ch35s03aus135.html>; "Overconstraint
   checks" — <https://ceae-server.colorado.edu/v2016/books/usb/pt08ch35s06aus140.html>
-* Abaqus 2017 documentation (MIT mirror): Conventions —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEMODRefMap/simamod-c-conventions.htm>;
+* Abaqus 2017 documentation (abaqus.uclouvain.be): Conventions —
+  <https://abaqus.uclouvain.be/English/SIMACAEMODRefMap/simamod-c-conventions.htm>;
   Input syntax rules —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEMODRefMap/simamod-c-inputsyntax.htm>;
-  `*DLOAD` — <https://abaqus-docs.mit.edu/2017/English/SIMACAEKEYRefMap/simakey-r-dload.htm>;
-  `*DSLOAD` — <https://abaqus-docs.mit.edu/2017/English/SIMACAEKEYRefMap/simakey-r-dsload.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEMODRefMap/simamod-c-inputsyntax.htm>;
+  `*DLOAD` — <https://abaqus.uclouvain.be/English/SIMACAEKEYRefMap/simakey-r-dload.htm>;
+  `*DSLOAD` — <https://abaqus.uclouvain.be/English/SIMACAEKEYRefMap/simakey-r-dsload.htm>;
   Thermal expansion —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEMATRefMap/simamat-c-thermalexpan.htm>;
-  UEXPAN — <https://abaqus-docs.mit.edu/2017/English/SIMACAESUBRefMap/simasub-c-uexpan.htm>;
-  UMAT — <https://abaqus-docs.mit.edu/2017/English/SIMACAESUBRefMap/simasub-c-umat.htm>;
-  VUMAT — <https://abaqus-docs.mit.edu/2017/English/SIMACAESUBRefMap/simasub-c-vumat.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEMATRefMap/simamat-c-thermalexpan.htm>;
+  UEXPAN — <https://abaqus.uclouvain.be/English/SIMACAESUBRefMap/simasub-c-uexpan.htm>;
+  UMAT — <https://abaqus.uclouvain.be/English/SIMACAESUBRefMap/simasub-c-umat.htm>;
+  VUMAT — <https://abaqus.uclouvain.be/English/SIMACAESUBRefMap/simasub-c-vumat.htm>;
   piezoelectric verification —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEVERRefMap/simaver-c-piezogeneral.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEVERRefMap/simaver-c-piezogeneral.htm>;
   Initial conditions —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEPRCRefMap/simaprc-c-initialcond.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEPRCRefMap/simaprc-c-initialcond.htm>;
   Predefined fields —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEPRCRefMap/simaprc-c-fields.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEPRCRefMap/simaprc-c-fields.htm>;
   Fully coupled thermal-stress analysis —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEANLRefMap/simaanl-c-couptempdisp.htm>
-* Abaqus 2017 documentation (MIT mirror), for element formulations, pressure signs and keyword
+  <https://abaqus.uclouvain.be/English/SIMACAEANLRefMap/simaanl-c-couptempdisp.htm>
+* Abaqus 2017 documentation (abaqus.uclouvain.be), for element formulations, pressure signs and keyword
   semantics: Theory Guide "Continuum elements with incompatible modes"
   (`SIMACAETHERefMap/simathe-c-incompatible.htm`), "Solid isoparametric quadrilaterals and
   hexahedra" (`simathe-c-solidisoquadhex.htm`), "Hybrid incompressible solid element
@@ -348,19 +352,19 @@ engineering shear measure of `*EXPANSION, TYPE=ANISO`, which no Abaqus page stat
   (`SIMACAEPRCRefMap/simaprc-c-loaddistributed.htm`); "Node definition"
   (`SIMACAEMODRefMap/simamod-c-node.htm`); Keywords `*BOUNDARY`, `*KINEMATIC`, `*NODE`,
   `*SECTION CONTROLS` (`SIMACAEKEYRefMap/simakey-r-*.htm`) — all under
-  <https://abaqus-docs.mit.edu/2017/English/>
-* Abaqus 2017 documentation (MIT mirror), rigid elements and surfaces: Rigid elements —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEELMRefMap/simaelm-c-rigid.htm>; Rigid
+  <https://abaqus.uclouvain.be/English/>
+* Abaqus 2017 documentation (abaqus.uclouvain.be), rigid elements and surfaces: Rigid elements —
+  <https://abaqus.uclouvain.be/English/SIMACAEELMRefMap/simaelm-c-rigid.htm>; Rigid
   element library —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEELMRefMap/simaelm-r-rigidlibrary.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEELMRefMap/simaelm-r-rigidlibrary.htm>;
   `*RIGID BODY` —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEKEYRefMap/simakey-r-rigidbody.htm>;
-  `*SURFACE` — <https://abaqus-docs.mit.edu/2017/English/SIMACAEKEYRefMap/simakey-r-surface.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEKEYRefMap/simakey-r-rigidbody.htm>;
+  `*SURFACE` — <https://abaqus.uclouvain.be/English/SIMACAEKEYRefMap/simakey-r-surface.htm>;
   Analytical rigid surface definition —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEMODRefMap/simamod-c-rigidsurf.htm>;
+  <https://abaqus.uclouvain.be/English/SIMACAEMODRefMap/simamod-c-rigidsurf.htm>;
   Element-based surface definition —
-  <https://abaqus-docs.mit.edu/2017/English/SIMACAEMODRefMap/simamod-c-deformablesurf.htm>
-* Abaqus 2017 documentation (MIT mirror), beams: Beam cross-section library
+  <https://abaqus.uclouvain.be/English/SIMACAEMODRefMap/simamod-c-deformablesurf.htm>
+* Abaqus 2017 documentation (abaqus.uclouvain.be), beams: Beam cross-section library
   (`SIMACAEELMRefMap/simaelm-c-beamcrosssectlib.htm`), Beam section behavior
   (`simaelm-c-beamsectionbehavior.htm`), Using a general beam section to define the section
   behavior (`simaelm-c-usingbeamgensect.htm`); Verification Guide, Verification of beam
@@ -368,6 +372,6 @@ engineering shear measure of `*EXPANSION, TYPE=ANISO`, which no Abaqus page stat
   (`eb32idsd`, `eb32gisd`, `eb32itsd`, `eb32hdsd`, `eb32bdsd`, `eb32absd`, `eb32aisd`, … in
   `SIMAINPRefResources/`); Keywords Guide `*BEAM SECTION`, `*BEAM GENERAL SECTION`
   (`SIMACAEKEYRefMap/simakey-r-beamsection.htm`, `-beamgeneralsection.htm`) — all under
-  <https://abaqus-docs.mit.edu/2017/English/>
+  <https://abaqus.uclouvain.be/English/>
 * `wenbinyugroup/sgio`, an Abaqus `*Expansion, type=ANISO` run (commit 9087061) —
   <https://github.com/wenbinyugroup/sgio/commit/9087061aa3>

@@ -8,7 +8,7 @@
 * **[Troubleshooting](troubleshooting.md)** — ccx errors and results that look wrong, with
   causes and fixes.
 * **[Compatibility](compatibility.md)** — the Abaqus and CalculiX facts the converter relies
-  on and their evidence, ccx 2.23 issues, and what does not convert.
+  on and their evidence, ccx 2.23 and 2.24 issues, and what does not convert.
 * **[Testing](testing.md)** — unit tests, the end-to-end checks in ccx, and the corpus of
   1052 real decks, 30 of them checked against their published answers.
 * **[Architecture & developer guide](architecture.md)** — the pipeline, the data model, and
