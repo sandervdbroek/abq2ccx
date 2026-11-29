@@ -15,7 +15,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 * **Counts and messages that match what you read.** The numbers of warnings and notes from
   `--json` and `--summary` are now those the report shows (a message repeated at several places
-  counts once), `--help` lists every `--json` key, and three misleading messages are right: a
+  counts once). **This changes the numbers a script reads:** `counts.warnings` and
+  `counts.notes` can be smaller than before; the earlier numbers are in the new keys
+  `counts.warning_entries` and `counts.note_entries`. `--help` lists every `--json` key, and three misleading messages are right: a
   gasket section without a material says that the material is what is missing, and a
   distribution table or film property that nothing uses is no longer reported as lost physics.
 * **Five small corrections from the reviews of the last release.** A card on a set that ends
