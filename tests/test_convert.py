@@ -32,6 +32,10 @@ EXAMPLES = os.path.join(ROOT, "examples")
 
 class Opt:
     solid_dof = False
+    # the suite was written against ccx 2.23's behaviour: convert / convert_str convert for
+    # 2.23 unless a test names another version (ccx_version="2.24"); ccx_version=None is the
+    # converter's own default (CCX_TARGET_DEFAULT, 2.24 since 29 Nov 2026)
+    ccx_version = "2.23"
 
 
 def convert(path, **overrides):
@@ -8803,7 +8807,7 @@ def test_courant_length_matches_ccx_223():
               ("B31R", line2, rect, 1.228787e-08), ("B32R", line3, rect, 5.898175e-09),
               ("B32", line3, {"circ": 0.1}, 4.170640e-09)]
     for typ, pts, sec, dt in probes:
-        got = k * A.courant_length(typ, pts, sec)
+        got = k * A.courant_length(typ, pts, sec, "2.23")
         assert abs(got / dt - 1) < 2e-4, (typ, got, dt)
     assert A.courant_length("SPRINGA", line2, {}) is None and A.courant_length("S4", quad, {}) is None
     # ccx runs B21 / T2D2 as B31 / T3D2 (sized as C3D8I)
@@ -8816,10 +8820,10 @@ def test_courant_length_matches_ccx_223():
             "1000., 0.3\n*Density\n1e-9\n*Cohesive Section, elset=GLUE, material=G, "
             "response=continuum\n")
     _, conv, _ = convert_str(HEX + STEEL + glue + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n")
-    assert conv._courant[1] == 2
+    assert conv._courant["2.23"][1] == 2
     lamina = STEEL.replace("*Elastic\n210000., 0.3", "*Elastic, type=LAMINA\n100000., 8000.")
     _, conv, _ = convert_str(HEX + lamina + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n")
-    assert conv._courant is False
+    assert conv._courant["2.23"] is False
 
 
 def test_cload_orientation_warned():
@@ -20588,7 +20592,7 @@ def test_json_has_the_instances_and_the_run():
     seen = {}
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
         seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds,
                     target=target)
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved",
@@ -20633,7 +20637,7 @@ def test_batch_triage_json_lines_and_summary_csv():
     summary = os.path.join(d, "new", "summary.csv")             # (its folder made)
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved", "log": "x.ccx.log",
                 "results": [{"step": 1, "procedure": "STATIC", "time": 1.0},
                             {"step": 2, "procedure": "FREQUENCY", "frequencies": [1.5, 2.5]}]}
@@ -20807,10 +20811,12 @@ def test_terminal_report_is_grouped_numbered_wrapped_and_versioned():
             head[-1] += " " + line.strip()
         else:
             head.append(line)
-    assert code == 0 and head[0] == f"abq2ccx {A.__version__}: wrote {os.path.join(d, 'a_ccx.inp')} from {deck}", err
+    assert code == 0 and head[0] == f"abq2ccx {A.__version__}: wrote {os.path.join(d, 'a_ccx.inp')} from {deck} " \
+        f"for ccx 2.24 (the default; --ccx-version 2.23 for ccx 2.23)", err
     assert re.fullmatch(r"  \d+ nodes, 1 elements \| \d+ warning\(s\), \d+ note\(s\), \d+ commented card\(s\)", head[1]), head
     assert head[2] == f"  Full report: {os.path.join(d, 'a_ccx.log')} (and at the top of the converted deck)"
-    assert log.startswith(f"abq2ccx {A.__version__}: {deck} -> {os.path.join(d, 'a_ccx.inp')} (") and "\n\n[" in log
+    assert log.startswith(f"abq2ccx {A.__version__}: {deck} -> {os.path.join(d, 'a_ccx.inp')} for ccx 2.24 (") \
+        and "\n\n[" in log
 
 
 def test_instance_map_lines_stay_short_of_the_width_at_every_width():
@@ -27651,7 +27657,7 @@ def test_imperfection_two_pass_run():
     runs = []
 
     def fake_run(out_path, override, quiet, digest=True, instances=(), model=None, expanded=None,
-                 timeout=None, holds=None, target=None):
+                 timeout=None, holds=None, target=None, needs=()):
         runs.append(os.path.basename(out_path))
         if out_path.endswith("_imperfection.inp"):
             text = open(out_path, encoding="utf-8").read()
@@ -29411,7 +29417,11 @@ def test_hyperelastic_d1_warning_follows_the_target():
 def test_ccx_target_version_option_header_and_json():
     import argparse
     import json
-    body, conv, rep = convert_str(HEX + STEEL)
+    # the default target is 2.24 (since 29 Nov 2026); --ccx-version 2.23 converts for 2.23
+    body, conv, rep = convert_str(HEX + STEEL, ccx_version=None)
+    assert conv.ccx_target == "2.24" == A.CCX_TARGET_DEFAULT and conv.ccx_at_least("2.24")
+    assert rep.header_comment_lines()[1].endswith(" for CalculiX 2.24")
+    body, conv, rep = convert_str(HEX + STEEL, ccx_version="2.23")
     assert conv.ccx_target == "2.23" and conv.ccx_at_least("2.23") and not conv.ccx_at_least("2.24")
     assert rep.header_comment_lines()[1].endswith(" for CalculiX 2.23")
     _, conv, rep = convert_str(HEX + STEEL, ccx_version="2.24")
@@ -29424,8 +29434,8 @@ def test_ccx_target_version_option_header_and_json():
     r = A.convert_text(HEX + STEEL, ccx_version="2.24", base_dir=tempfile.gettempdir())
     assert "for CalculiX 2.24" in r.text.splitlines()[1]
     assert A.ccx_target_for("2.24") == "2.24" and A.ccx_target_for("2.21") == "2.23" and \
-        A.ccx_target_for("2.30") == "2.24" and A.ccx_target_for(A.CCX_DEVELOPMENT) == "2.23" and \
-        A.ccx_target_for(None) == "2.23"
+        A.ccx_target_for("2.30") == "2.24" and A.ccx_target_for(A.CCX_DEVELOPMENT) == "2.24" and \
+        A.ccx_target_for(None) == "2.24"
     d = tempfile.mkdtemp()
     try:
         deck = os.path.join(d, "deck.inp")
@@ -29434,7 +29444,12 @@ def test_ccx_target_version_option_header_and_json():
         out = io.StringIO()
         import contextlib
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = A.main([deck, "--check", "--json", "--ccx-version", "2.24"])
+            code = A.main([deck, "--check", "--json", "--ccx-version", "2.23"])
+        doc = json.loads(out.getvalue())
+        assert code == 0 and doc["ccx_target"] == "2.23", doc
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = A.main([deck, "--check", "--json"])
         doc = json.loads(out.getvalue())
         assert code == 0 and doc["ccx_target"] == "2.24", doc
         code, err = _main_code([deck, "--check", "--ccx-version", "2.22"])
@@ -29442,15 +29457,15 @@ def test_ccx_target_version_option_header_and_json():
         # --run: the version of the ccx that will run, unless --ccx-version gives one
         saved = A.find_ccx, A.ccx_version
         A.find_ccx = lambda override=None: ("/fake/ccx", {})
-        A.ccx_version = lambda exe, env=None: "2.24"
+        A.ccx_version = lambda exe, env=None: "2.23"
         try:
             args = argparse.Namespace(run=True, check=False, ccx=None, ccx_version=None)
-            assert A._target_options(args).ccx_version == "2.24" and args.ccx_version is None
-            args.ccx_version = "2.23"
+            assert A._target_options(args).ccx_version == "2.23" and args.ccx_version is None
+            args.ccx_version = "2.24"
             assert A._target_options(args) is args
             A.ccx_version = lambda exe, env=None: A.CCX_DEVELOPMENT
             assert A._target_options(argparse.Namespace(run=True, check=False, ccx=None,
-                                                        ccx_version=None)).ccx_version == "2.23"
+                                                        ccx_version=None)).ccx_version == "2.24"
         finally:
             A.find_ccx, A.ccx_version = saved
     finally:
@@ -29468,7 +29483,7 @@ def test_courant_factors_follow_the_target():
                                  ("S4", quad, {"t": 0.5}, 0.9 / 0.125), ("B31", line2, rect, 0.9 / 0.125),
                                  ("B31R", line2, rect, 0.938 / 0.625), ("CPS4R", quad, {"t": 0.5}, 0.938 / 0.625),
                                  ("M3D4", quad, {"t": 0.5}, 1.0)):
-        got = A.courant_length(typ, pts, sec, "2.24") / A.courant_length(typ, pts, sec)
+        got = A.courant_length(typ, pts, sec, "2.24") / A.courant_length(typ, pts, sec, "2.23")
         assert abs(got / ratio - 1) < 1e-12, (typ, got, ratio)
     deck = HEX.replace("C3D8,", "C3D8R,") + STEEL + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n"
     dts = [convert_str(deck, ccx_version=v)[1]._explicit_stable_increment([], None) for v in ("2.23", "2.24")]
@@ -30734,7 +30749,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
         assert code == 1 and "abq2ccx: converted 1/3 deck(s); 2 failed\n" in err, err
 
         def fail(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
@@ -32232,7 +32247,7 @@ def test_report_counts_the_flags_ccx_224_would_not_have():
             fh.write(deck)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            A.main([src, "--check", "--json"])
+            A.main([src, "--check", "--json", "--ccx-version", "2.23"])
         doc = json.loads(out.getvalue())
         assert doc["reduced_physics_ccx_223"] == ["implicit dynamics from a stressed state on reduced-integration "
                                                   "elements (ccx 2.23 loses the equilibrium)"], doc
@@ -32352,6 +32367,96 @@ def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
     body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
     assert "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
     assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
+
+
+def test_default_target_names_the_cards_that_need_224():
+    # task 194: 2.24 is the default target, so a deck written for 2.24 and run on 2.23 is the
+    # common mistake: the report lists the cards that rely on 2.24 (each after a "needs ccx
+    # 2.24" line) once, --json too, and --run's warning about an older ccx names them
+    import contextlib
+    import json
+    deck = HEX + ("*Material, name=M\n*User Material, constants=2\n210000., 0.3\n*Depvar\n10\n*Solid "
+                  "Section, elset=EALL, material=M\n*Initial Conditions, type=SOLUTION\n"
+                  "EALL, 1., 2., , , , , ,\n8., 9., 10.\n*Step\n*Static\n*End Step\n")
+    body, conv, rep = convert_str(deck, ccx_version=None)
+    assert conv.ccx_target == "2.24" and "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this " \
+        "card (6 state variables of its first point)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
+    assert rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], rep.needs_224
+    said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
+    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24 (*INITIAL CONDITIONS, TYPE=SOLUTION), "
+                    "each after an 'abq2ccx: needs ccx 2.24' line that says how ccx 2.23 differs: on ccx "
+                    "2.23 they give other results, without an error. For ccx 2.23, convert with "
+                    "--ccx-version 2.23."], said
+    _, _, rep = convert_str(deck, ccx_version="2.23")
+    assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
+    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0
+    one = deck.replace("C3D8,", "C3D8R,")
+    body, _, rep = convert_str(one, ccx_version=None)
+    assert "needs ccx 2.24" in body and rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+    body, _, rep = convert_str(one.replace("EALL, 1., 2., , , , , ,\n8., 9., 10.",
+                                           "EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."), ccx_version=None)
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6.\n0., 0., 0., 0.\n" in body \
+        and "needs ccx 2.24" not in body and not rep.needs_224, body
+    _, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n", ccx_version=None)
+    assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
+    fixed = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic, explicit\n" \
+        ", 0.001\n*Boundary\n7, 2, 2\n7, 3, 3\n*End Step\n"
+    _, _, rep = convert_str(fixed, ccx_version=None)
+    assert rep.needs_224 == ["*BOUNDARY, FIXED"], rep.needs_224
+    # an explicit step's output FREQUENCY from 2.24's stable increment (C3D8R: 2.23's is 0.625 /
+    # 0.938 of it; probed on the bar below: 2.23 wrote 32 frames for the 20 asked, 21 with
+    # the 2.23 deck's FREQUENCY=6); a C3D8 bar's is the same on both: no mark
+    with open(os.path.join(EXAMPLES, "explicit_default_output_bar.inp"), encoding="utf-8") as fh:
+        bar = fh.read()
+    body, _, rep = convert_str(bar.replace("type=C3D8,", "type=C3D8R,"), ccx_version=None)
+    assert "** abq2ccx: needs ccx 2.24: FREQUENCY=4 from ccx 2.24's stable increment; ccx 2.23's is " \
+        "smaller here, so it writes this output more often than the deck asks (FREQUENCY=6 for " \
+        "2.23)\n*NODE FILE, FREQUENCY=4\n" in body and rep.needs_224 == ["*NODE FILE, FREQUENCY"], body
+    body, _, rep = convert_str(bar.replace("type=C3D8,", "type=C3D8R,"), ccx_version="2.23")
+    assert "*NODE FILE, FREQUENCY=6\n" in body and "needs ccx" not in body and not rep.needs_224
+    body, _, rep = convert_str(bar, ccx_version=None)
+    assert "needs ccx" not in body and not rep.needs_224
+    # --json, and the terminal's first line
+    d = tempfile.mkdtemp()
+    try:
+        src = os.path.join(d, "deck.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main([src, "--check", "--json"])
+        doc = json.loads(out.getvalue())
+        assert doc["ccx_target"] == "2.24" and doc["needs_ccx_224"] == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            A.main([src, "--check"])
+        said = " ".join(err.getvalue().split())                # (wrapped to the terminal)
+        assert said.startswith(f"abq2ccx {A.__version__}: checked {src} for ccx 2.24 (the default; "
+                               f"--ccx-version 2.23 for ccx 2.23) 8 nodes"), said[:300]
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            A.main([src, "--check", "--ccx-version", "2.23"])
+        said = " ".join(err.getvalue().split())
+        assert said.startswith(f"abq2ccx {A.__version__}: checked {src} for ccx 2.23 8 nodes"), said[:300]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # --run on an older ccx: the cards, and how to convert for it
+    for exe in ("ccx_needs_probe", "ccx_plain_probe", "ccx_dev_probe"):
+        A._ccx_warned.discard(exe)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24", ["*BOUNDARY, FIXED (2)"])
+        A._warn_ccx_version("ccx_plain_probe", "2.23", "2.24", [])
+        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24", ["*BOUNDARY, FIXED"])
+    lines = err.getvalue().splitlines()
+    assert lines[0] == ("abq2ccx: warning: ccx_needs_probe is ccx 2.23, but the deck was converted for "
+                        "ccx 2.24 (--ccx-version): ccx 2.23 gives other results with its card(s) that "
+                        "need ccx 2.24 (*BOUNDARY, FIXED (2); the 'abq2ccx: needs ccx 2.24' lines), "
+                        "without an error. Convert with --ccx-version 2.23, or run a ccx 2.24."), lines[0]
+    assert "no card in it needs ccx 2.24, but it leaves out the warnings and reduced-physics flags of " \
+        "ccx 2.23's own defects. Convert with --ccx-version 2.23" in lines[1], lines[1]
+    assert lines[2].endswith("(--ccx-version names it: 2.23, 2.24); if it is a ccx 2.23, convert with "
+                             "--ccx-version 2.23: ccx 2.23 gives other results with its card(s) that "
+                             "need ccx 2.24 (*BOUNDARY, FIXED; the 'abq2ccx: needs ccx 2.24' lines)."), lines[2]
 
 
 def test_dynamic_step_after_another_with_a_knot_bc_and_an_amplitude_warned():
