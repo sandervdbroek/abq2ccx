@@ -112,7 +112,8 @@ and an input skipped:
 | `reduced_physics` | what ccx's model drops or replaces of the deck's |
 | `reduced_physics_ccx_223` | those of them that ccx 2.24 would not have (ccx 2.23 defects; always an empty list for a 2.24 target) |
 | `ccx_target` | the ccx version the deck was written for |
-| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them to other results |
+| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them differently (the line and the report say how) |
+| `ccx_223_defects` | for a 2.24 target: the known ccx 2.23 defects the model would hit on 2.23, where the deck's cards are the 2.23 deck's (`--ccx-version 2.23` warns about and flags them) |
 | `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
