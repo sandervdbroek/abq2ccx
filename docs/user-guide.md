@@ -7,15 +7,18 @@
   `pipx install abq2ccx`, or the latest main with
   `pipx install git+https://github.com/sandervdbroek/abq2ccx` (`pip install .` in a clone).
 * CalculiX (`ccx`) 2.23 or 2.24 only to run the result: `conda install -c conda-forge calculix`
-  installs it on Linux, macOS and Windows. `--run` and `validate_with_ccx.py` take `$CCX`
-  (`--run` also `--ccx PATH`), else look on `PATH`, then in the install folders of programs
-  that ship ccx (PrePoMax and bConverged on Windows) and Homebrew/MacPorts. A conda
-  environment's ccx on Windows needs no `conda activate`: it runs with the folders activation
-  would put on `PATH` (`ccx` first, then upstream's `ccx_2.24`, `ccx_2.23`, ...). `--run` prints
-  the ccx and version it runs, converts for that version, and warns if it is not 2.23 or 2.24,
-  the versions the converter targets. Without `--run` it converts for 2.23 unless
-  `--ccx-version 2.24` says otherwise; a few cards differ between them
-  ([compatibility](compatibility.md#version-notes)).
+  installs 2.24 on Linux, macOS and Windows (`calculix=2.23` for 2.23). `--run` and
+  `validate_with_ccx.py` (in a clone of the repository) take `$CCX` (`--run` also
+  `--ccx PATH`), else look on `PATH` (`ccx`, then upstream's `ccx_2.24`, `ccx_2.23`, ..., then
+  `CalculiX`), then in the install folders of programs that ship ccx (PrePoMax and bConverged
+  on Windows) and Homebrew/MacPorts. A conda environment's ccx on Windows needs no
+  `conda activate`: it runs with the folders activation would put on `PATH`.
+* The target version: `--run` prints the ccx and version it runs, converts for that version, and
+  warns if it is not 2.23 or 2.24, the versions the converter targets. Without `--run` it
+  converts for 2.24 unless `--ccx-version 2.23` says otherwise: a few cards differ between them,
+  and a deck written for 2.24 marks each with `** abq2ccx: needs ccx 2.24` (ccx 2.23 gives
+  other results with them, without an error; [compatibility](compatibility.md#version-notes)).
+  The deck's header and the report's first line say which version a deck was written for.
 
 ## Command line
 
@@ -26,8 +29,14 @@ abq2ccx INPUT.inp OUTPUT.inp [options]                    # into OUTPUT.inp
 ```
 
 With two `.inp` files, the second is the output when it does not exist yet or abq2ccx wrote
-it (so a rerun overwrites it); two existing Abaqus decks convert as a batch, so this form never
-overwrites a deck abq2ccx did not write.
+it (so a rerun overwrites it); two existing Abaqus decks convert as a batch.
+
+No output overwrites an input (also under `-o`), nor any existing file that abq2ccx did not
+write, an empty one aside (name another output or remove the file); another program's
+`<output>.log` is kept, with a message (the report is at the top of the converted deck too).
+`-o -` is a usage error: ccx reads its deck from a file. Two inputs whose outputs
+would have one name (`a/m.inp b/m.inp --outdir out`) are a usage error, and an input that
+abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 
 | Option | Effect |
 | --- | --- |
@@ -36,10 +45,10 @@ overwrites a deck abq2ccx did not write.
 | `--solid-dof` | expand `ENCASTRE`/`PINNED`/`*SYMM` to DOFs 1–3 only (solid-only models) |
 | `--approximate` | allow the physics approximations [below](#--approximate), each flagged `[APPROX]` |
 | `--abaqus-umat` | write `*USER MATERIAL` materials for ccx's Abaqus-UMAT interface, to run a ccx built with the deck's UMAT ([below](#--abaqus-umat)) |
-| `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.23; with `--run`, the version of the ccx that runs) |
+| `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.24; with `--run`, the version of the ccx that runs) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
 | `--check` | parse, convert and report; write nothing |
-| `--strict` | exit 3 if the conversion produced warnings or commented-out cards |
+| `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
 | `--json` | print one JSON object per deck per line on stdout ([batch triage](#batch-triage)) |
 | `--summary FILE.csv` | write one CSV row per deck ([batch triage](#batch-triage)) |
 | `--debug` | on an internal error (exit 4), print the Python traceback |
@@ -49,14 +58,23 @@ overwrites a deck abq2ccx did not write.
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
 | `--version`, `-h` | version; help |
 
-**Exit codes:** `0` converted · `1` cannot read, convert or write a deck (one with an
-element on an undefined node is not converted: Abaqus stops on it too), or `--run` failed ·
-`2` usage error · `3` `--strict` findings · `4` internal conversion error, a bug: the message
-names the card (`file:line`) or the pass where it failed, and the traceback goes
-into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but
-check it for private paths before posting); please report it at
-[the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one
-that fails the same way. `--run` fails when ccx
+**Exit codes** (of a batch, the most serious of its decks': `4`, else `1`, else `5`, else `3`):
+
+| Code | Meaning |
+| --- | --- |
+| `0` | converted |
+| `1` | nothing converted: a file that cannot be read (a folder, a binary file) or written, a pattern no file matches, a deck with an element on an undefined node (Abaqus stops on it too), a model without a node, or a single input that abq2ccx wrote |
+| `2` | usage error |
+| `3` | `--strict` findings: any warning or commented-out card |
+| `4` | internal conversion error, a bug: the message names the card (`file:line`) or the pass where it failed, and the traceback goes into the `.log` (with `--debug` also to stderr; the `.log` writes your home folder `~`, but check it for private paths before posting); please report it at [the issues](https://github.com/sandervdbroek/abq2ccx/issues) with the deck or a cut-down one that fails the same way |
+| `5` | `--run`: ccx could not be run, or did not solve the deck with finite results |
+
+A keyword that is none of Abaqus' or ccx's (a misspelled `*BOUNDRY`, which Abaqus stops on)
+is warned with the keywords spelled like it, commented out, flagged as reduced physics and
+listed in `--json`'s `unknown_keywords`; like any other finding it exits 0, or 3 with
+`--strict`.
+
+`--run` fails when ccx
 stops with an `*ERROR`, crashes, writes NaN/Inf results or runs a step that sets up no
 equations — ccx 2.23 ends a diverged solution, and such a step, with "Job finished" all the
 same, so `--run` reads the results and names the first NaN/Inf value, or the step.
@@ -70,18 +88,38 @@ line and wrapped to the terminal's width (an `Output variable ...` entry repeate
 variables of one card is shown once, listing them), and the instance map of an assembly. Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
 to stderr as it comes and to `<output>.ccx.log` (its first 100 MB, then its last lines), and
 ends with ccx's own `*ERROR` and `*WARNING` lines.
+A `<output>.ccx.log` that is no ccx log is kept too, and ccx then runs without one; ccx's own
+result files (`.dat`, `.frd`, `.sta`, `.cvg`, ...) are ccx's and every run overwrites them.
 An `*IMPERFECTION, FILE=job` reads modes from another job's results: give that job's deck,
 `job.inp`, next to the deck, and `--run` runs it first (as `<output>_imperfection.inp`) and
 moves the nodes by its modes.
 
 ### Batch triage
 
-`--json` prints one object per deck per line (JSON Lines): `input`, `output`, `nodes`,
-`elements`, `counts`, `entries` (the report: `level`, `message` and `location`, the card's
-`file:line` or null), `status`, `reduced_physics`, `instances`, with
-`--run` also `run` and `results`, and `error` for a deck that failed. `status` is `failed`
-(nothing converted), `reduced` (ccx solves another model; `reduced_physics` says what),
-`commented` (cards commented out, the physics kept) or `converted`. `--summary FILE.csv` writes a
+`--json` prints one object per deck per line (JSON Lines), also for a pattern no file matches
+and an input skipped:
+
+| Key | Value |
+| --- | --- |
+| `tool`, `version` | `abq2ccx` and its version |
+| `input`, `output` | the deck read and the deck written (null: none) |
+| `check_only` | `--check` |
+| `nodes`, `elements` | counts of the converted model (null when nothing was converted) |
+| `counts` | `warnings`, `notes`, `commented_cards` |
+| `entries` | the report: `level`, `message` and `location`, the card's `file:line` or null |
+| `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
+| `ok` | no finding, no failure |
+| `reduced_physics` | what ccx's model drops or replaces of the deck's |
+| `reduced_physics_ccx_223` | those of them that ccx 2.24 would not have (ccx 2.23 defects; always an empty list for a 2.24 target) |
+| `ccx_target` | the ccx version the deck was written for |
+| `needs_ccx_224` | the cards that rely on ccx 2.24, each after a `** abq2ccx: needs ccx 2.24` line (`*NODE FILE, FREQUENCY`, `*INITIAL CONDITIONS, TYPE=SOLUTION (3)`, ...): ccx 2.23 runs them to other results |
+| `unknown_keywords` | keywords that are none of Abaqus' or ccx's |
+| `instances` | an assembly's instance map |
+| `exit_code` | the deck's exit code |
+| `error` | why a deck failed (`log`: the traceback's file after a bug) |
+| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
+
+`--summary FILE.csv` writes a
 row per deck: deck, status, nodes, elements, warnings, commented cards, reduced
 physics, ccx's status and the last step's digest line (`--run`), and the error. The rows go to
 `FILE.csv.part` as the batch runs, which replaces `FILE.csv` when it ends (a pipe or device,
@@ -138,7 +176,7 @@ a different model without saying so. With it, these reframings are made, each wi
   on a deep one);
 * surface-to-surface contact pairs where one has a `TABULAR` or `EXPONENTIAL`
   pressure-overclosure law → `TYPE=NODE TO SURFACE`, which reads Abaqus' curve (ccx's
-  face-to-face contact carries no force with a table);
+  face-to-face contact carries no force with a table, conda-forge's 2.24 build aside);
 * `CPE4` / `CAX4` of a plastic, creeping or nearly incompressible material (they lock), and
   such flagged `CPE4R` / `CAX4R` → `CPE8R` / `CAX8R` with midside nodes, their linear
   neighbours too; such `C3D8` → `C3D8I`;
@@ -150,7 +188,8 @@ a different model without saying so. With it, these reframings are made, each wi
   mode pinches the displacements, buckles spuriously and drifts in iterated steps → `S8` (2–7 %
   stiffer on a strip of 4 elements);
 * `S4`, `S4R5`, `S4T` and `S4RT` shells collapsed to a triangle → `S3`, `S3R`, `S3T`, `S3RT`
-  (a collapsed `S4R` is `S3R` without the option: exact);
+  (a collapsed `S4R` is `S3R` without the option: exact); collapsed `M3D4` / `M3D4R`
+  membranes → `M3D3`;
 * a `*DAMPING` value the materials share but Abaqus does not apply to point masses, springs or
   contact → the materials' value, which ccx's one model-wide pair applies to them too;
 * explicit mass scaling to a target increment (`TYPE=BELOW MIN`) → ccx's selective mass
@@ -186,7 +225,8 @@ subroutine" instead of running another material. With it, every mechanical user 
 becomes `ABAQUS<name>` for ccx's Abaqus-UMAT interface (small strain), or `ABAQUSNL<name>` in
 a deck with NLGEOM steps (logarithmic strain); a note names each UMAT argument ccx supplies
 differently ([compatibility](compatibility.md#materials)). A stock ccx runs its linear-elastic
-example there; to run the deck's UMAT, build ccx 2.23 with it. With conda-forge's compilers and
+example there; to run the deck's UMAT, build ccx 2.23 with it, and convert for that version
+(`--run` does; else `--ccx-version 2.23`). With conda-forge's compilers and
 libraries (tested on macOS arm64; any gfortran and C compiler with SPOOLES 2.2, ARPACK and
 LAPACK will do):
 
@@ -201,6 +241,7 @@ Unpack the ccx 2.23 sources (`ccx_2.23.src.tar.bz2`, <https://www.dhondt.de>) an
 1. Set U0 in `umat_abaqusnl.f`, which ccx 2.23 never does
    ([#225](https://github.com/Dhondtguido/CalculiX/issues/225)): under `ABAQUSNL` a UMAT that
    adds to the stress it gets (plasticity, damage, any incremental law) goes wrong without it.
+   ccx 2.24 sets U0 itself: this step is for 2.23 only.
 
    ```bash
    python3 - <<'EOF'
@@ -237,9 +278,10 @@ Unpack the ccx 2.23 sources (`ccx_2.23.src.tar.bz2`, <https://www.dhondt.de>) an
    macOS), which large local arrays overrun, corrupting ccx's memory:
    `-fmax-stack-var-size=4096` puts them in static memory, so run with `OMP_NUM_THREADS=1`.
 
-The repository's `tools/build_ccx_umat.py` does the three steps in one command, in the
-environment above (ccx's objects once per source tree, cached), with the Abaqus utility routines a UMAT may call (`XIT`,
-`GETOUTDIR`, `GETJOBNAME`, `SINV`, `SPRINC`, `SPRIND`, `ROTSIG`, the SMA arrays, …):
+In a clone of the repository, `tools/build_ccx_umat.py` does the three steps in one
+command, in the environment above (ccx's objects once per source tree, cached), with the
+Abaqus utility routines a UMAT may call (`XIT`, `GETOUTDIR`, `GETJOBNAME`, `SINV`,
+`SPRINC`, `SPRIND`, `ROTSIG`, the SMA arrays, …):
 
 ```bash
 python3 tools/build_ccx_umat.py --src CalculiX/ccx_2.23/src -o ccx_umat umat_deck.for
@@ -285,8 +327,8 @@ must be ported to a UMAT, and the option leaves it alone.
    ([output reference](output-reference.md#results-digest---run)). In an assembly a ccx
    label is the Abaqus label plus its instance's offset, as the report's instance map
    lists, and the digest names nodes and sets `Instance.label`. If ccx stops, see
-   [troubleshooting](troubleshooting.md). `python validate_with_ccx.py` checks your ccx
-   end to end on the bundled examples.
+   [troubleshooting](troubleshooting.md). In a clone of the repository,
+   `python validate_with_ccx.py` checks your ccx end to end on the bundled examples.
 
 ## Reading the conversion report
 
@@ -304,6 +346,8 @@ that card. Messages are de-duplicated. A clean conversion says *"No conversion i
 | Message | Meaning and action |
 | --- | --- |
 | `Reduced physics — ccx solves a different model than this Abaqus deck: …` | the last warning, naming what the conversion dropped or replaced (a material behaviour, an element formulation, a constraint, a load, …); ccx runs, but its results are not the deck's own solution — remodel what the warnings above name |
+| `k of these n reduced-physics item(s) are ccx 2.23 defects that ccx 2.24 does not have: …` | in a 2.23 conversion: converted for 2.24 and run on it, the deck keeps only the others (`--json`: `reduced_physics_ccx_223` lists those k) |
+| `Written for ccx 2.24: n card(s) rely on ccx 2.24 …` | ccx 2.23 would run these cards to other results, without an error; for 2.23, convert with `--ccx-version 2.23` |
 | `Element X -> Y: the same solution — …` | an exact node-count-preserving swap (a note); nothing to do |
 | `Element X -> Y: ccx has no X, and Y is a different element formulation …` | a stand-in with other physics (reduced physics); check that Y suits your problem |
 | `… has NO CalculiX equivalent … emitted unchanged` | a cohesive or gasket element, or a `ROTARYI` that is not on a rigid body; the deck won't run until it is remodelled |
@@ -324,8 +368,9 @@ that card. Messages are de-duplicated. A clean conversion says *"No conversion i
 ### Names the converter adds
 
 Sets, surfaces, amplitudes and elements the converter creates start with `ABQ2CCX_`; copies of
-the deck's materials and sections keep its name with a suffix (`_PLANE_STRESS`, `_FIELD<k>`,
-`_MASS_SCALED`):
+the deck's materials, orientations and sections keep its name with a suffix (`_PLANE_STRESS`,
+`_FIELD<k>`, `_MASS_SCALED`, `_SOLID`), and a Johnson-Cook material renamed because ccx reads
+only 9 characters of its name becomes `M<k>_<name>`:
 
 | Name | What it is |
 | --- | --- |
@@ -339,7 +384,7 @@ the deck's materials and sections keep its name with a suffix (`_PLANE_STRESS`, 
 | `ABQ2CCX_BC*` | node subsets of a BC card that the converter partly moved or removed |
 | `ABQ2CCX_TR*`, `ABQ2CCX_OR*`, `ABQ2CCX_PLY*`, `ABQ2CCX_AXES*` | synthesized `*TRANSFORM` node sets and `*ORIENTATION`s (spherical transforms, rotation-node axes, composite ply angles and directions, shell, membrane and continuum-shell material directions) |
 | `<elset>_P<k>`, `<elset>_AX<k>` | the element groups of a composite / plain shell or membrane section whose material directions are written group by group |
-| `<elset>_PLY<k>`, `…_ORI`, `…_AXES`; `<set>_S<k>_PLIES` | the ply solids of a composite continuum-shell section from ply `k` on (one material and layer angle), their orientation and per-element axes (a plain section's: `<elset>_ORI`, `<elset>_AXES`); the ply faces a surface or face load names |
+| `<elset>_PLY<k>`, `…_ORI`, `…_AXES`; `<set>_S<k>_PLIES` | the ply solids of a composite continuum-shell section from ply `k` on (one material and layer angle), their orientation and per-element axes (a plain section's: `<elset>_ORI`, `<elset>_AXES`); the ply faces a surface or face load names by that set (a line naming an element by number names its ply solids by theirs) |
 | `ABQ2CCX_VEL*`, `ABQ2CCX_ACC*` | amplitudes that integrate velocity and acceleration BCs |
 | `ABQ2CCX_TP*`, `ABQ2CCX_OUTPUT*` | generated `*TIME POINTS` and output node sets |
 | `ABQ2CCX_<material>` | a `*USER MATERIAL` whose name would make ccx run one of its own routines, renamed so ccx stops instead |
@@ -364,20 +409,25 @@ Edit the Abaqus deck and convert again rather than editing these by hand.
 ```python
 import abq2ccx
 
-result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False)
-# or: abq2ccx.convert_text(deck_string, base_dir=".")  — *INCLUDE paths relative to base_dir
+result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False,
+                              ccx_version=None, max_ply_elements=1000000)
+# or: abq2ccx.convert_text(deck_string, base_dir=".")  — the same options; *INCLUDE paths
+#     relative to base_dir, the report names the text "<text>" (name=...); no file is written
 
 result.text           # the converted deck, report header included
 result.body           # the deck lines without the header
 result.report         # .summary(), .entries: [(level, message)], .where: {entry index:
-                      # "file:line"}, .n_warnings, .n_notes, .instances: an assembly's instance map
+                      # "file:line"}, .n_warnings, .n_notes, .reduced (= result.reduced_physics),
+                      # .unknown_keywords, .instances: an assembly's instance map
+result.reduced_physics    # what ccx's model drops or replaces of the deck's (empty: nothing)
 result.geometry       # the flattened, expanded model: .nodes, .elements, .nsets, .elsets
 result.ok             # False if nothing could be converted
 ```
 
-The lower-level pieces are `read_blocks(path, report)` (parse, follow `*INCLUDE`) and
-`Converter(report, Options(solid_dof, approximate, abaqus_umat)).convert(blocks)`; the
-[architecture guide](architecture.md) describes them. `classify_ccx_run(returncode, stdout,
+The lower-level pieces are `read_blocks(path, report)` (parse, follow `*INCLUDE`;
+`text=` and `base_dir=` read a string) and
+`Converter(report, Options(solid_dof, approximate, abaqus_umat, ccx_version, max_ply_elements)).convert(blocks)`
+(one deck per `Converter`); the [architecture guide](architecture.md) describes them. `classify_ccx_run(returncode, stdout,
 stderr, job)` is the solve judge that `--run`, `validate_with_ccx.py` and the corpus tests
 share; `ccx_results_digest(job)` is the digest `--run` prints, and `frd_index`, `frd_rows`
 and `dat_blocks` read ccx's result files.

@@ -20,9 +20,11 @@ closed loop of ties doesn't stop ccx — it holds the loop at zero — so the co
 closing equation.
 
 **`*ERROR in gen3dmpc: nodes belonging to shell elements must not be subject to a RIGID
-MPC`.** ccx 2.23 rejects rigid constraints on shell, membrane, beam and truss nodes. The
-converter attaches *knot beams* to such nodes; you see this error only in a deck written by
-hand, or in explicit dynamics, where ccx cannot run rigid constraints on these nodes at all.
+MPC`.** ccx 2.23 rejects rigid constraints on shell, membrane, beam and truss nodes (2.24
+only warns, and does not couple them reliably). The converter attaches *knot beams* to such
+nodes; you meet this only in a deck written by hand, in explicit dynamics, where ccx cannot run
+rigid constraints on these nodes at all, or in a coupling of some translations on a shell or
+beam reference node, which knots cannot repair (warned).
 
 **`*ERROR reading *ELSET`, or "set used before it was created".** ccx is order-dependent,
 Abaqus is not. The converter writes geometry, sets, sections and steps in that order, so this
@@ -50,6 +52,17 @@ here rather than run one of its own routines.
 eigenvalue step covers only Coriolis forces and flutter, without damping; Abaqus' damped one
 (dashpots, damping) has no ccx counterpart, so the converter writes `*NO ANALYSIS` there. Use
 `*MODAL DYNAMIC` or `*STEADY STATE DYNAMICS` with the damping instead.
+
+**A crash (bus error, segmentation fault) as a later `*DYNAMIC` step starts.** A ccx defect
+(2.23 and 2.24): in a deck with an amplitude, such a step with a BC on a knot, a beam node or a
+shell rotation reads memory ccx never set; the converter warns of these decks. A run that
+finishes is right. The crash is random, so rerun; conda-forge's 2.24 on Linux and Windows
+crashed on every probed run, so there use another build, or ccx 2.23 (`--ccx-version 2.23`).
+
+**Wrong modes, or `*ERROR in dyna reading the eigenvectors`, from another ccx version's
+files.** The `.eig` file that modal and steady-state steps read differs between 2.23 and 2.24
+(2.23 reading a 2.24 file gives wrong modes without a message), and 2.24 cannot read a 2.23
+restart file: run the frequency step and the steps that use it, and any restart, with one ccx.
 
 **Composite shells.** ccx runs `*SHELL SECTION, COMPOSITE` only on `S6` and `S8R`: the
 converter upgrades composite linear shells to them and writes composite continuum shells
@@ -83,7 +96,12 @@ converter comments `*TEMPERATURE` out there.
   thin-shell elements run as ccx's plain ones; `CPS4I`/`CPE4I` outside small-strain linear
   elasticity), a section control, an interaction (general contact), a load or the geometry
   (an imperfection). ccx runs, but not the deck's own problem; the warnings above say what is
-  missing and how to remodel it. The list is `Converter.reduced_physics` in the API.
+  missing and how to remodel it. The list is `result.reduced_physics` in the API.
+* **Results differ between ccx 2.23 and 2.24.** Check that the deck was converted for the ccx
+  that runs it: its header says `for CalculiX 2.24` (or 2.23). A 2.24 deck run on 2.23 gives
+  other results with the cards it marks `** abq2ccx: needs ccx 2.24`, without an error, and
+  lacks the warnings about 2.23's own defects: convert with `--ccx-version`, or use `--run`
+  ([version notes](compatibility.md#version-notes)).
 * **A step solves to zero.** The report says "Step N is loaded in the Abaqus deck …, but no
   load survives the conversion": its loads were all commented out — a user-subroutine load,
   an NLGEOM follower traction (`--approximate` applies it as fixed forces), a load on an
@@ -100,9 +118,10 @@ converter comments `*TEMPERATURE` out there.
   effect, and its kinematic table does not follow the curve.
 * **A heated part shrinks, or a model with temperatures is far too soft.** ccx 2.23 uses a
   wrong stiffness in linear steps when the `*ELASTIC` is less anisotropic than the
-  `*EXPANSION`; the converter rewrites the `*ELASTIC` with the same stiffness (a NOTE per
-  material). Keep that form if you edit the deck. The converted ANISO expansion has half the
-  shear coefficients on purpose: Abaqus' are engineering strains, ccx's tensor components.
+  `*EXPANSION` (2.24 reads it right); the converter rewrites the `*ELASTIC` with the same
+  stiffness (a NOTE per material). Keep that form if you edit the deck. The converted ANISO
+  expansion has half the shear coefficients on purpose: Abaqus' are engineering strains,
+  ccx's tensor components.
 * **Under NLGEOM, turned orthotropic thermal strains lose their shear, or an anisotropic
   expansion stops with "too many cutbacks".** A ccx 2.23 bug; the converter warns, naming
   the materials. Check one element's thermal strain by hand, or keep the thermal load out of
@@ -110,7 +129,7 @@ converter comments `*TEMPERATURE` out there.
 * **A `--abaqus-umat` material is linear elastic, or a thermal user material conducts no
   heat.** That is a stock ccx: its Abaqus-UMAT interface holds a linear-elastic example and
   its `umatht` is empty. Run the ccx built with the deck's routines. Under `ABAQUSNL` (NLGEOM)
-  ccx 2.23 hands the UMAT an undefined stress at the start of each increment; the
+  ccx 2.23 (not 2.24) hands the UMAT an undefined stress at the start of each increment; the
   [user guide](user-guide.md#--abaqus-umat) has the fix.
 * **Field-variable dependence is gone.** ccx ignores `DEPENDENCIES=`; the converter keeps
   the Abaqus no-field state (field = 0): exact (a note) when the deck sets no field variable
