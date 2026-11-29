@@ -21491,14 +21491,15 @@ def check_tie_leftovers(ccx, env, tmp, shared):
                   f"{twin} in both "
                   f"steps ({err:.1e} apart; |u| {moved:.6g}; before: {before})")
         failures += 0 if ok else 1
-    # a TIED contact pair, written as a *TIE: its slave surface (a 100 x 100 plate's top) trimmed
-    # to the faces near the 20 x 20 block, as tie_slave_trimmed's; the same answer as the pair
-    # whose ADJUST reaches every face (nothing trimmed)
+    # a TIED contact pair of a 100 x 100 plate's top on a 20 x 20 block, as tie_slave_trimmed's:
+    # the plate nodes under the block tied; the same answer as the pair whose ADJUST (5.) reaches
+    # every one of them and no other plate node (those lie 10 away); an ADJUST of 1000 would tie
+    # the whole plate, as Abaqus ties by distance to the closest master point alone
     text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
     pair = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
                         "*Surface Interaction, name=GLUE\n*Contact Pair, interaction=GLUE, tied\n")
     runs = [run("tl_pair_trimmed", pair),
-            run("tl_pair_whole", pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=1000."))]
+            run("tl_pair_whole", pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=5."))]
     ok = pair != text and all(runs) and runs[0][0] and len(runs[0][0][-1]) == 25
     if ok:
         got, want = runs[0][0][-1], runs[1][0][-1]
@@ -21508,7 +21509,7 @@ def check_tie_leftovers(ccx, env, tmp, shared):
                 for r in runs]
         ok = err <= 1e-12 * moved and moved > 1e-4 and tied[0] and tied[0] == tied[1]
         print(f"{'PASS' if ok else 'FAIL'}  tie_leftovers_pair_trimmed (a TIED *CONTACT PAIR of a plate's "
-              f"whole top on a small block): the block nodes as the pair whose ADJUST reaches every face "
+              f"whole top on a small block): the block nodes as the pair whose ADJUST reaches every node under it "
               f"({err:.1e} apart; |u| {moved:.4g}); slave nodes tied {tied[0]} / {tied[1]}")
     failures += 0 if ok else 1
     return failures
