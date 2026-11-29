@@ -277,6 +277,16 @@ entries. The GitHub release notes use the same section.
 * **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
   gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
 
+* **Review follow-ups.** Inputs on which ccx stopped now run: a dashpot card whose elements were
+  all left out, a composite solid section on an untwisted cylindrical orientation or with layers
+  naming another orientation, and the contact laws HERTZ, JKR and SCALE FACTOR (written as hard
+  contact; HERTZ and JKR marked as reduced physics). Two inputs that gave wrong answers without
+  a word now give the deck's own: a plastic table over temperature in a model without
+  temperatures (ccx yielded at the table's first row), and a Mohr-Coulomb material that was not
+  the deck's last (ccx gave the Mohr-Coulomb data to another material). Membranes in an explicit
+  step and a modal base motion on beams or shells, which ccx gets wrong, are now marked as
+  reduced physics, and a mode count that is not a whole number is warned.
+
 ### Details
 
 * **CalculiX 2.24: target version** (task 177) — `Options.ccx_version` / `--ccx-version
@@ -1105,6 +1115,35 @@ entries. The GitHub release notes use the same section.
     deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
+
+* **Review follow-ups** (task 197; the list with each item's state is in the hand-over)
+  - `handle_dashpot`: a `*DASHPOT` card whose DASHPOT1 / DASHPOT2 elements were all left out is
+    commented out (ccx stopped on the empty set).
+  - Composite solid sections on the per-element orientation route: a cylindrical system without
+    a turn (`3, 0.` or no rotation line) and a layup whose layers name another orientation take
+    it (ccx exited 201 on both).
+  - `_check_mode_count`: a `*FREQUENCY` / `*BUCKLE` count that is not a positive whole number is
+    warned (Abaqus rejects it, ccx stops).
+  - `_warn_explicit_membranes`, `_warn_structural_base_motion`: membranes in an explicit dynamic
+    step (a strip in free fall drops 0.36 of g t^2 / 2 on 2.23 and 2.24) and a modal
+    `*BASE MOTION` on beam or shell nodes (no response on either) are flagged.
+  - `_overclosure_as_hard`: `PRESSURE-OVERCLOSURE=HERTZ / JKR` (flagged) and `SCALE FACTOR` (a
+    note) are written as HARD; ccx stopped for want of a law.
+  - `handle_normal`: `*NORMAL, TYPE=CONTACT SURFACE` is commented out with what it is (it was
+    reported as lines naming an element or node set).
+  - `_table_temperatures` / `temperature_dependent` cover `*PLASTIC` (not Johnson-Cook or user
+    hardening): without temperatures every node gets 0, so ccx reads the table at 0 as Abaqus
+    (yield 10 at -100 and 30 at 100: 10 before, 20 now, on 2.23 and 2.24).
+  - `_mohr_coulomb_last`: ccx gives `*MOHR COULOMB` to the last material it counts, so the
+    Mohr-Coulomb material is written after the others (-100 before, -17.32 now on 2.23); with a
+    `*SURFACE INTERACTION` (a material for ccx, counted after them) or two Mohr-Coulomb
+    materials it cannot be, warned and flagged.
+  - No false weights flag on the sources of a `*SURFACE, COMBINE` that only a distributing
+    coupling reads (the combined lines carry the weights).
+  - docs/compatibility.md: the unverified "rotation line from about 2.15" claim is removed.
+  - Corpus: 2 decks change, neither gated: idaholab_fundation_norsand (its Mohr-Coulomb
+    material written last), idaholab_hopper_hypoplastic (the new Mohr-Coulomb flag beside its
+    contact interactions).
 
 ## 1.7.0 (November 2026)
 
