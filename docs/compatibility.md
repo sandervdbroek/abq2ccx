@@ -289,8 +289,8 @@ the row or the [version notes](#version-notes) say otherwise.
   cantilever's tip 0.25 alone, 0.51 with an unconnected held `C3D8` in the deck, which sizes them
   right; upstream's 2.24 and conda-forge's alike). Warned for 2.23 (`--ccx-version 2.23`), where ccx stops: Johnson-Cook under shell, beam and membrane sections;
   `*NORMAL` on beam nodes.
-* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
-  line from about 2.15, `C3D8R` hourglass control from 2.3.
+* Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, `C3D8R` hourglass control from
+  2.3.
 
 ## What does not convert or solve
 
