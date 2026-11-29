@@ -78,20 +78,37 @@ def corpus_solve_gate(test):
                                      "decks")(test)
 
 
-def _opt(abaqus_umat=False):
-    return type("O", (), {"solid_dof": False, "abaqus_umat": abaqus_umat})()
+def _opt(abaqus_umat=False, ccx_version=None):
+    return type("O", (), {"solid_dof": False, "abaqus_umat": abaqus_umat,
+                          "ccx_version": ccx_version or gate_target()})()
+
+
+_GATE_TARGET = {}
+
+
+def gate_target():
+    """The ccx version the corpus decks are converted for: that of the ccx the gate runs
+    (abq2ccx.ccx_target_for, as --run and validate_with_ccx.py convert), 2.23 where no ccx is
+    found: the manifest's flags (reduced_physics, source_unloaded) describe the conversion for
+    the gate's ccx, 2.23 (asked once)."""
+    if "v" not in _GATE_TARGET:
+        ccx, env = V.find_ccx()
+        _GATE_TARGET["v"] = (A.ccx_target_for(A.ccx_version(ccx, {**os.environ, **env})) if ccx
+                             else A.CCX_VERSIONS[0])
+    return _GATE_TARGET["v"]
 
 
 def present():
     return [e for e in CORPUS if os.path.exists(os.path.join(FILES, e["name"] + ".inp"))]
 
 
-def convert(name, abaqus_umat=False, path=None):
+def convert(name, abaqus_umat=False, path=None, ccx_version=None):
     """The converted deck text, its report and the converter (for its load audit); ``path``:
-    another deck than the corpus deck ``name``."""
+    another deck than the corpus deck ``name``; ``ccx_version``: the target (None:
+    gate_target())."""
     rep = A.Report()
     blocks = A.read_blocks(path or os.path.join(FILES, name + ".inp"), rep)
-    conv = A.Converter(rep, _opt(abaqus_umat))
+    conv = A.Converter(rep, _opt(abaqus_umat, ccx_version))
     body = conv.convert(blocks)                           # convert first: the header
     text = "\n".join(rep.header_comment_lines() + body) + "\n"   # lists its warnings
     return text, rep, conv
@@ -157,7 +174,7 @@ def announce_ccx(ccx, env):
     abq2ccx targets (pytest lists the warning in its summary, a passing run's too), and return
     that line for a failure's message."""
     header = V.ccx_header(ccx, env)
-    print("\n".join(header))
+    print("\n".join(header + [f"converting for ccx {gate_target()}"]))
     for line in header[1:]:
         warnings.warn(line)
     return header[0]
@@ -1003,7 +1020,7 @@ def test_corpus_census_resumes_and_compares():
     binaries = [C.Binary("old", "x", {}, "2.23", "1"), C.Binary("new", "y", {}, "2.24", "2")]
     out = io.StringIO()
     with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out), \
-            replaced((C.T, "present", lambda: decks), (C.T, "convert", lambda n: ("*STEP\n", None, None)),
+            replaced((C.T, "present", lambda: decks), (C.T, "convert", lambda n, ccx_version=None: ("*STEP\n", None, None)),
                      (C, "run_binary", fake_run), (C, "binaries_of", lambda specs, parser: binaries)):
         argv = ["--out", d, "--jobs", "2"]
         assert C.main(argv) == 0 and sorted(runs) == [(n, b) for n in "abc" for b in ("new", "old")], runs
@@ -1183,6 +1200,7 @@ def main():
         return 0
     ccx, env = V.find_ccx()
     which = V.ccx_header(ccx, env) if ccx else ["ccx not found (solve checks skipped)"]
+    which.append(f"converting for ccx {gate_target()}")
     print("\n".join([f"corpus: {len(decks)} deck(s)"] + which) + "\n")
     hdr = f"{'deck':27s} {'conv':>5s} {'W':>3s} {'dangle':>6s} {'ccx':>13s}  result"
     print(hdr)

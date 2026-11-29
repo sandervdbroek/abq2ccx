@@ -1247,7 +1247,8 @@ def testing_page(text):
         extra += [f"measures `{'`, `'.join(c.bugs)}`"] if c.bugs else []
         doc = c.doc.replace("*", "\\*").replace("_", "\\_").replace("<", "&lt;")
         return f"- `{c.name}`: {doc}" + (f" ({'; '.join(extra)})" if extra else "")
-    return head + CHECKS_BEGIN + "".join(line(c) + "\n" for c in V.CHECKS) + CHECKS_END + tail
+    return (head + CHECKS_BEGIN + f"\n{len(V.CHECKS)} checks:\n\n"
+            + "".join(line(c) + "\n" for c in V.CHECKS) + "\n" + CHECKS_END + tail)
 
 
 def pages():
