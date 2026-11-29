@@ -36556,16 +36556,21 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     # (the review): a node whose row point lies farther than a quarter of the tolerance from its
     # nearest master point keeps the node-to-surface row and ADJUST, counted; a finer slave does not.
     # The tie's note says the slave is coarser (Abaqus advises the finer surface as the slave)
-    deck = _curved_tie(2, 20)
-    body, _, rep = convert_str(deck)
+    # (2 on 21 segments: the middle slave nodes lie on no master node; 2 on 20 all do: matching
+    # nodes, the nodal identities, still noted as coarser)
+    body, _, rep = convert_str(_curved_tie(2, 21))
     text = " ".join(rep.text().split())
     assert "6 slave node(s) tied within the position tolerance of their nearest master point, 0 with " \
         "surface-to-surface weights" in text and "6 whose averaged point lies farther than a quarter of the " \
         "position tolerance from the master" in text, text
+    assert "the slave surface SL is coarser than its master MAS" in text
+    deck = _curved_tie(2, 20)
+    body, _, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    assert "rule: matching nodes" in text and "the slave surface SL is coarser than its master MAS" in text
     src = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:4]) for ln in deck.split("*ELEMENT")[0].splitlines()[3:]}
     xyz = _node_xyz(body)
     assert all(math.dist(xyz[n], src[n]) < 1e-9 for n in src)          # (on the master already: not moved)
-    assert "the slave surface SL is coarser than its master MAS" in text
     _, _, rep = convert_str(_curved_tie(16, 20))
     text = " ".join(rep.text().split())
     assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
@@ -36588,7 +36593,7 @@ def test_tie_of_shell_slaves_on_solid_faces_by_equations():
     # a node surface (node to surface), a node of the master itself (not tied)
     nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
     _, conv, rep = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
-    assert _tie_notes(rep) == [("*TIE T1", 2, 1, 0.0707107)] and "rule: a node-based slave" in rep.text()
+    assert _tie_notes(rep) == [("*TIE T1", 2, 1, 0.0707107)] and "rule: matching nodes" in rep.text()
     _, conv, rep = convert_str(_skin(n2="15"))
     assert _tie_notes(rep) == [("*TIE T1", 3, 0, 0.141421)] and "1 node(s) of the master itself" in rep.text()
     # NO THICKNESS: the distance from the reference surface, the nodes moved onto the face
@@ -36631,6 +36636,65 @@ def test_face_nearest_far_from_the_origin():
         p = tuple(sum(N[i] * ps[i][k] for i in range(4)) for k in range(3))
         d, a2, b2 = A.face_nearest(ps, p)
         assert d < 1e-9 and abs(a2 - a) < 1e-6 and abs(b2 - b) < 1e-6
+
+
+def test_tie_of_node_matching_faces_writes_nodal_identities():
+    # every tied slave node on a master node (within 1e-4 of the master facet size): the nodal
+    # identities u_s = u_m of a merged mesh, whatever the face shapes; the mortar weights of
+    # triangles on quadrilaterals smeared such a node over four (probed: S3 skins 3.5e-3 off the
+    # merged mesh in static, 4.5e-2 in frequency; C3D4 / C3D6 on C3D8 9.9e-3 / 6.6e-3; now 0)
+    tri = _skin().replace("*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n",
+                          "*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n*Element, type=S3, elset=SH\n"
+                          "2, 2, 3, 6\n3, 2, 6, 5\n").replace("*Elset, elset=END\n2\n", "*Elset, elset=END\n2, 3\n")
+    assert tri != _skin()
+    body, conv, rep = convert_str(tri)
+    rows = _eq_rows(body)
+    assert len(rows) == 12 and not [r for r in conv.reduced_physics if "TIE" in r]      # (S3 itself: flagged)
+    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(2, 15), (3, 16), (6, 17), (5, 18)] * 3)
+    assert all(len(r) == 2 and r[0][2] == 1.0 and r[1][2] == -1.0 and r[0][1] == r[1][1] for r in rows)
+    assert "rule: matching nodes" in " ".join(rep.text().split())
+    # solids: a C3D8 cell's top face, six C3D4 on it on nodes of their own at the same points
+    hexa = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, 1., 0., 1.\n13, 1., 1., 1.\n14, 0., 1., 1.\n"
+            "15, 0., 0., 2.\n16, 1., 0., 2.\n17, 1., 1., 2.\n18, 0., 1., 2.\n"
+            "*Element, type=C3D8, elset=A\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*Element, type=C3D4, elset=B\n"
+            "11, 11, 12, 13, 17\n12, 11, 13, 14, 17\n13, 11, 14, 18, 17\n14, 11, 18, 15, 17\n"
+            "15, 11, 15, 16, 17\n16, 11, 16, 12, 17\n*Material, name=M\n*Elastic\n200000., 0.3\n"
+            "*Solid Section, elset=A, material=M\n*Solid Section, elset=B, material=M\n"
+            "*Surface, name=BOT\n11, S1\n12, S1\n*Surface, name=TOP\n1, S2\n*Tie, name=T1\nBOT, TOP\n"
+            "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n17, 1, 1.\n*End Step\n")
+    body, conv, rep = convert_str(hexa)
+    rows = _eq_rows(body)
+    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(11, 5), (12, 6), (13, 7), (14, 8)] * 3)
+    assert all(len(r) == 2 for r in rows) and "rule: matching nodes" in " ".join(rep.text().split())
+    # a partly matching interface keeps the surface-to-surface weights (the patch decks)
+    _, _, rep = convert_str(_skewed_tie(0.2, 0.0))
+    assert "with surface-to-surface weights" in rep.text() and "matching nodes" not in rep.text()
+
+
+def test_face_nearest_applies_its_last_newton_step():
+    # the converged Newton step is applied: near the origin a point of the face is found to
+    # roundoff (it was left one step short, up to some 1e-9 of the face off); a point off a warped
+    # face: its offset normal to the face there
+    random.seed(5)
+    for _ in range(300):
+        x0, y0, h = random.random(), random.random(), random.choice((1.0, 0.3))
+        ps = [(x0, y0, 0.2), (x0, y0 + h, 0.2), (x0 + 1.1 * h, y0 + 1.2 * h, 0.2 + 0.4 * h), (x0 + h, y0, 0.2)]
+        a, b = random.uniform(-0.98, 0.98), random.uniform(-0.98, 0.98)
+        N = A._shape("area", 4, a, b)[0]
+        on = tuple(sum(N[i] * ps[i][k] for i in range(4)) for k in range(3))
+        d, a2, b2 = A.face_nearest(ps, on)
+        assert d < 1e-14 and abs(a2 - a) + abs(b2 - b) < 1e-13, (a2 - a, b2 - b)
+        p = tuple(on[k] + (0.05 * h if k == 2 else 0.0) for k in range(3))
+        d, a2, b2 = A.face_nearest(ps, p)
+        # (the nearest point: its offset from p is normal to the face there)
+        N2, da, db = A._shape("area", 4, a2, b2)
+        x = [sum(N2[i] * ps[i][k] for i in range(4)) for k in range(3)]
+        xa = [sum(da[i] * ps[i][k] for i in range(4)) for k in range(3)]
+        xb = [sum(db[i] * ps[i][k] for i in range(4)) for k in range(3)]
+        r = [x[k] - p[k] for k in range(3)]
+        g = max(abs(sum(r[k] * xa[k] for k in range(3))), abs(sum(r[k] * xb[k] for k in range(3))))
+        assert g < 1e-10 * h * h, g
 
 
 if __name__ == "__main__":

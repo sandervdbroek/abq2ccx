@@ -20,7 +20,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   the tie no longer joins the deck's other ties in CalculiX's shared search. The answer is the
   merged mesh's, as before; `NO THICKNESS` now moves the shell nodes onto the solid face, as
   Abaqus does. Shell nodes off the solid face, shells with a section offset, shell-to-shell ties
-  and heat-transfer or Abaqus/Explicit decks keep their previous forms.
+  and heat-transfer or Abaqus/Explicit decks keep their previous forms. A tie whose slave nodes
+  all sit on master nodes (triangles on quadrilaterals, say) now ties each to its master node,
+  exactly as a merged mesh; the averaged weights were up to 4 % off there.
 * **Ties across unlike meshes carry a uniform stress exactly.** A tie written as equations now
   averages the master over each slave node's share of the slave surface, Abaqus/Standard's
   default (surface-to-surface) formulation, where Abaqus uses it: a uniform stress or
@@ -69,12 +71,21 @@ entries. The GitHub release notes use the same section. A version with many chan
   CPU time (node to surface 20 s; the previous `*TIE` 10 s). Validate `tie_shell_skin_equations` (an `S4` skin on a `C3D8`
   cantilever against the merged mesh: static, a BC on slave DOFs, frequency, NLGEOM with a 30°
   turn of the fixed end).
+* **Node-matching ties** — `_tie_equation_plan`: a tie line every tied slave node of which lies
+  within 1e-4 of the typical master facet diagonal of a master node is written as the nodal
+  identities u_s = u_m (the node moved onto it unless `ADJUST=NO`), whatever the face shapes, noted
+  "matching nodes"; a partly matching line keeps its weights. The surface-to-surface weights of
+  triangles on quadrilaterals smeared such a node over the face (against the merged mesh: an `S3`
+  skin on `C3D8` faces 3.5e-3 off in static, 4.5e-2 in frequency; `C3D4` / `C3D6` on `C3D8` 9.9e-3 /
+  6.6e-3 static, 3.4e-2 / 3.8e-2 frequency); now 0. Validate `tie_node_matching`.
 * **Nearest master points far from the origin** — `face_nearest`'s Newton iteration took a step
   of 1e-13 of the face as converged, but where the coordinates are some 500 times the face size
   or more its last steps are roundoff above that, so a third of such points fell back to the
   nearest edge point: a tie row (unreleased equation ties above) at the wrong point, or a node
-  left untied. A step of 1e-9 of the face now counts as converged (and an iteration that ends
-  below 1e-6). Unit test `test_face_nearest_far_from_the_origin`.
+  left untied. A step of 1e-9 of the face now counts as converged, and is applied (a point of the
+  face is found to roundoff); an iteration that does not converge offers its last point, if on
+  the face, beside the edges' nearest points: the nearest is taken. Unit tests
+  `test_face_nearest_far_from_the_origin`, `test_face_nearest_applies_its_last_newton_step`.
 * **Surface-to-surface tie weights** — `_mortar_weights` (dual mortar): per linear slave face the
   master faces facing it are projected onto its plane, clipped (`clip_convex`) and integrated
   (`polygon_points`, a degree-4 rule on a fan of triangles; `face_natural_2d`), giving

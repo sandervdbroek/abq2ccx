@@ -6803,7 +6803,7 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
             # 1e-16 x coordinates / face size, which an absolute 1e-13 never reached where the
             # coordinates were 500 times the face: a third of the points fell back to an edge)
             if abs(sa) + abs(sb) < 1e-9:
-                return True, a, b
+                return True, a + sa, b + sb
             for _h in range(12):            # (halved where it does not come nearer)
                 d2, r2, xa2, xb2 = at(a + sa, b + sb)
                 if d2 <= d + 1e-15:
@@ -6812,7 +6812,7 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
             else:
                 return True, a, b
             a, b, d, r, xa, xb = a + sa, b + sb, d2, r2, xa2, xb2
-        return abs(sa) + abs(sb) < 1e-6, a, b
+        return False, a, b
 
     def inside(a: float, b: float) -> bool:
         e = 1e-9
@@ -6821,7 +6821,10 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
     ok, a, b = newton(*((1 / 3, 1 / 3) if tri else (0.0, 0.0)))
     if ok and inside(a, b):
         return at(a, b)[0], a, b
-    best: Tuple[float, float, float] = (math.inf, a, b)
+    # (not converged in 30 steps — roundoff beyond some 1e6 times the face size, a slowly
+    # converging curved face — or outside: the last iterate, if a point of the face, competes
+    # with the other starts and the edges; the nearest face point found is returned)
+    best: Tuple[float, float, float] = (at(a, b)[0], a, b) if inside(a, b) else (math.inf, a, b)
     if n in (6, 8):                         # (a curved face: other interior minima)
         for s in (((0.6, 0.2), (0.2, 0.6), (0.2, 0.2)) if tri else
                   ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))):
@@ -39793,6 +39796,10 @@ class _Constraints:
         mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
         s2s_nodes = fell = off_master = 0
         coarse = None                               # (slave facets this many times the master's)
+        # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
+        # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
+        meps = 1e-4 * self._mean_diagonal([fc[1] for fc in faces])
+        match: Dict[int, int] = {}
         if s2s and sfaces:
             r = self._mean_diagonal([[xyz[n] for n in f] for f in sfaces]) / \
                 max(self._mean_diagonal([fc[1] for fc in faces]), 1e-300)
@@ -39818,6 +39825,10 @@ class _Constraints:
             if flat and d > flat[n] and (reach or not adjust):
                 return None                         # (off the face: Abaqus ties it through a rigid offset)
             fn, off = faces[i][0], faces[i][4]
+            if not half:
+                dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
+                if dm <= meps:
+                    match[n] = m0
             N = _shape("area", len(fn), a, c)[0]
             if rigid and (n in rigid or any(fn[j] in rigid for j in range(len(fn)) if abs(N[j]) > 1e-9)):
                 return None                         # (a rigid body's or coupling's node: ccx's tie)
@@ -39865,6 +39876,22 @@ class _Constraints:
                     moved[n] = q
             else:
                 gap = max(gap, d)
+        if not half and ties and all(n in match for n in ties):
+            # (the mortar weights of unlike faces, triangles on quadrilaterals, smear a node that
+            # sits on a master node: probed, an S3 skin on C3D8 faces 1.6e-2 off the merged mesh)
+            mech = tuple(k for k in dofs if k <= 3)
+            rows, moved = [], {}
+            for n in ties:
+                m = match[n]
+                rows += [[(n, k, 1.0), (m, k, -1.0)] for k in mech]
+                if 11 in dofs:
+                    rows.append([(n, 11, 1.0), (m, 11, -1.0)])
+                ties[n] = {m: 1.0}
+                if adjust and tuple(xyz[m]) != tuple(xyz[n]):
+                    moved[n] = tuple(xyz[m])
+            s2s, s2s_nodes, fell, off_master = False, 0, 0, 0
+            why_n2s = ("matching nodes: each tied slave node on a master node, within 1e-4 of the "
+                       "master facet size, u = u_m as in a merged mesh")
         if gap > 1e-9 * cell and self._nl_any:
             return None
         nearest = None
