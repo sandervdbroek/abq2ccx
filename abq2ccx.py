@@ -13397,8 +13397,10 @@ class _Mesh:
             # ccx 2.23 writes a *NORMAL-fixed beam node's normal to a fresh slot while the element
             # points at the old one (gen3dnor.f, fixed 16 Aug 2026): probed, a B31 cantilever
             # with the default normal given at every node stops ('nonpositive jacobian') on 2.23
-            # and solves as without the card on 2.24; given at one node only, 2.23 stops and 2.24
-            # crashed (exit 255).  A 2.23 cure would turn the normals into per-element section axes.
+            # and solves as without the card on 2.24.  Given at one node only, it varies by deck:
+            # in my probe 2.23 stopped and 2.24 crashed (exit 255), in PR 66's review's 2.23 ran
+            # (exit 0) to a wrong answer and 2.24 right.  A 2.23 cure would turn the normals into
+            # per-element section axes.
             self.report.warn(f"*NORMAL on beam nodes (element {beams[0]}{', ...' if len(beams) > 1 else ''}): "
                              f"ccx 2.23 mixes up the normals it stores for such nodes and stops "
                              f"('nonpositive jacobian', probed) or computes another section; ccx 2.24 "
@@ -24167,9 +24169,19 @@ class _Materials:
         integration, on reduced-integration elements into arrays sized for their own points
         (nonlingeo.c; moved after that call on 13 Apr 2026, ccx 2.24): a model that starts the
         step stressed leaves its equilibrium.  Rule: such a step after a general step that can
-        leave stress (a step other than a pure heat transfer one with a load, a temperature, a
-        heat load or a nonzero or moving BC; loads stay in force in later steps), or in a deck
-        with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
+        leave stress, or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type
+        writes it).  A step other than a pure heat transfer one can leave stress (loads stay in
+        force in later steps) through any load card the converter handles (LOAD_CARD_FIELD):
+        *CLOAD, *DLOAD, *DSLOAD, *CONNECTOR LOAD and *CONNECTOR MOTION directly; *TEMPERATURE
+        through thermal strain; the heat loads *CFLUX, *DFLUX (BF: heat generation), *DSFLUX,
+        *FILM, *SFILM, *RADIATE and *SRADIATE through the temperatures they change in a
+        temperature-displacement step (they stress a body with expansion, and in a purely
+        mechanical step ccx does not read them, so counting them there flags no more than a
+        deck that applies them); *BASE MOTION only in modal steps, which are not general ones;
+        a *BOUNDARY with a nonzero or moving value (a hold at zero alone does not).  Also any
+        temperature-displacement step in a deck with a *HEAT GENERATION material (Abaqus'
+        HETVAL heats it whatever the step's cards say: alexasafonov_pultrusion, PR 66's
+        review).
         Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
         step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
         value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, CAX4R 0.14,
@@ -24189,8 +24201,8 @@ class _Materials:
         if not hit:
             return
         stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
-        loads = {"CLOAD", "DLOAD", "DSLOAD", "TEMPERATURE", "CFLUX", "DFLUX", "FILM", "RADIATE",
-                 "BASE MOTION"}
+        loads = set(LOAD_CARD_FIELD) - {"BOUNDARY"}
+        heats = any(b.keyword == "HEAT GENERATION" for b in blocks)
 
         def nonzero(t: str) -> bool:
             try:
@@ -24208,7 +24220,8 @@ class _Materials:
             if dyn and (before or stressed):
                 at.append(st.no)
                 after = after or before
-            if st.proc != "HEAT TRANSFER" and any(
+            if st.proc != "HEAT TRANSFER" and (heats and st.proc.endswith("TEMPERATURE-DISPLACEMENT")) or \
+                    st.proc != "HEAT TRANSFER" and any(
                     c.keyword in loads or (c.keyword == "BOUNDARY" and (
                         c.uparam("TYPE") in ("VELOCITY", "ACCELERATION") or any(
                             len(r) > 3 and r[3].strip() and nonzero(r[3]) for r in merged_data_records(c))))
@@ -24274,7 +24287,8 @@ class _Materials:
         element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  2-D and
         shell reduced elements are exact on both versions under a uniform in-plane flux (S4R,
         CPS4R), not under another (below).  Rule: two or more elements of these types and a
-        step that solves for temperatures (Step.temp_dof).
+        step that solves for temperatures (Step.temp_dof); one element of the plane, axisymmetric
+        or shell types below.
 
         The reduced plane, axisymmetric and shell elements (CPS4R, CPE4R, CAX4R, S4R, which ccx
         expands into C3D8R) are wrong too where the field is not uniform (PR 56's review; probed
@@ -24282,11 +24296,13 @@ class _Materials:
         the other far corner by mesh: CPE4R / CPS4R / S4R on 2.23 1.000, 1.088, 1.113, 1.120 for
         n = 2, 4, 8, 16, on 2.24 0.746, 0.626, 0.563, 0.560; CPE4 / CPS4 / S4 at n = 32 / 64
         0.5610 / 0.5611 on both; CAX4R (radius 1 .. 2) 2.23 0.143, 2.24 0.0715, CAX4 0.0716): 2.23
-        converges to twice the temperature there.  So they count too, with C3D8R."""
+        converges to twice the temperature there.  So they count too, with C3D8R, already one of
+        them (PR 66's review: a single CPS4RT under a point flux, 2.23 2.000, 2.24 1.893, CPS4
+        1.600), while one C3D8R is exact."""
         types = self._deck_ccx_types()
         hit = [t for t in ("C3D8R", "CPS4R", "CPE4R", "CAX4R", "S4R") if types.get(t)]
-        if self.ccx_at_least("2.24") or sum(types[t] for t in hit) < 2 or \
-                not any(st.temp_dof for st in self.steps.steps):
+        if self.ccx_at_least("2.24") or not any(st.temp_dof for st in self.steps.steps) or not (
+                types.get("C3D8R", 0) >= 2 or any(t != "C3D8R" for t in hit)):
             return
         self.report.warn(f"Heat conduction in {', '.join(hit)} elements: ccx 2.23 integrates it at "
                          f"the element's one point without hourglass control, so the temperatures of "
@@ -24476,8 +24492,10 @@ class _Materials:
         in all); review C1's CPS4R / CPE4R decks 4.42e-3 / 4.25e-3 alone, 5.30e-3 / 5.22e-3
         with the C3D8 (2.23 5.64e-3 / 5.37e-3; their static tip 6.20e-3 / 5.83e-3 on both).
         conda-forge's 2.24 build gives the tag build's numbers to every digit (the same
-        allocation.f).  In-plane wave dynamics of the S4R strip agree on both versions with and
-        without.  No
+        allocation.f).  The numbers depend on the deck (PR 66's review, its own S4R cantilever
+        on 2.24: 0.481 alone, 0.327 with the C3D8), so the message gives them as an example; the
+        decks are probes/a9b/abq/a9_S4R_r1 / a9_S4Rd_r1 of the task notes.  In-plane wave
+        dynamics of the S4R strip agree on both versions with and without.  No
         reference settles which of 2.23 and 2.24-with-an-element is right for these decks (the
         two integrate the step on other increment paths), so nothing is written: warned,
         reduced physics.  Rule: an implicit dynamic step (*DYNAMIC without EXPLICIT, a
@@ -24497,8 +24515,9 @@ class _Materials:
         self.report.warn(f"Implicit dynamics on {', '.join(hit)} elements only: ccx 2.24 sizes the "
                          f"integration points of a dynamic run for one point per element of these "
                          f"types but integrates their mass at eight, so the answer depends on the "
-                         f"memory next to those arrays (probed: an S4R cantilever's tip 0.25 alone, "
-                         f"0.51 with an unconnected element of another type in the deck). An element "
+                         f"memory next to those arrays (for example, probed: an S4R cantilever's tip "
+                         f"0.25 alone, 0.51 with an unconnected element of another type in the deck; "
+                         f"other decks move otherwise). An element "
                          f"of 8 or more points in the deck (an unconnected, fully held C3D8) sizes "
                          f"them right; ccx 2.23 is not affected (--ccx-version 2.23).", once=True)
         self._reduces("implicit dynamics on S4R / CPS4R / CPE4R / CAX4R / M3D4R / B31R only (ccx 2.24 "
@@ -24509,15 +24528,21 @@ class _Materials:
         JOHNSONCOOK<name>) for *SOLID SECTION only and stops on a shell, beam or membrane section
         naming it ('*ERROR reading *SHELL SECTION: nonexistent material'); ccx 2.24 looks it up
         there too (6 Oct 2026).  Probed: review C1's S4 plate, converted: 2.23 exit 201, 2.24
-        solved.  The card is written for both (a 2.24 deck); for 2.23 the stop is warned."""
+        solved.  The card is written for both (a 2.24 deck); for 2.23 the stop is warned where a
+        shell, beam or membrane section is written: a continuum shell's *SHELL SECTION (SC8R ->
+        C3D8I) becomes a *SOLID SECTION, which 2.23 runs (PR 66's review, jc/sc8r: exit 0)."""
         if self.ccx_at_least("2.24"):
             return
         jc = {(self._card_material.get(id(b)) or "").upper() for b in blocks
               if b.keyword == "PLASTIC" and is_johnson_cook(b.uparam("HARDENING")) and self._plastic_kept(b)}
         jc.discard("")
+        def structural(b: Block) -> bool:          # (elements written as other than C3D*)
+            types = {ccx_type(self.geom.elements[e][0]) for e in self.geom.elset((b.param("ELSET") or "").strip())
+                     if e in self.geom.elements}
+            return any(not t.startswith("C3D") for t in types)
         hit = sorted({(b.param("MATERIAL") or "").strip() for b in blocks
                       if b.keyword in ("SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION", "MEMBRANE SECTION")
-                      and (b.param("MATERIAL") or "").strip().upper() in jc})
+                      and (b.param("MATERIAL") or "").strip().upper() in jc and structural(b)})
         if hit:
             self.report.warn(f"Johnson-Cook material(s) {', '.join(hit)} under a shell, beam or membrane "
                              f"section: ccx 2.23 finds a Johnson-Cook material from solid sections only "
@@ -30826,9 +30851,6 @@ class _Constraints:
             self._note_transformed_mpc()
         out: List[str] = []
         for line in native:                 # one card per MPC (see above)
-            f = [x.strip() for x in line.split(",")]
-            if f[0] == "BEAM" and len(f) == 3 and (int(f[1]), int(f[2])) in self._link_224:
-                out.append(self.NEEDS_224_MPC)
             out += ["*MPC", line]
         out += eqs
         for body in self._mpc_bodies.get(id(b), []):
@@ -30865,8 +30887,7 @@ class _Constraints:
             if it["route"] == "skip":
                 skipped.setdefault(it["reason"], []).append(it)
             elif it["route"] == "link":
-                out += ([self.NEEDS_224_MPC] if (it["b"], it["a"]) in self._link_224 else []) + \
-                    ["*MPC", f"BEAM, {it['b']}, {it['a']}"] if it["link"] == "link-mpc" else \
+                out += ["*MPC", f"BEAM, {it['b']}, {it['a']}"] if it["link"] == "link-mpc" else \
                     self._link_equation(it["b"], it["a"])
                 local = local or (it["link"] == "link-eq" and any(
                     n in self._transformed for n in (it["a"], it["b"])))
@@ -34139,8 +34160,6 @@ class _Constraints:
                     body["ref"], body["members"] = new, [ref] + [m for m in members if m != new]
             self._mpc_bodies.setdefault(anchor[members[0]], []).append(body)
 
-    NEEDS_224_MPC = "** abq2ccx: needs ccx 2.24: *MPC BEAM on shell or beam nodes (ccx 2.23 rejects it)"
-
     def _link_mode(self, pairs: Sequence[Tuple[int, int]], what: str) -> Tuple[str, object]:
         """How a constant-distance constraint between node pairs (dependent, independent) —
         Abaqus *MPC LINK or a LINK connector — is written: ("link-eq", pairs), its
@@ -34155,27 +34174,21 @@ class _Constraints:
                              f"small-displacement analysis; exact).", once=True)
             return ("link-eq", pairs)
         expanded = [n for p in pairs for n in p if n in self._expanded]
-        on_224 = self.ccx_at_least("2.24") and all(n in self._rot_nodes for n in expanded)   # (no truss)
-        if expanded and not on_224:
-            return ("skip", f"{what} under NLGEOM on a node of a beam, truss, shell, membrane or "
-                            f"plane element: ccx's distance MPC (*MPC BEAM) rejects such nodes "
-                            f"('*ERROR in gen3dmpc: nodes belonging to 1D/2D elements must not be "
-                            f"subject to a BEAM MPC') and a linear *EQUATION is exact for small "
-                            f"rotations only; commented out — the constraint is missing."
-                            if not self.ccx_at_least("2.24") else
-                            f"{what} under NLGEOM on a node of a truss, membrane or plane element: "
-                            f"ccx 2.24 accepts its distance MPC (*MPC BEAM) there with a warning ('It "
-                            f"may work or not') but crashed on two linked trusses (exit 255, probed), "
-                            f"and a linear *EQUATION is exact for small rotations only; commented "
-                            f"out — the constraint is missing.")
         if expanded:
-            self._link_224.update(pairs)
-            self.report.warn(f"{what} under NLGEOM on shell or beam nodes -> ccx *MPC BEAM, which ccx "
-                             f"2.24 accepts there with a warning ('It may work or not'; 2.23 rejects "
-                             f"it): probed right on B31 and S4 (two cantilevers linked at their tips "
-                             f"each carry half the load), but a review saw a beam case stop "
-                             f"('increment size smaller than minimum'). Check that the run "
-                             f"converges.", once=True)
+            # (ccx 2.24 accepts the MPC on such nodes with a warning, but it does not converge
+            # once the link turns: PR 66's review, a B31 link turned out of plane, an S4 one,
+            # a pair at 0.4 % of the load: exit 201; only tiny rotations ran; the same deck on
+            # solid nodes converges.  Commented out for both versions, flagged)
+            return ("skip", f"{what} under NLGEOM on a node of a beam, truss, shell, membrane or "
+                            f"plane element: ccx's distance MPC (*MPC BEAM) "
+                            + ("rejects such nodes ('*ERROR in gen3dmpc: nodes belonging to 1D/2D "
+                               "elements must not be subject to a BEAM MPC')"
+                               if not self.ccx_at_least("2.24") else
+                               "is accepted on such nodes by ccx 2.24 with a warning ('It may work "
+                               "or not'), but stops it (exit 201) as soon as the link turns (probed: "
+                               "linked beams and shells; only tiny rotations run; trusses crash)")
+                            + "; a linear *EQUATION is exact for small rotations only; commented "
+                            "out — the constraint is missing.")
         if not self._nl_all and not self._approx:
             return ("skip", f"{what} in a deck whose first step is linear and a later one NLGEOM: "
                             f"Abaqus linearises the link in the small-displacement step, while "
@@ -50027,9 +50040,18 @@ class _PostPasses:
     # a material 1 whose first constant is below this fraction of the bodies' in contact gives a
     # degenerate stick slope and HARD stiffness (_contact_defaults; the probe in its docstring)
     STICK_SLOPE_FLOOR = 1e-2
-    # ... and below this one, not repaired but warned and flagged (PR 63's review: a node-to-surface
-    # block stopped at 1.01 % and 2 %, a face-to-face one held 0.88 / 1.92 of mu N 3; 5 % 2.63; 10 % 3)
-    STICK_SLOPE_WARN = 1e-1
+    # ... and below this one, not repaired but warned and flagged.  Probed (PR 66's review, re-run):
+    # a steel block (E 210000) pressed on a steel base at 10 MPa and slid, HARD contact, face-to-
+    # face, ccx 2.24, the first material at a share of the steel's (its slope and K are ccx's from
+    # it): the friction force at Abaqus' elastic slip 0.0025 / at 0.05 (mu N 3), and the sink of
+    # the block's bottom under the pressure (the base's compression included):
+    #   100 % (the steel first)  3.000 / 3.000  1.67e-5
+    #    20 %                    3.000 / 3.000  2.10e-5 (1.3 x)
+    #     5 %                    3.000 / 3.000  3.37e-5 (2.0 x)
+    #     2 %                    2.48  / 3.000  6.12e-5 (3.7 x)
+    # (the review: 2.49 at 2 %, mu N from 0.0023 on at 5 %; 2.23 alike).  A flag from 5 % on would
+    # fail --strict on ordinary polymer-on-steel decks whose friction is right, so 3 %.
+    STICK_SLOPE_WARN = 3e-2
 
     def _contact_bodies(self, out: List[str]) -> Dict[str, List[str]]:
         """Surface interaction (upper case) -> the materials (upper case) of the elements
@@ -50264,8 +50286,9 @@ class _PostPasses:
                              f"from the first constant of its first material, {mat} ({num(e)}), which "
                              f"is {share:.2%} of the softest body in contact ({mats[low][0]}, "
                              f"{num(mats[low][1])}): the contact may sink in or slide before it holds "
-                             f"(probed: a block pressed and slid held 0.88 to 2.63 of mu N = 3 between "
-                             f"1 % and 5 %, node-to-surface ones stopped at 1 % and 2 %). Give the "
+                             f"(probed: a steel block pressed and slid, at 2 % the friction force at "
+                             f"Abaqus' elastic slip 2.48 of mu N = 3 and the block sinking 3.7 times "
+                             f"as far as with the steel first; at 5 % mu N and 2.0 times). Give the "
                              f"interaction its own stick slope or a LINEAR behaviour, or put a "
                              f"contacting body's material first.", once=True)
             self._reduces(f"contact of interaction {inter} with ccx's defaults from a material "
@@ -50275,12 +50298,16 @@ class _PostPasses:
                              f"when none is given (half the first constant of the deck's first "
                              f"material, {mat}); ccx 2.24 takes none and would lose the friction.",
                              once=True)
-        if unfilled:                             # (rows before the HARD cards' new lines)
+        if unfilled and unknown:                 # (a template's "#E": ccx stops on that card)
+            self.report.warn(f"*FRICTION without a stick slope: ccx takes half the first constant of "
+                             f"its first material ({mat}), which is no number here, so none is "
+                             f"written; ccx stops on that material card anyway. Give the material its "
+                             f"constants, or a stick slope (the second field of the ccx *FRICTION "
+                             f"line).", once=True)
+        elif unfilled:                           # (rows before the HARD cards' new lines)
             why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
                    if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
-                   "first material (") + f"{mat or 'none'}, " + (
-                "whose first constant is no number here: ccx stops on it)" if unknown else
-                f"which is {e:g} here)")
+                   "first material (") + f"{mat or 'none'}, which is {e:g} here)"
             self.report.warn(f"*FRICTION without a stick slope: {why}, so the interaction is "
                              f"frictionless in ccx. Give a stick slope (the second field of the ccx "
                              f"*FRICTION line).", once=True)
@@ -52343,7 +52370,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # default) (_plan_material_cards; handle_viscoelastic)
         self._mat_moduli: Dict[str, Tuple[str, str]] = {}
         self._damage_224_only: set = set()
-        self._link_224: set = set()             # LINK pairs written as *MPC BEAM for 2.24 only
         self._penalty_contact = False
         self._jc_damage_kept = False
         self._mc_last: Optional[str] = None        # the Mohr-Coulomb material written last
@@ -53515,8 +53541,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_circ_explicit_increment(blocks)
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
         # (a penalty contact pair in the deck: ccx 2.24 then writes accelerations in *DYNAMIC)
-        self._penalty_contact = any(b.keyword == "CONTACT PAIR" and not b.has("TIED") and
-                                    "MORTAR" not in b.uparam("TYPE").replace(" ", "") for b in blocks)
+        # (ccx takes one contact type for the run, the last pair card's: with a MORTAR one last,
+        # 2.24 only warns about A; PR 66's review)
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")]
+        self._penalty_contact = bool(pairs) and "MORTAR" not in pairs[-1].uparam("TYPE").replace(" ", "")
         self._check_223(lambda: self._warn_223_f2f_quadratic(blocks))    # (the pairs ccx gets face-to-face)
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes

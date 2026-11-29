@@ -33096,21 +33096,30 @@ def test_224_johnson_cook_on_shells_and_mpc_link_and_normals():
         body, _, rep = convert_str(shell, ccx_version=v)
         assert "*PLASTIC, HARDENING=JOHNSON COOK" in body
         assert ("Johnson-Cook material(s) TI under a shell" in rep.text()) == warned, v
-    # *MPC LINK under NLGEOM on beam nodes: *MPC BEAM for 2.24 (probed right on B31 and S4,
-    # crashed on trusses), commented out for 2.23
+    # ... but a continuum shell (SC8R) is written as C3D8I under a *SOLID SECTION, which 2.23 runs
+    # (PR 66's review: exit 0): not warned
+    sc8r = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 0.1\n"
+            "6, 1., 0., 0.1\n7, 1., 1., 0.1\n8, 0., 1., 0.1\n*Element, type=SC8R, elset=P\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*Shell Section, elset=P, material=TI\n0.1\n*Material, name=TI\n*Elastic\n110000., 0.3\n"
+            "*Plastic, hardening=JOHNSON COOK\n900., 300., 0.3, 1., 1878., 293.\n*Boundary\n1, 1, 3\n4, 1, 3\n"
+            "5, 1, 3\n8, 1, 3\n*Step, nlgeom\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
+    body, _, rep = convert_str(sc8r, ccx_version="2.23")
+    assert "C3D8I" in body and "under a shell, beam or membrane section" not in rep.text(), rep.text()
+    # *MPC LINK under NLGEOM on beam nodes: commented out and flagged for both versions (2.23
+    # rejects the distance MPC there; 2.24 accepts it but stops as soon as the link turns: PR
+    # 66's review), so no card marked "needs ccx 2.24" either
     link = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 0.5, 0., 0.\n3, 1., 0., 0.\n11, 0., 1., 0.\n12, 0.5, 1., 0.\n13, 1., 1., 0.\n"
             "*Element, type={t}, elset=E\n1, 1, 2\n2, 2, 3\n11, 11, 12\n12, 12, 13\n{sec}*Material, name=M\n"
             "*Elastic\n1000., 0.\n*Mpc\nLINK, 3, 13\n*Boundary\n1, 1, 6\n11, 1, 6\n*Step, nlgeom\n*Static\n"
             "*Cload\n3, 2, 1.e-4\n*End Step\n")
     beam = link.format(t="B31", sec="*Beam Section, elset=E, material=M, section=RECT\n0.1, 0.1\n0., 0., -1.\n")
-    body, conv, rep = convert_str(beam, ccx_version="2.24")
-    assert "** abq2ccx: needs ccx 2.24: *MPC BEAM on shell or beam nodes (ccx 2.23 rejects it)\n*MPC\nBEAM, 3, 13" in body
-    assert "It may work or not" in rep.text() and not conv.reduced_physics
-    body, conv, _ = convert_str(beam)
-    assert "BEAM, 3, 13" not in body.replace("** LINK", "") and "*MPC" in conv.reduced_physics
+    for v, why in (("2.24", "stops it (exit 201) as soon as the link turns"), ("2.23", "rejects such nodes")):
+        body, conv, rep = convert_str(beam, ccx_version=v)
+        assert "BEAM, 3, 13" not in body.replace("** LINK", "") and "*MPC" in conv.reduced_physics and \
+            why in rep.text() and "needs ccx 2.24" not in body and not rep.needs_224, (v, rep.text())
     truss = link.format(t="T3D2", sec="*Solid Section, elset=E, material=M\n0.01\n").replace("1, 1, 6\n11, 1, 6", "1, 1, 3\n11, 1, 3")
     body, conv, rep = convert_str(truss, ccx_version="2.24")
-    assert "BEAM, 3, 13" not in body and "crashed on two linked trusses" in rep.text()
+    assert "BEAM, 3, 13" not in body and "trusses crash" in rep.text()
     # *NORMAL on beam nodes stops ccx 2.23 ('nonpositive jacobian'); 2.24 reads it: warned for 2.23
     normal = beam.replace("*Mpc\nLINK, 3, 13\n", "*Normal\n1, 1, 0., 1., 0.\n1, 2, 0., 1., 0.\n")
     _, _, rep = convert_str(normal)
@@ -33378,21 +33387,24 @@ def test_224_target_names_the_223_defects_the_model_would_hit():
         os.remove(src)
 
 
-def test_contact_defaults_warned_between_1_and_10_percent():
-    # PR 63's review: material 1 at 1.01 % / 2 % of the softest contacting body (not repaired)
-    # stopped node-to-surface ccx and held 0.88 / 1.92 of mu N 3 face-to-face; at 5 % 2.63; from
-    # 10 % on 3.  Between 1 % and 10 %: no repair (2.23's value stays), but warned and flagged
+def test_contact_defaults_warned_between_1_and_3_percent():
+    # PR 63's review, bound set by PR 66's (STICK_SLOPE_WARN 3 %): material 1 between 1 % and 3 %
+    # of the softest contacting body: no repair (2.23's value stays), but warned and flagged
     hard = FRICTION_PAIR.replace("*Surface Behavior, pressure-overclosure=LINEAR\n1.E6\n", "")
     two = hard.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"), top="210000.")
+    # (5 %: nothing since PR 66's review: the probed block holds mu N at Abaqus' elastic slip)
+    _, conv, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n10500., 0.3"), top="210000."))
+    assert "Contact of interaction" not in rep.text() and not other_reduced(conv)
     body, conv, rep = convert_str(two)
     assert _friction_line(body) == "0.3, 2100.0" and "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body
     said = [m for k, m in rep.entries if m.startswith("Contact of interaction SI")]
     assert said == ["Contact of interaction SI: ccx takes the stick slope and the hard-contact stiffness "
                     "from the first constant of its first material, AAA (4200.0), which is 2.00% of the "
                     "softest body in contact (TOPMAT, 210000.0): the contact may sink in or slide before "
-                    "it holds (probed: a block pressed and slid held 0.88 to 2.63 of mu N = 3 between 1 % "
-                    "and 5 %, node-to-surface ones stopped at 1 % and 2 %). Give the interaction its own "
-                    "stick slope or a LINEAR behaviour, or put a contacting body's material first."], said
+                    "it holds (probed: a steel block pressed and slid, at 2 % the friction force at "
+                    "Abaqus' elastic slip 2.48 of mu N = 3 and the block sinking 3.7 times as far as with "
+                    "the steel first; at 5 % mu N and 2.0 times). Give the interaction its own stick slope "
+                    "or a LINEAR behaviour, or put a contacting body's material first."], said
     assert "contact of interaction SI with ccx's defaults from a material 2.0% of the bodies' (may sink in " \
         "or slide before it holds)" in conv.reduced_physics, conv.reduced_physics
     # 20 %: nothing; the deck's own LINEAR K and tension: no default left to ccx, nothing
@@ -33410,8 +33422,9 @@ def test_contact_defaults_warned_between_1_and_10_percent():
     # a first constant that is no number: the frictionless warning says so (not "0")
     free = hard.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", "")
     _, _, rep = convert_str(free.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."))
-    assert "(AAA, whose first constant is no number here: ccx stops on it)" in rep.text() and \
-        "which is 0 here" not in rep.text(), rep.text()
+    assert "ccx takes half the first constant of its first material (AAA), which is no number here, so " \
+        "none is written; ccx stops on that material card anyway" in rep.text() and "which is 0 here" not in \
+        rep.text() and "frictionless" not in rep.text(), rep.text()
     # ELASTIC SLIP / SLIP TOLERANCE: what replaces them
     body, _, rep = convert_str(two.replace("*Friction\n", "*Friction, slip tolerance=0.005\n"))
     assert "*FRICTION parameter SLIP TOLERANCE dropped (Abaqus' allowed elastic slip, at which its stick " \
@@ -33822,6 +33835,63 @@ def test_notes_every_cae_deck_got_are_gone_where_nothing_is_lost():
     enr = "*Enrichment, name=Crack-1, type=PROPAGATION CRACK, elset=EALL\n"
     body, conv, rep = convert_str(HEX_MODEL + enr + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
     assert "Output variable STATUSXFEM dropped" in rep.text(), rep.text()
+
+
+def test_review_66_e1_counts_every_load_that_leaves_stress():
+    # PR 66's review, 1: E1 counts every load card that can leave stress: *SFILM / *SRADIATE /
+    # *DSFLUX (and connector cards), and a temperature-displacement step in a deck with *HEAT
+    # GENERATION (alexasafonov_pultrusion: a coupled step with *SFILM and heat generation, then
+    # transient coupled steps, on CPE4RT)
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n*Conductivity\n1.\n"
+                              "*Specific Heat\n1.\n*Expansion\n1e-3\n").replace("C3D8,", "C3D8RT,") + \
+        "*Surface, name=TOP\nEALL, S2\n*Initial Conditions, type=TEMPERATURE\nNALL, 20.\n"
+    e1 = "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the equilibrium)"
+    dyn = "*Step\n*Coupled Temperature-displacement\n0.01, 0.1\n*End Step\n"
+    for pre, hit in (("*Sfilm\nTOP, F, 100., 10.\n", True), ("*Sradiate\nTOP, R, 100., 0.5\n", True),
+                     ("*Dsflux\nTOP, S, 5.\n", True), ("", False)):
+        deck = model + "*Step\n*Coupled Temperature-displacement\n0.01, 0.1\n" + pre + "*End Step\n" + dyn
+        _, _, rep = convert_str(deck)
+        assert (e1 in rep.reduced_223) == hit, pre
+    heat = model.replace("*Expansion\n1e-3\n", "*Expansion\n1e-3\n*Heat Generation\n") + \
+        "*Step\n*Coupled Temperature-displacement\n0.01, 0.1\n*End Step\n" + dyn
+    _, _, rep = convert_str(heat)
+    assert e1 in rep.reduced_223, rep.text()
+
+
+def test_review_66_link_on_rotating_nodes_commented_out_for_224():
+    # PR 66's review, 2 and 4: *MPC LINK under NLGEOM on shell / beam nodes stops ccx 2.24 as soon
+    # as the link turns: commented out and flagged, as for 2.23; no *MPC card marked "needs ccx
+    # 2.24" and no note that 2.23 "runs it to other results"
+    link = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 0., 0., 1.\n3, 1., 0., 0.\n4, 1., 0., 1.\n*Element, type=S4, elset=E\n"
+            "1, 1, 3, 4, 2\n*Shell Section, elset=E, material=M\n0.1\n*Material, name=M\n*Elastic\n1000., 0.\n"
+            "*Node\n9, 2., 0., 0.\n*Mpc\nLINK, 3, 9\n*Boundary\n1, 1, 6\n2, 1, 6\n9, 1, 3\n*Step, nlgeom\n*Static\n"
+            "*Cload\n4, 3, 1.e-4\n*End Step\n")
+    body, conv, rep = convert_str(link, ccx_version="2.24")
+    assert "BEAM, 3, 9" not in body.replace("** LINK", "") and "*MPC" in conv.reduced_physics and \
+        "stops it (exit 201) as soon as the link turns" in rep.text(), rep.text()
+    assert "needs ccx 2.24" not in body and not any("MPC" in m for m in rep.needs_224_effects)
+
+
+def test_review_66_jc_warned_only_on_written_shell_sections():
+    # PR 66's review, 3: a continuum shell's (SC8R) *SHELL SECTION is written as a *SOLID SECTION
+    # of C3D8I, which ccx 2.23 runs with Johnson-Cook (exit 0): not warned; an S4's is
+    sc8r = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 0.1\n"
+            "6, 1., 0., 0.1\n7, 1., 1., 0.1\n8, 0., 1., 0.1\n*Element, type=SC8R, elset=P\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*Shell Section, elset=P, material=TI\n0.1\n*Material, name=TI\n*Elastic\n110000., 0.3\n"
+            "*Plastic, hardening=JOHNSON COOK\n900., 300., 0.3, 1., 1878., 293.\n*Boundary\n1, 1, 3\n4, 1, 3\n"
+            "5, 1, 3\n8, 1, 3\n*Step, nlgeom\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
+    body, _, rep = convert_str(sc8r, ccx_version="2.23")
+    assert "C3D8I" in body and "under a shell, beam or membrane section" not in rep.text(), rep.text()
+
+
+def test_review_66_contact_warning_bound_is_3_percent():
+    # PR 66's review, 6 (the coordinator's decision): the probed block holds mu N at Abaqus'
+    # elastic slip from 5 % on: warned at 2 %, nothing at 5 %
+    hard = FRICTION_PAIR.replace("*Surface Behavior, pressure-overclosure=LINEAR\n1.E6\n", "")
+    _, conv, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"), top="210000."))
+    assert "which is 2.00% of the softest body in contact" in rep.text() and other_reduced(conv)
+    _, conv, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n10500., 0.3"), top="210000."))
+    assert "Contact of interaction" not in rep.text() and not other_reduced(conv), rep.text()
 
 
 if __name__ == "__main__":
