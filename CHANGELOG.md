@@ -221,7 +221,9 @@ entries. The GitHub release notes use the same section.
   1e12 times too large, without a message. The report counts slave nodes beyond the tolerance,
   which neither code ties. Where ccx would use that tolerance to tie nodes to the wrong face
   (both faces of a thin plate in the master, a wedge, a channel), the tie is written as before,
-  without it, and the report says so (reduced physics).
+  without it, and the report says so (reduced physics). In a deck of more than one tie, whose
+  master faces ccx searches together, the tolerance is not written; a tie with slave nodes that
+  ccx's own default does not reach is reported the same way.
 * **More correct answers.** Abaqus/Explicit contact pairs now get the roles Abaqus gives them: a
   rigid or analytical surface the master, a node-based surface the slave, `WEIGHT` as given. The
   line was written as it stood, which ccx reads as slave, master, so a rigid plate named first
@@ -855,7 +857,22 @@ entries. The GitHub release notes use the same section.
   tongue 0.5 outside a channel was pulled onto it (ccx stopped), a lap joint 0.005 apart and a far
   overhang 0.02 apart tied their overhang onto the edge (8 % / 17 % off). Only
   a master of solid faces or of element sides (SPOS / SNEG) is tested; any other keeps ccx's
-  default, noted. Cyclic symmetry ties
+  default, noted. The walk is followed on solid faces only: on element sides a slave node beyond
+  the tolerance makes the tie ambiguous too. A quadratic face concave towards a node counts its
+  midside nodes' offsets against the tolerance (measured to the flat corner facet, a node 0.16
+  from the face, which Abaqus leaves free, was taken as within 0.14, and ccx tied it); a face
+  listed twice is one. The tolerance is written only in a deck whose ccx tie triangulation holds
+  one tie: ccx triangulates the master faces of every `*TIE` (tied contact pairs written as such
+  included, cyclic symmetry and multistage ties not) together (tiedcontact.c), its walk crosses
+  from one tie's master onto another's, and its allowance (2.5 % of a triangle) is averaged over
+  them all — two ties tied 5 + 3 overhanging nodes 3.5 times the tolerance away, a tie beside a
+  side tie 4 nodes at 1.2 times, a second tie of large faces 5 nodes at 2.8 times. With more than
+  one, a tie is written without it, warned with the counts and flagged where a slave node lies
+  farther than ccx's own default from its master (within Abaqus' tolerance ccx leaves it untied,
+  beyond it ccx's search can tie it); one whose slave nodes all lie within that default needs no
+  tolerance. The check takes a node's nearest triangle centre from a k-d tree and follows only
+  the nodes beyond the tolerance (a slave of 2601 nodes reaching far past a small master took
+  234 s; 0.7 s again). Cyclic symmetry ties
   keep ccx's own matching tolerance; a tied `*CONTACT PAIR` keeps its `ADJUST` as the tolerance
   (Abaqus ties only the nodes in contact without one). The tie cascade (membrane node surface,
   shell form, shared nodes, trimmed slave) of `*TIE` and tied contact pairs is one helper now.
