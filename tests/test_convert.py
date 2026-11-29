@@ -35609,7 +35609,8 @@ def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
         assert not conv.reduced_physics, conv.reduced_physics
     _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT"))
     text = " ".join(rep.text().split())
-    assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB (node 21, ...) in a displacement" in text, text
+    assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a " \
+        "displacement" in text and "4 of them are held in all three, so not tied at all" in text, text
     assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
 
 
@@ -35800,6 +35801,61 @@ def test_johnson_cook_damage_beside_a_surface_interaction():
             "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body, body
     body, _, _ = convert_str(HEX + JC_MATERIAL + JC_STEP, ccx_version="2.23")
     assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body.splitlines()
+
+
+def test_review_201_held_tie_slave_counts_the_nodes_ccx_ties():
+    # PR 71's review, 1: a held slave node beyond the tie's position tolerance is tied by neither
+    # program (ccx prints no 'not active'): no flag; ccx unties a held DOF alone (probed on 2.24:
+    # a slave face held in x only printed 'DOF 1 ... not active' for its 4 nodes, y and z tied)
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    far = TWO_BLOCKS_DECK.replace("*Element, type=C3D8, elset=B\n", "*Node\n31,5,0,0\n32,6,0,0\n33,6,1,0\n"
+                                  "34,5,1,0\n35,5,0,1\n36,6,0,1\n37,6,1,1\n38,5,1,1\n*Element, type=C3D8, elset=B\n"
+                                  "3,31,32,33,34,35,36,37,38\n")
+    far = far.replace("*Nset, nset=ABOT\n1,2,3,4\n", "*Nset, nset=ABOT\n1,2,3,4,31,32,33,34\n")
+    _, conv, rep = convert_str(far.format(con=tie, held="ABOT", load="BTOP").replace("*Cload\n", "*Boundary\n35, 1, 1\n*Cload\n"))
+    assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, (conv.reduced_physics, rep.text())
+    _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT").replace(
+        "BBOT, 1, 3\n", "BBOT, 1, 1\nABOT, 2, 3\n"))
+    text = " ".join(rep.text().split())
+    assert "holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a displacement: ccx makes " \
+        "no tie equation in a held DOF (that DOF alone: the node's others stay tied)" in text, text
+    assert "not tied at all" not in text and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
+
+
+def test_review_201_a_surface_emptied_with_its_set_goes_with_its_cards():
+    # PR 71's review, 2: a *SURFACE whose every line named an empty set stayed without lines, and a
+    # *TIE of it made ccx loop without end (2 GB of output, exit 231): the surface goes, and every
+    # card or line naming it (a *COUPLING with its *KINEMATIC)
+    deck = EMPTY_SET_DECK.replace("*End Part\n", "*Surface, name=STOP, type=ELEMENT\nALL, S2\n*End Part\n").replace(
+        "*End Assembly\n", "*Tie, name=T\nI1.SG, I1.STOP\n*Coupling, constraint name=C, ref node=I1.7, "
+        "surface=I1.SG\n*Kinematic\n1, 3\n*End Assembly\n")
+    body, conv, rep = convert_str(deck)
+    cards = "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")) + "\n"
+    assert "I1_SG" not in cards and "*TIE" not in cards and "*COUPLING" not in cards and "*KINEMATIC\n" not in cards, cards
+    assert "Surface I1_SG left out with *TIE line, *COUPLING card on it: every line of it names an empty set" \
+        in " ".join(rep.text().split()), rep.text()
+    assert not conv.reduced_physics, conv.reduced_physics
+
+
+def test_review_201_an_equation_on_an_empty_set_is_left_out():
+    # PR 71's review, 3: an *EQUATION on a set left empty was written with the set's name, and ccx
+    # stopped on it: left out, warned (not the note on set names in equations)
+    deck = EMPTY_SET_DECK.replace("*End Part\n", "*Equation\n2\nGHOST, 1, 1., GHOST, 2, -1.\n*End Part\n")
+    body, conv, rep = convert_str(deck)
+    assert "*EQUATION" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    text = " ".join(rep.text().split())
+    assert "*EQUATION on node set I1_GHOST left out: the set is empty" in text and "2.23 accepts" not in text, text
+
+
+def test_review_201_the_converters_own_empty_set_gets_a_note():
+    # PR 71's review, 4: a set the converter made (its *EL PRINT of whole-element energies over a
+    # model of nodes alone) is no deck card: a note, without Abaqus' documentation
+    body, conv, rep = convert_str("*Node\n1, 0., 0., 0.\n*Step\n*Static\n*Output, history\n*Energy output\n"
+                                  "ALLIE\n*End Step\n")
+    text = " ".join(rep.text().split())
+    assert "on the converter's element set ABQ2CCX_ALL_ELEMENTS left out: the model has no element for it" \
+        in text and "Abaqus' documentation does not say" not in text, text
+    assert "ABQ2CCX_ALL_ELEMENTS" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**"))
 
 
 if __name__ == "__main__":

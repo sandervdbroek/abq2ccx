@@ -433,7 +433,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `johnson_cook_material_names`: two Johnson-Cook materials named alike in 9 characters (CAE's Material-1, Material-2) against the same deck with distinct names
 - `z_rectangular_orientation`: \*ORIENTATION, SYSTEM=Z RECTANGULAR on an orthotropic block vs the rectangular card of the same axes
 - `spherical_orientation_solid`: spherical and turned cylindrical \*ORIENTATION on orthotropic solids vs one hand-written orientation per element
-- `empty_instance_set_cards`: cards on a part's set that names no label of its instance (left empty) vs the deck without them: the deck runs, the same displacements
+- `empty_instance_set_cards`: cards on a part's set that names no label of its instance (left empty), a \*TIE of a surface on it among them, vs the deck without them: the deck runs, the same displacements
 - `legacy_coupling_beside_coupling`: a legacy \*KINEMATIC COUPLING (shell members with rotations) beside a \*COUPLING of translations on one reference node vs one legacy card of all their lines
 - `other_decks`: other decks: confirm they are accepted and solve
 

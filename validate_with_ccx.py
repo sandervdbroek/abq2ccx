@@ -23651,10 +23651,14 @@ EMPTY_SET_DECK = """*Heading
 *Solid Section, elset=EGHOST, material=M
 *Surface, name=SG, type=ELEMENT
 EGHOST, S1
+*Surface, name=STOP, type=ELEMENT
+ALL, S2
 *End Part
 *Assembly, name=A
 *Instance, name=I1, part=P
 *End Instance
+*Tie, name=T
+I1.SG, I1.STOP
 *End Assembly
 *Material, name=M
 *Elastic
@@ -23682,14 +23686,17 @@ S
 
 
 @check("empty_instance_set_cards", "cards on a part's set that names no label of its instance (left "
-       "empty) vs the deck without them: the deck runs, the same displacements")
+       "empty), a *TIE of a surface on it among them, vs the deck without them: the deck runs, the "
+       "same displacements")
 def check_empty_instance_set_cards(ccx, env, tmp, shared):
     # a part's *NSET / *ELSET GENERATE range beyond the part's labels leaves the instance's set
     # empty; the *BOUNDARY, *CLOAD, *DSLOAD, *DLOAD lines, the section and the output requests on
-    # it stopped ccx ('node set I1_GHOST has not yet been defined'): left out, warned
+    # it stopped ccx ('node set I1_GHOST has not yet been defined'), and a *TIE of a surface on
+    # it made ccx loop without end once the surface had lost its lines: left out, warned
     plain = EMPTY_SET_DECK
     for cut in ("*Nset, nset=GHOST, generate\n100, 110, 1\n", "*Elset, elset=EGHOST, generate\n50, 60, 1\n",
                 "*Solid Section, elset=EGHOST, material=M\n", "*Surface, name=SG, type=ELEMENT\nEGHOST, S1\n",
+                "*Tie, name=T\nI1.SG, I1.STOP\n",
                 "I1.GHOST, 1, 3\n", "I1.GHOST, 3, 5.\n", "*Dsload\nI1.SG, P, 1.\n",
                 "*Dload\nI1.EGHOST, GRAV, 9810., 0., 0., -1.\n", "*Node print, nset=I1.GHOST\nU\n",
                 "*El print, elset=I1.EGHOST\nS\n"):

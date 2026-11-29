@@ -15,12 +15,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 * **Five small corrections from the reviews of the last release.** A card on a set that ends
   up empty (a part's set naming no node of its instance, say) no longer stops ccx: it is left
-  out with a warning. A legacy kinematic coupling beside a `*COUPLING` on the same reference
-  node now moves as one body, as in Abaqus. The report now says where reaction forces printed
-  at a node held on a tie, equation or MPC miss part of the force, and warns where a held tie
-  slave node leaves ccx's model without that tie. A false warning on connectors held by a
-  connector to ground is gone, and a Johnson-Cook damage card beside a contact interaction no
-  longer stops ccx 2.23.
+  out with a warning, as are a surface and an equation on such a set. A legacy kinematic
+  coupling beside a `*COUPLING` on the same reference node now moves as one body, as in Abaqus.
+  The report now says where reaction forces printed at a node held on a tie, equation or MPC
+  miss part of the force, and warns where a held tie slave node leaves ccx's model without that
+  tie in the held direction. A false warning on connectors held by a connector to ground is
+  gone, and a Johnson-Cook damage card beside a contact interaction no longer stops ccx 2.23.
 
 ### Details
 
@@ -30,14 +30,20 @@ entries. The GitHub release notes use the same section. A version with many chan
   its `*BOUNDARY`, `*CLOAD`, `*DLOAD`, `*TEMPERATURE`, `*INITIAL CONDITIONS`, `*SURFACE` lines and
   its sections, `*TRANSFORM` and output requests written, and ccx 2.23 and 2.24 stopped on the
   undefined set: a final pass (`_empty_set_lines`) leaves those lines and cards out, one warning
-  per set saying why it is empty (Abaqus' documentation does not say what Abaqus does there).
+  per set saying why it is empty (Abaqus' documentation does not say what Abaqus does there; a
+  set the converter made itself gets a note). A `*SURFACE` whose lines all named such sets goes
+  too, with every `*TIE` / `*CONTACT PAIR` line, surface load line and card that names it (a
+  `*TIE` of a surface without lines made ccx loop without end), and an `*EQUATION` on such a set
+  is left out.
   (2) ccx's RF at a held node leaves out what a deck's own `*TIE` (at its master nodes),
   `*EQUATION` or `*MPC` (at either side) carries to it (probed: 0 for (-4, 0, 2)); the warning
   on short reactions now names those nodes where a held DOF is one the constraint uses (a
   tie's or a PIN / TIE MPC's translations one by one, a LINK's along its line), not where
   every term of that DOF is held, nor for MPCs the converter does not write. A
-  `*BOUNDARY` on a tie's slave node makes ccx generate no tie there (`gentiedmpc`), where Abaqus
-  moves the boundary condition onto the master node or stops: warned, reduced physics.
+  `*BOUNDARY` on a slave node that the written tie ties (its position tolerance, or ccx's
+  default) makes ccx generate no tie equation in the held DOF (`gentiedmpc`; the node's other
+  DOFs stay tied), where Abaqus moves the boundary condition onto the master node or stops:
+  warned, reduced physics.
   (3) A legacy `*KINEMATIC COUPLING` whose members couple different rotations, beside a
   `*COUPLING` of the same translations on one reference node, stayed two couplings (warned,
   2.35 times |u| off one card): the cards now become one legacy card of every member's DOFs,

@@ -11098,6 +11098,7 @@ class _Mesh:
                 params["NAME"] = self._fresh_name(f"{(keep.get('NAME') or 'TIE').strip()}_{i + 1}")
             f = [x.strip() for x in line.split(",")]
             master = f[1] if len(f) > 1 else ""
+            slave0 = f[0]                           # (the deck's slave surface)
             plain = bool(f[0]) and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"))
             if b.has("NO ROTATION"):            # (_surface_turns scans the model for a node surface)
                 rotation_free += not (self._surface_turns(f[0]) and self._surface_turns(master))
@@ -11140,6 +11141,15 @@ class _Mesh:
                 tol = tied[2]
             if tol is not None:
                 params["POSITION TOLERANCE"] = short_real(tol, 6)
+            if plain:
+                given = card.param("POSITION TOLERANCE") if tol is None else None
+                try:
+                    reach = tol if tol is not None else pf(given) if given and given.strip() else None
+                except ValueError:
+                    reach = None
+                nset = (b.param("TIED NSET") or "").strip()
+                self._warn_held_tie_slave(label, slave0, master, reach,
+                                          set(self.geom.nset(nset)) if tied is not None else None)
             if plain and self._is_node_surface(master):
                 self.report.note(f"{label}: master surface {master} is node-based; ccx accepts only an "
                                  f"element-based master (the second surface of the line) and stops "
@@ -32638,10 +32648,21 @@ class _Constraints:
             return unchanged
         if all(_INT_TOKEN(tok) for eq in eqs for tok, _, _ in eq):  # (E1, E2 are set names)
             return unchanged                                    # all-numeric: untouched
-        eqs, why = self._expanded_equations(b)
+        empty: List[str] = []
+        eqs, why = self._expanded_equations(b, empty)
         if why:
             self.report.warn(why, once=True)
             return unchanged
+        for name in dedup(empty):
+            # (a set the deck defines whose labels name no node: _empty_set_lines' warning)
+            reason = self._empty_sets.get(("NSET", name.upper()), "none of its labels names a node of "
+                                                                  "the converted model")
+            self.report.warn(f"*EQUATION on node set {name} left out: the set is empty, as {reason}, so "
+                             f"the equation ties no node (Abaqus applies a set's equation node by node), "
+                             f"and ccx stops on a set name it does not know.", once=True)
+        if not eqs:
+            return [f"** abq2ccx: *EQUATION left out: its equations are on empty node sets "
+                    f"({', '.join(dedup(empty))})"]
         out: List[str] = [emit_keyword("EQUATION", b.params)]
         for trip in eqs:
             out += equation_rows(trip)
@@ -32649,11 +32670,14 @@ class _Constraints:
                          "explicit nodes; multi-node sets expanded pairwise).", once=True)
         return out
 
-    def _expanded_equations(self, b: Block) -> Tuple[List[List[Tuple[str, str, str]]], str]:
+    def _expanded_equations(self, b: Block, empty: Optional[List[str]] = None
+                            ) -> Tuple[List[List[Tuple[str, str, str]]], str]:
         """The equations of *EQUATION card ``b`` as (node, DOF, coefficient) fields with its
         node-set terms expanded, and why they cannot be ('' if they can).  Abaqus applies a
         set-based equation node by node in the set's SORTED order (ascending ids) unless the
-        set was declared UNSORTED, one equation per node pairing."""
+        set was declared UNSORTED, one equation per node pairing: an equation with a term on a
+        set the deck defines but leaves empty ties nothing and is left out (its set names
+        added to ``empty``; PR 71's review: ccx stopped on the set name)."""
         out: List[List[Tuple[str, str, str]]] = []
         for terms in self._equation_terms(b):
             resolved: List[Tuple[List[int], str, str]] = []
@@ -32662,12 +32686,19 @@ class _Constraints:
                     resolved.append(([int(tok)], dof, coef))
                     continue
                 nodes = self.geom.nset(tok)
+                if not nodes and tok.strip().upper() in self.geom.nsets:
+                    if empty is not None:
+                        empty.append(tok.strip())
+                    resolved = []
+                    break
                 if not nodes:
                     return [], (f"*EQUATION references set '{tok}' which resolves to no nodes; "
                                 f"card left unchanged — ccx 2.22 rejects set names here (2.23 "
                                 f"accepts them).")
                 nodes = sorted(set(nodes)) if tok.upper() not in self.geom.unsorted else dedup(nodes)
                 resolved.append((list(nodes), dof, coef))
+            if not resolved:
+                continue
             sizes = {len(n) for n, _, _ in resolved if len(n) > 1}
             if len(sizes) > 1:
                 return [], ("*EQUATION mixes node sets of different sizes; card left unchanged — "
@@ -49562,47 +49593,69 @@ class _Output:
                         out.append(("*MPC nodes", terms, terms))
         return out
 
-    def _warn_held_tie_slaves(self, blocks: List[Block]) -> None:
-        """Warn of slave nodes of a *TIE that a *BOUNDARY holds in a displacement DOF: ccx
-        generates no tie equation at a DOF with an SPC ('*WARNING in gentiedmpc: DOF ... is not
-        active; no tied constraint is generated'; gentiedmpc.f), so the slave side is held and
-        the master side free there.  Abaqus (2017 "Overconstraint checks", tie constraints and
-        boundary conditions) moves the boundary condition of a tie-dependent node onto its
-        independent node where there is one, and where there are several stops unless they all
-        have the same boundary conditions ("nodes on the slave surface should not be used to
-        apply boundary conditions", "Mesh tie constraints").  Probed on 2.23 and 2.24: an S4 skin
-        tied as slave to a C3D8 and held at its nodes, and a C3D8 tied as slave to another and
-        held on its tied face (both on coincident nodes: Abaqus holds the master), left the
-        loaded block unsupported (|u| 3e14).  Moving the BC to the master nodes is left to the
-        user: reduced physics (ccx's model is neither Abaqus' solution nor its stop)."""
-        held = {n for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
-                for r in merged_data_records(b) if r and r[0].strip()
-                # (a named type, ENCASTRE to XASYMM, holds a translation too)
-                for g in [[x.strip() for x in r]]
-                if (bc_dof_range(g) or (1, 1))[0] <= 3 and len(g) > 1
-                for n in self._resolve_nodes(r[0].strip())}
-        if not held:
-            return
+    def _plan_held_tie_slaves(self, blocks: List[Block]) -> None:
+        """The translations (DOFs 1-3) a *BOUNDARY holds at each node in some step
+        (Converter._held_moves), for handle_tie's _warn_held_tie_slave."""
+        self._held_moves = {}
         for b in blocks:
-            if b.keyword != "TIE" or b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"):
-                continue
-            for r in merged_data_records(b):
-                f = [x.strip() for x in r]
-                if not f or not f[0] or (id(b), record_key(r)) in self._tie_to_rigid:
-                    continue
-                hit = sorted(set(self._surface_member_nodes(f[0])) & held)
-                if hit:
-                    self.report.warn(f"*TIE {b.param('NAME') or ''}: a *BOUNDARY holds {len(hit)} node(s) "
-                                     f"of its slave surface {f[0]} (node {hit[0]}{', ...' if len(hit) > 1 else ''}) "
-                                     f"in a displacement: ccx ties no slave DOF that a boundary "
-                                     f"condition holds, so there the slave side is held and the "
-                                     f"master side is not tied. Abaqus moves the boundary condition "
-                                     f"onto the master node where the slave node follows one, and "
-                                     f"stops where it follows several whose boundary conditions "
-                                     f"differ (its documentation: slave nodes should not carry "
-                                     f"boundary conditions). Hold the master surface's nodes instead "
-                                     f"(or swap the roles).", once=True, at=b)
-                    self._reduces(f"*TIE {b.param('NAME') or f[0]}: slave nodes held by a *BOUNDARY")
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                for ns, ds, _m in self._bc_records(b):
+                    held = {d for d in ds if d in (1, 2, 3)}
+                    for n in ns if held else ():
+                        self._held_moves.setdefault(n, set()).update(held)
+
+    def _warn_held_tie_slave(self, label: str, slave: str, master: str, tol: Optional[float],
+                             only: Optional[set] = None) -> None:
+        """Warn of slave nodes of written tie ``label`` (``slave``, ``master``; position tolerance
+        ``tol``, None: ccx's default, its tolloc) that a *BOUNDARY holds in a translation and ccx
+        ties (``only``: its TIED NSET's nodes): ccx generates no tie equation in a DOF with an
+        SPC ('*WARNING in gentiedmpc: DOF ... is not active; no tied constraint is generated';
+        gentiedmpc.f) — that DOF alone, the node's others stay tied —, so in that direction the
+        slave side is held and the master side free there; held in all three, the slave node is
+        not tied at all.  Abaqus (2017 "Overconstraint checks", tie constraints and boundary
+        conditions) moves the boundary condition of a tie-dependent node onto its independent
+        node where there is one, and where there are several stops unless they all have the
+        same boundary conditions ("nodes on the slave surface should not be used to apply
+        boundary conditions", "Mesh tie constraints").  Probed on 2.23 and 2.24: an S4 skin tied
+        as slave to a C3D8 and held at its nodes, and a C3D8 tied as slave to another and held
+        on its tied face (both on coincident nodes: Abaqus holds the master), left the loaded
+        block unsupported (|u| 3e14); a held slave node beyond the tolerance is tied by neither
+        (no 'not active' warning).  The nodes counted are those ccx ties: its walk at the
+        written tolerance (_ccx_ties_beyond), or within it of the master's nearest face where
+        that walk is not followed.  Moving the BC to the master nodes is left to the user:
+        reduced physics (ccx's model is neither Abaqus' solution nor its stop)."""
+        held = getattr(self, "_held_moves", {})
+        own = set(self._surface_member_nodes(master))
+        nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in held and n not in own and
+                 n in self.geom.nodes and (only is None or n in only)]
+        md = self.surfaces.get(master.upper())
+        if not nodes or not md or md[0].startswith("NODE"):
+            return
+        reach = tol if tol is not None else self._pooled_tie_tolloc()
+        hit = self._ccx_ties_beyond(nodes, md, reach)
+        if hit is None:
+            facets, _solid, _skins, why = self._tie_master_facets(md)
+            if why or not facets:
+                return
+            near_of = self._facet_finder(facets, reach)
+            hit = [n for n in nodes if any(d + self._tie_sag(self.geom.nodes[n], facets[j]) <= reach
+                                           for j, d in near_of(self.geom.nodes[n]).items())]
+        if not hit:
+            return
+        whole = [n for n in hit if held[n] >= {1, 2, 3}]
+        self.report.warn(f"{label}: a *BOUNDARY holds {len(hit)} node(s) of its slave surface {slave} "
+                         f"that ccx ties (node {hit[0]}{', ...' if len(hit) > 1 else ''}) in a "
+                         f"displacement: ccx makes no tie equation in a held DOF (that DOF alone: the "
+                         f"node's others stay tied), so in that direction the slave side is held and "
+                         f"the master side is not tied there"
+                         + (f"; {len(whole)} of them are held in all three, so not tied at all"
+                            if whole else "") +
+                         ". Abaqus moves the boundary condition onto the master node where the slave "
+                         "node follows one, and stops where it follows several whose boundary "
+                         "conditions differ (its documentation: slave nodes should not carry boundary "
+                         "conditions). Hold the master surface's nodes instead (or swap the roles).",
+                         once=True)
+        self._reduces(f"{label}: slave nodes held by a *BOUNDARY")
 
     def _note_tied_reactions(self, blocks: List[Block]) -> None:
         """Note where the deck asks for RF and a node a *BOUNDARY holds takes forces through the
@@ -51273,12 +51326,87 @@ class _PostPasses:
                     hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
         for (key, name), what in hits.items():
             kind = "node" if key == "NSET" else "element"
+            if name.startswith("ABQ2CCX_"):         # (one the converter made: no Abaqus card names it)
+                self.report.note(f"{', '.join(dedup(what))} on the converter's {kind} set {name} left "
+                                 f"out: the model has no {kind} for it, and ccx stops on a set it does "
+                                 f"not know.", once=True)
+                continue
             self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
                              f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
                              f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
                              f"documentation does not say whether Abaqus stops on it or ignores it.",
                              once=True)
+        self._emptied_surface_lines(out, gone)
         return [ln for i, ln in enumerate(out) if i not in gone]
+
+    # the cards whose data lines name a surface: first (a distributed surface load or flux, a
+    # *SURFACE line combining surfaces) or in either of the first two fields (a tie, a contact
+    # pair); the parameters that name one (a card that names an emptied surface there goes whole)
+    _SURFACE_LINE_CARDS = {"DSLOAD": 1, "SFILM": 1, "SRADIATE": 1, "DSFLUX": 1, "SURFACE": 1,
+                           "TIE": 2, "CONTACT PAIR": 2}
+    _SURFACE_PARAMS = ("SURFACE", "SLAVE", "MASTER")
+
+    def _emptied_surface_lines(self, out: List[str], gone: set) -> None:
+        """Add to ``gone`` (the line numbers of converted deck ``out`` that _empty_set_lines
+        leaves out) every *SURFACE card whose lines all went (each named an empty set), and
+        every line and card that names such a surface: ccx stops on a surface it does not
+        know, and a *SURFACE card without lines under a *TIE made it loop without end (2 GB of
+        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR line naming it goes (the
+        card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
+        or a *SURFACE line naming it first (that surface may empty in turn), and a card naming
+        it in SURFACE=, SLAVE= or MASTER= goes whole (a *COUPLING with its *KINEMATIC /
+        *DISTRIBUTING card).  One warning per surface."""
+        def norm(x: Optional[str]) -> str:
+            return (x or "").strip().strip('"').strip().upper()
+        cards: List[Tuple[int, str, dict, List[int]]] = []      # (header, keyword, params, data lines)
+        for i, ln in enumerate(out):
+            if ln[:1] == "*":
+                if ln[1:2] != "*":
+                    kw, params = parse_keyword_line(ln.strip())
+                    cards.append((i, kw, params, []))
+            elif cards and ln.strip():
+                cards[-1][3].append(i)
+        emptied: "OrderedDict[str, List[str]]" = OrderedDict()     # surface -> what named it
+        while True:
+            new = [norm(params.get("NAME")) for i, kw, params, data in cards
+                   if kw == "SURFACE" and i not in gone and data and all(j in gone for j in data)
+                   and norm(params.get("NAME")) and norm(params.get("NAME")) not in emptied]
+            if not new:
+                break
+            for name in new:
+                emptied[name] = []
+            for c, (i, kw, params, data) in enumerate(cards):
+                if i in gone and kw != "SURFACE":
+                    continue
+                if kw == "SURFACE" and norm(params.get("NAME")) in emptied:
+                    gone.add(i)
+                    continue
+                hit = next((norm(params.get(k)) for k in self._SURFACE_PARAMS
+                            if norm(params.get(k)) in new), None)
+                if hit:
+                    emptied[hit].append(f"*{kw} card")
+                    gone.add(i)
+                    gone.update(data)
+                    if kw == "COUPLING" and c + 1 < len(cards) and cards[c + 1][1] in ("KINEMATIC", "DISTRIBUTING"):
+                        gone.add(cards[c + 1][0])
+                        gone.update(cards[c + 1][3])
+                    continue
+                width = self._SURFACE_LINE_CARDS.get(kw, 0)
+                for j in data if width else ():
+                    names = [norm(x) for x in out[j].split(",")[:width]]
+                    name = next((x for x in names if x in new), None)
+                    if name and j not in gone:
+                        gone.add(j)
+                        emptied[name].append(f"*{kw} line")
+                if kw in ("TIE", "CONTACT PAIR") and data and all(j in gone for j in data):
+                    gone.add(i)
+        for name, what in emptied.items():
+            self.report.warn(f"Surface {name} left out{' with ' + ', '.join(dedup(what)) + ' on it' if what else ''}: "
+                             f"every line of it names an empty set, so the converted deck has no "
+                             f"*SURFACE {name}, and ccx stops on a surface it does not know (and loops "
+                             f"without end on a *TIE of a surface without lines). The cards act on "
+                             f"nothing; Abaqus' documentation does not say whether Abaqus stops on them "
+                             f"or ignores them.", once=True)
 
     def _state_depvar(self, out: List[str], count: int) -> bool:
         """``out`` (the converted deck, edited in place) with its largest *DEPVAR raised to
@@ -54928,7 +55056,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_offset_solid_knots(blocks)   # likewise
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
         self._plan_tie_masters(blocks)
-        self._warn_held_tie_slaves(blocks)
+        self._plan_held_tie_slaves(blocks)
         self._plan_op_new_rotations(blocks)     # after the planar BCs, which OP=NEW removes too
         self._plan_transformed_rotations(blocks)    # after every other planner adding knot beams
         self._plan_transformed_corners(blocks)      # after it: its 'keep' nodes
