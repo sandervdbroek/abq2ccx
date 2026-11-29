@@ -35682,22 +35682,94 @@ def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
     assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
 
 
-def test_tie_equations_leave_free_what_misses_the_master():
-    # a position tolerance far above Abaqus' default reaches nodes well beyond the master's edge:
-    # their projection misses it (ccx ties none, Abaqus' surface ends there): free, the rows those
-    # of the default tolerance; a row whose DOFs are all held or eliminated elsewhere (a node of a
-    # held master node's coupling): left out, as ccx's tie skips such a DOF
-    deck = overhang_tie(0.0, allfaces=False)
-    wide = deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, POSITION TOLERANCE=100.\n")
-    assert _eq_rows(convert_str(wide)[0]) == _eq_rows(convert_str(deck)[0])
-    held = deck.replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n*NSET, NSET=CP\n60\n*SURFACE, NAME=CPS, "
-                        "TYPE=NODE\nCP\n*NODE\n900, 5., 5., 5.\n*COUPLING, CONSTRAINT NAME=C, REF NODE=900, "
-                        "SURFACE=CPS\n*KINEMATIC\n*BOUNDARY\n900, 1, 6\n*NSET, NSET=MH\n" +
-                        ", ".join(map(str, range(26, 51))) + "\n*BOUNDARY\nMH, 1, 3\n")
-    body, _, rep = convert_str(held)
-    assert "row(s) left out whose every DOF has a *BOUNDARY or is eliminated" in " ".join(rep.text().split())
-    assert "Possible overconstraint" not in rep.text()
+def _tet_master_tie(overhang):
+    """A unit cube of 6 C3D10 (Kuhn's split) below z = 0, its top faces the master, and a C3D8
+    plate 0.25 thick on it (4 x 2) reaching ``overhang`` past its x = 1 edge, its bottom tied (no
+    tolerance: Abaqus' default, 10 % of the longest edge of the top triangles, 0.141)."""
+    ids, nodes = {}, []
 
+    def node(p):
+        k = tuple(round(c, 9) for c in p)
+        if k not in ids:
+            ids[k] = len(ids) + 1
+            nodes.append(f"{ids[k]}, {p[0]:.9g}, {p[1]:.9g}, {p[2]:.9g}")
+        return ids[k]
+    tets, top = [], []
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        c = [[0.0, 0.0, -1.0]]
+        for ax in perm:
+            q = list(c[-1])
+            q[ax] += 1.0
+            c.append(q)
+        if (c[1][0] - c[0][0]) * ((c[2][1] - c[0][1]) * (c[3][2] - c[0][2]) - (c[2][2] - c[0][2]) * (c[3][1] - c[0][1])) - \
+                (c[1][1] - c[0][1]) * ((c[2][0] - c[0][0]) * (c[3][2] - c[0][2]) - (c[2][2] - c[0][2]) * (c[3][0] - c[0][0])) + \
+                (c[1][2] - c[0][2]) * ((c[2][0] - c[0][0]) * (c[3][1] - c[0][1]) - (c[2][1] - c[0][1]) * (c[3][0] - c[0][0])) < 0:
+            c[1], c[2] = c[2], c[1]
+        mid = [[(c[u][k] + c[v][k]) / 2 for k in range(3)] for u, v in ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))]
+        conn = [node(q) for q in c + mid]
+        tets.append(f"{len(tets) + 1}, " + ", ".join(map(str, conn)))
+        for lab, f in (("S1", (0, 1, 2)), ("S2", (0, 3, 1)), ("S3", (1, 3, 2)), ("S4", (2, 3, 0))):
+            if all(abs(c[i][2]) < 1e-12 for i in f):
+                top.append(f"{len(tets)}, {lab}")
+    plate = {}
+    for k, z in enumerate((0.0, 0.25)):
+        for j in range(3):
+            for i in range(5):
+                plate[i, j, k] = len(ids) + 1000 + len(plate)
+                nodes.append(f"{plate[i, j, k]}, {(1.0 + overhang) * i / 4:.9g}, {0.5 * j:.9g}, {z}")
+    bricks = [f"{101 + i + 4 * j}, " + ", ".join(str(plate[i + a, j + b, k]) for k in (0, 1)
+                                               for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) for j in range(2) for i in range(4)]
+    base = [n for k, n in ids.items() if abs(k[2] + 1.0) < 1e-9]
+    return ("*HEADING\ntet master\n*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D10, ELSET=LOW\n" +
+            "\n".join(tets) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(bricks) + "\n*NSET, NSET=BOT\n" +
+            ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" + "\n".join(top) +
+            "\n*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_equations_tie_by_distance_alone():
+    # Abaqus ties a slave node by its distance to the closest point of the master surface, "which
+    # may be on the edge of the master surface or within a facet" ("Mesh tie constraints"): no
+    # rule on where it projects. A plate 0.12 past a C3D10 master's edge (the default tolerance
+    # 0.141): all 15 slave nodes tied (a reach measured from the 6-node faces left 3 free); a
+    # given tolerance above the default reaches past the edge as far as it says
+    body, conv, rep = convert_str(_tet_master_tie(0.12))
+    assert _tie_notes(rep) == [("*TIE T", 15, 0, 0.141421)] and not conv.reduced_physics
+    wide = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*TIE, NAME=T, POSITION TOLERANCE=0.6\n")
+    assert _tie_notes(convert_str(wide)[2]) == [("*TIE T", 49, 0, 0.6)]
+
+
+def test_tie_on_a_rigid_body_stays_ccx_tie():
+    # a tie slave or master on a *RIGID BODY: rows on its nodes hang on ccx's nonlinear rigid
+    # MPCs, and a later *BOUNDARY, OP=NEW on another of its nodes stopped ccx ('*ERROR in
+    # cascade', a corpus deck in its third step); ccx's own tie skips such a slave DOF: the line
+    # keeps ccx's *TIE, as before
+    rb = "*Node\n100, 0.5, 0.5, 3.\n*Rigid Body, ref node=100, elset=B\n"
+    for line in ("SB, SA", "SA, SB"):
+        tie = f"*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\n{line}\n"
+        body, _, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie + rb, held="ABOT", load="BTOP"))
+        assert any(ln.startswith("*TIE, NAME=T1") for ln in body.splitlines()) and not _tie_notes(rep), line
+
+
+def test_tie_equations_overconstrained_by_inconsistent_bcs_warned():
+    # a slave face held at -0.01 and its master at 0 in x: no row satisfies both; ccx would stop
+    # on the row, Abaqus reports the overconstraint: the rows go, warned with the nodes and what
+    # stays (the *BOUNDARY)
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    deck = TWO_BLOCKS_DECK.format(con=tie, held="ABOT", load="BTOP").replace(
+        "*Cload\n", "*Boundary\nBBOT, 1, 1, -0.01\nATOP, 1, 1, 0.\n*Cload\n", 1)
+    _, conv, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    m = re.search(r"\[WARNING\][^\[]*Overconstraint: (\d+) tie equation\(s\) of slave node\(s\) 21, 22, 23, 24 left out", text)
+    assert m and int(m.group(1)) == 4 and "The *BOUNDARY (or that constraint) is kept there" in text, text
+
+
+def test_tie_line_that_ties_nothing_is_warned():
+    # every slave node beyond the tolerance: Abaqus ties none either; warned, with the distance
+    _, conv, rep = convert_str(overhang_tie(0.5, allfaces=False))
+    text = " ".join(rep.text().split())
+    assert "[WARNING]" in rep.text() and "*TIE T: slave SL / master MAS ties no slave node: the nearest lies 0.5 " \
+        "from the master, beyond the position tolerance 0.0707107" in text, text
 
 def test_tie_on_a_shell_master_through_a_rigid_offset():
     # a solid slave half a thickness off a shell master: Abaqus ties it to the shell's side through

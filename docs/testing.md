@@ -329,7 +329,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `ssd_prestressed_bar`: steady-state dynamics on the modes about an NLGEOM preload
 - `equation_rotation_joint`: two beams joined by \*EQUATION on DOFs 1-6 (knots for the rotations)
 - `kinematic_coupling_cards_merged`: two legacy \*KINEMATIC COUPLING cards (or one and a \*COUPLING) on one reference node
-- `tie_slave_trimmed`: a \*TIE slave surface far larger than its master, trimmed
+- `tie_slave_trimmed`: a \*TIE slave surface far larger than its master: the nodes near it tied
 - `tie_default_tolerance`: a \*TIE without POSITION TOLERANCE across a gap: Abaqus' default
 - `tie_equations_nearest`: ties written as equations: each slave node within Abaqus' tolerance tied to its nearest master point, on the shapes ccx's own tie search mis-tied
 - `tie_equation_procedures`: two blocks tied by the converter's equations vs merged: frequency, buckling, implicit and explicit dynamics, heat transfer, coupled

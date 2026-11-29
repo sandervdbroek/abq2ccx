@@ -13518,48 +13518,61 @@ def check_kinematic_coupling_cards_merged(ccx, env, tmp, shared):
     return failures
 
 
-@check("tie_slave_trimmed", "a *TIE slave surface far larger than its master, trimmed")
+@check("tie_slave_trimmed", "a *TIE slave surface far larger than its master: the nodes near it tied")
 def check_tie_slave_trimmed(ccx, env, tmp, shared):
-    # --- a *TIE slave surface trimmed to the faces near its master --------------------------------
+    # --- a *TIE slave surface far larger than its master -------------------------------------
     # A 20 x 20 block tied onto the middle of a 100 x 100 plate whose whole top face is the slave
-    # surface.  ccx ties only the slave nodes opposite the block and prints 'no tied MPC
-    # generated' for every other one; abq2ccx ties the plate through a surface of the slave
-    # faces near the block.  The answer must be the deck's: exactly that of the same
-    # deck with POSITION TOLERANCE=1000 (every face within reach: nothing trimmed, the nodes
-    # off the block have no master face opposite them at any tolerance), with fewer warnings.
+    # surface.  Abaqus ties a slave node by its distance to the closest point of the master
+    # surface, "which may be on the edge of the master surface or within a facet" ("Mesh tie
+    # constraints"): at the default tolerance the plate nodes under the block, written as
+    # equations; the answer must be that of a deck whose slave surface is those nodes alone
+    # (trimmed by hand).  With POSITION TOLERANCE=1000 every plate node lies within the tolerance
+    # of the block's edges, so Abaqus' rule ties them all (ccx's search tied none of the others,
+    # and the converter followed it until the rule was read): counted, not compared.
     failures = 0
     text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
+    X, E, SU, TI = tie_deck_parts(text)
+    base = {n for e, f in SU["BLOCKBASE"][1] for n in (E[e][1][i] for i in _HEX_FACES[f])}
+    lo = [min(X[n][k] for n in base) for k in range(2)]
+    hi = [max(X[n][k] for n in base) for k in range(2)]
+    top = {n for e, f in SU["PLATETOP"][1] for n in (E[e][1][i] for i in _HEX_FACES[f])}
+    near = sorted(n for n in top if all(lo[k] - 1e-9 <= X[n][k] <= hi[k] + 1e-9 for k in range(2)))
+    hand = text.replace("PLATETOP, BLOCKBASE\n", "NEARS, BLOCKBASE\n").replace(
+        "*Tie, name=BlockOnPlate", "*Nset, nset=NEAR\n" + "\n".join(", ".join(map(str, near[i:i + 16]))
+                                                           for i in range(0, len(near), 16)) +
+        "\n*Surface, type=NODE, name=NEARS\nNEAR\n*Tie, name=BlockOnPlate")
     wide = text.replace("adjust=no", "adjust=no, position tolerance=1000.")
-    assert wide != text
+    assert hand != text and wide != text
     res = {}
-    for kind, deck in (("trimmed", text), ("whole", wide)):
+    for kind, deck in (("default", text), ("hand", hand), ("wide", wide)):
         src = os.path.join(tmp, f"tie_trim_{kind}_src.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(deck)
         inp = os.path.join(tmp, f"tie_trim_{kind}.inp")
         convert(src, inp)
         written = open(inp, encoding="utf-8").read()
+        tied = [int(x) for x in re.findall(r"(\d+) slave node\(s\) tied by \*EQUATIONs", written)]
+        if kind == "wide":
+            res[kind] = ({}, tied)
+            continue
         d, status, out = run_ccx(ccx, env, inp)
-        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                     out.count("no tied MPC"), re.findall(r"(\d+) slave node\(s\) tied by \*EQUATIONs", written))
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}, tied)
         shutil.rmtree(d, ignore_errors=True)
-    (a, wa, ta), (b, wb, tb) = res["trimmed"], res["whole"]
+    (a, ta), (b, tb), (_, tw) = res["default"], res["hand"], res["wide"]
     nodes = sorted(set(a) & set(b))
     if len(nodes) == 25:
         scale = max(abs(x) for n in nodes for x in b[n])
         err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-        # (written as equations of the slave nodes within the tolerance, the plate's nodes beyond
-        # the block's edge free at any tolerance: the same rows)
-        ok = err < 1e-12 and scale > 1e-4 and ta and ta == tb and wa == wb == 0
+        ok = err < 1e-12 and scale > 1e-4 and ta == tb == [len(near)] and tw == [len(top)]
         print(f"{'PASS' if ok else 'FAIL'}  tie_slave_trimmed (slave nodes near the master only): 25 "
-              f"block nodes vs the tie of position tolerance 1000, max difference {err:.1e} of max |u| "
-              f"{scale:.4f}; slave nodes tied {ta} / {tb}")
+              f"block nodes vs the slave surface trimmed by hand, max difference {err:.1e} of max |u| "
+              f"{scale:.4f}; slave nodes tied {ta} / {tb} (of {len(near)} under the block); at a "
+              f"tolerance of 1000 {tw} (of {len(top)}: Abaqus' rule, distance alone)")
         failures += 0 if ok else 1
     else:
         print(f"FAIL  tie_slave_trimmed: did not solve ({len(a)} / {len(b)} nodes printed)")
         failures += 1
     return failures
-
 
 def tie_gap_blocks(gap, merged=False):
     """Two blocks of 2 x 2 C3D8 (0.5 x 0.5 x 1), the upper one ``gap`` above the lower, tied
@@ -13588,6 +13601,7 @@ def tie_gap_blocks(gap, merged=False):
             "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, MATERIAL=M\n"
             "*SOLID SECTION, ELSET=UP, MATERIAL=M\n" + tie + "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
             "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n")
+
 
 
 @check("tie_default_tolerance", "a *TIE without POSITION TOLERANCE across a gap: Abaqus' default")

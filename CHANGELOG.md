@@ -47,11 +47,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   the temperature too where a step solves for it, a shell master through θ × d at knot beams;
   the node moved onto the point unless `ADJUST=NO`; faces between two solid elements left out;
   a held slave DOF settled by moving the dependent (Abaqus moves such a BC to the master), a
-  row whose every DOF is held or eliminated elsewhere left out; a node beyond the master's edge
-  by more than a tenth of its facet diagonal free at any tolerance; one note per line with the
-  counts and the tolerance, no reduced-physics flag. Lines the rows cannot carry (shell, membrane
-  and plane slaves, `TIED NSET`, `ADJUST=NO` with a gap in an `NLGEOM` deck, a tied node with a
-  `*TRANSFORM`, a slave node within a shell master, an Abaqus/Explicit deck with a shell master) keep the previous `*TIE` and its rules,
+  row whose BCs it cannot satisfy left out and warned as an overconstraint; slave nodes tied by
+  their distance to the closest master point alone, as Abaqus does; one note per line with the
+  counts and the tolerance (a warning where it ties no node), no reduced-physics flag. Lines the
+  rows cannot carry (shell, membrane and plane slaves, `TIED NSET`, `ADJUST=NO` with a gap in an
+  `NLGEOM` deck, a tied node with a `*TRANSFORM`, a node of a `*RIGID BODY` or kinematic
+  coupling, a slave node within a shell master, an Abaqus/Explicit deck with a shell master) keep the previous `*TIE` and its rules,
   pooled with the deck's other `*TIE` cards only. 100,000 slave nodes on one tie convert in about
   14 s. Validate: `tie_equations_nearest` (the shapes where ccx's search mis-tied, against an
   independent nearest-point projection, and a soft shell master's closed-form slide) and
