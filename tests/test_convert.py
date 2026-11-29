@@ -24707,29 +24707,6 @@ def thin_clamp_tie(two=False):
             "*BOUNDARY\nBOTN, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOPN, 3, 0.01\n*NODE PRINT, NSET=SL\nU\n"
             "*NODE PRINT, NSET=SL2\nU\n*END STEP\n")
 
-def test_tie_master_without_the_far_side_of_a_thin_body():
-    # a master surface of both faces of a plate 0.05 thick, under the default tolerance of 0.141:
-    # ccx tied half the slave nodes through the plate onto its fixed bottom face (they did not
-    # move, on 2.23 and 2.24); Abaqus ties each to its nearest point, on the top face
-    for gap in (0.0, 0.01):
-        body, conv, rep = convert_str(thin_plate_tie(("S2", "S1"), gap))
-        assert "*SURFACE, NAME=MAS_FACING, TYPE=ELEMENT\n1, S2\n2, S2\n3, S2\n4, S2\n" in body
-        assert "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS_FACING\n" in body
-        assert "without the 4 face(s) that slave nodes of SLV lie behind" in rep.text()
-        assert not conv.reduced_physics
-    # the top face alone: nothing to leave out
-    body, _, rep = convert_str(thin_plate_tie(("S2",)))
-    assert "FACING" not in body and "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS\n" in body
-    # one slave surface on both faces (a clamp): both master faces are faced, and ccx tied 2 of 9
-    # nodes on each side through to the far face; one tie per side, each to the faces it faces
-    body, conv, rep = convert_str(thin_clamp_tie())
-    assert "*TIE, NAME=T1, POSITION TOLERANCE=0.141421\nBOTHS_SIDE1, MAS_FACING1\n" in body
-    assert "*TIE, NAME=T1_SIDE2, POSITION TOLERANCE=0.141421\nBOTHS_SIDE2, MAS_FACING2\n" in body
-    assert "*SURFACE, NAME=BOTHS_SIDE1, TYPE=NODE\n" + "".join(f"{n}\n" for n in range(101, 117)) in body
-    assert "*SURFACE, NAME=MAS_FACING1, TYPE=ELEMENT\n1, S2\n2, S2\n3, S2\n4, S2\n" in body
-    assert "lies on 2 sides of master surface MAS" in rep.text() and not conv.reduced_physics
-
-
 def mapped_tie(kind, adeg=70.0, tip=False, twin=False):
     """Blocks of C3D8 mapped from unit cubes, one slave surface tied (no tolerance) to a master of
     both faces of a body between them, or (``twin``) each side tied on its own to its face:
@@ -24818,6 +24795,37 @@ def mapped_tie(kind, adeg=70.0, tip=False, twin=False):
             "*NODE PRINT, NSET=ALLN\nU\n*END STEP\n")
 
 
+def test_tie_default_tolerance_only_where_ccx_search_is_safe():
+    # ccx ties a slave node to the face its search from the nearest face centre ends on (Abaqus:
+    # its nearest point): with Abaqus' larger tolerance it tied nodes through a plate 0.05 thick,
+    # a clamp, a wedge's other face, a ring's other side, a channel's other wall.  Such a tie is
+    # written without the tolerance, as before, warned and flagged; a plain one gets it
+    body, conv, rep = convert_str(thin_plate_tie(("S2",)))
+    assert "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS\n" in body and not conv.reduced_physics
+    flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; its "
+            "own may leave slave nodes untied)")
+    for deck, why in ((thin_plate_tie(("S2", "S1")), "not joined to its nearest one"),
+                      (thin_plate_tie(("S2", "S1"), 0.01), "not joined to its nearest one"),
+                      (thin_clamp_tie(), "not joined"), (thin_clamp_tie(True), "not joined"),
+                      (thin_side_tie("butt"), "more than 60. degrees off its nearest one"),
+                      (mapped_tie("wedge", adeg=70.0), "not joined"), (mapped_tie("wedge", adeg=150.0), "not joined"),
+                      (mapped_tie("wedge", adeg=120.0, tip=True), "more than 60. degrees off"),
+                      (mapped_tie("ring"), "not joined"), (mapped_tie("slot"), "not joined"),
+                      (mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n"),
+                       "a master face between two solid elements")):
+        body, conv, rep = convert_str(deck)
+        assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
+        assert "Abaqus' default position tolerance (" in rep.text() and why in rep.text()
+        assert conv.reduced_physics == [flag] or flag in conv.reduced_physics
+    # each side of the ring on its own, a tip face 20 degrees off the wedge's faces: safe
+    for deck in (mapped_tie("ring", twin=True), mapped_tie("wedge", adeg=140.0, tip=True)):
+        body, conv, _ = convert_str(deck)
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+    # a shell slave on both faces keeps the shell form (its own tolerance), warned
+    _, conv, rep = convert_str(thin_side_tie("shell"))
+    assert "the deck's surfaces are kept" in rep.text()
+
+
 def thin_side_tie(kind):
     """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
     its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
@@ -24850,50 +24858,6 @@ def thin_side_tie(kind):
             "*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\nPLATE, S4\n*TIE, NAME=T\nSLV, MAS\n*BOUNDARY\n"
             "1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n13, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n" + load + "*END STEP\n")
 
-
-def test_tie_split_by_the_masters_sharp_edges():
-    # ccx walks from the nearest master-triangle centre and ties a node to the face it ends on;
-    # a face it lies behind on another smooth sheet of the master (faces joined across edges within
-    # 25 degrees) is one it must not reach: a sharp wedge's other face at any angle (at 70 degrees
-    # its normal is not "opposed", and ccx tied the nodes near the tip through: 19 % off)
-    for adeg in (30.0, 70.0, 150.0):
-        body, conv, rep = convert_str(mapped_tie("wedge", adeg=adeg))
-        assert body.count("*TIE, NAME=T1") == 2 and "lies on 2 sides of master surface MAS" in rep.text()
-        assert not conv.reduced_physics
-    # a tip face 30 degrees from the wedge's faces is a sheet of its own (a node near the tip lies
-    # behind it: tied to it, 0.009 from its nearest point); at 20 degrees one sheet with them
-    body, _, _ = convert_str(mapped_tie("wedge", adeg=120.0, tip=True))
-    assert body.count("*TIE, NAME=T1") == 4
-    body, _, rep = convert_str(mapped_tie("wedge", adeg=140.0, tip=True))
-    assert body.count("*TIE, NAME=T1") == 1 and "FACING" not in body
-    # a thin quarter ring: the facets of one face (15 degrees apart) are one sheet, so its two
-    # sides are the parts, each without the sheet the other faces (inner faces just past the
-    # tolerance stopped ccx's search: 111 % off with a gap of 0.01)
-    body, _, _ = convert_str(mapped_tie("ring"))
-    assert body.count("*TIE, NAME=T1") == 2
-    one = body.split("*SURFACE, NAME=MAS_FACING1, TYPE=ELEMENT\n")[1].split("*")[0].split()
-    assert {x for x in one if x.startswith("S")} in ({"S1"}, {"S2"})
-    # a tongue between two plates faces the far wall across itself: split by its faces
-    body, _, rep = convert_str(mapped_tie("slot"))
-    assert body.count("*TIE, NAME=T1") == 2 and "lies on 2 sides" in rep.text()
-    # faces two elements share (a master given as S6 of a row of elements) are left out
-    deck = mapped_tie("wedge", adeg=70.0, tip=True)
-    body, _, rep = convert_str(deck.replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n"))
-    assert "without the 2 face(s) between two of its elements" in rep.text()
-
-
-def test_tie_butt_joint_and_shell_slave_on_a_thin_master():
-    # a block butted to the end face of a plate thinner than the tolerance: its edge nodes lie
-    # behind the far one of the top / bottom faces, which other edge nodes face; it was flagged
-    # "a folded or very thin master" (the tie is exact): now split, each part without the faces
-    # its nodes must not reach
-    body, conv, rep = convert_str(thin_side_tie("butt"))
-    assert not conv.reduced_physics and "folded" not in rep.text()
-    assert body.count("*TIE, NAME=T") >= 1
-    # a shell slave on both faces: written as node surfaces, which the shell warning says
-    _, conv, rep = convert_str(thin_side_tie("shell"))
-    assert "the slave is written as node surfaces of its nodes, one per side of the master" in rep.text()
-    assert "the deck's surfaces are kept" not in rep.text()
 
 def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
     # a surface is the slave of one balanced pair and the master of another nowhere: ccx loses the

@@ -10841,12 +10841,8 @@ class _Mesh:
                 card = Block(b.keyword, OrderedDict(b.params), b.data)
                 card.params["POSITION TOLERANCE"] = short_real(tied[2], 6)
             label = f"*TIE {params.get('NAME') or ''}".rstrip()
-            name, cards, tol, facing = self._tie_slave_form(f[0], master, card, False, label,
-                                                            tied is not None) \
-                if plain else (None, [], None, master)
-            if isinstance(facing, str) and facing != master:     # (without far faces: _facing_master)
-                f[1] = facing
-                line = ", ".join(f)
+            name, cards, tol = self._tie_slave_form(f[0], master, card, False, label, tied is not None) \
+                if plain else (None, [], None)
             if name == "?":
                 out += self._comment_out(self._tie_shared_text(label, f[0], master),
                                          [emit_keyword("TIE", params), line],
@@ -10868,14 +10864,6 @@ class _Mesh:
                 self.report.note(f"{label}: master surface {master} is node-based; ccx accepts only an "
                                  f"element-based master (the second surface of the line) and stops "
                                  f"('master surface does not exist').", once=True)
-            if isinstance(facing, list):            # (one tie per side of a thin master)
-                out += cards
-                for k, (sl, ms) in enumerate(facing):
-                    side = OrderedDict(params)
-                    if k:
-                        side["NAME"] = self._fresh_name(f"{(params.get('NAME') or 'TIE').strip()}_SIDE{k + 1}")
-                    out += [emit_keyword("TIE", side), f"{sl}, {ms}"]
-                continue
             out += cards + [emit_keyword("TIE", params), line]
         if b.has("NO ROTATION") and rotation_free < len(lines):
             self.report.warn("*TIE, NO ROTATION dropped: ccx ties the surfaces' expanded faces, "
@@ -11075,23 +11063,21 @@ class _Mesh:
                     not self.geom.elements[e][0].upper().startswith(("T2D", "T3D"))) for e in es)
 
     def _tie_slave_form(self, slave: str, master: str, b: Block, pair: bool, label: str,
-                        tied: bool = False) -> Tuple[Optional[str], List[str], Optional[float],
-                                                     Union[str, List[Tuple[str, str]]]]:
+                        tied: bool = False) -> Tuple[Optional[str], List[str], Optional[float]]:
         """The slave surface ccx gets for line ``slave, master`` of tie ``b`` (a *TIE; with
         ``pair`` a TIED *CONTACT PAIR, which the converter writes as a *TIE; ``label`` names it)
         and the POSITION TOLERANCE to write: (name, its *SURFACE cards, tolerance).  Name None:
         the line's own slave; "": no slave node left to tie; "?": a slave sharing nodes with its
         master on an element family the converter has no node form for (the caller comments the
-        line out, _tie_shared_text).  Tolerance None: the card's own, if any.  Fourth: the master
-        surface to write (_facing_master: without far faces of a thin body), or the (slave,
-        master) lines of one tie per side of a thin master.  In turn: a slave
+        line out, _tie_shared_text).  Tolerance None: the card's own, if any.  In turn: a slave
         on membranes, plane or axisymmetric elements -> its nodes (_membrane_node_surface); on
         conventional shells (_shell_tie_slave); sharing nodes with the master
         (_shared_tie_slave); reaching far beyond it (_trimmed_tie_slave; not for ``tied``, a
         TIED NSET's node surface).  A *TIE without POSITION TOLERANCE gets Abaqus' default
         (_membrane_tie_tolerance): ccx's own, 2.5 % of a master triangle's centroid-to-edge
         distance, is 10 to 20 times smaller (probed: two blocks 0.01 apart, every slave node
-        untied, displacements 1e12).  A TIED contact pair's tolerance is its ADJUST, else
+        untied, displacements 1e12) — where ccx's search is safe with it (_tie_ambiguous; else the
+        card stays without one, as before, warned and flagged).  A TIED contact pair's tolerance is its ADJUST, else
         ccx's default: Abaqus ties only the slave nodes in contact at the start ("Defining tied
         contact")."""
         given = b.param("ADJUST" if pair else "POSITION TOLERANCE")
@@ -11100,20 +11086,37 @@ class _Mesh:
                                                   exclude=set(self._surface_member_nodes(master)))
         if name is not None:
             if not name:
-                return "", [], None, master
+                return "", [], None
             tol = self._membrane_tie_tolerance(given, slave, master, b, pair)
             self._plane_tie_checks(slave, name, master, b, pair, tol)
-            return name, cards, tol, master
+            return name, cards, tol
         self._shell_kept = None
         shell = self._shell_tie_slave(slave, master, b, pair)
         if shell is not None and shell[0] is not None:
-            return shell[0], shell[1], shell[2], master
+            return shell[0], shell[1], shell[2]
         reach = shell[2] if shell is not None else None   # (the deck's surfaces, a tolerance ccx reaches)
         tol = self._membrane_tie_tolerance(given, slave, master, b, pair,
                                            node_based=self._is_node_surface(slave))
         if reach is None and not pair and not tied and not (given or "").strip() and tol > 0.0 and \
                 master.upper() in self.surfaces and not self._is_node_surface(master):
-            reach = tol                             # (Abaqus' default, written out)
+            kind, why = self._tie_ambiguous(slave, master, tol)
+            if kind == "safe":
+                reach = tol                         # (Abaqus' default, written out)
+            elif kind == "unknown":
+                self.report.note(f"{label}: Abaqus' default position tolerance is not written ({why}: "
+                                 f"not analysed for ccx's search, which can tie a node to another "
+                                 f"face than its nearest); ccx's own default applies.", once=True)
+            else:
+                self.report.warn(
+                    f"{label}: slave {slave} / master {master}: Abaqus' default position tolerance "
+                    f"({fmt_num(tol)}) is not written: {why}, and with it ccx, which ties a node to "
+                    f"the face its search from the nearest face centre ends on (Abaqus: its nearest "
+                    f"point), can tie nodes to the wrong face (through a thin body, across a "
+                    f"channel or a wedge; up to 80 % off). ccx's own default, 2.5 % of a master "
+                    f"triangle's centroid-to-edge distance, then leaves slave nodes farther than that "
+                    f"untied. Give the tie a POSITION TOLERANCE to choose.", once=True)
+                self._reduces("*TIE written without Abaqus' default position tolerance (ccx's "
+                              "search would misuse it; its own may leave slave nodes untied)")
         name, cards = self._shared_tie_slave(slave, master, what, tol)
         if name is None and not tied:
             try:
@@ -11122,7 +11125,6 @@ class _Mesh:
                 g = None
             name, cards = self._trimmed_tie_slave(slave, master, reach if reach is not None else g,
                                                   label)
-        facing = master
         if name != "?" and name != "" and not tied:
             try:
                 within = reach if reach is not None else pf(given or "")
@@ -11130,21 +11132,17 @@ class _Mesh:
                 within = 0.0
             if within > 0.0:
                 self._note_untied(slave, master, within, label)
-                facing, more = self._facing_master(slave, master, within, label)
-                cards = cards + more
-        self._warn_shell_kept(isinstance(facing, list))
-        return name, cards, reach, facing
+        self._warn_shell_kept()
+        return name, cards, reach
 
-    def _warn_shell_kept(self, split: bool) -> None:
+    def _warn_shell_kept(self) -> None:
         """Warn of a tie on conventional shells that no ccx form makes exact (_shell_tie_slave
-        found the reason), saying what is written: the deck's surfaces, or (``split``) node
-        surfaces of its slave nodes, one per side of a thin master (_facing_master)."""
+        found the reason)."""
         if not getattr(self, "_shell_kept", None):
             return
         what, slave, master, why = self._shell_kept
         self._shell_kept = None
-        kept = ("the slave is written as node surfaces of its nodes, one per side of the master "
-                "(ccx ties their midsurface)" if split else "the deck's surfaces are kept")
+        kept = "the deck's surfaces are kept"
         self.report.warn(f"{what}: slave {slave} / master {master} on conventional shells — Abaqus "
                          f"ties the slave nodes (a shell's reference surface) to the master's reference "
                          f"surface, through a rigid offset where they lie apart, the rotations too "
@@ -11157,98 +11155,90 @@ class _Mesh:
                          f"20-24 %.", once=True)
         self._reduces(f"*TIE on conventional shells: {why}")
 
-    _SHEET_COS = math.cos(math.radians(25.0))   # (_facing_master: faces of one smooth sheet)
+    # (_tie_ambiguous) a master face within the tolerance more than this many degrees off a slave
+    # node's nearest face, or not joined to it through faces within the tolerance, is one ccx's
+    # search could tie the node to instead of its nearest point
+    TIE_SAFE_DEG = 60.0
 
-    def _facing_master(self, slave: str, master: str, tol: float, label: str
-                       ) -> Tuple[Union[str, List[Tuple[str, str]]], List[str]]:
-        """Master surface ``master`` of a tie on solids without the faces ccx could tie slave
-        nodes of ``slave`` to wrongly.  Abaqus ties each slave node to its nearest master point
-        ("Mesh tie constraints"); ccx (gentiedmpc.f) starts at the nearest master-triangle
-        centre, walks across shared edges toward the node and ties it to the face it ends on
-        within the tolerance, which can be the far side of the master (a block on a plate 0.05
-        thick, both plate faces the master, tolerance 0.141: half the slave nodes moved through
-        the plate onto its fixed bottom face, on 2.23 and 2.24).  The master's faces fall into
-        smooth sheets (faces joined across an edge, normals within 25 degrees: a curved
-        surface's facets); for each slave node, a face within the tolerance on another sheet
-        than its nearest face is one it must not be tied to where the node lies behind it
-        (through the master: a thin plate's other face, a wedge's other face at any angle, a
-        tip face) or where that face opposes its nearest face (through the slave: a tongue
-        between two walls).  Interior faces (two elements share them) are left as given.
-        Faces such nodes lie behind and no node faces are left out: (the master's name, its
-        *SURFACE card).  Otherwise the slave nodes are written in parts, each a tie of its own
-        (a node surface) to the master without the faces its nodes must not be tied to and the
-        sheets only other parts face (a face of the other side just past the tolerance stopped
-        ccx's search): ([(slave, master), ...], cards); else (``master``, []).  No node can then
-        reach a face it is not nearest to on another sheet: probed against per-side twins and
-        nearest-point ties on wedges of 20 to 150 degrees, rings, slots, clamps, L-plates and
-        butt joints (review notes)."""
+    def _tie_ambiguous(self, slave: str, master: str, tol: float) -> Tuple[str, str]:
+        """("safe", ""), ("ambiguous", why) or ("unknown", what): whether Abaqus' position
+        tolerance ``tol`` is safe on tie ``slave, master``.  Abaqus ties each slave node to its nearest master point ("Mesh tie
+        constraints"); ccx (gentiedmpc.f) starts at the nearest master-triangle centre and walks
+        across shared edges, and ties the node to the face it ends on where that face's plane
+        lies within the tolerance — the far side of a thin plate, a clamp's other face, a
+        wedge's other face (any angle), a channel's other wall, an inner ring face past a gap:
+        the reviews of this change found each (up to 80 % off a per-side twin, or ccx stopped),
+        and no rule that splits the tie predicts ccx's search on every shape.  So the tie is
+        ambiguous where some slave node has, within the tolerance, a master face more than
+        TIE_SAFE_DEG off its nearest face, or not joined to that face through faces within the
+        tolerance.  A master of solid element faces (S1-S6) or of shell, membrane, rigid or
+        surface element sides (SPOS / SNEG) is analysed; any other ("unknown": shell edges,
+        plane faces, node surfaces) is left as before, without the tolerance."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
-        if not sd or not md or md[0].startswith("NODE") or not tol > 0.0:
-            return master, []
+        if not sd or not md or md[0].startswith("NODE"):
+            return "unknown", "a node-based or undefined surface"
         xyz, types = self.geom.nodes, {}
-        facets: List[Tuple[int, str, List[int], int, Vec, Vec]] = []
+        facets: List[Tuple[List[int], int, Vec]] = []
+        solid: List[int] = []                       # the facets on solid element faces
+        skins = set(self.geom.elsets.get(RIGID_SET, ()))    # (rigid elements: their skins' top half)
         for token, face in md[1]:
             lab = (face or "").upper()
-            if not re.fullmatch(r"S[1-6]", lab):
-                return master, []
             for e in self._resolve_elements(token):
                 info = self.geom.elements.get(e)
-                if info is None or not ccx_type(info[0]).startswith("C3D"):
-                    return master, []
-                fn, corners = self._facet(e, face, types)
-                if corners not in (3, 4) or any(n not in xyz for n in list(fn) + list(info[1])):
-                    return master, []
+                if info is None or any(n not in xyz for n in info[1]):
+                    return "unknown", "a master with undefined elements"
+                typ, conn = info
+                if lab in ("SPOS", "SNEG") and e in skins and len(conn) in (6, 8):
+                    corners = len(conn) // 2
+                    fn = list(conn[corners:])
+                    sign = -1.0 if lab == "SNEG" else 1.0
+                elif lab in ("SPOS", "SNEG") and not ccx_type(typ).startswith("C3D") and len(conn) in (3, 4, 6, 8, 9):
+                    corners = 3 if len(conn) in (3, 6) else 4
+                    fn = list(conn)
+                    sign = -1.0 if lab == "SNEG" else 1.0
+                elif re.fullmatch(r"S[1-6]", lab) and ccx_type(typ).startswith("C3D"):
+                    fn, corners = self._facet(e, face, types)
+                    sign = 1.0
+                    if corners not in (3, 4):
+                        return "unknown", "a master face the converter does not read"
+                    solid.append(len(facets))
+                else:
+                    return "unknown", "a master of other faces than solid faces or element sides"
                 ps = [xyz[n] for n in fn[:corners]]
-                c = vscale(functools.reduce(vadd, ps), 1.0 / corners)
                 nrm = vcross(vsub(ps[2], ps[0]), vsub(ps[3], ps[1])) if corners == 4 else \
                     vcross(vsub(ps[1], ps[0]), vsub(ps[2], ps[0]))
-                inner = vscale(functools.reduce(vadd, [xyz[n] for n in info[1]]), 1.0 / len(info[1]))
-                if vdot(nrm, vsub(c, inner)) < 0.0:
-                    nrm = vscale(nrm, -1.0)
                 if vnorm(nrm) == 0.0:
-                    return master, []
-                facets.append((e, lab, list(fn), corners, c, vunit(nrm)))
+                    return "unknown", "a master with a degenerate face"
+                facets.append((list(fn), corners, vscale(vunit(nrm), sign)))
         own = set(self._surface_member_nodes(master))
         nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in xyz and n not in own]
         if not facets or not nodes:
-            return master, []
-        # interior faces (two elements share them: a master given as S6 of a row of elements):
-        # no node outside the body has its nearest point there, but ccx's walk can end on one
-        # (a wedge whose master held them was 3.6 to 4.8 % off nearest-point ties, per-side ties
-        # too) — left out of the master where other faces remain
-        corners_of = [frozenset(f[2][:f[3]]) for f in facets]
-        touched = set().union(*corners_of)
+            return "safe", ""
+        # faces two solid elements share (a master given as S6 of a row of elements): no node
+        # outside the body is nearest to one, but ccx's search can end there (a wedge 5 % off)
+        keys = {frozenset(facets[j][0][:facets[j][1]]): j for j in solid}
+        touched = set().union(*keys) if keys else set()
         shared: Dict[frozenset, int] = {}
-        for e, (_t, conn) in self.geom.elements.items():
-            if touched.isdisjoint(conn):
+        for e, (typ, conn) in self.geom.elements.items():
+            if touched.isdisjoint(conn) or not ccx_type(typ).startswith("C3D") or e in skins:
                 continue
             for k in range(1, 7):
                 fn, cs = self._facet(e, f"S{k}", types)
-                if cs in (3, 4):
-                    key = frozenset(fn[:cs])
+                key = frozenset(fn[:cs]) if cs in (3, 4) else None
+                if key in keys:
                     shared[key] = shared.get(key, 0) + 1
-        inner = {j for j, key in enumerate(corners_of) if shared.get(key, 0) > 1}
-        # the master's smooth sheets: faces joined across an edge whose normals lie within 25
-        # degrees (a curved surface's facets); a sharper edge (a wedge's tip, a plate's end face)
-        # parts them
-        sheet = list(range(len(facets)))
-
-        def home(j: int) -> int:
-            while sheet[j] != j:
-                sheet[j] = sheet[sheet[j]]
-                j = sheet[j]
-            return j
-        sides: Dict[frozenset, List[int]] = {}
-        for j, f in enumerate(facets):
-            cs = f[2][:f[3]]
-            for a, b in zip(cs, cs[1:] + cs[:1]):
-                sides.setdefault(frozenset((a, b)), []).append(j)
+        inner = {keys[k] for k, c in shared.items() if c > 1}
+        sides: Dict[frozenset, List[int]] = {}      # facet edge -> the facets on it
+        for j, (fn, nc, _n) in enumerate(facets):
+            cs = fn[:nc]
+            for p, q in zip(cs, cs[1:] + cs[:1]):
+                sides.setdefault(frozenset((p, q)), []).append(j)
+        nbr: Dict[int, set] = {}
         for js in sides.values():
-            for i, j in itertools.combinations(js, 2):
-                if vdot(facets[i][5], facets[j][5]) > self._SHEET_COS + 1e-9:   # (25 exactly: apart)
-                    sheet[home(i)] = home(j)
+            for j in js:
+                nbr.setdefault(j, set()).update(js)
         boxes = []
-        for _e, _l, fn, _c, _cc, _n in facets:
+        for fn, _nc, _n in facets:
             ps = [xyz[n] for n in fn]
             boxes.append(([min(p[k] for p in ps) - tol for k in range(3)],
                           [max(p[k] for p in ps) + tol for k in range(3)]))
@@ -11258,97 +11248,37 @@ class _Mesh:
             for key in itertools.product(*[range(math.floor(lo[k] / size), math.floor(hi[k] / size) + 1)
                                            for k in range(3)]):
                 grid.setdefault(key, []).append(j)
-        fronts: Dict[int, set] = {}                 # slave node -> the faces it faces (or has nearest)
-        homes: Dict[int, set] = {}                  # ... the sheets of its nearest faces
-        behinds: Dict[int, set] = {}                # ... the faces it lies behind
+        safe = math.cos(math.radians(self.TIE_SAFE_DEG))
         for n in nodes:
             p = xyz[n]
-            near: List[Tuple[float, int, float]] = []
+            near: Dict[int, float] = {}
             for j in grid.get(tuple(math.floor(p[k] / size) for k in range(3)), []):
-                if j in inner:
-                    continue
                 lo, hi = boxes[j]
                 if all(lo[k] <= p[k] <= hi[k] for k in range(3)):
-                    d = self._facet_distance(p, facets[j][2], facets[j][3])
+                    d = self._facet_distance(p, facets[j][0], facets[j][1])
                     if d is not None and d <= tol:
-                        near.append((d, j, vdot(vsub(p, facets[j][4]), facets[j][5])))
-            if near:
-                # a face of another sheet than the node's nearest face(s) is one ccx may tie it to
-                # wrongly where the node lies behind it (through the master: a thin body, a
-                # wedge's other face at any angle) or where it faces the nearest one across the
-                # slave (through the slave: a tongue between two walls)
-                base = {j for d, j, _s in near if d <= min(near)[0] + 1e-6 * tol}
-                own_sheets = homes[n] = {home(j) for j in base}
-                behinds[n] = {j for _d, j, side in near if j not in base and home(j) not in own_sheets
-                              and (side < -1e-6 * tol or any(vdot(facets[j][5], facets[g][5]) < -0.5
-                                                             for g in base))}
-                fronts[n] = base | {j for _d, j, side in near if side >= -1e-6 * tol} - behinds[n]
-        front = set().union(*fronts.values()) if fronts else set()
-        drop = set().union(*behinds.values()) - front if behinds else set()
-        clash = [n for n in fronts if behinds[n] - drop]    # (behind a face another node faces)
-        if len(inner) < len(facets):
-            drop |= inner
-        if not drop and not clash:
-            return master, []
-
-        def surface(drop: set, tag: str = "") -> Tuple[str, List[str]]:
-            key = ("FACING", slave.upper(), master.upper(), tol, tuple(sorted(drop)))
-            if key in self._mem_surfaces:
-                return self._mem_surfaces[key], []
-            self._reserve_names()
-            sfx = f"_FACING{tag}"                   # (the suffix kept within ccx's name limit)
-            name = self._fresh_name(master[:CCX_NAME_LIMIT - len(sfx)] + sfx)
-            self._mem_surfaces[key] = name
-            return name, [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + [
-                f"{e}, {lab}" for j, (e, lab, *_r) in enumerate(facets) if j not in drop]
-        inside = (f"the {len(inner)} face(s) between two of its elements (no node outside the body "
-                  f"is nearest to one; ccx's search can end there)") if inner and inner <= drop else ""
-        if not clash:
-            name, cards = surface(drop)
-            far = len(drop - inner)
-            what = " and ".join(x for x in (
-                f"the {far} face(s) that slave nodes of {slave} lie behind within the position "
-                f"tolerance (the far side of a thin body)" if far else "", inside) if x)
-            self.report.note(f"{label}: master surface {master} -> {name}, without {what}: ccx ties a "
-                             "node to the face its search from the nearest face centre ends on, Abaqus "
-                             "to its nearest point. Exact.")
-            return name, cards
-        # slave nodes on both sides of a thin master (a clamp): one tie per side — the slave nodes
-        # (in turn) that lie behind no face another of them faces and face no face another lies
-        # behind, each part to the master without the faces its nodes lie behind (and ``drop``):
-        # every node keeps every face it faces, so no node can be tied through
-        # (a part takes the nodes nearest to its sheets: one whose nodes lie on two sides of a
-        # wedge, though compatible, left a 20-degree wedge 1e-3 off its per-side twin)
-        parts: List[Tuple[List[int], set, set, set]] = []
-        for n in sorted(fronts):
-            part = next((q for q in parts if q[3] & homes[n] and not (q[1] & fronts[n]) and
-                         not (behinds[n] & q[2])), None)
-            if part is None:
-                parts.append(([n], set(behinds[n]), set(fronts[n]), set(homes[n])))
-            else:
-                part[0].append(n)
-                part[1].update(behinds[n])
-                part[2].update(fronts[n])
-                part[3].update(homes[n])
-        cards: List[str] = []
-        pairs: List[Tuple[str, str]] = []
-        self._reserve_names()
-        for k, (ns, back, face, _sh) in enumerate(parts, 1):
-            # (nor the faces of the sheets only the other parts face: ccx walks from the nearest
-            # face centre, and such a face just past the tolerance stopped its search, the node
-            # left untied)
-            mine = {home(j) for j in face}
-            others = {j for q in parts if q[2] is not face for j in q[2] if home(j) not in mine}
-            name, more = surface(back | drop | others, str(k))
-            sname = self._fresh_name(slave[:CCX_NAME_LIMIT - len(f"_SIDE{k}")] + f"_SIDE{k}")
-            cards += more + [f"*SURFACE, NAME={sname}, TYPE=NODE"] + [str(n) for n in sorted(ns)]
-            pairs.append((sname, name))
-        self.report.note(f"{label}: slave surface {slave} lies on {len(parts)} sides of master surface "
-                         f"{master} (a clamp on a thin body, a wedge, a slot): written as {len(parts)} "
-                         f"ties, each of the slave nodes on one side to the master faces they face"
-                         + (f", without {inside}" if inside else "") + " — ccx tied some through "
-                         "to the far face; Abaqus ties each node to its nearest point. Exact.")
-        return pairs, cards
+                        near[j] = d
+            if len(near) < 2 and not (near and set(near) <= inner):
+                continue
+            dmin = min(near.values())
+            base = {j for j, d in near.items() if d <= dmin + 1e-6 * tol}
+            joined, todo = set(base), list(base)    # (through faces within the tolerance)
+            while todo:
+                for j in nbr.get(todo.pop(), ()):
+                    if j in near and j not in joined:
+                        joined.add(j)
+                        todo.append(j)
+            for j in near:
+                if j in inner:
+                    return "ambiguous", (f"slave node {n} lies within it of a master face between two "
+                                         f"solid elements")
+                if j not in joined:
+                    return "ambiguous", (f"slave node {n} lies within it of a master face not joined "
+                                         f"to its nearest one through faces within it")
+                if not any(vdot(facets[j][2], facets[g][2]) > safe + 1e-9 for g in base):   # (60: off)
+                    return "ambiguous", (f"slave node {n} lies within it of a master face more than "
+                                         f"{fmt_num(self.TIE_SAFE_DEG)} degrees off its nearest one")
+        return "safe", ""
 
     def _note_untied(self, slave: str, master: str, tol: float, label: str) -> None:
         """Note how many slave nodes of a tie lie farther than its position tolerance ``tol``
@@ -14632,7 +14562,7 @@ class _Mesh:
                 except ValueError:
                     pass
                 label = "*CONTACT PAIR, TIED"
-                slave, cards, tol, facing = self._tie_slave_form(f[0].strip(), f[1].strip(), b, True, label)
+                slave, cards, tol = self._tie_slave_form(f[0].strip(), f[1].strip(), b, True, label)
                 if slave == "?":
                     out += self._comment_out(self._tie_shared_text(label, f[0].strip(), f[1].strip()),
                                              [emit_keyword("TIE", params), f"{f[0]}, {f[1]}"],
@@ -14645,16 +14575,7 @@ class _Mesh:
                     continue
                 if tol is not None:
                     params["POSITION TOLERANCE"] = short_real(tol, 6)
-                if isinstance(facing, list):        # (one tie per side of a thin master)
-                    out += cards
-                    for k, (sl, ms) in enumerate(facing):
-                        side = OrderedDict(params)
-                        if k:
-                            self._synth_counter += 1
-                            side["NAME"] = f"ABQ2CCX_TIED{self._synth_counter}"
-                        out += [emit_keyword("TIE", side), f"{sl}, {ms}"]
-                    continue
-                out += cards + [emit_keyword("TIE", params), f"{slave or f[0]}, {facing}"]
+                out += cards + [emit_keyword("TIE", params), f"{slave or f[0]}, {f[1]}"]
             if out:
                 self.report.note("*CONTACT PAIR, TIED -> *TIE (same slave/master surfaces; ccx "
                                  "ties the nodes with MPCs instead of a contact formulation).",

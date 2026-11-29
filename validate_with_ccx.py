@@ -13195,118 +13195,30 @@ def check_tie_default_tolerance(ccx, env, tmp, shared):
           f"tolerance): top nodes vs the merged mesh, max difference {err:.1e} of max |u| {scale:.4f}; "
           f"'no tied MPC' warnings {wa}")
     failures = 0 if ok else 1
-    # a master of both faces of a plate 0.05 thick (a block 0.01 above it, unlike meshes): the
-    # tolerance reaches the far face, where ccx tied half the slave nodes (they did not move);
-    # Abaqus ties each to its nearest point — the answer of the twin whose master is the top face
-    res = {}
-    for kind, faces in (("both", ("S2", "S1")), ("top", ("S2",))):
-        src = os.path.join(tmp, f"tie_thin_{kind}_src.inp")
-        with open(src, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(thin_plate_tie(faces, 0.01))
-        inp = os.path.join(tmp, f"tie_thin_{kind}.inp")
-        convert(src, inp)
-        d, status, out = run_ccx(ccx, env, inp)
-        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                     out.count("no tied MPC"))
-        shutil.rmtree(d, ignore_errors=True)
-    (a, wa), (b, wb) = res["both"], res["top"]
-    nodes = sorted(set(a) & set(b))
-    if len(nodes) != 16:
-        print(f"FAIL  tie_default_tolerance (thin master): did not solve ({len(a)} / {len(b)} nodes)")
-        return failures + 1
-    scale = max(abs(x) for n in nodes for x in b[n])
-    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-    still = sum(1 for n in nodes if max(abs(x) for x in a[n]) < 1e-12)
-    ok = err < 1e-12 and still == 0 and wa == wb == 0
-    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (master on both faces of a thin plate): the "
-          f"16 slave nodes against the top-face master's twin, max difference {err:.1e} of max |u| "
-          f"{scale:.2e}; {still} unmoved")
-    failures += 0 if ok else 1
-    # one slave surface on both faces of that plate (a clamp): ccx tied some nodes on each side
-    # through to the far face; against the twin that ties each block on its own
-    res = {}
-    for kind, two in (("clamp", False), ("twin", True)):
-        src = os.path.join(tmp, f"tie_clamp_{kind}_src.inp")
-        with open(src, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(thin_clamp_tie(two))
-        inp = os.path.join(tmp, f"tie_clamp_{kind}.inp")
-        convert(src, inp)
-        d, status, out = run_ccx(ccx, env, inp)
-        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                     out.count("no tied MPC"))
-        shutil.rmtree(d, ignore_errors=True)
-    (a, wa), (b, wb) = res["clamp"], res["twin"]
-    nodes = sorted(set(a) & set(b))
-    if len(nodes) != 32:
-        print(f"FAIL  tie_default_tolerance (clamp): did not solve ({len(a)} / {len(b)} nodes)")
-        return failures + 1
-    scale = max(abs(x) for n in nodes for x in b[n])
-    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-    ok = err < 1e-12 and scale > 1e-5 and wa == wb == 0
-    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (one slave surface on both faces of a thin "
-          f"plate): the 32 slave nodes against the twin of one tie per block, max difference {err:.1e} "
-          f"of max |u| {scale:.2e}")
-    failures += 0 if ok else 1
-    # a block butted to the end face of that plate, the master its top, bottom and end faces: the
-    # block's edge nodes lie behind the far one of top and bottom, which is no conflict for faces
-    # at an edge (it was flagged); against the twin whose master is the end face alone
-    res = {}
-    for kind, deck in (("all", thin_side_tie("butt")),
-                       ("end", thin_side_tie("butt").replace("PLATE, S1\nPLATE, S2\nPLATE, S4\n", "PLATE, S4\n"))):
-        src = os.path.join(tmp, f"tie_butt_{kind}_src.inp")
+    # ties where ccx's search, given Abaqus' tolerance, would tie nodes to another face than their
+    # nearest (the far face of a plate 0.05 thick: half a block's nodes tied through; a clamp; a
+    # block butted to the plate's end; a sharp wedge of 70 degrees: 19 % off; a wedge of 120
+    # degrees with its tip face; a thin ring with blocks on both sides; a tongue between two
+    # plates): written as before, without the tolerance, warned and flagged
+    flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; "
+            "its own may leave slave nodes untied)")
+    for what, deck in (("master on both faces of a thin plate", thin_plate_tie(("S2", "S1"), 0.01)),
+                       ("one slave surface on both faces of a thin plate", thin_clamp_tie()),
+                       ("a block butted to a thin plate's end face", thin_side_tie("butt")),
+                       ("sharp wedge of 70 degrees", mapped_tie("wedge", adeg=70.0)),
+                       ("wedge of 120 degrees, tip face in the master", mapped_tie("wedge", adeg=120.0, tip=True)),
+                       ("thin quarter ring", mapped_tie("ring")), ("tongue between two plates", mapped_tie("slot"))):
+        tag = re.sub(r"\W+", "_", what)[:40]
+        src = os.path.join(tmp, f"tie_amb_{tag}_src.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(deck)
-        inp = os.path.join(tmp, f"tie_butt_{kind}.inp")
+        inp = os.path.join(tmp, f"tie_amb_{tag}.inp")
         _rep, conv = convert(src, inp)
-        d, status, out = run_ccx(ccx, env, inp)
-        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                     conv.reduced_physics)
-        shutil.rmtree(d, ignore_errors=True)
-    (a, fa), b = res["all"], res["end"][0]
-    nodes = sorted(set(a) & set(b))
-    if len(nodes) != 12:
-        print(f"FAIL  tie_default_tolerance (butt): did not solve ({len(a)} / {len(b)} nodes)")
-        return failures + 1
-    scale = max(abs(x) for n in nodes for x in b[n])
-    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-    ok = err < 1e-9 and scale > 1e-4 and not fa
-    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (a block butted to a thin plate's end face, "
-          f"its top and bottom in the master): the 12 block nodes against the end-face master's twin, "
-          f"max difference {err:.1e} of max |u| {scale:.2e}; flagged {bool(fa)}")
-    failures += 0 if ok else 1
-    # one slave surface on both faces of a sharp wedge (70 degrees: ccx tied the nodes near the
-    # tip through to the other face, 19 % off, whose normal no test of "opposed" catches), of a
-    # 120-degree wedge with its tip face in the master (nodes near the tip tied to the tip face),
-    # on both sides of a thin quarter ring (its faces' neighbours, 15 degrees apart, one smooth
-    # sheet) and of a tongue between two plates (the far wall faced across the tongue): against
-    # the twin that ties each side to its own face
-    for what, kind, kw in (("sharp wedge of 70 degrees", "wedge", dict(adeg=70.0)),
-                           ("wedge of 120 degrees, tip face in the master", "wedge", dict(adeg=120.0, tip=True)),
-                           ("thin quarter ring", "ring", {}), ("tongue between two plates", "slot", {})):
-        res = {}
-        for twin in (False, True):
-            tag = f"{kind}{int(kw.get('adeg', 0))}_{'twin' if twin else 'one'}"
-            src = os.path.join(tmp, f"tie_{tag}_src.inp")
-            with open(src, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(mapped_tie(kind, twin=twin, **kw))
-            inp = os.path.join(tmp, f"tie_{tag}.inp")
-            convert(src, inp)
-            d, status, out = run_ccx(ccx, env, inp)
-            res[twin] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                         out.count("no tied MPC"))
-            shutil.rmtree(d, ignore_errors=True)
-        (a, wa), (b, wb) = res[False], res[True]     # (unlike counts: listed per tie)
-        nodes = sorted(set(a) & set(b))
-        if not nodes:
-            print(f"FAIL  tie_default_tolerance ({what}): did not solve ({len(a)} / {len(b)} nodes)")
-            failures += 1
-            continue
-        scale = max(abs(x) for n in nodes for x in b[n])
-        err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-        ok = err < 1e-9 and scale > 1e-4
-        print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance ({what}): the {len(nodes)} nodes against the "
-              f"twin of one tie per side, max difference {err:.1e} of max |u| {scale:.2e} ('no tied MPC': "
-              f"{wa} / {wb}, nodes beyond the tolerance)")
+        with open(inp, encoding="utf-8") as fh:
+            ties = [ln for ln in fh.read().splitlines() if ln.startswith("*TIE")]
+        ok = ties and not any("POSITION TOLERANCE" in ln for ln in ties) and flag in conv.reduced_physics
+        print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance ({what}): written without Abaqus' tolerance, "
+              f"as before, and flagged ({len(ties)} *TIE card(s))")
         failures += 0 if ok else 1
     return failures
 
