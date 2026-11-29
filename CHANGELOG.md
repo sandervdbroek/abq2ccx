@@ -279,6 +279,12 @@ entries. The GitHub release notes use the same section.
   full list is below.
 * **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
   gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
+* **Clearer warnings for ccx 2.24 as conda-forge builds it.** A model whose dynamic step follows
+  another step and moves a beam node or a knot is warned that ccx may crash at that step's start
+  (a ccx defect: at random, in one to two of five probed runs on macOS and in every probed run
+  of conda-forge's 2.24 on Linux and Windows). A
+  face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
+  2.24, which conda-forge's build reads correctly.
 
 ### Details
 
@@ -1077,6 +1083,20 @@ entries. The GitHub release notes use the same section.
   - `validate_with_ccx.py`: `rigid_partial_shell_ref` (new, branches on the running ccx);
     `inclined_shell_expansion` converts for the running ccx.
   - Corpus: unchanged for 2.23; for 2.24, 56 decks' reports change in wording, no flag.
+* **conda-forge's ccx 2.24 build** — it carries patches upstream's 2.24 sources lack:
+  face-to-face contact reads a `PRESSURE-OVERCLOSURE=TABULAR` table (upstream's reads the point
+  count from `plconloc(81)` and gives no contact force; probed: 4.29 against 0 on 2.23 and the
+  tag), a rotational SPC on a plane-element node is ignored with a warning (a load there stops it),
+  and malformed input ends in an `*ERROR`. For a 2.24 target the TABULAR warning names the builds
+  and no longer flags reduced physics (still for 2.23); the plane-element rotation note names the
+  builds that crash. New warning: a `*DYNAMIC` step after another step whose `*BOUNDARY` holds a
+  knot or a beam node (any DOF) or a shell node's rotation, in a deck with an amplitude (the
+  converter writes one for Abaqus' ramp): ccx's `knotmpc.f` leaves the amplitude numbers of the
+  knot's SPCs unset and `tempload.f` reads them at the step's start, a crash wherever that memory
+  holds a positive number (2.23 and 2.24 sources alike; macOS at random, 1-3 runs in 10; conda-
+  forge's 2.24 on Linux and Windows every time in CI, `transform_knot_dynamic`). No corpus deck has
+  the pattern. `docs/testing.md` says how to run the suite on that build (macOS arm64: every check
+  passes).
 
 * **ccx 2.23 defects that 2.24 fixes, flagged for a 2.23 target** (task 189, item 3, section E
   of the November review; nothing for 2.24), each with its rule in the docstring and probed on
