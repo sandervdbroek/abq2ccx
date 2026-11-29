@@ -33980,11 +33980,11 @@ RF
 def test_rf_warned_at_held_shell_nodes_on_a_solid():
     """PR #65 review: an S4 skin sharing nodes 5-8 with a C3D8, held there, printed RF 0 at every
     node for an applied (4, 0, -2) on ccx 2.23 and 2.24 (a B31 end on a held solid node: a total
-    of (-4.15, 0.06, 3.5) for (5, 0, -2)): ccx joins them by its own knot equations, which its RF
+    of (-2.85, 0.36, -0.5) for (5, 0, -3)): ccx joins them by its own knot equations, which its RF
     leaves out, and no converter node holds the rest: warned where the deck asks for RF, no
     flag.  A solid held alone is not warned."""
     body, conv, rep = convert_str(T193_SKIN)
-    assert "RF at held node(s) 5, 6, 7, 8 (shell, membrane or beam nodes on a solid) is short" in rep.text()
+    assert "RF at held node(s) 5, 6, 7, 8 (shell, membrane, beam or truss nodes on a solid) is short" in rep.text()
     assert not conv.reduced_physics, conv.reduced_physics
     plain = T193_SKIN.replace("*ELEMENT, TYPE=S4, ELSET=SKIN\n2, 5,6,7,8\n*SHELL SECTION, ELSET=SKIN, "
                               "MATERIAL=S\n0.2\n", "")
@@ -34003,6 +34003,119 @@ def test_rf_warned_at_a_held_coupling_reference_node_on_a_beam():
     free = T193_COUP_BEAM.replace("*ELEMENT, TYPE=B31, ELSET=BM\n5, 100, 101\n", "").replace(
         "*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT\n0.2, 0.2\n0., 0., -1.\n", "").replace("101, 3, 1.\n", "")
     assert "RF at held node" not in convert_str(free)[2].text()
+
+
+T193_M3D8R_C3D20 = """*HEADING
+p4
+*NODE
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,0,0,1
+6,1,0,1
+7,1,1,1
+8,0,1,1
+9,.5,0,0
+10,1,.5,0
+11,.5,1,0
+12,0,.5,0
+13,.5,0,1
+14,1,.5,1
+15,.5,1,1
+16,0,.5,1
+17,0,0,.5
+18,1,0,.5
+19,1,1,.5
+20,0,1,.5
+*ELEMENT, TYPE=C3D20, ELSET=B
+1, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+17,18,19,20
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*ELEMENT, TYPE=M3D8R, ELSET=SKIN
+2, 5,6,7,8,13,14,15,16
+*MEMBRANE SECTION, ELSET=SKIN, MATERIAL=S
+0.2
+*NSET, NSET=SUP
+5,6,7,8,13,14,15,16
+*NSET, NSET=BOTF
+1,2,3,4,9,10,11,12
+*STEP
+*STATIC
+*BOUNDARY
+SUP, 1, 3
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+T193_TRUSS_ON_SOLID = """*HEADING
+p3
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*NODE
+9, -1.,0.,1.
+*ELEMENT, TYPE=T3D2, ELSET=TR
+2, 9, 5
+*SOLID SECTION, ELSET=TR, MATERIAL=S
+0.01
+*NSET, NSET=SUP
+5,6,7,8,9
+*NSET, NSET=BOTF
+1,2,3,4
+*STEP
+*STATIC
+*BOUNDARY
+5,1,3
+6,1,3
+7,1,3
+8,1,3
+9,2,3
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+9, 1, -3.
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+
+def test_rf_warning_not_on_quadratic_membranes_on_a_solid():
+    """PR #65 re-review: an M3D8R (or M3D8) on a C3D20, held at the shared nodes, was warned
+    although the converter writes the membrane as solids on nodes of their own and prints their
+    copies with the set: total (-8, 0, 4) exactly on ccx 2.23 and 2.24 -- not warned now."""
+    for typ in ("M3D8R", "M3D8"):
+        body, conv, rep = convert_str(T193_M3D8R_C3D20.replace("TYPE=M3D8R", f"TYPE={typ}"))
+        assert "RF at held node" not in rep.text(), (typ, rep.text())
+
+
+def test_rf_warning_on_trusses_on_a_solid():
+    """PR #65 re-review: a T3D2 on a held C3D8 node was left out of the warning, yet that node
+    prints the truss's (3, 0, 0) alone and the set (-2.85, 0.36, -0.5) for an applied (1, 0, -2),
+    on ccx 2.23 and 2.24: warned now (no converter copy there: ccx's own knot)."""
+    body, conv, rep = convert_str(T193_TRUSS_ON_SOLID)
+    assert "RF at held node(s) 5 (shell, membrane, beam or truss nodes on a solid) is short" in rep.text()
+    assert not conv.reduced_physics, conv.reduced_physics
 
 
 if __name__ == "__main__":

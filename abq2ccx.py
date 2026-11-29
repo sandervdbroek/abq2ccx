@@ -48302,25 +48302,26 @@ class _Output:
     def _warn_partial_reactions(self, blocks: List[Block], held: set) -> None:
         """Warn, where the deck asks for RF, of held nodes part of whose reaction goes through
         equations no converter node can print (PR #65 review; probed on 2.23 and 2.24): a node
-        that a shell, membrane or beam (not a truss) shares with a solid element, which ccx
-        joins to it by its own knot equations (an S4 skin held where it meets a C3D8 printed RF
-        0 at every node for an applied (4, 0, -2); a B31 end on a held solid node, a total of
-        (-4.15, 0.06, 3.5) for (5, 0, -2)), and the reference node of a coupling (written as a
-        *RIGID BODY or *EQUATIONs) that belongs to an element: RF there is that node's elements'
-        forces alone (a beam's (0, 0, -1) for (-4, -2, -1)), unless _plan_free_ref_nodes gave it
-        a free node.  The solution is not affected: a warning, no reduced-physics flag."""
+        that a shell, membrane, beam or truss shares with a solid element, which ccx joins to it
+        by its own knot equations (an S4 skin held where it meets a C3D8 printed RF 0 at every
+        node for an applied (4, 0, -2); a B31 end on a held solid node a total of (-2.85, 0.36,
+        -0.5) for (5, 0, -3), a T3D2 end the same for (1, 0, -2), its node the truss's (3, 0, 0)
+        alone) — not a quadratic membrane written as solids on nodes of its own (_qmem), whose
+        copies _rf_print_set prints with the set (exact) — and the reference node of a coupling
+        (written as a *RIGID BODY or *EQUATIONs) that belongs to an element: RF there is that
+        node's elements' forces alone (a beam's (0, 0, -1) for (-4, -2, -1)), unless
+        _plan_free_ref_nodes gave it a free node.  The solution is not affected: a warning, no reduced-physics flag."""
         _ties, carried = self._rf_tie_map()
         expanded, solid = set(), set()
-        for t, conn in self.geom.elements.values():
+        for e, (t, conn) in self.geom.elements.items():
             c = ccx_type(t)
             if c.startswith("C3D"):
                 solid.update(conn)
-            elif c in SHELL_TYPES or c.startswith("M3D") or \
-                    (c in BEAM_TYPES and not c.startswith(("T2D", "T3D"))):
+            elif (c in SHELL_TYPES or c.startswith("M3D") or c in BEAM_TYPES) and e not in self._qmem:
                 expanded.update(conn)
         why: "OrderedDict[int, str]" = OrderedDict()
         for n in sorted(held & expanded & solid):
-            why[n] = "shell, membrane or beam nodes on a solid"
+            why[n] = "shell, membrane, beam or truss nodes on a solid"
         for b in blocks:
             if b.keyword in ("COUPLING", "KINEMATIC COUPLING", "DISTRIBUTING COUPLING"):
                 ref = self._ref_node(b)
@@ -48331,7 +48332,7 @@ class _Output:
             self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
                              f"{' ...' if len(nodes) > 8 else ''} ({', '.join(dedup(why.values()))}) "
                              f"is short: part of their reaction goes through equations (ccx's "
-                             f"knots between shells or beams and solids, a coupling's rigid body or "
+                             f"knots between shells, beams or trusses and solids, a coupling's rigid body or "
                              f"*EQUATIONs) that ccx's RF leaves out, and no node the converter "
                              f"writes holds the rest, so the RF printed there and the totals of "
                              f"sets holding them miss it. The solution is not affected.", once=True)
