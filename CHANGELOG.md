@@ -13,6 +13,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Shell skins tied to solids by equations too.** A shell surface tied to the face of a solid
+  part (a skin on a block, a shell edge standing on a solid face) is now written as equations
+  on the shell nodes' translations, like the solid ties: CalculiX's own tie is no longer used
+  there, so a boundary condition on a tied shell node no longer drops the tie at that node, and
+  the tie no longer joins the deck's other ties in CalculiX's shared search. The answer is the
+  merged mesh's, as before; `NO THICKNESS` now moves the shell nodes onto the solid face, as
+  Abaqus does. Shell nodes off the solid face, shells with a section offset, shell-to-shell ties
+  and heat-transfer or Abaqus/Explicit decks keep their previous forms.
 * **Ties across unlike meshes carry a uniform stress exactly.** A tie written as equations now
   averages the master over each slave node's share of the slave surface, Abaqus/Standard's
   default (surface-to-surface) formulation, where Abaqus uses it: a uniform stress or
@@ -45,6 +53,27 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Shell slaves on solid faces as equations** — `_tie_equation_plan` takes a slave of
+  conventional shells' nodes (`_shell_tie_nodes`: every element at a node a conventional shell
+  of a read thickness without a section `OFFSET`; the master's own nodes are not tied and not
+  looked at) on a master of solid faces in a mechanical Abaqus/Standard deck, the slave nodes no
+  knots: rows on DOFs 1-3 only (a solid master has no rotations, so Abaqus ties none), with the
+  surface-to-surface weights on linear `SPOS` / `SNEG` faces, node to surface on shell edges
+  (noted as such), node-based slaves and tied pairs. Distances are Abaqus': from the shell's
+  side (half the thickness off the node) unless `NO THICKNESS` or a node-based slave; a node on
+  the face (within a thousandth of the thickness) is tied, one within the tolerance but off the
+  face keeps the line on `_shell_tie_slave` (Abaqus ties it through a rigid offset: warned there,
+  as before), as does `ADJUST=NO` with such a node; with `NO THICKNESS` the nodes within the
+  tolerance are moved onto the face and tied. A line that ties no node warns with the distance
+  from the shell's side. {SIZE} Validate `tie_shell_skin_equations` (an `S4` skin on a `C3D8`
+  cantilever against the merged mesh: static, a BC on slave DOFs, frequency, NLGEOM with a 30°
+  turn of the fixed end).
+* **Nearest master points far from the origin** — `face_nearest`'s Newton iteration took a step
+  of 1e-13 of the face as converged, but where the coordinates are some 500 times the face size
+  or more its last steps are roundoff above that, so a third of such points fell back to the
+  nearest edge point: a tie row (unreleased equation ties above) at the wrong point, or a node
+  left untied. A step of 1e-9 of the face now counts as converged (and an iteration that ends
+  below 1e-6). Unit test `test_face_nearest_far_from_the_origin`.
 * **Surface-to-surface tie weights** — `_mortar_weights` (dual mortar): per linear slave face the
   master faces facing it are projected onto its plane, clipped (`clip_convex`) and integrated
   (`polygon_points`, a degree-4 rule on a fan of triangles; `face_natural_2d`), giving

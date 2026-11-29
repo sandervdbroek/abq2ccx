@@ -23976,38 +23976,40 @@ def _skin(tie="*Tie, name=T1\nSKIN, TOP\n", z="0.", face=", SPOS", off="", n2="2
 def test_tie_of_shells_on_solid_faces_ties_their_nodes():
     # Abaqus ties a shell's nodes; ccx ties the faces of the solid it expands the shell to, half
     # the thickness off (probed: SPOS / SNEG / both 1-14 % off the merged mesh, the node surface
-    # exact) -> a node surface of the slave nodes on the master, Abaqus' tolerance written out
-    for face in (", SPOS", ", SNEG", ""):                    # "": a double-sided surface
-        body, conv, rep = convert_str(_skin(face=face))
-        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3", "6", "5"]
-        assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"]
-        assert "whose nodes lie on the solid master faces" in rep.text() and not conv.reduced_physics
-    assert _card_at(body, "*SURFACE, NAME=SKIN") == ["END, SPOS", "END, SNEG"]     # (ccx stopped on it)
-    # a node surface of shell nodes: those on the master; a master node stays out (ccx loops)
-    nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
-    body, conv, _ = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
-    assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"] and not conv.reduced_physics
-    body, conv, _ = convert_str(_skin(n2="15"))
-    assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
-    assert not conv.reduced_physics
-    # NO ROTATION is moot on a solid master; a TIED contact pair gets its own tolerance
-    _, conv, _ = convert_str(_skin(tie="*Tie, name=T1, no rotation\nSKIN, TOP\n"))
-    assert not conv.reduced_physics
-    body, conv, _ = convert_str(_skin(tie="*Surface Interaction, name=SI\n*Contact Pair, interaction=SI, "
-                                          "tied\nSKIN, TOP\n"))
-    assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.025") == ["SKIN_NODES, TOP"]
-    assert not conv.reduced_physics
-    # a shell edge on a solid face (a T joint): its nodes (the edge faces clamp what Abaqus hinges)
-    tee = ("*Node\n31, 0., 0., 0.\n32, 1., 0., 0.\n33, 1., 0., 1.\n34, 0., 0., 1.\n41, 0., -.5, -1.\n"
-           "42, 1., -.5, -1.\n43, 1., .5, -1.\n44, 0., .5, -1.\n45, 0., -.5, 0.\n46, 1., -.5, 0.\n47, 1., .5, 0.\n"
-           "48, 0., .5, 0.\n*Element, type=S4, elset=SH\n3, 31, 32, 33, 34\n*Element, type=C3D8, elset=BLK\n"
-           "41, 41, 42, 43, 44, 45, 46, 47, 48\n*Material, name=M\n*Elastic\n200000., 0.3\n*Shell Section, "
-           "elset=SH, material=M\n0.1\n*Solid Section, elset=BLK, material=M\n*Surface, name=FOOT\n3, E1\n"
-           "*Surface, name=TOP\n41, S2\n*Tie, name=T1\nFOOT, TOP\n")
-    body, conv, _ = convert_str(tee)
-    assert _card_at(body, "*SURFACE, NAME=FOOT_NODES, TYPE=NODE") == ["31", "32"]
-    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["FOOT_NODES, TOP"]
-    assert not conv.reduced_physics
+    # exact) -> a node surface of the slave nodes on the master, Abaqus' tolerance written out (the
+    # route of the lines the equations leave: _tie_equation_plan held off)
+    with _ties_left_to_ccx():
+        for face in (", SPOS", ", SNEG", ""):                    # "": a double-sided surface
+            body, conv, rep = convert_str(_skin(face=face))
+            assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3", "6", "5"]
+            assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"]
+            assert "whose nodes lie on the solid master faces" in rep.text() and not conv.reduced_physics
+        assert _card_at(body, "*SURFACE, NAME=SKIN") == ["END, SPOS", "END, SNEG"]     # (ccx stopped on it)
+        # a node surface of shell nodes: those on the master; a master node stays out (ccx loops)
+        nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
+        body, conv, _ = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
+        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"] and not conv.reduced_physics
+        body, conv, _ = convert_str(_skin(n2="15"))
+        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
+        assert not conv.reduced_physics
+        # NO ROTATION is moot on a solid master; a TIED contact pair gets its own tolerance
+        _, conv, _ = convert_str(_skin(tie="*Tie, name=T1, no rotation\nSKIN, TOP\n"))
+        assert not conv.reduced_physics
+        body, conv, _ = convert_str(_skin(tie="*Surface Interaction, name=SI\n*Contact Pair, interaction=SI, "
+                                              "tied\nSKIN, TOP\n"))
+        assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.025") == ["SKIN_NODES, TOP"]
+        assert not conv.reduced_physics
+        # a shell edge on a solid face (a T joint): its nodes (the edge faces clamp what Abaqus hinges)
+        tee = ("*Node\n31, 0., 0., 0.\n32, 1., 0., 0.\n33, 1., 0., 1.\n34, 0., 0., 1.\n41, 0., -.5, -1.\n"
+               "42, 1., -.5, -1.\n43, 1., .5, -1.\n44, 0., .5, -1.\n45, 0., -.5, 0.\n46, 1., -.5, 0.\n47, 1., .5, 0.\n"
+               "48, 0., .5, 0.\n*Element, type=S4, elset=SH\n3, 31, 32, 33, 34\n*Element, type=C3D8, elset=BLK\n"
+               "41, 41, 42, 43, 44, 45, 46, 47, 48\n*Material, name=M\n*Elastic\n200000., 0.3\n*Shell Section, "
+               "elset=SH, material=M\n0.1\n*Solid Section, elset=BLK, material=M\n*Surface, name=FOOT\n3, E1\n"
+               "*Surface, name=TOP\n41, S2\n*Tie, name=T1\nFOOT, TOP\n")
+        body, conv, _ = convert_str(tee)
+        assert _card_at(body, "*SURFACE, NAME=FOOT_NODES, TYPE=NODE") == ["31", "32"]
+        assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["FOOT_NODES, TOP"]
+        assert not conv.reduced_physics
 
 
 def test_tie_of_shells_with_a_section_offset_knots_their_nodes():
@@ -24055,12 +24057,14 @@ def test_tie_of_shells_with_no_exact_ccx_form_is_reduced():
         assert any(ln == "SKIN, TOP" or ln == "TOP, SKIN" for ln in body.splitlines())    # kept
         return [r.split(": ", 1)[1] for r in conv.reduced_physics]
     # the shell's face on the block, its nodes half the thickness above: Abaqus ties them through
-    # a rigid offset (the touching face 0.2-2.6 % off, the node surface 4-8 %); with NO THICKNESS too
+    # a rigid offset (the touching face 0.2-2.6 % off, the node surface 4-8 %); with NO THICKNESS
+    # and ADJUST=NO too (NO THICKNESS alone: moved onto the face, equations)
     off = ["slave shell nodes off the master surface (Abaqus ties them through a rigid offset)"]
     assert why(_skin(z="-0.05")) == off
-    assert why(_skin(z="-0.05", tie="*Tie, name=T1, no thickness\nSKIN, TOP\n")) == off
-    body, conv, _ = convert_str(_skin(z="-0.5"))                # beyond the tolerance: no tie
-    assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv.reduced_physics
+    assert why(_skin(z="-0.05", tie="*Tie, name=T1, no thickness, adjust=no\nSKIN, TOP\n")) == off
+    body, conv, rep = convert_str(_skin(z="-0.5"))              # beyond the tolerance: no tie
+    assert _tie_notes(rep) == [("*TIE T1", 0, 4, 0.141421)] and not conv.reduced_physics
+    assert "ties no slave node: the nearest lies 0.45 from the master" in " ".join(rep.text().split())
     # a master on shells
     assert why(_skin(tie="*Tie, name=T1\nTOP, SKIN\n")) == [
         "a master surface on shells (Abaqus ties to their reference surface, ccx to a face of its "
@@ -24159,7 +24163,10 @@ def test_tied_pair_keeps_a_faceless_shell_slave_line():
             "*Shell Section, elset=SH, material=M\n0.1\n*Surface, name=TOP\nBLK, S2\n*Surface, name=SK\nSH\n"
             "*Surface Interaction, name=I\n*Contact Pair, interaction=I, tied\nSK, TOP\n*Nset, nset=FIX\n"
             "1, 2, 3, 4\n*Boundary\nFIX, 1, 3\n*Step\n*Static\n*Cload\n205, 3, 1.\n*End Step\n")
-    body, conv, rep = convert_str(deck)
+    body, conv, rep = convert_str(deck)                 # (equations: _tie_equation_plan)
+    assert _tie_notes(rep) == [("*CONTACT PAIR, TIED", 6, 0, 0.0375)] and not conv.reduced_physics
+    with _ties_left_to_ccx():
+        body, conv, rep = convert_str(deck)
     assert _card_at(body, "*SURFACE, NAME=SK") == ["SH, SPOS", "SH, SNEG"] and not conv.reduced_physics
     assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1") == ["SK_NODES, TOP"]
     # an untied pair keeps today's form: the line left out (ccx has no double-sided surface)
@@ -35665,7 +35672,7 @@ def test_tie_equations_on_quadratic_faces():
 def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
     # ADJUST=NO with a gap in a deck that runs NLGEOM: Abaqus turns the gap with the master, linear
     # rows (and ccx's tie) do not: the line keeps ccx's *TIE, as before; so do a TIED NSET and a
-    # shell slave (their own forms)
+    # shell slave whose nodes lie off the master face (Abaqus' rigid offset: their own forms)
     nl = overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n").replace("*STEP\n", "*STEP, NLGEOM\n")
     body, _, rep = convert_str(nl)
     assert [ln for ln in body.splitlines() if ln.startswith("*TIE")] == ["*TIE, NAME=T, ADJUST=NO"] and not _tie_notes(rep)
@@ -35673,8 +35680,8 @@ def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
     tied = overhang_tie(0.0).replace("*TIE, NAME=T\n", "*NSET, NSET=TN\n60, 61\n*TIE, NAME=T, TIED NSET=TN\n")
     body, _, rep = convert_str(tied)
     assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
-    body, _, rep = convert_str(_skin())
-    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"] and not _tie_notes(rep)
+    body, _, rep = convert_str(_skin(z="-0.05"))
+    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.191421") == ["SKIN, TOP"] and not _tie_notes(rep)
     # a tied node with a *TRANSFORM: its local DOFs and an OP=NEW's helper form know ccx's tie
     tr = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
                                                     "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n")
@@ -36563,6 +36570,67 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     text = " ".join(rep.text().split())
     assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
     assert "is coarser than its master" not in text
+
+
+def test_tie_of_shell_slaves_on_solid_faces_by_equations():
+    # shell slave nodes on a solid master face: Abaqus ties each at its closest point in the
+    # translations (a solid master has no rotations to tie): rows u = sum N_i u_i on DOFs 1-3 of
+    # the shell nodes, the merged mesh's answer (probed on 2.23 and 2.24: static, frequency,
+    # buckling, dynamics, NLGEOM with a 30 degree turn, 0 apart); no *TIE left for ccx's search
+    for face in (", SPOS", ", SNEG", ""):
+        body, conv, rep = convert_str(_skin(face=face))
+        assert _tie_notes(rep) == [("*TIE T1", 4, 0, 0.141421)] and not conv.reduced_physics
+        assert not any(ln.startswith("*TIE") for ln in body.splitlines())
+        rows = _eq_rows(body)
+        assert len(rows) == 12 and {r[0][0] for r in rows} == {2, 3, 5, 6}
+        assert all(d in (1, 2, 3) for r in rows for _, d, _ in r)
+        assert "in the shell nodes' translations" in " ".join(rep.text().split())
+    # a node surface (node to surface), a node of the master itself (not tied)
+    nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
+    _, conv, rep = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
+    assert _tie_notes(rep) == [("*TIE T1", 2, 1, 0.0707107)] and "rule: a node-based slave" in rep.text()
+    _, conv, rep = convert_str(_skin(n2="15"))
+    assert _tie_notes(rep) == [("*TIE T1", 3, 0, 0.141421)] and "1 node(s) of the master itself" in rep.text()
+    # NO THICKNESS: the distance from the reference surface, the nodes moved onto the face
+    body, conv, rep = convert_str(_skin(z="-0.05", tie="*Tie, name=T1, no thickness\nSKIN, TOP\n"))
+    assert _tie_notes(rep) == [("*TIE T1", 4, 0, 0.141421)] and not conv.reduced_physics
+    assert all(_node_xyz(body)[n][2] == -0.05 for n in (2, 3, 5, 6))
+    # a BC on a slave DOF: the tie kept, its dependent moved to the master (ccx's tie dropped it)
+    held = _skin(step=S4_SKIN_STEP.replace("BASE, 1, 3\n", "BASE, 1, 3\n2, 2, 2\n"))
+    rows = _eq_rows(convert_str(held)[0])
+    assert len(rows) == 12 and not any(r[0][:2] == (2, 2) for r in rows)
+    # a shell edge on a solid face (a T joint): node to surface
+    tee = ("*Node\n31, 0., 0., 0.\n32, 1., 0., 0.\n33, 1., 0., 1.\n34, 0., 0., 1.\n41, 0., -.5, -1.\n"
+           "42, 1., -.5, -1.\n43, 1., .5, -1.\n44, 0., .5, -1.\n45, 0., -.5, 0.\n46, 1., -.5, 0.\n47, 1., .5, 0.\n"
+           "48, 0., .5, 0.\n*Element, type=S4, elset=SH\n3, 31, 32, 33, 34\n*Element, type=C3D8, elset=BLK\n"
+           "41, 41, 42, 43, 44, 45, 46, 47, 48\n*Material, name=M\n*Elastic\n200000., 0.3\n*Shell Section, "
+           "elset=SH, material=M\n0.1\n*Solid Section, elset=BLK, material=M\n*Surface, name=FOOT\n3, E1\n"
+           "*Surface, name=TOP\n41, S2\n*Tie, name=T1\nFOOT, TOP\n")
+    _, conv, rep = convert_str(tee)
+    assert _tie_notes(rep) == [("*TIE T1", 2, 0, 0.141421)] and "rule: shell edges" in rep.text()
+    # today's forms stay: nodes off the face (a rigid offset), a section OFFSET (knots), a step
+    # solving for temperatures (no shell temperature)
+    for deck in (_skin(z="-0.05"), _skin(off=", offset=0.5")):
+        body, _, rep = convert_str(deck)
+        assert not _tie_notes(rep) and any(ln.startswith("*TIE") for ln in body.splitlines())
+
+
+def test_face_nearest_far_from_the_origin():
+    # points inside a face whose coordinates are some 200 to 2000 times its size: Newton's last
+    # steps are roundoff (1e-16 x coordinates / size), which an absolute 1e-13 never reached, so
+    # a third of such points fell back to the nearest edge point (a tie row at the wrong point,
+    # or none: 0.024 off on a 315 x 315 skin over a 200 x 200 block)
+    ps = [(85.0, 9.5, 1.0), (85.0, 10.0, 1.0), (85.5, 10.0, 1.0), (85.5, 9.5, 1.0)]
+    assert A.face_nearest(ps, (85.07936508, 9.523809524, 1.0))[0] < 1e-12
+    random.seed(3)
+    for _ in range(200):
+        x0, y0, h = 1000.0 + random.random(), 700.0 + random.random(), random.choice((1.0, 0.5))
+        ps = [(x0, y0, 5.0), (x0, y0 + h, 5.0), (x0 + h, y0 + 1.1 * h, 5.0 + 0.3 * h), (x0 + h, y0, 5.0)]
+        a, b = random.uniform(-0.98, 0.98), random.uniform(-0.98, 0.98)
+        N = A._shape("area", 4, a, b)[0]
+        p = tuple(sum(N[i] * ps[i][k] for i in range(4)) for k in range(3))
+        d, a2, b2 = A.face_nearest(ps, p)
+        assert d < 1e-9 and abs(a2 - a) < 1e-6 and abs(b2 - b) < 1e-6
 
 
 if __name__ == "__main__":

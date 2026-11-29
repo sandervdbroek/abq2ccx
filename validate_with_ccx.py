@@ -14334,6 +14334,93 @@ def check_tie_equation_procedures(ccx, env, tmp, shared):
     return failures
 
 
+def tie_skin_deck(merged, step):
+    """An S4 skin (0.5 thick) on the top face of a C3D8 cantilever (20 x 4 x 2, 8 x 2 x 2): with
+    ``merged`` the skin on the block's own nodes, else on nodes of its own tied by a *TIE (slave
+    SKIN's SNEG side, master the block's top faces); ``step``: static, static_bc (a BC on the
+    skin's y = 0 edge, slave DOFs whose master is free), frequency, nlgeom (the fixed end turned
+    rigidly 30 degrees about y with a tip load)."""
+    nx, ny, nz = 8, 2, 2
+    X, nid = {}, {}
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                nid[(i, j, k)] = n = 1 + i + (nx + 1) * (j + (ny + 1) * k)
+                X[n] = (20.0 * i / nx, 4.0 * j / ny, 2.0 * k / nz)
+    els = []
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(nx):
+                c = [nid[(i + a, j + b, k + h)] for h in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                els.append((1 + i + nx * (j + ny * k), c))
+    sn = {(i, j): nid[(i, j, nz)] if merged else 10001 + i + (nx + 1) * j for j in range(ny + 1) for i in range(nx + 1)}
+    for (i, j), n in sn.items():
+        X[n] = (20.0 * i / nx, 4.0 * j / ny, 2.0)
+    skin = [(20001 + i + nx * j, [sn[(i, j)], sn[(i + 1, j)], sn[(i + 1, j + 1)], sn[(i, j + 1)]])
+            for j in range(ny) for i in range(nx)]
+    root = [n for n in sorted(X) if n < 10001 and X[n][0] == 0.0]
+    tip = nid[(nx, ny, nz)]
+    out = ["*HEADING", "skin tied to a cantilever", "*NODE, NSET=NALL"] + \
+        [f"{n}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}" for n, p in sorted(X.items())]
+    out += ["*ELEMENT, TYPE=C3D8, ELSET=BLOCK"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in els]
+    out += ["*ELEMENT, TYPE=S4, ELSET=SKIN"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in skin]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "210000., 0.3", "*DENSITY", "7.85e-9",
+            "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M", "*SHELL SECTION, ELSET=SKIN, MATERIAL=M", "0.5"]
+    if not merged:
+        out += ["*SURFACE, NAME=TOPF"] + [f"{e}, S2" for e, c in els if X[c[4]][2] == 2.0]
+        out += ["*SURFACE, NAME=SKINS", "SKIN, SNEG", "*TIE, NAME=T1", "SKINS, TOPF"]
+    out += ["*NSET, NSET=ROOT"] + [", ".join(map(str, root[i:i + 12])) for i in range(0, len(root), 12)]
+    load = ["*CLOAD", f"{tip}, 3, 100.", f"{tip}, 2, 30.", "*DLOAD", f"{skin[len(skin) // 2][0]}, P, 5."]
+    prt = ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]
+    if step == "nlgeom":
+        c, s = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+        out += ["*STEP, NLGEOM", "*STATIC", "0.1, 1.", "*BOUNDARY"]
+        for n in root:
+            x, _, z = X[n]
+            out += [f"{n}, 1, 1, {c * x + s * z - x:.12g}", f"{n}, 2, 2, 0.", f"{n}, 3, 3, {-s * x + c * z - z:.12g}"]
+        return "\n".join(out + load + prt) + "\n"
+    out += ["*BOUNDARY", "ROOT, 1, 3"]
+    if step == "static_bc":
+        out += [f"{sn[(i, 0)]}, 2, 2" for i in range(1, nx + 1)]
+    if step == "frequency":
+        return "\n".join(out + ["*STEP", "*FREQUENCY", "6", "*END STEP"]) + "\n"
+    return "\n".join(out + ["*STEP", "*STATIC"] + load + prt) + "\n"
+
+
+@check("tie_shell_skin_equations", "a shell skin tied to a solid face by equations vs merged: static, a BC "
+       "on slave DOFs, frequency, NLGEOM with a 30 degree rigid turn")
+def check_tie_shell_skin_equations(ccx, env, tmp, shared):
+    # Abaqus ties a shell slave node on a solid master face at its closest point, in the
+    # translations (a solid master has no rotations): u = sum N_i u_i, the merged mesh's answer
+    # (probed on 2.23 and 2.24: to the printed digits in static, frequency, buckling, implicit
+    # dynamics and NLGEOM).  ccx's own node-surface *TIE dropped the tie in a slave DOF with a
+    # BC (1.9e-3 off here); the equations keep both, as Abaqus moves such a BC to the master.
+    review_run = shared["review_run"]
+    failures = 0
+    for step in ("static", "static_bc", "frequency", "nlgeom"):
+        read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" \
+            else dat_displacements
+        got = [review_run(tie_skin_deck(merged, step), f"tie_skin_{step}" + ("_merged" if merged else ""), read)
+               for merged in (False, True)]
+        if not all(got):
+            failures += 1
+            continue
+        a, b = got
+        written = open(os.path.join(tmp, f"tie_skin_{step}.inp"), encoding="utf-8").read()
+        rows = "*EQUATION" in written and not re.search(r"^\*TIE", written, re.M | re.I)
+        if step == "frequency":
+            err = eigen_apart(a, b)
+        else:
+            nodes = [n for n in b if n < 10001]
+            scale = max(abs(x) for n in nodes for x in b[n])
+            err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a.get(n, [math.inf] * 3), b[n])), scale)
+        ok = rows and err < 1e-7
+        print(f"{'PASS' if ok else 'FAIL'}  tie_shell_skin_equations ({step}): tied by equations "
+              f"{'(no *TIE)' if rows else '(NOT as equations)'} vs merged, largest difference {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("explicit_pair_rigid_first", "an Abaqus/Explicit contact pair naming its rigid master first")
 def check_explicit_pair_rigid_first(ccx, env, tmp, shared):
     # --- an Abaqus/Explicit contact pair with the rigid surface first ---------------------------
