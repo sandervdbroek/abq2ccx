@@ -10159,7 +10159,7 @@ class _Mesh:
     def _emit_set(self, out: List[str], kw: str, name: str, ids: Sequence[int],
                   record: Optional[EmittedSets] = None) -> None:
         pool = self.geom.nodes if kw == "NSET" else self.geom.elements
-        raw = dedup(ids)
+        raw = whole = dedup(ids)
         if kw == "ELSET" and self._conn:                        # constraints, not elements
             raw = list(itertools.filterfalse(self._conn.__contains__, raw))
         ids = list(filter(pool.__contains__, raw))
@@ -10178,6 +10178,15 @@ class _Mesh:
                              f"(Abaqus tolerates gappy GENERATE ranges; ccx may not). If the count "
                              f"is unexpected, check for a renumbering error upstream.", once=True)
         if not ids:
+            if record is not None:
+                what = "node" if kw == "NSET" else "element"
+                self._empty_sets[(kw, name.upper())] = (
+                    f"its elements are all connector elements, which the converter writes as "
+                    f"constraints" if whole and not raw else
+                    f"none of its labels names {'an' if what == 'element' else 'a'} {what} of "
+                    f"the converted model" + (
+                        f" (a set of an instance holds that instance's {what}s only)"
+                        if self.report.instances else ""))
             return
         lines = compress_ids(ids)
         if lines and lines[0] == "GENERATE":
@@ -20595,13 +20604,12 @@ class _Mesh:
                 continue
             eids = self._resolve_elements(name)
             covered.update(eids)
-            if not eids and b.keyword in self._CCX_SECTIONS:
-                what = ("the deck never defines that element set, so the section covers no element "
-                        "(Abaqus stops on it too)" if name.upper() not in self.geom.elsets else
-                        "that element set holds no element (are its elements in a file not read?), "
-                        "so the section covers none")
-                self.report.warn(f"*{b.keyword}, ELSET={name}: {what}; ccx stops with 'element set "
-                                 f"{name.upper()} has not yet been defined'.", once=True, at=b)
+            if not eids and b.keyword in self._CCX_SECTIONS and name.upper() not in self.geom.elsets:
+                # (a set it defines but leaves empty: _empty_set_lines drops the card, warned)
+                self.report.warn(f"*{b.keyword}, ELSET={name}: the deck never defines that element "
+                                 f"set, so the section covers no element (Abaqus stops on it too); "
+                                 f"ccx stops with 'element set {name.upper()} has not yet been "
+                                 f"defined'.", once=True, at=b)
         if not any(b.keyword == "STEP" for b in blocks):
             return
         bare = [e for e, (t, _c) in self.geom.elements.items()
@@ -51051,6 +51059,77 @@ class _PostPasses:
         gone = set(drop)
         return [ln for i, ln in enumerate(out) if i not in gone]
 
+    # the cards whose data lines name a node set (N) or an element set (E) first, as ccx reads
+    # them, or either (*INITIAL CONDITIONS: by its TYPE; *SURFACE: TYPE=NODE or not)
+    _SET_LINE_CARDS = {"BOUNDARY": "N", "CLOAD": "N", "CFLUX": "N", "TEMPERATURE": "N", "NSET": "N",
+                       "DLOAD": "E", "DFLUX": "E", "FILM": "E", "RADIATE": "E", "ELSET": "E",
+                       "MODEL CHANGE": "E", "INITIAL CONDITIONS": "NE", "SURFACE": "NE"}
+
+    def _empty_set_lines(self, out: List[str]) -> List[str]:
+        """The converted deck without the lines and cards that name a set of the deck which
+        _emit_set left unwritten, none of its labels naming a node or element of the converted
+        model (Converter._empty_sets: a part's set whose labels lie beyond an instance's, a
+        GENERATE range over no label, an element set of connectors alone): ccx stops on such a
+        name ('... set X has not yet been defined').  A data line that names it first goes (its
+        card stays: *BOUNDARY, OP=NEW keeps its meaning), a card that names it in NSET= or
+        ELSET= goes whole (an output request, a section, a *TRANSFORM: none acts on anything).
+        One warning per set, which says why it is empty; the Abaqus documentation does not say
+        what Abaqus does with such a card (the *NSET / *ELSET pages, "Node definition",
+        "Element definition", "Assembly definition" of 2017 are silent), and either way it acts
+        on nothing, so no reduced physics."""
+        if not self._empty_sets:
+            return out
+        defined: set = set()
+        for ln in out:
+            if ln[:1] == "*" and ln[1:2] != "*":
+                kw = ln[1:].split(",")[0].strip().upper()
+                key = {"NSET": "NSET", "NODE": "NSET", "ELSET": "ELSET", "ELEMENT": "ELSET"}.get(kw)
+                if key and "=" in ln:
+                    name = (parse_keyword_line(ln.strip())[1].get(key) or "").strip().upper()
+                    if name:
+                        defined.add((key, name))
+        empty = {k: why for k, why in self._empty_sets.items() if k not in defined}
+        if not empty:
+            return out
+        gone: set = set()
+        hits: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
+        kinds, card, drop_card = "", -1, False
+        for i, ln in enumerate(out):
+            if ln[:1] == "*":
+                if ln[1:2] == "*":
+                    continue
+                kw, params = parse_keyword_line(ln.strip())
+                kinds, card, drop_card = self._SET_LINE_CARDS.get(kw, ""), i, False
+                if kw == "INITIAL CONDITIONS":
+                    typ = (params.get("TYPE") or "").strip().upper()
+                    kinds = "N" if typ in self.ORPHAN_NODE_IC_TYPES else "E"
+                elif kw == "SURFACE":
+                    kinds = "N" if (params.get("TYPE") or "").strip().upper() == "NODE" else "E"
+                if kw not in ("NODE", "ELEMENT", "NSET", "ELSET"):
+                    for key in ("NSET", "ELSET"):
+                        name = (params.get(key) or "").strip().upper()
+                        if (key, name) in empty:
+                            drop_card = True
+                            hits.setdefault((key, name), []).append(f"*{kw} card")
+                if drop_card:
+                    gone.add(i)
+            elif drop_card:
+                gone.add(i)
+            elif kinds and ln.strip():
+                name = ln.split(",")[0].strip().upper()
+                key = next((k for k in ("NSET", "ELSET") if k[0] in kinds and (k, name) in empty), None)
+                if key:
+                    gone.add(i)
+                    hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
+        for (key, name), what in hits.items():
+            kind = "node" if key == "NSET" else "element"
+            self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
+                             f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
+                             f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
+                             f"documentation does not say whether Abaqus stops on it or ignores it.",
+                             once=True)
+        return [ln for i, ln in enumerate(out) if i not in gone]
+
     def _state_depvar(self, out: List[str], count: int) -> bool:
         """``out`` (the converted deck, edited in place) with its largest *DEPVAR raised to
         ``count`` (ccx_state_count, final), where that is higher: ccx sizes the state variables
@@ -53437,6 +53516,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         report.brief = bool(getattr(options, "brief", False))
         self._umat_explicit = False      # an Abaqus/Explicit deck: user materials are VUMATs
         self.geom = Geometry()
+        # the deck's sets that _emit_set leaves unwritten, as none of their labels names a node
+        # or element of the converted deck: (NSET / ELSET, upper-case name) -> why (_empty_set_lines)
+        self._empty_sets: Dict[Tuple[str, str], str] = {}
         self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
         # (imperfection_pass), and what it found per (job, step): the modes, or why none
@@ -54805,6 +54887,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._contact_defaults(out)           # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
+        out = self._empty_set_lines(out)            # likewise: every card that names a set
         self._needs_224_cards(out)                  # (every card as written)
         # (an unknown keyword's own warning says it, so alone it gets no summary besides)
         if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):

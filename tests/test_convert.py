@@ -35455,6 +35455,86 @@ def test_review_66b_e1_after_a_heat_step_and_jc_composite_plies():
     assert "Johnson-Cook material(s) TI under a shell, beam or membrane section" in rep.text(), rep.text()
 
 
+EMPTY_SET_DECK = """*Heading
+*Part, name=P
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=ALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=FIX
+1, 2, 3, 4
+*Nset, nset=TOP
+5, 6, 7, 8
+*Nset, nset=GHOST, generate
+100, 110, 1
+*Elset, elset=EGHOST, generate
+50, 60, 1
+*Solid Section, elset=ALL, material=M
+*Solid Section, elset=EGHOST, material=M
+*Surface, name=SG, type=ELEMENT
+EGHOST, S1
+*End Part
+*Assembly, name=A
+*Instance, name=I1, part=P
+*End Instance
+*End Assembly
+*Material, name=M
+*Elastic
+200000., 0.3
+*Initial Conditions, type=TEMPERATURE
+I1.GHOST, 20.
+I1.TOP, 20.
+*Step
+*Static
+*Boundary, op=NEW
+I1.FIX, ENCASTRE
+I1.GHOST, 1, 3
+*Cload
+I1.TOP, 3, 10.
+I1.GHOST, 3, 5.
+*Dsload
+I1.SG, P, 1.
+*Dload
+I1.EGHOST, GRAV, 9810., 0., 0., -1.
+*Node print, nset=I1.GHOST
+U
+*Node print, nset=I1.TOP
+U
+*El print, elset=I1.EGHOST
+S
+*End Step
+"""
+
+
+def test_cards_on_a_set_left_empty_are_left_out():
+    # a part's set whose GENERATE range names no label of the instance (or of a flat deck) is not
+    # written: every line and card naming it went to ccx, which stopped ('*ERROR reading
+    # *BOUNDARY: node set I1_GHOST'; probed on 2.23 and 2.24); left out with one warning per set
+    body, conv, rep = convert_str(EMPTY_SET_DECK)
+    text = rep.text()
+    assert "GHOST" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    for name, cards in (("node set I1_GHOST", "*INITIAL CONDITIONS line, *BOUNDARY line, *CLOAD line, *NODE PRINT card"),
+                        ("element set I1_EGHOST", "*SOLID SECTION card, *SURFACE line, *DLOAD line, *EL PRINT card")):
+        assert f"{cards} on {name} left out: the set is empty" in text, text
+    assert "a set of an instance holds that instance's nodes only" in text
+    assert "*BOUNDARY, OP=NEW" in body and "I1_TOP, 3, 10." in body and "I1_TOP, 20." in body
+    assert "ccx stops with 'element set" not in text and not conv.reduced_physics, text
+    # the flat deck: the same, without the instance's reason
+    flat = EMPTY_SET_DECK.replace("*Part, name=P\n", "").replace(
+        "*End Part\n*Assembly, name=A\n*Instance, name=I1, part=P\n*End Instance\n*End Assembly\n", "").replace("I1.", "")
+    body, conv, rep = convert_str(flat)
+    assert "GHOST" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    assert "on node set GHOST left out: the set is empty, as none of its labels names a node of the " \
+        "converted model, so" in rep.text(), rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

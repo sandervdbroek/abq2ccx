@@ -23626,6 +23626,91 @@ def check_spherical_orientation_solid(ccx, env, tmp, shared):
     return failures
 
 
+EMPTY_SET_DECK = """*Heading
+*Part, name=P
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=ALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=FIX
+1, 2, 3, 4
+*Nset, nset=TOP
+5, 6, 7, 8
+*Nset, nset=GHOST, generate
+100, 110, 1
+*Elset, elset=EGHOST, generate
+50, 60, 1
+*Solid Section, elset=ALL, material=M
+*Solid Section, elset=EGHOST, material=M
+*Surface, name=SG, type=ELEMENT
+EGHOST, S1
+*End Part
+*Assembly, name=A
+*Instance, name=I1, part=P
+*End Instance
+*End Assembly
+*Material, name=M
+*Elastic
+200000., 0.3
+*Step
+*Static
+*Boundary
+I1.FIX, ENCASTRE
+I1.GHOST, 1, 3
+*Cload
+I1.TOP, 3, 10.
+I1.GHOST, 3, 5.
+*Dsload
+I1.SG, P, 1.
+*Dload
+I1.EGHOST, GRAV, 9810., 0., 0., -1.
+*Node print, nset=I1.GHOST
+U
+*Node print, nset=I1.TOP
+U
+*El print, elset=I1.EGHOST
+S
+*End Step
+"""
+
+
+@check("empty_instance_set_cards", "cards on a part's set that names no label of its instance (left "
+       "empty) vs the deck without them: the deck runs, the same displacements")
+def check_empty_instance_set_cards(ccx, env, tmp, shared):
+    # a part's *NSET / *ELSET GENERATE range beyond the part's labels leaves the instance's set
+    # empty; the *BOUNDARY, *CLOAD, *DSLOAD, *DLOAD lines, the section and the output requests on
+    # it stopped ccx ('node set I1_GHOST has not yet been defined'): left out, warned
+    plain = EMPTY_SET_DECK
+    for cut in ("*Nset, nset=GHOST, generate\n100, 110, 1\n", "*Elset, elset=EGHOST, generate\n50, 60, 1\n",
+                "*Solid Section, elset=EGHOST, material=M\n", "*Surface, name=SG, type=ELEMENT\nEGHOST, S1\n",
+                "I1.GHOST, 1, 3\n", "I1.GHOST, 3, 5.\n", "*Dsload\nI1.SG, P, 1.\n",
+                "*Dload\nI1.EGHOST, GRAV, 9810., 0., 0., -1.\n", "*Node print, nset=I1.GHOST\nU\n",
+                "*El print, elset=I1.EGHOST\nS\n"):
+        assert cut in plain, cut
+        plain = plain.replace(cut, "")
+    runs = [shared["review_run"](deck, tag, lambda p: dat_displacements(p))
+            for deck, tag in ((EMPTY_SET_DECK, "empty_set"), (plain, "empty_set_ref"))]
+    if None in runs:
+        return 1
+    got, ref = runs
+    err = max((abs(a - b) for n, v in ref.items() for a, b in zip(got.get(n, [math.inf] * 3), v)),
+              default=math.inf)
+    big = max(abs(x) for v in ref.values() for x in v)
+    if err <= 1e-6 * big:
+        print(f"PASS  empty_instance_set_cards: the deck runs, its top displacements those of the deck "
+              f"without the empty set's cards (|u| {big:.4g}, difference {err:.2g})")
+        return 0
+    print(f"FAIL  empty_instance_set_cards: displacements differ by {err:.4g} (|u| {big:.4g})")
+    return 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
