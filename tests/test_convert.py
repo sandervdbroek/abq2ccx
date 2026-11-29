@@ -1252,22 +1252,23 @@ def test_tie_slave_surface_trimmed_to_the_faces_near_its_master():
 
 
 def test_tied_contact_pair_slave_surface_trimmed_as_a_ties():
-    # a TIED *CONTACT PAIR is written as a *TIE, for which ccx prints 'no tied MPC generated' for
-    # every slave node away from the master: its slave surface is trimmed as a *TIE's
-    # (validate_with_ccx.py tie_leftovers_pair_trimmed: the same answer, 16 warnings for 112)
-    text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
-    pair = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
-                        "*Surface Interaction, name=GLUE\n*Contact Pair, interaction=GLUE, tied\n")
-    assert pair != text
-    body, conv, rep = convert_str(pair)
-    faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
-    assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
-    assert re.search(r"\*TIE, NAME=ABQ2CCX_TIED\d+\nPLATETOP_NEAR, BLOCKBASE\n", body)
-    assert "*CONTACT PAIR, TIED: slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces" in rep.text()
-    assert not conv.reduced_physics
-    # an ADJUST that reaches every slave face: the deck's surface
-    body, _, _ = convert_str(pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=1000."))
-    assert "_NEAR" not in body and re.search(r"POSITION TOLERANCE=1000\.?\nPLATETOP, BLOCKBASE\n", body)
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # a TIED *CONTACT PAIR is written as a *TIE, for which ccx prints 'no tied MPC generated' for
+        # every slave node away from the master: its slave surface is trimmed as a *TIE's
+        # (validate_with_ccx.py tie_leftovers_pair_trimmed: the same answer, 16 warnings for 112)
+        text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
+        pair = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
+                            "*Surface Interaction, name=GLUE\n*Contact Pair, interaction=GLUE, tied\n")
+        assert pair != text
+        body, conv, rep = convert_str(pair)
+        faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
+        assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
+        assert re.search(r"\*TIE, NAME=ABQ2CCX_TIED\d+\nPLATETOP_NEAR, BLOCKBASE\n", body)
+        assert "*CONTACT PAIR, TIED: slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces" in rep.text()
+        assert not conv.reduced_physics
+        # an ADJUST that reaches every slave face: the deck's surface
+        body, _, _ = convert_str(pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=1000."))
+        assert "_NEAR" not in body and re.search(r"POSITION TOLERANCE=1000\.?\nPLATETOP, BLOCKBASE\n", body)
 
 
 TIED_NSET_BLOCKS = (HEX + "*NODE\n15, 0.,0.,{z}\n16, 1.,0.,{z}\n17, 1.,1.,{z}\n18, 0.,1.,{z}\n"
@@ -4738,16 +4739,17 @@ def test_damping_beta_with_connector_springs_and_gap_elements():
 
 
 def test_damping_beta_beside_a_tied_contact_pair():
-    # code check G2-2: a TIED contact pair is a *TIE in ccx, which damps no contact there, so
-    # the materials' one BETA stays (validate_with_ccx rayleigh_tied_pair); a pair ccx gets as
-    # contact still differs
-    deck = STACKED_CUBES.replace("*Conductivity\n1.\n", "*Density\n1.\n*Damping, beta=1e-3\n")
-    body, conv, rep = convert_str(deck.format(si="", pair=", tied, type=SURFACE TO SURFACE",
-                                              proc="*Dynamic", el="C3D8"))
-    assert "*TIE" in body and damping_lines(body) == ["*DAMPING, ALPHA=0., BETA=0.001"]
-    assert conv.reduced_physics == []
-    body, conv, rep = convert_str(deck.format(si="", pair="", proc="*Dynamic", el="C3D8"))
-    assert damping_lines(body) == [] and "contact (Abaqus damps none): 0" in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # code check G2-2: a TIED contact pair is a *TIE in ccx, which damps no contact there, so
+        # the materials' one BETA stays (validate_with_ccx rayleigh_tied_pair); a pair ccx gets as
+        # contact still differs
+        deck = STACKED_CUBES.replace("*Conductivity\n1.\n", "*Density\n1.\n*Damping, beta=1e-3\n")
+        body, conv, rep = convert_str(deck.format(si="", pair=", tied, type=SURFACE TO SURFACE",
+                                                  proc="*Dynamic", el="C3D8"))
+        assert "*TIE" in body and damping_lines(body) == ["*DAMPING, ALPHA=0., BETA=0.001"]
+        assert conv.reduced_physics == []
+        body, conv, rep = convert_str(deck.format(si="", pair="", proc="*Dynamic", el="C3D8"))
+        assert damping_lines(body) == [] and "contact (Abaqus damps none): 0" in rep.text()
 
 
 MODE_STEPS = "*Frequency\n4\n*End Step\n*Step\n*Modal Dynamic\n0.01, 1."
@@ -7867,35 +7869,36 @@ def test_contact_forces_left_out_where_ccx_segfaults():
 
 
 def test_contact_output_requests_ccx_cannot_write():
-    # ccx writes contact output only for *CONTACT PAIR contact (a model without one gets an
-    # empty block), and 2.23 aborts on it in a model with axisymmetric elements once the .frd
-    # gets S too (its stress error estimate comes with S) — unless every pair is face-to-face;
-    # node-to-surface contact of plane / axisymmetric elements lands on the nodes of their
-    # expanded 3-D form, which the 2-D .frd lacks (probed)
-    req = "*Output, field\n*Node Output\nU\n*Element Output\nS\n*Contact Output\nCSTRESS\n"
-    body, _, rep = convert_str(HEX + "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE" not in body and "*EL FILE\nS\n" in body
-    assert "*CONTACT OUTPUT dropped: the ccx model has no contact pair" in rep.text()
-    body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
-                               "*Contact pair, interaction=SI, tied\nA, B\n*Step\n*Static\n" + req +
-                               "*End Step\n")
-    assert "*TIE" in body and "*CONTACT FILE" not in body
-    axi = QUAD.format("CAX4")
-    body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" + req +
-                               "*End Step\n")
-    assert "*CONTACT FILE" not in body
-    assert ("*CONTACT OUTPUT dropped: ccx 2.23 aborts writing contact output in a model with "
-            "axisymmetric elements") in rep.text()
-    body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" +
-                               req.replace("*Element Output\nS\n", "") + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body and "expanded 3-D form" in rep.text()
-    body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", axi, ("S1", "S3")) +
-                               "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body and "*CONTACT OUTPUT" not in rep.text()
-    body, _, rep = convert_str(_contact(mesh=QUAD.format("CPE4"), faces=("S1", "S3")) +
-                               "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body
-    assert "*CONTACT OUTPUT: ccx writes node-to-surface contact output of plane" in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # ccx writes contact output only for *CONTACT PAIR contact (a model without one gets an
+        # empty block), and 2.23 aborts on it in a model with axisymmetric elements once the .frd
+        # gets S too (its stress error estimate comes with S) — unless every pair is face-to-face;
+        # node-to-surface contact of plane / axisymmetric elements lands on the nodes of their
+        # expanded 3-D form, which the 2-D .frd lacks (probed)
+        req = "*Output, field\n*Node Output\nU\n*Element Output\nS\n*Contact Output\nCSTRESS\n"
+        body, _, rep = convert_str(HEX + "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE" not in body and "*EL FILE\nS\n" in body
+        assert "*CONTACT OUTPUT dropped: the ccx model has no contact pair" in rep.text()
+        body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
+                                   "*Contact pair, interaction=SI, tied\nA, B\n*Step\n*Static\n" + req +
+                                   "*End Step\n")
+        assert "*TIE" in body and "*CONTACT FILE" not in body
+        axi = QUAD.format("CAX4")
+        body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" + req +
+                                   "*End Step\n")
+        assert "*CONTACT FILE" not in body
+        assert ("*CONTACT OUTPUT dropped: ccx 2.23 aborts writing contact output in a model with "
+                "axisymmetric elements") in rep.text()
+        body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" +
+                                   req.replace("*Element Output\nS\n", "") + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body and "expanded 3-D form" in rep.text()
+        body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", axi, ("S1", "S3")) +
+                                   "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body and "*CONTACT OUTPUT" not in rep.text()
+        body, _, rep = convert_str(_contact(mesh=QUAD.format("CPE4"), faces=("S1", "S3")) +
+                                   "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body
+        assert "*CONTACT OUTPUT: ccx writes node-to-surface contact output of plane" in rep.text()
 
 
 def test_preselect_contact_output():
@@ -7935,31 +7938,32 @@ def test_preselect_contact_output():
 
 
 def test_preselect_contact_output_left_out_where_ccx_cannot_write_it():
-    # Abaqus contact ccx has no contact pair for — a tied pair (a *TIE in ccx), general
-    # contact (not converted) — and node-to-surface pairs of plane and axisymmetric elements
-    # (ccx 2.23 aborts on their contact output in an axisymmetric model; in a plane one it
-    # lands on nodes the 2-D .frd lacks): no *CONTACT FILE, a note why
-    deck = "*Step\n*Static\n" + PRESELECT + "*End Step\n"
-    no_pair = "CSTRESS, CDISP left out: the ccx model has no contact pair"
-    body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
-                               "*Contact pair, interaction=SI, tied\nA, B\n" + deck)
-    assert "*TIE" in body and "*CONTACT FILE" not in body and no_pair in rep.text()
-    body, _, rep = convert_str(HEX + "*Contact\n*Contact Inclusions, all exterior\n" +
-                               deck.replace("*Static", "*Dynamic, Explicit\n, 1.e-4"))
-    assert "*CONTACT FILE" not in body and "CSTRESS left out: the ccx model has no contact" in rep.text()
-    for elem in ("CAX4", "CPE4", "CPS4", "M3D4"):
-        body, _, rep = convert_str(_contact(mesh=QUAD.format(elem), faces=("S1", "S3")) + deck)
-        assert "*CONTACT FILE" not in body, elem
-        assert ("ccx 2.23 aborts" if elem == "CAX4" else "expanded 3-D form") in rep.text(), elem
-        body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", QUAD.format(elem),
-                                            ("S1", "S3")) + deck)
-        assert "*EL FILE\nS, E\n*CONTACT FILE\nCDIS, CSTR\n" in _step(body, 1), elem
-    # a beam makes ccx write the .frd in 3-D, expanded nodes included: plane elements then
-    # have it, axisymmetric ones still not
-    beam = "*NODE\n9, 5.,0.\n10, 6.,0.\n*ELEMENT, TYPE=B31, ELSET=BEAM\n9, 9, 10\n"
-    for elem, ok in (("CPE4", True), ("CAX4", False)):
-        body, _, rep = convert_str(_contact(mesh=QUAD.format(elem) + beam, faces=("S1", "S3")) + deck)
-        assert ("*CONTACT FILE\nCDIS, CSTR\n" in body) == ok, elem
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # Abaqus contact ccx has no contact pair for — a tied pair (a *TIE in ccx), general
+        # contact (not converted) — and node-to-surface pairs of plane and axisymmetric elements
+        # (ccx 2.23 aborts on their contact output in an axisymmetric model; in a plane one it
+        # lands on nodes the 2-D .frd lacks): no *CONTACT FILE, a note why
+        deck = "*Step\n*Static\n" + PRESELECT + "*End Step\n"
+        no_pair = "CSTRESS, CDISP left out: the ccx model has no contact pair"
+        body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
+                                   "*Contact pair, interaction=SI, tied\nA, B\n" + deck)
+        assert "*TIE" in body and "*CONTACT FILE" not in body and no_pair in rep.text()
+        body, _, rep = convert_str(HEX + "*Contact\n*Contact Inclusions, all exterior\n" +
+                                   deck.replace("*Static", "*Dynamic, Explicit\n, 1.e-4"))
+        assert "*CONTACT FILE" not in body and "CSTRESS left out: the ccx model has no contact" in rep.text()
+        for elem in ("CAX4", "CPE4", "CPS4", "M3D4"):
+            body, _, rep = convert_str(_contact(mesh=QUAD.format(elem), faces=("S1", "S3")) + deck)
+            assert "*CONTACT FILE" not in body, elem
+            assert ("ccx 2.23 aborts" if elem == "CAX4" else "expanded 3-D form") in rep.text(), elem
+            body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", QUAD.format(elem),
+                                                ("S1", "S3")) + deck)
+            assert "*EL FILE\nS, E\n*CONTACT FILE\nCDIS, CSTR\n" in _step(body, 1), elem
+        # a beam makes ccx write the .frd in 3-D, expanded nodes included: plane elements then
+        # have it, axisymmetric ones still not
+        beam = "*NODE\n9, 5.,0.\n10, 6.,0.\n*ELEMENT, TYPE=B31, ELSET=BEAM\n9, 9, 10\n"
+        for elem, ok in (("CPE4", True), ("CAX4", False)):
+            body, _, rep = convert_str(_contact(mesh=QUAD.format(elem) + beam, faces=("S1", "S3")) + deck)
+            assert ("*CONTACT FILE\nCDIS, CSTR\n" in body) == ok, elem
 
 
 def test_contact_output_variable_preselect():
@@ -9286,44 +9290,45 @@ def test_general_contact_rigid_and_unwritable():
 
 
 def test_self_contact_approximate_and_tied():
-    # --approximate: the self-contact lines as ccx's 'S, S' with TYPE=SURFACE TO SURFACE, a card
-    # of their own after the card's other lines ([APPROX]; measured on a strip folding onto
-    # itself: validate_with_ccx self_contact_approx)
-    deck = HEX + ("*Surface, name=S\nEALL, S2\n*Surface, name=T\nEALL, S1\n*Surface Interaction, "
-                  "name=I\n*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, "
-                  "material=M\n*Boundary\n1, 1, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n"
-                  "*Contact File\nCDIS\n*End Step\n")
-    flag = ("--approximate: *CONTACT PAIR self-contact written as ccx's 'S, S' with TYPE=SURFACE TO "
-            "SURFACE")
-    for line in ("S", "S, S", "s, S,"):
-        body, conv, rep = convert_str(deck.replace("*Material", f"*Contact Pair, interaction=I, "
-                                                                f"type=node to surface\n{line}\n"
-                                                                f"*Material"), approximate=True)
-        assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n" in body
-        assert conv.reduced_physics == [flag] and "*CONTACT FILE" in body
-        assert "[APPROX] *CONTACT PAIR self-contact" in rep.text()
-    body, conv, _ = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\nT, S\n"
-                                                          "S, S\n*Material"), approximate=True)
-    assert ("*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nT, S\n*CONTACT PAIR, "
-            "INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n*MATERIAL") in body
-    # (ccx takes the last card's type, surface-to-surface, for 'T, S' too: warned)
-    assert sorted(conv.reduced_physics) == sorted([flag, MIXED_CONTACT_TYPES])
-    _, conv, rep = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\n*Material"))
-    assert "rerun with --approximate to write it as 'S, S'" in rep.text()
-    assert conv.reduced_physics == ["*CONTACT PAIR self-contact"]
-    # TIED self-contact is no Abaqus input ("not allowed with self-contact"), and ccx loops on
-    # '*TIE S, S' (probed): left out, warned, with or without --approximate
-    for approx in (False, True):
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # --approximate: the self-contact lines as ccx's 'S, S' with TYPE=SURFACE TO SURFACE, a card
+        # of their own after the card's other lines ([APPROX]; measured on a strip folding onto
+        # itself: validate_with_ccx self_contact_approx)
+        deck = HEX + ("*Surface, name=S\nEALL, S2\n*Surface, name=T\nEALL, S1\n*Surface Interaction, "
+                      "name=I\n*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, "
+                      "material=M\n*Boundary\n1, 1, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n"
+                      "*Contact File\nCDIS\n*End Step\n")
+        flag = ("--approximate: *CONTACT PAIR self-contact written as ccx's 'S, S' with TYPE=SURFACE TO "
+                "SURFACE")
+        for line in ("S", "S, S", "s, S,"):
+            body, conv, rep = convert_str(deck.replace("*Material", f"*Contact Pair, interaction=I, "
+                                                                    f"type=node to surface\n{line}\n"
+                                                                    f"*Material"), approximate=True)
+            assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n" in body
+            assert conv.reduced_physics == [flag] and "*CONTACT FILE" in body
+            assert "[APPROX] *CONTACT PAIR self-contact" in rep.text()
+        body, conv, _ = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\nT, S\n"
+                                                              "S, S\n*Material"), approximate=True)
+        assert ("*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nT, S\n*CONTACT PAIR, "
+                "INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n*MATERIAL") in body
+        # (ccx takes the last card's type, surface-to-surface, for 'T, S' too: warned)
+        assert sorted(conv.reduced_physics) == sorted([flag, MIXED_CONTACT_TYPES])
+        _, conv, rep = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\n*Material"))
+        assert "rerun with --approximate to write it as 'S, S'" in rep.text()
+        assert conv.reduced_physics == ["*CONTACT PAIR self-contact"]
+        # TIED self-contact is no Abaqus input ("not allowed with self-contact"), and ccx loops on
+        # '*TIE S, S' (probed): left out, warned, with or without --approximate
+        for approx in (False, True):
+            body, conv, rep = convert_str(deck.replace(
+                "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS, S\nT\nT, S\n*Material"),
+                approximate=approx)
+            assert body.count("\n*TIE") == 1 and "\nT, S\n" in body and "\nS, S\n" not in body
+            assert "\n** S, S\n** T\n" in body and conv.reduced_physics == []
+            assert "TIED is not allowed with self-contact" in rep.text()
         body, conv, rep = convert_str(deck.replace(
-            "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS, S\nT\nT, S\n*Material"),
-            approximate=approx)
-        assert body.count("\n*TIE") == 1 and "\nT, S\n" in body and "\nS, S\n" not in body
-        assert "\n** S, S\n** T\n" in body and conv.reduced_physics == []
-        assert "TIED is not allowed with self-contact" in rep.text()
-    body, conv, rep = convert_str(deck.replace(
-        "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS\n*Material"))
-    assert "\n*TIE" not in body and "\n** *CONTACT PAIR, INTERACTION=I, TIED, ADJUST=0.\n** S\n" in body
-    assert conv.reduced_physics == [] and "is no Abaqus input" in rep.text()
+            "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS\n*Material"))
+        assert "\n*TIE" not in body and "\n** *CONTACT PAIR, INTERACTION=I, TIED, ADJUST=0.\n** S\n" in body
+        assert conv.reduced_physics == [] and "is no Abaqus input" in rep.text()
 
 
 def test_main_secondary_read_as_master_slave():
@@ -24534,21 +24539,22 @@ def test_tie_without_a_tolerance_gets_abaqus_default():
 
 
 def test_tie_cascade_is_one_helper():
-    # the *TIE and the TIED *CONTACT PAIR (written as a *TIE) take one cascade: membrane node
-    # surface, shell form, shared nodes, trimmed slave (it was written out twice)
-    src = open(A.__file__, encoding="utf-8").read()
-    assert src.count("self._shared_tie_slave(") == 1 and src.count("self._trimmed_tie_slave(") == 1
-    assert src.count("Abaqus does not tie those nodes; ccx 2.23 ties each one") == 1
-    # a tied contact pair's tolerance: its ADJUST (Abaqus ties only the slave nodes within it, or
-    # without one only those in contact at the start: no default distance)
-    pair = ("*SURFACE INTERACTION, NAME=I\n*CONTACT PAIR, INTERACTION=I, TIED{}\nSL, MA\n")
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.02", slave="\nUP, S1", tie=pair.format(", ADJUST=0.05")))
-    assert "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.05\nSL, MA\n" in body
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.", slave="\nUP, S1", tie=pair.format("")))
-    assert "*TIE, NAME=ABQ2CCX_TIED1\nSL, MA\n" in body
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # the *TIE and the TIED *CONTACT PAIR (written as a *TIE) take one cascade: membrane node
+        # surface, shell form, shared nodes, trimmed slave (it was written out twice)
+        src = open(A.__file__, encoding="utf-8").read()
+        assert src.count("self._shared_tie_slave(") == 1 and src.count("self._trimmed_tie_slave(") == 1
+        assert src.count("Abaqus does not tie those nodes; ccx 2.23 ties each one") == 1
+        # a tied contact pair's tolerance: its ADJUST (Abaqus ties only the slave nodes within it, or
+        # without one only those in contact at the start: no default distance)
+        pair = ("*SURFACE INTERACTION, NAME=I\n*CONTACT PAIR, INTERACTION=I, TIED{}\nSL, MA\n")
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.02", slave="\nUP, S1", tie=pair.format(", ADJUST=0.05")))
+        assert "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.05\nSL, MA\n" in body
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.", slave="\nUP, S1", tie=pair.format("")))
+        assert "*TIE, NAME=ABQ2CCX_TIED1\nSL, MA\n" in body
 
 
-# an Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (the master) first
+    # an Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (the master) first
 EXPLICIT_PAIR = (
     "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
     "7, 1., 1., 1.\n8, 0., 1., 1.\n11, -1., -1., 1.1\n12, 2., -1., 1.1\n13, 2., 2., 1.1\n14, -1., 2., 1.1\n"
@@ -35553,6 +35559,9 @@ def test_tie_equations_need_no_pooling_rule():
         body, conv, rep = convert_str(second_tie(one, how))
         assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
         assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
+    # a tied pair's ADJUST is its tolerance
+    pair = second_tie(one, "pair").replace("*CONTACT PAIR, INTERACTION=SI, TIED\n", "*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.05\n")
+    assert _tie_notes(convert_str(pair)[2])[1] == ("*CONTACT PAIR, TIED", 4, 0, 0.05)
 
 
 def test_tie_equations_tie_temperatures_where_a_step_solves_for_them():
