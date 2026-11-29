@@ -253,6 +253,11 @@ entries. The GitHub release notes use the same section.
   which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
   which test decks change their outcome or results between two ccx binaries.
 
+* **Test and release tooling.** The tests now run from the source release, and a release is
+  installed and tested before it is uploaded. The validation suite goes on after a check that
+  crashes, can run checks in parallel, and can say which of the ccx defects it measures a ccx
+  still has.
+
 * **Fewer ccx failures.** Fourteen kinds of Abaqus input on which ccx stopped or crashed, with
   no word from the converter, now convert or are commented out with the reason: rate-dependent
   yield other than Johnson-Cook, trusses without an area, `*NORMAL` lines naming sets, combined
@@ -352,6 +357,19 @@ entries. The GitHub release notes use the same section.
 
 ### Details
 
+* **Test and release tooling** (task 188) — `MANIFEST.in`, and `tools/check_dist.py` (the wheel
+  installed into a fresh environment, the tests run from the unpacked sdist) in a CI job and in
+  `release.yml` before the upload; actions pinned by commit with Dependabot, cached conda
+  environments, an optional macOS validate leg. `validate_with_ccx.py`: a check that raises
+  counts as a failure and the run goes on; a folder per check; `--jobs N`, `--times`, `--bugs`
+  (`@check(bug=...)`, `bug_seen`); `review1` split into the 14 checks of a group; the
+  `one_point_m3d4r` and `incompressible_cylinder_c3d8` meshes moved off their limits. Under
+  pytest the corpus tests that run ccx need `ABQ2CCX_CORPUS_SOLVE=1`. A `sha256` per corpus
+  deck; `corpus/fetch.py --verify`, and it writes the bytes fetched; `tools/pin_corpus_urls.py`.
+  `Converter.summary()` (plain data for tests and tools). `docs/generate_reference.py --check`,
+  rows for the handled keywords that had none, the list of checks in `docs/testing.md`.
+  `tools/build_ccx_umat.py` sets U0 only where the source lacks it (ccx 2.24 sets it), names
+  its cache by ccx version and links OpenMP's runtime, without which ccx 2.24 did not link.
 * **Input reading** (task 191) — `read_blocks` keeps the blank data lines of positional cards
   (`BLANK_LINE_CARDS`: `*BEAM SECTION`, `*SPRING`, `*DASHPOT`, `*SURFACE INTERACTION`,
   `*CONNECTOR SECTION`, `*ORIENTATION` (a blank first line warned: no points), `*CONTROLS`,
