@@ -49527,16 +49527,15 @@ class _Output:
             return {n for tok in toks if tok.strip() for n in (
                 [pint(tok)] if _INT_TOKEN(tok.strip()) else self._resolve_nodes(tok.strip())) if n > 0}
 
-        def moves(ns) -> set:
-            return {(n, d) for n in ns for d in (1, 2, 3)}
         for b in blocks:
             if b.keyword == "TIE" and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE")):
                 for r in merged_data_records(b):
                     f = [x.strip() for x in r]
                     if len(f) >= 2 and f[1] and (id(b), record_key(r)) not in self._tie_to_rigid:
-                        master = moves(self._surface_member_nodes(f[1]))
-                        out.append(("a *TIE's master nodes",
-                                    master | moves(self._surface_member_nodes(f[0])), master))
+                        master = set(self._surface_member_nodes(f[1]))
+                        both = master | set(self._surface_member_nodes(f[0]))
+                        out += [("a *TIE's master nodes", {(n, d) for n in both}, {(n, d) for n in master})
+                                for d in (1, 2, 3)]
             elif b.keyword == "EQUATION":
                 for eq in self._equation_terms(b):
                     terms = set()
@@ -49545,16 +49544,22 @@ class _Output:
                         if d:
                             terms.update((n, d) for n in nodes([tok]))
                     out.append(("*EQUATION terms", terms, terms))
-            elif b.keyword == "MPC":
+            elif b.keyword == "MPC" and not b.has("USER"):
                 for r in merged_data_records(b):
+                    kind = r[0].strip().upper() if r else ""
+                    if kind not in ("PIN", "TIE", "LINK", "BEAM", "PLANE", "STRAIGHT"):
+                        continue                    # (handle_mpc comments the others out)
                     ns = sorted(nodes(r[1:]))
-                    terms = moves(ns)
-                    if r and r[0].strip().upper() == "LINK" and len(ns) == 2 and \
-                            all(n in self.geom.nodes for n in ns):
+                    if kind == "LINK" and len(ns) == 2 and all(n in self.geom.nodes for n in ns):
                         # (a link carries force along its line only)
                         d = vsub(self.geom.nodes[ns[1]], self.geom.nodes[ns[0]])
                         terms = {(n, k + 1) for n in ns for k in range(3) if abs(d[k]) > 1e-9 * vnorm(d)}
-                    out.append(("*MPC nodes", terms, terms))
+                        out.append(("*MPC nodes", terms, terms))
+                    elif kind in ("PIN", "TIE"):        # (one equation a translation)
+                        out += [("*MPC nodes", {(n, d) for n in ns}, {(n, d) for n in ns}) for d in (1, 2, 3)]
+                    else:
+                        terms = {(n, d) for n in ns for d in (1, 2, 3)}
+                        out.append(("*MPC nodes", terms, terms))
         return out
 
     def _warn_held_tie_slaves(self, blocks: List[Block]) -> None:
