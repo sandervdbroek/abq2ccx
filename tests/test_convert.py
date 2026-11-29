@@ -32630,13 +32630,15 @@ def test_default_target_names_the_cards_that_need_224():
                   "EALL, 1., 2., , , , , ,\n8., 9., 10.\n*Step\n*Static\n*End Step\n")
     body, conv, rep = convert_str(deck, ccx_version=None)
     assert conv.ccx_target == "2.24" and "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this " \
-        "card (6 state variables of its first point)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
+        "card (6 state variables of its first point; the deck converted for 2.23 gives each point its " \
+        "first 6, the others ccx 2.23 reads in no form)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
     assert rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], rep.needs_224
     said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
     assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24, each after an 'abq2ccx: needs ccx "
                     "2.24' line (*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 state variables of the "
-                    "first point and starts the rest at 0), without an error on ccx 2.23. For ccx 2.23, "
-                    "convert with --ccx-version 2.23."], said
+                    "first point and starts the rest at 0 (converted for 2.23: each point's first 6, the "
+                    "others in no form)), without an error on ccx 2.23. For ccx 2.23, convert with "
+                    "--ccx-version 2.23 (it does not help where ccx 2.23 reads the card in no form)."], said
     _, _, rep = convert_str(deck, ccx_version="2.23")
     assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
     # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0;
@@ -32971,14 +32973,18 @@ def test_friction_stick_slope_repaired_where_degenerate():
     # behaviour stays
     soft = FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"), top="210000.")
     body, conv, rep = convert_str(soft)
-    assert _friction_line(body) == "0.3, 105000.0" and "PRESSURE-OVERCLOSURE=LINEAR\n1.E6\n" in body, body
+    # (the deck's own LINEAR card keeps its K; its tension, which ccx would take from material 1,
+    # is the body's: 210000 / 70000)
+    assert _friction_line(body) == "0.3, 105000.0" and "PRESSURE-OVERCLOSURE=LINEAR\n1.E6, 3.0\n" in body, body
     said = [m for _, m in rep.entries if m.startswith("Contact of interaction SI")]
     assert said == ["Contact of interaction SI: ccx takes its default stick slope (half) and HARD stiffness "
                     "(50 times) from the first constant of its first material (AAA, first constant 1.0, "
                     "below 1% of TOPMAT's: the surfaces sink in and slide far before the contact holds). "
                     "Written from TOPMAT (the softest body in contact, first constant 210000.0) instead: "
-                    "stick slope 105000.0 (ccx's: 0.5); this changes the results against earlier abq2ccx "
-                    "versions on ccx 2.23 (the contact was soft and nearly frictionless there)."], said
+                    "stick slope 105000.0 (ccx's: 0.5); PRESSURE-OVERCLOSURE=LINEAR 1.E6, 3.0 (the tension "
+                    "as ccx's own default from that body; from its first material ccx's: tension "
+                    "1.428571428571e-05); this changes the results against earlier abq2ccx versions on "
+                    "ccx 2.23 (the contact was soft and nearly frictionless there)."], said
     assert not other_reduced(conv)
     _, _, rep = convert_str(soft, ccx_version="2.24")
     assert "Written from TOPMAT" in rep.text() and "earlier abq2ccx versions" not in rep.text()
@@ -33002,7 +33008,8 @@ def test_friction_stick_slope_repaired_where_degenerate():
     # a user material first: its constants are no moduli; the elastic bodies decide
     body, _, rep = convert_str(FRICTION_PAIR.format(
         first=SOFT_FIRST.format(card="*User Material, constants=1\n1."), top="210000."))
-    assert _friction_line(body) == "0.3, 105000.0" and "(AAA, first constant 1.0, below 1%" in rep.text()
+    assert _friction_line(body) == "0.3, 105000.0" and "(AAA, first constant 1.0, a *USER MATERIAL's " \
+        "constant, which ccx takes as a modulus)" in rep.text(), rep.text()
     # the knot beams' material first (a TIE MPC of beam nodes makes knots): repaired, whatever
     # its value
     knots = FRICTION_PAIR.format(first=B2.replace("material=M", "material=BM").replace(
@@ -33104,6 +33111,47 @@ def test_224_target_names_the_223_defects_the_model_would_hit():
             doc["reduced_physics_ccx_223"] == [], doc
     finally:
         os.remove(src)
+
+
+def test_contact_defaults_warned_between_1_and_10_percent():
+    # PR 63's review: material 1 at 1.01 % / 2 % of the softest contacting body (not repaired)
+    # stopped node-to-surface ccx and held 0.88 / 1.92 of mu N 3 face-to-face; at 5 % 2.63; from
+    # 10 % on 3.  Between 1 % and 10 %: no repair (2.23's value stays), but warned and flagged
+    hard = FRICTION_PAIR.replace("*Surface Behavior, pressure-overclosure=LINEAR\n1.E6\n", "")
+    two = hard.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"), top="210000.")
+    body, conv, rep = convert_str(two)
+    assert _friction_line(body) == "0.3, 2100.0" and "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body
+    said = [m for k, m in rep.entries if m.startswith("Contact of interaction SI")]
+    assert said == ["Contact of interaction SI: ccx takes the stick slope and the hard-contact stiffness "
+                    "from the first constant of its first material, AAA (4200.0), which is 2.00% of the "
+                    "softest body in contact (TOPMAT, 210000.0): the contact may sink in or slide before "
+                    "it holds (probed: a block pressed and slid held 0.88 to 2.63 of mu N = 3 between 1 % "
+                    "and 5 %, node-to-surface ones stopped at 1 % and 2 %). Give the interaction its own "
+                    "stick slope or a LINEAR behaviour, or put a contacting body's material first."], said
+    assert "contact of interaction SI with ccx's defaults from a material 2.0% of the bodies' (may sink in " \
+        "or slide before it holds)" in conv.reduced_physics, conv.reduced_physics
+    # 20 %: nothing; the deck's own LINEAR K and tension: no default left to ccx, nothing
+    body, conv, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n42000., 0.3"),
+                                              top="210000."))
+    assert _friction_line(body) == "0.3, 21000.0" and "Contact of interaction" not in rep.text() and \
+        not other_reduced(conv)
+    own = FRICTION_PAIR.replace("1.E6\n", "1.E6, 3.\n").replace("*Friction\n0.3,\n", "")
+    _, conv, rep = convert_str(own.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"), top="210000."))
+    assert "Contact of interaction" not in rep.text() and not other_reduced(conv)
+    # ... without its tension: that one is left to ccx (2 % here: warned)
+    _, conv, rep = convert_str(FRICTION_PAIR.replace("*Friction\n0.3,\n", "").format(
+        first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"), top="210000."))
+    assert "ccx takes the tension at large clearances from the first constant" in rep.text(), rep.text()
+    # a first constant that is no number: the frictionless warning says so (not "0")
+    free = hard.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", "")
+    _, _, rep = convert_str(free.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."))
+    assert "(AAA, whose first constant is no number here: ccx stops on it)" in rep.text() and \
+        "which is 0 here" not in rep.text(), rep.text()
+    # ELASTIC SLIP / SLIP TOLERANCE: what replaces them
+    body, _, rep = convert_str(two.replace("*Friction\n", "*Friction, slip tolerance=0.005\n"))
+    assert "*FRICTION parameter SLIP TOLERANCE dropped (Abaqus' allowed elastic slip, at which its stick " \
+        "stiffness reaches mu p, so that the stiffness follows the contact pressure; ccx's stick slope " \
+        "is one constant, written as ccx 2.23 takes it" in rep.text(), rep.text()
 
 
 if __name__ == "__main__":

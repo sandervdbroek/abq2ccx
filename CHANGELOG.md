@@ -1215,6 +1215,15 @@ entries. The GitHub release notes use the same section.
   - From PR 56's review: E1 and E7 as above (E7 compares the nodes the sets hold); E3 covers
     the reduced 2-D and shell elements; E4 counts C3D10T (the `TYPE=SOLUTION` mark and the single
     `--run` warning went into task 194).
+  - From PR 63's review: an interaction whose material-1 constant is between 1 % and 10 % of the
+    softest contacting body's (`STICK_SLOPE_WARN`; not repaired: 2.23's value stays) is warned
+    and flagged where it uses ccx's defaults (probed by the review: a node-to-surface block
+    stopped at 1.01 % and 2 %, a face-to-face one held 0.88 / 1.92 of mu N 3, 2.63 at 5 %, mu N
+    from 10 %); in the corpus the two louisepb dry-fibre decks (1.5 %). A HARD or LINEAR card
+    with data whose K or tension is not positive takes them from the repaired body too; the
+    `ELASTIC SLIP` / `SLIP TOLERANCE` note says what replaces them; a first constant that is no
+    number is named so; a user material first is named as such; a multi-point `TYPE=SOLUTION`
+    card whose state variables after the 6th are lost on 2.23 in any form says so.
 
 * **Contact defaults repaired where ccx's material-1 value is degenerate** (task 195) —
   `_contact_defaults` (was `_friction_slopes`) writes the stick slope ccx 2.23 takes,

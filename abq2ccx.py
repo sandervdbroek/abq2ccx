@@ -25402,8 +25402,14 @@ class _Materials:
             if k not in ("DEPENDENCIES",):
                 level = self.report.warn if k in ("EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR",
                                                   "TAUMAX") else self.report.note
-                level(f"*FRICTION parameter {k} dropped (ccx's *FRICTION takes only mu and a "
-                      f"stick slope).", once=True)
+                why = ("ccx's *FRICTION takes only mu and a stick slope" if k not in (
+                    "ELASTIC SLIP", "SLIP TOLERANCE") else
+                    "Abaqus' allowed elastic slip, at which its stick stiffness reaches mu p, so that "
+                    "the stiffness follows the contact pressure; ccx's stick slope is one constant, "
+                    "written as ccx 2.23 takes it (half its first material's first constant, or the "
+                    "softest contacting body's where that is degenerate), which does not follow the "
+                    "pressure")
+                level(f"*FRICTION parameter {k} dropped ({why}).", once=True)
                 if level == self.report.warn:
                     self._reduces(f"*FRICTION, {k}")
         if b.has("DEPENDENCIES"):            # rows: mu, slip rate, pressure, T, fields...
@@ -49627,7 +49633,9 @@ class _PostPasses:
                 except ValueError:
                     lossy = True
                 mark = (f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state variables "
-                        f"of its first point)" if len(rows) > 1 else
+                        f"of its first point" + ("; the deck converted for 2.23 gives each point its "
+                                                 "first 6, the others ccx 2.23 reads in no form)"
+                                                 if lossy else ")") if len(rows) > 1 else
                         f"{NEEDS_224_MARK}: ccx 2.23 reads only 6 of these state variables, in any "
                         f"form (the deck converted for 2.23 loses the others too)" if lossy else None)
                 res += ([mark] if mark else []) + [out[h]]
@@ -49661,6 +49669,9 @@ class _PostPasses:
     # a material 1 whose first constant is below this fraction of the bodies' in contact gives a
     # degenerate stick slope and HARD stiffness (_contact_defaults; the probe in its docstring)
     STICK_SLOPE_FLOOR = 1e-2
+    # ... and below this one, not repaired but warned and flagged (PR 63's review: a node-to-surface
+    # block stopped at 1.01 % and 2 %, a face-to-face one held 0.88 / 1.92 of mu N 3; 5 % 2.63; 10 % 3)
+    STICK_SLOPE_WARN = 1e-1
 
     def _contact_bodies(self, out: List[str]) -> Dict[str, List[str]]:
         """Surface interaction (upper case) -> the materials (upper case) of the elements
@@ -49788,6 +49799,7 @@ class _PostPasses:
             return repairs[inter or ""]
 
         done: "OrderedDict[str, List[str]]" = OrderedDict()   # interaction -> what was written
+        kept: "OrderedDict[str, List[str]]" = OrderedDict()   # interaction -> defaults left to ccx
         rows = [i + 1 for i, ln in enumerate(out) if ln[:1] == "*" and
                 ln[1:].split(",")[0].strip().upper() == "FRICTION" and i + 1 < len(out) and
                 out[i + 1][:1] not in ("*", "")]
@@ -49805,18 +49817,54 @@ class _PostPasses:
                     f"stick slope {num(x)} (ccx's: {num(old) if old > 0 else '0, frictionless'})")
             else:
                 same = True
+                kept.setdefault(inter or "?", []).append("the stick slope")
         unfilled = any(len(out[i].split(",")) < 2 or not out[i].split(",")[1].strip() for i in rows)
         hard = []
         for i, ln in enumerate(out):
             if ln[:1] != "*" or ln[1:2] == "*":
                 continue
             kw, params = parse_keyword_line(ln.strip())
-            if kw == "SURFACE BEHAVIOR" and \
-                    "".join((params.get("PRESSURE-OVERCLOSURE") or "").split()).upper() == "HARD" and \
-                    (i + 1 >= len(out) or out[i + 1][:1] in ("*", "")):
-                low = repair(owner(i))
+            po = "".join((params.get("PRESSURE-OVERCLOSURE") or "").split()).upper()
+            if kw != "SURFACE BEHAVIOR" or po not in ("HARD", "LINEAR"):
+                continue
+            inter = owner(i)
+            low = repair(inter)
+            if po == "HARD" and (i + 1 >= len(out) or out[i + 1][:1] in ("*", "")):
                 if low:
-                    hard.append((i, params, owner(i), mats[low][1]))
+                    hard.append((i, params, inter, mats[low][1]))
+                else:
+                    kept.setdefault(inter or "?", []).append("the hard-contact stiffness")
+                continue
+            if i + 1 >= len(out) or out[i + 1][:1] in ("*", ""):
+                continue
+            # (a data line: ccx reads K, the tension at large clearances, c0, and takes a K or a
+            # tension that is not positive from material 1 too: 50 x / 1 / 70000 x its constant)
+            f = [x.strip() for x in out[i + 1].split(",")] + ["", ""]
+
+            def positive(x: str) -> bool:
+                try:
+                    return pf(x) > 0
+                except ValueError:
+                    return False
+            miss = [k for k in (0, 1) if not positive(f[k])]
+            if not miss:
+                continue
+            if not low:
+                kept.setdefault(inter or "?", []).append(
+                    "the hard-contact stiffness" if 0 in miss else "the tension at large clearances")
+                continue
+            ec = mats[low][1]
+            if 0 in miss:
+                f[0] = num(50.0 * ec)
+            if 1 in miss:
+                f[1] = num(ec / 70000.0)
+            out[i + 1] = ", ".join(x for x in f[:3] if x) if f[2] else f"{f[0]}, {f[1]}"
+            done.setdefault(inter or "?", []).append(
+                f"PRESSURE-OVERCLOSURE={po} {out[i + 1]} (" + " and ".join(
+                    "K" if k == 0 else "the tension" for k in miss) +
+                " as ccx's own default from that body; from its first material ccx's: " + " and ".join(
+                    (f"K {num(50.0 * e) if e > 0 else 0}") if k == 0 else
+                    (f"tension {num(e / 70000.0) if e > 0 else 0}") for k in miss) + ")")
         for i, params, inter, ec in reversed(hard):
             params["PRESSURE-OVERCLOSURE"] = "LINEAR"
             out[i:i + 1] = [emit_keyword("SURFACE BEHAVIOR", params),
@@ -49830,8 +49878,10 @@ class _PostPasses:
             was = (f"{mat or 'none'}, first constant {num(e)}" + (", a material the converter "
                    "writes, not the deck's" if helper else "") if e > 0 else
                    f"{mat or 'none'}, which has no positive first constant")
+            first = mats.get((mat or "").upper(), ("", 0.0, ""))
             why = ("" if helper or e <= 0 else
-                   f", below {self.STICK_SLOPE_FLOOR:.0%} of {mats[low][0]}'s: the surfaces sink in "
+                   ", a *USER MATERIAL's constant, which ccx takes as a modulus" if first[2] == "USER MATERIAL"
+                   else f", below {self.STICK_SLOPE_FLOOR:.0%} of {mats[low][0]}'s: the surfaces sink in "
                    f"and slide far before the contact holds")
             body = ("the softest body in contact" if low in bodies.get(inter, []) else
                     "the softest material of the deck: no body in contact has a modulus")
@@ -49844,6 +49894,24 @@ class _PostPasses:
                              f"first material ({was}{why}). Written from {mats[low][0]} ({body}, "
                              f"first constant {num(mats[low][1])}) instead: {'; '.join(what)}"
                              f"{change}.", once=True)
+        for inter, what in kept.items():
+            if unknown or helper or old <= 0 or inter not in bodies:
+                continue
+            ref = [m for m in bodies[inter] if usable(m)] or own
+            low = min(ref, key=lambda m: mats[m][1]) if ref else None
+            if low is None or not e < self.STICK_SLOPE_WARN * mats[low][1]:
+                continue
+            share = e / mats[low][1]
+            self.report.warn(f"Contact of interaction {inter}: ccx takes {' and '.join(dedup(what))} "
+                             f"from the first constant of its first material, {mat} ({num(e)}), which "
+                             f"is {share:.2%} of the softest body in contact ({mats[low][0]}, "
+                             f"{num(mats[low][1])}): the contact may sink in or slide before it holds "
+                             f"(probed: a block pressed and slid held 0.88 to 2.63 of mu N = 3 between "
+                             f"1 % and 5 %, node-to-surface ones stopped at 1 % and 2 %). Give the "
+                             f"interaction its own stick slope or a LINEAR behaviour, or put a "
+                             f"contacting body's material first.", once=True)
+            self._reduces(f"contact of interaction {inter} with ccx's defaults from a material "
+                          f"{share:.1%} of the bodies' (may sink in or slide before it holds)")
         if same:
             self.report.note(f"*FRICTION: stick slope {num(old)} written, the value ccx 2.23 took "
                              f"when none is given (half the first constant of the deck's first "
@@ -49852,7 +49920,9 @@ class _PostPasses:
         if unfilled:                             # (rows before the HARD cards' new lines)
             why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
                    if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
-                   "first material (") + f"{mat or 'none'}, which is {e:g} here)"
+                   "first material (") + f"{mat or 'none'}, " + (
+                "whose first constant is no number here: ccx stops on it)" if unknown else
+                f"which is {e:g} here)")
             self.report.warn(f"*FRICTION without a stick slope: {why}, so the interaction is "
                              f"frictionless in ccx. Give a stick slope (the second field of the ccx "
                              f"*FRICTION line).", once=True)
@@ -53210,9 +53280,16 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             key = (name, "in any form" in ln)
             found[key] = found.get(key, 0) + 1
 
+        partly = {name for i, ln in enumerate(out) if ln.startswith(NEEDS_224_MARK) and "in no form" in ln
+                  for name in [n for (n, _a) in found]
+                  if "TYPE=SOLUTION" in name}
+
         def effect(name: str, anyform: bool) -> str:
             if anyform:
                 return "ccx 2.23 reads only 6 state variables of each point, in any form"
+            if name in partly:
+                return ("ccx 2.23 reads 6 state variables of the first point and starts the rest at 0 "
+                        "(converted for 2.23: each point's first 6, the others in no form)")
             if name.endswith(", FREQUENCY"):
                 return "ccx 2.23 writes more output frames (the same results)"
             if "TYPE=SOLUTION" in name:
@@ -53233,8 +53310,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             n = sum(found.values())
             fix = any(not anyform for (_k, anyform) in found)
             advice = ("For ccx 2.23, convert with --ccx-version 2.23" + (
-                " (it does not help where ccx 2.23 reads the card in no form)" if self.report.needs_224_any
-                else "") + "." if fix else "Converting for ccx 2.23 does not help: ccx 2.23 reads "
+                " (it does not help where ccx 2.23 reads the card in no form)" if
+                self.report.needs_224_any or partly else "") + "." if fix else "Converting for ccx 2.23 does not help: ccx 2.23 reads "
                 "them in no form.")
             self.report.note(f"Written for ccx {self.ccx_target}: {n} card(s) rely on ccx 2.24, each "
                              f"after an '{NEEDS_224_MARK[3:]}' line ({'; '.join(self.report.needs_224_effects)}"
