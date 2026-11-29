@@ -4027,6 +4027,14 @@ def tensor_to_global(frame: Tuple[Vec, Vec, Vec], s: Sequence[float]) -> List[fl
 # Abaqus shells and membranes integrated at one point in their plane, the element's centre
 # (2017 element libraries, "Numbering of integration points for output"): their material
 # directions are those at the centre, where ccx takes a shell or membrane orientation too
+# The docs/compatibility.md rows that hold the evidence a message names (a message ends with
+# its row's anchor; task 192): short messages, the probe numbers in the row.
+DOCS_ROWS = {k: "docs/compatibility.md#" + v for k, v in {
+    "assembly": "assembly", "energy": "energy-totals", "mass_scaling": "mass-scaling",
+    "explicit_coupled": "explicit-coupled", "kinematic": "kinematic-all-dofs",
+    "nlgeom_loads": "nlgeom-loads", "planar": "planar-beams", "redundant": "redundant-equations",
+    "rigid": "rigid-elements", "dependencies": "field-dependencies"}.items()}
+
 ONE_POINT_SHEETS = {"S3", "S3R", "S3RS", "S4R", "S4R5", "S4RS", "S4RSW", "M3D3", "M3D4R"}
 # element families between nodes without an edge (springs, dashpots, gaps, connectors, point
 # masses): two of their nodes at a shell edge's ends do not make them share that edge
@@ -19992,11 +20000,6 @@ class _Mesh:
         self._planar_bc = ["*BOUNDARY"] + ([f"{PLANAR_NODES_SET}, 3, {5 if u1 else 3}"] if fixed else []) + \
             [f"{n}, 4, 5" for n in twist]
         self._planar_twist = list(twist)
-        effects = ([] if set(planar.values()) <= PLANAR_TRUSS_TYPES else
-                   ["each bending mode would appear twice in *FREQUENCY and *BUCKLE could find "
-                    "out-of-plane buckling"]) + \
-                  (["truss nodes would be mechanisms (U3 solver noise, 0 Hz modes)"]
-                   if set(planar.values()) & PLANAR_TRUSS_TYPES else [])
         if u1:
             self.report.note(f"Planar model: the 2-D beams ({kinds}) run as ccx's 3-D U1 beam, whose "
                              f"out-of-plane motion and twist are free; DOFs 3-5 are fixed on their "
@@ -20004,11 +20007,10 @@ class _Mesh:
                              f"after *BOUNDARY, OP=NEW), as in Abaqus' planar model"
                              f"{'; ' + why if left else ''}.", once=True)
         else:
-            self.report.note(f"Planar model: ccx runs the 2-D beams/trusses ({kinds}) as 3-D elements "
-                             f"(B21 as a B31, T2D2 as a T3D2), whose out-of-plane motion is free — "
-                             f"{'; '.join(effects)}. DOF 3 is fixed on their {len(fixed)} node(s) (node "
-                             f"set {PLANAR_NODES_SET}, model data, repeated after *BOUNDARY, OP=NEW), as "
-                             f"in Abaqus' planar model{'; ' + why if left else ''}.", once=True)
+            self.report.note(f"Planar model: ccx runs the 2-D beams/trusses ({kinds}) as 3-D elements, "
+                             f"so DOF 3 is fixed on their {len(fixed)} node(s) (node set "
+                             f"{PLANAR_NODES_SET}), as in Abaqus' planar model"
+                             f"{'; ' + why if left else ''} ({DOCS_ROWS['planar']}).", once=True)
         if twist:
             shown = ", ".join(map(str, twist[:5])) + (", ..." if len(twist) > 5 else "")
             circ_mids = {c[1] for e in self._circ_beam_elements(blocks)
@@ -20622,11 +20624,9 @@ class _Rigid:
         if kinds:
             self.report.note(f"Rigid elements -> force-free skin elements of their rigid body "
                              f"({', '.join(f'{k}: {v}' for k, v in kinds.items())}; element set "
-                             f"{RIGID_SET}): ccx has no rigid element, and the skin's face on the "
-                             f"facet carries its contact side. The skin moves rigidly, so its "
-                             f"material, thickness and density do not change the result (probed "
-                             f"on 2.23); its density is 0 outside explicit dynamics, so the body's "
-                             f"mass is what the deck gives it.", once=True)
+                             f"{RIGID_SET}), which carry the contact side: they move rigidly and "
+                             f"add no mass, so the body is the deck's ({DOCS_ROWS['rigid']}).",
+                             once=True)
         if any(t in ("R2D2", "RB2D2", "RAX2") for t, _ in rigid.values()):
             self.report.note(f"Plane / axisymmetric rigid elements (R2D2, RB2D2, RAX2) -> C3D8 "
                              f"skins across ccx's expansion of the 2-D model (plane: z = "
@@ -21801,11 +21801,10 @@ class _Materials:
             desc = (f"the rows for field variable(s) = {', '.join(f'{x:g}' for x in keep)}, the "
                     f"state nearest the Abaqus no-field value 0")
         if self._fields_set:
-            self.report.warn(f"*{b.keyword}, DEPENDENCIES={ndep}: ccx has no field-variable "
-                             f"dependence (it ignores the parameter and in effect uses only the first "
-                             f"row). Collapsed to {desc}; this deck sets field variables (*FIELD / "
-                             f"USDFLD / TYPE=FIELD), which ccx cannot replicate, so the property "
-                             f"differs from Abaqus' where they are not 0.", once=True)
+            self.report.warn(f"*{b.keyword}, DEPENDENCIES={ndep}: ccx has no field variables, so the "
+                             f"table is collapsed to {desc}; this deck sets field variables (*FIELD "
+                             f"/ USDFLD / TYPE=FIELD), so the property differs from Abaqus' where "
+                             f"they are not 0 ({DOCS_ROWS['dependencies']}).", once=True)
             self._reduces(f"*{b.keyword} field-variable dependence")
         elif not exact:
             self.report.warn(f"*{b.keyword}, DEPENDENCIES={ndep}: ccx has no field-variable "
@@ -24877,14 +24876,11 @@ class _Materials:
                     self._mass_scaling_cards[id(b)] = (1.0, "the deck's masses are scaled away already")
                 return
             self._mass_scale = 1.0 / f
-            self.report.note(f"*FIXED MASS SCALING, FACTOR={f:g} (Abaqus/Explicit: the original mass of "
-                             f"every element, *MASS and *ROTARY INERTIA too, times {f:g} from the start "
-                             f"of step {steps[0]}) -> densities, *MASS values and rotary inertias "
-                             f"written {f:g} times larger, *SPECIFIC HEAT {f:g} times smaller (Abaqus' "
-                             f"thermal response keeps the true mass) and GRAV magnitudes {f:g} times "
-                             f"smaller (Abaqus' gravity loads keep it too): ccx's mass matrix is "
-                             f"Abaqus' scaled one, and its stable increment {math.sqrt(f):.4g} times "
-                             f"larger.", once=True, at=cards[0] if cards else None)
+            self.report.note(f"*FIXED MASS SCALING, FACTOR={f:g} (from step {steps[0]}) -> masses "
+                             f"written {f:g} times larger, *SPECIFIC HEAT and GRAV {f:g} times "
+                             f"smaller: ccx's mass matrix is Abaqus' scaled one, its stable increment "
+                             f"{math.sqrt(f):.4g} times larger, as in Abaqus "
+                             f"({DOCS_ROWS['mass_scaling']}).", once=True, at=cards[0] if cards else None)
         if part:
             self.report.note(f"*FIXED MASS SCALING with ELSET (Abaqus/Explicit: the original mass of the "
                              f"set's elements times its FACTOR from the start of step {steps[0]}, a "
@@ -32658,15 +32654,10 @@ class _Constraints:
             clamped = clamped or (not planar and (c1, c2) != (d1, d2))
             lines.append(f"{c1}, {c2}")
         if not had_lines:
-            self.report.note(f"*KINEMATIC without DOF lines: Abaqus couples all DOFs (Keywords "
-                             f"Guide: 'If this field is left blank, all degrees of freedom will be "
-                             f"constrained'), ccx would couple none, so '1, {top}' is written"
-                             f"{' (in-plane: the nodes are 2-D)' if planar else ''}: ccx's *KINEMATIC "
-                             f"moves the nodes rigidly with the reference node's translations and "
-                             f"rotations (probed on 2.23: a solid face under a reference-node force "
-                             f"and moments moves exactly as with *RIGID BODY; validate_with_ccx.py "
-                             f"kinematic_all_dofs), and shell / beam nodes get their rotations tied "
-                             f"to it. Exact.", once=True)
+            self.report.note(f"*KINEMATIC without DOF lines: Abaqus couples all DOFs, ccx would "
+                             f"couple none, so '1, {top}' is written"
+                             f"{' (the nodes are 2-D)' if planar else ''}: the nodes move rigidly "
+                             f"with the reference node. Exact ({DOCS_ROWS['kinematic']}).", once=True)
             lines = [f"1, {top}"]
         ties: List[str] = []
         if plan.get("kind") == "kin" and lines:
@@ -42358,11 +42349,9 @@ class _Loads:
         # in direction, as ccx applies them on its solids; CENTRIF stays under NLGEOM)
         inexact = None if two_by_two else self._nodal_load_inexact(b, base)
         if inexact and not self._approx:
-            return self._drop_load_line(b, g, f"{inexact}; nodal forces from the undeformed "
-                                              f"geometry are known to be exact only in small-strain "
-                                              f"steps, and under NLGEOM for TRVEC with FOLLOWER=NO, "
-                                              f"CONSTANT RESULTANT=YES — rerun with --approximate to "
-                                              f"apply them anyway")
+            return self._drop_load_line(b, g, f"{inexact}, so nodal forces from the undeformed "
+                                              f"geometry would not be exact; --approximate applies "
+                                              f"them anyway ({DOCS_ROWS['nlgeom_loads']})")
         degenerate: List[int] = []
         if base in ("TRVEC", "TRSHR"):
             if any(f[4] for f in faces):                      # 2-D: in-plane components only
@@ -43971,12 +43960,17 @@ class _Loads:
             self.report.warn(msg, once=True)
             self._reduces(f"step {self.emit.no} without a procedure (ccx stops there)")
             return ["** abq2ccx: " + msg, "*NO ANALYSIS"]
-        how = (" Rerun with --approximate to write it as ccx's implicit *COUPLED TEMPERATURE-"
-               "DISPLACEMENT, which keeps the inertia but loses explicit time integration and the "
-               "heat of plastic work." if b.keyword == "DYNAMIC TEMPERATURE-DISPLACEMENT" and
-               not self._approx else "")
+        if b.keyword == "DYNAMIC TEMPERATURE-DISPLACEMENT":
+            how = "" if self._approx else (" --approximate writes it as ccx's implicit coupled step "
+                                           "(inertia kept, explicit integration and plastic heating "
+                                           "lost)")
+            return self._no_analysis(b, f"*{b.keyword}: ccx has no explicit coupled temperature-"
+                                        f"displacement step; commented out, and *NO ANALYSIS "
+                                        f"written: ccx stops at this step.{how} "
+                                        f"({DOCS_ROWS['explicit_coupled']})",
+                                     f"*{b.keyword} step (no ccx counterpart)")
         return self._no_analysis(b, f"*{b.keyword}: Abaqus' {ABAQUS_ONLY_PROCS[b.keyword]} has no "
-                                    f"ccx counterpart; commented out. {why}{how}",
+                                    f"ccx counterpart; commented out. {why}",
                                  f"*{b.keyword} step (no ccx counterpart)")
 
     def handle_dynamic(self, b: Block) -> List[str]:
@@ -47266,16 +47260,15 @@ class _Output:
                                 "EL PRINT")
         r["energy"] = True
         names = " and ".join(
-            {"ELSE": "ELSE, the total internal energy (Abaqus' ALLIE; ALLSE for elastic materials)",
-             "ELKE": "ELKE, the total kinetic energy (ALLKE)"}[lab] for lab in labels)
+            {"ELSE": "ELSE (Abaqus' ALLIE; ALLSE for elastic materials)",
+             "ELKE": "ELKE (ALLKE)"}[lab] for lab in labels)
         clauses = [f"{what} -> *EL PRINT, ELSET={elset}, TOTALS=ONLY: {names}"]
         if "ELKE" not in labels and not (wanted and "ALLKE" not in wanted):
             clauses.append("ALLKE is zero outside a dynamic step")
         if rest:
             clauses.append(f"no ccx counterpart for {rest}")
         r["notes"] += [
-            "; ".join(clauses) + ". ccx prints them at the step's output frequency (one for all "
-            "output of a step).",
+            "; ".join(clauses) + f" ({DOCS_ROWS['energy']}).",
             *[f"Output variable {lab}: {EL_PRINT_CAVEATS[lab]}." for lab in labels]]
         if self._out_contact["axi"]:
             r["notes"].append(self._AXI_TOTALS)
@@ -50346,14 +50339,10 @@ class _PostPasses:
                                 f"same constraint, given those)" if rewritten else "")
                              + " — Abaqus resolves this overconstraint itself.")
         if redundant:
-            self.report.note(f"*EQUATION: {redundant} redundant equation(s) dropped — each follows "
-                             f"from the equations before it and zero *BOUNDARY values that hold in "
-                             f"every step (a duplicate, or one closing a loop of ties), so it holds "
-                             f"anyway. ccx cannot take it: no DOF of it is free ('*ERROR in cascade "
-                             f"... dependent side of a MPC and a SPC' / '... two different MPC's'), "
-                             f"or a loop leaves a zero coefficient on the dependent side and ccx "
-                             f"silently holds the loop at zero. Abaqus removes such a redundant "
-                             f"constraint itself.")
+            self.report.note(f"*EQUATION: {redundant} redundant equation(s) dropped (a duplicate, or "
+                             f"one closing a loop of ties): each holds anyway, by the equations "
+                             f"before it and zero BCs of every step, and ccx cannot take it; Abaqus "
+                             f"drops it too. The same model ({DOCS_ROWS['redundant']}).")
         if dropped:
             self.report.note("Coupled rotation not tied where the node's DOF has a *BOUNDARY and "
                              "the body's rotation DOF is already fixed or eliminated (ccx stops on a "
@@ -55083,13 +55072,9 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
     deck -> emit per-part global data -> emit assembly-level nodes/elements -> emit each
     instance's geometry (id-offset + transform) -> translate assembly-level sets/surfaces/
     constraints -> resolve leftover instance-qualified references."""
-    report.note("Model uses *PART/*INSTANCE/*ASSEMBLY: flattened to a single global mesh — each "
-                "instance's nodes and elements numbered above the previous ones, its translation and "
-                "rotation applied, its sets, surfaces and sections renamed per instance (the "
-                "instance map below lists the offsets and names; "
-                "validate_with_ccx.py assembly_rotated_instances: a turned instance with an oriented "
-                "orthotropic material, instance-qualified loads and a surface pressure solves "
-                "exactly like the same model written flat).", once=True)
+    report.note("Model uses *PART/*INSTANCE/*ASSEMBLY: flattened to one mesh, each instance moved "
+                "into place with its own labels and names (the instance map below lists them); the "
+                "same model (" + DOCS_ROWS["assembly"] + ").", once=True)
     namer = make_namer(report)
     parts, instances, assembly_blocks, pre, post = _partition_assembly(blocks)
     used = {inst["part"] for inst in instances}

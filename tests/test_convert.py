@@ -8373,9 +8373,8 @@ def test_energy_history_as_element_totals():
     assert _step(body, 1).endswith(tot + "ELSE\n") and "*ELSET, ELSET=ABQ2CCX_ALL_ELEMENTS" in body
     text = rep.text()
     assert "*OUTPUT, HISTORY, VARIABLE=PRESELECT -> *EL PRINT, ELSET=ABQ2CCX_ALL_ELEMENTS, " \
-           "TOTALS=ONLY: ELSE, the total internal energy (Abaqus' ALLIE; ALLSE for elastic " \
-           "materials); ALLKE is zero outside a dynamic step; no ccx counterpart for the other " \
-           "whole-model energies" in text
+           "TOTALS=ONLY: ELSE (Abaqus' ALLIE; ALLSE for elastic materials); ALLKE is zero outside " \
+           "a dynamic step; no ccx counterpart for the other whole-model energies" in text
     assert "Output variable ELSE: ccx's ELSE is the stress work" in text and conv.reduced_physics == []
     for proc in ("*Dynamic\n0.01, 1.\n", "*Dynamic, explicit\n, 1.e-4\n"):
         body, _, rep = convert_str(HEX + STEEL + "*Step\n" + proc + load + "*Output, history\n"
@@ -18853,7 +18852,7 @@ def test_explicit_mass_scaling_factor_scales_the_masses():
     assert "*DLOAD\nEALL, GRAV, 98.1, 0., 0., -1.\nPM, GRAV, 98.1, 0., 0., -1.\n" in st
     assert "** *FIXED MASS SCALING, FACTOR=100." in st and "\n*FIXED MASS SCALING" not in body
     assert "*DYNAMIC, EXPLICIT\n, 0.01\n" in st
-    assert "FACTOR=100 (Abaqus/Explicit: the original mass of every element" in rep.text()
+    assert "FACTOR=100 (from step 1) -> masses written 100 times larger" in rep.text()
     assert "stable increment 10 times larger" in rep.text()
     # the converter's estimate of ccx's increment (explicit output frequencies) sees the
     # densities as written: sqrt(f) times larger
@@ -19096,7 +19095,7 @@ def test_explicit_coupled_step_approximate():
     # intervals; explicit time integration and the heat of plastic work flagged as lost
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"))
     assert "*NO ANALYSIS" in body and "\n*COUPLED" not in body
-    assert "Rerun with --approximate to write it as ccx's implicit *COUPLED TEMPERATURE-" in rep.text()
+    assert "--approximate writes it as ccx's implicit coupled step" in rep.text()
     assert "*DYNAMIC TEMPERATURE-DISPLACEMENT step (no ccx counterpart)" in conv.reduced_physics
     assert not conv.source_unloaded         # (Abaqus' reading: the initial velocity loads the step)
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"), approximate=True)
@@ -32686,6 +32685,22 @@ def test_examples_carry_only_the_findings_they_show():
         body, conv, rep = convert(os.path.join(EXAMPLES, name + ".inp"))
         found = (len(conv.reduced_physics), rep.n_warnings, rep.n_commented)
         assert found == EXAMPLES_WITH_FINDINGS.get(name, ("", 0, 0, 0))[1:], (name, found, rep.text())
+
+
+def test_long_frequent_messages_end_with_their_docs_row():
+    """Task 192 item 2c: the ten long messages corpus decks print most (assembly flattening on
+    768 of 1052 decks, the PRESELECT energy totals on 715, ...) carried their evidence (probe
+    numbers, validation checks, manual quotes): each now says what happened, what it means and
+    what to do, and ends with the docs/compatibility.md row that holds the evidence."""
+    with open(os.path.join(ROOT, "docs", "compatibility.md"), encoding="utf-8") as fh:
+        doc = fh.read()
+    assert len(A.DOCS_ROWS) == 10
+    for ref in A.DOCS_ROWS.values():
+        assert f'<a id="{ref.partition("#")[2]}"></a>' in doc, ref
+    for name, key in (("assembly_comma_names", "assembly"), ("kinematic_all_dofs", "kinematic")):
+        body, conv, rep = convert(os.path.join(EXAMPLES, name + ".inp"))
+        msgs = [m for _, m in rep.entries if A.DOCS_ROWS[key] in m]
+        assert msgs and all(len(m) < 300 for m in msgs), (name, msgs)
 
 
 if __name__ == "__main__":
