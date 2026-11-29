@@ -33516,16 +33516,6 @@ _TABLE_CARDS = {
     "COMPLEX FREQUENCY": "*Complex Frequency\n2\n", "MODAL DYNAMIC": "*Modal Dynamic\n0.1, 1.\n",
     "STEADY STATE DYNAMICS": "*Steady State Dynamics\n1., 100., 5\n",
 }
-# wrong messages the test found; each is the converter's, to be fixed there (task 188 listed them)
-_KNOWN_TABLE_FINDINGS = {
-    # "*GASKET SECTION has no ELSET/MATERIAL" though it has ELSET and BEHAVIOR; its elements
-    # get no section
-    "GASKET SECTION",
-    # a *DISTRIBUTION TABLE or *FILM PROPERTY that nothing uses is flagged as reduced physics
-    "DISTRIBUTION TABLE", "FILM PROPERTY",
-}
-
-
 def test_every_table_keyword_converts_and_says_what_it_drops():
     # every key of the keyword tables through a small deck: no exception, and a card that is
     # dropped (no CalculiX equivalent) is named in a warning; output requests and numerical
@@ -33563,26 +33553,18 @@ def test_every_table_keyword_converts_and_says_what_it_drops():
             if numeric and conv.reduced_physics:
                 bad.append(f"*{kw}: {conv.reduced_physics}")
     assert not bad, "\n".join(bad)
-    # the converter's own words on the cards of the known findings, to notice a fix
-    wrong = {}
-    for kw in sorted(_KNOWN_TABLE_FINDINGS):
-        where = dict(model=_TABLE_CARDS[kw], material="", proc="*Static\n", history="")
-        _, conv, rep = convert_str(_TABLE_DECK.format(**where))
-        wrong[kw] = conv.reduced_physics == [f"*{kw}"]
-    assert all(wrong.values()), f"fixed? take it off _KNOWN_TABLE_FINDINGS: {wrong}"
-    assert any("*GASKET SECTION has no ELSET/MATERIAL" in m for _, m in
-               convert_str(_TABLE_DECK.format(model=_TABLE_CARDS["GASKET SECTION"], material="",
-                                              proc="*Static\n", history=""))[2].entries)
 
 
 def _fake_checks(V, fn):
     """Run ``fn`` with validate's registry holding only what it registers, and restore it."""
-    real = list(V.CHECKS), list(V.SKIPPED), list(V.OBSERVED), V.find_ccx, V.ccx_header, V.TARGET
+    real = (list(V.CHECKS), list(V.SKIPPED), list(V.OBSERVED), list(V.CRASHED), V.find_ccx,
+            V.ccx_header, V.TARGET)
     del V.CHECKS[:]
     try:
         fn()
     finally:
-        V.CHECKS[:], V.SKIPPED[:], V.OBSERVED[:], V.find_ccx, V.ccx_header, V.TARGET = real
+        (V.CHECKS[:], V.SKIPPED[:], V.OBSERVED[:], V.CRASHED[:], V.find_ccx, V.ccx_header,
+         V.TARGET) = real
 
 
 def test_validate_goes_on_after_a_check_that_raises():
@@ -33734,7 +33716,52 @@ def test_validate_bugs_says_which_defects_this_ccx_still_has():
         states = dict(re.split(r"\s{2,}", ln.strip())[:2] for ln in table.splitlines())
         assert states == {"s4_gradient": "1 of 2 still there", "turned_expansion": "gone",
                           "explicit_beam": "not measured"}, table
+
+        # a check that crashes: its defect is "not measured", exit 1 and its name
+        @V.check("t_crash", "raises", bug="explicit_dashpot")
+        def t_crash(ccx, env, tmp, shared):
+            raise ZeroDivisionError("in the check")
+        for argv in (["--bugs"], ["--bugs", "--only", "t_crash"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert V.main(argv) == 1, argv
+            assert "not measured  an explicit *DYNAMIC step ignores a DASHPOTA [t_crash]" in out.getvalue()
+            assert out.getvalue().rstrip().endswith(
+                "1 check(s) crashed, so what they measure is missing above (see their FAIL "
+                "lines): t_crash"), out.getvalue()
     _fake_checks(V, body)
+
+
+def test_validate_bugs_exits_1_where_a_worker_process_ends():
+    # --jobs: a check that ends its worker process is a crashed one too
+    import contextlib
+    import io
+    import multiprocessing
+    import validate_with_ccx as V
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return                      # (the fake checks reach a worker by fork only)
+
+    def body():
+        @V.check("t_dies", "ends its worker process", bug="explicit_dashpot")
+        def t_dies(ccx, env, tmp, shared):
+            os._exit(3)
+        d = tempfile.mkdtemp()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                failures = V.run_checks(list(V.CHECKS), "ccx", {}, d, jobs=2,
+                                        context=multiprocessing.get_context("fork"))[0]
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        assert failures == 1 and V.CRASHED[-1] == "t_dies", V.CRASHED
+    _fake_checks(V, body)
+
+
+def test_validate_measures_the_stressed_dynamics_defect():
+    # the check that measures ccx 2.23 losing the equilibrium of a *DYNAMIC step from a
+    # stressed state was not in CCX_BUGS, so --bugs left it out
+    import validate_with_ccx as V
+    marked = {c.name: c.bugs for c in V.select_checks(["--bugs"])}
+    assert marked["dynamic_from_stressed_state"] == ("reduced_dynamic",)
 
 
 def test_generated_references_name_every_handled_keyword_and_check():
@@ -35458,6 +35485,146 @@ def test_review_66b_e1_after_a_heat_step_and_jc_composite_plies():
             "*Boundary\n1, 1, 6\n4, 1, 6\n*Step, nlgeom\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
     _, _, rep = convert_str(comp, ccx_version="2.23")
     assert "Johnson-Cook material(s) TI under a shell, beam or membrane section" in rep.text(), rep.text()
+
+
+def test_json_writes_only_documented_keys():
+    # --help's list of --json keys lacked reduced_physics_ccx_223, ccx_223_defects,
+    # needs_ccx_224 and ccx_target: every key written, on every path, is in JSON_KEYS, which
+    # makes --help's list, and in the user guide's table
+    import contextlib
+    import json
+    d = tempfile.mkdtemp()
+    done, failing, bug = (os.path.join(d, n + ".inp") for n in ("done_ccx", "missing", "bug"))
+    deck = os.path.join(d, "deck.inp")
+    for path in (deck, bug):
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(HEX_MODEL + "*Step\n*Static\n*End Step\n")
+    with open(done, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"** ====\n{A.CONVERTED_MARK} v0\n*Node\n1, 0., 0., 0.\n")
+
+    def fake_run(*args, **kwargs):
+        return {"code": 5, "ccx": "ccx", "ccx_version": "2.23", "status": "failed", "log": None,
+                "free_rotations": ["node 1"], "results": []}
+
+    def crash(self, blocks):
+        raise ZeroDivisionError("in the converter")
+    docs = []
+    real = A.run_ccx, A.Converter.convert
+
+    def run(argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main(argv + ["--json", "--outdir", os.path.join(d, "out")])
+        docs.extend(json.loads(ln) for ln in out.getvalue().splitlines())
+    try:
+        run([deck, done, failing])
+        A.run_ccx = fake_run
+        run([deck, "--run"])
+        A.Converter.convert = crash
+        run([bug])
+    finally:
+        A.run_ccx, A.Converter.convert = real
+        shutil.rmtree(d, ignore_errors=True)
+    assert [x["status"] for x in docs] == ["converted", "skipped", "failed", "converted", "failed"]
+    written = {k for x in docs for k in x}
+    assert written == set(A.JSON_KEYS), (written ^ set(A.JSON_KEYS))
+    for nested in ("counts", "run"):
+        for key in {k for x in docs for k in x.get(nested, ())}:
+            assert re.search(rf"\b{key}\b", A.JSON_KEYS[nested]), (nested, key)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            A.main(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    listed = out.getvalue().split("--json keys, per deck: ")[1].split("\n\n")[0]
+    listed = re.sub(r"\([^()]*\)", "", " ".join(listed.split())).rstrip(".")
+    assert [k.strip() for k in listed.split(",")] == list(A.JSON_KEYS), listed
+    with open(os.path.join(ROOT, "docs", "user-guide.md"), encoding="utf-8") as fh:
+        table = fh.read().split("### Batch triage")[1].split("`--summary FILE.csv` writes")[0]
+    missing = [k for k in list(A.JSON_KEYS) + ["warning_entries", "note_entries"]
+               if f"`{k}`" not in table]
+    assert not missing, f"not in the user guide's table of --json keys: {missing}"
+
+
+def test_json_and_summary_count_messages_as_the_report_lists_them():
+    # the terminal counted the messages as listed, --json and --summary each report call
+    # (45 against 52 notes on examples/shaker_assembly.inp)
+    import contextlib
+    import csv
+    import json
+    rep = A.Report()
+    for at in ("a.inp:1", "a.inp:2"):
+        rep.warn("the same warning", at=at)
+        rep.note("the same note", at=at)
+    rep.note("another note")
+    rep.n_commented = 3
+    assert rep.counts() == {"warnings": 1, "notes": 2, "commented_cards": 3}
+    assert (rep.n_warnings, rep.n_notes) == (2, 3)
+    assert rep.summary() == "1 warning(s), 2 note(s), 3 commented card(s)"
+    d = tempfile.mkdtemp()
+    out, err = io.StringIO(), io.StringIO()
+    summary = os.path.join(d, "summary.csv")
+    try:
+        with contextlib.redirect_stdout(out):
+            A.main([os.path.join(EXAMPLES, "shaker_assembly.inp"), "--check", "--json", "--summary",
+                    summary])
+        with contextlib.redirect_stderr(err):
+            A.main([os.path.join(EXAMPLES, "shaker_assembly.inp"), "--check"])
+        with open(summary, newline="", encoding="utf-8") as fh:
+            row = list(csv.reader(fh))[1]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    doc = json.loads(out.getvalue())
+    n = doc["counts"]
+    levels = [e["level"] for e in doc["entries"]]
+    assert (n["warning_entries"], n["note_entries"]) == (levels.count("WARNING"), levels.count("NOTE"))
+    assert n["notes"] < n["note_entries"], n            # (the example repeats notes)
+    assert (f"| {n['warnings']} warning(s), {n['notes']} note(s), {n['commented_cards']} commented"
+            in err.getvalue()), err.getvalue()[:400]
+    assert row[A.SUMMARY_COLUMNS.index("warnings")] == str(n["warnings"])
+
+
+def test_gasket_section_without_a_material_says_what_is_missing():
+    # "*GASKET SECTION has no ELSET/MATERIAL" though it had an ELSET and a BEHAVIOR; its
+    # elements got no section
+    deck = HEX + "{}\n*Material, name=M\n*Elastic\n1000., 0.3\n*Step\n*Static\n*End Step\n"
+    for card, said in (
+            ("*Gasket Section, elset=EALL, behavior=GB", "*GASKET SECTION, ELSET=EALL has no "
+             "MATERIAL (ccx has no counterpart of BEHAVIOR=GB), so no *SOLID SECTION is written "
+             "for it: the elements of EALL get no section from it"),
+            ("*Gasket Section, material=M", "*GASKET SECTION has no ELSET, so no *SOLID SECTION "
+             "is written for it: its elements get no section from it"),
+            ("*Cohesive Section", "*COHESIVE SECTION has no ELSET and no MATERIAL, so no")):
+        body, conv, rep = convert_str(deck.format(card + "\n, ,"))
+        warned = [m for lv, m in rep.entries if lv == "WARNING"]
+        assert any(m.startswith(said) for m in warned), (card, warned)
+        assert "ELSET/MATERIAL" not in rep.text() and "*SOLID SECTION," not in "".join(_live(body))
+        assert conv.reduced_physics == [card.split(",")[0].upper()], conv.reduced_physics
+
+
+def test_table_and_film_property_that_nothing_names_are_no_reduced_physics():
+    # a *DISTRIBUTION TABLE or *FILM PROPERTY nothing uses was flagged as reduced physics
+    deck = HEX_MODEL + "{}*Step\n*Static\n{}*End Step\n"
+    table = "*Distribution Table, name=DT\nLENGTH\n"
+    prop = "*Film Property, name=FP\n1., 0.\n2., 100.\n"
+    for card, word in ((table, "*DISTRIBUTION TABLE that no *DISTRIBUTION names"),
+                       (prop, "*FILM PROPERTY that no *FILM, *SFILM or *CFILM line names"),
+                       (prop.replace("2., 100.", "1., 100."), "*FILM PROPERTY that no *FILM")):
+        body, conv, rep = convert_str(deck.format(card, ""))
+        assert [lv for lv, m in rep.entries if m.startswith(word)] == ["NOTE"], rep.text()
+        assert not conv.reduced_physics and not rep.n_commented and rep.n_warnings == 0, rep.text()
+        assert card.splitlines()[0].upper().split(",")[0] not in \
+            [ln.upper().split(",")[0] for ln in _live(body)]
+    # named, they are as before: by a distribution ccx does not get, and by a film line of
+    # either form, whatever its letters' case
+    named = table + "*Distribution, name=D, location=NODE, table=dt\n, 1.\n1, 1.\n"
+    _, conv, rep = convert_str(deck.format(named, ""))
+    assert "*DISTRIBUTION TABLE" in conv.reduced_physics, rep.text()
+    for line in ("*Film\nEALL, F1, 20., fp\n", "*Cflux\n*Cfilm\n1, 1., 20., Fp\n"):
+        _, conv, rep = convert_str(deck.format(prop, line))
+        assert "*FILM PROPERTY" in conv.reduced_physics and "no *FILM, *SFILM" not in rep.text(), \
+            rep.text()
 
 
 EMPTY_SET_DECK = """*Heading

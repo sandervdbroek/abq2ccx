@@ -112,8 +112,8 @@ and an input skipped:
 | `input`, `output` | the deck read and the deck written (null: none) |
 | `check_only` | `--check` |
 | `nodes`, `elements` | counts of the converted model (null when nothing was converted) |
-| `counts` | `warnings`, `notes`, `commented_cards` |
-| `entries` | the report: `level`, `message` and `location`, the card's `file:line` or null |
+| `counts` | `warnings` and `notes`: the messages as the report lists and counts them (one given at several places, or several times, once; the reduced-physics summary is one of the warnings); `commented_cards`; `warning_entries` and `note_entries`: how many of `entries` have each level, one per time a message was given. Up to 1.8.0 `warnings` and `notes` held the entry counts. |
+| `entries` | every message as the converter gave it: `level`, `message` and `location`, the card's `file:line` or null (a message given several times is here several times) |
 | `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
 | `ok` | no finding, no failure |
 | `reduced_physics` | what ccx's model drops or replaces of the deck's |
@@ -128,8 +128,9 @@ and an input skipped:
 | `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
 
 `--summary FILE.csv` writes a
-row per deck: deck, status, nodes, elements, warnings, commented cards, reduced
-physics, ccx's status and the last step's digest line (`--run`), and the error. The rows go to
+row per deck: deck, status, nodes, elements, warnings (as `counts` has them), commented
+cards, reduced physics, ccx's status and the last step's digest line (`--run`), and the
+error. The rows go to
 `FILE.csv.part` as the batch runs, which replaces `FILE.csv` when it ends (a pipe or device,
 such as `/dev/stdout`, gets them directly); a deck, an input or a file that is no summary is
 never overwritten, and a cell starting with `=`, `+`, `-` or `@`
@@ -425,8 +426,9 @@ result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, a
 
 result.text           # the converted deck, report header included
 result.body           # the deck lines without the header
-result.report         # .summary(), .entries: [(level, message)], .where: {entry index:
-                      # "file:line"}, .n_warnings, .n_notes, .reduced (= result.reduced_physics),
+result.report         # .summary(), .counts(): the messages as the report lists them,
+                      # .entries: [(level, message)], .where: {entry index: "file:line"},
+                      # .n_warnings, .n_notes (of .entries), .reduced (= result.reduced_physics),
                       # .unknown_keywords, .instances: an assembly's instance map
 result.reduced_physics    # what ccx's model drops or replaces of the deck's (empty: nothing)
 result.geometry       # the flattened, expanded model: .nodes, .elements, .nsets, .elsets

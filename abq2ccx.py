@@ -975,18 +975,26 @@ class Report:
 
     @property
     def n_warnings(self) -> int:
+        """The WARNING entries, an equal one each time it is reported (counts(): as listed)."""
         return sum(1 for level, _ in self.entries if level == "WARNING")
 
     @property
     def n_notes(self) -> int:
         return sum(1 for level, _ in self.entries if level == "NOTE")
 
-    def summary(self) -> str:
-        """The counts the report's head gives: its warnings and notes as listed (groups()),
-        the reduced-physics summary one of the warnings."""
+    def counts(self) -> Dict[str, int]:
+        """The public counts (the report's head, --json, --summary): the warnings and notes as
+        listed (groups()), the reduced-physics summary one of the warnings, and the commented
+        cards."""
         shown = [level for level, _, _ in self.groups()]
-        return (f"{shown.count('WARNING')} warning(s), {shown.count('NOTE')} note(s), "
-                f"{self.n_commented} commented card(s)")
+        return {"warnings": shown.count("WARNING"), "notes": shown.count("NOTE"),
+                "commented_cards": self.n_commented}
+
+    def summary(self) -> str:
+        """counts() as the report's head gives them."""
+        n = self.counts()
+        return (f"{n['warnings']} warning(s), {n['notes']} note(s), "
+                f"{n['commented_cards']} commented card(s)")
 
     def _is_summary(self, level: str, msg: str) -> bool:
         return level == "WARNING" and bool(self.reduced) and msg.startswith("Reduced physics")
@@ -10357,7 +10365,16 @@ class _Mesh:
         kind = "cohesive" if b.keyword == "COHESIVE SECTION" else "gasket"
         elset, mat = b.param("ELSET"), b.param("MATERIAL")
         if not elset or not mat:
-            return self._commented(b, f"*{b.keyword} has no ELSET/MATERIAL to map to *SOLID SECTION.")
+            lacks = " and no ".join(p for p, v in (("ELSET", elset), ("MATERIAL", mat)) if not v)
+            card = f"*{b.keyword}" + (f", ELSET={elset}" if elset else "")
+            law = b.param("BEHAVIOR")
+            why = f" (ccx has no counterpart of BEHAVIOR={law})" if law else ""
+            whose = f"the elements of {elset}" if elset else "its elements"
+            return self._commented(b, f"{card} has no {lacks}{why}, so no *SOLID SECTION is "
+                                      f"written for it: {whose} get no section from it, and ccx "
+                                      f"stops on an element without a material. Give them a *SOLID "
+                                      f"SECTION with ELSET and a solid MATERIAL; the {kind} law is "
+                                      f"not modelled.")
         self.report.warn(f"*{b.keyword} -> *SOLID SECTION: the {kind} elements run as a thin elastic "
                          f"solid, so the {kind} traction/closure behaviour is NOT modelled; ensure "
                          f"MATERIAL={mat} is a valid solid material (a traction-separation "
@@ -28363,6 +28380,10 @@ class _Axes:
             self.report.note("*DISTRIBUTION TABLE of a membrane thickness distribution dropped (the "
                              "thicknesses are in the geometry of the solids).", once=True)
             return []
+        if b.uparam("NAME") not in self._named_tables:
+            return self._commented(b, "*DISTRIBUTION TABLE that no *DISTRIBUTION names: it "
+                                      "changes nothing; commented out.", reduces=False,
+                                   counted=False)
         return self.passthrough(b)
 
     # values per record of a material card's distribution (Abaqus 2017 Keywords *DISTRIBUTION):
@@ -46394,7 +46415,12 @@ class _Loads:
     def handle_film_property(self, b: Block) -> List[str]:
         """``*FILM PROPERTY``: ccx has no film property table.  One whose rows all give one
         coefficient was written into the film lines that name it (_film_coefficient): a
-        note; any other is lost with the lines that name it."""
+        note; any other is lost with the lines that name it.  One that no film line names
+        changes nothing."""
+        if b.uparam("NAME").strip('"') not in self._named_film_props:
+            return self._commented(b, "*FILM PROPERTY that no *FILM, *SFILM or *CFILM line names: "
+                                      "it changes nothing; commented out.", reduces=False,
+                                   counted=False)
         if self._film_props.get(b.uparam("NAME")) is not None:
             return self._commented(b, "*FILM PROPERTY: ccx has no film property table; its one "
                                       "film coefficient is written into the *FILM / *SFILM lines "
@@ -54335,6 +54361,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *SURFACE, COMBINE left, CUTTING SURFACE: (why, used by model data) (_plan_surface_forms)
         self._surface_unbuilt: Dict[int, Tuple[str, bool]] = {}
         self._film_props: Dict[str, Optional[str]] = {}   # *FILM PROPERTY -> its one coefficient
+        # the *DISTRIBUTION TABLE and *FILM PROPERTY names a card gives (_plan_deck_facts)
+        self._named_tables: set = set()
+        self._named_film_props: set = set()
         self._analytic_skipped: Dict[str, str] = {}
         # *CONTACT PAIR self-contact lines (_plan_self_contact): id(card) -> (the card as
         # given, its self-contact lines); under --approximate id(the card of 'S, S' lines) ->
@@ -55653,6 +55682,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # (and the converter's constant one, _const_amp_lines: a load on it holds its value)
         self._amp_curves.setdefault(self.CONST_AMP, AmplitudeCurve(lambda t: 1.0, [0.0, 1.0]))
         self._tie_names = {b.uparam("NAME") for b in blocks if b.keyword == "TIE"}
+        # the *DISTRIBUTION TABLE names a *DISTRIBUTION gives, and every field of the film
+        # lines (a *FILM PROPERTY's name stands for their coefficient)
+        self._named_tables = {b.uparam("TABLE") for b in blocks if b.keyword == "DISTRIBUTION"}
+        self._named_film_props = {
+            f.strip().strip('"').upper() for b in blocks
+            if b.keyword in ("FILM", "SFILM", "CFILM")
+            for rec in merged_data_records(b) for f in rec}
         # the VALUE=ABSOLUTE amplitudes only load / BC cards name (AMPLITUDE=), with magnitude 1
         # on every line: ccx's magnitude x amplitude is then the amplitude, as Abaqus applies it
         absolute = {b.uparam("NAME") for b in blocks if b.keyword == "AMPLITUDE" and
@@ -59970,8 +60006,8 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
         "check_only": bool(args.check),
         "nodes": len(conv.geom.nodes) if conv and not error else None,
         "elements": len(conv.geom.elements) if conv and not error else None,
-        "counts": {"warnings": report.n_warnings, "notes": report.n_notes,
-                   "commented_cards": report.n_commented},
+        "counts": {**report.counts(), "warning_entries": report.n_warnings,
+                   "note_entries": report.n_notes},
         "entries": [{"level": lvl, "message": m, "location": report.where.get(k)}
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
@@ -60317,6 +60353,34 @@ def _output_argument(deck: str, out: str) -> bool:
 
 # a batch's exit code is its decks' most serious one, in this order
 BATCH_ORDER = (4, 1, 5, 3, 0)
+# every key of a --json object, with --help's words on it; --help's list is made from this
+# table, and a unit test fails where a key is written that it (or docs/user-guide.md) lacks
+JSON_KEYS = {
+    "tool": "", "version": "", "input": "", "output": "", "check_only": "", "nodes": "",
+    "elements": "",
+    "counts": "warnings and notes as the report lists them, a repeated one once; "
+              "commented_cards; warning_entries and note_entries, every one of entries",
+    "entries": "level, message, location",
+    "ok": "no finding, no failure",
+    "status": "converted, reduced, commented, empty, skipped, failed",
+    "reduced_physics": "",
+    "reduced_physics_ccx_223": "those that ccx 2.24 would not have",
+    "ccx_223_defects": "for a 2.24 target, what 2.23 would get wrong",
+    "needs_ccx_224": "cards that rely on 2.24",
+    "unknown_keywords": "", "instances": "", "ccx_target": "", "exit_code": "",
+    "error": "when failed",
+    "log": "after a bug",
+    "run": "with --run: ccx, ccx_version, status, log; error when it failed; "
+           "free_rotations, imperfection",
+    "results": "with --run",
+}
+
+
+def _json_keys_help() -> str:
+    keys = ", ".join(k + (f" ({words})" if words else "") for k, words in JSON_KEYS.items())
+    return "\n".join(_wrap(f"--json keys, per deck: {keys}.", 88))
+
+
 # --help's exit codes and --json keys (docs/user-guide.md says the same)
 EXIT_HELP = f"""exit codes (of a batch the most serious of its decks': 4, else 1, else 5, else 3):
   0  converted
@@ -60330,12 +60394,7 @@ EXIT_HELP = f"""exit codes (of a batch the most serious of its decks': 4, else 1
      {ISSUES_URL}
   5  --run: ccx could not be run, or did not solve the deck with finite results
 
---json keys, per deck: tool, version, input, output, check_only, nodes, elements,
-counts (warnings, notes, commented_cards), entries (level, message, location), ok (no
-finding, no failure), status (converted, reduced, commented, empty, skipped, failed),
-reduced_physics, unknown_keywords, instances, exit_code; error when failed (log after
-a bug); with --run: run (ccx, ccx_version, status, log; error when it failed;
-free_rotations, imperfection) and results.
+{_json_keys_help()}
 
 The output is a starting point: always review the [WARNING]/[NOTE] lines."""
 
@@ -60387,9 +60446,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="print a machine-readable report to stdout: one JSON object per deck per "
                          "line (JSON Lines), with its status and exit_code (keys below)")
     ap.add_argument("--summary", metavar="FILE.csv",
-                    help="write one CSV row per deck: deck, status, nodes, elements, warnings, "
-                         "commented cards, reduced physics, and with --run ccx's status and the "
-                         "last step's results digest")
+                    help="write one CSV row per deck: deck, status, nodes, elements, warnings "
+                         "(as the report lists them), commented cards, reduced physics, and "
+                         "with --run ccx's status and the last step's results digest")
     ap.add_argument("--debug", action="store_true",
                     help="on an internal conversion error (exit 4), print the Python traceback "
                          "(it also goes into the .log)")

@@ -7,9 +7,9 @@ Run after changing any of the keyword/element/output tables:
     python docs/generate_reference.py            # write
     python docs/generate_reference.py --check    # write nothing; exit 1 on a difference
 
-It (re)writes docs/keyword-reference.md, docs/element-reference.md, docs/output-reference.md
-and the list of validate_with_ccx.py's checks in docs/testing.md, and fails where a keyword
-the converter handles has no row in TRANSLATED.
+It (re)writes docs/keyword-reference.md, docs/element-reference.md, docs/output-reference.md,
+the list of validate_with_ccx.py's checks in docs/testing.md and their number in README.md, and
+fails where a keyword the converter handles has no row in TRANSLATED.
 """
 
 import argparse
@@ -84,7 +84,7 @@ TRANSLATED = {
         "/ `*EXPANSION` → one section per distinct value on its own element set, with a material "
         "copy per distinct property values (exact); any other distribution is commented.",
     "*DISTRIBUTION TABLE": "dropped for a distribution written out (ccx needs no table); "
-        "otherwise commented.",
+        "otherwise commented (one that no `*DISTRIBUTION` names changes nothing: a note).",
     "*SOLID SECTION": "keeps `ELSET`/`MATERIAL`/`ORIENTATION`; other params dropped; an undefined "
         "`MATERIAL` is warned (ccx 2.23 segfaults on it where the section is the deck's last card). On `CPS4I`/`CPE4I` elements written as "
         "`C3D8I` slabs: no thickness line (it is the slab's depth), and plane stress through a "
@@ -417,7 +417,9 @@ TRANSLATED = {
         "dynamic/frequency step or under gravity gives them physics, unless `--approximate`.",
     "*COHESIVE SECTION / *GASKET SECTION": "→ `*SOLID SECTION` (`ELSET`, `MATERIAL`, "
         "`ORIENTATION` kept): ccx has no cohesive or gasket element, so they run as thin continuum "
-        "elements without the traction-separation / closure law (reduced physics).",
+        "elements without the traction-separation / closure law (reduced physics). Without an "
+        "`ELSET` or a `MATERIAL` (a gasket section that names a `BEHAVIOR`) no section is written: "
+        "warned, and ccx stops on the elements until they get one.",
     "*TIE": "Abaqus-only params (`TYPE=`) stripped; `ADJUST`/`POSITION TOLERANCE` kept; a line "
         "without a tolerance gets Abaqus' default, 10 % (surface-to-surface) or 5 % (node-to-surface) "
         "of the typical master facet diagonal (ccx's own, 10-20 times smaller, left slave nodes "
@@ -600,7 +602,7 @@ TRANSLATED = {
         "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead).",
     "*FILM PROPERTY": "a table with one film coefficient is written into the `*FILM` / `*SFILM` lines that "
         "name it; one whose coefficient varies is commented out with those lines (reduced "
-        "physics).",
+        "physics). One that no `*FILM`, `*SFILM` or `*CFILM` line names changes nothing (a note).",
     "*DSFLUX / *SFILM / *SRADIATE": "→ ccx's element-based `*DFLUX` / `*FILM` / `*RADIATE`: face "
         "`Sn` of the surface's solid or plane elements → label `Sn` / `Fn` / `Rn`, a blank value 0 "
         "(`validate_with_ccx.py surface_heat_loads_*`). Commented out where ccx would act "
@@ -1100,15 +1102,16 @@ def gen_keywords():
     supported = sorted(k for k in A.CCX_KEYWORDS
                        if k not in handled and k not in A.PASS_WITH_NOTE and k not in A.SEMANTIC_TRAP)
     parts = [AUTOGEN, "# Keyword reference\n",
-             "How each Abaqus keyword is handled. The converter knows the complete CalculiX 2.22 + 2.23 "
-             f"keyword set (**{len(A.CCX_KEYWORDS)}** cards). Anything in that set is emitted as-is; "
+             "How each Abaqus keyword is handled. The converter knows the complete CalculiX keyword set "
+             f"of 2.22 to 2.24 (**{len(A.CCX_KEYWORDS)}** cards). Anything in that set is emitted as-is; "
              "anything outside it without a translator is commented out with guidance — never "
              "silently dropped.\n",
              "## Translated / converted to an equivalent\n",
              md_table(["Abaqus keyword", "Handling"],
                       [(f"`{k}`", v) for k, v in TRANSLATED.items()]) + "\n",
              "## Supported — emitted unchanged\n",
-             "CalculiX accepts these as-is (verified against the ccx 2.22 manual):\n",
+             "CalculiX accepts these as-is (keywords of the ccx 2.22 manual and the 2.23 release "
+             "notes; 2.24 adds none):\n",
              ", ".join(f"`*{k}`" for k in supported) + "\n",
              "## Passed through with a heads-up\n",
              md_table(["Keyword", "Note"], [(f"`*{k}`", v) for k, v in A.PASS_WITH_NOTE.items()]) + "\n",
@@ -1266,13 +1269,26 @@ def testing_page(text):
             + "".join(line(c) + "\n" for c in V.CHECKS) + "\n" + CHECKS_END + tail)
 
 
+def readme_page(text):
+    """README.md (``text``) with the number of validate_with_ccx.py's checks in its "from N
+    checks"."""
+    import validate_with_ccx as V
+    text, found = re.subn(r"\bfrom \d+ checks\b", f"from {len(V.CHECKS)} checks", text)
+    if found != 1:
+        raise ValueError(f"README.md: {found} places say 'from N checks', not one")
+    return text
+
+
 def pages():
-    """(file name in docs/, its generated contents) of every generated page."""
-    with open(os.path.join(HERE, "testing.md"), encoding="utf-8") as fh:
-        testing = fh.read()
+    """(file name relative to docs/, its generated contents) of every generated page."""
+    def read(name):
+        with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+            return fh.read()
+    readme = os.path.join("..", "README.md")
     return [(name, text.rstrip() + "\n") for name, text in (
         ("keyword-reference.md", gen_keywords()), ("element-reference.md", gen_elements()),
-        ("output-reference.md", gen_output()), ("testing.md", testing_page(testing)))]
+        ("output-reference.md", gen_output()), ("testing.md", testing_page(read("testing.md"))),
+        (readme, readme_page(read(readme))))]
 
 
 def main(argv=None):
@@ -1298,7 +1314,7 @@ def main(argv=None):
             continue
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
-        print("wrote", os.path.join("docs", name))
+        print("wrote", os.path.normpath(os.path.join("docs", name)))
     if stale:
         print(f"not what docs/generate_reference.py writes: {', '.join(stale)}", file=sys.stderr)
     return 1 if stale else 0

@@ -154,9 +154,10 @@ jobs:
       # conda-forge's calculix 2.23 build 2 is the ccx the converter is validated on (on
       # Windows built by MinGW GCC against the UCRT); 2.24 is conda-forge's newest build of it.
       # OpenBLAS on both, where Windows would default to MKL.  The environment is cached per leg
-      # (the action adds the architecture, the create-args and micromamba's own hash to the key),
-      # so a newer conda-forge build of the same spec is picked up only when the cache goes (after
-      # a week unused, or a new micromamba)
+      # under a key that holds the leg's calculix spec, its build pin included (the action adds
+      # the architecture, the create-args and micromamba's own hash).  A newer conda-forge build
+      # under an unchanged spec is picked up only when the cache goes (after a week unused, or a
+      # new micromamba): to take one at once, pin it in the spec
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         id: calculix
         with:
@@ -167,7 +168,7 @@ jobs:
             libblas=*=*openblas
           init-shell: none
           cache-environment: true
-          cache-environment-key: calculix-${{ matrix.name }}-ccx-${{ matrix.ccx_version }}
+          cache-environment-key: calculix-${{ matrix.name }}-ccx-${{ matrix.ccx_version }}-spec-${{ matrix.calculix }}
       - name: ccx version
         env:
           CCX: ${{ steps.calculix.outputs.environment-path }}/${{ matrix.ccx }}
