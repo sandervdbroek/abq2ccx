@@ -232,6 +232,17 @@ entries. The GitHub release notes use the same section.
 * **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
   `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
   no longer stop ccx.
+* **Faster on large models.** Very wide set ranges (`1, 9999999` for "all nodes"), thousands of
+  springs, dashpots or connectors, many distributed load lines, large coupling constraints and
+  many materials now convert in about a second or less where they took up to half a minute, and
+  wide ranges no longer need gigabytes of memory. A Python program that converts many decks no
+  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning, and
+  labels in a range that name nothing no longer reach the conversion: a `*TIE`, `*NFILL`,
+  `*EQUATION` or initial condition on such a set acts on, and warns of, the existing ones only.
+  `*ELCOPY` now copies its set once, as Abaqus: a copy whose number the set also named was
+  copied again.
+* **More correct answers.** A load on a composite continuum shell (written as one solid per
+  ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 * **More correct answers.** Some material data reached ccx in a form it reads differently,
   without a message; they are now written as ccx reads them:
   - An anisotropic heat conductivity (`*CONDUCTIVITY, TYPE=ANISO`): ccx reads its constants in
@@ -1018,6 +1029,31 @@ entries. The GitHub release notes use the same section.
   lists what `report.reduced` does. A second `convert()` on one `Converter`, which gave another
   deck, raises `RuntimeError`.
 
+* **Speed and memory on large models** — the converted deck is unchanged except where said.
+  A set whose `*NSET` / `*ELSET, GENERATE` ranges name labels the mesh lacks is not written
+  out: each time it is read it holds the labels its ranges name then, in the places they would
+  have written out (the converter's own nodes and elements too), so a range's length changes
+  nothing (1e7 on 8 nodes: 7.6 s and 2.1 GB, now under 0.01 s; 1e9 converts). The labels of
+  its ranges that name nothing are a note naming their number, each counted once (labels
+  listed one by one that name nothing are still a warning); no planner sees them any more, so
+  a `*TIE` slave surface on such a set is trimmed as on any other, `*NFILL` bounding sets no
+  longer put nodes at the origin for them, no `*EQUATION` is written for them, and
+  `*INITIAL CONDITIONS` no longer warn of them. `*ELCOPY` copies the elements its old set holds
+  when the card is read, each once (Abaqus: those "that belong to this set at the time this
+  option is encountered"); a set that named a copy's label had it copied again (`*ELSET`
+  "5, 399999" shifted by 100: 16 000 elements for 4). New node and element
+  labels come from one counter (1 600 grounded connectors on 32 000 elements: 13.6 s → 1.1 s;
+  4 000 springs on transformed nodes: 2.7 s → 0.5 s). Converted loads are looked up by node DOF
+  (16 000 beam line loads: 22 s → 0.8 s), the equation pass no longer rescans an equation's
+  terms or every later `*BOUNDARY` (a distributing coupling on 10 000 nodes: 11 s → 0.6 s), the
+  material planners apply their card changes in one pass (2 000 materials: 4 s → 0.3 s), and the
+  deck reader leaves no reference cycle (a conversion of a 35 000-node deck kept 6 MB).
+* **Ply faces** — a surface or face load line naming a split continuum shell or composite solid
+  by element number now names its ply solids by their numbers, and a set's face gets one element
+  set, where each line made a set of its own (a 19 600-element deck: 3 `*ELSET` cards instead
+  of 19 603). Loads and boundary faces are the same (same results on ccx 2.23 and 2.24); but a load
+  a later step gave again on such a face or element, which went to ccx beside the earlier one,
+  now replaces it (a two-step strip: step 2 was 48 % off).
 * **Messages and flags that follow the target ccx version** (task 189, items A5 and A6). For
   a 2.24 target (`ccx_at_least("2.24")`), each probed on both versions:
   - no warning or flag for a turned ORTHO or an ANISO `*EXPANSION` under NLGEOM
