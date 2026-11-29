@@ -32609,8 +32609,9 @@ def test_mohr_coulomb_material_written_last():
     body, conv, rep = convert_str(deck.format(mats=other + mc, si=si))
     assert "*MOHR COULOMB of material M (ccx gives it to another material)" in conv.reduced_physics
     two = other.replace("2000., 0.2\n", "2000., 0.2\n*MOHR COULOMB\n20., 0.\n*MOHR COULOMB HARDENING\n3., 0.\n")
-    body, conv, rep = convert_str(deck.format(mats=mc + two, si=""))
-    assert "*MOHR COULOMB on more than one material (ccx gives it to one)" in conv.reduced_physics
+    body, conv, rep = convert_str(deck.format(mats=mc + two, si=""))      # (OTHER: no section)
+    assert not conv.reduced_physics, conv.reduced_physics
+    assert "*MOHR COULOMB of material OTHER, which no section uses: commented out" in rep.text()
 
 
 def test_combined_weighted_node_surfaces_under_a_coupling():
@@ -32774,6 +32775,173 @@ def test_composite_solid_on_an_untwisted_cylinder_without_layer_angles_keeps_the
         assert "ORIENTATION=O1\n" in body and "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL" in body, body
     body, conv, rep = convert_str(T197_COMP.format(ori=cyl, l1="0."))
     assert "_AXES" in body, body                # (45 and 90 degrees: the per-element route)
+
+
+T197_MC_JC = """*HEADING
+mc order
+*NODE
+1, 0, 0, 0
+2, 1, 0, 0
+3, 0, 1, 0
+4, 1, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 0, 1, 1
+8, 1, 1, 1
+9, 2, 0, 0
+10, 3, 0, 0
+11, 2, 1, 0
+12, 3, 1, 0
+13, 2, 0, 1
+14, 3, 0, 1
+15, 2, 1, 1
+16, 3, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=E1
+1, 1, 2, 4, 3, 5, 6, 8, 7
+*ELEMENT, TYPE=C3D8, ELSET=E2
+2, 9, 10, 12, 11, 13, 14, 16, 15
+*NSET, NSET=BOT
+1,2,3,4,9,10,11,12
+*NSET, NSET=TOP
+5,6,7,8,13,14,15,16
+*NSET, NSET=X0
+1,3,5,7,9,11,13,15
+*NSET, NSET=Y0
+1,2,5,6,9,10,13,14
+*SOLID SECTION, ELSET=E1, MATERIAL=SOIL
+
+*SOLID SECTION, ELSET=E2, MATERIAL=STEEL
+
+*MATERIAL, NAME=SOIL
+*ELASTIC
+1000., 0.0
+*MOHR COULOMB
+30., 30.
+*MOHR COULOMB HARDENING
+5., 0.
+*MATERIAL, NAME=STEEL
+*ELASTIC
+1000., 0.0
+*PLASTIC
+10., 0.
+11., 1.
+*DAMAGE INITIATION, CRITERION=JOHNSON COOK
+0.05, 0., 0., 0., 0., 1878., 293., 1.
+*BOUNDARY
+BOT, 3, 3
+X0, 1, 1
+Y0, 2, 2
+*STEP, INC=100, NLGEOM
+*STATIC
+0.1, 1.
+*BOUNDARY
+TOP, 3, 3, -0.05
+*EL PRINT, ELSET=E1
+S
+*EL PRINT, ELSET=E2
+S, PEEQ, JCCRT
+*EL PRINT, ELSET=E1
+PEEQ, JCCRT
+*END STEP
+"""
+
+T197_MC_SI_UNUSED = """*HEADING
+mc order
+*NODE
+1, 0, 0, 0
+2, 1, 0, 0
+3, 0, 1, 0
+4, 1, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 0, 1, 1
+8, 1, 1, 1
+9, 2, 0, 0
+10, 3, 0, 0
+11, 2, 1, 0
+12, 3, 1, 0
+13, 2, 0, 1
+14, 3, 0, 1
+15, 2, 1, 1
+16, 3, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=E1
+1, 1, 2, 4, 3, 5, 6, 8, 7
+*ELEMENT, TYPE=C3D8, ELSET=E2
+2, 9, 10, 12, 11, 13, 14, 16, 15
+*NSET, NSET=BOT
+1,2,3,4,9,10,11,12
+*NSET, NSET=TOP
+5,6,7,8,13,14,15,16
+*NSET, NSET=X0
+1,3,5,7,9,11,13,15
+*NSET, NSET=Y0
+1,2,5,6,9,10,13,14
+*SOLID SECTION, ELSET=E1, MATERIAL=STEEL
+
+*SOLID SECTION, ELSET=E2, MATERIAL=STEEL
+
+*MATERIAL, NAME=STEEL
+*ELASTIC
+1000., 0.0
+*MATERIAL, NAME=SOIL
+*ELASTIC
+1000., 0.0
+*MOHR COULOMB
+30., 30.
+*MOHR COULOMB HARDENING
+5., 0.
+*SURFACE, NAME=SA
+E1, S2
+*SURFACE, NAME=SB
+E2, S1
+*SURFACE INTERACTION, NAME=I
+*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD
+*BOUNDARY
+BOT, 3, 3
+X0, 1, 1
+Y0, 2, 2
+*STEP, INC=100
+*STATIC
+0.1, 1.
+*BOUNDARY
+TOP, 3, 3, -0.05
+*EL PRINT, ELSET=E1
+S
+*EL PRINT, ELSET=E2
+S
+*END STEP
+"""
+
+
+def test_mohr_coulomb_last_with_a_damage_card_and_unused_mohr_coulomb():
+    """PR #61 review: ccx 2.23 gives *DAMAGE INITIATION and *MOHR COULOMB both to the last
+    material it reads.  Written last, the Mohr-Coulomb soil took the steel's Johnson-Cook
+    criterion (DUCT 3.90 on the soil, 0 on the steel); its behaviour changes the solution, so
+    for a 2.23 target the steel's damage card is left out (with its DUCT output; 2.23 and 2.24
+    run it, soil szz -17.32), for a 2.24 one it is kept and marked as needing 2.24.  A
+    Mohr-Coulomb material no section uses: its Mohr-Coulomb cards commented out, no flag (it
+    was flagged beside a *SURFACE INTERACTION).  The *PLASTIC temperature note names the
+    probe on both versions."""
+    body, conv, rep = convert_str(T197_MC_JC, ccx_version="2.23")
+    assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=SOIL"), body
+    assert "\n** *DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body and ", DUCT" not in body, body
+    assert "every *MOHR COULOMB card, to the last *MATERIAL it reads" in rep.text()
+    assert not any("MOHR" in x for x in conv.reduced_physics), conv.reduced_physics
+    body, conv, rep = convert_str(T197_MC_JC, ccx_version="2.24")
+    assert "needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material only\n" \
+           "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body and "DUCT" in body, body
+    assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=SOIL")
+    body, conv, rep = convert_str(T197_MC_SI_UNUSED)
+    assert not conv.reduced_physics and "\n** *MOHR COULOMB\n" in body, (conv.reduced_physics, body)
+    assert "which no section uses: commented out, which changes nothing" in rep.text()
+    two = T197_MC_JC.replace("*PLASTIC\n", "*MOHR COULOMB\n20., 0.\n*MOHR COULOMB HARDENING\n3., 0.\n*PLASTIC\n")
+    assert "*MOHR COULOMB on more than one material (ccx gives it to one)" in convert_str(two)[1].reduced_physics
+    rep = convert_str(T197_MC_JC.replace("10., 0.\n11., 1.\n", "10., 0., -100.\n30., 0., 100.\n"))[2]
+    assert "probed on 2.23 and 2.24: the first row's yield stress" in rep.text(), rep.text()
+    # the equation terms of a coupling: largest first, equal ones (but for round-off) as given
+    assert A.by_size([(1, 1, 0.49999999999999994), (2, 1, 0.5), (3, 1, 0.7)]) == \
+        [(3, 1, 0.7), (1, 1, 0.49999999999999994), (2, 1, 0.5)]
+    assert A.by_size([(1, 1, 0.5), (2, 1, 0.49999999999999994)]) == [(1, 1, 0.5), (2, 1, 0.49999999999999994)]
 
 
 if __name__ == "__main__":

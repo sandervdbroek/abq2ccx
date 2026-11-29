@@ -1136,6 +1136,18 @@ def _wrap(text: str, width: int) -> List[str]:
     return lines or [""]
 
 
+def size_key(x: float) -> float:
+    """|x| to 10 significant digits: a sort by it keeps values that are equal but for round-off
+    (symmetric coupling nodes: 0.5 and 0.49999999999999994) in their given order, the same on
+    every platform (sorted is stable)."""
+    return float(f"{abs(x):.10g}")
+
+
+def by_size(terms: Sequence[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
+    """Equation terms (node, DOF, coefficient), the largest coefficient first (size_key)."""
+    return sorted(terms, key=lambda t: -size_key(t[2]))
+
+
 # ---------------------------------------------------------------------------
 # Tokenizing: raw text -> list of Block
 # ---------------------------------------------------------------------------
@@ -22049,6 +22061,7 @@ class _Materials:
         self._damage_224_only: set = set()          # cards kept that only ccx 2.24 reads
         materials: List[str] = []
         plastic: set = set()
+        mohr: set = set()                          # materials with a *MOHR COULOMB card
         cards: List[Tuple[Block, Optional[str], bool]] = []
         mat: Optional[str] = None
         for i, b in enumerate(blocks):
@@ -22064,6 +22077,8 @@ class _Materials:
                 if kw in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM"):
                     self._mat_moduli.setdefault(mat.upper(), (kw, " ".join(
                         (b.param("MODULI") or "LONG TERM").split()).upper()))
+            if kw.startswith("MOHR COULOMB") and mat is not None:
+                mohr.add(mat.upper())
             if kw == "PLASTIC" and mat is not None and self._plastic_kept(b):
                 plastic.add(mat.upper())
             elif kw == "DAMAGE INITIATION":
@@ -22076,7 +22091,12 @@ class _Materials:
                 cards.append((b, mat, evolution))
         steps = [step.star_proc for step in self.steps]
         bad = next(((n, p) for n, p in enumerate(steps, 1) if p not in ("STATIC", "DYNAMIC")), None)
-        last = materials[-1] if materials else None
+        # the one used Mohr-Coulomb material _mohr_coulomb_last writes last, where nothing
+        # (a *SURFACE INTERACTION) counts after it: ccx 2.23's last material then
+        used_mc = sorted(m for m in mohr if m in self._used_materials)
+        self._mc_last = used_mc[0] if len(used_mc) == 1 and not any(
+            b.keyword == "SURFACE INTERACTION" for b in blocks) else None
+        last = self._mc_last or (materials[-1] if materials else None)
         after = self._materials_after_deck(blocks) if cards else None
         new = self.ccx_at_least("2.24")            # (2.24: each card in its own material)
         kept: set = set()                          # materials with a card kept (2.23: one in all)
@@ -22093,6 +22113,11 @@ class _Materials:
             elif new:
                 if m.upper() != last or after or kept:      # (2.23 would not read it there)
                     self._damage_224_only.add(id(b))
+            elif m.upper() != last and last == self._mc_last:
+                why = (f"ccx 2.23 gives every *DAMAGE INITIATION card, and every *MOHR COULOMB "
+                       f"card, to the last *MATERIAL it reads (probed), and material {last}, whose "
+                       f"Mohr-Coulomb behaviour changes the solution, is written last, so it "
+                       f"cannot evaluate this one (ccx 2.24 reads each in its own material)")
             elif m.upper() != last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the deck's last "
                        f"*MATERIAL ({last}), not to the one it follows (probed), so it cannot "
@@ -30172,7 +30197,7 @@ class _Dofs:
                 ax = self._mpc_frame(n)
                 v = tuple(sum(coef.get((n, j + 1), 0.0) * ax[j][k] for j in range(3)) for k in range(3))
                 out += [(str(m), str(k), f"{x:.12g}") for m, k, x in
-                        sorted(self._dir_terms(n, v, plan), key=lambda t: -abs(t[2]))]
+                        by_size(self._dir_terms(n, v, plan))]
             elif (n, d) in once:
                 out.append((str(n), str(d), text[(n, d)]))
             elif abs(c) > 1e-12 * big:
@@ -30693,9 +30718,9 @@ class _Constraints:
         node ind's."""
         e = vunit(vsub(self.geom.nodes[dep], self.geom.nodes[ind]))
         if dep not in self._transformed and ind not in self._transformed:
-            ks = sorted((k for k in range(3) if abs(e[k]) > 1e-12), key=lambda k: -abs(e[k]))
+            ks = sorted((k for k in range(3) if abs(e[k]) > 1e-12), key=lambda k: -size_key(e[k]))
             return [(dep, k + 1, e[k]) for k in ks] + [(ind, k + 1, -e[k]) for k in ks]
-        sides = [sorted(self._dir_terms(n, vscale(e, s), plan), key=lambda t: -abs(t[2]))
+        sides = [by_size(self._dir_terms(n, vscale(e, s), plan))
                  for n, s in ((dep, 1.0), (ind, -1.0))]
         if dep in self._transformed and ind not in self._transformed:
             sides.reverse()
@@ -32352,7 +32377,7 @@ class _Constraints:
                   for n in plan["members"]]
             top = max((vnorm(v) for _, v in vs), default=0.0)
             terms = [t for n, v in vs if vnorm(v) > 1e-12 * top for t in self._dir_terms(n, v, plan=True)]
-            return sorted(terms, key=lambda t: -abs(t[2]))
+            return by_size(terms)
         fr = self._mpc_frame(ref)
         tframe = fr if isinstance(fr, tuple) else unit
         rows = [self._dir_terms(ref, tframe[k], plan=True) + members(tframe[k], 0)
@@ -32373,7 +32398,7 @@ class _Constraints:
         rot_rows = []
         for c in axes:
             head = [(tgt, j + 1 + off, vdot(c, frame[j])) for j in range(3) if abs(vdot(c, frame[j])) > 1e-12]
-            rot_rows.append(sorted(head, key=lambda t: -abs(t[2])) + members(c, 1))
+            rot_rows.append(by_size(head) + members(c, 1))
         if isinstance(own, tuple) and plan["axes"] is None:
             rot_rows = self._ccx_dependent_order(rot_rows, own)
         return rows + rot_rows
@@ -49132,9 +49157,17 @@ class _PostPasses:
         too), and among the *SPRING, *DASHPOT, *MASS and *GAP cards (a material each) in deck
         order, and gives it to the last material counted then (mohrcoulombs.f: nmat), whichever
         *MATERIAL it follows (task 197: on the first of two materials a cube stayed elastic, -100
-        where it yields at -17.32, ccx 2.23 and 2.24).  A Mohr-Coulomb material's cards are
-        written after the last *MATERIAL's, exact when nothing else counts after it; else, or
-        with two Mohr-Coulomb materials (one is the last at most), warned and flagged."""
+        where it yields at -17.32, ccx 2.23 and 2.24).  A Mohr-Coulomb material no section uses
+        changes nothing in Abaqus: its Mohr-Coulomb cards are commented out (a note), so ccx
+        gives them to no other material.  A used one's cards are written after the last
+        *MATERIAL's, exact when nothing else counts after it; else, or with two used Mohr-Coulomb
+        materials (one is the last at most), warned and flagged.  ccx 2.23 gives a *DAMAGE
+        INITIATION to the last material too (_plan_material_cards keeps it only there): written
+        last, the Mohr-Coulomb material, whose behaviour changes the solution, would take another
+        material's damage criterion (PR #61 review: DUCT 3.90 on the soil, 0 on the steel), so
+        _plan_material_cards leaves out another material's damage card for a 2.23 target (only
+        its output is lost; _mc_last) and marks it as needing ccx 2.24 for a 2.24 one (2.24 reads
+        it in its material)."""
         opts = MATERIAL_OPTION_CARDS | {"MOHR COULOMB HARDENING", "DEFORMATION PLASTICITY",
                                         "ELECTRICAL CONDUCTIVITY", "MAGNETIC PERMEABILITY",
                                         "FLUID CONSTANTS", "SPECIFIC GAS CONSTANT"}
@@ -49149,13 +49182,33 @@ class _PostPasses:
         mc = [m for m in mats if any(c.keyword.startswith("MOHR COULOMB") for c in m)]
         if not mc:
             return deck
-        names = ", ".join((m[0].params.get("NAME") or "").strip() for m in mc)
+
+        def name(m: List[EmittedCard]) -> str:
+            return (m[0].params.get("NAME") or "").strip()
+
+        def comment(c: EmittedCard, why: str) -> None:
+            deck.swap(c.line, [f"** abq2ccx: {why}", "** " + deck.lines[c.line].strip()])
+            for i in c.rows:
+                deck.swap(i, ["** " + deck.lines[i].strip()])
+        users = self._emitted_material_users(deck)
+        for m in [m for m in mc if name(m).upper() not in users]:
+            for c in m:
+                if c.keyword.startswith("MOHR COULOMB"):
+                    comment(c, f"*{c.keyword} of material {name(m)}, which no section uses: "
+                               f"commented out (ccx would give it to another material)")
+            self.report.note(f"*MOHR COULOMB of material {name(m)}, which no section uses: commented "
+                             f"out, which changes nothing (ccx gives a *MOHR COULOMB card to the "
+                             f"last material it counts, whichever it follows).", once=True)
+        mc = [m for m in mc if name(m).upper() in users]
+        if not mc:
+            return deck.edited()
+        names = ", ".join(name(m) for m in mc)
         if len(mc) > 1:
             self.report.warn(f"*MOHR COULOMB on materials {names}: ccx gives every *MOHR COULOMB "
                              f"card to the last material it counts, so at most one of them gets "
                              f"its own data.", once=True)
             self._reduces("*MOHR COULOMB on more than one material (ccx gives it to one)")
-            return deck
+            return deck.edited()
         block, last = mc[0], mats[-1]
         end = last[-1].last
         later = sorted({c.keyword for c in deck.cards if c.keyword == "SURFACE INTERACTION" or
@@ -49166,16 +49219,48 @@ class _PostPasses:
                              f"them as materials after the *MATERIAL cards), so the material is "
                              f"left without it.", once=True)
             self._reduces(f"*MOHR COULOMB of material {names} (ccx gives it to another material)")
-            return deck
+            return deck.edited()
         if block is last:
-            return deck
+            return deck.edited()
+        damaged = [(m, c) for m in mats if m is not block for c in m if c.keyword == "DAMAGE INITIATION"]
+        if damaged and not self.ccx_at_least("2.24"):     # (_plan_material_cards did not foresee it)
+            self.report.warn(f"*MOHR COULOMB of material {names}: ccx 2.23 gives it, and the "
+                             f"*DAMAGE INITIATION kept on material {name(damaged[0][0])}, to the "
+                             f"last material it reads; that one keeps the damage criterion, so "
+                             f"material {names} is left without its Mohr-Coulomb data.", once=True)
+            self._reduces(f"*MOHR COULOMB of material {names} (ccx gives it to another material)")
+            return deck.edited()
+        for m, c in damaged:                    # (2.24 reads it in its material, 2.23 would not)
+            if not deck.lines[c.line - 1].startswith(NEEDS_224_MARK):
+                deck.insert_before(c, [f"{NEEDS_224_MARK}: ccx 2.23 gives *DAMAGE INITIATION to "
+                                       f"the deck's last material only"])
         lines = list(deck.lines[block[0].line:block[-1].last + 1])
         for i in range(block[0].line, block[-1].last + 1):
             deck.swap(i, [])
-        deck.insert_at(end + 1, lines)
+        at = end + 1                            # (after the last material's commented cards,
+        while at < len(deck.lines) and deck.lines[at].lstrip().startswith("**") and \
+                not deck.lines[at].startswith(NEEDS_224_MARK):  # not a mark of the next card)
+            at += 1
+        deck.insert_at(at, lines)
         self.report.note(f"Material {names} written after the other materials: ccx gives a *MOHR "
                          f"COULOMB card to the last material it reads.", once=True)
         return deck.edited()
+
+    @staticmethod
+    def _emitted_material_users(deck: EmittedDeck) -> set:
+        """The materials (upper case) a section card of the converted deck names: MATERIAL=, and
+        a composite's layer lines (their third field)."""
+        used: set = set()
+        for c in deck.cards:
+            if not c.keyword.endswith("SECTION"):
+                continue
+            m = (c.params.get("MATERIAL") or "").strip().upper()
+            if m:
+                used.add(m)
+            if "COMPOSITE" in c.params:
+                used |= {r[2].strip().upper() for r in (ln.split(",") for ln in c.data)
+                         if len(r) > 2 and r[2].strip()}
+        return used
 
     def _prefixed_material_names(self, deck: EmittedDeck) -> EmittedDeck:
         """Materials ccx stores under a prefixed name, renamed where it would mix them up.  ccx
@@ -49285,8 +49370,9 @@ class _PostPasses:
             ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{name}, 0."])
         self.report.note(f"*INITIAL CONDITIONS, TYPE=TEMPERATURE written for every node at 0, Abaqus' "
                          f"default: the *{dep.keyword} data depend on temperature, which Abaqus reads at "
-                         f"0 where no temperature is given, ccx 2.23 at its first row (probed: a cube "
-                         f"twice as soft).", once=True)
+                         f"0 where no temperature is given, ccx at its first row ("
+                         + ("probed on 2.23 and 2.24: the first row's yield stress" if dep.keyword ==
+                            "PLASTIC" else "probed on 2.23: a cube twice as soft") + ").", once=True)
         return deck.edited()
 
     def _heat_after_mechanical(self, deck: EmittedDeck, heat: EmittedCard) -> None:
@@ -51613,6 +51699,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._mat_moduli: Dict[str, Tuple[str, str]] = {}
         self._damage_224_only: set = set()
         self._jc_damage_kept = False
+        self._mc_last: Optional[str] = None        # the Mohr-Coulomb material written last
         # id(*EXPANSION, TYPE=ANISO) written as TYPE=ORTHO -> its material's name
         self._expansion_as_ortho: Dict[int, str] = {}
         # id(*ELASTIC) -> (TYPE of its material's ORTHO/ANISO *EXPANSION, material name)
