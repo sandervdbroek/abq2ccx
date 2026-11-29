@@ -112,7 +112,7 @@ and an input skipped:
 | `input`, `output` | the deck read and the deck written (null: none) |
 | `check_only` | `--check` |
 | `nodes`, `elements` | counts of the converted model (null when nothing was converted) |
-| `counts` | `warnings` and `notes`: the messages as the report lists and counts them (one given at several places, or several times, once; the reduced-physics summary is one of the warnings); `commented_cards`; `warning_entries` and `note_entries`: how many of `entries` have each level, one per time a message was given Up to 1.8.0 `warnings` and `notes` held the entry counts. |
+| `counts` | `warnings` and `notes`: the messages as the report lists and counts them (one given at several places, or several times, once; the reduced-physics summary is one of the warnings); `commented_cards`; `warning_entries` and `note_entries`: how many of `entries` have each level, one per time a message was given. Up to 1.8.0 `warnings` and `notes` held the entry counts. |
 | `entries` | every message as the converter gave it: `level`, `message` and `location`, the card's `file:line` or null (a message given several times is here several times) |
 | `status` | `converted`; `commented` (cards commented out, the physics kept); `reduced` (ccx solves another model); `empty` (a model without a node); `skipped` (an input abq2ccx wrote); `failed` (nothing converted) |
 | `ok` | no finding, no failure |
