@@ -32485,6 +32485,139 @@ def test_mode_count_membranes_explicit_and_structural_base_motion():
     assert flag not in conv.reduced_physics, conv.reduced_physics
 
 
+T197_PAIR = """*NODE, NSET=NALL
+1, 0., 0., 0.0
+2, 1., 0., 0.0
+3, 1., 1., 0.0
+4, 0., 1., 0.0
+5, 0., 0., 1.0
+6, 1., 0., 1.0
+7, 1., 1., 1.0
+8, 0., 1., 1.0
+101, 0., 0., 1.01
+102, 1., 0., 1.01
+103, 1., 1., 1.01
+104, 0., 1., 1.01
+105, 0., 0., 2.01
+106, 1., 0., 2.01
+107, 1., 1., 2.01
+108, 0., 1., 2.01
+*ELEMENT, TYPE=C3D8, ELSET=LO
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=HI
+2, 101, 102, 103, 104, 105, 106, 107, 108
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+105, 106, 107, 108
+*SOLID SECTION, ELSET=LO, MATERIAL=M
+*SOLID SECTION, ELSET=HI, MATERIAL=M
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SURFACE, NAME=SLO, TYPE=ELEMENT
+LO, S2
+*SURFACE, NAME=SHI, TYPE=ELEMENT
+HI, S1
+*SURFACE INTERACTION, NAME=SI
+{sb}*CONTACT PAIR, INTERACTION=SI, TYPE=SURFACE TO SURFACE
+SHI, SLO
+*BOUNDARY
+BOT, 1, 3
+TOP, 1, 2
+*STEP, NLGEOM, INC=200
+*STATIC
+0.05, 1.
+*BOUNDARY
+TOP, 3, 3, -0.02
+*END STEP
+"""
+
+
+def test_discrete_element_overclosure_laws_and_contact_surface_normals():
+    """Task 197 (F5, F24): PRESSURE-OVERCLOSURE=HERTZ / JKR (Abaqus' discrete-element laws)
+    and SCALE FACTOR (Explicit general contact) passed through and ccx 2.23 / 2.24 stopped for
+    want of a law: written as HARD, HERTZ / JKR flagged, SCALE FACTOR a note.  *NORMAL,
+    TYPE=CONTACT SURFACE lines (a master surface's name first) were reported as lines 'naming
+    an element or node set': commented out, saying what they are."""
+    for law, data, flagged in (("HERTZ", "", True), ("JKR", "0.1, , \n", True),
+                               ("SCALE FACTOR", ", 0.001, 2., 1.\n", False)):
+        sb = f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}\n{data}"
+        body, conv, rep = convert_str(T197_PAIR.format(sb=sb))
+        assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n*CONTACT PAIR" in body, (law, body)
+        flag = f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law} taken as HARD (another contact law)"
+        assert (flag in conv.reduced_physics) == flagged, (law, conv.reduced_physics)
+    nm = "*NORMAL, TYPE=CONTACT SURFACE\nSLO, 5, 0., 0., 1.\n"
+    body, conv, rep = convert_str(T197_PAIR.format(sb="").replace("*CONTACT PAIR", nm + "*CONTACT PAIR"))
+    assert "** *NORMAL, TYPE=CONTACT SURFACE\n** SLO, 5, 0., 0., 1." in body, body
+    assert "naming an element or node set" not in rep.text(), rep.text()
+    assert "*NORMAL, TYPE=CONTACT SURFACE (ccx uses the master faces' own normals)" in conv.reduced_physics
+
+
+def test_temperature_dependent_plastic_table_without_temperatures():
+    """Task 197 (F20): a *PLASTIC table over temperature in a model without temperatures:
+    Abaqus reads it at 0, ccx 2.23 and 2.24 take its first row (yield 10 at -100, 30 at 100:
+    ccx yields at 10 for Abaqus' 20).  Every node gets the initial temperature 0, as for the
+    tabulated *ELASTIC; not for a temperature-free table nor the Johnson-Cook hardening."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n{pl}"
+            "*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n*STEP, INC=100\n*STATIC\n0.1, 1.\n*BOUNDARY\n"
+            "TOP, 3, 3, 0.1\n*END STEP\n")
+    ic = "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nABQ2CCX_TABLE_T, 0."
+    assert ic in convert_str(deck.format(pl="*PLASTIC\n10., 0., -100.\n30., 0., 100.\n"))[0]
+    assert ic not in convert_str(deck.format(pl="*PLASTIC\n10., 0.\n30., 1.\n"))[0]
+    assert ic not in convert_str(deck.format(pl="*PLASTIC, HARDENING=JOHNSON COOK\n10., 20., 0.5, 1., "
+                                                 "1000., 20.\n"))[0]
+
+
+def test_mohr_coulomb_material_written_last():
+    """Task 197 (F23): ccx gives a *MOHR COULOMB card to the last material it counts, whichever
+    *MATERIAL it follows (read in its last input group): on the first of two materials a cube
+    stayed elastic (-100 for -17.32, ccx 2.23 and 2.24).  The material is written last; with a
+    *SURFACE INTERACTION (a material for ccx, counted after them) or two Mohr-Coulomb
+    materials it cannot be: warned and flagged."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n{mats}{si}*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n"
+            "*STEP, INC=100\n*STATIC\n0.1, 1.\n*BOUNDARY\nTOP, 3, 3, -0.1\n*END STEP\n")
+    mc = "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*MOHR COULOMB\n30., 10.\n*MOHR COULOMB HARDENING\n5., 0.\n"
+    other = "*MATERIAL, NAME=OTHER\n*ELASTIC\n2000., 0.2\n"
+    body, conv, rep = convert_str(deck.format(mats=mc + other, si=""))
+    assert body.index("*MATERIAL, NAME=OTHER") < body.index("*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+                                                              "*MOHR COULOMB\n30., 10.\n*MOHR COULOMB "
+                                                              "HARDENING\n5., 0.\n*BOUNDARY"), body
+    assert not conv.reduced_physics, conv.reduced_physics
+    si = "*SURFACE INTERACTION, NAME=SI\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1000.\n"
+    body, conv, rep = convert_str(deck.format(mats=other + mc, si=si))
+    assert "*MOHR COULOMB of material M (ccx gives it to another material)" in conv.reduced_physics
+    two = other.replace("2000., 0.2\n", "2000., 0.2\n*MOHR COULOMB\n20., 0.\n*MOHR COULOMB HARDENING\n3., 0.\n")
+    body, conv, rep = convert_str(deck.format(mats=mc + two, si=""))
+    assert "*MOHR COULOMB on more than one material (ccx gives it to one)" in conv.reduced_physics
+
+
+def test_combined_weighted_node_surfaces_under_a_coupling():
+    """Task 197 (F16): a COMBINE of weighted node surfaces lists their nodes with their weights,
+    which a distributing coupling on it reads (its equations equal those of the plain
+    surface), yet the sources' own cards warned 'weights other than 1 dropped' and flagged
+    reduced physics.  Not where something else uses a source surface."""
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n100, 0.5, 0.5, 2.\n"
+            "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SURFACE, NAME=SA, TYPE=NODE\n5, 1.\n7, 1.\n"
+            "*SURFACE, NAME=SB, TYPE=NODE\n6, 3.\n8, 3.\n*SURFACE, NAME=S, COMBINE=UNION\nSA, SB\n"
+            "*COUPLING, REF NODE=100, SURFACE=S, CONSTRAINT NAME=C\n*DISTRIBUTING\n1, 3\n{more}"
+            "*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n*CLOAD\n100, 3, 1.\n*END STEP\n")
+    body, conv, rep = convert_str(deck.format(more=""))
+    assert "node-based *SURFACE weights" not in conv.reduced_physics, rep.text()
+    assert "100, 1, 1, 5, 3, -0.5, 7, 3, 0.5, 6, 3, 0.5" in body, body
+    more = "*NODE\n101, 0.5, 0.5, 3.\n*COUPLING, REF NODE=101, SURFACE=SB, CONSTRAINT NAME=K\n*KINEMATIC\n1, 3\n"
+    body, conv, rep = convert_str(deck.format(more=more))
+    assert "node-based *SURFACE weights" in conv.reduced_physics, conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

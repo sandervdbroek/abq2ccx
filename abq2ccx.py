@@ -2997,10 +2997,17 @@ ELASTIC_VALUES = {"ISOTROPIC": 2, "ISO": 2, "ORTHOTROPIC": 9, "ORTHO": 9, "ENGIN
 
 
 def temperature_dependent(block: Block) -> bool:
-    """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION card tabulates
-    its values at more than one temperature; True when its rows do not read."""
+    """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION / *PLASTIC card
+    tabulates its values at more than one temperature; True when its rows do not read.  A
+    *PLASTIC row is the yield stress, the plastic strain, then the temperature (not for the
+    Johnson-Cook or user hardening, which have no temperature rows)."""
     typ = (block.param("TYPE") or "ISOTROPIC").strip().upper()
-    if block.keyword in ("HYPERELASTIC", "HYPERFOAM"):
+    if block.keyword == "PLASTIC":
+        if (block.param("HARDENING") or "ISOTROPIC").replace(" ", "").upper() not in \
+                ("ISOTROPIC", "KINEMATIC", "COMBINED"):
+            return False
+        nvals = 2
+    elif block.keyword in ("HYPERELASTIC", "HYPERFOAM"):
         nvals = hyper_values(block)
         if nvals is None:
             return False
@@ -13131,6 +13138,13 @@ class _Mesh:
         would average the element normals at the new node).  A line for a pre-tension cut
         element at its last node names that node's copy, the element's end now
         (_plan_pretension_cuts)."""
+        if (b.param("TYPE") or "").replace(" ", "").upper() == "CONTACTSURFACE":
+            return self._commented(b, "*NORMAL, TYPE=CONTACT SURFACE (alternative normals of an "
+                                      "Abaqus/Standard master surface) commented out: ccx has no "
+                                      "such normals and would read the surface name as an element "
+                                      "number (it stops); its contact uses the master faces' own "
+                                      "normals.", "*NORMAL, TYPE=CONTACT SURFACE (ccx uses the master "
+                                                  "faces' own normals)")
         moved = {(c["elem"], c["node"]): c["copy"] for c in self._pt_cuts.values()}
         data, empty = [], []
         for ln in b.data:
@@ -14689,6 +14703,8 @@ class _Mesh:
                 out.append(Block(b.keyword, OrderedDict([("NAME", name), ("TYPE", typ)]),
                                  data).placed(b))
                 self._register_surface(out[-1])
+                self._combined_sources[name.strip().upper()] = {
+                    self._surface_key(x) for rec in merged_data_records(b) for x in rec if x}
                 what = "faces" if typ == "ELEMENT" else "nodes"
                 self.report.note(f"*SURFACE, COMBINE -> the {what} it combines, listed (ccx has no "
                                  f"surface operations).", once=True)
@@ -14985,6 +15001,28 @@ class _Mesh:
                          once=True)
         return ["*GAP CONDUCTANCE", "0., 0."]
 
+    def _overclosure_as_hard(self, b: Block, law: str) -> List[str]:
+        """PRESSURE-OVERCLOSURE=HERTZ / JKR (Abaqus' laws for discrete element analysis) and
+        SCALE FACTOR (Abaqus/Explicit general contact's scaled default stiffness) are no ccx law:
+        ccx warns on the parameter and stops for want of a law.  Written as HARD, Abaqus' default
+        (ccx's linear penalty), without the data line: SCALE FACTOR only scales that default's
+        stiffness (a note), HERTZ / JKR are another force-overclosure curve (reduced physics)."""
+        params = OrderedDict((k, v) for k, v in b.params.items()
+                             if k not in ("PRESSURE-OVERCLOSURE", "DEPENDENCIES"))
+        params["PRESSURE-OVERCLOSURE"] = "HARD"
+        out = self.passthrough(Block(b.keyword, params, []))
+        if law == "SCALEFACTOR":
+            self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=SCALE FACTOR (Abaqus/Explicit's "
+                             "scaled default contact stiffness) written as HARD: ccx's own penalty "
+                             "stiffness, without the scale factors.", once=True)
+            return out
+        self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}: Abaqus' {law} law for "
+                         f"discrete element analysis is no ccx law (ccx stops on the card); written "
+                         f"as HARD, ccx's linear penalty contact.", once=True)
+        self._reduces(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law} taken as HARD (another "
+                      f"contact law)")
+        return out
+
     def handle_surface_behavior(self, b: Block) -> List[str]:
         """``*SURFACE BEHAVIOR`` of a *SURFACE INTERACTION.  ccx reads TABULAR and EXPONENTIAL
         laws differently from Abaqus:
@@ -15006,6 +15044,8 @@ class _Mesh:
           TABULAR table, ccx's own law is kept, as reduced physics."""
         si = self._card_si.get(id(b))
         law = (b.param("PRESSURE-OVERCLOSURE") or "").replace(" ", "").upper()
+        if law in ("HERTZ", "JKR", "SCALEFACTOR"):
+            return self._overclosure_as_hard(b, law)
         recs = [r for r in merged_data_records(b) if r]
         if si is None or law not in ("TABULAR", "EXPONENTIAL") or not recs or \
                 b.has("NO SEPARATION") or has_field_dependence(b):
@@ -31897,6 +31937,8 @@ class _Constraints:
         named = {b.uparam("SURFACE") for b in blocks
                  if "why" not in self._dist_plans.get(id(b), {"why": 1})}
         named = {s for s in named if self.surfaces.get(s, ("",))[0].startswith("NODE")}
+        # (and the surfaces a COMBINE of them lists: its lines carry their weights)
+        named |= {k for s in named for k in self._combined_sources.get(s, ()) if k}
         for b in blocks if named else ():
             if b.keyword in ("SURFACE", "NODE", "ELEMENT", "NSET", "ELSET") or \
                     "why" not in self._dist_plans.get(id(b), {"why": 1}):
@@ -49036,6 +49078,59 @@ class _PostPasses:
     # cards ccx reads a material name from: MATERIAL= (sections), and a composite layer line's
     # third field (*SHELL SECTION / *MEMBRANE SECTION, COMPOSITE)
     _LAYER_MATERIAL_CARDS = ("SHELL SECTION", "MEMBRANE SECTION")
+    # cards ccx reads in its last input group that count a material of their own
+    _REST_MATERIAL_CARDS = ("SPRING", "DASHPOT", "MASS", "GAP")
+
+    def _mohr_coulomb_last(self, deck: EmittedDeck) -> EmittedDeck:
+        """ccx reads *MOHR COULOMB (HARDENING) in its last input group (readinput.c knows no
+        group for it), after every *MATERIAL and every *SURFACE INTERACTION (a material for ccx
+        too), and among the *SPRING, *DASHPOT, *MASS and *GAP cards (a material each) in deck
+        order, and gives it to the last material counted then (mohrcoulombs.f: nmat), whichever
+        *MATERIAL it follows (task 197: on the first of two materials a cube stayed elastic, -100
+        where it yields at -17.32, ccx 2.23 and 2.24).  A Mohr-Coulomb material's cards are
+        written after the last *MATERIAL's, exact when nothing else counts after it; else, or
+        with two Mohr-Coulomb materials (one is the last at most), warned and flagged."""
+        opts = MATERIAL_OPTION_CARDS | {"MOHR COULOMB HARDENING", "DEFORMATION PLASTICITY",
+                                        "ELECTRICAL CONDUCTIVITY", "MAGNETIC PERMEABILITY",
+                                        "FLUID CONSTANTS", "SPECIFIC GAS CONSTANT"}
+        mats: List[List[EmittedCard]] = []
+        prev: Optional[EmittedCard] = None
+        for c in deck.model:
+            if c.keyword == "MATERIAL":
+                mats.append([c])
+            elif mats and c.keyword in opts and mats[-1][-1] is prev:
+                mats[-1].append(c)
+            prev = c
+        mc = [m for m in mats if any(c.keyword.startswith("MOHR COULOMB") for c in m)]
+        if not mc:
+            return deck
+        names = ", ".join((m[0].params.get("NAME") or "").strip() for m in mc)
+        if len(mc) > 1:
+            self.report.warn(f"*MOHR COULOMB on materials {names}: ccx gives every *MOHR COULOMB "
+                             f"card to the last material it counts, so at most one of them gets "
+                             f"its own data.", once=True)
+            self._reduces("*MOHR COULOMB on more than one material (ccx gives it to one)")
+            return deck
+        block, last = mc[0], mats[-1]
+        end = last[-1].last
+        later = sorted({c.keyword for c in deck.cards if c.keyword == "SURFACE INTERACTION" or
+                        (c.keyword in self._REST_MATERIAL_CARDS and c.line < end)})
+        if later:
+            self.report.warn(f"*MOHR COULOMB of material {names}: ccx gives it to the last material "
+                             f"it counts, which is a *{' / *'.join(later)} of this deck (ccx counts "
+                             f"them as materials after the *MATERIAL cards), so the material is "
+                             f"left without it.", once=True)
+            self._reduces(f"*MOHR COULOMB of material {names} (ccx gives it to another material)")
+            return deck
+        if block is last:
+            return deck
+        lines = list(deck.lines[block[0].line:block[-1].last + 1])
+        for i in range(block[0].line, block[-1].last + 1):
+            deck.swap(i, [])
+        deck.insert_at(end + 1, lines)
+        self.report.note(f"Material {names} written after the other materials: ccx gives a *MOHR "
+                         f"COULOMB card to the last material it reads.", once=True)
+        return deck.edited()
 
     def _prefixed_material_names(self, deck: EmittedDeck) -> EmittedDeck:
         """Materials ccx stores under a prefixed name, renamed where it would mix them up.  ccx
@@ -49112,11 +49207,12 @@ class _PostPasses:
         return deck.edited()
 
     def _table_temperatures(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
-        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC or *HYPERFOAM tabulates its values over
-        temperature, with no temperatures at all: Abaqus' temperature is then 0 everywhere and
-        the properties are read there; ccx 2.23 without any temperature takes the table's first
-        row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected 0.03255 where E
-        2000 gives 0.01628).  Every node of the emitted *NODE cards gets 0 (ccx wants one at each
+        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC tabulates its
+        values over temperature, with no temperatures at all: Abaqus' temperature is then 0
+        everywhere and the properties are read there; ccx 2.23 without any temperature takes the
+        table's first row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected
+        0.03255 where E 2000 gives 0.01628; task 197: yield 10 at -100 and 30 at 100, ccx 2.23
+        and 2.24 yield at 10 for Abaqus' 20).  Every node of the emitted *NODE cards gets 0 (ccx wants one at each
         node once any is given: checktemp), so ccx interpolates at 0 as Abaqus does; a
         temperature-independent model is unchanged by it.  Left alone: a deck with a step
         *TEMPERATURE (an earlier pass gives it the default initial temperatures, or, for FILE=,
@@ -49129,7 +49225,7 @@ class _PostPasses:
                 or any(c.keyword == "TEMPERATURE" for c in deck.cards) or not deck.steps:
             return deck
         dep = next((b for b in model_data(blocks) if b.keyword in
-                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM")
+                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC")
                     and temperature_dependent(b)), None)
         if dep is None:
             return deck
@@ -51489,6 +51585,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._dist_plans: Dict[int, dict] = {}     # ... written as *EQUATIONs (_plan_distributing)
         self._dcoup: Dict[int, List[dict]] = {}    # legacy *DISTRIBUTING COUPLING -> its plans
         self._dist_weighted: set = set()           # node surfaces only those take the weights of
+        self._combined_sources: Dict[str, set] = {}     # a *SURFACE, COMBINE built -> its sources
         self._truss_copies: Dict[int, int] = {}    # beam node -> copy its lower trusses end at
         self._truss_hubs: Dict[int, Tuple[int, int]] = {}  # shell node -> (hub, copy) of its trusses
         self._truss_hub_bc: List[str] = []         # the hubs' rotations held (_plan_truss_copies)
@@ -52641,6 +52738,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
+        deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
         out = self._short_fields(deck.render())     # last: every card is written
         out = self._friction_slopes(out)            # after it: the numbers as ccx reads them
