@@ -54,7 +54,10 @@ November 2026.
 * **Faster on large models.** Wide set ranges, thousands of springs or connectors, many load
   lines and many materials convert in about a second where they took up to half a minute.
 * **Tested on both ccx versions.** The validation suite (157 checks) and the continuous tests
-  run on ccx 2.23 and on ccx 2.24.
+  run on ccx 2.23 and on ccx 2.24. Of the 1052 public Abaqus decks the tests use, the 467 that
+  are run in ccx give the same outcome on both versions: 246 solve (181 of them the deck's own
+  physics, as before) and 221 mesh-only decks are accepted. One deck that failed on ccx 2.24
+  with 1.7.0, because its friction was lost, solves again.
 * **Upgrading from 1.7.0.** Results change for some decks, on purpose: the deck is written for
   ccx 2.24 unless `--ccx-version 2.23` is given; contact whose stiffness ccx took from a soft
   or converter-made first material is stiffer; a tie may now carry Abaqus' default tolerance;

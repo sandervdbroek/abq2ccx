@@ -519,7 +519,8 @@ its version, as `--run` converts), for 2.23 without one: the manifest's flags ar
   tests of the tools (`fetch.py`, `pin_corpus_urls.py`, `corpus_census.py`, `check_dist.py`).
 * `test_corpus_umat` — [the UMAT tier](#the-umat-tier), with `ABQ2CCX_CCX_SRC` set.
 
-**Results on ccx 2.23** (conda-forge's build 2): all 1052 decks convert with no dangling
+**Results on ccx 2.23** (conda-forge's build 2; on ccx 2.24, built from its sources, every
+gated deck gives the same outcome, `tools/corpus_census.py` at 1.8.0): all 1052 decks convert with no dangling
 reference. 246 are gated `expect_solve`: **181 solve the deck's own physics**; 14 are
 `source_unloaded`, two are `solver_differs` (a snap-fit insert that only contact holds drifts
 out of its buckle; a plate pushed about 1240 times past its buckling load, whose lowest factors
