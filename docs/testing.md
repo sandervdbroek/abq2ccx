@@ -9,12 +9,14 @@
 
 Each layer skips cleanly when its prerequisite is missing, so the unit tests always run
 offline. Before handing over a change, run all three and check that
-`python docs/generate_reference.py` leaves `git diff` empty (the reference docs and the list
-of checks below are generated: edit the generator, not those parts of the `.md`; `--check`
-writes nothing and fails on a difference). The corpus tests take about 20 minutes, most of it
-ccx solving the gated decks, which needs up to about 7 GB for one deck; run ccx under a
-file-size cap (`ulimit -f 4194304`) so that a runaway job cannot fill the disk. Under pytest
-the tests that run ccx on corpus decks run only when asked to:
+`python docs/generate_reference.py` leaves `git diff` empty (the reference docs, the list
+of checks below and the README's number of checks are generated: edit the generator, not
+those parts of the `.md`; `--check` writes nothing and fails on a difference). The corpus
+tests take about 20 minutes, most of it ccx solving the gated decks, which needs up to about
+7 GB for one deck; run ccx under a file-size cap (`ulimit -f 4194304`) so that a runaway job
+cannot fill the disk. Under pytest the tests that run ccx on corpus decks run only when asked
+to, with `ABQ2CCX_CORPUS_SOLVE=1` (`0` or unset: they are skipped; any other value is an
+error):
 
 ```bash
 ABQ2CCX_CORPUS_SOLVE=1 python -m pytest tests/test_corpus.py -q -rs
@@ -48,8 +50,9 @@ wheel into a fresh environment and runs the tests from the unpacked sdist
 ([`tools/check_dist.py`](../tools/check_dist.py); `MANIFEST.in` puts what they read into it), and
 a release does the same before it uploads. The actions are pinned by commit
 ([Dependabot](../.github/dependabot.yml) proposes newer ones) and each leg's conda environment
-is cached. The corpus stays local: it downloads 1052 decks and needs about 20
-minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
+is cached under a key that holds its calculix spec; a newer build under an unchanged spec is
+used once the cache is gone. The corpus stays local: it downloads 1052 decks and needs about
+20 minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
 on a SKIP that is not on its `EXPECTED_SKIPS` list (its last line is the SKIP total): a SKIP can
 hide a regression.
 
@@ -127,7 +130,8 @@ them in N processes, those that need one another in one, and still prints them i
 
 `--bugs` runs only the checks that measure a defect of ccx (`CCX_BUGS`; `bug=` names them)
 and ends with a table saying for each whether the ccx that runs still has it; it exits 0
-whatever the checks find. A check records what it measures with `bug_seen(defect, present)`.
+whatever the checks find, and 1 where a check it runs crashes (it raises, or its worker
+process ends), which it names: its defects are then not measured in full. A check records what it measures with `bug_seen(defect, present)`.
 Most workarounds have no such measurement: their checks show the converted deck only.
 
 The run opens with ccx's path and version, and a warning when the version is not one of
@@ -426,7 +430,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `hyperelastic_zero_higher_d`: a Yeoh cube with D2 = D3 = 0 in confined compression: the stresses against the closed form (ccx 2.24 stops on a zero D2)
 - `explicit_increment_by_version`: explicit C3D8R and C3D8I bars: ccx's stable increment against the converter's estimate for the ccx that runs (2.24 changed both elements' factors), and the C3D8R bar's 20 output frames against 1-D wave theory
 - `rigid_partial_shell_ref`: a \*KINEMATIC coupling of DOF 3 only on a shell reference node, converted for the ccx that runs: ccx 2.23 stops on its RIGID MPCs, ccx 2.24 runs them without coupling it (the converter flags reduced physics for 2.24)
-- `dynamic_from_stressed_state`: a cantilever loaded at its tip in a \*STATIC step, then held in an implicit \*DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)
+- `dynamic_from_stressed_state`: a cantilever loaded at its tip in a \*STATIC step, then held in an implicit \*DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 loses the equilibrium on C3D8R, and the converter flags that for 2.23 (measures `reduced_dynamic`)
 - `surface_combine_union`: \*SURFACE, COMBINE=UNION of two surfaces that share a face: a pressure on it reacts once
 - `conductivity_aniso_order`: \*CONDUCTIVITY, TYPE=ANISO (Abaqus' constant order) on a cube under a uniform temperature gradient, plain and turned, against the closed form
 - `hyperelastic_parameter_order`: \*HYPERELASTIC, N=2, OGDEN (N before the model keyword) against the card written in ccx's order by hand

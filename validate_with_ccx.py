@@ -10108,9 +10108,12 @@ CCX_BUGS = {
     "quadratic_2d_body": "body loads on distorted quadratic 2-D elements are integrated at "
                          "2 x 2 points",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
+    "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
+                       "reduced-integration elements",
 }
 OBSERVED = []               # (defect, still there?, check) for each measurement of this process
 RUNNING = []                # the name of the check that is running
+CRASHED = []                # the checks of this process that raised, or ended their worker
 
 
 def bug_seen(bug, present):
@@ -10157,7 +10160,7 @@ def _arguments():
     ap.add_argument("--bugs", action="store_true",
                     help="run only the checks that measure a ccx defect and say for each "
                          "defect whether this ccx still has it (exit status 0 whatever they "
-                         "find)")
+                         "find, 1 where one of them crashes: it is named)")
     return ap
 
 
@@ -23220,7 +23223,8 @@ DYNAMIC_HOLD = ("*Node, nset=ALL\n" + "".join(f"{1 + 4 * i + 2 * j + k}, {float(
 
 @check("dynamic_from_stressed_state", "a cantilever loaded at its tip in a *STATIC step, then held "
        "in an implicit *DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 "
-       "loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)")
+       "loses the equilibrium on C3D8R, and the converter flags that for 2.23",
+       bug="reduced_dynamic")
 def check_dynamic_from_stressed_state(ccx, env, tmp, shared):
     # ccx 2.23 computes a dynamic step's initial internal forces at the mass matrix's points on
     # reduced-integration elements (nonlingeo.c intscheme; fixed in 2.24): the preloaded C3D8R
@@ -23245,6 +23249,8 @@ def check_dynamic_from_stressed_state(ccx, env, tmp, shared):
             continue
         u0 = hist[0][1]
         drift = max(abs(u[1] - u0) for u in hist[1:]) / abs(u0)
+        if typ == "C3D8R":
+            bug_seen("reduced_dynamic", True if drift > 0.5 else False if drift < 1e-6 else None)
         bad = typ == "C3D8R" and not new
         ok = (drift > 0.5 if bad else drift < 1e-6) and flagged == bad
         print(f"{'PASS' if ok else 'FAIL'}  dynamic_from_stressed_state ({typ}, ccx {version}): static tip "
@@ -23651,7 +23657,7 @@ def check_other_decks(ccx, env, tmp, shared):
     return failures
 
 
-Result = collections.namedtuple("Result", "name failures skipped observed seconds out err")
+Result = collections.namedtuple("Result", "name failures skipped observed seconds out err crashed")
 
 
 def run_check(c, ccx, env, tmp, stored):
@@ -23670,6 +23676,7 @@ def run_check(c, ccx, env, tmp, stored):
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"FAIL  {c.name}: the check raised {type(exc).__name__}: {exc}")
         print(traceback.format_exc(), end="")
+        CRASHED.append(c.name)
         failures = 1
     finally:
         RUNNING.pop()
@@ -23714,10 +23721,11 @@ def run_group(names, ccx, env, tmp, target):
     by_name = {c.name: c for c in CHECKS}
     stored, results = {}, []
     for name in names:
-        skips, seen = len(SKIPPED), len(OBSERVED)
+        skips, seen, crashes = len(SKIPPED), len(OBSERVED), len(CRASHED)
         with captured_output() as text:
             failures, seconds = run_check(by_name[name], ccx, env, tmp, stored)
-        results.append(Result(name, failures, SKIPPED[skips:], OBSERVED[seen:], seconds, *text))
+        results.append(Result(name, failures, SKIPPED[skips:], OBSERVED[seen:], seconds, *text,
+                              CRASHED[crashes:]))
     return results
 
 
@@ -23766,7 +23774,7 @@ def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
                 results = future.result()
             except Exception as exc:  # noqa: BLE001  (a worker process that ended, say)
                 results = [Result(c.name, 1, [], [], 0.0, f"FAIL  {c.name}: no result from its "
-                                  f"worker process ({type(exc).__name__}: {exc})\n", "")
+                                  f"worker process ({type(exc).__name__}: {exc})\n", "", [c.name])
                            for c in futures[future]]
             done.update({r.name: r for r in results})
             while waiting and waiting[0] in done:
@@ -23777,6 +23785,7 @@ def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
                 sys.stdout.flush()
                 SKIPPED.extend(r.skipped)
                 OBSERVED.extend(r.observed)
+                CRASHED.extend(r.crashed)
                 finished(r.name, r.failures, r.seconds)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
@@ -23799,7 +23808,8 @@ def bugs_table(checks, observed):
 
 
 def main(argv=()):
-    """Run the checks ``argv`` selects (none: all of them) against ccx; 1 if one fails."""
+    """Run the checks ``argv`` selects (none: all of them) against ccx; 1 if one fails (with
+    --bugs, only if one crashes)."""
     A._tolerant_stdio()                 # ccx's error lines may hold what cp1252 cannot show
     ap = _arguments()
     args = ap.parse_args(list(argv))
@@ -23820,7 +23830,7 @@ def main(argv=()):
               f"{', '.join(c.name for c in checks)}\n", flush=True)
 
     tmp = tempfile.mkdtemp(prefix="ccxconv_")
-    seen, start = len(OBSERVED), monotonic()
+    seen, crashes, start = len(OBSERVED), len(CRASHED), monotonic()
     try:
         failures, took = run_checks(checks, ccx, env, tmp, args.jobs, args.times)
     finally:
@@ -23830,7 +23840,11 @@ def main(argv=()):
               f"{monotonic() - start:.1f} s with --jobs {args.jobs}")
     if args.bugs:
         print("\n" + "\n".join([header[0]] + bugs_table(checks, OBSERVED[seen:])))
-        return 0
+        crashed = CRASHED[crashes:]
+        if crashed:
+            print(f"\n{len(crashed)} check(s) crashed, so what they measure is missing above "
+                  f"(see their FAIL lines): {', '.join(crashed)}")
+        return 1 if crashed else 0
     return closing_lines(failures)
 
 

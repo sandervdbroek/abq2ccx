@@ -67,13 +67,26 @@ except ImportError:                     # "python tests/test_corpus.py" needs no
     pytest = None
 
 
+def corpus_solve_asked():
+    """Whether ABQ2CCX_CORPUS_SOLVE asks for the tests that run ccx under pytest: "1" does,
+    "0" or unset does not; any other value is an error ("true" or "yes" skipped them without a
+    word)."""
+    value = os.environ.get("ABQ2CCX_CORPUS_SOLVE", "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"ABQ2CCX_CORPUS_SOLVE={value!r}: set it to 1 to run the tests that run "
+                         f"ccx on the corpus decks, to 0 (or leave it unset) to skip them")
+    return value == "1"
+
+
 def corpus_solve_gate(test):
     """Under pytest, ``test`` (which runs ccx on corpus decks: long, up to about 7 GB for one
     deck) runs only with ABQ2CCX_CORPUS_SOLVE=1, so that "pytest tests/" does not start it
-    by accident.  A plain call and "python tests/test_corpus.py" are not affected."""
+    by accident.  A plain call and "python tests/test_corpus.py" run it whatever the
+    variable says (but another value than corpus_solve_asked takes is an error there too,
+    where pytest is installed)."""
     if pytest is None:
         return test
-    return pytest.mark.skipif(os.environ.get("ABQ2CCX_CORPUS_SOLVE") != "1",
+    return pytest.mark.skipif(not corpus_solve_asked(),
                               reason="set ABQ2CCX_CORPUS_SOLVE=1 to run ccx on the corpus "
                                      "decks")(test)
 
@@ -1056,11 +1069,33 @@ def test_corpus_solve_tests_need_asking_under_pytest():
     (docs/testing.md offered that command)."""
     if pytest is None:
         return
-    asked = os.environ.get("ABQ2CCX_CORPUS_SOLVE") == "1"
+    asked = corpus_solve_asked()
     for test in (test_corpus_solves, test_corpus_references,
                  test_hood_hinge_keeps_one_mechanism_mode):
         marks = [m for m in getattr(test, "pytestmark", []) if m.name == "skipif"]
         assert [m.args[0] for m in marks] == [not asked], (test.__name__, marks)
+
+
+def test_corpus_solve_variable_takes_1_0_or_nothing():
+    """ABQ2CCX_CORPUS_SOLVE=true (or =yes) skipped the corpus solve tests without a word."""
+    saved = os.environ.pop("ABQ2CCX_CORPUS_SOLVE", None)
+    try:
+        assert corpus_solve_asked() is False
+        for value, asked in (("0", False), ("1", True)):
+            os.environ["ABQ2CCX_CORPUS_SOLVE"] = value
+            assert corpus_solve_asked() is asked, value
+        for value in ("true", "yes", "2", " 1", ""):
+            os.environ["ABQ2CCX_CORPUS_SOLVE"] = value
+            try:
+                corpus_solve_asked()
+            except ValueError as exc:
+                assert f"ABQ2CCX_CORPUS_SOLVE={value!r}" in str(exc), exc
+            else:
+                raise AssertionError(f"{value!r} was taken")
+    finally:
+        os.environ.pop("ABQ2CCX_CORPUS_SOLVE", None)
+        if saved is not None:
+            os.environ["ABQ2CCX_CORPUS_SOLVE"] = saved
 
 
 def test_manifest_in_puts_what_the_tests_read_in_the_sdist():
