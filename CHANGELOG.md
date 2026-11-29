@@ -33,7 +33,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   per set saying why it is empty (Abaqus' documentation does not say what Abaqus does there).
   (2) ccx's RF at a held node leaves out what a deck's own `*TIE` (at its master nodes),
   `*EQUATION` or `*MPC` (at either side) carries to it (probed: 0 for (-4, 0, 2)); the warning
-  on short reactions now names those nodes, not where every term of the constraint is held. A
+  on short reactions now names those nodes where a held DOF is one the constraint uses (a
+  tie's or a PIN / TIE MPC's translations one by one, a LINK's along its line), not where
+  every term of that DOF is held, nor for MPCs the converter does not write. A
   `*BOUNDARY` on a tie's slave node makes ccx generate no tie there (`gentiedmpc`), where Abaqus
   moves the boundary condition onto the master node or stops: warned, reduced physics.
   (3) A legacy `*KINEMATIC COUPLING` whose members couple different rotations, beside a
