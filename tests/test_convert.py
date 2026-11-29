@@ -8373,9 +8373,8 @@ def test_energy_history_as_element_totals():
     assert _step(body, 1).endswith(tot + "ELSE\n") and "*ELSET, ELSET=ABQ2CCX_ALL_ELEMENTS" in body
     text = rep.text()
     assert "*OUTPUT, HISTORY, VARIABLE=PRESELECT -> *EL PRINT, ELSET=ABQ2CCX_ALL_ELEMENTS, " \
-           "TOTALS=ONLY: ELSE, the total internal energy (Abaqus' ALLIE; ALLSE for elastic " \
-           "materials); ALLKE is zero outside a dynamic step; no ccx counterpart for the other " \
-           "whole-model energies" in text
+           "TOTALS=ONLY: ELSE (Abaqus' ALLIE; ALLSE for elastic materials); ALLKE is zero outside " \
+           "a dynamic step; no ccx counterpart for the other whole-model energies" in text
     assert "Output variable ELSE: ccx's ELSE is the stress work" in text and conv.reduced_physics == []
     for proc in ("*Dynamic\n0.01, 1.\n", "*Dynamic, explicit\n, 1.e-4\n"):
         body, _, rep = convert_str(HEX + STEEL + "*Step\n" + proc + load + "*Output, history\n"
@@ -17896,9 +17895,10 @@ def test_default_amplitude_explicit_hold_limits():
 
 
 def test_default_amplitude_on_transformed_nodes():
-    # ccx allows one amplitude for all DOFs of a node with a *TRANSFORM, and its step ramp
-    # starts a BC new on a DOF there from an auxiliary node's value (probed: from 0), so all
-    # the node's lines of a step ramp - its zero ones too, warned - where every DOF had a BC
+    # ccx's step ramp starts a BC new on a DOF of a node with a *TRANSFORM from an auxiliary
+    # node's value (probed: from 0), so all the node's lines of a step ramp - its zero ones
+    # too, noted (they stay at zero; task 192: such a node follows each DOF's own amplitude
+    # exactly) - where every DOF had a BC
     # before the step (or in the first step), and none where one had not (warned)
     tr = "*Transform, nset=TOP\n0., 1., 0., -1., 0., 0.\n"
     body, _, rep = convert_str(VEL_HEX + tr + "*Step\n*Dynamic\n0.1, 1.\n*Boundary\nTOP, 1, 1, 0.01\n"
@@ -17910,11 +17910,11 @@ def test_default_amplitude_on_transformed_nodes():
     assert s2.startswith("*STEP\n") and "*BOUNDARY\nTOP, 3, 3, -0.005\nTOP, 1, 1, 0.02\n" in s2
     assert f"{RAMP}\nTOP, 1, 1, 0.03\n" in s3            # DOF 1 had a BC: ccx ramps from it
     text = rep.text()
-    assert "so its zero displacement BCs in that step were ramped too" in text
+    assert "zero displacement BCs in that step are written ramped too" in text
     assert "ccx's step ramp would start it there from the value of the auxiliary node" in text
     body, _, rep = convert_str(VEL_HEX + tr + "*Step\n*Dynamic\n0.1, 1.\n*Boundary\nTOP, 1, 1, 0.01\n"
                                          "*End Step\n")
-    assert f"{RAMP}\nTOP, 1, 1, 0.01\n" in body and "were ramped too" not in rep.text()
+    assert f"{RAMP}\nTOP, 1, 1, 0.01\n" in body and "written ramped too" not in rep.text()
     # the BCs that hold a connector, repeated after OP=NEW, get their own card after a FIXED one
     deck = (HEX + "*Node\n9, 2.,0.,0.\n*Element, type=CONN3D2, elset=G\n5, 9,\n*Connector Section, "
             "elset=G\nJoin,\n*Boundary\n1, 1, 3\n*Step\n*Dynamic, explicit\n, 1.\n*Cload\n7, 3, 1.\n"
@@ -18852,7 +18852,7 @@ def test_explicit_mass_scaling_factor_scales_the_masses():
     assert "*DLOAD\nEALL, GRAV, 98.1, 0., 0., -1.\nPM, GRAV, 98.1, 0., 0., -1.\n" in st
     assert "** *FIXED MASS SCALING, FACTOR=100." in st and "\n*FIXED MASS SCALING" not in body
     assert "*DYNAMIC, EXPLICIT\n, 0.01\n" in st
-    assert "FACTOR=100 (Abaqus/Explicit: the original mass of every element" in rep.text()
+    assert "FACTOR=100 (from step 1) -> masses written 100 times larger" in rep.text()
     assert "stable increment 10 times larger" in rep.text()
     # the converter's estimate of ccx's increment (explicit output frequencies) sees the
     # densities as written: sqrt(f) times larger
@@ -19095,7 +19095,7 @@ def test_explicit_coupled_step_approximate():
     # intervals; explicit time integration and the heat of plastic work flagged as lost
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"))
     assert "*NO ANALYSIS" in body and "\n*COUPLED" not in body
-    assert "Rerun with --approximate to write it as ccx's implicit *COUPLED TEMPERATURE-" in rep.text()
+    assert "--approximate writes it as ccx's implicit coupled step" in rep.text()
     assert "*DYNAMIC TEMPERATURE-DISPLACEMENT step (no ccx counterpart)" in conv.reduced_physics
     assert not conv.source_unloaded         # (Abaqus' reading: the initial velocity loads the step)
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"), approximate=True)
@@ -33152,6 +33152,228 @@ def test_contact_defaults_warned_between_1_and_10_percent():
     assert "*FRICTION parameter SLIP TOLERANCE dropped (Abaqus' allowed elastic slip, at which its stick " \
         "stiffness reaches mu p, so that the stiffness follows the contact pressure; ccx's stick slope " \
         "is one constant, written as ccx 2.23 takes it" in rep.text(), rep.text()
+
+
+def test_report_has_one_order_and_gives_equal_texts_once():
+    """Task 192 item 1: stderr gave the reduced-physics summary, the warnings, then the notes;
+    the .log and the deck header gave the entries in the order reported (shaker_assembly's
+    summary at header line 262 of 325), and an equal text reported at four places came four
+    times.  All three now give one order, an equal text once with its places listed, and the
+    head's counts are what follows."""
+    rep = A.Report()
+    rep.note("A note made at many places.", at="f.inp:5")
+    rep.warn("A warning.", at="f.inp:7")
+    for line in (9, 12, 20, 30):
+        rep.note("A note made at many places.", at=f"f.inp:{line}")
+    rep.note("A note made at many places.", at="f.inp:9")
+    rep.note("Another note.", at="g.inp:3")
+    rep.note("Another note.", at="f.inp:4")
+    rep.reduce("element X -> Y")
+    rep.warn("Reduced physics — ccx solves a different model than this Abaqus deck: element X -> Y. "
+             "Its results are not the deck's own solution (see the warnings above).")
+    lines = rep.text().splitlines()
+    assert lines[0].startswith("[WARNING] Reduced physics") and lines[1] == "[WARNING] f.inp:7: A warning.", lines
+    assert lines[2] == "[NOTE] f.inp: lines 5, 9, 12 and 2 more: A note made at many places.", lines
+    assert lines[3] == "[NOTE] g.inp:3 and f.inp:4: Another note." and len(lines) == 4, lines
+    head = [x for x in rep.header_comment_lines() if x.startswith("** [")]
+    assert [x.split("]")[0] for x in head] == ["** [WARNING", "** [WARNING", "** [NOTE", "** [NOTE"], head
+    assert "2 warning(s), 2 note(s), 0 commented card(s)" == rep.summary()
+    text = rep.console(100)
+    assert "  - f.inp: lines 5, 9, 12 and 2 more\n    A note made at many places.\n" in text, text
+    assert text.count("A note made at many places.") == 1 and "Notes (2)" in text
+    assert A.places_text(["a.inp:1", "a.inp:2"]) == "a.inp: lines 1 and 2"
+
+
+def test_brief_report_gives_first_sentences():
+    """Task 192 item 2b: --brief (Options.brief) prints each message's first sentence and says
+    where the full text is; the .log and the deck keep it whole."""
+    assert A.first_sentence("Exact. The rest (probed on 2.23: 0.1). More.") == "Exact."
+    assert A.first_sentence("Like e.g. Abaqus does (see A. B). Next one.") == "Like e.g. Abaqus does (see A. B)."
+    assert A.first_sentence("A value of 2.5 kept; 'it. Says' so") == "A value of 2.5 kept; 'it. Says' so"
+    rep = A.Report()
+    rep.warn("The first sentence. Then the probe numbers (0.1 for 0.2).", at="d.inp:2")
+    short = rep.console(80, brief=True)
+    assert "The first sentence. [...]" in short and "probe numbers" not in short, short
+    assert "--brief: messages cut after their first sentence" in short
+    assert "probe numbers" in rep.console(80) and "--brief" not in rep.console(80)
+    d = tempfile.mkdtemp()
+    try:
+        deck = os.path.join(d, "b.inp")
+        with open(deck, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(HEX_MODEL + "*Fooo\n*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n")
+        code, err = _main_code([deck, "--brief"])
+        with open(os.path.join(d, "b_ccx.log"), encoding="utf-8") as fh:
+            log = fh.read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    assert code == 0 and "*FOOO: unknown keyword" in err and "[...]" in err, err
+    assert "Abaqus stops on it" not in err and "Abaqus stops on it" in log and "--brief" not in log, log
+    assert A.Options(brief=True).brief
+
+
+T192_CORNER_SPRING = """*NODE
+1, 0,0,0
+2, 1,0,0
+3, 2,0,0
+4, 0,1,0
+5, 1,1,0
+6, 2,1,0
+*ELEMENT, TYPE=S4R, ELSET=PLATE
+1, 1,2,5,4
+2, 2,3,6,5
+*ELEMENT, TYPE=SPRINGA, ELSET=SPR
+20, 3,6
+*SPRING, ELSET=SPR
+
+1000.
+*NSET, NSET=LEFT
+1, 4
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*SHELL SECTION, ELSET=PLATE, COMPOSITE
+0.05, 3, M, 0.
+0.05, 3, M, 90.
+*STEP
+*STATIC
+*BOUNDARY
+LEFT, ENCASTRE
+*CLOAD
+3, 3, 1.
+*END STEP
+"""
+
+T192_CART = """*HEADING
+cartesian connector with elasticity
+*NODE
+1, 0., 0., 0.
+2, 0., 0., 0.
+*ELEMENT, TYPE=MASS, ELSET=M
+1, 2
+*MASS, ELSET=M
+1.
+*ELEMENT, TYPE=CONN3D2, ELSET=C1
+101, 1, 2
+*CONNECTOR SECTION, ELSET=C1, BEHAVIOR=BEH
+CARTESIAN,
+*CONNECTOR BEHAVIOR, NAME=BEH
+*CONNECTOR ELASTICITY, COMPONENT=1
+100.,
+*CONNECTOR ELASTICITY, COMPONENT=2
+200.,
+*CONNECTOR ELASTICITY, COMPONENT=3
+400.,
+*BOUNDARY
+1, 1, 3
+*STEP
+*STATIC
+*CLOAD
+2, 1, 10.
+*END STEP
+"""
+
+
+def test_exact_conversions_carry_no_false_flag_or_warning():
+    """Task 192 item 3 (and item 4's heading text): each of these was a warning, a reduced-
+    physics flag or a commented card on an exact conversion, so --strict failed on it:
+    a velocity BC on a *TRANSFORM node (ccx 2.23 and 2.24 follow each DOF's own amplitude
+    there: two amplitudes on local DOFs 1-2 of one node, exact); C3D8T -> C3D8 (the step gives
+    the temperature DOFs); a SPRINGA between two corners of an upgraded shell edge ('hanging
+    midside node'); the *CONNECTOR BEHAVIOR cards the connector sections carry; '<x> used but
+    not defined' from *HEADING text."""
+    tr = (HEX_MODEL.replace("*Boundary", "*Nset, nset=TOP\n5, 6, 7, 8\n*Transform, nset=TOP\n0.8660254, 0.5, 0., -0.5, 0.8660254, 0.\n"
+                            "*Amplitude, name=A2\n0., 0., 0.5, 0., 1., 1.\n*Boundary", 1)
+          + "*Step, nlgeom\n*Static\n0.25, 1.\n*Boundary, type=VELOCITY\nTOP, 1, 1, 0.1\n"
+            "*Boundary, amplitude=A2\nTOP, 2, 2, 0.2\n*End Step\n")
+    body, conv, rep = convert_str(tr)
+    assert "ABQ2CCX_VEL" in body and not conv.reduced_physics and rep.n_warnings == 0, rep.text()
+    ctd = HEX_MODEL.replace("C3D8", "C3D8T") + ("*Step\n*Coupled Temperature-Displacement, steady state\n"
+                                               "1., 1.\n*Cload\n7, 3, 1.\n*End Step\n")
+    body, conv, rep = convert_str(ctd)
+    assert "Element C3D8T -> C3D8, the same element" in rep.text(), rep.text()
+    assert not any("C3D8T" in m for lvl, m in rep.entries if lvl == "WARNING"), rep.text()
+    body, conv, rep = convert_str(T192_CORNER_SPRING)
+    assert "hanging midside node" not in " ".join(conv.reduced_physics), conv.reduced_physics
+    assert "share an edge with the upgraded shells" not in rep.text()
+    body, conv, rep = convert_str(T192_CART)
+    assert rep.n_commented == 0 and rep.n_warnings == 0 and not conv.reduced_physics, rep.text()
+    body, conv, rep = convert_str("*Heading\n text <notaparam>\n" + HEX_MODEL
+                                  + "*Step\n*Static\n*Cload\n7, 3, 1.\n*End Step\n")
+    assert "used but not defined" not in rep.text(), rep.text()
+
+
+# examples that show a reduced-physics flag or a warning, and why (the example's name or
+# heading says it), with their numbers of flags, warnings and commented cards (a change in
+# them is seen); every other example converts with none of these: --strict passes
+EXAMPLES_WITH_FINDINGS = {
+    "beam_circ_cantilever": ("a circular section on B31 beams, which ccx runs as B32R", 1, 2, 0),
+    "beam_circ_explicit": ("a circular section on B31 beams (B32R) in an explicit step", 1, 2, 0),
+    "beam_circ_rotation_bcs": ("circular-section B31 beams (B32R) with rotational BCs", 1, 2, 0),
+    "beam_line_load_cantilever": ("line loads ccx has no card for, one on a circular section", 1, 2, 0),
+    "beam_pipe_box_cantilever": ("a pipe section on PIPE31, which ccx runs as B32R", 1, 2, 0),
+    "beam_u1_general": ("a general section on the U1 beam (its output caveats, its mass)", 1, 3, 0),
+    "beam_u1_hex": ("the U1 beam (its output caveats)", 0, 1, 0),
+    "beam_u1_ibeam": ("the U1 beam (its output caveats, an I-section ccx's U1 cannot take)", 1, 2, 1),
+    "beam_u1_portal": ("the U1 beam (its output caveats)", 0, 1, 0),
+    "beam_u1_unsymmetric_i": ("the U1 beam (its output caveats)", 0, 1, 0),
+    "composite_inplane_s4r": ("an S4R composite, which ccx runs on S8R", 1, 2, 0),
+    "composite_inplane_sc8r": ("an SC8R composite, written as one solid per ply", 1, 2, 0),
+    "composite_plate_s4r": ("an S4R composite, which ccx runs on S8R", 1, 2, 0),
+    "composite_plate_sc8r": ("an SC8R composite, written as one solid per ply", 1, 2, 0),
+    "composite_shell": ("a composite shell strip one element wide", 1, 2, 0),
+    "coupled_quasistatic_bars": ("a load without an amplitude in a transient coupled step", 0, 1, 0),
+    "coverage_kitchen_sink": ("every keyword and element the converter handles, some it cannot", 7, 8, 3),
+    "damage_johnson_cook_cubes": ("plastic C3D8 cubes (ccx's fully integrated brick)", 1, 2, 0),
+    "planar_b22_two_elements": ("a planar beam in *FREQUENCY (its out-of-plane modes)", 1, 2, 0),
+    "planar_pinned_beam": ("a planar beam in *FREQUENCY (its out-of-plane modes)", 1, 2, 0),
+    "planar_pinned_circ_beam": ("a planar circular-section beam (B32R) in *FREQUENCY", 2, 3, 0),
+    "shaker_assembly": ("a CAE export with connectors, ties and a shroud of STRI65", 8, 10, 11),
+    "thermal_no_initial_temperature": ("a heated circular-section beam (B32R)", 1, 2, 0),
+}
+
+
+def test_examples_carry_only_the_findings_they_show():
+    """Task 192 item 5: a bundled example carries a reduced-physics flag or a warning only
+    where it shows one (EXAMPLES_WITH_FINDINGS says which and why: kinematic_all_dofs once
+    read its heading line ' *KINEMATIC (...)' as a card and flagged it); every other one
+    passes --strict: no flag, no warning, no commented card."""
+    names = sorted(os.path.splitext(f)[0] for f in os.listdir(EXAMPLES) if f.endswith(".inp"))
+    assert set(EXAMPLES_WITH_FINDINGS) <= set(names), set(EXAMPLES_WITH_FINDINGS) - set(names)
+    for name in names:
+        body, conv, rep = convert(os.path.join(EXAMPLES, name + ".inp"))
+        found = (len(conv.reduced_physics), rep.n_warnings, rep.n_commented)
+        assert found == EXAMPLES_WITH_FINDINGS.get(name, ("", 0, 0, 0))[1:], (name, found, rep.text())
+
+
+def test_long_frequent_messages_end_with_their_docs_row():
+    """Task 192 item 2c: the ten long messages corpus decks print most (assembly flattening on
+    768 of 1052 decks, the PRESELECT energy totals on 715, ...) carried their evidence (probe
+    numbers, validation checks, manual quotes): each now says what happened, what it means and
+    what to do, and ends with the docs/compatibility.md row that holds the evidence."""
+    with open(os.path.join(ROOT, "docs", "compatibility.md"), encoding="utf-8") as fh:
+        doc = fh.read()
+    assert len(A.DOCS_ROWS) == 10
+    for ref in A.DOCS_ROWS.values():
+        assert f'<a id="{ref.partition("#")[2]}"></a>' in doc, ref
+    for name, key in (("assembly_comma_names", "assembly"), ("kinematic_all_dofs", "kinematic")):
+        body, conv, rep = convert(os.path.join(EXAMPLES, name + ".inp"))
+        msgs = [m for _, m in rep.entries if A.DOCS_ROWS[key] in m]
+        assert msgs and all(len(m) < 300 for m in msgs), (name, msgs)
+
+
+def test_notes_every_cae_deck_got_are_gone_where_nothing_is_lost():
+    """Task 192 item 4: '*END ASSEMBLY dropped (Abaqus-only organisational card ...)' on 665
+    of 1052 corpus decks, beside the flattening's own note, and 'Output variable STATUSXFEM
+    dropped' on 331 (CAE's default field output names it) in decks without XFEM, where Abaqus
+    writes nothing for it: no note there; with *ENRICHMENT the note stays."""
+    body, conv, rep = convert(os.path.join(EXAMPLES, "assembly_comma_names.inp"))
+    assert "*END ASSEMBLY dropped" not in rep.text() and "flattened to one mesh" in rep.text(), rep.text()
+    out = "*Output, field\n*Element Output\nS, STATUSXFEM\n"
+    body, conv, rep = convert_str(HEX_MODEL + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
+    assert "STATUSXFEM" not in rep.text(), rep.text()
+    enr = "*Enrichment, name=Crack-1, type=PROPAGATION CRACK, elset=EALL\n"
+    body, conv, rep = convert_str(HEX_MODEL + enr + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
+    assert "Output variable STATUSXFEM dropped" in rep.text(), rep.text()
 
 
 if __name__ == "__main__":
