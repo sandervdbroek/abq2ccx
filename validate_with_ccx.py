@@ -129,14 +129,20 @@ a clear message), 1 if a check fails.  Requires CalculiX 2.23 or 2.24:
 
 import argparse
 import collections
+import concurrent.futures
+import contextlib
 import fnmatch
+import io
 import itertools
 import math
+import multiprocessing
 import os
 import re
 import shutil
 import sys
 import tempfile
+import traceback
+from time import monotonic
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
@@ -2093,6 +2099,8 @@ def umat_build_checks(tmp):
         scale = max(abs(x) for x in s[0])
         offf = max(abs(a - b) for a, b in zip(s[1], s[0])) / scale
         offu = max(abs(a - b) for a, b in zip(s[2], s[0])) / scale
+    if offu is not None and offu < 1e-6:            # (the law from U is ccx's own)
+        bug_seen("umat_dfgrd", True if offf > 0.1 else False if offf < 1e-3 else None)
     ok = offu is not None and offu < 1e-6 and offf > 0.1
     print(f"{'PASS' if ok else 'FAIL'}  umat_build_dfgrd: a neo-Hookean UMAT in simple shear 0.4 against "
           f"*HYPERELASTIC, NEO HOOKE: built from DFGRD1 {f'{offf:.2f}' if offf is not None else status} "
@@ -10081,50 +10089,103 @@ def krot_shared_deck():
     return "\n".join(out) + "\n"
 
 
-Check = collections.namedtuple("Check", "name doc func needs")
+Check = collections.namedtuple("Check", "name doc func needs group bugs", defaults=(None, ()))
 CHECKS = []                 # the registered checks, in the order validate runs them
 
+# The ccx defects that checks measure again on the ccx that runs (--bugs).  A check names the
+# ones it measures in @check's bug= and calls bug_seen() with what that ccx does; a workaround
+# whose check only shows the converted deck is not listed.
+CCX_BUGS = {
+    "s4_gradient": "S4 shells ignore a temperature gradient through the thickness",
+    "turned_expansion": "NLGEOM drops the thermal shear of a turned ORTHO *EXPANSION",
+    "truss_bc_index": "each truss node overwrites an entry of the BC index: a held rotation "
+                      "goes free",
+    "nonlinear_rotations": "a step without NLGEOM that runs nonlinear turns shell and beam "
+                           "rotations finitely",
+    "explicit_beam": "an explicit step of a CIRC B31 diverges without an increment cap",
+    "explicit_dashpot": "an explicit *DYNAMIC step ignores a DASHPOTA",
+    "dashpot_current_line": "a DASHPOTA damps along its current line in a small-strain step",
+    "quadratic_2d_body": "body loads on distorted quadratic 2-D elements are integrated at "
+                         "2 x 2 points",
+    "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
+}
+OBSERVED = []               # (defect, still there?, check) for each measurement of this process
+RUNNING = []                # the name of the check that is running
 
-def check(name, doc, needs=()):
+
+def bug_seen(bug, present):
+    """Record what the running ccx does about the defect ``bug`` of CCX_BUGS: ``present`` True
+    (it still shows it), False (it does not), or None (neither: the measurement says nothing)."""
+    if bug not in CCX_BUGS:
+        raise ValueError(f"no defect {bug!r} in CCX_BUGS")
+    if present is not None:
+        OBSERVED.append((bug, bool(present), RUNNING[-1] if RUNNING else "?"))
+
+
+def check(name, doc, needs=(), group=None, bug=()):
     """Register the decorated ``func(ccx, env, tmp, shared)`` as the check ``name`` (``doc``:
     its line in --list), run after those registered before it.  It prints its PASS / FAIL /
-    SKIP lines and returns its failure count; ``shared`` holds shared_helpers() and what
-    checks store there for later ones, which name them in ``needs`` (run first under --only)."""
+    SKIP lines and returns its failure count; ``tmp`` is a folder of its own, ``shared`` holds
+    shared_helpers() for that folder and what checks stored there for later ones, which name
+    them in ``needs`` (run first under --only).  --only selects a check by its ``group`` too.
+    ``bug``: the defects of CCX_BUGS it measures (a name or a tuple of names; --bugs)."""
+    bugs = (bug,) if isinstance(bug, str) else tuple(bug)
+
     def register(func):
         if any(c.name == name for c in CHECKS) or any(n not in [c.name for c in CHECKS]
                                                       for n in needs):
             raise ValueError(f"check {name!r}: a second one of that name, or needs a later one")
-        CHECKS.append(Check(name, doc, func, tuple(needs)))
+        if any(b not in CCX_BUGS for b in bugs):
+            raise ValueError(f"check {name!r}: a bug= not in CCX_BUGS")
+        CHECKS.append(Check(name, doc, func, tuple(needs), group, bugs))
         return func
     return register
 
 
-def select_checks(argv):
-    """The checks the command line ``argv`` asks for, in their order (None after --list)."""
+def _arguments():
     ap = argparse.ArgumentParser(prog="validate_with_ccx.py",
                                  description="Convert the examples, run them in CalculiX and "
                                              "check the results against independent references.")
     ap.add_argument("--list", action="store_true", help="print the checks' names and descriptions")
     ap.add_argument("--only", action="append", default=[], metavar="NAME[,NAME...]",
-                    help="run only these checks (names or globs such as 'beam_*'), with the "
-                         "checks they need")
-    args = ap.parse_args(list(argv))
+                    help="run only these checks (names, groups or globs such as 'beam_*'), with "
+                         "the checks they need")
+    ap.add_argument("--jobs", type=int, default=1, metavar="N",
+                    help="run the checks in N worker processes (default 1); the output still "
+                         "comes check by check, in their order")
+    ap.add_argument("--times", action="store_true", help="print the seconds each check took")
+    ap.add_argument("--bugs", action="store_true",
+                    help="run only the checks that measure a ccx defect and say for each "
+                         "defect whether this ccx still has it (exit status 0 whatever they "
+                         "find)")
+    return ap
+
+
+def _selected(ap, args):
+    """The checks ``args`` asks for, in their order (None after --list)."""
     if args.list:
         width = max(len(c.name) for c in CHECKS)
         for c in CHECKS:
             extra = f" (needs {', '.join(c.needs)})" if c.needs else ""
+            extra += f" (group {c.group})" if c.group else ""
+            extra += f" (ccx defects: {', '.join(c.bugs)})" if c.bugs else ""
             print(f"{c.name:<{width}}  {c.doc}{extra}")
         return None
-    if not args.only:
-        return list(CHECKS)
-    chosen = set()
+    if args.jobs < 1:
+        ap.error("--jobs needs a number of processes, 1 or more")
+    chosen = set() if args.only else {c.name for c in CHECKS}
     for pattern in filter(None, (p.strip() for p in ",".join(args.only).split(","))):
-        hits = {c.name for c in CHECKS if fnmatch.fnmatchcase(c.name, pattern)}
+        hits = {c.name for c in CHECKS
+                if any(n and fnmatch.fnmatchcase(n, pattern) for n in (c.name, c.group))}
         if not hits:
             ap.error(f"no check is named or matches {pattern!r} (--list lists them)")
         chosen |= hits
     if not chosen:          # --only '' (an empty CI variable) would run nothing and pass
         ap.error("--only names no check (--list lists them)")
+    if args.bugs:
+        chosen &= {c.name for c in CHECKS if c.bugs}
+        if not chosen:
+            ap.error("--bugs: none of these checks measures a ccx defect")
     needs = {c.name: c.needs for c in CHECKS}
     todo = list(chosen)
     while todo:
@@ -10133,6 +10194,12 @@ def select_checks(argv):
                 chosen.add(n)
                 todo.append(n)
     return [c for c in CHECKS if c.name in chosen]
+
+
+def select_checks(argv):
+    """The checks the command line ``argv`` asks for, in their order (None after --list)."""
+    ap = _arguments()
+    return _selected(ap, ap.parse_args(list(argv)))
 
 
 def shared_helpers(ccx, env, tmp):
@@ -10240,7 +10307,7 @@ def shared_helpers(ccx, env, tmp):
 
     plastic = "*Plastic\n1e6, 0.\n"
 
-    def finite_drift(label, deck, lo, hi, moved):
+    def finite_drift(label, deck, lo, hi, moved, bug=None):
         u, flagged = [], []
         for i, t in enumerate((deck, deck.replace(plastic, ""))):
             src, inp = os.path.join(tmp, f"fr{i}_src.inp"), os.path.join(tmp, f"fr{i}.inp")
@@ -10257,6 +10324,8 @@ def shared_helpers(ccx, env, tmp):
         scale = max(math.hypot(*v) for v in u[1].values())
         err = ccx_ratio(max(math.dist(u[0][n], u[1][n]) for n in u[1]), scale)
         ok = lo <= err <= hi and scale >= moved and flagged == [lo > 0, False]
+        if bug and lo > 0 and scale >= moved:       # (lo: the drift while ccx has the defect)
+            bug_seen(bug, True if err >= lo else False if err <= lo / 100 else None)
         print(f"{'PASS' if ok else 'FAIL'}  {label}: u at {len(u[1])} nodes {err:.2e} of max |u| "
               f"({scale:.4g}) off the elastic twin's linear step (expected {lo:g}-{hi:g}); "
               f"{'warned as' if flagged[0] else 'not'} reduced physics")
@@ -10859,7 +10928,7 @@ def check_beam_circ_explicit(ccx, env, tmp, shared):
 
 @check("beam_circ_explicit_uncapped",
        "the same beam without the cap: a diverged run, which the solve judge must catch",
-       needs=("beam_circ_explicit",))
+       needs=("beam_circ_explicit",), bug="explicit_beam")
 def check_beam_circ_explicit_uncapped(ccx, env, tmp, shared):
     # --- the same beam without the cap: a diverged run, which the solve judge must catch ---
     # ccx ends it with "Job finished" and exit 0.  The judge reads the NaN in the .dat
@@ -10874,6 +10943,9 @@ def check_beam_circ_explicit_uncapped(ccx, env, tmp, shared):
     with open(src, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(uncapped.replace("*END STEP", "*NODE FILE, FREQUENCY=200\nU\n*END STEP", 1))
     d, status, out = run_ccx(ccx, env, src)
+    if uncapped != deck:
+        bug_seen("explicit_beam", True if status == "nonfinite" else
+                 False if status == "solved" else None)
     hits = []
     for ext, scan in ((".dat", A._dat_nonfinite), (".frd", A._frd_nonfinite)):
         try:
@@ -12253,7 +12325,8 @@ def check_s8r_corner_transform_bcs(ccx, env, tmp, shared):
 
 
 @check("rotations_nonlinear_solver",
-       "shell/beam rotations in a step ccx runs nonlinear without NLGEOM")
+       "shell/beam rotations in a step ccx runs nonlinear without NLGEOM",
+       bug="nonlinear_rotations")
 def check_rotations_nonlinear_solver(ccx, env, tmp, shared):
     # --- shell/beam rotations in a step ccx runs nonlinear without NLGEOM -----------------
     # ccx turns the mean-rotation MPCs of rotational BCs and moments, and its knots' RIGID
@@ -12270,9 +12343,11 @@ def check_rotations_nonlinear_solver(ccx, env, tmp, shared):
              "*Boundary\n1, 1, 6\n4, 1, 6\n*Step\n*Static\n{}*Node Print, nset=ALLN\nU\n*End Step\n")
     failures += finite_drift("finite_rotation_shell_bc (S4 strip, its free edge turned 0.1 rad by a "
                              "*BOUNDARY, a *STATIC step with a *PLASTIC never reached)",
-                             strip.format("*Boundary\n5, 5, 5, 0.1\n6, 5, 5, 0.1\n"), 1e-3, 2e-2, 0.09)
+                             strip.format("*Boundary\n5, 5, 5, 0.1\n6, 5, 5, 0.1\n"), 1e-3, 2e-2, 0.09,
+                             bug="nonlinear_rotations")
     failures += finite_drift("finite_rotation_shell_moment (the strip turned 0.1 rad by edge moments)",
-                             strip.format("*Cload\n5, 5, 0.002243\n6, 5, 0.002243\n"), 1e-3, 2e-2, 0.09)
+                             strip.format("*Cload\n5, 5, 0.002243\n6, 5, 0.002243\n"), 1e-3, 2e-2, 0.09,
+                             bug="nonlinear_rotations")
     failures += finite_drift("finite_rotation_shell_held (the strip's edge rotations held at zero, "
                              "edge forces)", strip.format("*Boundary\n5, 4, 6\n6, 4, 6\n*Cload\n5, 3, "
                                                           "0.001\n6, 3, 0.001\n"), 0.0, 1e-9, 0.01)
@@ -12283,7 +12358,7 @@ def check_rotations_nonlinear_solver(ccx, env, tmp, shared):
         "*Element, type=B31, elset=E\n1, 1, 2\n2, 2, 3\n3, 3, 4\n4, 4, 5\n*Beam Section, elset=E, "
         "material=M, section=RECT\n0.2, 0.1\n0., 0., -1.\n*Material, name=M\n*Elastic\n1000., 0.3\n"
         + plastic + "*Boundary\n1, 1, 6\n*Step\n*Static\n*Cload\n5, 3, 4.56306e-05\n*Node Print, "
-        "nset=ALLN\nU\n*End Step\n", 4e-3, 3e-2, 0.019)
+        "nset=ALLN\nU\n*End Step\n", 4e-3, 3e-2, 0.019, bug="nonlinear_rotations")
     return failures
 
 
@@ -13601,7 +13676,8 @@ def check_truss_shell_node(ccx, env, tmp, shared):
 
 
 @check("truss_spc_index",
-       "ccx 2.23 overwrites one entry of its BC index per truss node (gen3dtruss.f)")
+       "ccx 2.23 overwrites one entry of its BC index per truss node (gen3dtruss.f)",
+       bug="truss_bc_index")
 def check_truss_spc_index(ccx, env, tmp, shared):
     # --- ccx 2.23 overwrites one entry of its BC index per truss node (gen3dtruss.f): a beam or
     # shell rotation held there went free without a message (a cantilever beside a held truss that
@@ -13652,6 +13728,10 @@ def check_truss_spc_index(ccx, env, tmp, shared):
         if case == "static":
             raw, rstatus, rfree = tbi_run(tag + "_raw", truss_bc_index_deck(case), strip=True)
             ok = ok and bool(raw) and abs(raw[2][1]) > 1e6 and rfree == ["node 1 DOF 6"]
+            if raw and 2 in raw:                    # (ccx alone against the deck without trusses)
+                apart = max(abs(x - y) for x, y in zip(raw[2], ref[2])) / big
+                bug_seen("truss_bc_index", True if abs(raw[2][1]) > 1e6 or rfree else
+                         False if apart < 1e-6 else None)
             before = (f"; without the equations ccx moves the tip {raw[2][1]:.4g} ({rstatus}), and --run's "
                       f".12d check finds {rfree}" if raw else f"; without the equations: {rstatus}")
         print(f"{'PASS' if ok else 'FAIL'}  {tag} ({'an S4 strip' if case == 'shell' else 'a B31 cantilever'} "
@@ -13991,7 +14071,8 @@ def check_rigid_elements(ccx, env, tmp, shared):
     return failures
 
 
-@check("umat", "user materials on a stock ccx: the name guard and --abaqus-umat")
+@check("umat", "user materials on a stock ccx: the name guard and --abaqus-umat",
+       bug="umat_dfgrd")
 def check_umat(ccx, env, tmp, shared):
     # --- user materials on a stock ccx: the name guard and --abaqus-umat --------------
     # ccx hands a *USER MATERIAL to the routine its name starts with: USER... to an empty stub
@@ -14955,7 +15036,6 @@ def check_t150(ccx, env, tmp, shared):
 def check_review1(ccx, env, tmp, shared):
     # --- decks the converter got wrong before the 19 Oct 2026 code review ------------------
     review_run = shared["review_run"]
-    same = shared["same"]
     failures = 0
     # a planar beam's tip node coupled to a reference node (the converter stopped on it)
     tips = [review_run(planar_coupled_tip_deck(c), "planar_coupled_tip" + ("" if c else "_ref"),
@@ -15274,6 +15354,15 @@ def check_review1(ccx, env, tmp, shared):
         elif u:
             print(f"FAIL  {tag}: the reference did not solve")
         failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_linear_rigid", "review 1: rigid constraints in steps without NLGEOM that ccx "
+       "runs through its nonlinear solver; *DYNAMIC after a static step",
+       group="review1")
+def check_review1_linear_rigid(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # rigid constraints in a linear *DYNAMIC step (ccx turns its RIGID MPCs with the finite
     # rotation there: 3-7 % off), against the linear rigid motion prescribed in a *STATIC step;
     # 'transformed': members with a *TRANSFORM (their rows in local axes; a *RIGID BODY was 7 %
@@ -15412,6 +15501,14 @@ def check_review1(ccx, env, tmp, shared):
                   f"expansion held): top at {got:.7g} vs 1e-3 + alpha dT L = 2e-3 (before: ccx stopped "
                   f"at the coupled step)")
         failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_output", "review 1: *EL FILE, *EL PRINT ELKE, contact and energy output requests",
+       group="review1")
+def check_review1_output(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # *EL FILE requests ccx 2.23 stopped or crashed on, which abq2ccx now drops: ENER and SDV of
     # a model with U1 beams ('only coded for fields with 6 entries'), SDV of a model with state
     # variables in a linear static step or carried into a *FREQUENCY / *STEADY STATE DYNAMICS
@@ -15659,6 +15756,15 @@ def check_review1(ccx, env, tmp, shared):
               f"{max(press, default=math.nan):.5g} at {sum(p > 0.0 for p in press)} nodes (before: "
               f"both dropped)")
     failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_ties_input", "review 1: ties of layups, unterminated steps, blank fields, "
+       "part-level constraints in instances",
+       group="review1")
+def check_review1_ties_input(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # a SYMMETRIC layup's thickness in a tie to a rigid plate (counted half, ccx got the tie)
     strips = [review_run(tied_strip_deck(sym), "rigid_tie_symmetric_layup" + ("" if sym else "_ref"),
                          dat_displacements) for sym in (True, False)]
@@ -15793,6 +15899,16 @@ def check_review1(ccx, env, tmp, shared):
               f"deflection {got[2]:.7g} vs F L^3 / 3 E I {want:.7g} ({err:.1e} off; n1 unturned: 4x), "
               f"{twin:.1e} from the deck with zeros")
     failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_perturbation", "review 1: the steps after a linear perturbation step: base "
+       "state, BCs, moments, NLGEOM, equations",
+       group="review1")
+def check_review1_perturbation(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    same = shared["same"]
+    failures = 0
     # a static step after a linear perturbation step (ccx 2.23 carried the perturbation step's
     # loads and BCs on, and dropped or zeroed the earlier ones): the first step's state again
     ref = review_run(perturbation_restore_deck(), "perturbation_restore_ref", dat_displacements)
@@ -16057,6 +16173,16 @@ def check_review1(ccx, env, tmp, shared):
     elif all(runs):
         print(f"FAIL  equation_held: {len(runs[0][0])} frequencies, {len(runs[0][1])} tables")
     failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_eigen_modal", "review 1: contact output, Riks, complex frequency and print "
+       "requests around eigenvalue and modal steps",
+       group="review1")
+def check_review1_eigen_modal(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    same = shared["same"]
+    failures = 0
     # contact output in modal / steady-state dynamics of a plastic model (ccx 2.23 segfaulted:
     # dropped), an analytic amplitude in a *MODAL DYNAMIC step (tabulated over the general
     # steps' time only), a *FREQUENCY step's own loads after NLGEOM (Abaqus ignores them; a
@@ -16233,6 +16359,16 @@ def check_review1(ccx, env, tmp, shared):
         elif all(runs):
             print(f"FAIL  {tag}: {len(runs[0][2])} contact force tables, not {n}")
         failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_perturbation_loads", "review 1: loads after modal dynamic steps; a static "
+       "perturbation step's loads, load cases and temperatures",
+       group="review1")
+def check_review1_perturbation_loads(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    same = shared["same"]
+    failures = 0
     # a *MODAL DYNAMIC step after a loaded static step (ccx 2.23 applied that step's loads in
     # it too): the response to its own loads alone
     runs = [review_run(modal_own_loads_deck(b), "modal_own_loads" + ("" if b else "_ref"),
@@ -16391,6 +16527,16 @@ def check_review1(ccx, env, tmp, shared):
                       f"displacements are those of a static step with the sums ({err:.1e} apart, "
                       f"nodes moved {moved:.3g})")
             failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_loads_base_state", "review 1: time periods, *BUCKLE loads, load keys, shell "
+       "and beam temperatures, the base state of *FREQUENCY and *BUCKLE",
+       group="review1", bug=("s4_gradient", "turned_expansion"))
+def check_review1_loads_base_state(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    same = shared["same"]
+    failures = 0
     # a time period Abaqus and ccx 2.23 read alike (a zero *STATIC one: 1.0), which the converter
     # read otherwise: the traction's amplitude ended at 0, so the step after *FREQUENCY got it
     # back at 0 ("every load lost"); a static perturbation step's (ccx adds it to the total
@@ -16508,6 +16654,7 @@ def check_review1(ccx, env, tmp, shared):
     ok = all(v[0] for v in got.values())
     if ok:
         (s8, f8), (s4, f4) = got["S8R"], got["S4"]
+        bug_seen("s4_gradient", True if abs(s4[2]) < 1e-9 else False if abs(s4[2]) > 0.05 else None)
         ok = abs(s8[0] - 0.2) < 1e-9 and abs(s8[2] + 0.1) < 1e-9 and not f8 and \
             abs(s4[0] - 0.2) < 1e-9 and abs(s4[2]) < 1e-9 and f4
         print(f"{'PASS' if ok else 'FAIL'}  shell_gradient (a 2 x 1 plate heated by 100 with a gradient "
@@ -16540,6 +16687,8 @@ def check_review1(ccx, env, tmp, shared):
     ok = got[("ORTHO", False)][0] is not None and got[("ORTHO", True)][0] is not None
     if ok:
         (lin, f0, _), (nlg, f1, _), (_, _, aniso) = got[("ORTHO", False)], got[("ORTHO", True)], got[("ANISO", True)]
+        bug_seen("turned_expansion", True if abs(nlg[0] - 0.0035355339) < 1e-6 else
+                 False if abs(nlg[0] - 0.0070710678) < 1e-6 else None)
         ok = max(abs(lin[0] - 0.0070710678), abs(lin[1] + 0.0070710678)) < 1e-7 and not f0 and \
             abs(nlg[0] - under_nlgeom) < 1e-6 and f1 != keeps and aniso == "*EXPANSION, TYPE=ANISO"
         print(f"{'PASS' if ok else 'FAIL'}  inclined_shell_expansion (an S4 at -45 degrees about z with "
@@ -16961,7 +17110,15 @@ def check_review1(ccx, env, tmp, shared):
                   f"(--approximate), {err:.1%} off the plate solution {ref:.5g}; as S4R "
                   f"{raw[0] / ref:.3g} times it, {'flagged' if flagged else 'NOT flagged'} reduced physics")
         failures += 0 if ok else 1
+    return failures
 
+
+@check("review1_elements", "review 1: reduced integration, locking, S3 and shell section "
+       "integration",
+       group="review1")
+def check_review1_elements(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # CPS4R / CPE4R / M3D4R / B31R are expanded into one C3D8R brick too, its hourglass stiffness
     # following the brick, not the section: flagged where that is far off (a plane element much
     # larger than its depth — a plane-strain one: than 1 in the deck's length unit —, any
@@ -16978,8 +17135,10 @@ def check_review1(ccx, env, tmp, shared):
              "a CPS4R cantilever 1 x 0.1 of 40 x 8 elements, 0.001 thick, its tip deflection"),
             ("one_point_cpe4r", plane_cantilever_deck("CPE4R", 40, 8, 1000., 100.), "CPE4", tip_v,
              "a CPE4R cantilever 1000 x 100 (mm) of 40 x 8 elements, its tip deflection"),
-            ("one_point_m3d4r", stretched_membrane_deck("M3D4R"), "M3D4", centre_w2,
-             "a stretched M3D4R membrane, 16 x 16, a/t = 100, its centre deflection under pressure"),
+            # (at a/t = 100 the C3D8I that ccx makes of the M3D4 bends enough to deflect 3.6 %
+            # less than a membrane at any mesh, 0.4 % inside the limit; at 500 it is 0.1 %)
+            ("one_point_m3d4r", stretched_membrane_deck("M3D4R", t=0.002), "M3D4", centre_w2,
+             "a stretched M3D4R membrane, 16 x 16, a/t = 500, its centre deflection under pressure"),
             ("one_point_b31r", beam_cantilever_deck("B31R"), "B31", tip_v,
              "a B31R cantilever of 10 elements, L/a = 10, its tip deflection")):
         raw = review_run(text, tag, read)
@@ -17047,7 +17206,7 @@ def check_review1(ccx, env, tmp, shared):
     # writes C3D8I (same nodes) and CPE8R / CAX8R
     c3d8_strip, mp, theta = plastic_strip_deck(typ="C3D8")
     creep, rate = creep_cylinder_deck()
-    lame, lame_u = lame_quarter_deck()
+    lame, lame_u = lame_quarter_deck(nr=6)       # (4 x 4: 1.25 % off, of 1.5 % allowed)
 
     def creep_rate(dat):
         """[the inner radius' rate between the ends of the two *VISCO steps, its last value]."""
@@ -17062,7 +17221,7 @@ def check_review1(ccx, env, tmp, shared):
              "a CAX4 thick cylinder, b = 2a, 4 elements through the wall, Norton creep under a held "
              "pressure, its inner radius' late rate / the steady-state one"),
             ("incompressible_cylinder_c3d8", lame, lame_u, lambda dat: [dat_displacements(dat)[1][0]] * 2, "C3D8I",
-             "a quarter thick cylinder of 4 x 4 C3D8 bricks, b = 2a, Poisson's ratio 0.499, its inner "
+             "a quarter thick cylinder of 6 x 6 C3D8 bricks, b = 2a, Poisson's ratio 0.499, its inner "
              "displacement under pressure / Lame's")):
         raw = review_run(text, tag, read)
         _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_flag.inp"))
@@ -17138,7 +17297,16 @@ def check_review1(ccx, env, tmp, shared):
         else:
             print(f"FAIL  {tag}: no results ({status} as written)")
         failures += 0 if ok else 1
+    return failures
 
+
+@check("review1_cards_masses", "review 1: long numbers, parameter names, *INCLUDE, knot BCs, "
+       "added masses and beam materials",
+       group="review1")
+def check_review1_cards_masses(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    same = shared["same"]
+    failures = 0
     # numbers over the 20 characters ccx 2.23 reads of a field: it stopped on the *CLOAD
     # (-5.148903517857142e-05) and read the modulus 1.0000000000000000000e-03 as 1
     u = review_run(long_numbers_deck(), "long_numbers", dat_displacements)
@@ -17370,6 +17538,15 @@ def check_review1(ccx, env, tmp, shared):
                   f"increments): solved, every increment as with a conducting beam material ({err:.1e} "
                   f"of the end displacement {end:.4g} apart) and t times the end displacement ({lin:.1e})")
         failures += 0 if ok else 1
+    return failures
+
+
+@check("review1_materials_instances", "review 1: material cards, field variables, springs and "
+       "dashpots in rotated instances",
+       group="review1")
+def check_review1_materials_instances(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # material cards ccx stopped on or misread (material_card_deck): each deck solves as its twin
     read = lambda dat: (dat_totals(dat), dat_displacements(dat))     # noqa: E731
     res = [review_run(material_card_deck("dp_mass", twin), "material_dp_mass" + ("_ref" if twin else ""), read)
@@ -17578,7 +17755,14 @@ def check_review1(ccx, env, tmp, shared):
     else:
         print("FAIL  dashpot2_dofs: no displacements of the four masses")
     failures += 0 if ok else 1
+    return failures
 
+
+@check("review1_damping", "review 1: *DAMPING and *MODAL DAMPING",
+       group="review1")
+def check_review1_damping(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # *DAMPING is a material option in Abaqus and one model-wide card in ccx 2.23, the last
     # one read winning: the converter passed every material's through. Two materials with the
     # same ALPHA and BETA (given in either order) are that card, exact; an ALPHA that differs
@@ -17789,7 +17973,15 @@ def check_review1(ccx, env, tmp, shared):
     else:
         print("FAIL  modal_rayleigh_dynamic_after: no tip histories in both steps")
     failures += 0 if ok else 1
+    return failures
 
+
+@check("review1_springs_connectors", "review 1: point masses, springs, connectors, JOINTC, "
+       "shared reference nodes",
+       group="review1")
+def check_review1_springs_connectors(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # *MASS, TYPE=ANISOTROPIC: ccx 2.23 read its first value as an isotropic mass (frequencies
     # 36, 36, 36, 72, 72; the free mass moved 0.5 along x, y and z); now the smallest mass on the
     # node and the rest on new nodes tied along each principal axis
@@ -18047,7 +18239,15 @@ def check_review1(ccx, env, tmp, shared):
     else:
         print("FAIL  rigid_kinematic_same_ref: no displacements")
     failures += 0 if ok else 1
+    return failures
 
+
+@check("review1_couplings_beams", "review 1: coupling orientations, a beam's pre-tension, "
+       "beams in general directions",
+       group="review1")
+def check_review1_couplings_beams(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
     # *COUPLING, ORIENTATION= + *DISTRIBUTING 1, 4: the local rotation row coupled two ROT NODE
     # DOFs whose other combination had no stiffness (ccx exit 255); against the turned model
     tabs = [review_run(distributing_oriented_deck(t), "distributing_oriented_partial" + ("_turned" if t else ""),
@@ -19450,7 +19650,7 @@ def check_t116(ccx, env, tmp, shared):
     return failures
 
 
-@check("input_side", "input side (task 119)")
+@check("input_side", "input side (task 119)", bug="quadratic_2d_body")
 def check_input_side(ccx, env, tmp, shared):
     # --- input side (task 119) -----------------------------------------------------------
     # a blank *BEAM SECTION n1 line before the integration-point line (Abaqus: the default):
@@ -19648,6 +19848,9 @@ def check_input_side(ccx, env, tmp, shared):
             err = max(abs(a - b) for n in ref for a, b in zip(got[n], ref[n])) / peak
             off = max(abs(a - b) for n in ref for a, b in zip(own[n], ref[n])) / peak
             ok = peak > 1e-3 and err <= 1e-5 and off > 100 * err
+            if peak > 1e-3 and err <= 1e-5:         # (the converted deck is right)
+                bug_seen("quadratic_2d_body", True if off > 100 * err else
+                         False if off <= 10 * err else None)
             print(f"{'PASS' if ok else 'FAIL'}  {tag} (a 3 x 4 {typ} mesh, midside nodes at a third of "
                   f"each edge, *DLOAD {load[0].split(',')[0]}): {err:.1e} of |u| {peak:.6g} off the "
                   f"consistent forces' solution (ccx's own load: {off:.1e})")
@@ -19696,7 +19899,8 @@ def check_input_side(ccx, env, tmp, shared):
     return failures
 
 
-@check("t135", "task 135: output frequency, absolute amplitudes, flags")
+@check("t135", "task 135: output frequency, absolute amplitudes, flags",
+       bug=("explicit_dashpot", "dashpot_current_line"))
 def check_t135(ccx, env, tmp, shared):
     # --- task 135: output frequency, absolute amplitudes, flags ------------------------------
     finite_drift = shared["finite_drift"]
@@ -19804,6 +20008,8 @@ def check_t135(ccx, env, tmp, shared):
     ok = all(r[1] and 1 in r[1] for r in runs)
     if ok:
         (ce, ue), (ci, ui) = runs
+        bug_seen("explicit_dashpot", True if abs(ue[1][0] - 2.0) < 1e-6 else
+                 False if abs(ue[1][0] - 2.0) > 0.1 else None)
         ok = abs(ue[1][0] - 2.0) < 1e-6 and abs(ui[1][0] / damped - 1.0) < 1e-3 and \
             ce.reduced_physics == ["dashpots in an explicit *DYNAMIC step (ccx ignores them)"] and \
             not ci.reduced_physics
@@ -19829,6 +20035,8 @@ def check_t135(ccx, env, tmp, shared):
     if ok:
         errs = [math.dist(r[1][1][:2], want) / math.hypot(*want) for r in runs]
         why = "DASHPOTA damping along the current line in a small-strain step"
+        bug_seen("dashpot_current_line", True if errs[0] > 0.02 and errs[1] < errs[0] / 50 else
+                 False if errs[0] < 0.002 else None)
         ok = 0.02 < errs[0] < 0.1 and errs[1] < errs[0] / 50 and all(r[0].reduced_physics == [why] for r in runs)
         print(f"{'PASS' if ok else 'FAIL'}  dashpot_oblique (a unit mass on a DASHPOTA at 45 deg to ground "
               f"pushed along x, small strain): {errs[0]:.2%} off the small-strain answer for a dashpot 1.41 "
@@ -22815,10 +23023,159 @@ def check_other_decks(ccx, env, tmp, shared):
     return failures
 
 
+Result = collections.namedtuple("Result", "name failures skipped observed seconds out err")
+
+
+def run_check(c, ccx, env, tmp, stored):
+    """Run the check ``c`` in a folder of its own under ``tmp``; (its failure count, the
+    seconds it took).  ``stored`` holds what earlier checks put into ``shared`` and gets what
+    this one puts there.  A check that raises is printed with its traceback and counts as one
+    failure."""
+    folder = os.path.join(tmp, c.name)
+    os.makedirs(folder, exist_ok=True)
+    helpers = shared_helpers(ccx, env, folder)
+    shared = {**helpers, **stored}
+    start = monotonic()
+    RUNNING.append(c.name)
+    try:
+        failures = c.func(ccx, env, folder, shared)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        print(f"FAIL  {c.name}: the check raised {type(exc).__name__}: {exc}")
+        print(traceback.format_exc(), end="")
+        failures = 1
+    finally:
+        RUNNING.pop()
+    stored.update({k: v for k, v in shared.items() if k not in helpers or helpers[k] is not v})
+    return failures, monotonic() - start
+
+
+@contextlib.contextmanager
+def captured_output():
+    """What this process and its children write to stdout and stderr meanwhile, appended as two
+    strings to the list this yields."""
+    got = []
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        saved = [os.dup(1), os.dup(2)]
+        # print() through these (a Windows console is not written to through descriptor 1)
+        text = [io.TextIOWrapper(f, encoding="utf-8", errors="replace", write_through=True)
+                for f in (out, err)]
+        try:
+            os.dup2(out.fileno(), 1)
+            os.dup2(err.fileno(), 2)
+            with contextlib.redirect_stdout(text[0]), contextlib.redirect_stderr(text[1]):
+                yield got
+        finally:
+            for fd, old in zip((1, 2), saved):
+                os.dup2(old, fd)
+                os.close(old)
+            for wrapper, f in zip(text, (out, err)):
+                wrapper.detach()            # (flushes; the file stays open)
+                f.seek(0)
+                got.append(f.read().decode("utf-8", "replace").replace("\r\n", "\n"))
+
+
+def run_group(names, ccx, env, tmp, target):
+    """In a worker process: the checks ``names``, one after another (needs join them), each
+    one's output captured; a Result each.  ``target``: main()'s TARGET, which a worker that
+    imports this file anew does not have."""
+    global TARGET
+    TARGET = target
+    A._tolerant_stdio()
+    by_name = {c.name: c for c in CHECKS}
+    stored, results = {}, []
+    for name in names:
+        skips, seen = len(SKIPPED), len(OBSERVED)
+        with captured_output() as text:
+            failures, seconds = run_check(by_name[name], ccx, env, tmp, stored)
+        results.append(Result(name, failures, SKIPPED[skips:], OBSERVED[seen:], seconds, *text))
+    return results
+
+
+def needs_groups(checks):
+    """``checks`` split into the groups that needs join, which one process must run (they pass
+    values on in ``shared``): each group in the checks' order, the groups by their first one."""
+    group = {}
+    for c in checks:
+        mine = [c]
+        for n in c.needs:
+            if n in group:
+                mine += [x for x in group[n] if x not in mine]
+        for x in mine:
+            group[x.name] = mine
+    order = {c.name: i for i, c in enumerate(checks)}
+    found = {id(g): sorted(g, key=lambda c: order[c.name]) for g in group.values()}
+    return sorted(found.values(), key=lambda g: order[g[0].name])
+
+
+def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
+    """Run ``checks``, printing each one's output in their order, and return (the failure
+    count, [(name, seconds)]).  With ``jobs`` over 1 in that many processes, started by
+    ``context`` (multiprocessing's "spawn" unless given); ``times`` prints the seconds."""
+    failures, took = 0, []
+
+    def finished(name, count, seconds):
+        nonlocal failures
+        failures += count
+        took.append((name, seconds))
+        if times:
+            print(f"TIME  {name}: {seconds:.1f} s", flush=True)
+
+    if jobs == 1:
+        stored = {}
+        for c in checks:
+            finished(c.name, *run_check(c, ccx, env, tmp, stored))
+        return failures, took
+    done, waiting = {}, [c.name for c in checks]
+    pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=jobs, mp_context=context or multiprocessing.get_context("spawn"))
+    try:
+        futures = {pool.submit(run_group, [c.name for c in g], ccx, env, tmp, TARGET): g
+                   for g in needs_groups(checks)}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                results = future.result()
+            except Exception as exc:  # noqa: BLE001  (a worker process that ended, say)
+                results = [Result(c.name, 1, [], [], 0.0, f"FAIL  {c.name}: no result from its "
+                                  f"worker process ({type(exc).__name__}: {exc})\n", "")
+                           for c in futures[future]]
+            done.update({r.name: r for r in results})
+            while waiting and waiting[0] in done:
+                r = done.pop(waiting.pop(0))
+                sys.stderr.write(r.err)
+                sys.stderr.flush()
+                sys.stdout.write(r.out)
+                sys.stdout.flush()
+                SKIPPED.extend(r.skipped)
+                OBSERVED.extend(r.observed)
+                finished(r.name, r.failures, r.seconds)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return failures, took
+
+
+def bugs_table(checks, observed):
+    """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
+    ``observed`` show it."""
+    lines = ["ccx defects the checks measure:"]
+    for bug, what in CCX_BUGS.items():
+        names = [c.name for c in checks if bug in c.bugs]
+        if not names:
+            continue
+        seen = [present for b, present, _ in observed if b == bug]
+        state = ("not measured" if not seen else "still there" if all(seen) else
+                 "gone" if not any(seen) else f"{sum(seen)} of {len(seen)} still there")
+        lines.append(f"  {bug:<20}  {state:<12}  {what} [{', '.join(names)}]")
+    return lines
+
+
 def main(argv=()):
     """Run the checks ``argv`` selects (none: all of them) against ccx; 1 if one fails."""
     A._tolerant_stdio()                 # ccx's error lines may hold what cp1252 cannot show
-    checks = select_checks(argv)
+    ap = _arguments()
+    args = ap.parse_args(list(argv))
+    checks = _selected(ap, args)
     if checks is None:
         return 0
     ccx, env = find_ccx()
@@ -22828,18 +23185,24 @@ def main(argv=()):
         return 0
     global TARGET
     TARGET = A.ccx_target_for(A.ccx_version(ccx, {**os.environ, **env}))
-    print("\n".join(ccx_header(ccx, env)) + f"\nConverting for ccx {TARGET}.\n")
+    header = ccx_header(ccx, env)
+    print("\n".join(header) + f"\nConverting for ccx {TARGET}.\n", flush=True)
     if len(checks) < len(CHECKS):
         print(f"Running {len(checks)} of {len(CHECKS)} checks: "
-              f"{', '.join(c.name for c in checks)}\n")
+              f"{', '.join(c.name for c in checks)}\n", flush=True)
 
     tmp = tempfile.mkdtemp(prefix="ccxconv_")
-    failures = 0
-    shared = shared_helpers(ccx, env, tmp)
-    for c in checks:
-        failures += c.func(ccx, env, tmp, shared)
-
-    shutil.rmtree(tmp, ignore_errors=True)
+    seen, start = len(OBSERVED), monotonic()
+    try:
+        failures, took = run_checks(checks, ccx, env, tmp, args.jobs, args.times)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if args.times:
+        print(f"\nTIME  total: {len(took)} checks took {sum(s for _, s in took):.1f} s, "
+              f"{monotonic() - start:.1f} s with --jobs {args.jobs}")
+    if args.bugs:
+        print("\n" + "\n".join([header[0]] + bugs_table(checks, OBSERVED[seen:])))
+        return 0
     return closing_lines(failures)
 
 

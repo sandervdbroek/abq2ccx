@@ -52313,6 +52313,25 @@ class _PostPasses:
                 self.rotation_holds[n] = ("S", rank, tuple(sorted(ds)))
 
 
+class ConversionSummary(NamedTuple):
+    """What a conversion planned, as plain data in copies (Converter.summary), so that tests
+    and tools need no private attribute of the converter."""
+    knot_beams: Dict[int, int]       # node -> free end of the force-free knot beam added at it
+    rotation_nodes: Dict[int, int]   # *RIGID BODY / coupling REF NODE -> ROT NODE for its rotations
+    # REF NODE -> a ROT NODE the converter made for it (also one that follows a shell node's own
+    # rotations, which rotation_nodes lacks)
+    made_rotation_nodes: Dict[int, int]
+    # node with a *TRANSFORM and rotation BCs or moments -> the form they are written in
+    # ("keep", "global", "refuse", "pair", "finite", "untr" or "sect")
+    rotation_forms: Dict[int, str]
+    twin_nodes: Dict[int, int]       # *TRANSFORM node -> its twin without one, for equations
+    midside_nodes: Dict[int, Tuple[int, int, int]]  # upgraded element -> (end, end, new midside)
+    mass_scale: Optional[float]      # what the deck's masses are divided by, or None
+    added_nodes: Tuple[int, ...]     # nodes of the model that the deck does not define
+    added_elements: Tuple[int, ...]  # ... and elements
+    reduced_physics: List[str]       # what ccx drops or replaces (Converter.reduced_physics)
+
+
 class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _Output,
                 _PostPasses):
 
@@ -52333,6 +52352,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         report.brief = bool(getattr(options, "brief", False))
         self._umat_explicit = False      # an Abaqus/Explicit deck: user materials are VUMATs
         self.geom = Geometry()
+        self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
         # (imperfection_pass), and what it found per (job, step): the modes, or why none
         self.imperfection_files: List[dict] = []
@@ -53435,6 +53455,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)
         self._check_element_nodes()             # before any planner reads an element's nodes
+        self._deck_ids = (frozenset(self.geom.nodes), frozenset(self.geom.elements))
         blocks = self._split_coupling_refs(blocks)
         self._plan_embedded(blocks)             # before anything reads node coordinates
         self._plan_offset_orientations(blocks)  # adds *DISTRIBUTION cards: before their readers
@@ -54932,6 +54953,18 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         constitutive behaviour, an element formulation, a constraint or interaction, a load,
         the geometry (see _reduces); empty when ccx solves the deck's own model."""
         return self.report.reduced
+
+    def summary(self) -> ConversionSummary:
+        """What the conversion planned (empty before convert()): a new copy at every call."""
+        nodes, elements = self._deck_ids
+        return ConversionSummary(
+            knot_beams=dict(self._knots), rotation_nodes=dict(self._rb_rot),
+            made_rotation_nodes=dict(self._rb_rot_synth),
+            rotation_forms=dict(self._rot_mode), twin_nodes=dict(self._twins),
+            midside_nodes=dict(self._midside), mass_scale=self._mass_scale,
+            added_nodes=tuple(sorted(set(self.geom.nodes) - nodes)) if nodes else (),
+            added_elements=tuple(sorted(set(self.geom.elements) - elements)) if nodes else (),
+            reduced_physics=list(self.reduced_physics))
 
 
 # ---------------------------------------------------------------------------
