@@ -13556,6 +13556,350 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
     return failures
 
 
+def tie_gap_blocks(gap, merged=False):
+    """Two blocks of 2 x 2 C3D8 (0.5 x 0.5 x 1), the upper one ``gap`` above the lower, tied
+    as Abaqus/CAE writes a *TIE (no POSITION TOLERANCE, ADJUST by default); ``merged``: the
+    upper block on the lower one's top nodes instead, its top where the tie's leaves it."""
+    nodes, elems = [], []
+    for k, z in enumerate((0.0, 1.0)):
+        for j in range(3):
+            for i in range(3):
+                nodes.append(f"{1 + i + 3 * j + 9 * k}, {0.5 * i}, {0.5 * j}, {z}")
+                if not (merged and k == 0):
+                    nodes.append(f"{101 + i + 3 * j + 9 * k}, {0.5 * i}, {0.5 * j}, {z + 1.0 + gap}")
+    for base, el in ((1, "LOW"), (101, "UP")):
+        conn = []
+        for j in range(2):
+            for i in range(2):
+                c = [base + i + 3 * j, base + i + 1 + 3 * j, base + i + 1 + 3 * (j + 1), base + i + 3 * (j + 1)]
+                c += [n + 9 for n in c]
+                if merged and base == 101:
+                    c = [n - 100 + 9 if m < 4 else n for m, n in enumerate(c)]
+                conn.append(f"{base + 2 * j + i}, " + ", ".join(map(str, c)))
+        elems.append(f"*ELEMENT, TYPE=C3D8, ELSET={el}\n" + "\n".join(conn))
+    tie = "" if merged else "*SURFACE, NAME=LTOP\nLOW, S2\n*SURFACE, NAME=UBOT\nUP, S1\n*TIE, NAME=GLUE\nUBOT, LTOP\n"
+    return ("*HEADING\ntwo blocks tied across a gap\n*NODE\n" + "\n".join(nodes) + "\n" + "\n".join(elems) +
+            "\n*NSET, NSET=BOT, GENERATE\n1, 9, 1\n*NSET, NSET=TOP, GENERATE\n110, 118, 1\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n" + tie + "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n")
+
+
+@check("tie_default_tolerance", "a *TIE without POSITION TOLERANCE across a gap: Abaqus' default")
+def check_tie_default_tolerance(ccx, env, tmp, shared):
+    # --- a *TIE without POSITION TOLERANCE across a small gap ------------------------------------
+    # Abaqus' default tolerance is 10 % of the typical master facet diagonal (surface-to-surface,
+    # Abaqus/Standard's default formulation; Mesh tie constraints), 0.0707 here; ccx's own is 2.5 %
+    # of a master triangle's centroid-to-edge distance, which ties no node across the gap of 0.02
+    # ('no tied MPC generated', displacements 1e12).  The tie moves the slave nodes onto the
+    # master (ADJUST): the answer is that of the upper block on the lower one's top nodes.
+    res = {}
+    for kind, merged in (("tied", False), ("merged", True)):
+        src = os.path.join(tmp, f"tie_gap_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(tie_gap_blocks(0.02, merged))
+        inp = os.path.join(tmp, f"tie_gap_{kind}.inp")
+        convert(src, inp)
+        d, status, out = run_ccx(ccx, env, inp)
+        res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
+                     out.count("no tied MPC"))
+        shutil.rmtree(d, ignore_errors=True)
+    (a, wa), (b, _) = res["tied"], res["merged"]
+    nodes = sorted(set(a) & set(b))
+    if len(nodes) != 9:
+        print(f"FAIL  tie_default_tolerance: did not solve ({len(a)} / {len(b)} nodes printed)")
+        return 1
+    scale = max(abs(x) for n in nodes for x in b[n])
+    err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
+    ok = err < 1e-9 and scale > 1e-3 and wa == 0
+    print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (blocks 0.02 apart, Abaqus' default "
+          f"tolerance): top nodes vs the merged mesh, max difference {err:.1e} of max |u| {scale:.4f}; "
+          f"'no tied MPC' warnings {wa}")
+    failures = 0 if ok else 1
+    # ties where ccx's search, given Abaqus' tolerance, would tie nodes to another face than their
+    # nearest (the far face of a plate 0.05 thick: half a block's nodes tied through; a clamp; a
+    # block butted to the plate's end; a sharp wedge of 70 degrees: 19 % off; a wedge of 120
+    # degrees with its tip face; a thin ring with blocks on both sides; a tongue between two
+    # plates; a block overhanging all faces of another 0.02 apart: ccx tied its overhang, which
+    # Abaqus leaves free, onto the edge, 17 % off): written as before, without the tolerance,
+    # warned and flagged
+    flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; "
+            "its own may leave slave nodes untied)")
+    for what, deck in (("master on both faces of a thin plate", thin_plate_tie(("S2", "S1"), 0.01)),
+                       ("one slave surface on both faces of a thin plate", thin_clamp_tie()),
+                       ("a block butted to a thin plate's end face", thin_side_tie("butt")),
+                       ("sharp wedge of 70 degrees", mapped_tie("wedge", adeg=70.0)),
+                       ("wedge of 120 degrees, tip face in the master", mapped_tie("wedge", adeg=120.0, tip=True)),
+                       ("thin quarter ring", mapped_tie("ring")), ("tongue between two plates", mapped_tie("slot")),
+                       ("a block overhanging a master of all faces of another, 0.02 apart", overhang_tie(0.02))):
+        tag = re.sub(r"\W+", "_", what)[:40]
+        src = os.path.join(tmp, f"tie_amb_{tag}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        inp = os.path.join(tmp, f"tie_amb_{tag}.inp")
+        _rep, conv = convert(src, inp)
+        with open(inp, encoding="utf-8") as fh:
+            ties = [ln for ln in fh.read().splitlines() if ln.startswith("*TIE")]
+        ok = ties and not any("POSITION TOLERANCE" in ln for ln in ties) and flag in conv.reduced_physics
+        print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance ({what}): written without Abaqus' tolerance, "
+              f"as before, and flagged ({len(ties)} *TIE card(s))")
+        failures += 0 if ok else 1
+    return failures
+
+
+def overhang_tie(gap, overhang=0.5, allfaces=True):
+    """A master block 2 x 2 x 1 (4 x 4 x 1 C3D8, below z = 0) and a slave block 0.5 thick on it,
+    ``gap`` above, reaching ``overhang`` past its x = 2 face (6 x 6 x 1 C3D8 from x = 0.5): its
+    bottom tied (no tolerance given) to the master's faces, all of them or the top only."""
+    nodes, nid = [], 0
+    def block(x0, x1, y0, y1, z0, z1, nx, ny, base_e):
+        nonlocal nid
+        ids = {}
+        for k in range(2):
+            for j in range(ny + 1):
+                for i in range(nx + 1):
+                    nid += 1
+                    ids[i, j, k] = nid
+                    nodes.append(f"{nid}, {x0 + (x1 - x0) * i / nx:.9g}, {y0 + (y1 - y0) * j / ny:.9g}, {(z0, z1)[k]:.9g}")
+        return [f"{base_e + i + nx * j}, " + ", ".join(str(ids[i + a, j + b, c]) for c in (0, 1)
+                                                     for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)))
+                for j in range(ny) for i in range(nx)]
+    low = block(0.0, 2.0, 0.0, 2.0, -1.0, 0.0, 4, 4, 1)
+    up = block(0.5, 2.0 + overhang, 0.5, 1.5, gap, gap + 0.5, 6, 6, 101)
+    faces = "".join(f"{1 + i + 4 * j}, S{k}\n" for j in range(4) for i in range(4) for k in range(1, 7)
+                    if k in (1, 2) or (k, i, j) in {(3, i, 0), (4, 3, j), (5, i, 3), (6, 0, j)}) \
+        if allfaces else "LOW, S2\n"
+    return ("*HEADING\noverhanging block\n*NODE, NSET=NALL\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=LOW\n" + "\n".join(low) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" +
+            "\n".join(up) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" + faces +
+            "*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*NSET, NSET=BOT\n1, 2, 3, 4, 5\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def thin_side_tie(kind):
+    """The plate of thin_plate_tie (2 x 2 C3D8 over x, y 0..2, 0.05 thick) with, tied to a master of
+    its top, bottom and end (x = 2) faces: ``kind`` "butt", a block of 2 C3D8 butted to the end
+    face; "shell", S4 sheets of thickness 0.1 on its top and bottom, their faces on the plate
+    (one slave surface of both)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    if kind == "butt":
+        nodes += [f"{101 + i + 2 * j + 6 * k}, {2.0 + 0.5 * i}, {float(j)}, {0.05 * k}"
+                  for k in range(2) for j in range(3) for i in range(2)]
+        other = ("*ELEMENT, TYPE=C3D8, ELSET=SD\n" + "\n".join(
+            f"{11 + j}, " + ", ".join(str(n + 6 * k) for k in range(2) for n in
+                                     (101 + 2 * j, 102 + 2 * j, 104 + 2 * j, 103 + 2 * j)) for j in range(2)) +
+                 "\n*SOLID SECTION, ELSET=SD, MATERIAL=M\n*SURFACE, NAME=SLV\nSD, S6\n"
+                 "*NSET, NSET=SDN, GENERATE\n101, 112, 1\n")
+        load = ("*NSET, NSET=LN\n102, 104, 106, 108, 110, 112\n*CLOAD\nLN, 1, 1.\n"
+                "*NODE PRINT, NSET=SDN\nU\n")
+    else:
+        for base, z in ((101, 0.1), (201, -0.05)):
+            nodes += [f"{base + i + 4 * j}, {2.0 * i / 3}, {2.0 * j / 3}, {z}" for j in range(4) for i in range(4)]
+        other = "".join(f"*ELEMENT, TYPE=S4, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, {base + i + 4 * j}, {base + 1 + i + 4 * j}, {base + 5 + i + 4 * j}, "
+            f"{base + 4 + i + 4 * j}" for j in range(3) for i in range(3)) + "\n"
+            for base, eb, name in ((101, 11, "UPSH"), (201, 21, "LOSH")))
+        other += ("*SHELL SECTION, ELSET=UPSH, MATERIAL=M\n0.1\n*SHELL SECTION, ELSET=LOSH, MATERIAL=M\n0.1\n"
+                  "*SURFACE, NAME=SLV\nUPSH, SNEG\nLOSH, SPOS\n")
+        load = "*CLOAD\n116, 3, 0.01\n"
+    return ("*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" +
+            other + "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
+            "*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\nPLATE, S4\n*TIE, NAME=T\nSLV, MAS\n*BOUNDARY\n"
+            "1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n13, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n" + load + "*END STEP\n")
+
+
+def mapped_tie(kind, adeg=70.0, tip=False, twin=False):
+    """Blocks of C3D8 mapped from unit cubes, one slave surface tied (no tolerance) to a master of
+    both faces of a body between them, or (``twin``) each side tied on its own to its face:
+    ``kind`` "wedge", a wedge of ``adeg`` degrees (tip radius 0.002, ``tip``: its tip face in the
+    master) between two blocks on its faces; "ring", a quarter ring 0.04 thick with blocks
+    inside and outside (unlike meshes); "slot", a tongue 0.02 thick in a 0.06 gap between two
+    plates (master: both faces of both)."""
+    nodes, elems, sets = [], [], {}
+
+    def block(name, n, f):
+        ids, base = {}, len(nodes)
+        for k in range(n[2] + 1):
+            for j in range(n[1] + 1):
+                for i in range(n[0] + 1):
+                    ids[i, j, k] = base + len(ids) + 1
+                    nodes.append((ids[i, j, k], f(i / n[0], j / n[1], k / n[2]), (name, i, j, k)))
+        for k in range(n[2]):
+            for j in range(n[1]):
+                for i in range(n[0]):
+                    c = [ids[i + a, j + b, k + d] for d in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                    elems.append((len(elems) + 1, name, c, (i, j, k)))
+
+    def faces(name, lab, first=False):
+        return [f"{e}, {lab}" for e, nm, _c, ijk in elems if nm == name and (not first or ijk[0] == 0)]
+
+    def nset(name, pick):
+        sets[name] = [nid for nid, _p, (nm, i, j, k) in nodes if pick(nm, i, j, k)]
+    if kind == "wedge":
+        a = math.radians(adeg) / 2
+        c, s = math.cos(a), math.sin(a)
+        na, nb = (-s, 0.0, c), (-s, 0.0, -c)
+        block("PLATE", (3, 1, 1), lambda u, v, w: ((0.002 + 2 * u ** 3) * math.cos((2 * w - 1) * a), v,
+                                                   (0.002 + 2 * u ** 3) * math.sin((2 * w - 1) * a)))
+        for name, nrm, sg in (("UP", na, 1.0), ("LO", nb, -1.0)):
+            block(name, (8, 3, 1), lambda u, v, w, nrm=nrm, sg=sg: (
+                (0.002 + 2 * u ** 3) * c + nrm[0] * 0.5 * w, v if sg > 0 else 1.0 - v,
+                sg * (0.002 + 2 * u ** 3) * s + nrm[2] * 0.5 * w))
+        sides = (("UP", "S1", ["PLATE, S2"]), ("LO", "S1", ["PLATE, S1"]))
+        tipf = faces("PLATE", "S6", first=True) if tip else []
+        nset("FIXN", lambda nm, i, j, k: nm == "LO" and k == 1)
+        nset("LDN", lambda nm, i, j, k: nm == "UP" and k == 1)
+        loads = "LDN, 1, 0.01\nLDN, 3, -0.01\n"
+    elif kind == "ring":
+        def polar(r0, r1):
+            return lambda u, v, w: ((r0 + (r1 - r0) * w) * math.cos(u * math.pi / 2), v,
+                                    (r0 + (r1 - r0) * w) * math.sin(u * math.pi / 2))
+        block("PLATE", (6, 2, 1), polar(1.02, 0.98))
+        block("UP", (5, 2, 1), polar(1.32, 1.02))
+        block("LO", (7, 2, 1), polar(0.98, 0.68))
+        sides = (("UP", "S2", ["PLATE, S1"]), ("LO", "S1", ["PLATE, S2"]))
+        tipf = []
+        nset("FIXN", lambda nm, i, j, k: nm == "LO" and k == 1)
+        nset("LDN", lambda nm, i, j, k: nm == "UP" and k == 0)
+        loads = "LDN, 1, 0.01\nLDN, 2, 0.01\n"
+    else:
+        block("PLATE", (2, 2, 1), lambda u, v, w: (2 * u, 2 * v, 0.05 * w))
+        block("P2", (2, 2, 1), lambda u, v, w: (2 * u, 2 * v, 0.11 + 0.05 * w))
+        block("TG", (3, 3, 1), lambda u, v, w: (0.5 + 2 * u, 2 * v, 0.07 + 0.02 * w))
+        sides = (("TG", "S2", ["P2, S1"]), ("TG", "S1", ["PLATE, S2"]))
+        tipf = []
+        nset("FIXN", lambda nm, i, j, k: nm != "TG" and i == 0)
+        nset("LDN", lambda nm, i, j, k: nm == "TG" and i == 3)
+        loads = "LDN, 3, 0.01\n"
+    masters = ["PLATE, S1", "PLATE, S2"] + (["P2, S1", "P2, S2"] if kind == "slot" else [])
+    if twin:
+        surf = "".join(f"*SURFACE, NAME=S{q}\n{nm}, {lab}\n*SURFACE, NAME=M{q}\n" + "\n".join(m + tipf) + "\n"
+                       for q, (nm, lab, m) in enumerate(sides, 1))
+        ties = "*TIE, NAME=T1\nS1, M1\n*TIE, NAME=T2\nS2, M2\n"
+    else:
+        surf = ("*SURFACE, NAME=MAS\n" + "\n".join(masters + tipf) + "\n*SURFACE, NAME=BOTHS\n" +
+                "\n".join(f"{nm}, {lab}" for nm, lab, _m in sides) + "\n")
+        ties = "*TIE, NAME=T1\nBOTHS, MAS\n"
+    names = list(dict.fromkeys(nm for _e, nm, _c, _i in elems))
+    out = ["*HEADING", f"mapped tie: {kind}", "*NODE"]
+    out += [f"{nid}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}" for nid, p, _k in nodes]
+    for nm in names:
+        out.append(f"*ELEMENT, TYPE=C3D8, ELSET={nm}")
+        out += [f"{e}, " + ", ".join(map(str, c)) for e, n2, c, _i in elems if n2 == nm]
+    for nm, ids in sets.items():
+        out.append(f"*NSET, NSET={nm}")
+        out += [", ".join(map(str, ids[q:q + 12])) for q in range(0, len(ids), 12)]
+    out.append(f"*NSET, NSET=ALLN, GENERATE\n1, {len(nodes)}, 1")
+    out += ["*MATERIAL, NAME=SOFT", "*ELASTIC", "1., 0.3", "*MATERIAL, NAME=HARD", "*ELASTIC", "1000., 0.3"]
+    out += [f"*SOLID SECTION, ELSET={nm}, MATERIAL={'SOFT' if nm in ('PLATE', 'P2') else 'HARD'}" for nm in names]
+    return ("\n".join(out) + "\n" + surf + ties + "*BOUNDARY\nFIXN, 1, 3\n*STEP\n*STATIC\n*CLOAD\n" + loads +
+            "*NODE PRINT, NSET=ALLN\nU\n*END STEP\n")
+
+
+def thin_plate_tie(master_faces, gap=0.0):
+    """A plate of 2 x 2 C3D8 0.05 thick, fixed at its bottom nodes, and a block of 3 x 3 C3D8 on it
+    ``gap`` above, its bottom tied (no tolerance given) to master surface MAS of the plate's
+    ``master_faces`` (S2 its top, S1 its bottom)."""
+    z = 0.05 + gap
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    nodes += [f"{101 + i + 4 * j + 16 * k}, {2.0 * i / 3}, {2.0 * j / 3}, {z + k}"
+              for k in range(2) for j in range(4) for i in range(4)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    up = [f"{11 + i + 3 * j}, " + ", ".join(str(n + 16 * k) for k in range(2) for n in
+                                            (101 + i + 4 * j, 102 + i + 4 * j, 106 + i + 4 * j, 105 + i + 4 * j))
+          for j in range(3) for i in range(3)]
+    return ("*HEADING\na block tied to a thin plate\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(up) + "\n*NSET, NSET=PB, GENERATE\n1, 9, 1\n"
+            "*NSET, NSET=TOP, GENERATE\n117, 132, 1\n*NSET, NSET=SL, GENERATE\n101, 116, 1\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" +
+            "".join(f"PLATE, {x}\n" for x in master_faces) + "*SURFACE, NAME=SLV\nUP, S1\n*TIE, NAME=T\n"
+            "SLV, MAS\n*BOUNDARY\nPB, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\n*NODE PRINT, NSET=SL\nU\n"
+            "*END STEP\n")
+
+
+def thin_clamp_tie(two=False):
+    """The plate of thin_plate_tie with a block of 3 x 3 C3D8 on its top and another under its
+    bottom, both faces of the plate the master: one slave surface of both blocks' faces on the
+    plate (a clamp; ``two``: one tie per block instead)."""
+    nodes = [f"{1 + i + 3 * j + 9 * k}, {i}., {j}., {0.05 * k}" for k in range(2) for j in range(3) for i in range(3)]
+    for base, z0 in ((101, 0.05), (201, -1.0)):
+        nodes += [f"{base + i + 4 * j + 16 * k}, {2.0 * i / 3}, {2.0 * j / 3}, {z0 + k}"
+                  for k in range(2) for j in range(4) for i in range(4)]
+    plate = [f"{1 + i + 2 * j}, " + ", ".join(str(n + 9 * k) for k in range(2) for n in
+                                              (1 + i + 3 * j, 2 + i + 3 * j, 5 + i + 3 * j, 4 + i + 3 * j))
+             for j in range(2) for i in range(2)]
+    blocks = []
+    for base, eb, name in ((101, 11, "UP"), (201, 21, "LO")):
+        blocks.append(f"*ELEMENT, TYPE=C3D8, ELSET={name}\n" + "\n".join(
+            f"{eb + i + 3 * j}, " + ", ".join(str(n + 16 * k) for k in range(2) for n in
+                                              (base + i + 4 * j, base + 1 + i + 4 * j, base + 5 + i + 4 * j,
+                                               base + 4 + i + 4 * j)) for j in range(3) for i in range(3)))
+    tie = ("*SURFACE, NAME=UPS\nUP, S1\n*SURFACE, NAME=LOS\nLO, S2\n*TIE, NAME=T1\nUPS, MAS\n*TIE, NAME=T2\n"
+           "LOS, MAS\n" if two else "*SURFACE, NAME=BOTHS\nUP, S1\nLO, S2\n*TIE, NAME=T1\nBOTHS, MAS\n")
+    return ("*HEADING\na plate clamped between two blocks\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=PLATE\n" + "\n".join(plate) + "\n" + "\n".join(blocks) +
+            "\n*NSET, NSET=BOTN, GENERATE\n201, 216, 1\n*NSET, NSET=TOPN, GENERATE\n117, 132, 1\n"
+            "*NSET, NSET=SL, GENERATE\n101, 116, 1\n"
+            "*NSET, NSET=SL2, GENERATE\n217, 232, 1\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*SOLID SECTION, ELSET=PLATE, MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=LO, MATERIAL=M\n*SURFACE, NAME=MAS\nPLATE, S1\nPLATE, S2\n" + tie +
+            "*BOUNDARY\nBOTN, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOPN, 3, 0.01\n*NODE PRINT, NSET=SL\nU\n"
+            "*NODE PRINT, NSET=SL2\nU\n*END STEP\n")
+
+EXPLICIT_RIGID_FIRST = (
+    "*HEADING\nan Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (master) first\n"
+    "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+    "7, 1., 1., 1.\n8, 0., 1., 1.\n11, -1., -1., 1.1\n12, 2., -1., 1.1\n13, 2., 2., 1.1\n14, -1., 2., 1.1\n"
+    "100, 0.5, 0.5, 1.1\n*ELEMENT, TYPE=C3D8R, ELSET=BLOCK\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+    "*ELEMENT, TYPE=R3D4, ELSET=PLATE\n2, 11, 14, 13, 12\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=RP\n100\n"
+    "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M\n*RIGID BODY, REF NODE=RP, ELSET=PLATE\n*MATERIAL, NAME=M\n"
+    "*ELASTIC\n210000., 0.3\n*DENSITY\n7.8e-9\n*SURFACE, NAME=Surf-master\nPLATE, SPOS\n"
+    "*SURFACE, NAME=Surf-slave\nBLOCK, S2\n*SURFACE INTERACTION, NAME=I\n*BOUNDARY\nBOT, 1, 3\nRP, 1, 2\n"
+    "RP, 4, 6\n*AMPLITUDE, NAME=RAMP\n0., 0., 1.e-4, 1.\n*STEP\n*DYNAMIC, EXPLICIT\n, 1.e-4\n"
+    "*BOUNDARY, AMPLITUDE=RAMP\nRP, 3, 3, -0.2\n*CONTACT PAIR, INTERACTION=I, MECHANICAL CONSTRAINT="
+    "KINEMATIC, CPSET=Int-1\nSurf-master, Surf-slave\n*END STEP\n")
+
+
+@check("explicit_pair_rigid_first", "an Abaqus/Explicit contact pair naming its rigid master first")
+def check_explicit_pair_rigid_first(ccx, env, tmp, shared):
+    # --- an Abaqus/Explicit contact pair with the rigid surface first ---------------------------
+    # Abaqus/Explicit's data line is 'first surface, second surface', a rigid surface always the
+    # master (Contact formulations for contact pairs in Abaqus/Explicit); Abaqus/CAE writes the
+    # master first.  ccx reads slave, master: as given, the rigid plate (pushed 0.2 onto a block
+    # 0.1 below it) was ccx's slave and passed through the block (u3 = 0).  Against the twin that
+    # names the block first: the same answer, the block pressed by about 0.1.
+    res = {}
+    twin = EXPLICIT_RIGID_FIRST.replace("Surf-master, Surf-slave", "Surf-slave, Surf-master")
+    assert twin != EXPLICIT_RIGID_FIRST
+    for kind, deck in (("first", EXPLICIT_RIGID_FIRST), ("second", twin)):
+        src = os.path.join(tmp, f"pair_rigid_{kind}_src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        inp = os.path.join(tmp, f"pair_rigid_{kind}.inp")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        last = frd_last(os.path.join(d, "job.frd"), "DISP") if status == "solved" else {}
+        res[kind] = [last[n][2] for n in (5, 6, 7, 8) if n in last]
+        shutil.rmtree(d, ignore_errors=True)
+    a, b = res["first"], res["second"]
+    if len(a) != 4 or len(b) != 4:
+        print(f"FAIL  explicit_pair_rigid_first: did not solve ({len(a)} / {len(b)} nodes)")
+        return 1
+    err = ccx_ratio(max(abs(x - y) for x, y in zip(a, b)), max(abs(y) for y in b))
+    ok = err < 1e-9 and all(-0.11 < y < -0.08 for y in b)
+    print(f"{'PASS' if ok else 'FAIL'}  explicit_pair_rigid_first (rigid plate named first): block "
+          f"top u3 {a[0]:.5f} against {b[0]:.5f} with the plate named second, max difference {err:.1e}")
+    return 0 if ok else 1
+
+
 @check("assembly_rotated_instances",
        "assembly flattening: a turned instance against the same model written flat")
 def check_assembly_rotated_instances(ccx, env, tmp, shared):
