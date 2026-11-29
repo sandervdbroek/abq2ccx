@@ -48114,16 +48114,57 @@ class _Output:
                 out[m] = out.get(m, 0.0) + w * v
         return {n: w for n, w in out.items() if abs(w) > 1e-12}
 
+    def _warn_partial_reactions(self, blocks: List[Block], held: set) -> None:
+        """Warn, where the deck asks for RF, of held nodes part of whose reaction goes through
+        equations no converter node can print (PR #65 review; probed on 2.23 and 2.24): a node
+        that a shell, membrane or beam (not a truss) shares with a solid element, which ccx
+        joins to it by its own knot equations (an S4 skin held where it meets a C3D8 printed RF
+        0 at every node for an applied (4, 0, -2); a B31 end on a held solid node, a total of
+        (-4.15, 0.06, 3.5) for (5, 0, -2)), and the reference node of a coupling (written as a
+        *RIGID BODY or *EQUATIONs) that belongs to an element: RF there is that node's elements'
+        forces alone (a beam's (0, 0, -1) for (-4, -2, -1)), unless _plan_free_ref_nodes gave it
+        a free node.  The solution is not affected: a warning, no reduced-physics flag."""
+        _ties, carried = self._rf_tie_map()
+        expanded, solid = set(), set()
+        for t, conn in self.geom.elements.values():
+            c = ccx_type(t)
+            if c.startswith("C3D"):
+                solid.update(conn)
+            elif c in SHELL_TYPES or c.startswith("M3D") or \
+                    (c in BEAM_TYPES and not c.startswith(("T2D", "T3D"))):
+                expanded.update(conn)
+        why: "OrderedDict[int, str]" = OrderedDict()
+        for n in sorted(held & expanded & solid):
+            why[n] = "shell, membrane or beam nodes on a solid"
+        for b in blocks:
+            if b.keyword in ("COUPLING", "KINEMATIC COUPLING", "DISTRIBUTING COUPLING"):
+                ref = self._ref_node(b)
+                if ref in held and ref in carried and ref not in self._free_refs:
+                    why.setdefault(ref, "coupling reference nodes that belong to an element")
+        if why:
+            nodes = list(why)
+            self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
+                             f"{' ...' if len(nodes) > 8 else ''} ({', '.join(dedup(why.values()))}) "
+                             f"is short: part of their reaction goes through equations (ccx's "
+                             f"knots between shells or beams and solids, a coupling's rigid body or "
+                             f"*EQUATIONs) that ccx's RF leaves out, and no node the converter "
+                             f"writes holds the rest, so the RF printed there and the totals of "
+                             f"sets holding them miss it. The solution is not affected.", once=True)
+
     def _note_tied_reactions(self, blocks: List[Block]) -> None:
         """Note where the deck asks for RF and a node a *BOUNDARY holds takes forces through the
         converter's *EQUATIONs (_rf_tie_map, _rf_lost): ccx's RF there, in the .frd and per
         node, is its own elements' share; a *NODE PRINT of RF over a node set prints the tied
-        nodes too (_rf_print_set)."""
-        if not (self._rf_asked and (self._rf_ties or self._embed_rows or self._rf_lost)):
+        nodes too (_rf_print_set).  Held nodes whose reaction ccx's own equations carry are
+        warned (_warn_partial_reactions)."""
+        if not self._rf_asked:
             return
         held = {n for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
                 for r in merged_data_records(b) if r and r[0].strip()
                 for n in self._resolve_nodes(r[0].strip())}
+        self._warn_partial_reactions(blocks, held)
+        if not (self._rf_ties or self._embed_rows or self._rf_lost):
+            return
         ties, carried = self._rf_tie_map()
         hit: "OrderedDict[str, set]" = OrderedDict()
         for c in sorted(ties):

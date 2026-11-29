@@ -33351,6 +33351,120 @@ def test_notes_every_cae_deck_got_are_gone_where_nothing_is_lost():
     assert "Output variable STATUSXFEM dropped" in rep.text(), rep.text()
 
 
+T193_SKIN = """*HEADING
+skin plain
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*NSET, NSET=FAR
+2,3,6,7
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*ELEMENT, TYPE=S4, ELSET=SKIN
+2, 5,6,7,8
+*SHELL SECTION, ELSET=SKIN, MATERIAL=S
+0.2
+*NSET, NSET=SUP
+5,6,7,8
+*NSET, NSET=BOTF
+1,2,3,4
+*STEP
+*STATIC
+*BOUNDARY
+SUP, 1, 6
+*CLOAD
+BOTF, 1, 1.
+BOTF, 3, -.5
+*NODE PRINT, NSET=SUP, TOTALS=YES
+RF
+*END STEP
+"""
+
+T193_COUP_BEAM = """*HEADING
+kin ref on beam
+*NODE
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+*ELEMENT, TYPE=C3D8, ELSET=B
+1, 1,2,3,4,5,6,7,8
+*NSET, NSET=FAR
+2,3,6,7
+*MATERIAL, NAME=S
+*ELASTIC
+1000., 0.3
+*SOLID SECTION, ELSET=B, MATERIAL=S
+*NODE
+100, -1., .5, .5
+101, -2., .5, .5
+*ELEMENT, TYPE=B31, ELSET=BM
+5, 100, 101
+*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT
+0.2, 0.2
+0., 0., -1.
+*NSET, NSET=RP
+100
+*SURFACE, NAME=SF
+1, S6
+*COUPLING, REF NODE=100, SURFACE=SF, CONSTRAINT NAME=C1
+*KINEMATIC
+*STEP
+*STATIC
+*BOUNDARY
+RP, 1, 6
+*CLOAD
+FAR, 1, 1.
+FAR, 2, .5
+101, 3, 1.
+*NODE PRINT, NSET=RP, TOTALS=YES
+RF
+*END STEP
+"""
+
+
+def test_rf_warned_at_held_shell_nodes_on_a_solid():
+    """PR #65 review: an S4 skin sharing nodes 5-8 with a C3D8, held there, printed RF 0 at every
+    node for an applied (4, 0, -2) on ccx 2.23 and 2.24 (a B31 end on a held solid node: a total
+    of (-4.15, 0.06, 3.5) for (5, 0, -2)): ccx joins them by its own knot equations, which its RF
+    leaves out, and no converter node holds the rest: warned where the deck asks for RF, no
+    flag.  A solid held alone is not warned."""
+    body, conv, rep = convert_str(T193_SKIN)
+    assert "RF at held node(s) 5, 6, 7, 8 (shell, membrane or beam nodes on a solid) is short" in rep.text()
+    assert not conv.reduced_physics, conv.reduced_physics
+    plain = T193_SKIN.replace("*ELEMENT, TYPE=S4, ELSET=SKIN\n2, 5,6,7,8\n*SHELL SECTION, ELSET=SKIN, "
+                              "MATERIAL=S\n0.2\n", "")
+    assert "RF at held node" not in convert_str(plain)[2].text()
+
+
+def test_rf_warned_at_a_held_coupling_reference_node_on_a_beam():
+    """PR #65 review: a kinematic (or distributing) coupling whose reference node is a beam node,
+    written as a *RIGID BODY (or *EQUATIONs) on that node: its RF printed the beam's (0, 0, -1)
+    for an applied (-4, -2, -1) on ccx 2.23 and 2.24, the coupling's share left out: warned,
+    no flag.  A free reference node prints the whole reaction: not warned."""
+    for kind in ("KINEMATIC", "DISTRIBUTING"):
+        body, conv, rep = convert_str(T193_COUP_BEAM.replace("*KINEMATIC\n", f"*{kind}\n"))
+        assert "RF at held node(s) 100 (coupling reference nodes that belong to an element)" in rep.text(), kind
+        assert not conv.reduced_physics, conv.reduced_physics
+    free = T193_COUP_BEAM.replace("*ELEMENT, TYPE=B31, ELSET=BM\n5, 100, 101\n", "").replace(
+        "*BEAM SECTION, ELSET=BM, MATERIAL=S, SECTION=RECT\n0.2, 0.2\n0., 0., -1.\n", "").replace("101, 3, 1.\n", "")
+    assert "RF at held node" not in convert_str(free)[2].text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
