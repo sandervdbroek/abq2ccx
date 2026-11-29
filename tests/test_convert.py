@@ -25237,7 +25237,7 @@ def test_coupling_members_grouped_by_the_translations_they_couple():
     # a connector's directions kept fixed under NLGEOM: the warning names the steps that leave
     # node a's rotations free (here the first; the second step holds them)
     _, _, rep = convert_str(C1_LATER)
-    assert "which the deck does not give for all three in step(s) 1;" in rep.text()
+    assert "which the deck does not give for all three in step(s) 1 (counted:" in rep.text()
 
 
 C1_LATER = """*HEADING
@@ -35782,6 +35782,24 @@ def test_connector_directions_warning_counts_a_grounded_connector():
     text = " ".join(rep.text().split())
     assert "does not give for all three in step(s) 1 (counted: *BOUNDARY cards, and a connector to " \
         "ground that leaves the node no rotation;" in text, text
+
+
+def test_johnson_cook_damage_beside_a_surface_interaction():
+    # PR 61's review: ccx 2.23 counts a *SURFACE INTERACTION as a material, after the deck's
+    # (written before or after the plastic one), and gives it the *DAMAGE INITIATION card: it
+    # stopped ('a damage initiation model was defined for material SI for which no equivalent
+    # strain is calculated'; probed). For 2.23 the card is left out, for 2.24 kept and marked
+    # (2.24 DUCT 0.342)
+    si = "*Surface Interaction, name=SI\n*Friction\n0.1\n"
+    for deck in (HEX + JC_MATERIAL + si + JC_STEP, HEX + si + JC_MATERIAL + JC_STEP):
+        body, _, rep = convert_str(deck, ccx_version="2.23")
+        assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" not in body.splitlines(), body
+        assert "it counts *SURFACE INTERACTION SI as one, after the deck's materials" in " ".join(rep.text().split())
+        body, _, _ = convert_str(deck, ccx_version="2.24")
+        assert "needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material only\n" \
+            "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body, body
+    body, _, _ = convert_str(HEX + JC_MATERIAL + JC_STEP, ccx_version="2.23")
+    assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body.splitlines()
 
 
 if __name__ == "__main__":

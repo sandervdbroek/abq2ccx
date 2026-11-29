@@ -23250,6 +23250,11 @@ class _Materials:
             b.keyword == "SURFACE INTERACTION" for b in blocks) else None
         last = self._mc_last or (materials[-1] if materials else None)
         after = self._materials_after_deck(blocks) if cards else None
+        # ccx 2.23 counts a *SURFACE INTERACTION as a material, after the deck's materials
+        # wherever it is written (probed: before or after the plastic material, 2.23 gave it the
+        # card and stopped, 'a damage initiation model was defined for material SI for which
+        # no equivalent strain is calculated'; 2.24 ran, DUCT 0.342)
+        si = next(((b.param("NAME") or "").strip() for b in blocks if b.keyword == "SURFACE INTERACTION"), None)
         new = self.ccx_at_least("2.24")            # (2.24: each card in its own material)
         kept: set = set()                          # materials with a card kept (2.23: one in all)
         for b, m, evolution in reversed(cards):    # ccx reads the last card it is given
@@ -23263,8 +23268,14 @@ class _Materials:
                 why = ("ccx 2.24 keeps one *DAMAGE INITIATION card per material (a later one "
                        "overwrites it), and a later Johnson-Cook card of this material is kept")
             elif new:
-                if m.upper() != last or after or kept:      # (2.23 would not read it there)
+                if m.upper() != last or after or kept or si is not None:   # (2.23 would not read it there)
                     self._damage_224_only.add(id(b))
+            elif si is not None:
+                why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the last material it "
+                       f"counts, and it counts *SURFACE INTERACTION {si} as one, after the deck's "
+                       f"materials (probed: it stops, 'a damage initiation model was defined for "
+                       f"material {si.upper()} for which no equivalent strain is calculated'), so "
+                       f"it cannot evaluate this one")
             elif m.upper() != last and last == self._mc_last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card, and every *MOHR COULOMB "
                        f"card, to the last *MATERIAL it reads (probed), and material {last}, whose "
