@@ -39391,11 +39391,14 @@ class _Constraints:
         that face's nodes in each tied DOF — Abaqus' node-to-surface tie, and ccx's own tie MPCs
         where its search picks the right face (probed on 2.23 and 2.24: a merged mesh's answer
         to the printed digits in static, frequency, buckling, implicit and explicit dynamic,
-        modal dynamic, heat transfer and coupled steps).  Lines on solid elements only: a master
-        of solid element faces, a slave of solid faces or a node surface of nodes of solid
+        modal dynamic, heat transfer and coupled steps).  Lines on solid elements: a master of
+        solid element faces, or of conventional shells' sides (SPOS / SNEG: through a rigid
+        offset, at knot beams), a slave of solid faces or a node surface of nodes of solid
         elements; not CYCLIC SYMMETRY, MULTISTAGE or TIED NSET lines, nor a tie to a rigid
         surface (_plan_rigid_ties).  The DOFs: translations where a step is mechanical, the
-        temperature (11) where one solves for temperatures (ccx's tie ties it there too)."""
+        temperature (11) where one solves for temperatures (ccx's tie ties it there too).  The
+        lines left keep ccx's *TIE (_tie_slave_form) and pool only with each other
+        (_plan_tie_masters)."""
         self._tie_eq = {}
         dofs = ((1, 2, 3) if self._mechanical else ()) + ((11,) if self._mpc_thermal else ())
         if not dofs:
@@ -39443,7 +39446,13 @@ class _Constraints:
         (_membrane_tie_tolerance); each node within it of its nearest master point tied there,
         the rest free; ADJUST=YES (a *TIE's default; a tied pair's adjustment) moves the node
         onto that point, strain free.  The master's faces between two solid elements are left
-        out (no node outside the body is nearer to one).  -> {rows, tied, free, tol, moved}."""
+        out (no node outside the body is nearer to one).  A master on shells (not in an explicit
+        or U1 deck, nor one solving for temperatures; no section OFFSET): each side's face half
+        the thickness off the nodes, u = sum N (u_i + theta_i x d) with d = +-t/2 n at knot
+        beams on its nodes (probed: a soft shell between two blocks, its shear slide 0.6 % off
+        the closed form; ccx's tie of both sides to one face: 0); a slave node within the shell
+        (nearer its reference surface than a quarter thickness) has no side: None.  -> {rows,
+        tied, free, tol, moved, shared, knots}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
             return None
