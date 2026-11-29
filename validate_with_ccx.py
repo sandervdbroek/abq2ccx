@@ -21701,8 +21701,10 @@ def check_t129(ccx, env, tmp, shared):
         ok = all(runs) and len(runs[0][0]) == len(runs[1][0])
         if ok:
             err, moved = max(t124_apart(a, b) for a, b in zip(runs[0][0], runs[1][0]))
-            ok = err <= (2e-6 if kind == "offset" else 1e-9) * moved and moved > 1e-3 and \
-                "whose nodes lie on the solid master faces" in " ".join(runs[0][3].split())
+            note = " ".join(runs[0][3].split())     # (an OFFSET skin: the knotted node form; the
+            ok = err <= (2e-6 if kind == "offset" else 1e-9) * moved and moved > 1e-3 and (   # rest:
+                "whose nodes lie on the solid master faces" in note if kind == "offset" else    # equations)
+                "-> *EQUATIONs" in note and "in the shell nodes' translations" in note)
             print(f"{'PASS' if ok else 'FAIL'}  t129_{kind}_{typ} ({what}): the free nodes as the "
                   f"{'knotted nodes tied' if kind == 'offset' else 'merged mesh'} ({err:.1e} apart; |u| "
                   f"{moved:.6g}; before: {before})")
