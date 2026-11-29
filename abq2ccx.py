@@ -975,18 +975,26 @@ class Report:
 
     @property
     def n_warnings(self) -> int:
+        """The WARNING entries, an equal one each time it is reported (counts(): as listed)."""
         return sum(1 for level, _ in self.entries if level == "WARNING")
 
     @property
     def n_notes(self) -> int:
         return sum(1 for level, _ in self.entries if level == "NOTE")
 
-    def summary(self) -> str:
-        """The counts the report's head gives: its warnings and notes as listed (groups()),
-        the reduced-physics summary one of the warnings."""
+    def counts(self) -> Dict[str, int]:
+        """The public counts (the report's head, --json, --summary): the warnings and notes as
+        listed (groups()), the reduced-physics summary one of the warnings, and the commented
+        cards."""
         shown = [level for level, _, _ in self.groups()]
-        return (f"{shown.count('WARNING')} warning(s), {shown.count('NOTE')} note(s), "
-                f"{self.n_commented} commented card(s)")
+        return {"warnings": shown.count("WARNING"), "notes": shown.count("NOTE"),
+                "commented_cards": self.n_commented}
+
+    def summary(self) -> str:
+        """counts() as the report's head gives them."""
+        n = self.counts()
+        return (f"{n['warnings']} warning(s), {n['notes']} note(s), "
+                f"{n['commented_cards']} commented card(s)")
 
     def _is_summary(self, level: str, msg: str) -> bool:
         return level == "WARNING" and bool(self.reduced) and msg.startswith("Reduced physics")
@@ -10237,7 +10245,7 @@ class _Mesh:
     def _emit_set(self, out: List[str], kw: str, name: str, ids: Sequence[int],
                   record: Optional[EmittedSets] = None) -> None:
         pool = self.geom.nodes if kw == "NSET" else self.geom.elements
-        raw = dedup(ids)
+        raw = whole = dedup(ids)
         if kw == "ELSET" and self._conn:                        # constraints, not elements
             raw = list(itertools.filterfalse(self._conn.__contains__, raw))
         ids = list(filter(pool.__contains__, raw))
@@ -10256,6 +10264,15 @@ class _Mesh:
                              f"(Abaqus tolerates gappy GENERATE ranges; ccx may not). If the count "
                              f"is unexpected, check for a renumbering error upstream.", once=True)
         if not ids:
+            if record is not None:
+                what = "node" if kw == "NSET" else "element"
+                self._empty_sets[(kw, name.upper())] = (
+                    "its elements are all connector elements, which the converter writes as "
+                    "constraints" if whole and not raw else
+                    f"none of its labels names {'an' if what == 'element' else 'a'} {what} of "
+                    f"the converted model" + (
+                        f" (a set of an instance holds that instance's {what}s only)"
+                        if self.report.instances else ""))
             return
         lines = compress_ids(ids)
         if lines and lines[0] == "GENERATE":
@@ -10426,7 +10443,16 @@ class _Mesh:
         kind = "cohesive" if b.keyword == "COHESIVE SECTION" else "gasket"
         elset, mat = b.param("ELSET"), b.param("MATERIAL")
         if not elset or not mat:
-            return self._commented(b, f"*{b.keyword} has no ELSET/MATERIAL to map to *SOLID SECTION.")
+            lacks = " and no ".join(p for p, v in (("ELSET", elset), ("MATERIAL", mat)) if not v)
+            card = f"*{b.keyword}" + (f", ELSET={elset}" if elset else "")
+            law = b.param("BEHAVIOR")
+            why = f" (ccx has no counterpart of BEHAVIOR={law})" if law else ""
+            whose = f"the elements of {elset}" if elset else "its elements"
+            return self._commented(b, f"{card} has no {lacks}{why}, so no *SOLID SECTION is "
+                                      f"written for it: {whose} get no section from it, and ccx "
+                                      f"stops on an element without a material. Give them a *SOLID "
+                                      f"SECTION with ELSET and a solid MATERIAL; the {kind} law is "
+                                      f"not modelled.")
         self.report.warn(f"*{b.keyword} -> *SOLID SECTION: the {kind} elements run as a thin elastic "
                          f"solid, so the {kind} traction/closure behaviour is NOT modelled; ensure "
                          f"MATERIAL={mat} is a valid solid material (a traction-separation "
@@ -11168,6 +11194,7 @@ class _Mesh:
                 params["NAME"] = self._fresh_name(f"{(keep.get('NAME') or 'TIE').strip()}_{i + 1}")
             f = [x.strip() for x in line.split(",")]
             master = f[1] if len(f) > 1 else ""
+            slave0 = f[0]                           # (the deck's slave surface)
             plain = bool(f[0]) and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"))
             if b.has("NO ROTATION"):            # (_surface_turns scans the model for a node surface)
                 rotation_free += not (self._surface_turns(f[0]) and self._surface_turns(master))
@@ -11214,6 +11241,15 @@ class _Mesh:
                 tol = tied[2]
             if tol is not None:
                 params["POSITION TOLERANCE"] = short_real(tol, 6)
+            if plain:
+                given = card.param("POSITION TOLERANCE") if tol is None else None
+                try:
+                    reach = tol if tol is not None else pf(given) if given and given.strip() else None
+                except ValueError:
+                    reach = None
+                nset = (b.param("TIED NSET") or "").strip()
+                self._warn_held_tie_slave(label, slave0, master, reach,
+                                          set(self.geom.nset(nset)) if tied is not None else None)
             if plain and self._is_node_surface(master):
                 self.report.note(f"{label}: master surface {master} is node-based; ccx accepts only an "
                                  f"element-based master (the second surface of the line) and stops "
@@ -20685,13 +20721,12 @@ class _Mesh:
                 continue
             eids = self._resolve_elements(name)
             covered.update(eids)
-            if not eids and b.keyword in self._CCX_SECTIONS:
-                what = ("the deck never defines that element set, so the section covers no element "
-                        "(Abaqus stops on it too)" if name.upper() not in self.geom.elsets else
-                        "that element set holds no element (are its elements in a file not read?), "
-                        "so the section covers none")
-                self.report.warn(f"*{b.keyword}, ELSET={name}: {what}; ccx stops with 'element set "
-                                 f"{name.upper()} has not yet been defined'.", once=True, at=b)
+            if not eids and b.keyword in self._CCX_SECTIONS and name.upper() not in self.geom.elsets:
+                # (a set it defines but leaves empty: _empty_set_lines drops the card, warned)
+                self.report.warn(f"*{b.keyword}, ELSET={name}: the deck never defines that element "
+                                 f"set, so the section covers no element (Abaqus stops on it too); "
+                                 f"ccx stops with 'element set {name.upper()} has not yet been "
+                                 f"defined'.", once=True, at=b)
         if not any(b.keyword == "STEP" for b in blocks):
             return
         bare = [e for e, (t, _c) in self.geom.elements.items()
@@ -23332,6 +23367,11 @@ class _Materials:
             b.keyword == "SURFACE INTERACTION" for b in blocks) else None
         last = self._mc_last or (materials[-1] if materials else None)
         after = self._materials_after_deck(blocks) if cards else None
+        # ccx 2.23 counts a *SURFACE INTERACTION as a material, after the deck's materials
+        # wherever it is written (probed: before or after the plastic material, 2.23 gave it the
+        # card and stopped, 'a damage initiation model was defined for material SI for which
+        # no equivalent strain is calculated'; 2.24 ran, DUCT 0.342)
+        si = next(((b.param("NAME") or "").strip() for b in blocks if b.keyword == "SURFACE INTERACTION"), None)
         new = self.ccx_at_least("2.24")            # (2.24: each card in its own material)
         kept: set = set()                          # materials with a card kept (2.23: one in all)
         for b, m, evolution in reversed(cards):    # ccx reads the last card it is given
@@ -23345,8 +23385,14 @@ class _Materials:
                 why = ("ccx 2.24 keeps one *DAMAGE INITIATION card per material (a later one "
                        "overwrites it), and a later Johnson-Cook card of this material is kept")
             elif new:
-                if m.upper() != last or after or kept:      # (2.23 would not read it there)
+                if m.upper() != last or after or kept or si is not None:   # (2.23 would not read it there)
                     self._damage_224_only.add(id(b))
+            elif si is not None:
+                why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the last material it "
+                       f"counts, and it counts *SURFACE INTERACTION {si} as one, after the deck's "
+                       f"materials (probed: it stops, 'a damage initiation model was defined for "
+                       f"material {si.upper()} for which no equivalent strain is calculated'), so "
+                       f"it cannot evaluate this one")
             elif m.upper() != last and last == self._mc_last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card, and every *MOHR COULOMB "
                        f"card, to the last *MATERIAL it reads (probed), and material {last}, whose "
@@ -28424,6 +28470,10 @@ class _Axes:
             self.report.note("*DISTRIBUTION TABLE of a membrane thickness distribution dropped (the "
                              "thicknesses are in the geometry of the solids).", once=True)
             return []
+        if b.uparam("NAME") not in self._named_tables:
+            return self._commented(b, "*DISTRIBUTION TABLE that no *DISTRIBUTION names: it "
+                                      "changes nothing; commented out.", reduces=False,
+                                   counted=False)
         return self.passthrough(b)
 
     # values per record of a material card's distribution (Abaqus 2017 Keywords *DISTRIBUTION):
@@ -32346,9 +32396,33 @@ class _Constraints:
             trans = {frozenset(ds & {1, 2, 3}) for per in pers for ds in per.values()}
             turn = {frozenset(ds & {4, 5, 6}) for per in pers for n, ds in per.items()
                     if n in self._rot_nodes}
-            if any(0 in ds for ds in dofs) or len(trans) > 1 or len(turn) > 1 or \
-                    len({(b.param("ORIENTATION") or "").strip().upper() for _, b in group}) > 1:
+            axes = {(b.param("ORIENTATION") or "").strip().upper() for _, b in group}
+            if any(0 in ds for ds in dofs) or len(trans) > 1 or len(axes) > 1:
                 mixed.append(ref)
+                continue
+            if len(turn) > 1:
+                # the same translations, members with rotations coupling different ones: one
+                # legacy card of a line per member and its DOFs, which handle_coupling writes as
+                # one coupling of those translations, each member's rotations tied on their own
+                # (a member whose rotations no card lists stays a hinge); exact as one card
+                lines: "OrderedDict[int, set]" = OrderedDict()
+                for per in pers:
+                    for n, ds in per.items():
+                        lines.setdefault(n, set()).update(ds if n in self._rot_nodes else ds & {1, 2, 3})
+                ori = next(iter(axes))
+                card = Block("KINEMATIC COUPLING", OrderedDict(
+                    [("REF NODE", str(ref))] + ([("ORIENTATION", ori)] if ori else [])),
+                    [f"{n}, {lo}, {hi}" for n, ds in lines.items() for lo, hi in dof_runs(ds)]).placed(group[0][1])
+                inserts.append((group[0][0], card))
+                gone.update(x for i, b in group for x in
+                            ((id(b),) if b.keyword == "KINEMATIC COUPLING" else (id(b), id(blocks[i + 1]))))
+                self.report.note(f"{len(group)} kinematic coupling cards on reference node {ref} "
+                                 f"(e.g.) coupling the same translations, their members different "
+                                 f"rotations -> one *KINEMATIC COUPLING card of every member's DOFs "
+                                 f"(one coupling of the translations, each member's rotations tied "
+                                 f"on their own): ccx 2.23 turns each coupling about a rotation of "
+                                 f"its own, Abaqus moves them as one body (probed: 19 % apart).",
+                                 once=True)
                 continue
             want = set(next(iter(trans), frozenset())) | set(next(iter(turn), frozenset()))
             first = next((k for k, (_, b) in enumerate(group) if b.keyword == "COUPLING"), None)
@@ -32685,10 +32759,21 @@ class _Constraints:
             return unchanged
         if all(_INT_TOKEN(tok) for eq in eqs for tok, _, _ in eq):  # (E1, E2 are set names)
             return unchanged                                    # all-numeric: untouched
-        eqs, why = self._expanded_equations(b)
+        empty: List[str] = []
+        eqs, why = self._expanded_equations(b, empty)
         if why:
             self.report.warn(why, once=True)
             return unchanged
+        for name in dedup(empty):
+            # (a set the deck defines whose labels name no node: _empty_set_lines' warning)
+            reason = self._empty_sets.get(("NSET", name.upper()), "none of its labels names a node of "
+                                                                  "the converted model")
+            self.report.warn(f"*EQUATION on node set {name} left out: the set is empty, as {reason}, so "
+                             f"the equation ties no node (Abaqus applies a set's equation node by node), "
+                             f"and ccx stops on a set name it does not know.", once=True)
+        if not eqs:
+            return [f"** abq2ccx: *EQUATION left out: its equations are on empty node sets "
+                    f"({', '.join(dedup(empty))})"]
         out: List[str] = [emit_keyword("EQUATION", b.params)]
         for trip in eqs:
             out += equation_rows(trip)
@@ -32696,11 +32781,14 @@ class _Constraints:
                          "explicit nodes; multi-node sets expanded pairwise).", once=True)
         return out
 
-    def _expanded_equations(self, b: Block) -> Tuple[List[List[Tuple[str, str, str]]], str]:
+    def _expanded_equations(self, b: Block, empty: Optional[List[str]] = None
+                            ) -> Tuple[List[List[Tuple[str, str, str]]], str]:
         """The equations of *EQUATION card ``b`` as (node, DOF, coefficient) fields with its
         node-set terms expanded, and why they cannot be ('' if they can).  Abaqus applies a
         set-based equation node by node in the set's SORTED order (ascending ids) unless the
-        set was declared UNSORTED, one equation per node pairing."""
+        set was declared UNSORTED, one equation per node pairing: an equation with a term on a
+        set the deck defines but leaves empty ties nothing and is left out (its set names
+        added to ``empty``; PR 71's review: ccx stopped on the set name)."""
         out: List[List[Tuple[str, str, str]]] = []
         for terms in self._equation_terms(b):
             resolved: List[Tuple[List[int], str, str]] = []
@@ -32709,12 +32797,19 @@ class _Constraints:
                     resolved.append(([int(tok)], dof, coef))
                     continue
                 nodes = self.geom.nset(tok)
+                if not nodes and tok.strip().upper() in self.geom.nsets:
+                    if empty is not None:
+                        empty.append(tok.strip())
+                    resolved = []
+                    break
                 if not nodes:
                     return [], (f"*EQUATION references set '{tok}' which resolves to no nodes; "
                                 f"card left unchanged — ccx 2.22 rejects set names here (2.23 "
                                 f"accepts them).")
                 nodes = sorted(set(nodes)) if tok.upper() not in self.geom.unsorted else dedup(nodes)
                 resolved.append((list(nodes), dof, coef))
+            if not resolved:
+                continue
             sizes = {len(n) for n, _, _ in resolved if len(n) > 1}
             if len(sizes) > 1:
                 return [], ("*EQUATION mixes node sets of different sizes; card left unchanged — "
@@ -36398,7 +36493,10 @@ class _Constraints:
                              "rotations of its own: Abaqus gives it connector-only rotations and asks "
                              "for BCs on them, which the deck does not give for all three"
                              + (f" in step(s) {', '.join(map(str, free))}" if free else "") +
-                             "; the directions are kept fixed, as such BCs keep them — verify.", once=True)
+                             " (counted: *BOUNDARY cards, and a connector to ground that leaves "
+                             "the node no rotation; not a rotational *EQUATION or *MPC, nor "
+                             "connectors to other nodes); the directions are kept fixed, as such "
+                             "BCs keep them — verify.", once=True)
         live = [s for it in items if it["route"] == "rows" for s in it.get("live", ())]
         if any(s["k"] or s["c"] for s in live):
             self.report.note("Connector behaviour (*CONNECTOR ELASTICITY / DAMPING, linear) and JOINTC "
@@ -37098,6 +37196,13 @@ class _Constraints:
                 spun.update(n for f in self._mpc_fields(b) for tok in f[1:] for n in self._mpc_nodes(tok))
         spun.update(n for e, c in self._conn_act if c >= 4 and e in self._conn
                     for n in self._conn[e][1:] if n is not None)
+        # nodes whose connector-only rotations a connector to ground holds: a rotational type
+        # with no rotation component left free (ALIGN; a REVOLUTE whose component 4 a model-data
+        # *CONNECTOR MOTION or a rigid behaviour fixes): the directions cannot turn there
+        grounded = {n for it in rows_items if (it["a"] is None) != (it["b"] is None)
+                    and it["rtype"] in (CONN_COMPONENTS_2D if it["dim"] == 2 else CONN_COMPONENTS)
+                    and not {c for c in it.get("avail", ()) if c >= 4} - set(it.get("hard", ()))
+                    for n in (it["a"], it["b"]) if n is not None}
         for it in rows_items:
             a = it["a"]
             a_turns = it["rot"] is not None or (a is not None and (carrier(a) is not None or
@@ -37166,10 +37271,11 @@ class _Constraints:
                 still = all(n is None or n in kept or
                             all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
                             for n in ends) and it.get("ttype") != "AXIAL"
-                if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in kept):
+                loose = [n for n in kept if n not in grounded]
+                if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in loose):
                     # (warned where it is written, naming the steps that leave them free)
                     it["fixed_dirs"] = [k for k, now in enumerate(self._conn_held_steps, 1)
-                                        if any(not all((n, g) in now for g in (4, 5, 6)) for n in kept)]
+                                        if any(not all((n, g) in now for g in (4, 5, 6)) for n in loose)]
                 if not all(exact(eq) for eq in eqs) or (live and not still):
                     if self._approx and not explicit:
                         it["approx"] = True
@@ -39590,9 +39696,7 @@ class _Constraints:
             return None
         for n, q in moved.items():
             xyz[n] = q
-        for n, ws in ties.items():
-            self._rf_ties.setdefault(n, ("tie slave nodes", ws))
-        return {"rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
+        return {"slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep),
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
@@ -46630,7 +46734,12 @@ class _Loads:
     def handle_film_property(self, b: Block) -> List[str]:
         """``*FILM PROPERTY``: ccx has no film property table.  One whose rows all give one
         coefficient was written into the film lines that name it (_film_coefficient): a
-        note; any other is lost with the lines that name it."""
+        note; any other is lost with the lines that name it.  One that no film line names
+        changes nothing."""
+        if b.uparam("NAME").strip('"') not in self._named_film_props:
+            return self._commented(b, "*FILM PROPERTY that no *FILM, *SFILM or *CFILM line names: "
+                                      "it changes nothing; commented out.", reduces=False,
+                                   counted=False)
         if self._film_props.get(b.uparam("NAME")) is not None:
             return self._commented(b, "*FILM PROPERTY: ccx has no film property table; its one "
                                       "film coefficient is written into the *FILM / *SFILM lines "
@@ -49757,15 +49866,152 @@ class _Output:
                 ref = self._ref_node(b)
                 if ref in held and ref in carried and ref not in self._free_refs:
                     why.setdefault(ref, "coupling reference nodes that belong to an element")
+        cons = self._deck_constraint_terms(blocks)
+        if cons:
+            # (node, DOF) a *BOUNDARY holds: a constraint carries force to a held node only in a
+            # DOF it constrains there, and nothing where all its (node, DOF) terms are held
+            fixed = {(n, d) for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
+                     for ns, ds, _m in self._bc_records(b) for n in ns for d in ds}
+            for what, terms, lose in cons:
+                if not terms <= fixed:
+                    for n in sorted({n for n, d in lose & fixed} & carried):
+                        why.setdefault(n, what)
         if why:
             nodes = list(why)
             self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
                              f"{' ...' if len(nodes) > 8 else ''} ({', '.join(dedup(why.values()))}) "
                              f"is short: part of their reaction goes through equations (ccx's "
-                             f"knots between shells, beams or trusses and solids, a coupling's rigid body or "
-                             f"*EQUATIONs) that ccx's RF leaves out, and no node the converter "
-                             f"writes holds the rest, so the RF printed there and the totals of "
-                             f"sets holding them miss it. The solution is not affected.", once=True)
+                             f"knots between shells, beams or trusses and solids, a coupling's rigid "
+                             f"body, a *TIE's, *EQUATIONs or *MPCs) that ccx's RF leaves out, and no "
+                             f"node the converter writes holds the rest, so the RF printed there and "
+                             f"the totals of sets holding them miss it. The solution is not affected.",
+                             once=True)
+
+    def _deck_constraint_terms(self, blocks: List[Block]) -> List[Tuple[str, set, set]]:
+        """(what, its (node, DOF) terms, those where ccx's RF leaves out what it carries) of each
+        constraint of the deck whose force ccx's RF at a held node leaves out (a *TIE's and an
+        *MPC's: the translations; a tie line written as the converter's rows, _plan_tie_equations,
+        on both sides: its slave nodes and the master nodes they are tied to) (PR #65's review;
+        probed on 2.23 and 2.24, two C3D8 blocks on coincident nodes, (4, 0,
+        -2) applied across the constraint, the total RF printed over the held face): a *TIE's
+        master nodes (0 where held; a held slave node is not tied at all: _warn_held_tie_slaves),
+        an *EQUATION's terms (0 where the held face is the independent one, and the dependent
+        one, which _settle_dependents makes independent), an *MPC line's nodes (PIN: 0 either
+        way).  A *TIE that the rigid-tie planner took, and cyclic-symmetry / multistage ties, are
+        not among them."""
+        out: List[Tuple[str, set, set]] = []
+
+        def nodes(toks) -> set:
+            return {n for tok in toks if tok.strip() for n in (
+                [pint(tok)] if _INT_TOKEN(tok.strip()) else self._resolve_nodes(tok.strip())) if n > 0}
+
+        for b in blocks:
+            if (b.keyword == "TIE" or b.keyword == "CONTACT PAIR" and b.has("TIED")) and self._tie_eq:
+                for r in merged_data_records(b):     # (a line written as the converter's rows)
+                    plan = self._tie_eq.get(self._tie_eq_key(b, [x for x in r if x.strip()]))
+                    if plan is not None:
+                        both = plan["slaves"] | plan["masters"]
+                        out += [("a *TIE's equations", {(n, d) for n in both}, {(n, d) for n in both})
+                                for d in (1, 2, 3)]
+            if b.keyword == "TIE" and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE")):
+                for r in merged_data_records(b):
+                    f = [x.strip() for x in r]
+                    if self._tie_eq.get(self._tie_eq_key(b, [x for x in r if x.strip()])) is not None:
+                        continue                    # (above)
+                    if len(f) >= 2 and f[1] and (id(b), record_key(r)) not in self._tie_to_rigid:
+                        master = set(self._surface_member_nodes(f[1]))
+                        both = master | set(self._surface_member_nodes(f[0]))
+                        out += [("a *TIE's master nodes", {(n, d) for n in both}, {(n, d) for n in master})
+                                for d in (1, 2, 3)]
+            elif b.keyword == "EQUATION":
+                for eq in self._equation_terms(b):
+                    terms = set()
+                    for tok, dof, _c in eq:
+                        d = dof_number(dof)
+                        if d:
+                            terms.update((n, d) for n in nodes([tok]))
+                    out.append(("*EQUATION terms", terms, terms))
+            elif b.keyword == "MPC" and not b.has("USER"):
+                for r in merged_data_records(b):
+                    kind = r[0].strip().upper() if r else ""
+                    if kind not in ("PIN", "TIE", "LINK", "BEAM", "PLANE", "STRAIGHT"):
+                        continue                    # (handle_mpc comments the others out)
+                    ns = sorted(nodes(r[1:]))
+                    if kind == "LINK" and len(ns) == 2 and all(n in self.geom.nodes for n in ns):
+                        # (a link carries force along its line only)
+                        d = vsub(self.geom.nodes[ns[1]], self.geom.nodes[ns[0]])
+                        terms = {(n, k + 1) for n in ns for k in range(3) if abs(d[k]) > 1e-9 * vnorm(d)}
+                        out.append(("*MPC nodes", terms, terms))
+                    elif kind in ("PIN", "TIE"):        # (one equation a translation)
+                        out += [("*MPC nodes", {(n, d) for n in ns}, {(n, d) for n in ns}) for d in (1, 2, 3)]
+                    else:
+                        terms = {(n, d) for n in ns for d in (1, 2, 3)}
+                        out.append(("*MPC nodes", terms, terms))
+        return out
+
+    def _plan_held_tie_slaves(self, blocks: List[Block]) -> None:
+        """The translations (DOFs 1-3) a *BOUNDARY holds at each node in some step
+        (Converter._held_moves), for handle_tie's _warn_held_tie_slave."""
+        self._held_moves = {}
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                for ns, ds, _m in self._bc_records(b):
+                    held = {d for d in ds if d in (1, 2, 3)}
+                    for n in ns if held else ():
+                        self._held_moves.setdefault(n, set()).update(held)
+
+    def _warn_held_tie_slave(self, label: str, slave: str, master: str, tol: Optional[float],
+                             only: Optional[set] = None) -> None:
+        """Warn of slave nodes of written tie ``label`` (``slave``, ``master``; position tolerance
+        ``tol``, None: ccx's default, its tolloc) that a *BOUNDARY holds in a translation and ccx
+        ties (``only``: its TIED NSET's nodes): ccx generates no tie equation in a DOF with an
+        SPC ('*WARNING in gentiedmpc: DOF ... is not active; no tied constraint is generated';
+        gentiedmpc.f) — that DOF alone, the node's others stay tied —, so in that direction the
+        slave side is held and the master side free there; held in all three, the slave node is
+        not tied at all.  Abaqus (2017 "Overconstraint checks", tie constraints and boundary
+        conditions) moves the boundary condition of a tie-dependent node onto its independent
+        node where there is one, and where there are several stops unless they all have the
+        same boundary conditions ("nodes on the slave surface should not be used to apply
+        boundary conditions", "Mesh tie constraints").  Probed on 2.23 and 2.24: an S4 skin tied
+        as slave to a C3D8 and held at its nodes, and a C3D8 tied as slave to another and held
+        on its tied face (both on coincident nodes: Abaqus holds the master), left the loaded
+        block unsupported (|u| 3e14); a held slave node beyond the tolerance is tied by neither
+        (no 'not active' warning).  The nodes counted are those ccx ties: its walk at the
+        written tolerance (_ccx_ties_beyond), or within it of the master's nearest face where
+        that walk is not followed.  Moving the BC to the master nodes is left to the user:
+        reduced physics (ccx's model is neither Abaqus' solution nor its stop)."""
+        held = getattr(self, "_held_moves", {})
+        own = set(self._surface_member_nodes(master))
+        nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in held and n not in own and
+                 n in self.geom.nodes and (only is None or n in only)]
+        md = self.surfaces.get(master.upper())
+        if not nodes or not md or md[0].startswith("NODE"):
+            return
+        reach = tol if tol is not None else self._pooled_tie_tolloc()
+        hit = self._ccx_ties_beyond(nodes, md, reach)
+        if hit is None:
+            facets, _solid, _skins, why = self._tie_master_facets(md)
+            if why or not facets:
+                return
+            near_of = self._facet_finder(facets, reach)
+            hit = [n for n in nodes if any(d + self._tie_sag(self.geom.nodes[n], facets[j]) <= reach
+                                           for j, d in near_of(self.geom.nodes[n]).items())]
+        if not hit:
+            return
+        whole = [n for n in hit if held[n] >= {1, 2, 3}]
+        self.report.warn(f"{label}: a *BOUNDARY holds {len(hit)} node(s) of its slave surface {slave} "
+                         f"that ccx ties (node {hit[0]}{', ...' if len(hit) > 1 else ''}) in a "
+                         f"displacement: ccx makes no tie equation in a held DOF (that DOF alone: the "
+                         f"node's others stay tied), so in that direction the slave side is held and "
+                         f"the master side is not tied there"
+                         + (f"; {len(whole)} of them are held in all three, so not tied at all"
+                            if whole else "") +
+                         ". Abaqus moves the boundary condition onto the master node where the slave "
+                         "node follows one, and stops where it follows several whose boundary "
+                         "conditions differ (its documentation: slave nodes should not carry boundary "
+                         "conditions). Hold the master surface's nodes instead (or swap the roles).",
+                         once=True)
+        self._reduces(f"{label}: slave nodes held by a *BOUNDARY")
 
     def _note_tied_reactions(self, blocks: List[Block]) -> None:
         """Note where the deck asks for RF and a node a *BOUNDARY holds takes forces through the
@@ -51373,6 +51619,152 @@ class _PostPasses:
                          f"nothing; ccx 2.23 skipped such a line with a warning, ccx 2.24 stops on it.")
         gone = set(drop)
         return [ln for i, ln in enumerate(out) if i not in gone]
+
+    # the cards whose data lines name a node set (N) or an element set (E) first, as ccx reads
+    # them, or either (*INITIAL CONDITIONS: by its TYPE; *SURFACE: TYPE=NODE or not)
+    _SET_LINE_CARDS = {"BOUNDARY": "N", "CLOAD": "N", "CFLUX": "N", "TEMPERATURE": "N", "NSET": "N",
+                       "DLOAD": "E", "DFLUX": "E", "FILM": "E", "RADIATE": "E", "ELSET": "E",
+                       "MODEL CHANGE": "E", "INITIAL CONDITIONS": "NE", "SURFACE": "NE"}
+
+    def _empty_set_lines(self, out: List[str]) -> List[str]:
+        """The converted deck without the lines and cards that name a set of the deck which
+        _emit_set left unwritten, none of its labels naming a node or element of the converted
+        model (Converter._empty_sets: a part's set whose labels lie beyond an instance's, a
+        GENERATE range over no label, an element set of connectors alone): ccx stops on such a
+        name ('... set X has not yet been defined').  A data line that names it first goes (its
+        card stays: *BOUNDARY, OP=NEW keeps its meaning), a card that names it in NSET= or
+        ELSET= goes whole (an output request, a section, a *TRANSFORM: none acts on anything).
+        One warning per set, which says why it is empty; the Abaqus documentation does not say
+        what Abaqus does with such a card (the *NSET / *ELSET pages, "Node definition",
+        "Element definition", "Assembly definition" of 2017 are silent), and either way it acts
+        on nothing, so no reduced physics."""
+        if not self._empty_sets:
+            return out
+        defined: set = set()
+        for ln in out:
+            if ln[:1] == "*" and ln[1:2] != "*":
+                kw = ln[1:].split(",")[0].strip().upper()
+                key = {"NSET": "NSET", "NODE": "NSET", "ELSET": "ELSET", "ELEMENT": "ELSET"}.get(kw)
+                if key and "=" in ln:
+                    name = (parse_keyword_line(ln.strip())[1].get(key) or "").strip().upper()
+                    if name:
+                        defined.add((key, name))
+        empty = {k: why for k, why in self._empty_sets.items() if k not in defined}
+        if not empty:
+            return out
+        gone: set = set()
+        hits: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
+        kinds, card, drop_card = "", -1, False
+        for i, ln in enumerate(out):
+            if ln[:1] == "*":
+                if ln[1:2] == "*":
+                    continue
+                kw, params = parse_keyword_line(ln.strip())
+                kinds, card, drop_card = self._SET_LINE_CARDS.get(kw, ""), i, False
+                if kw == "INITIAL CONDITIONS":
+                    typ = (params.get("TYPE") or "").strip().upper()
+                    kinds = "N" if typ in self.ORPHAN_NODE_IC_TYPES else "E"
+                elif kw == "SURFACE":
+                    kinds = "N" if (params.get("TYPE") or "").strip().upper() == "NODE" else "E"
+                if kw not in ("NODE", "ELEMENT", "NSET", "ELSET"):
+                    for key in ("NSET", "ELSET"):
+                        name = (params.get(key) or "").strip().upper()
+                        if (key, name) in empty:
+                            drop_card = True
+                            hits.setdefault((key, name), []).append(f"*{kw} card")
+                if drop_card:
+                    gone.add(i)
+            elif drop_card:
+                gone.add(i)
+            elif kinds and ln.strip():
+                name = ln.split(",")[0].strip().upper()
+                key = next((k for k in ("NSET", "ELSET") if k[0] in kinds and (k, name) in empty), None)
+                if key:
+                    gone.add(i)
+                    hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
+        for (key, name), what in hits.items():
+            kind = "node" if key == "NSET" else "element"
+            if name.startswith("ABQ2CCX_"):         # (one the converter made: no Abaqus card names it)
+                self.report.note(f"{', '.join(dedup(what))} on the converter's {kind} set {name} left "
+                                 f"out: the model has no {kind} for it, and ccx stops on a set it does "
+                                 f"not know.", once=True)
+                continue
+            self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
+                             f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
+                             f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
+                             f"documentation does not say whether Abaqus stops on it or ignores it.",
+                             once=True)
+        self._emptied_surface_lines(out, gone)
+        return [ln for i, ln in enumerate(out) if i not in gone]
+
+    # the cards whose data lines name a surface: first (a distributed surface load or flux, a
+    # *SURFACE line combining surfaces) or in either of the first two fields (a tie, a contact
+    # pair); the parameters that name one (a card that names an emptied surface there goes whole)
+    _SURFACE_LINE_CARDS = {"DSLOAD": 1, "SFILM": 1, "SRADIATE": 1, "DSFLUX": 1, "SURFACE": 1,
+                           "TIE": 2, "CONTACT PAIR": 2}
+    _SURFACE_PARAMS = ("SURFACE", "SLAVE", "MASTER")
+
+    def _emptied_surface_lines(self, out: List[str], gone: set) -> None:
+        """Add to ``gone`` (the line numbers of converted deck ``out`` that _empty_set_lines
+        leaves out) every *SURFACE card whose lines all went (each named an empty set), and
+        every line and card that names such a surface: ccx stops on a surface it does not
+        know, and a *SURFACE card without lines under a *TIE made it loop without end (2 GB of
+        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR line naming it goes (the
+        card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
+        or a *SURFACE line naming it first (that surface may empty in turn), and a card naming
+        it in SURFACE=, SLAVE= or MASTER= goes whole (a *COUPLING with its *KINEMATIC /
+        *DISTRIBUTING card).  One warning per surface."""
+        def norm(x: Optional[str]) -> str:
+            return (x or "").strip().strip('"').strip().upper()
+        cards: List[Tuple[int, str, dict, List[int]]] = []      # (header, keyword, params, data lines)
+        for i, ln in enumerate(out):
+            if ln[:1] == "*":
+                if ln[1:2] != "*":
+                    kw, params = parse_keyword_line(ln.strip())
+                    cards.append((i, kw, params, []))
+            elif cards and ln.strip():
+                cards[-1][3].append(i)
+        emptied: "OrderedDict[str, List[str]]" = OrderedDict()     # surface -> what named it
+        while True:
+            new = [norm(params.get("NAME")) for i, kw, params, data in cards
+                   if kw == "SURFACE" and i not in gone and data and all(j in gone for j in data)
+                   and norm(params.get("NAME")) and norm(params.get("NAME")) not in emptied]
+            if not new:
+                break
+            for name in new:
+                emptied[name] = []
+            for c, (i, kw, params, data) in enumerate(cards):
+                if i in gone and kw != "SURFACE":
+                    continue
+                if kw == "SURFACE" and norm(params.get("NAME")) in emptied:
+                    gone.add(i)
+                    continue
+                hit = next((norm(params.get(k)) for k in self._SURFACE_PARAMS
+                            if norm(params.get(k)) in new), None)
+                if hit:
+                    emptied[hit].append(f"*{kw} card")
+                    gone.add(i)
+                    gone.update(data)
+                    if kw == "COUPLING" and c + 1 < len(cards) and cards[c + 1][1] in ("KINEMATIC", "DISTRIBUTING"):
+                        gone.add(cards[c + 1][0])
+                        gone.update(cards[c + 1][3])
+                    continue
+                width = self._SURFACE_LINE_CARDS.get(kw, 0)
+                for j in data if width else ():
+                    names = [norm(x) for x in out[j].split(",")[:width]]
+                    name = next((x for x in names if x in new), None)
+                    if name and j not in gone:
+                        gone.add(j)
+                        emptied[name].append(f"*{kw} line")
+                if kw in ("TIE", "CONTACT PAIR") and data and all(j in gone for j in data):
+                    gone.add(i)
+        for name, what in emptied.items():
+            self.report.warn(f"Surface {name} left out{' with ' + ', '.join(dedup(what)) + ' on it' if what else ''}: "
+                             f"every line of it names an empty set, so the converted deck has no "
+                             f"*SURFACE {name}, and ccx stops on a surface it does not know (and loops "
+                             f"without end on a *TIE of a surface without lines). The cards act on "
+                             f"nothing; Abaqus' documentation does not say whether Abaqus stops on them "
+                             f"or ignores them.", once=True)
 
     def _state_depvar(self, out: List[str], count: int) -> bool:
         """``out`` (the converted deck, edited in place) with its largest *DEPVAR raised to
@@ -53768,6 +54160,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         report.brief = bool(getattr(options, "brief", False))
         self._umat_explicit = False      # an Abaqus/Explicit deck: user materials are VUMATs
         self.geom = Geometry()
+        # the deck's sets that _emit_set leaves unwritten, as none of their labels names a node
+        # or element of the converted deck: (NSET / ELSET, upper-case name) -> why (_empty_set_lines)
+        self._empty_sets: Dict[Tuple[str, str], str] = {}
         self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
         # (imperfection_pass), and what it found per (job, step): the modes, or why none
@@ -54308,6 +54703,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *SURFACE, COMBINE left, CUTTING SURFACE: (why, used by model data) (_plan_surface_forms)
         self._surface_unbuilt: Dict[int, Tuple[str, bool]] = {}
         self._film_props: Dict[str, Optional[str]] = {}   # *FILM PROPERTY -> its one coefficient
+        # the *DISTRIBUTION TABLE and *FILM PROPERTY names a card gives (_plan_deck_facts)
+        self._named_tables: set = set()
+        self._named_film_props: set = set()
         self._analytic_skipped: Dict[str, str] = {}
         # *CONTACT PAIR self-contact lines (_plan_self_contact): id(card) -> (the card as
         # given, its self-contact lines); under --approximate id(the card of 'S, S' lines) ->
@@ -55030,6 +55428,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
         self._plan_tie_equations(blocks)        # after the knot planners; before it (its pooled lines)
         self._plan_tie_masters(blocks)
+        self._plan_held_tie_slaves(blocks)
         self._plan_op_new_rotations(blocks)     # after the planar BCs, which OP=NEW removes too
         self._plan_transformed_rotations(blocks)    # after every other planner adding knot beams
         self._plan_transformed_corners(blocks)      # after it: its 'keep' nodes
@@ -55139,6 +55538,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._contact_defaults(out)           # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
+        out = self._empty_set_lines(out)            # likewise: every card that names a set
         self._needs_224_cards(out)                  # (every card as written)
         # (an unknown keyword's own warning says it, so alone it gets no summary besides)
         if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):
@@ -55625,6 +56025,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # (and the converter's constant one, _const_amp_lines: a load on it holds its value)
         self._amp_curves.setdefault(self.CONST_AMP, AmplitudeCurve(lambda t: 1.0, [0.0, 1.0]))
         self._tie_names = {b.uparam("NAME") for b in blocks if b.keyword == "TIE"}
+        # the *DISTRIBUTION TABLE names a *DISTRIBUTION gives, and every field of the film
+        # lines (a *FILM PROPERTY's name stands for their coefficient)
+        self._named_tables = {b.uparam("TABLE") for b in blocks if b.keyword == "DISTRIBUTION"}
+        self._named_film_props = {
+            f.strip().strip('"').upper() for b in blocks
+            if b.keyword in ("FILM", "SFILM", "CFILM")
+            for rec in merged_data_records(b) for f in rec}
         # the VALUE=ABSOLUTE amplitudes only load / BC cards name (AMPLITUDE=), with magnitude 1
         # on every line: ccx's magnitude x amplitude is then the amplitude, as Abaqus applies it
         absolute = {b.uparam("NAME") for b in blocks if b.keyword == "AMPLITUDE" and
@@ -59942,8 +60349,8 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
         "check_only": bool(args.check),
         "nodes": len(conv.geom.nodes) if conv and not error else None,
         "elements": len(conv.geom.elements) if conv and not error else None,
-        "counts": {"warnings": report.n_warnings, "notes": report.n_notes,
-                   "commented_cards": report.n_commented},
+        "counts": {**report.counts(), "warning_entries": report.n_warnings,
+                   "note_entries": report.n_notes},
         "entries": [{"level": lvl, "message": m, "location": report.where.get(k)}
                     for k, (lvl, m) in enumerate(report.entries)],
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
@@ -60289,6 +60696,34 @@ def _output_argument(deck: str, out: str) -> bool:
 
 # a batch's exit code is its decks' most serious one, in this order
 BATCH_ORDER = (4, 1, 5, 3, 0)
+# every key of a --json object, with --help's words on it; --help's list is made from this
+# table, and a unit test fails where a key is written that it (or docs/user-guide.md) lacks
+JSON_KEYS = {
+    "tool": "", "version": "", "input": "", "output": "", "check_only": "", "nodes": "",
+    "elements": "",
+    "counts": "warnings and notes as the report lists them, a repeated one once; "
+              "commented_cards; warning_entries and note_entries, every one of entries",
+    "entries": "level, message, location",
+    "ok": "no finding, no failure",
+    "status": "converted, reduced, commented, empty, skipped, failed",
+    "reduced_physics": "",
+    "reduced_physics_ccx_223": "those that ccx 2.24 would not have",
+    "ccx_223_defects": "for a 2.24 target, what 2.23 would get wrong",
+    "needs_ccx_224": "cards that rely on 2.24",
+    "unknown_keywords": "", "instances": "", "ccx_target": "", "exit_code": "",
+    "error": "when failed",
+    "log": "after a bug",
+    "run": "with --run: ccx, ccx_version, status, log; error when it failed; "
+           "free_rotations, imperfection",
+    "results": "with --run",
+}
+
+
+def _json_keys_help() -> str:
+    keys = ", ".join(k + (f" ({words})" if words else "") for k, words in JSON_KEYS.items())
+    return "\n".join(_wrap(f"--json keys, per deck: {keys}.", 88))
+
+
 # --help's exit codes and --json keys (docs/user-guide.md says the same)
 EXIT_HELP = f"""exit codes (of a batch the most serious of its decks': 4, else 1, else 5, else 3):
   0  converted
@@ -60302,12 +60737,7 @@ EXIT_HELP = f"""exit codes (of a batch the most serious of its decks': 4, else 1
      {ISSUES_URL}
   5  --run: ccx could not be run, or did not solve the deck with finite results
 
---json keys, per deck: tool, version, input, output, check_only, nodes, elements,
-counts (warnings, notes, commented_cards), entries (level, message, location), ok (no
-finding, no failure), status (converted, reduced, commented, empty, skipped, failed),
-reduced_physics, unknown_keywords, instances, exit_code; error when failed (log after
-a bug); with --run: run (ccx, ccx_version, status, log; error when it failed;
-free_rotations, imperfection) and results.
+{_json_keys_help()}
 
 The output is a starting point: always review the [WARNING]/[NOTE] lines."""
 
@@ -60359,9 +60789,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="print a machine-readable report to stdout: one JSON object per deck per "
                          "line (JSON Lines), with its status and exit_code (keys below)")
     ap.add_argument("--summary", metavar="FILE.csv",
-                    help="write one CSV row per deck: deck, status, nodes, elements, warnings, "
-                         "commented cards, reduced physics, and with --run ccx's status and the "
-                         "last step's results digest")
+                    help="write one CSV row per deck: deck, status, nodes, elements, warnings "
+                         "(as the report lists them), commented cards, reduced physics, and "
+                         "with --run ccx's status and the last step's results digest")
     ap.add_argument("--debug", action="store_true",
                     help="on an internal conversion error (exit 4), print the Python traceback "
                          "(it also goes into the .log)")

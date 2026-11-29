@@ -5165,7 +5165,7 @@ def test_sections_on_undefined_sets_and_elements_without_one_warned():
     # a set that exists but holds no element (its elements in an *INCLUDE file not read)
     _, _, rep = convert_str(Q4.replace("elset=E,material", "elset=F,material") +
                             "*Element,type=CPS4,elset=F\n" + step)
-    assert "*SOLID SECTION, ELSET=F: that element set holds no element" in rep.text()
+    assert "*SOLID SECTION card on element set F left out: the set is empty" in " ".join(rep.text().split())
     nosec = Q4.replace("*Solid Section,elset=E,material=M\n1.,\n", "")
     _, _, rep = convert_str(nosec + step)
     assert "have no section" in rep.text() and "never defines that element set" not in rep.text()
@@ -15862,8 +15862,6 @@ def test_attribute_owners():
                          "mass's (_Mesh) and the explicit mass scaling's (_mass_scaled_material)",
         "_rf_lost": "the nodes a helper node's spring force reaches through an equation, which no "
                     "RF print can add up: the springs' (_Mesh) and the connectors' (_Constraints)",
-        "_rf_ties": "the nodes whose forces reach others through the converter's own equations: "
-                    "the mesh planners' copies (_Mesh) and the ties written as equations (_Constraints)",
     }
     import ast
     with open(A.__file__, encoding="utf-8") as fh:
@@ -23815,7 +23813,8 @@ def test_tie_on_quadratic_membranes_ties_their_own_nodes():
                                   "*Tie, name=T1, position tolerance=0.02\nMS, BS\n" + QM_STEP)
     assert _card_at(body, "*SURFACE, NAME=MS_NODES, TYPE=NODE") == ["1", "3", "13", "11", "2", "8", "12", "6"]
     assert _card_at(body, "*TIE, NAME=T1") == ["MS_NODES, BS"] and "node surface MS_NODES" in rep.text()
-    assert not conv.reduced_physics
+    # (the strip's held edge is on the slave surface: ccx does not tie it, Abaqus stops on it)
+    assert conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"], conv.reduced_physics
 
 
 LM4_SKIN = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 1., 0.\n5, 1., 1., 0.\n6, 2., 1., 0.\n"
@@ -23838,7 +23837,9 @@ def test_tie_on_linear_membranes_ties_their_nodes():
     assert _card_at(body, "*SURFACE, NAME=MS_NODES, TYPE=NODE") == ["1", "2", "5", "4"]
     # Abaqus' default, written out (ccx's is far smaller): 10 % of the master facet diagonal
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["MS_NODES, BS"]
-    assert "node surface MS_NODES" in rep.text() and not conv.reduced_physics
+    # (its held edge LEFT is on the slave surface: ccx does not tie it there, Abaqus would hold
+    # the master under it)
+    assert "node surface MS_NODES" in rep.text() and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
     body, _, _ = convert_str(LM4_SKIN + "*Tie, name=T1, position tolerance=0.02\nMS, BS\n" + LM4_STEP)
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.02") == ["MS_NODES, BS"]
     body, _, _ = convert_str(LM4_SKIN + "*Tie, name=T1, type=NODE TO SURFACE\nMS, BS\n" + LM4_STEP)
@@ -25268,7 +25269,7 @@ def test_coupling_members_grouped_by_the_translations_they_couple():
     # a connector's directions kept fixed under NLGEOM: the warning names the steps that leave
     # node a's rotations free (here the first; the second step holds them)
     _, _, rep = convert_str(C1_LATER)
-    assert "which the deck does not give for all three in step(s) 1;" in rep.text()
+    assert "which the deck does not give for all three in step(s) 1 (counted:" in rep.text()
 
 
 C1_LATER = """*HEADING
@@ -33548,16 +33549,6 @@ _TABLE_CARDS = {
     "COMPLEX FREQUENCY": "*Complex Frequency\n2\n", "MODAL DYNAMIC": "*Modal Dynamic\n0.1, 1.\n",
     "STEADY STATE DYNAMICS": "*Steady State Dynamics\n1., 100., 5\n",
 }
-# wrong messages the test found; each is the converter's, to be fixed there (task 188 listed them)
-_KNOWN_TABLE_FINDINGS = {
-    # "*GASKET SECTION has no ELSET/MATERIAL" though it has ELSET and BEHAVIOR; its elements
-    # get no section
-    "GASKET SECTION",
-    # a *DISTRIBUTION TABLE or *FILM PROPERTY that nothing uses is flagged as reduced physics
-    "DISTRIBUTION TABLE", "FILM PROPERTY",
-}
-
-
 def test_every_table_keyword_converts_and_says_what_it_drops():
     # every key of the keyword tables through a small deck: no exception, and a card that is
     # dropped (no CalculiX equivalent) is named in a warning; output requests and numerical
@@ -33595,26 +33586,18 @@ def test_every_table_keyword_converts_and_says_what_it_drops():
             if numeric and conv.reduced_physics:
                 bad.append(f"*{kw}: {conv.reduced_physics}")
     assert not bad, "\n".join(bad)
-    # the converter's own words on the cards of the known findings, to notice a fix
-    wrong = {}
-    for kw in sorted(_KNOWN_TABLE_FINDINGS):
-        where = dict(model=_TABLE_CARDS[kw], material="", proc="*Static\n", history="")
-        _, conv, rep = convert_str(_TABLE_DECK.format(**where))
-        wrong[kw] = conv.reduced_physics == [f"*{kw}"]
-    assert all(wrong.values()), f"fixed? take it off _KNOWN_TABLE_FINDINGS: {wrong}"
-    assert any("*GASKET SECTION has no ELSET/MATERIAL" in m for _, m in
-               convert_str(_TABLE_DECK.format(model=_TABLE_CARDS["GASKET SECTION"], material="",
-                                              proc="*Static\n", history=""))[2].entries)
 
 
 def _fake_checks(V, fn):
     """Run ``fn`` with validate's registry holding only what it registers, and restore it."""
-    real = list(V.CHECKS), list(V.SKIPPED), list(V.OBSERVED), V.find_ccx, V.ccx_header, V.TARGET
+    real = (list(V.CHECKS), list(V.SKIPPED), list(V.OBSERVED), list(V.CRASHED), V.find_ccx,
+            V.ccx_header, V.TARGET)
     del V.CHECKS[:]
     try:
         fn()
     finally:
-        V.CHECKS[:], V.SKIPPED[:], V.OBSERVED[:], V.find_ccx, V.ccx_header, V.TARGET = real
+        (V.CHECKS[:], V.SKIPPED[:], V.OBSERVED[:], V.CRASHED[:], V.find_ccx, V.ccx_header,
+         V.TARGET) = real
 
 
 def test_validate_goes_on_after_a_check_that_raises():
@@ -33766,7 +33749,52 @@ def test_validate_bugs_says_which_defects_this_ccx_still_has():
         states = dict(re.split(r"\s{2,}", ln.strip())[:2] for ln in table.splitlines())
         assert states == {"s4_gradient": "1 of 2 still there", "turned_expansion": "gone",
                           "explicit_beam": "not measured"}, table
+
+        # a check that crashes: its defect is "not measured", exit 1 and its name
+        @V.check("t_crash", "raises", bug="explicit_dashpot")
+        def t_crash(ccx, env, tmp, shared):
+            raise ZeroDivisionError("in the check")
+        for argv in (["--bugs"], ["--bugs", "--only", "t_crash"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert V.main(argv) == 1, argv
+            assert "not measured  an explicit *DYNAMIC step ignores a DASHPOTA [t_crash]" in out.getvalue()
+            assert out.getvalue().rstrip().endswith(
+                "1 check(s) crashed, so what they measure is missing above (see their FAIL "
+                "lines): t_crash"), out.getvalue()
     _fake_checks(V, body)
+
+
+def test_validate_bugs_exits_1_where_a_worker_process_ends():
+    # --jobs: a check that ends its worker process is a crashed one too
+    import contextlib
+    import io
+    import multiprocessing
+    import validate_with_ccx as V
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return                      # (the fake checks reach a worker by fork only)
+
+    def body():
+        @V.check("t_dies", "ends its worker process", bug="explicit_dashpot")
+        def t_dies(ccx, env, tmp, shared):
+            os._exit(3)
+        d = tempfile.mkdtemp()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                failures = V.run_checks(list(V.CHECKS), "ccx", {}, d, jobs=2,
+                                        context=multiprocessing.get_context("fork"))[0]
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        assert failures == 1 and V.CRASHED[-1] == "t_dies", V.CRASHED
+    _fake_checks(V, body)
+
+
+def test_validate_measures_the_stressed_dynamics_defect():
+    # the check that measures ccx 2.23 losing the equilibrium of a *DYNAMIC step from a
+    # stressed state was not in CCX_BUGS, so --bugs left it out
+    import validate_with_ccx as V
+    marked = {c.name: c.bugs for c in V.select_checks(["--bugs"])}
+    assert marked["dynamic_from_stressed_state"] == ("reduced_dynamic",)
 
 
 def test_generated_references_name_every_handled_keyword_and_check():
@@ -35110,6 +35138,8 @@ def test_exact_conversions_carry_no_false_flag_or_warning():
 # heading says it), with their numbers of flags, warnings and commented cards (a change in
 # them is seen); every other example converts with none of these: --strict passes
 EXAMPLES_WITH_FINDINGS = {
+    "equation_overconstraint": ("RF at a held node an *EQUATION ties to a free one (the preselected output asks RF)",
+                                0, 1, 0),
     "beam_circ_cantilever": ("a circular section on B31 beams, which ccx runs as B32R", 1, 2, 0),
     "beam_circ_explicit": ("a circular section on B31 beams (B32R) in an explicit step", 1, 2, 0),
     "beam_circ_rotation_bcs": ("circular-section B31 beams (B32R) with rotational BCs", 1, 2, 0),
@@ -35741,6 +35771,557 @@ def test_face_nearest_point():
     bulge[4] = (0.5, 0.0, 0.2)                  # (the edge 1-2 bowed up: the face curved)
     d, a, b = A.face_nearest(bulge, (0.5, 0.0, 0.5))
     assert abs(d - 0.3) < 1e-9 and abs(a) < 1e-9 and abs(b + 1.0) < 1e-9
+
+
+def test_json_writes_only_documented_keys():
+    # --help's list of --json keys lacked reduced_physics_ccx_223, ccx_223_defects,
+    # needs_ccx_224 and ccx_target: every key written, on every path, is in JSON_KEYS, which
+    # makes --help's list, and in the user guide's table
+    import contextlib
+    import json
+    d = tempfile.mkdtemp()
+    done, failing, bug = (os.path.join(d, n + ".inp") for n in ("done_ccx", "missing", "bug"))
+    deck = os.path.join(d, "deck.inp")
+    for path in (deck, bug):
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(HEX_MODEL + "*Step\n*Static\n*End Step\n")
+    with open(done, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"** ====\n{A.CONVERTED_MARK} v0\n*Node\n1, 0., 0., 0.\n")
+
+    def fake_run(*args, **kwargs):
+        return {"code": 5, "ccx": "ccx", "ccx_version": "2.23", "status": "failed", "log": None,
+                "free_rotations": ["node 1"], "results": []}
+
+    def crash(self, blocks):
+        raise ZeroDivisionError("in the converter")
+    docs = []
+    real = A.run_ccx, A.Converter.convert
+
+    def run(argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main(argv + ["--json", "--outdir", os.path.join(d, "out")])
+        docs.extend(json.loads(ln) for ln in out.getvalue().splitlines())
+    try:
+        run([deck, done, failing])
+        A.run_ccx = fake_run
+        run([deck, "--run"])
+        A.Converter.convert = crash
+        run([bug])
+    finally:
+        A.run_ccx, A.Converter.convert = real
+        shutil.rmtree(d, ignore_errors=True)
+    assert [x["status"] for x in docs] == ["converted", "skipped", "failed", "converted", "failed"]
+    written = {k for x in docs for k in x}
+    assert written == set(A.JSON_KEYS), (written ^ set(A.JSON_KEYS))
+    for nested in ("counts", "run"):
+        for key in {k for x in docs for k in x.get(nested, ())}:
+            assert re.search(rf"\b{key}\b", A.JSON_KEYS[nested]), (nested, key)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            A.main(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    listed = out.getvalue().split("--json keys, per deck: ")[1].split("\n\n")[0]
+    listed = re.sub(r"\([^()]*\)", "", " ".join(listed.split())).rstrip(".")
+    assert [k.strip() for k in listed.split(",")] == list(A.JSON_KEYS), listed
+    with open(os.path.join(ROOT, "docs", "user-guide.md"), encoding="utf-8") as fh:
+        table = fh.read().split("### Batch triage")[1].split("`--summary FILE.csv` writes")[0]
+    missing = [k for k in list(A.JSON_KEYS) + ["warning_entries", "note_entries"]
+               if f"`{k}`" not in table]
+    assert not missing, f"not in the user guide's table of --json keys: {missing}"
+
+
+def test_json_and_summary_count_messages_as_the_report_lists_them():
+    # the terminal counted the messages as listed, --json and --summary each report call
+    # (45 against 52 notes on examples/shaker_assembly.inp)
+    import contextlib
+    import csv
+    import json
+    rep = A.Report()
+    for at in ("a.inp:1", "a.inp:2"):
+        rep.warn("the same warning", at=at)
+        rep.note("the same note", at=at)
+    rep.note("another note")
+    rep.n_commented = 3
+    assert rep.counts() == {"warnings": 1, "notes": 2, "commented_cards": 3}
+    assert (rep.n_warnings, rep.n_notes) == (2, 3)
+    assert rep.summary() == "1 warning(s), 2 note(s), 3 commented card(s)"
+    d = tempfile.mkdtemp()
+    out, err = io.StringIO(), io.StringIO()
+    summary = os.path.join(d, "summary.csv")
+    try:
+        with contextlib.redirect_stdout(out):
+            A.main([os.path.join(EXAMPLES, "shaker_assembly.inp"), "--check", "--json", "--summary",
+                    summary])
+        with contextlib.redirect_stderr(err):
+            A.main([os.path.join(EXAMPLES, "shaker_assembly.inp"), "--check"])
+        with open(summary, newline="", encoding="utf-8") as fh:
+            row = list(csv.reader(fh))[1]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    doc = json.loads(out.getvalue())
+    n = doc["counts"]
+    levels = [e["level"] for e in doc["entries"]]
+    assert (n["warning_entries"], n["note_entries"]) == (levels.count("WARNING"), levels.count("NOTE"))
+    assert n["notes"] < n["note_entries"], n            # (the example repeats notes)
+    assert (f"| {n['warnings']} warning(s), {n['notes']} note(s), {n['commented_cards']} commented"
+            in err.getvalue()), err.getvalue()[:400]
+    assert row[A.SUMMARY_COLUMNS.index("warnings")] == str(n["warnings"])
+
+
+def test_gasket_section_without_a_material_says_what_is_missing():
+    # "*GASKET SECTION has no ELSET/MATERIAL" though it had an ELSET and a BEHAVIOR; its
+    # elements got no section
+    deck = HEX + "{}\n*Material, name=M\n*Elastic\n1000., 0.3\n*Step\n*Static\n*End Step\n"
+    for card, said in (
+            ("*Gasket Section, elset=EALL, behavior=GB", "*GASKET SECTION, ELSET=EALL has no "
+             "MATERIAL (ccx has no counterpart of BEHAVIOR=GB), so no *SOLID SECTION is written "
+             "for it: the elements of EALL get no section from it"),
+            ("*Gasket Section, material=M", "*GASKET SECTION has no ELSET, so no *SOLID SECTION "
+             "is written for it: its elements get no section from it"),
+            ("*Cohesive Section", "*COHESIVE SECTION has no ELSET and no MATERIAL, so no")):
+        body, conv, rep = convert_str(deck.format(card + "\n, ,"))
+        warned = [m for lv, m in rep.entries if lv == "WARNING"]
+        assert any(m.startswith(said) for m in warned), (card, warned)
+        assert "ELSET/MATERIAL" not in rep.text() and "*SOLID SECTION," not in "".join(_live(body))
+        assert conv.reduced_physics == [card.split(",")[0].upper()], conv.reduced_physics
+
+
+def test_table_and_film_property_that_nothing_names_are_no_reduced_physics():
+    # a *DISTRIBUTION TABLE or *FILM PROPERTY nothing uses was flagged as reduced physics
+    deck = HEX_MODEL + "{}*Step\n*Static\n{}*End Step\n"
+    table = "*Distribution Table, name=DT\nLENGTH\n"
+    prop = "*Film Property, name=FP\n1., 0.\n2., 100.\n"
+    for card, word in ((table, "*DISTRIBUTION TABLE that no *DISTRIBUTION names"),
+                       (prop, "*FILM PROPERTY that no *FILM, *SFILM or *CFILM line names"),
+                       (prop.replace("2., 100.", "1., 100."), "*FILM PROPERTY that no *FILM")):
+        body, conv, rep = convert_str(deck.format(card, ""))
+        assert [lv for lv, m in rep.entries if m.startswith(word)] == ["NOTE"], rep.text()
+        assert not conv.reduced_physics and not rep.n_commented and rep.n_warnings == 0, rep.text()
+        assert card.splitlines()[0].upper().split(",")[0] not in \
+            [ln.upper().split(",")[0] for ln in _live(body)]
+    # named, they are as before: by a distribution ccx does not get, and by a film line of
+    # either form, whatever its letters' case
+    named = table + "*Distribution, name=D, location=NODE, table=dt\n, 1.\n1, 1.\n"
+    _, conv, rep = convert_str(deck.format(named, ""))
+    assert "*DISTRIBUTION TABLE" in conv.reduced_physics, rep.text()
+    for line in ("*Film\nEALL, F1, 20., fp\n", "*Cflux\n*Cfilm\n1, 1., 20., Fp\n"):
+        _, conv, rep = convert_str(deck.format(prop, line))
+        assert "*FILM PROPERTY" in conv.reduced_physics and "no *FILM, *SFILM" not in rep.text(), \
+            rep.text()
+
+
+EMPTY_SET_DECK = """*Heading
+*Part, name=P
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=ALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=FIX
+1, 2, 3, 4
+*Nset, nset=TOP
+5, 6, 7, 8
+*Nset, nset=GHOST, generate
+100, 110, 1
+*Elset, elset=EGHOST, generate
+50, 60, 1
+*Solid Section, elset=ALL, material=M
+*Solid Section, elset=EGHOST, material=M
+*Surface, name=SG, type=ELEMENT
+EGHOST, S1
+*End Part
+*Assembly, name=A
+*Instance, name=I1, part=P
+*End Instance
+*End Assembly
+*Material, name=M
+*Elastic
+200000., 0.3
+*Initial Conditions, type=TEMPERATURE
+I1.GHOST, 20.
+I1.TOP, 20.
+*Step
+*Static
+*Boundary, op=NEW
+I1.FIX, ENCASTRE
+I1.GHOST, 1, 3
+*Cload
+I1.TOP, 3, 10.
+I1.GHOST, 3, 5.
+*Dsload
+I1.SG, P, 1.
+*Dload
+I1.EGHOST, GRAV, 9810., 0., 0., -1.
+*Node print, nset=I1.GHOST
+U
+*Node print, nset=I1.TOP
+U
+*El print, elset=I1.EGHOST
+S
+*End Step
+"""
+
+
+def test_cards_on_a_set_left_empty_are_left_out():
+    # a part's set whose GENERATE range names no label of the instance (or of a flat deck) is not
+    # written: every line and card naming it went to ccx, which stopped ('*ERROR reading
+    # *BOUNDARY: node set I1_GHOST'; probed on 2.23 and 2.24); left out with one warning per set
+    body, conv, rep = convert_str(EMPTY_SET_DECK)
+    text = rep.text()
+    assert "GHOST" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    for name, cards in (("node set I1_GHOST", "*INITIAL CONDITIONS line, *BOUNDARY line, *CLOAD line, *NODE PRINT card"),
+                        ("element set I1_EGHOST", "*SOLID SECTION card, *SURFACE line, *DLOAD line, *EL PRINT card")):
+        assert f"{cards} on {name} left out: the set is empty" in text, text
+    assert "a set of an instance holds that instance's nodes only" in text
+    assert "*BOUNDARY, OP=NEW" in body and "I1_TOP, 3, 10." in body and "I1_TOP, 20." in body
+    assert "ccx stops with 'element set" not in text and not conv.reduced_physics, text
+    # the flat deck: the same, without the instance's reason
+    flat = EMPTY_SET_DECK.replace("*Part, name=P\n", "").replace(
+        "*End Part\n*Assembly, name=A\n*Instance, name=I1, part=P\n*End Instance\n*End Assembly\n", "").replace("I1.", "")
+    body, conv, rep = convert_str(flat)
+    assert "GHOST" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    assert "on node set GHOST left out: the set is empty, as none of its labels names a node of the " \
+        "converted model, so" in rep.text(), rep.text()
+
+
+TWO_BLOCKS_DECK = """*Heading
+*Node
+1, 0,0,0
+2, 1,0,0
+3, 1,1,0
+4, 0,1,0
+5, 0,0,1
+6, 1,0,1
+7, 1,1,1
+8, 0,1,1
+21,0,0,1
+22,1,0,1
+23,1,1,1
+24,0,1,1
+25,0,0,2
+26,1,0,2
+27,1,1,2
+28,0,1,2
+*Element, type=C3D8, elset=A
+1, 1,2,3,4,5,6,7,8
+*Element, type=C3D8, elset=B
+2, 21,22,23,24,25,26,27,28
+*Material, name=S
+*Elastic
+1000., 0.3
+*Solid Section, elset=A, material=S
+*Solid Section, elset=B, material=S
+*Nset, nset=ABOT
+1,2,3,4
+*Nset, nset=ATOP
+5,6,7,8
+*Nset, nset=BBOT
+21,22,23,24
+*Nset, nset=BTOP
+25,26,27,28
+{con}*Step
+*Static
+*Boundary
+{held}, 1, 3
+*Cload
+{load}, 1, 1.
+{load}, 3, -.5
+*Node print, nset={held}, totals=YES
+RF
+*End Step
+"""
+
+
+def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
+    # PR 65's review: ccx's RF at a held node leaves out what a deck's own constraint carries to
+    # it (probed on 2.23 and 2.24: the total over the held face 0 for (-4, 0, 2)): a *TIE's held
+    # master face, either face of an *EQUATION or *MPC PIN; not where the held face is no term
+    # (the total right). A held *TIE slave is not tied by ccx at all (the loaded block floats,
+    # |u| 3e14): reduced physics
+    eq = "*Equation\n" + "".join(f"2\n{d}, {k}, 1., {i}, {k}, -1.\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8))
+                                  for k in (1, 2, 3))
+    mpc = "*MPC\n" + "".join(f"PIN, {d}, {i}\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8)))
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    short = "is short: part of their reaction goes through equations"
+    # (a *TIE on solids is the converter's rows: both sides lose what they carry, warned once)
+    for con, held, load, what in ((eq, "ATOP", "BTOP", "(*EQUATION terms)"), (eq, "BBOT", "ABOT", "(*EQUATION terms)"),
+                                  (mpc, "ATOP", "BTOP", "(*MPC nodes)"), (mpc, "BBOT", "ABOT", "(*MPC nodes)"),
+                                  (tie, "ATOP", "BTOP", "(a *TIE's equations)"), (tie, "BBOT", "ABOT", "(a *TIE's equations)"),
+                                  (eq, "ABOT", "BTOP", None), (mpc, "ABOT", "BTOP", None), (tie, "ABOT", "BTOP", None)):
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=con, held=held, load=load))
+        text = " ".join(rep.text().split())
+        assert (short in text) == (what is not None) and (what is None or what in text), (held, con[:9], text)
+        assert text.count(short) <= 1 and "a *BOUNDARY holds" not in text, text
+        assert not conv.reduced_physics, conv.reduced_physics
+    with _ties_left_to_ccx():                   # (a tie left on ccx's *TIE card)
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="ATOP", load="BTOP"))
+        assert "(a *TIE's master nodes)" in " ".join(rep.text().split()) and not conv.reduced_physics
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT"))
+        text = " ".join(rep.text().split())
+        assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a " \
+            "displacement" in text and "4 of them are held in all three, so not tied at all" in text, text
+        assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
+
+
+LEGACY_BESIDE_COUPLING_DECK = """*HEADING
+legacy kinematic coupling beside a *COUPLING on one reference node
+*NODE, NSET=NALL
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+100, 0.5, 0.5, 1.5
+11, 0, 0, 1
+12, -1, 0, 1
+13, -1, 1, 1
+14, 0, 1, 1
+21, 1, 0, 1
+24, 1, 1, 1
+25, 1.5, 0, 1
+26, 1.5, 1, 1
+22, 2, 0, 1
+23, 2, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*ELEMENT, TYPE=S4, ELSET=SHA
+2, 11, 12, 13, 14
+*SHELL SECTION, ELSET=SHA, MATERIAL=M
+0.1
+*ELEMENT, TYPE=S4, ELSET=SHB
+3, 21, 25, 26, 24
+4, 25, 22, 23, 26
+*SHELL SECTION, ELSET=SHB, MATERIAL=M
+0.1
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1e-3
+*KINEMATIC COUPLING, REF NODE=100
+5, 1, 3
+6, 1, 3
+7, 1, 3
+8, 1, 3
+11, 1, 6
+14, 1, 6
+*SURFACE, NAME=SB2, TYPE=NODE
+21
+24
+*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2
+*KINEMATIC
+1, 3
+*BOUNDARY
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+12, 1, 6
+13, 1, 6
+22, 1, 3
+23, 1, 3
+*STEP
+*STATIC
+*CLOAD
+100, 1, 5.
+100, 3, 1.
+100, 4, 1.
+100, 5, 2.
+25, 3, -0.05
+26, 3, -0.05
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+def test_legacy_kinematic_coupling_beside_a_coupling_merges_per_member():
+    # PR 67's review: a legacy *KINEMATIC COUPLING whose shell members couple rotations, beside a
+    # *COUPLING of translations on the same reference node, stayed two couplings (warned,
+    # reduced physics; probed 2.35x max |u| off one card on 2.23 and 2.24): now one card of every
+    # member's DOFs, written as one coupling of the translations with each member's rotations
+    # tied on their own; the *COUPLING's shell nodes 21, 24 stay hinges (clamped: 23 % off)
+    body, conv, rep = convert_str(LEGACY_BESIDE_COUPLING_DECK)
+    assert not conv.reduced_physics, conv.reduced_physics
+    assert "coupling the same translations, their members different rotations" in " ".join(rep.text().split())
+    cpl = [ln for ln in body.splitlines() if ln.startswith("*COUPLING")]
+    assert len(cpl) == 1, cpl
+    name = A.parse_keyword_line(cpl[0])[1]["SURFACE"]
+    assert sorted(map(int, _card_at(body, f"*SURFACE, TYPE=NODE, NAME={name}"))) == [5, 6, 7, 8, 11, 14, 21, 24]
+    tied = {int(ln.split(",")[0]) for i, ln in enumerate(body.splitlines()) if body.splitlines()[i - 2:i - 1] == ["*EQUATION"]
+            and ", 100, " in ln}
+    assert tied == {11, 14}, tied
+    # the translations alike, the *COUPLING on the solid with '1, 6': the same merge
+    other = LEGACY_BESIDE_COUPLING_DECK.replace("5, 1, 3\n6, 1, 3\n7, 1, 3\n8, 1, 3\n", "").replace(
+        "14, 1, 6\n", "14, 1, 6\n21, 1, 3\n24, 1, 3\n").replace("SB2, TYPE=NODE\n21\n24\n", "SB2, TYPE=NODE\n5\n6\n7\n8\n").replace(
+        "*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 6\n")
+    _, conv, _ = convert_str(other)
+    assert not conv.reduced_physics, conv.reduced_physics
+    # other translations: still two couplings, warned
+    _, conv, _ = convert_str(LEGACY_BESIDE_COUPLING_DECK.replace("*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 2\n"))
+    assert conv.reduced_physics
+
+
+GROUNDED_REVOLUTE_DECK = """*HEADING
+cartesian connector with elasticity, its node a held by a REVOLUTE to ground
+*NODE
+1, 0., 0., 0.
+2, 0., 0., 0.
+3, 5., 0., 0.
+*ELEMENT, TYPE=MASS, ELSET=M
+1, 2
+2, 3
+*MASS, ELSET=M
+1.
+*ELEMENT, TYPE=CONN3D2, ELSET=C1
+101, 1, 2
+*ELEMENT, TYPE=CONN3D2, ELSET=C3
+103, , 1
+*ELEMENT, TYPE=CONN3D2, ELSET=C2
+102, , 3
+*ORIENTATION, NAME="Datum csys-1"
+0.8660254037844387, 0.5, 0., -0.5, 0.8660254037844387, 0.
+1, 0.
+*CONNECTOR SECTION, ELSET=C1, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR SECTION, ELSET=C2, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR BEHAVIOR, NAME=BEH
+*CONNECTOR ELASTICITY, COMPONENT=1
+100.,
+*CONNECTOR ELASTICITY, COMPONENT=2
+200.,
+*CONNECTOR ELASTICITY, COMPONENT=3
+400.,
+*NSET, NSET=NALL
+1, 2, 3
+*CONNECTOR SECTION, ELSET=C3
+REVOLUTE,
+*BOUNDARY
+1, 1, 3
+*CONNECTOR MOTION
+103, 4
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+2, 1, 10.
+2, 3, 10.
+3, 1, 10.
+3, 3, 10.
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+def test_connector_directions_warning_counts_a_grounded_connector():
+    # PR 67's review: the warning on a connector whose local directions follow a node without
+    # rotations of its own named the steps from *BOUNDARY cards alone, so a node whose rotations
+    # a REVOLUTE to ground holds (its component 4 fixed by a model-data *CONNECTOR MOTION) was
+    # named too; the cards are the same (both nodes' (0.0875, 0.0217, 0.025) on 2.23 and 2.24)
+    body, conv, rep = convert_str(GROUNDED_REVOLUTE_DECK)
+    assert "does not give for all three" not in rep.text() and not rep.n_warnings, rep.text()
+    # the revolute's rotation free: still named, saying what was counted
+    _, _, rep = convert_str(GROUNDED_REVOLUTE_DECK.replace("*CONNECTOR MOTION\n103, 4\n", ""))
+    text = " ".join(rep.text().split())
+    assert "does not give for all three in step(s) 1 (counted: *BOUNDARY cards, and a connector to " \
+        "ground that leaves the node no rotation;" in text, text
+
+
+def test_johnson_cook_damage_beside_a_surface_interaction():
+    # PR 61's review: ccx 2.23 counts a *SURFACE INTERACTION as a material, after the deck's
+    # (written before or after the plastic one), and gives it the *DAMAGE INITIATION card: it
+    # stopped ('a damage initiation model was defined for material SI for which no equivalent
+    # strain is calculated'; probed). For 2.23 the card is left out, for 2.24 kept and marked
+    # (2.24 DUCT 0.342)
+    si = "*Surface Interaction, name=SI\n*Friction\n0.1\n"
+    for deck in (HEX + JC_MATERIAL + si + JC_STEP, HEX + si + JC_MATERIAL + JC_STEP):
+        body, _, rep = convert_str(deck, ccx_version="2.23")
+        assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" not in body.splitlines(), body
+        assert "it counts *SURFACE INTERACTION SI as one, after the deck's materials" in " ".join(rep.text().split())
+        body, _, _ = convert_str(deck, ccx_version="2.24")
+        assert "needs ccx 2.24: ccx 2.23 gives *DAMAGE INITIATION to the deck's last material only\n" \
+            "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body, body
+    body, _, _ = convert_str(HEX + JC_MATERIAL + JC_STEP, ccx_version="2.23")
+    assert "*DAMAGE INITIATION, CRITERION=JOHNSON COOK" in body.splitlines()
+
+
+def test_review_201_held_tie_slave_counts_the_nodes_ccx_ties():
+    with _ties_left_to_ccx():     # (the *TIE route PR 71's rule is for)
+        # PR 71's review, 1: a held slave node beyond the tie's position tolerance is tied by neither
+        # program (ccx prints no 'not active'): no flag; ccx unties a held DOF alone (probed on 2.24:
+        # a slave face held in x only printed 'DOF 1 ... not active' for its 4 nodes, y and z tied)
+        tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+        far = TWO_BLOCKS_DECK.replace("*Element, type=C3D8, elset=B\n", "*Node\n31,5,0,0\n32,6,0,0\n33,6,1,0\n"
+                                      "34,5,1,0\n35,5,0,1\n36,6,0,1\n37,6,1,1\n38,5,1,1\n*Element, type=C3D8, elset=B\n"
+                                      "3,31,32,33,34,35,36,37,38\n")
+        far = far.replace("*Nset, nset=ABOT\n1,2,3,4\n", "*Nset, nset=ABOT\n1,2,3,4,31,32,33,34\n")
+        _, conv, rep = convert_str(far.format(con=tie, held="ABOT", load="BTOP").replace("*Cload\n", "*Boundary\n35, 1, 1\n*Cload\n"))
+        assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, (conv.reduced_physics, rep.text())
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT").replace(
+            "BBOT, 1, 3\n", "BBOT, 1, 1\nABOT, 2, 3\n"))
+        text = " ".join(rep.text().split())
+        assert "holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a displacement: ccx makes " \
+            "no tie equation in a held DOF (that DOF alone: the node's others stay tied)" in text, text
+        assert "not tied at all" not in text and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
+    # written as equations instead, the held slave nodes keep their BC and their tie (Abaqus moves
+    # the BC onto the master): no warning, no flag
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT").replace(
+        "BBOT, 1, 3\n", "BBOT, 1, 1\nABOT, 2, 3\n"))
+    assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, conv.reduced_physics
+
+
+def test_review_201_a_surface_emptied_with_its_set_goes_with_its_cards():
+    # PR 71's review, 2: a *SURFACE whose every line named an empty set stayed without lines, and a
+    # *TIE of it made ccx loop without end (2 GB of output, exit 231): the surface goes, and every
+    # card or line naming it (a *COUPLING with its *KINEMATIC)
+    deck = EMPTY_SET_DECK.replace("*End Part\n", "*Surface, name=STOP, type=ELEMENT\nALL, S2\n*End Part\n").replace(
+        "*End Assembly\n", "*Tie, name=T\nI1.SG, I1.STOP\n*Coupling, constraint name=C, ref node=I1.7, "
+        "surface=I1.SG\n*Kinematic\n1, 3\n*End Assembly\n")
+    body, conv, rep = convert_str(deck)
+    cards = "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")) + "\n"
+    assert "I1_SG" not in cards and "*TIE" not in cards and "*COUPLING" not in cards and "*KINEMATIC\n" not in cards, cards
+    assert "Surface I1_SG left out with *TIE line, *COUPLING card on it: every line of it names an empty set" \
+        in " ".join(rep.text().split()), rep.text()
+    assert not conv._tie_eq and "*EQUATION" not in cards      # (no rows for a tie of an emptied surface)
+    assert not conv.reduced_physics, conv.reduced_physics
+
+
+def test_review_201_an_equation_on_an_empty_set_is_left_out():
+    # PR 71's review, 3: an *EQUATION on a set left empty was written with the set's name, and ccx
+    # stopped on it: left out, warned (not the note on set names in equations)
+    deck = EMPTY_SET_DECK.replace("*End Part\n", "*Equation\n2\nGHOST, 1, 1., GHOST, 2, -1.\n*End Part\n")
+    body, conv, rep = convert_str(deck)
+    assert "*EQUATION" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**")), body
+    text = " ".join(rep.text().split())
+    assert "*EQUATION on node set I1_GHOST left out: the set is empty" in text and "2.23 accepts" not in text, text
+
+
+def test_review_201_the_converters_own_empty_set_gets_a_note():
+    # PR 71's review, 4: a set the converter made (its *EL PRINT of whole-element energies over a
+    # model of nodes alone) is no deck card: a note, without Abaqus' documentation
+    body, conv, rep = convert_str("*Node\n1, 0., 0., 0.\n*Step\n*Static\n*Output, history\n*Energy output\n"
+                                  "ALLIE\n*End Step\n")
+    text = " ".join(rep.text().split())
+    assert "on the converter's element set ABQ2CCX_ALL_ELEMENTS left out: the model has no element for it" \
+        in text and "Abaqus' documentation does not say" not in text, text
+    assert "ABQ2CCX_ALL_ELEMENTS" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**"))
 
 
 if __name__ == "__main__":

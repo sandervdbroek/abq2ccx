@@ -10108,9 +10108,12 @@ CCX_BUGS = {
     "quadratic_2d_body": "body loads on distorted quadratic 2-D elements are integrated at "
                          "2 x 2 points",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
+    "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
+                       "reduced-integration elements",
 }
 OBSERVED = []               # (defect, still there?, check) for each measurement of this process
 RUNNING = []                # the name of the check that is running
+CRASHED = []                # the checks of this process that raised, or ended their worker
 
 
 def bug_seen(bug, present):
@@ -10157,7 +10160,7 @@ def _arguments():
     ap.add_argument("--bugs", action="store_true",
                     help="run only the checks that measure a ccx defect and say for each "
                          "defect whether this ccx still has it (exit status 0 whatever they "
-                         "find)")
+                         "find, 1 where one of them crashes: it is named)")
     return ap
 
 
@@ -23493,7 +23496,8 @@ DYNAMIC_HOLD = ("*Node, nset=ALL\n" + "".join(f"{1 + 4 * i + 2 * j + k}, {float(
 
 @check("dynamic_from_stressed_state", "a cantilever loaded at its tip in a *STATIC step, then held "
        "in an implicit *DYNAMIC step: the tip stays put on C3D8 and, on ccx 2.24, on C3D8R; ccx 2.23 "
-       "loses the equilibrium on C3D8R, and the converter flags that for 2.23 (task 189 E1)")
+       "loses the equilibrium on C3D8R, and the converter flags that for 2.23",
+       bug="reduced_dynamic")
 def check_dynamic_from_stressed_state(ccx, env, tmp, shared):
     # ccx 2.23 computes a dynamic step's initial internal forces at the mass matrix's points on
     # reduced-integration elements (nonlingeo.c intscheme; fixed in 2.24): the preloaded C3D8R
@@ -23518,6 +23522,8 @@ def check_dynamic_from_stressed_state(ccx, env, tmp, shared):
             continue
         u0 = hist[0][1]
         drift = max(abs(u[1] - u0) for u in hist[1:]) / abs(u0)
+        if typ == "C3D8R":
+            bug_seen("reduced_dynamic", True if drift > 0.5 else False if drift < 1e-6 else None)
         bad = typ == "C3D8R" and not new
         ok = (drift > 0.5 if bad else drift < 1e-6) and flagged == bad
         print(f"{'PASS' if ok else 'FAIL'}  dynamic_from_stressed_state ({typ}, ccx {version}): static tip "
@@ -23899,6 +23905,199 @@ def check_spherical_orientation_solid(ccx, env, tmp, shared):
     return failures
 
 
+EMPTY_SET_DECK = """*Heading
+*Part, name=P
+*Node
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*Element, type=C3D8, elset=ALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*Nset, nset=FIX
+1, 2, 3, 4
+*Nset, nset=TOP
+5, 6, 7, 8
+*Nset, nset=GHOST, generate
+100, 110, 1
+*Elset, elset=EGHOST, generate
+50, 60, 1
+*Solid Section, elset=ALL, material=M
+*Solid Section, elset=EGHOST, material=M
+*Surface, name=SG, type=ELEMENT
+EGHOST, S1
+*Surface, name=STOP, type=ELEMENT
+ALL, S2
+*End Part
+*Assembly, name=A
+*Instance, name=I1, part=P
+*End Instance
+*Tie, name=T
+I1.SG, I1.STOP
+*End Assembly
+*Material, name=M
+*Elastic
+200000., 0.3
+*Step
+*Static
+*Boundary
+I1.FIX, ENCASTRE
+I1.GHOST, 1, 3
+*Cload
+I1.TOP, 3, 10.
+I1.GHOST, 3, 5.
+*Dsload
+I1.SG, P, 1.
+*Dload
+I1.EGHOST, GRAV, 9810., 0., 0., -1.
+*Node print, nset=I1.GHOST
+U
+*Node print, nset=I1.TOP
+U
+*El print, elset=I1.EGHOST
+S
+*End Step
+"""
+
+
+@check("empty_instance_set_cards", "cards on a part's set that names no label of its instance (left "
+       "empty), a *TIE of a surface on it among them, vs the deck without them: the deck runs, the "
+       "same displacements")
+def check_empty_instance_set_cards(ccx, env, tmp, shared):
+    # a part's *NSET / *ELSET GENERATE range beyond the part's labels leaves the instance's set
+    # empty; the *BOUNDARY, *CLOAD, *DSLOAD, *DLOAD lines, the section and the output requests on
+    # it stopped ccx ('node set I1_GHOST has not yet been defined'), and a *TIE of a surface on
+    # it made ccx loop without end once the surface had lost its lines: left out, warned
+    plain = EMPTY_SET_DECK
+    for cut in ("*Nset, nset=GHOST, generate\n100, 110, 1\n", "*Elset, elset=EGHOST, generate\n50, 60, 1\n",
+                "*Solid Section, elset=EGHOST, material=M\n", "*Surface, name=SG, type=ELEMENT\nEGHOST, S1\n",
+                "*Tie, name=T\nI1.SG, I1.STOP\n",
+                "I1.GHOST, 1, 3\n", "I1.GHOST, 3, 5.\n", "*Dsload\nI1.SG, P, 1.\n",
+                "*Dload\nI1.EGHOST, GRAV, 9810., 0., 0., -1.\n", "*Node print, nset=I1.GHOST\nU\n",
+                "*El print, elset=I1.EGHOST\nS\n"):
+        assert cut in plain, cut
+        plain = plain.replace(cut, "")
+    runs = [shared["review_run"](deck, tag, lambda p: dat_displacements(p))
+            for deck, tag in ((EMPTY_SET_DECK, "empty_set"), (plain, "empty_set_ref"))]
+    if None in runs:
+        return 1
+    got, ref = runs
+    err = max((abs(a - b) for n, v in ref.items() for a, b in zip(got.get(n, [math.inf] * 3), v)),
+              default=math.inf)
+    big = max(abs(x) for v in ref.values() for x in v)
+    if err <= 1e-6 * big:
+        print(f"PASS  empty_instance_set_cards: the deck runs, its top displacements those of the deck "
+              f"without the empty set's cards (|u| {big:.4g}, difference {err:.2g})")
+        return 0
+    print(f"FAIL  empty_instance_set_cards: displacements differ by {err:.4g} (|u| {big:.4g})")
+    return 1
+
+
+LEGACY_BESIDE_COUPLING_DECK = """*HEADING
+legacy kinematic coupling beside a *COUPLING on one reference node
+*NODE, NSET=NALL
+1, 0, 0, 0
+2, 1, 0, 0
+3, 1, 1, 0
+4, 0, 1, 0
+5, 0, 0, 1
+6, 1, 0, 1
+7, 1, 1, 1
+8, 0, 1, 1
+100, 0.5, 0.5, 1.5
+11, 0, 0, 1
+12, -1, 0, 1
+13, -1, 1, 1
+14, 0, 1, 1
+21, 1, 0, 1
+24, 1, 1, 1
+25, 1.5, 0, 1
+26, 1.5, 1, 1
+22, 2, 0, 1
+23, 2, 1, 1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*ELEMENT, TYPE=S4, ELSET=SHA
+2, 11, 12, 13, 14
+*SHELL SECTION, ELSET=SHA, MATERIAL=M
+0.1
+*ELEMENT, TYPE=S4, ELSET=SHB
+3, 21, 25, 26, 24
+4, 25, 22, 23, 26
+*SHELL SECTION, ELSET=SHB, MATERIAL=M
+0.1
+*MATERIAL, NAME=M
+*ELASTIC
+1000., 0.3
+*DENSITY
+1e-3
+*KINEMATIC COUPLING, REF NODE=100
+5, 1, 3
+6, 1, 3
+7, 1, 3
+8, 1, 3
+11, 1, 6
+14, 1, 6
+*SURFACE, NAME=SB2, TYPE=NODE
+21
+24
+*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2
+*KINEMATIC
+1, 3
+*BOUNDARY
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+12, 1, 6
+13, 1, 6
+22, 1, 3
+23, 1, 3
+*STEP
+*STATIC
+*CLOAD
+100, 1, 5.
+100, 3, 1.
+100, 4, 1.
+100, 5, 2.
+25, 3, -0.05
+26, 3, -0.05
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
+@check("legacy_coupling_beside_coupling", "a legacy *KINEMATIC COUPLING (shell members with rotations) "
+       "beside a *COUPLING of translations on one reference node vs one legacy card of all their lines")
+def check_legacy_coupling_beside_coupling(ccx, env, tmp, shared):
+    # the two cards stayed two couplings (2.35x max |u| off); now one card's coupling, each
+    # member's rotations tied on their own, the *COUPLING's shell nodes hinges
+    one = LEGACY_BESIDE_COUPLING_DECK.replace(
+        "*SURFACE, NAME=SB2, TYPE=NODE\n21\n24\n*COUPLING, CONSTRAINT NAME=CB2, REF NODE=100, SURFACE=SB2\n"
+        "*KINEMATIC\n1, 3\n", "").replace("14, 1, 6\n", "14, 1, 6\n21, 1, 3\n24, 1, 3\n")
+    assert one.count("*KINEMATIC") == 1, one
+    runs = [shared["review_run"](deck, tag, lambda p: dat_displacements(p))
+            for deck, tag in ((LEGACY_BESIDE_COUPLING_DECK, "legacy_beside"), (one, "legacy_one_card"))]
+    if None in runs:
+        return 1
+    got, ref = runs
+    err = max((abs(a - b) for n, v in ref.items() for a, b in zip(got.get(n, [math.inf] * 3), v)),
+              default=math.inf)
+    big = max(abs(x) for v in ref.values() for x in v)
+    if err <= 1e-6 * big:
+        print(f"PASS  legacy_coupling_beside_coupling: the same displacements as one card of all "
+              f"their lines (|u| {big:.4g}, difference {err:.2g})")
+        return 0
+    print(f"FAIL  legacy_coupling_beside_coupling: {err / big:.3g} of |u| off one card (|u| {big:.4g})")
+    return 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
@@ -23924,7 +24123,7 @@ def check_other_decks(ccx, env, tmp, shared):
     return failures
 
 
-Result = collections.namedtuple("Result", "name failures skipped observed seconds out err")
+Result = collections.namedtuple("Result", "name failures skipped observed seconds out err crashed")
 
 
 def run_check(c, ccx, env, tmp, stored):
@@ -23943,6 +24142,7 @@ def run_check(c, ccx, env, tmp, stored):
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"FAIL  {c.name}: the check raised {type(exc).__name__}: {exc}")
         print(traceback.format_exc(), end="")
+        CRASHED.append(c.name)
         failures = 1
     finally:
         RUNNING.pop()
@@ -23987,10 +24187,11 @@ def run_group(names, ccx, env, tmp, target):
     by_name = {c.name: c for c in CHECKS}
     stored, results = {}, []
     for name in names:
-        skips, seen = len(SKIPPED), len(OBSERVED)
+        skips, seen, crashes = len(SKIPPED), len(OBSERVED), len(CRASHED)
         with captured_output() as text:
             failures, seconds = run_check(by_name[name], ccx, env, tmp, stored)
-        results.append(Result(name, failures, SKIPPED[skips:], OBSERVED[seen:], seconds, *text))
+        results.append(Result(name, failures, SKIPPED[skips:], OBSERVED[seen:], seconds, *text,
+                              CRASHED[crashes:]))
     return results
 
 
@@ -24039,7 +24240,7 @@ def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
                 results = future.result()
             except Exception as exc:  # noqa: BLE001  (a worker process that ended, say)
                 results = [Result(c.name, 1, [], [], 0.0, f"FAIL  {c.name}: no result from its "
-                                  f"worker process ({type(exc).__name__}: {exc})\n", "")
+                                  f"worker process ({type(exc).__name__}: {exc})\n", "", [c.name])
                            for c in futures[future]]
             done.update({r.name: r for r in results})
             while waiting and waiting[0] in done:
@@ -24050,6 +24251,7 @@ def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
                 sys.stdout.flush()
                 SKIPPED.extend(r.skipped)
                 OBSERVED.extend(r.observed)
+                CRASHED.extend(r.crashed)
                 finished(r.name, r.failures, r.seconds)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
@@ -24072,7 +24274,8 @@ def bugs_table(checks, observed):
 
 
 def main(argv=()):
-    """Run the checks ``argv`` selects (none: all of them) against ccx; 1 if one fails."""
+    """Run the checks ``argv`` selects (none: all of them) against ccx; 1 if one fails (with
+    --bugs, only if one crashes)."""
     A._tolerant_stdio()                 # ccx's error lines may hold what cp1252 cannot show
     ap = _arguments()
     args = ap.parse_args(list(argv))
@@ -24093,7 +24296,7 @@ def main(argv=()):
               f"{', '.join(c.name for c in checks)}\n", flush=True)
 
     tmp = tempfile.mkdtemp(prefix="ccxconv_")
-    seen, start = len(OBSERVED), monotonic()
+    seen, crashes, start = len(OBSERVED), len(CRASHED), monotonic()
     try:
         failures, took = run_checks(checks, ccx, env, tmp, args.jobs, args.times)
     finally:
@@ -24103,7 +24306,11 @@ def main(argv=()):
               f"{monotonic() - start:.1f} s with --jobs {args.jobs}")
     if args.bugs:
         print("\n" + "\n".join([header[0]] + bugs_table(checks, OBSERVED[seen:])))
-        return 0
+        crashed = CRASHED[crashes:]
+        if crashed:
+            print(f"\n{len(crashed)} check(s) crashed, so what they measure is missing above "
+                  f"(see their FAIL lines): {', '.join(crashed)}")
+        return 1 if crashed else 0
     return closing_lines(failures)
 
 
