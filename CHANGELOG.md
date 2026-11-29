@@ -22,6 +22,12 @@ entries. The GitHub release notes use the same section.
   `*FRICTION` ran frictionless on ccx 2.24, without a message: the converter left the stick
   slope to ccx, and 2.24 no longer fills one in. The slope is now written, the value ccx 2.23
   used, so results on 2.23 do not change and 2.24 gives the same.
+* **Friction that barely held on ccx 2.23 either.** ccx 2.23's own slope is half the first
+  constant of the deck's first material, whichever that is. Where that is a material the
+  converter adds (the soft one of the knot beams for rigid couplings), has no stiffness, or is
+  below 1 % of the bodies in contact, the surfaces slid far before friction held. The slope is
+  now taken from the softest body in contact there, with a note giving the old value; results
+  on ccx 2.23 change for such decks (3 of the corpus decks), now on par with 2.24.
 * **Hyperelastic materials with a zero D2 or D3** (the usual Abaqus Yeoh card, and Ogden or
   polynomial forms of order 2 or 3) stopped ccx 2.24. Such a D is now written as 1e30, so its
   term vanishes as in Abaqus. On ccx 2.23 this changes results: 2.23 put a stiffer default in
@@ -1069,6 +1075,27 @@ entries. The GitHub release notes use the same section.
     deck's target (a build that says "Version DEVELOPMENT" cannot be told, as before).
   - Corpus, default target: 11 decks get a flag (E3 7, E1 2, E2 1, E4 1), all parse-only; 48
     decks with the `TYPE=SOLUTION` flag get the count line.
+
+* **`*FRICTION` stick slope repaired where 2.23's default is degenerate** (task 195) —
+  `_friction_slopes` keeps `elcon(1,1,1) / 2` but replaces it where material 1 is one of the
+  converter's force-free helpers (`HELPER_MATERIALS`: `ABQ2CCX_KNOT`, `ABQ2CCX_RIGID`), its first
+  constant is not positive, or it is below `STICK_SLOPE_FLOOR` (1 %) of the smallest first
+  constant of the materials under the interaction's `*CONTACT PAIR` surfaces
+  (`_friction_bodies`; helpers and `*USER MATERIAL`s are no reference): half that softest
+  body's first constant (no such body: the deck's softest own material), with a note per
+  interaction naming 2.23's value (for a 2.23 target: the results change against earlier
+  versions). An interaction no pair names keeps 2.23's value. `ccx_material_constants` reads
+  every material's first constant as ccx does (`ccx_first_material` uses it). Probed (a block
+  pressed and slid, slopes 1e-3 to 1e13 on 2.23 and 2.24): the friction force is slope x slip
+  x area up to mu N on both; a slope of E / 210 reaches mu N within 20 Abaqus elastic slips, E
+  / 2100 reaches 75 % of it after a tenth of the element; a large slope stopped
+  node-to-surface contact only beyond 5e3 x E. `validate_with_ccx.py friction_slope_knot_first` (new): a block under half its
+  friction limit with the knot material first holds (2.1e-5) on 2.23 and 2.24; the converter
+  before stopped on both ("too many cutbacks": the block slides off). Corpus: 3 decks change
+  (`torkian_tennis_surfcav` 0.5 -> 50, the knot material first; `sahmotaman_coldforging` /
+  `_upsetting` 0.5 -> 105000, a one-constant user material first), none gated;
+  `wang_s_lab_kirisoro` (5e-21) and `jasiuk_research_group_boundarycond_2` (the knot material)
+  keep theirs: no contact pair uses their interaction (their general contact is dropped).
 
 ## 1.7.0 (November 2026)
 

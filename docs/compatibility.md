@@ -217,7 +217,11 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   of a card only, so one card per integration point, values 7+ lost; 2.24 one card).
 * For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
   constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
-  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24); a zero `*HYPERELASTIC` D2 / D3 is
+  a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24), except where that is degenerate:
+  the first material is the converter's own (knot beams, rigid skins), has no positive first
+  constant, or is below 1 % of the bodies in contact; there half the softest body's first
+  constant (ccx's friction force is slope x slip up to mu p: with a slope of 1/2000 of the
+  bodies' modulus a pressed block slid a tenth of an element and carried 75 % of mu N); a zero `*HYPERELASTIC` D2 / D3 is
   written as 1e30 (2.24 stops on it; 2.23 put (0.1/mu0)^i there: a Yeoh cube at 20 % confined
   compression S11 -68.87 against the closed form's -40.71, now on both); `*CLOAD`, `*TEMPERATURE`
   and node-based `*INITIAL CONDITIONS` lines on nodes the deck lacks are left out (2.23 skipped

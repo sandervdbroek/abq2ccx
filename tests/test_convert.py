@@ -31945,6 +31945,133 @@ def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
     assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
 
 
+FRICTION_PAIR = """*NODE
+1, 0., 0., -1.
+2, 1., 0., -1.
+3, 1., 1., -1.
+4, 0., 1., -1.
+5, 0., 0., 0.
+6, 1., 0., 0.
+7, 1., 1., 0.
+8, 0., 1., 0.
+11, 0., 0., 0.
+12, 1., 0., 0.
+13, 1., 1., 0.
+14, 0., 1., 0.
+15, 0., 0., 1.
+16, 1., 0., 1.
+17, 1., 1., 1.
+18, 0., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EBOT
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=ETOP
+2, 11, 12, 13, 14, 15, 16, 17, 18
+{first}*Material, name=STEEL
+*Elastic
+210000., 0.3
+*Material, name=TOPMAT
+*Elastic
+{top}, 0.3
+*Solid Section, elset=EBOT, material=STEEL
+*Solid Section, elset=ETOP, material=TOPMAT
+*Surface, name=SMAST
+1, S2
+*Surface, name=SSLAV
+2, S1
+*Surface Interaction, name=SI
+*Surface Behavior, pressure-overclosure=LINEAR
+1.E6
+*Friction
+0.3,
+*Contact Pair, interaction=SI
+SSLAV, SMAST
+*Boundary
+1, 1, 3
+2, 1, 3
+3, 1, 3
+4, 1, 3
+*Step
+*Static
+*Dload
+2, P2, 10.
+*End Step
+"""
+# a first material on an element of its own (a dummy brick, held), before the deck's others
+SOFT_FIRST = ("*NODE\n31, 5., 5., 5.\n32, 6., 5., 5.\n33, 6., 6., 5.\n34, 5., 6., 5.\n35, 5., 5., 6.\n"
+              "36, 6., 5., 6.\n37, 6., 6., 6.\n38, 5., 6., 6.\n*ELEMENT, TYPE=C3D8, ELSET=EDUM\n"
+              "3, 31, 32, 33, 34, 35, 36, 37, 38\n*Material, name=AAA\n{card}\n"
+              "*Solid Section, elset=EDUM, material=AAA\n")
+
+
+def _friction_line(body):
+    return body.split("*FRICTION\n")[1].split("\n")[0]
+
+
+def test_friction_stick_slope_repaired_where_degenerate():
+    # task 195: ccx 2.23's default stick slope (half material 1's first constant) is kept, but
+    # repaired where it is degenerate: material 1 a converter helper (the knot beams'), its
+    # first constant not positive, or below 1 % of the softest body in contact's; then half
+    # that body's first constant (2.23's rule applied to it), with a note naming 2.23's value
+    deck = FRICTION_PAIR.format(first="", top="210000.")
+    body, conv, rep = convert_str(deck)
+    assert _friction_line(body) == "0.3, 105000.0" and "the value ccx 2.23 took when none is given" in \
+        rep.text() and "in place of" not in rep.text()
+    # a soft material first: 1. (below 1 % of 210000): the bodies' 105000.0
+    soft = FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"), top="210000.")
+    body, conv, rep = convert_str(soft)
+    assert _friction_line(body) == "0.3, 105000.0", body
+    said = [m for _, m in rep.entries if m.startswith("*FRICTION of interaction SI")]
+    assert said == ["*FRICTION of interaction SI: stick slope 105000.0 written, half the first constant of "
+                    "TOPMAT (the softest body in contact), in place of the one ccx 2.23 takes when none is "
+                    "given, 0.5 (half the first constant of AAA, the deck's first material): below 1% of "
+                    "TOPMAT's, so the surfaces slide far before the friction holds; this changes the results "
+                    "against earlier abq2ccx versions on ccx 2.23, which took that value (nearly "
+                    "frictionless)."], said
+    assert not other_reduced(conv)
+    _, _, rep = convert_str(soft, ccx_version="2.24")
+    assert "in place of the one ccx 2.23 takes" in rep.text() and "earlier abq2ccx versions" not in rep.text()
+    # ... at 2 % it is not degenerate: 2.23's value stays
+    body, _, _ = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n4200., 0.3"),
+                                                  top="210000."))
+    assert _friction_line(body) == "0.3, 2100.0"
+    # the softest body decides: a top block of 1000.
+    body, _, rep = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Elastic\n1., 0.3"),
+                                                    top="1000."))
+    assert _friction_line(body) == "0.3, 500.0" and "half the first constant of TOPMAT" in rep.text()
+    # material 1 stiffer than a body: not degenerate (2.23's 105000.0 on a body of 1000.)
+    body, _, _ = convert_str(FRICTION_PAIR.format(first="", top="1000."))
+    assert _friction_line(body) == "0.3, 105000.0"
+    # no positive first constant (a density-only first material): 2.23 frictionless, now repaired
+    body, conv, rep = convert_str(FRICTION_PAIR.format(first=SOFT_FIRST.format(card="*Density\n1."),
+                                                       top="210000."))
+    assert _friction_line(body) == "0.3, 105000.0" and "0, as AAA has no positive first constant, so " \
+        "the contact was frictionless: no friction at all" in rep.text() and \
+        "(frictionless)" in rep.text() and not other_reduced(conv), rep.text()
+    # a user material first: its constants are no moduli; the elastic bodies decide
+    body, _, rep = convert_str(FRICTION_PAIR.format(
+        first=SOFT_FIRST.format(card="*User Material, constants=1\n1."), top="210000."))
+    assert _friction_line(body) == "0.3, 105000.0" and "0.5 (half the first constant of AAA" in rep.text()
+    # the knot beams' material first (a TIE MPC of beam nodes makes knots): repaired, whatever
+    # its value
+    knots = FRICTION_PAIR.format(first=B2.replace("material=M", "material=BM").replace(
+        "name=M", "name=BM").replace("1000.,0.3", "500000.,0.3") + "*MPC\nTIE, 3, 2\n", top="210000.")
+    body, conv, rep = convert_str(knots)
+    assert conv._knots and body.index("*MATERIAL, NAME=ABQ2CCX_KNOT") < body.index("*MATERIAL, NAME=BM")
+    assert _friction_line(body) == "0.3, 105000.0" and "(half the first constant of ABQ2CCX_KNOT, the " \
+        "deck's first material, which the converter writes): a material of the converter's, not the " \
+        "deck's" in rep.text(), rep.text()
+    # an interaction that no contact pair names: its slope acts nowhere, left as before
+    free = soft.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", "")
+    body, _, rep = convert_str(free)
+    assert _friction_line(body) == "0.3, 0.5" and "in place of" not in rep.text()
+    # a slope the deck gives (ccx-style second field is not Abaqus'): Abaqus' second field is
+    # never passed on, so every *FRICTION gets one here; a ccx line with one is left alone
+    out = ["*MATERIAL, NAME=AAA", "*ELASTIC", "1., 0.3", "*SURFACE INTERACTION, NAME=SI", "*FRICTION",
+           "0.3, 77.", "*CONTACT PAIR, INTERACTION=SI, TYPE=NODE TO SURFACE", "S, M"]
+    _, conv, _ = convert_str(soft)
+    assert conv._friction_slopes(list(out)) == out
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

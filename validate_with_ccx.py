@@ -22028,6 +22028,50 @@ def check_friction_stick_slope(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+# FRICTION_BLOCKS held by friction under a side load, with two beams tied by an *MPC TIE far
+# away: their nodes become knots, so the converter's knot material is the deck's first (task 195)
+FRICTION_KNOT_FIRST = FRICTION_BLOCKS.replace("*Material, name=STEEL", """*Node
+101, 5., 5., 5.
+102, 6., 5., 5.
+103, 6., 5., 5.
+104, 7., 5., 5.
+*Element, type=B31, elset=BEAMS
+11, 101, 102
+12, 103, 104
+*Beam Section, elset=BEAMS, material=BM, section=RECT
+1., 1.
+0., 0., 1.
+*Material, name=BM
+*Elastic
+500000., 0.3
+*MPC
+TIE, 103, 102
+*Material, name=STEEL""").replace("NTOP, 2, 2\n", "NTOP, 2, 2\n101, 1, 6\n104, 1, 6\n").replace(
+    "*Boundary\nNTOP, 1, 1, 0.001\n", "*Cload\n15, 1, 0.375\n16, 1, 0.375\n17, 1, 0.375\n18, 1, 0.375\n").replace(
+    "*Node Print, nset=NTOP, totals=ONLY\nRF", "*Node Print, nset=NTOP\nU")
+
+
+@check("friction_slope_knot_first", "a block held by friction under half its limit side load, the "
+       "converter's soft knot material first in the deck: holds (ccx 2.23's default slope from that "
+       "material lets it slide)")
+def check_friction_slope_knot_first(ccx, env, tmp, shared):
+    # ccx 2.23's default stick slope is half the first material's first constant; here that is
+    # the knot beams' ABQ2CCX_KNOT (1e-6 of the deck's largest modulus, 0.5: slope 0.25, so
+    # the side load of 1.5 = 0.5 mu N would need a slip of 6 for the friction to carry it:
+    # the block slides off).  The repaired slope is half the softest body's in contact
+    # (105000): the block holds, its bottom moving by the stick slip 1.5 / 105000 and its own
+    # shear, about 3e-5, far below Abaqus' default elastic slip (0.005 of the face, 0.005).
+    got = shared["review_run"](FRICTION_KNOT_FIRST, "friction_slope_knot_first", dat_node_blocks)
+    if not got:
+        return 1
+    ux = [got[-1].get(n, [math.inf])[0] for n in (11, 12, 13, 14)]
+    ok = all(0.0 < u < 1e-4 for u in ux)
+    print(f"{'PASS' if ok else 'FAIL'}  friction_slope_knot_first (*FRICTION mu 0.3, the knot material "
+          f"first, side load 0.5 mu N): the block's bottom moves {max(ux):.3g} in x (held: the stick slip "
+          f"1.5 / 105000 and its shear, about 3e-5; with ccx 2.23's slope 0.25 it would slide 6)")
+    return 0 if ok else 1
+
+
 YEOH_CUBE = """*Heading
 A Yeoh cube with D2 = D3 = 0 in confined compression (task 177)
 *Node

@@ -2846,16 +2846,17 @@ CCX_FIRST_CONSTANT_CARDS = ("ELASTIC", "HYPERELASTIC", "HYPERFOAM", "USER MATERI
                             "DEFORMATION PLASTICITY")
 
 
-def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
-    """(name, first constant) of material 1 of a ccx deck (``lines``, no *INCLUDE) as ccx reads
-    it: the first *MATERIAL in the deck (ccx reads the material cards before the surface
-    interactions, which it numbers after them), its first constant elcon(1,1,1) the first value
-    of the first data line of its last card in CCX_FIRST_CONSTANT_CARDS (not a *USER MATERIAL,
-    TYPE=THERMAL, which ccx keeps in cocon: usermaterials.f) — for *ELASTIC,
-    TYPE=ENGINEERING CONSTANTS the D1111 elastics.f makes of E1 .. nu23 — and 0 without one
-    (a *DENSITY-only material).  (None, 0.0) without a *MATERIAL."""
+def ccx_material_constants(lines: Sequence[str]) -> "OrderedDict[str, Tuple[str, float, str]]":
+    """Every material of a ccx deck (``lines``, no *INCLUDE) in the order ccx numbers them (the
+    *MATERIAL cards of the model data: ccx reads the material cards before the surface
+    interactions, which it numbers after them): upper-case name -> (name, first constant
+    elcon(1,1,imat), the card it came from).  The first constant is the first value of the
+    first data line of the material's last card in CCX_FIRST_CONSTANT_CARDS (not a *USER
+    MATERIAL, TYPE=THERMAL, which ccx keeps in cocon: usermaterials.f) — for *ELASTIC,
+    TYPE=ENGINEERING CONSTANTS the D1111 elastics.f makes of E1 .. nu23 — and 0 without one (a
+    *DENSITY-only material; card "")."""
+    out: "OrderedDict[str, Tuple[str, float, str]]" = OrderedDict()
     name: Optional[str] = None
-    value = 0.0
     card = ""
     eng = False
     first = False                           # the next data line is the card's first
@@ -2866,10 +2867,9 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
         if t.startswith("*"):
             kw, params = parse_keyword_line(t)
             if kw == "MATERIAL":
-                if name is not None:
-                    break
                 name = (params.get("NAME") or "").strip()
-            elif kw == "STEP" and name is not None:
+                out.setdefault(name.upper(), (name, 0.0, ""))
+            elif kw == "STEP":
                 break
             card = kw if name is not None and kw in CCX_FIRST_CONSTANT_CARDS and not (
                 kw == "USER MATERIAL" and "".join((params.get("TYPE") or "").split()).upper() == "THERMAL") \
@@ -2878,7 +2878,7 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
                 .startswith("ENGINEERINGCONSTANTS")
             first = bool(card)
             continue
-        if not first:
+        if not first or name is None:
             continue
         first = False
         f = [x.strip() for x in t.split(",")]
@@ -2893,6 +2893,18 @@ def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
                 value = v[0]
         except (ValueError, ZeroDivisionError, IndexError):
             value = 0.0
+        out[name.upper()] = (name, value, card)
+    return out
+
+
+def ccx_first_material(lines: Sequence[str]) -> Tuple[Optional[str], float]:
+    """(name, first constant) of material 1 of a ccx deck (``lines``, no *INCLUDE) as ccx reads
+    it (ccx_material_constants: the first *MATERIAL in the deck, elcon(1,1,1)); (None, 0.0)
+    without a *MATERIAL."""
+    mats = ccx_material_constants(lines)
+    if not mats:
+        return None, 0.0
+    name, value, _card = next(iter(mats.values()))
     return name, value
 
 
@@ -48783,6 +48795,53 @@ class _PostPasses:
                                   "(ccx 2.23)")
         return res
 
+    # the converter's force-free helper materials (knot beams, rigid skins): their stiffness is
+    # the converter's choice, not the deck's (_friction_slopes)
+    HELPER_MATERIALS = (KNOT_SET, RIGID_SET)
+    # a material 1 whose first constant is below this fraction of the bodies' in contact gives a
+    # degenerate stick slope (_friction_slopes; the probe in its docstring)
+    STICK_SLOPE_FLOOR = 1e-2
+
+    def _friction_bodies(self, out: List[str]) -> Dict[str, List[str]]:
+        """Surface interaction (upper case) -> the materials (upper case) of the elements
+        under the slave and master surfaces of the *CONTACT PAIR cards of the written deck
+        ``out`` that name it, as its section cards give them (a composite's plies too)."""
+        mat_of: Dict[int, set] = {}
+        pairs: List[Tuple[str, List[str]]] = []
+        i = 0
+        while i < len(out):
+            t = out[i].strip()
+            if not t.startswith("*") or t.startswith("**"):
+                i += 1
+                continue
+            kw, params = parse_keyword_line(t)
+            data: List[str] = []
+            j = i + 1
+            while j < len(out) and not out[j].lstrip().startswith("*"):
+                if out[j].strip():
+                    data.append(out[j])
+                j += 1
+            if kw.endswith(" SECTION") and params.get("ELSET"):
+                mats = {(params.get("MATERIAL") or "").strip().upper()} - {""}
+                if "COMPOSITE" in params:
+                    mats |= {f[2].strip().upper() for f in (ln.split(",") for ln in data)
+                             if len(f) > 2 and f[2].strip()}
+                for e in self.geom.elset(params["ELSET"].strip()):
+                    mat_of.setdefault(e, set()).update(mats)
+            elif kw == "CONTACT PAIR" and params.get("INTERACTION"):
+                names = [x.strip() for ln in data for x in ln.split(",")[:2] if x.strip()]
+                pairs.append((params["INTERACTION"].strip().upper(), names))
+            i = j
+        bodies: Dict[str, List[str]] = {}
+        for inter, names in pairs:
+            got = bodies.setdefault(inter, [])
+            for surf in names:
+                for e in self._surface_elements(surf):
+                    for m in sorted(mat_of.get(e, ())):
+                        if m not in got:
+                            got.append(m)
+        return bodies
+
     def _friction_slopes(self, out: List[str]) -> List[str]:
         """The converted deck with the stick slope of every *FRICTION line that has none
         (handle_friction writes mu only) written as ccx 2.23 filled it in: half the first
@@ -48792,8 +48851,27 @@ class _PostPasses:
         reads *FRICTION before any *CONTACT PAIR, so without the slope the interaction is
         frictionless there without a message (probed: a block pushed sideways under pressure,
         a tangential reaction mu N on 2.23 and 0 on 2.24; with the slope written both mu N).
-        Where that first constant is not positive, ccx 2.23's slope was 0 and the interaction
-        frictionless in both: warned, the card left as it is."""
+
+        Repaired where that value is degenerate (task 195): material 1 is one of the
+        converter's force-free helpers (HELPER_MATERIALS: their stiffness is the converter's,
+        1e-6 of the deck's largest modulus for the knots), or its first constant is not
+        positive (2.23: slope 0, frictionless), or it is below STICK_SLOPE_FLOOR (1 %) of the
+        smallest first constant of the materials under the interaction's contact surfaces
+        (_friction_bodies; not the helpers, nor a *USER MATERIAL, whose constants are no
+        moduli).  The slope is then 2.23's own rule applied to that softest body instead of
+        material 1: half its first constant (no such body: the smallest of the deck's own
+        materials), with a note naming 2.23's value.  An interaction that no *CONTACT PAIR
+        names (general contact the converter drops) is left as before: its slope acts nowhere.  ccx's friction force grows as slope x
+        slip x area up to mu N (frictions.f / springforc_n2f.f: elcon(7) is the stick slope,
+        nothing else bounds it), so a slope far below the bodies' moduli lets them slide far
+        before friction holds.  Probed on a 1 x 1 x 1 steel block (E 210000) pressed on a base
+        at 10 MPa and slid 0.0025 (Abaqus' default elastic slip, 0.005 x the 0.5 face size)
+        and 0.05, mu 0.3 (mu N 3), HARD contact, on 2.23 and 2.24 alike: face-to-face slope
+        1e3 (E / 210) 1.56 at 0.0025 and 3 at 0.05, 1e4 3 / 3, 1e2 0.20 / 2.23, 10 0.021 / 0.40,
+        1 0.002 / 0.04; node-to-surface the same up to 3.34 / 3.41 (its own overshoot).  A
+        large slope did not stop either: face-to-face solved to 1e13, node-to-surface to 1e9
+        (2.24) / 1e11 (2.23), 5e3 x E.  Where nothing positive is found, 2.23's slope was 0
+        and the interaction frictionless in both: warned, the card left as it is."""
         at = [i for i, ln in enumerate(out) if ln[:1] == "*" and
               ln[1:].split(",")[0].strip().upper() == "FRICTION"]
         rows = [i + 1 for i in at if i + 1 < len(out) and out[i + 1][:1] not in ("*", "")]
@@ -48801,7 +48879,68 @@ class _PostPasses:
         if not rows:
             return out
         mat, e = ccx_first_material(out)
-        if not (e > 0 and math.isfinite(e)):
+        mats = ccx_material_constants(out)
+        helper = (mat or "").upper() in self.HELPER_MATERIALS
+        bodies = self._friction_bodies(out)
+
+        def usable(m: str) -> bool:
+            v = mats.get(m)
+            return v is not None and m not in self.HELPER_MATERIALS and v[2] != "USER MATERIAL" \
+                and v[1] > 0 and math.isfinite(v[1])
+
+        own = [m for m in mats if usable(m)]
+        old = e / 2.0 if e > 0 and math.isfinite(e) else 0.0
+        same = False
+        for i in rows:
+            inter = None                # the *SURFACE INTERACTION / *CHANGE FRICTION it belongs to
+            for j in range(i - 2, -1, -1):
+                if out[j][:1] == "*" and out[j][1:2] != "*":
+                    kw, params = parse_keyword_line(out[j].strip())
+                    if kw in ("SURFACE INTERACTION", "CHANGE FRICTION"):
+                        inter = (params.get("NAME") or params.get("INTERACTION") or "").strip().upper()
+                        break
+                    if kw not in ("SURFACE BEHAVIOR", "GAP CONDUCTANCE", "GAP HEAT GENERATION",
+                                  "CONTACT DAMPING", "FRICTION"):
+                        break
+            used = (inter or "") in bodies         # (an interaction no pair names: no repair)
+            ref = ([m for m in bodies[inter or ""] if usable(m)] or own) if used else []
+            low = min(ref, key=lambda m: mats[m][1]) if ref else None
+            soft = low is not None and old > 0 and e < self.STICK_SLOPE_FLOOR * mats[low][1]
+            if not (helper or old <= 0 or soft) or low is None:
+                if old <= 0:
+                    continue
+                x = old
+                same = True
+            else:
+                x = mats[low][1] / 2.0
+            slope = repr(x) if len(repr(x)) <= 20 else short_real(x, 13)
+            out[i] = f"{out[i].split(',')[0].strip()}, {slope}"
+            if x == old:
+                continue
+            was = (f"{short_real(old, 6)} (half the first constant of {mat}, the deck's first "
+                   f"material" + (", which the converter writes" if helper else "") + ")"
+                   if old > 0 else f"0, as {mat or 'its first material'} has no positive first "
+                   f"constant, so the contact was frictionless")
+            why = ("a material of the converter's, not the deck's" if helper else
+                   "no friction at all" if old <= 0 else
+                   f"below {self.STICK_SLOPE_FLOOR:.0%} of {mats[low][0]}'s, so the surfaces slide "
+                   f"far before the friction holds")
+            body = "the softest body in contact" if low in bodies[inter or ""] else \
+                "the softest material of the deck: no body in contact has a modulus"
+            change = (f"; this changes the results against earlier abq2ccx versions on ccx 2.23, "
+                      f"which took that value ({'frictionless' if old <= 0 else 'nearly frictionless'})"
+                      if not self.ccx_at_least("2.24") else "")
+            self.report.note(f"*FRICTION of interaction {inter or '?'}: stick slope {slope} written, "
+                             f"half the first constant of {mats[low][0]} ({body}), in place of the "
+                             f"one ccx 2.23 takes when none is given, {was}: {why}{change}.",
+                             once=True)
+        if same:
+            text = repr(old) if len(repr(old)) <= 20 else short_real(old, 13)
+            self.report.note(f"*FRICTION: stick slope {text} written, the value ccx "
+                             f"2.23 took when none is given (half the first constant of the deck's "
+                             f"first material, {mat}); ccx 2.24 takes none and would lose the "
+                             f"friction.", once=True)
+        if any(len(out[i].split(",")) < 2 or not out[i].split(",")[1].strip() for i in rows):
             why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
                    if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
                    "first material (") + f"{mat or 'none'}, which is {e:g} here)"
@@ -48809,14 +48948,6 @@ class _PostPasses:
                              f"frictionless in ccx. Give a stick slope (the second field of the ccx "
                              f"*FRICTION line).", once=True)
             self._reduces("*FRICTION (no stick slope: frictionless in ccx)")
-            return out
-        x = e / 2.0
-        slope = repr(x) if len(repr(x)) <= 20 else short_real(x, 13)
-        for i in rows:
-            out[i] = f"{out[i].split(',')[0].strip()}, {slope}"
-        self.report.note(f"*FRICTION: stick slope {slope} written, the value ccx 2.23 took when none "
-                         f"is given (half the first constant of the deck's first material, {mat}); "
-                         f"ccx 2.24 takes none and would lose the friction.", once=True)
         return out
 
     def _short_fields(self, out: List[str]) -> List[str]:
