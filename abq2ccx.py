@@ -49490,11 +49490,16 @@ class _Output:
                 ref = self._ref_node(b)
                 if ref in held and ref in carried and ref not in self._free_refs:
                     why.setdefault(ref, "coupling reference nodes that belong to an element")
-        for what, terms, lose in self._deck_constraint_terms(blocks):
-            # (every term held: the constraint carries nothing between free nodes)
-            if not terms <= held:
-                for n in sorted(lose & held & carried):
-                    why.setdefault(n, what)
+        cons = self._deck_constraint_terms(blocks)
+        if cons:
+            # (node, DOF) a *BOUNDARY holds: a constraint carries force to a held node only in a
+            # DOF it constrains there, and nothing where all its (node, DOF) terms are held
+            fixed = {(n, d) for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
+                     for ns, ds, _m in self._bc_records(b) for n in ns for d in ds}
+            for what, terms, lose in cons:
+                if not terms <= fixed:
+                    for n in sorted({n for n, d in lose & fixed} & carried):
+                        why.setdefault(n, what)
         if why:
             nodes = list(why)
             self.report.warn(f"RF at held node(s) {', '.join(map(str, nodes[:8]))}"
@@ -49507,8 +49512,9 @@ class _Output:
                              once=True)
 
     def _deck_constraint_terms(self, blocks: List[Block]) -> List[Tuple[str, set, set]]:
-        """(what, its nodes, those of them where ccx's RF leaves out what it carries) of each
-        constraint of the deck whose force ccx's RF at a held node leaves out (PR #65's review; probed on 2.23 and 2.24, two C3D8 blocks on coincident nodes, (4, 0,
+        """(what, its (node, DOF) terms, those where ccx's RF leaves out what it carries) of each
+        constraint of the deck whose force ccx's RF at a held node leaves out (a *TIE's and an
+        *MPC's: the translations) (PR #65's review; probed on 2.23 and 2.24, two C3D8 blocks on coincident nodes, (4, 0,
         -2) applied across the constraint, the total RF printed over the held face): a *TIE's
         master nodes (0 where held; a held slave node is not tied at all: _warn_held_tie_slaves),
         an *EQUATION's terms (0 where the held face is the independent one, and the dependent
@@ -49520,21 +49526,34 @@ class _Output:
         def nodes(toks) -> set:
             return {n for tok in toks if tok.strip() for n in (
                 [pint(tok)] if _INT_TOKEN(tok.strip()) else self._resolve_nodes(tok.strip())) if n > 0}
+
+        def moves(ns) -> set:
+            return {(n, d) for n in ns for d in (1, 2, 3)}
         for b in blocks:
             if b.keyword == "TIE" and not (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE")):
                 for r in merged_data_records(b):
                     f = [x.strip() for x in r]
                     if len(f) >= 2 and f[1] and (id(b), record_key(r)) not in self._tie_to_rigid:
-                        master = set(self._surface_member_nodes(f[1]))
-                        out.append(("a *TIE's master nodes", master | set(self._surface_member_nodes(f[0])),
-                                    master))
+                        master = moves(self._surface_member_nodes(f[1]))
+                        out.append(("a *TIE's master nodes",
+                                    master | moves(self._surface_member_nodes(f[0])), master))
             elif b.keyword == "EQUATION":
                 for eq in self._equation_terms(b):
-                    terms = nodes(tok for tok, _d, _c in eq)
+                    terms = set()
+                    for tok, dof, _c in eq:
+                        d = dof_number(dof)
+                        if d:
+                            terms.update((n, d) for n in nodes([tok]))
                     out.append(("*EQUATION terms", terms, terms))
             elif b.keyword == "MPC":
                 for r in merged_data_records(b):
-                    terms = nodes(r[1:])
+                    ns = sorted(nodes(r[1:]))
+                    terms = moves(ns)
+                    if r and r[0].strip().upper() == "LINK" and len(ns) == 2 and \
+                            all(n in self.geom.nodes for n in ns):
+                        # (a link carries force along its line only)
+                        d = vsub(self.geom.nodes[ns[1]], self.geom.nodes[ns[0]])
+                        terms = {(n, k + 1) for n in ns for k in range(3) if abs(d[k]) > 1e-9 * vnorm(d)}
                     out.append(("*MPC nodes", terms, terms))
         return out
 
