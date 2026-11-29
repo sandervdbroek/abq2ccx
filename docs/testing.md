@@ -4,14 +4,14 @@
 | --- | --- | --- | --- |
 | Unit tests | `python tests/test_convert.py` (or `pytest tests/`) | nothing | exact conversion behaviour on small inline decks and the bundled examples |
 | End-to-end | `python validate_with_ccx.py` | CalculiX | the converted examples solve and match independent references |
-| Corpus | `python corpus/fetch.py`, then `python tests/test_corpus.py` | network once; CalculiX for the solve test | 1052 real decks convert cleanly, keep their loads and solve; 29 of Abaqus' NAFEMS benchmark decks give their published answer |
+| Corpus | `python corpus/fetch.py`, then `python tests/test_corpus.py` | network once; CalculiX for the solve test | 1052 real decks convert cleanly, keep their loads and solve; 30 benchmark decks are checked against their published answers |
 | UMAT tier | `python corpus/fetch.py --umat`, then `ABQ2CCX_CCX_SRC=<ccx 2.23 src> python tests/test_corpus.py` | the user guide's `--abaqus-umat` build environment | 13 user-material decks solve in a ccx built with their own UMAT and match a twin or a published curve |
 
 Each layer skips cleanly when its prerequisite is missing, so the unit tests always run
 offline. Before handing over a change, run all three and check that
 `python docs/generate_reference.py` leaves `git diff` empty (the reference docs are
-generated: edit the generator, not the `.md`). The corpus solve test runs every gated deck
-in ccx and takes about ten minutes; run ccx under a file-size cap (`ulimit -f 4194304`) so
+generated: edit the generator, not the `.md`). The corpus tests take about 20 minutes, most of
+it ccx solving the gated decks; run ccx under a file-size cap (`ulimit -f 4194304`) so
 that a runaway job cannot fill the disk.
 
 **CI.** GitHub Actions ([`ci.yml`](../.github/workflows/ci.yml)) run on every pull request
@@ -24,12 +24,19 @@ defaults to the code page) with conda-forge's `calculix` 2.23 build 2 (`calculix
 on Windows built by MinGW GCC against the UCRT), so CI solves with the ccx the checks were
 written on (Ubuntu packages 2.21; later conda-forge builds of 2.23 add fixes made after its
 release). Two more legs run the same with conda-forge's `calculix` 2.24; they may fail without
-failing the workflow. Every leg keeps its `validate.log` as an artifact. The two 2.23 runs agree
+failing the workflow. That build is not upstream's 2.24 source as it is: the feedstock patches
+face-to-face `TABULAR` contact (upstream's gives no contact force), rotational DOFs on plane-
+element nodes and many malformed inputs (an `*ERROR` and exit 201 instead of a crash). Run the
+suite on it locally the same way, `CCX=<env>/bin/ccx python3 validate_with_ccx.py` (macOS arm64,
+29 Nov 2026: every check passes). Its Linux and Windows legs SKIP `transform_knot_dynamic`: ccx
+reads amplitude numbers it never set for a knot's SPCs at a `*DYNAMIC` step after another step
+(upstream's `knotmpc.f`, 2.23 and 2.24 alike), which there crashes every time, on macOS at
+random. Every leg keeps its `validate.log` as an artifact. The two 2.23 runs agree
 to every printed digit except how NaN is spelled (`-NAN` on Linux, `-NAN(IND)` on Windows)
 and the sixth digit of one buckling factor. ARPACK converges it only to `*BUCKLE`'s default
 accuracy of 1 %, so each platform's BLAS lands on its own value: 223458 on Linux, 223460 on
-Windows, 223459 on macOS. The corpus stays local: it downloads 1052 decks and needs ten
-minutes of ccx. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
+Windows, 223459 on macOS. The corpus stays local: it downloads 1052 decks and needs about 20
+minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
 on a SKIP that is not on its `EXPECTED_SKIPS` list (its last line is the SKIP total): a SKIP can
 hide a regression.
 
@@ -75,8 +82,8 @@ dangling set, surface, material, orientation or amplitude reference.
 
 ## 2. End-to-end — `validate_with_ccx.py`
 
-Converts the examples, runs them in CalculiX (found as `--run` finds it: `$CCX`, `PATH`,
-FreeCAD, PrePoMax and bConverged installs, Homebrew/MacPorts) and compares the results with
+Converts the examples, runs them in CalculiX (found as `--run` finds it: `$CCX`, `PATH`, the
+install folders of programs that ship ccx, Homebrew/MacPorts) and compares the results with
 references that do not come from the converter. It prints one `PASS`/`FAIL` line per check.
 Each check reads something ccx must solve for (a free node's motion, a reaction, a stress, an
 eigenvalue), and a run counts as solved only if the solve judge (below) finds each step
@@ -92,7 +99,8 @@ those checks and the ones they `need`. `shared` holds `shared_helpers()` (`revie
 `same`, ...) and the results a check leaves for later ones.
 
 The run opens with ccx's path and version, and a warning when the version is not one of
-`abq2ccx.CCX_VERSIONS`. A check that expects another result of a newer ccx asks
+`abq2ccx.CCX_VERSIONS`. Every check converts for the ccx that runs (`TARGET`, as `--run`
+converts: `abq2ccx.ccx_target_for` of its version) unless it names a version. A check that expects another result of a newer ccx asks
 `ccx_since(ccx, env, "2.24")` (a build whose version cannot be read, `Version DEVELOPMENT`,
 counts as the newest). ccx gets one thread, whatever the shell sets, unless a check sets
 `OMP_NUM_THREADS`; eigenvalues and buckling factors of two decks are compared to 1e-6
@@ -228,6 +236,11 @@ counts as the newest). ccx gets one thread, whatever the shell sets, unless a ch
 | `knot_axial`, `transformed_beam_moment` (generated) | a slender `B31` cantilever with a knotted tip pulled; a tip moment about a `*TRANSFORM` axis off the section axes | P L/E A; the moment's global components on a knot | 1e-6; 1e-7 of \|u\| (before: 1.3e-2; 4x) |
 | `composite_shell`, `assembly_two_blocks` | accepted and solved; a node moves | — | — |
 
+The table is not every check: `python validate_with_ccx.py --list` names all 141 with a line
+each, among them those of single ccx defects and of the differences between 2.23 and 2.24
+(friction, a zero hyperelastic D2, the explicit increment, material cards, orientations,
+rotations and springs).
+
 ## 3. Corpus — `corpus/` and `tests/test_corpus.py`
 
 [`corpus/manifest.py`](../corpus/manifest.py) lists 1052 genuine Abaqus decks: 1022 from
@@ -254,6 +267,10 @@ Each entry has its URL, license, what it exercises, and:
 | `umat=dict(...)` | the [UMAT tier](#the-umat-tier)'s recipe: the deck's UMAT sources (`repo`, pinned in `UMAT_SOURCES`), the files to `build`, `fflags`, `patch`, `stretch` / `uexternaldb`, `reduced_physics` besides the UMAT, and a `twin` or `reference` to match |
 
 The tests:
+
+Every test converts for the ccx the gate runs (`gate_target()`: `abq2ccx.ccx_target_for` of
+its version, as `--run` converts), for 2.23 without one: the manifest's flags are those of the
+2.23 conversion.
 
 * `test_corpus_converts` — every deck converts without a crash and with no dangling
   reference. Always runs.
@@ -325,8 +342,9 @@ cost.
 
 ### Census: what changes between two ccx binaries
 
-[`tools/corpus_census.py`](../tools/corpus_census.py) converts each gated deck once (`--all`:
-every deck; `--only NAME,...`) and runs it in each `--ccx` as the gate does, `--jobs` decks at
+[`tools/corpus_census.py`](../tools/corpus_census.py) converts each gated deck once per
+target (`--all`: every deck; `--only NAME,...`), for each `--ccx` its own version as `--run`
+converts, and runs it in each `--ccx` as the gate does, `--jobs` decks at
 once (3). Each binary gets a JSON-lines file with every deck's verdict, first `*ERROR`, seconds
 and a fingerprint of its results; a stopped run goes on where it was. `--compare` prints the
 verdicts that changed and the results more than 1e-4 apart. A deck's ccx run can take about
@@ -377,11 +395,13 @@ The decks' own expectations stay as they are: a stock ccx stops on the UMAT (or 
 
 30 decks are Abaqus' own benchmark decks: NAFEMS tests of the Abaqus 2017 Benchmarks Manual,
 from the documentation mirror at abaqus-docs.mit.edu (Dassault Systèmes' decks, fetched on
-demand and not redistributed). The 29 that run carry a `reference`, as does the corpus's copy
-of Abaqus' LE1 `CPS3` deck: a quantity, where ccx writes it (a `.frd` nodal stress or
-temperature, `.dat` eigenfrequencies, integration-point stresses or displacements), the
-NAFEMS target and Abaqus' published result for the deck's own mesh. `test_corpus_references`
-runs them in ccx and compares; `python tests/test_corpus.py` prints the comparison.
+demand and not redistributed). That mirror has been gone since November 2026, so
+`corpus/fetch.py` cannot fetch them anew. The 29 that run carry a `reference`, as does the
+corpus's copy of Abaqus' LE1 `CPS3` deck: a quantity, where ccx writes it (a `.frd` nodal
+stress or temperature, `.dat` eigenfrequencies, integration-point stresses or displacements),
+the NAFEMS target and Abaqus' published result for the deck's own mesh.
+`test_corpus_references` runs them in ccx and compares; `python tests/test_corpus.py` prints
+the comparison.
 
 The yardstick is Abaqus' result for the same mesh: it has the same discretization error, so
 the tolerance only covers what the two codes do differently with one mesh — ccx's
