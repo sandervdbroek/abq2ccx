@@ -1184,6 +1184,18 @@ def _wrap(text: str, width: int) -> List[str]:
     return lines or [""]
 
 
+def size_key(x: float) -> float:
+    """|x| to 10 significant digits: a sort by it keeps values that are equal but for round-off
+    (symmetric coupling nodes: 0.5 and 0.49999999999999994) in their given order, the same on
+    every platform (sorted is stable)."""
+    return float(f"{abs(x):.10g}")
+
+
+def by_size(terms: Sequence[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
+    """Equation terms (node, DOF, coefficient), the largest coefficient first (size_key)."""
+    return sorted(terms, key=lambda t: -size_key(t[2]))
+
+
 def _listed(items: List[str], show: int) -> str:
     """'a, b and c', or 'a, b, c and 4 more' past ``show`` items."""
     shown, more = items[:show], len(items) - show
@@ -3171,10 +3183,17 @@ ELASTIC_VALUES = {"ISOTROPIC": 2, "ISO": 2, "ORTHOTROPIC": 9, "ORTHO": 9, "ENGIN
 
 
 def temperature_dependent(block: Block) -> bool:
-    """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION card tabulates
-    its values at more than one temperature; True when its rows do not read."""
+    """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION / *PLASTIC card
+    tabulates its values at more than one temperature; True when its rows do not read.  A
+    *PLASTIC row is the yield stress, the plastic strain, then the temperature (not for the
+    Johnson-Cook or user hardening, which have no temperature rows)."""
     typ = (block.param("TYPE") or "ISOTROPIC").strip().upper()
-    if block.keyword in ("HYPERELASTIC", "HYPERFOAM"):
+    if block.keyword == "PLASTIC":
+        if (block.param("HARDENING") or "ISOTROPIC").replace(" ", "").upper() not in \
+                ("ISOTROPIC", "KINEMATIC", "COMBINED"):
+            return False
+        nvals = 2
+    elif block.keyword in ("HYPERELASTIC", "HYPERFOAM"):
         nvals = hyper_values(block)
         if nvals is None:
             return False
@@ -13047,6 +13066,13 @@ class _Mesh:
             if len(b.data) > 1 and dof_line(b.data[0]) and self._elset_types(b) == {"DASHPOTA"}:
                 b = Block(b.keyword, b.params, b.data[1:])
             return self.passthrough(self._linear_dashpot(b, b.data))
+        if not self._elset_types(b):            # (_plan_dashpots left them all out)
+            kept = OrderedDict((k, v) for k, v in b.params.items()       # (_settle_instance_axes)
+                               if not (k == "ORIENTATION" and (v or "").strip().upper() in self._axes_unused))
+            return self._comment_out("*DASHPOT card of DASHPOT1 / DASHPOT2 elements all left out (see "
+                                     "above): commented out (ccx stops on a card naming an empty "
+                                     "element set).", [emit_keyword("DASHPOT", kept)] + list(b.data),
+                                     False, warn=False)
         params = OrderedDict((k, v) for k, v in b.params.items() if k != "ORIENTATION")
         nb = self._linear_dashpot(Block(b.keyword, params, b.data[1:]), b.data[1:])
         return [emit_keyword("DASHPOT", nb.params)] + list(nb.data)
@@ -13349,6 +13375,13 @@ class _Mesh:
         would average the element normals at the new node).  A line for a pre-tension cut
         element at its last node names that node's copy, the element's end now
         (_plan_pretension_cuts)."""
+        if (b.param("TYPE") or "").replace(" ", "").upper() == "CONTACTSURFACE":
+            return self._commented(b, "*NORMAL, TYPE=CONTACT SURFACE (alternative normals of an "
+                                      "Abaqus/Standard master surface) commented out: ccx has no "
+                                      "such normals and would read the surface name as an element "
+                                      "number (it stops); its contact uses the master faces' own "
+                                      "normals.", "*NORMAL, TYPE=CONTACT SURFACE (ccx uses the master "
+                                                  "faces' own normals)")
         moved = {(c["elem"], c["node"]): c["copy"] for c in self._pt_cuts.values()}
         data, empty = [], []
         for ln in b.data:
@@ -14908,6 +14941,8 @@ class _Mesh:
                 out.append(Block(b.keyword, OrderedDict([("NAME", name), ("TYPE", typ)]),
                                  data).placed(b))
                 self._register_surface(out[-1])
+                self._combined_sources[name.strip().upper()] = {
+                    self._surface_key(x) for rec in merged_data_records(b) for x in rec if x}
                 what = "faces" if typ == "ELEMENT" else "nodes"
                 self.report.note(f"*SURFACE, COMBINE -> the {what} it combines, listed (ccx has no "
                                  f"surface operations).", once=True)
@@ -15204,6 +15239,28 @@ class _Mesh:
                          once=True)
         return ["*GAP CONDUCTANCE", "0., 0."]
 
+    def _overclosure_as_hard(self, b: Block, law: str) -> List[str]:
+        """PRESSURE-OVERCLOSURE=HERTZ / JKR (Abaqus' laws for discrete element analysis) and
+        SCALE FACTOR (Abaqus/Explicit general contact's scaled default stiffness) are no ccx law:
+        ccx warns on the parameter and stops for want of a law.  Written as HARD, Abaqus' default
+        (ccx's linear penalty), without the data line: SCALE FACTOR only scales that default's
+        stiffness (a note), HERTZ / JKR are another force-overclosure curve (reduced physics)."""
+        params = OrderedDict((k, v) for k, v in b.params.items()
+                             if k not in ("PRESSURE-OVERCLOSURE", "DEPENDENCIES"))
+        params["PRESSURE-OVERCLOSURE"] = "HARD"
+        out = self.passthrough(Block(b.keyword, params, []))
+        if law == "SCALEFACTOR":
+            self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=SCALE FACTOR (Abaqus/Explicit's "
+                             "scaled default contact stiffness) written as HARD: ccx's own penalty "
+                             "stiffness, without the scale factors.", once=True)
+            return out
+        self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}: Abaqus' {law} law for "
+                         f"discrete element analysis is no ccx law (ccx stops on the card); written "
+                         f"as HARD, ccx's linear penalty contact.", once=True)
+        self._reduces(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law} taken as HARD (another "
+                      f"contact law)")
+        return out
+
     def handle_surface_behavior(self, b: Block) -> List[str]:
         """``*SURFACE BEHAVIOR`` of a *SURFACE INTERACTION.  ccx reads TABULAR and EXPONENTIAL
         laws differently from Abaqus:
@@ -15225,6 +15282,8 @@ class _Mesh:
           TABULAR table, ccx's own law is kept, as reduced physics."""
         si = self._card_si.get(id(b))
         law = (b.param("PRESSURE-OVERCLOSURE") or "").replace(" ", "").upper()
+        if law in ("HERTZ", "JKR", "SCALEFACTOR"):
+            return self._overclosure_as_hard(b, law)
         recs = [r for r in merged_data_records(b) if r]
         if si is None or law not in ("TABULAR", "EXPONENTIAL") or not recs or \
                 b.has("NO SEPARATION") or has_field_dependence(b):
@@ -18111,6 +18170,19 @@ class _Mesh:
         npts += npts[::-1] if b.has("SYMMETRIC") else []
         return dict(block=b, elset=elset, plies=plies, elems=elems, stack=self._stack_direction(b),
                     solid=True, npts=npts)
+
+    def _layers_turn(self, b: Block) -> bool:
+        """Whether a layer of composite solid section ``b`` turns the section's axes: a nonzero
+        angle, or a *DISTRIBUTION of angles (_solid_ply_axes needs fixed axes for those; a
+        blank field, angle 0 or an *ORIENTATION name take axes ccx's own card carries)."""
+        if not b.has("COMPOSITE"):
+            return False
+        for _t, _m, f in self._section_layers(b):
+            f = (f or "").strip().upper()
+            angle = _ply_angle(f) if f else 0.0
+            if angle or angle is None and f not in self.orientations and f in self._dist_cards:
+                return True
+        return False
 
     def _solid_ply_axes(self, b: Block, mat: str, field: str, elems: Sequence[int] = ()
                         ) -> Union[None, str, Tuple[Vec, Vec], Dict[int, Tuple[Vec, Vec]]]:
@@ -22227,6 +22299,7 @@ class _Materials:
         self._damage_224_only: set = set()          # cards kept that only ccx 2.24 reads
         materials: List[str] = []
         plastic: set = set()
+        mohr: set = set()                          # materials with a *MOHR COULOMB card
         cards: List[Tuple[Block, Optional[str], bool]] = []
         mat: Optional[str] = None
         for i, b in enumerate(blocks):
@@ -22242,6 +22315,8 @@ class _Materials:
                 if kw in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM"):
                     self._mat_moduli.setdefault(mat.upper(), (kw, " ".join(
                         (b.param("MODULI") or "LONG TERM").split()).upper()))
+            if kw.startswith("MOHR COULOMB") and mat is not None:
+                mohr.add(mat.upper())
             if kw == "PLASTIC" and mat is not None and self._plastic_kept(b):
                 plastic.add(mat.upper())
             elif kw == "DAMAGE INITIATION":
@@ -22254,7 +22329,12 @@ class _Materials:
                 cards.append((b, mat, evolution))
         steps = [step.star_proc for step in self.steps]
         bad = next(((n, p) for n, p in enumerate(steps, 1) if p not in ("STATIC", "DYNAMIC")), None)
-        last = materials[-1] if materials else None
+        # the one used Mohr-Coulomb material _mohr_coulomb_last writes last, where nothing
+        # (a *SURFACE INTERACTION) counts after it: ccx 2.23's last material then
+        used_mc = sorted(m for m in mohr if m in self._used_materials)
+        self._mc_last = used_mc[0] if len(used_mc) == 1 and not any(
+            b.keyword == "SURFACE INTERACTION" for b in blocks) else None
+        last = self._mc_last or (materials[-1] if materials else None)
         after = self._materials_after_deck(blocks) if cards else None
         new = self.ccx_at_least("2.24")            # (2.24: each card in its own material)
         kept: set = set()                          # materials with a card kept (2.23: one in all)
@@ -22271,6 +22351,11 @@ class _Materials:
             elif new:
                 if m.upper() != last or after or kept:      # (2.23 would not read it there)
                     self._damage_224_only.add(id(b))
+            elif m.upper() != last and last == self._mc_last:
+                why = (f"ccx 2.23 gives every *DAMAGE INITIATION card, and every *MOHR COULOMB "
+                       f"card, to the last *MATERIAL it reads (probed), and material {last}, whose "
+                       f"Mohr-Coulomb behaviour changes the solution, is written last, so it "
+                       f"cannot evaluate this one (ccx 2.24 reads each in its own material)")
             elif m.upper() != last:
                 why = (f"ccx 2.23 gives every *DAMAGE INITIATION card to the deck's last "
                        f"*MATERIAL ({last}), not to the one it follows (probed), so it cannot "
@@ -24375,6 +24460,49 @@ class _Materials:
         self._reduces_223("temperature-dependent *HYPERFOAM (ccx 2.23 reads the temperature from "
                           "the wrong field)")
 
+    def _warn_structural_base_motion(self, deck: "EmittedDeck") -> None:
+        """Warn (reduced physics) of a *BASE MOTION in a *MODAL DYNAMIC step of a model whose base,
+        the nodes its *BOUNDARY cards hold, has beam or shell nodes: ccx 2.23 and 2.24 move
+        nothing then (probed: a B31 and an S4 cantilever clamped at one end stay still, 1e-16,
+        where direct integration of the same base motion moves the tip 0.02 / 0.013; a C3D8
+        cantilever's base moves): ccx expands those nodes and holds them by equations, not by
+        the plain SPCs its base motion acts on."""
+        if not self._rot_nodes:
+            return
+        last = max((k for k, st in enumerate(deck.steps, 1) if st.proc is not None and
+                    st.proc.keyword == "MODAL DYNAMIC" and any(c.keyword == "BASE MOTION" for c in st.cards)),
+                   default=0)
+        if not last:
+            return
+        sets = self._mesh_sets.read(deck)
+        for c in deck.cards:
+            if c.keyword != "BOUNDARY" or c.step > last:
+                continue
+            for rec in c.records():
+                if rec and rec[0]:
+                    hit = next((n for n in sets.members("NSET", rec[0]) or [] if n in self._rot_nodes), None)
+                    if hit is not None:
+                        self.report.warn(f"*BASE MOTION in a *MODAL DYNAMIC step of a model held at beam or "
+                                         f"shell nodes (e.g. node {hit}): ccx moves nothing then (probed: "
+                                         f"B31 and S4 cantilevers stay still, where direct integration moves "
+                                         f"them; solid bases move). Use a *DYNAMIC step with the motion as a "
+                                         f"*BOUNDARY there.", once=True)
+                        self._reduces("*BASE MOTION on beam or shell nodes in a modal step (no response in ccx)")
+                        return
+
+    def _warn_explicit_membranes(self) -> None:
+        """Warn (reduced physics) of membrane elements in an explicit dynamic step: ccx 2.23 and
+        2.24 move them wrongly (probed: an M3D4 / M3D4R strip in free fall drops 0.33-0.36 of
+        g t^2 / 2, by its thickness; the same strip in an implicit *DYNAMIC step is exact)."""
+        if not self._steps_now.explicit:
+            return
+        hit = next((e for e, (t, _c) in self.geom.elements.items() if ccx_type(t).startswith("M3D")), None)
+        if hit is not None:
+            self.report.warn(f"Membrane elements (e.g. element {hit}) in an explicit dynamic step: ccx moves "
+                             f"them wrongly (probed: a strip in free fall drops about a third of g t^2 / 2; "
+                             f"in an implicit *DYNAMIC step it is exact).", once=True)
+            self._reduces("membrane elements in an explicit dynamic step (ccx moves them wrongly)")
+
     def _warn_223_modal_steps(self, deck: "EmittedDeck") -> None:
         """Two ccx 2.23 (target) defects of modal steps that ccx 2.24 fixes:
 
@@ -26420,6 +26548,9 @@ class _Axes:
                 own = self._solid_section_orientation(s)
                 if own:
                     plain.setdefault(own, []).append(s)
+                    if s.has("COMPOSITE"):      # (the other orientations its layers name)
+                        rest |= {f.strip().upper() for _t, _m, f in self._section_layers(s)
+                                 if f and _ply_angle(f) is None and f.strip().upper() != own}
                     continue
             rest |= names | ({f.strip().upper() for _t, _m, f in self._section_layers(s) if f}
                              if s.has("COMPOSITE") else set())
@@ -26446,7 +26577,11 @@ class _Axes:
                     ang_dist = rot[1].strip().upper()
             turned = bool(rot) and ang_dist is None and self._orient_rotation.get(name) and \
                 self._orient_rotation[name][1] != 0.0
-            if not (system == "SPHERICAL" or system == "CYLINDRICAL" and turned or ang_dist):
+            # (a cylindrical system without a turn: ccx's own card is exact for plain sections and
+            # for plies that take the section's axes as they are, but a layer angle turns them
+            # about fixed axes (_solid_ply_axes), so only composite sections with such a layer)
+            plies_only = system == "CYLINDRICAL" and not turned and not ang_dist
+            if not (system == "SPHERICAL" or system == "CYLINDRICAL" or ang_dist):
                 continue
             if name not in plain or name not in self.orientations or self._orientation_points(b) is None:
                 if ang_dist:
@@ -26457,14 +26592,17 @@ class _Axes:
             # card names it too (a shell or membrane section, whose own route turns it into axes
             # cards; a composite layer; a connector, spring or coupling): the deck's card stays
             # for them, and handle_orientation writes it or says why not
-            shared = name in other or name in rest
+            takers = [x for x in plain[name] if self._layers_turn(x)] if plies_only else plain[name]
+            if not takers:
+                continue
+            shared = name in other or name in rest or len(takers) < len(plain[name])
             if ang_dist and shared:
                 self._ang_dist_why[name] = ("a card other than a section names it too" if name in other
                                             else "a section other than a plain *SOLID SECTION names it too")
             if not ang_dist:
                 if not self._mat_symmetry:
                     self._plan_material_symmetry(blocks)
-                if all(self._direction_free(s) for s in plain[name]):
+                if all(self._direction_free(s) for s in takers):
                     continue        # (it loses nothing as handle_orientation writes it: _plan_shell_axes)
             angles = None
             if ang_dist:
@@ -26479,7 +26617,7 @@ class _Axes:
                 axis = 1
             a, bb, sysname = self.orientations[name]
             lines, axis_off, centre_off, spread = [], [], [], 0.0
-            members = dedup(e for s in plain[name] for e in self._existing(s.param("ELSET") or ""))
+            members = dedup(e for s in takers for e in self._existing(s.param("ELSET") or ""))
             for e in members:
                 conn = [n for n in self.geom.elements[e][1] if n in self.geom.nodes]
                 if not conn:
@@ -26563,7 +26701,7 @@ class _Axes:
                 own = self._fresh_name(f"{base}_SOLID", taken)
                 taken.add(own)
                 copy = Block("ORIENTATION", OrderedDict([("NAME", own)]), [dist]).placed(b)
-                for sec in plain[name]:
+                for sec in takers:
                     self._point_solid_section(sec, name, own)
                 added.append((b, copy))
                 self._register_orientation(copy)
@@ -26574,7 +26712,7 @@ class _Axes:
                 b.params.pop("LOCAL DIRECTIONS", None)   # (its lines went with the rest)
                 b.data = [dist]
                 self._register_orientation(b)
-                for sec in plain[name]:
+                for sec in takers:
                     self._point_solid_section(sec, name, name)
             # the per-element axes carry the turn; its axis stays, about which a composite's
             # layer angles turn (_solid_ply_axes: Abaqus 2017 "Orientations", composite solids)
@@ -26582,6 +26720,8 @@ class _Axes:
             self._orient_rotation[own] = (axis if rot else 1, 0.0)
             self._point_axes[own] = (a, bb, sysname, (axis if rot else 1, 0.0))
             what = ("a spherical system" if system == "SPHERICAL" else
+                    "a cylindrical system on composite solid sections whose layers turn it (by "
+                    "an angle about fixed axes)" if plies_only else
                     "a cylindrical system with an additional rotation" if not ang_dist else
                     "an additional rotation by a *DISTRIBUTION of angles")
             whom = f" for its plain solid sections (as {own})" if shared else ""
@@ -26604,7 +26744,7 @@ class _Axes:
         fields = [(f or "").strip().upper() for _t, _m, f in self._section_layers(s)]
         names = {f for f in fields if f and _ply_angle(f) is None}
         if sec:
-            return sec if names <= {sec} else ""
+            return sec          # (a layer naming another orientation keeps it: _point_solid_section)
         return names.pop() if len(names) == 1 and fields and all(f in names for f in fields) else ""
 
     def _point_solid_section(self, s: Block, name: str, to: str) -> None:
@@ -30298,7 +30438,7 @@ class _Dofs:
                 ax = self._mpc_frame(n)
                 v = tuple(sum(coef.get((n, j + 1), 0.0) * ax[j][k] for j in range(3)) for k in range(3))
                 out += [(str(m), str(k), f"{x:.12g}") for m, k, x in
-                        sorted(self._dir_terms(n, v, plan), key=lambda t: -abs(t[2]))]
+                        by_size(self._dir_terms(n, v, plan))]
             elif (n, d) in once:
                 out.append((str(n), str(d), text[(n, d)]))
             elif abs(c) > 1e-12 * big:
@@ -30820,9 +30960,9 @@ class _Constraints:
         node ind's."""
         e = vunit(vsub(self.geom.nodes[dep], self.geom.nodes[ind]))
         if dep not in self._transformed and ind not in self._transformed:
-            ks = sorted((k for k in range(3) if abs(e[k]) > 1e-12), key=lambda k: -abs(e[k]))
+            ks = sorted((k for k in range(3) if abs(e[k]) > 1e-12), key=lambda k: -size_key(e[k]))
             return [(dep, k + 1, e[k]) for k in ks] + [(ind, k + 1, -e[k]) for k in ks]
-        sides = [sorted(self._dir_terms(n, vscale(e, s), plan), key=lambda t: -abs(t[2]))
+        sides = [by_size(self._dir_terms(n, vscale(e, s), plan))
                  for n, s in ((dep, 1.0), (ind, -1.0))]
         if dep in self._transformed and ind not in self._transformed:
             sides.reverse()
@@ -32090,6 +32230,8 @@ class _Constraints:
         named = {b.uparam("SURFACE") for b in blocks
                  if "why" not in self._dist_plans.get(id(b), {"why": 1})}
         named = {s for s in named if self.surfaces.get(s, ("",))[0].startswith("NODE")}
+        # (and the surfaces a COMBINE of them lists: its lines carry their weights)
+        named |= {k for s in named for k in self._combined_sources.get(s, ()) if k}
         for b in blocks if named else ():
             if b.keyword in ("SURFACE", "NODE", "ELEMENT", "NSET", "ELSET") or \
                     "why" not in self._dist_plans.get(id(b), {"why": 1}):
@@ -32477,7 +32619,7 @@ class _Constraints:
                   for n in plan["members"]]
             top = max((vnorm(v) for _, v in vs), default=0.0)
             terms = [t for n, v in vs if vnorm(v) > 1e-12 * top for t in self._dir_terms(n, v, plan=True)]
-            return sorted(terms, key=lambda t: -abs(t[2]))
+            return by_size(terms)
         fr = self._mpc_frame(ref)
         tframe = fr if isinstance(fr, tuple) else unit
         rows = [self._dir_terms(ref, tframe[k], plan=True) + members(tframe[k], 0)
@@ -32498,7 +32640,7 @@ class _Constraints:
         rot_rows = []
         for c in axes:
             head = [(tgt, j + 1 + off, vdot(c, frame[j])) for j in range(3) if abs(vdot(c, frame[j])) > 1e-12]
-            rot_rows.append(sorted(head, key=lambda t: -abs(t[2])) + members(c, 1))
+            rot_rows.append(by_size(head) + members(c, 1))
         if isinstance(own, tuple) and plan["axes"] is None:
             rot_rows = self._ccx_dependent_order(rot_rows, own)
         return rows + rot_rows
@@ -43458,10 +43600,29 @@ class _Loads:
                          "its own and stops where one face or node DOF is loaded from two of them "
                          "(probed).", once=True)
 
+    def _check_mode_count(self, b: Block) -> None:
+        """Warn where the number of modes on the data line of *FREQUENCY / *BUCKLE ``b`` is not a
+        positive whole number ('2.5', '0', 'nan', 'inf'): Abaqus rejects the step, and ccx 2.23 and
+        2.24 stop on it ('*ERROR reading *FREQUENCY', 'less than 1 eigenvalue requested';
+        probed).  A blank field is Abaqus' own (a frequency range given instead)."""
+        recs = merged_data_records(b)
+        tok = recs[0][0].strip() if recs and recs[0] else ""
+        if not tok:
+            return
+        try:
+            v = float(tok)
+        except ValueError:
+            v = math.nan
+        if not (math.isfinite(v) and v >= 1.0 and v == int(v)):
+            self.report.warn(f"*{b.keyword}: the number of modes '{tok}' is not a positive whole "
+                             f"number: Abaqus rejects the step, and ccx stops on it. Correct the "
+                             f"deck.", once=True)
+
     def handle_frequency(self, b: Block) -> List[str]:
         """``*FREQUENCY``: ccx's card knows SOLVER / STORAGE / GLOBAL / CYCMPC.  Abaqus'
         EIGENSOLVER, NORMALIZATION, SIM, ACOUSTIC COUPLING, ... are dropped.  The data line
         holds what ccx reads of each eigensolver's (_frequency_line)."""
+        self._check_mode_count(b)
         if id(b) in self._matrix_steps:
             return self._matrix_storage(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
@@ -43650,6 +43811,7 @@ class _Loads:
         differs only in field 2; the Lanczos layout (n, min, max, block size, ...) from
         field 2 on — those fields are blanked so ccx uses its defaults.  Noted: ccx returns the
         factors nearest 1, not the lowest (buckle_factor_warning)."""
+        self._check_mode_count(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
         solver = (b.param("EIGENSOLVER") or "SUBSPACE").strip().upper()
         for k, v in b.params.items():
@@ -49408,6 +49570,119 @@ class _PostPasses:
     # cards ccx reads a material name from: MATERIAL= (sections), and a composite layer line's
     # third field (*SHELL SECTION / *MEMBRANE SECTION, COMPOSITE)
     _LAYER_MATERIAL_CARDS = ("SHELL SECTION", "MEMBRANE SECTION")
+    # cards ccx reads in its last input group that count a material of their own
+    _REST_MATERIAL_CARDS = ("SPRING", "DASHPOT", "MASS", "GAP")
+
+    def _mohr_coulomb_last(self, deck: EmittedDeck) -> EmittedDeck:
+        """ccx reads *MOHR COULOMB (HARDENING) in its last input group (readinput.c knows no
+        group for it), after every *MATERIAL and every *SURFACE INTERACTION (a material for ccx
+        too), and among the *SPRING, *DASHPOT, *MASS and *GAP cards (a material each) in deck
+        order, and gives it to the last material counted then (mohrcoulombs.f: nmat), whichever
+        *MATERIAL it follows (task 197: on the first of two materials a cube stayed elastic, -100
+        where it yields at -17.32, ccx 2.23 and 2.24).  A Mohr-Coulomb material no section uses
+        changes nothing in Abaqus: its Mohr-Coulomb cards are commented out (a note), so ccx
+        gives them to no other material.  A used one's cards are written after the last
+        *MATERIAL's, exact when nothing else counts after it; else, or with two used Mohr-Coulomb
+        materials (one is the last at most), warned and flagged.  ccx 2.23 gives a *DAMAGE
+        INITIATION to the last material too (_plan_material_cards keeps it only there): written
+        last, the Mohr-Coulomb material, whose behaviour changes the solution, would take another
+        material's damage criterion (PR #61 review: DUCT 3.90 on the soil, 0 on the steel), so
+        _plan_material_cards leaves out another material's damage card for a 2.23 target (only
+        its output is lost; _mc_last) and marks it as needing ccx 2.24 for a 2.24 one (2.24 reads
+        it in its material)."""
+        opts = MATERIAL_OPTION_CARDS | {"MOHR COULOMB HARDENING", "DEFORMATION PLASTICITY",
+                                        "ELECTRICAL CONDUCTIVITY", "MAGNETIC PERMEABILITY",
+                                        "FLUID CONSTANTS", "SPECIFIC GAS CONSTANT"}
+        mats: List[List[EmittedCard]] = []
+        prev: Optional[EmittedCard] = None
+        for c in deck.model:
+            if c.keyword == "MATERIAL":
+                mats.append([c])
+            elif mats and c.keyword in opts and mats[-1][-1] is prev:
+                mats[-1].append(c)
+            prev = c
+        mc = [m for m in mats if any(c.keyword.startswith("MOHR COULOMB") for c in m)]
+        if not mc:
+            return deck
+
+        def name(m: List[EmittedCard]) -> str:
+            return (m[0].params.get("NAME") or "").strip()
+
+        def comment(c: EmittedCard, why: str) -> None:
+            deck.swap(c.line, [f"** abq2ccx: {why}", "** " + deck.lines[c.line].strip()])
+            for i in c.rows:
+                deck.swap(i, ["** " + deck.lines[i].strip()])
+        users = self._emitted_material_users(deck)
+        for m in [m for m in mc if name(m).upper() not in users]:
+            for c in m:
+                if c.keyword.startswith("MOHR COULOMB"):
+                    comment(c, f"*{c.keyword} of material {name(m)}, which no section uses: "
+                               f"commented out (ccx would give it to another material)")
+            self.report.note(f"*MOHR COULOMB of material {name(m)}, which no section uses: commented "
+                             f"out, which changes nothing (ccx gives a *MOHR COULOMB card to the "
+                             f"last material it counts, whichever it follows).", once=True)
+        mc = [m for m in mc if name(m).upper() in users]
+        if not mc:
+            return deck.edited()
+        names = ", ".join(name(m) for m in mc)
+        if len(mc) > 1:
+            self.report.warn(f"*MOHR COULOMB on materials {names}: ccx gives every *MOHR COULOMB "
+                             f"card to the last material it counts, so at most one of them gets "
+                             f"its own data.", once=True)
+            self._reduces("*MOHR COULOMB on more than one material (ccx gives it to one)")
+            return deck.edited()
+        block, last = mc[0], mats[-1]
+        end = last[-1].last
+        later = sorted({c.keyword for c in deck.cards if c.keyword == "SURFACE INTERACTION" or
+                        (c.keyword in self._REST_MATERIAL_CARDS and c.line < end)})
+        if later:
+            self.report.warn(f"*MOHR COULOMB of material {names}: ccx gives it to the last material "
+                             f"it counts, which is a *{' / *'.join(later)} of this deck (ccx counts "
+                             f"them as materials after the *MATERIAL cards), so the material is "
+                             f"left without it.", once=True)
+            self._reduces(f"*MOHR COULOMB of material {names} (ccx gives it to another material)")
+            return deck.edited()
+        if block is last:
+            return deck.edited()
+        damaged = [(m, c) for m in mats if m is not block for c in m if c.keyword == "DAMAGE INITIATION"]
+        if damaged and not self.ccx_at_least("2.24"):     # (_plan_material_cards did not foresee it)
+            self.report.warn(f"*MOHR COULOMB of material {names}: ccx 2.23 gives it, and the "
+                             f"*DAMAGE INITIATION kept on material {name(damaged[0][0])}, to the "
+                             f"last material it reads; that one keeps the damage criterion, so "
+                             f"material {names} is left without its Mohr-Coulomb data.", once=True)
+            self._reduces(f"*MOHR COULOMB of material {names} (ccx gives it to another material)")
+            return deck.edited()
+        for m, c in damaged:                    # (2.24 reads it in its material, 2.23 would not)
+            if not deck.lines[c.line - 1].startswith(NEEDS_224_MARK):
+                deck.insert_before(c, [f"{NEEDS_224_MARK}: ccx 2.23 gives *DAMAGE INITIATION to "
+                                       f"the deck's last material only"])
+        lines = list(deck.lines[block[0].line:block[-1].last + 1])
+        for i in range(block[0].line, block[-1].last + 1):
+            deck.swap(i, [])
+        at = end + 1                            # (after the last material's commented cards,
+        while at < len(deck.lines) and deck.lines[at].lstrip().startswith("**") and \
+                not deck.lines[at].startswith(NEEDS_224_MARK):  # not a mark of the next card)
+            at += 1
+        deck.insert_at(at, lines)
+        self.report.note(f"Material {names} written after the other materials: ccx gives a *MOHR "
+                         f"COULOMB card to the last material it reads.", once=True)
+        return deck.edited()
+
+    @staticmethod
+    def _emitted_material_users(deck: EmittedDeck) -> set:
+        """The materials (upper case) a section card of the converted deck names: MATERIAL=, and
+        a composite's layer lines (their third field)."""
+        used: set = set()
+        for c in deck.cards:
+            if not c.keyword.endswith("SECTION"):
+                continue
+            m = (c.params.get("MATERIAL") or "").strip().upper()
+            if m:
+                used.add(m)
+            if "COMPOSITE" in c.params:
+                used |= {r[2].strip().upper() for r in (ln.split(",") for ln in c.data)
+                         if len(r) > 2 and r[2].strip()}
+        return used
 
     def _prefixed_material_names(self, deck: EmittedDeck) -> EmittedDeck:
         """Materials ccx stores under a prefixed name, renamed where it would mix them up.  ccx
@@ -49484,11 +49759,12 @@ class _PostPasses:
         return deck.edited()
 
     def _table_temperatures(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
-        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC or *HYPERFOAM tabulates its values over
-        temperature, with no temperatures at all: Abaqus' temperature is then 0 everywhere and
-        the properties are read there; ccx 2.23 without any temperature takes the table's first
-        row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected 0.03255 where E
-        2000 gives 0.01628).  Every node of the emitted *NODE cards gets 0 (ccx wants one at each
+        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC tabulates its
+        values over temperature, with no temperatures at all: Abaqus' temperature is then 0
+        everywhere and the properties are read there; ccx 2.23 without any temperature takes the
+        table's first row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected
+        0.03255 where E 2000 gives 0.01628; task 197: yield 10 at -100 and 30 at 100, ccx 2.23
+        and 2.24 yield at 10 for Abaqus' 20).  Every node of the emitted *NODE cards gets 0 (ccx wants one at each
         node once any is given: checktemp), so ccx interpolates at 0 as Abaqus does; a
         temperature-independent model is unchanged by it.  Left alone: a deck with a step
         *TEMPERATURE (an earlier pass gives it the default initial temperatures, or, for FILE=,
@@ -49501,7 +49777,7 @@ class _PostPasses:
                 or any(c.keyword == "TEMPERATURE" for c in deck.cards) or not deck.steps:
             return deck
         dep = next((b for b in model_data(blocks) if b.keyword in
-                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM")
+                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC")
                     and temperature_dependent(b)), None)
         if dep is None:
             return deck
@@ -49516,8 +49792,9 @@ class _PostPasses:
             ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{name}, 0."])
         self.report.note(f"*INITIAL CONDITIONS, TYPE=TEMPERATURE written for every node at 0, Abaqus' "
                          f"default: the *{dep.keyword} data depend on temperature, which Abaqus reads at "
-                         f"0 where no temperature is given, ccx 2.23 at its first row (probed: a cube "
-                         f"twice as soft).", once=True)
+                         f"0 where no temperature is given, ccx at its first row ("
+                         + ("probed on 2.23 and 2.24: the first row's yield stress" if dep.keyword ==
+                            "PLASTIC" else "probed on 2.23: a cube twice as soft") + ").", once=True)
         return deck.edited()
 
     def _heat_after_mechanical(self, deck: EmittedDeck, heat: EmittedCard) -> None:
@@ -52014,6 +52291,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._mat_moduli: Dict[str, Tuple[str, str]] = {}
         self._damage_224_only: set = set()
         self._jc_damage_kept = False
+        self._mc_last: Optional[str] = None        # the Mohr-Coulomb material written last
         # id(*EXPANSION, TYPE=ANISO) written as TYPE=ORTHO -> its material's name
         self._expansion_as_ortho: Dict[int, str] = {}
         # id(*ELASTIC) -> (TYPE of its material's ORTHO/ANISO *EXPANSION, material name)
@@ -52100,6 +52378,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._dist_plans: Dict[int, dict] = {}     # ... written as *EQUATIONs (_plan_distributing)
         self._dcoup: Dict[int, List[dict]] = {}    # legacy *DISTRIBUTING COUPLING -> its plans
         self._dist_weighted: set = set()           # node surfaces only those take the weights of
+        self._combined_sources: Dict[str, set] = {}     # a *SURFACE, COMBINE built -> its sources
         self._truss_copies: Dict[int, int] = {}    # beam node -> copy its lower trusses end at
         self._truss_hubs: Dict[int, Tuple[int, int]] = {}  # shell node -> (hub, copy) of its trusses
         self._truss_hub_bc: List[str] = []         # the hubs' rotations held (_plan_truss_copies)
@@ -53262,11 +53541,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
         self._check_223(lambda: self._warn_223_modal_steps(deck))        # (the equations and loads as written)
+        self._warn_structural_base_motion(deck)
+        self._warn_explicit_membranes()
         self._check_223(lambda: self._warn_223_temperature_op_new(deck))
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
+        deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
         out = self._short_fields(deck.render())     # last: every card is written
         out = self._contact_defaults(out)           # after it: the numbers as ccx reads them
