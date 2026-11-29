@@ -10,6 +10,7 @@ load/section reference resolves) plus a handful of conversion-specific
 expectations.
 """
 
+import contextlib
 import dataclasses
 import gc
 import io
@@ -1033,14 +1034,29 @@ def test_rotation_tie_on_a_member_bc_makes_the_body_dependent():
     assert "the BC governs it" in rep.text()
 
 
+@contextlib.contextmanager
+def _ties_left_to_ccx():
+    """Tie lines written as ccx's *TIE, as the converter writes every line its equation planner
+    leaves (_plan_tie_equations: ADJUST=NO with a gap under NLGEOM, shells, membranes, plane
+    elements, TIED NSET, a *TRANSFORM the rows cannot use): PR 46's rules for those lines."""
+    orig = A.Converter._tie_equation_plan
+    A.Converter._tie_equation_plan = lambda self, *a, **k: None
+    try:
+        yield
+    finally:
+        A.Converter._tie_equation_plan = orig
+
+
+
 def test_tie_param_handling():
-    # Abaqus-only *TIE params (TYPE=) are stripped; ccx-supported ADJUST is kept.
-    deck = (HEX + "*SURFACE, NAME=SS, TYPE=NODE\n5\n*SURFACE, NAME=MM, TYPE=ELEMENT\nEALL, S1\n"
-            "*TIE, NAME=T1, TYPE=SURFACE TO SURFACE, ADJUST=NO\nSS, MM\n")
-    body, _, _ = convert_str(deck)
-    assert "*TIE, NAME=T1" in body
-    assert "TYPE=SURFACE" not in body          # Abaqus-only parameter stripped
-    assert "ADJUST=NO" in body                 # ccx-supported parameter kept
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # Abaqus-only *TIE params (TYPE=) are stripped; ccx-supported ADJUST is kept.
+        deck = (HEX + "*SURFACE, NAME=SS, TYPE=NODE\n5\n*SURFACE, NAME=MM, TYPE=ELEMENT\nEALL, S1\n"
+                "*TIE, NAME=T1, TYPE=SURFACE TO SURFACE, ADJUST=NO\nSS, MM\n")
+        body, _, _ = convert_str(deck)
+        assert "*TIE, NAME=T1" in body
+        assert "TYPE=SURFACE" not in body          # Abaqus-only parameter stripped
+        assert "ADJUST=NO" in body                 # ccx-supported parameter kept
 
 
 def test_instance_rotation_order():
@@ -1164,93 +1180,95 @@ def test_flattened_set_names_made_unique():
 
 
 def test_tie_slave_surface_trimmed_to_the_faces_near_its_master():
-    # a whole plate top tied to a small block on its middle: ccx prints 'no tied MPC generated'
-    # for every slave node away from the block and ties none (nor does Abaqus): the tie gets a
-    # surface of the slave faces with a node in a master facet's bounding box grown by the
-    # tolerance (none given: the facet's extent), a tenth of the facet and a shell's half
-    # thickness; the deck's surface stays as it is (validate_with_ccx.py tie_slave_trimmed: the
-    # same answer, 16 warnings instead of 112)
-    path = os.path.join(EXAMPLES, "tie_slave_trimmed.inp")
-    text = open(path, encoding="utf-8").read()
-    body, conv, rep = convert_str(text)
-    faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
-    assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
-    assert "*TIE, NAME=BlockOnPlate, ADJUST=no, POSITION TOLERANCE=0.707107\nPLATETOP_NEAR, BLOCKBASE\n" in body
-    assert "112 of the 121 nodes of slave surface PLATETOP lie farther than the position tolerance" in rep.text()
-    assert re.search(r"\*SURFACE, (?:TYPE=ELEMENT, )?NAME=PLATETOP", body)
-    assert "slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces with a node near master" in rep.text()
-    assert not conv.reduced_physics
-    # every slave face within reach: the deck's surface stays
-    body, conv, rep = convert_str(text.replace("adjust=no", "adjust=no, position tolerance=1000."))
-    assert "_NEAR" not in body and "PLATETOP, BLOCKBASE" in body
-    # a node surface: its nodes within reach
-    node = text.replace("*Surface, type=ELEMENT, name=PLATETOP\nPLATE, S2\n",
-                        "*Nset, nset=TOPN, generate\n122, 242, 1\n*Surface, type=NODE, name=PLATETOP\nTOPN, 1.\n")
-    body, conv, rep = convert_str(node)
-    kept = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=NODE\n((?:\d+\n)+)", body)
-    assert kept and kept.group(1).split() == ["170", "171", "172", "181", "182", "183", "192", "193", "194"]
-    assert "the 9 of its 121 nodes near master surface BLOCKBASE" in rep.text()      # (those under the block)
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # a whole plate top tied to a small block on its middle: ccx prints 'no tied MPC generated'
+        # for every slave node away from the block and ties none (nor does Abaqus): the tie gets a
+        # surface of the slave faces with a node in a master facet's bounding box grown by the
+        # tolerance (none given: the facet's extent), a tenth of the facet and a shell's half
+        # thickness; the deck's surface stays as it is (validate_with_ccx.py tie_slave_trimmed: the
+        # same answer, 16 warnings instead of 112)
+        path = os.path.join(EXAMPLES, "tie_slave_trimmed.inp")
+        text = open(path, encoding="utf-8").read()
+        body, conv, rep = convert_str(text)
+        faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
+        assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
+        assert "*TIE, NAME=BlockOnPlate, ADJUST=no, POSITION TOLERANCE=0.707107\nPLATETOP_NEAR, BLOCKBASE\n" in body
+        assert "112 of the 121 nodes of slave surface PLATETOP lie farther than the position tolerance" in rep.text()
+        assert re.search(r"\*SURFACE, (?:TYPE=ELEMENT, )?NAME=PLATETOP", body)
+        assert "slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces with a node near master" in rep.text()
+        assert not conv.reduced_physics
+        # every slave face within reach: the deck's surface stays
+        body, conv, rep = convert_str(text.replace("adjust=no", "adjust=no, position tolerance=1000."))
+        assert "_NEAR" not in body and "PLATETOP, BLOCKBASE" in body
+        # a node surface: its nodes within reach
+        node = text.replace("*Surface, type=ELEMENT, name=PLATETOP\nPLATE, S2\n",
+                            "*Nset, nset=TOPN, generate\n122, 242, 1\n*Surface, type=NODE, name=PLATETOP\nTOPN, 1.\n")
+        body, conv, rep = convert_str(node)
+        kept = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=NODE\n((?:\d+\n)+)", body)
+        assert kept and kept.group(1).split() == ["170", "171", "172", "181", "182", "183", "192", "193", "194"]
+        assert "the 9 of its 121 nodes near master surface BLOCKBASE" in rep.text()      # (those under the block)
 
-    # repeated ties reuse the trimmed surface instead of rebuilding it
-    repeated = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
-                            "*Tie, name=BlockOnPlate, adjust=no\n"
-                            "PLATETOP, BLOCKBASE\n"
-                            "*Tie, name=BlockOnPlateAgain, adjust=no\n")
-    body, conv, rep = convert_str(repeated)
-    assert body.count("*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT") == 1
-    assert "PLATETOP_NEAR, BLOCKBASE" in body
-    assert body.count("PLATETOP_NEAR, BLOCKBASE") == 2
+        # repeated ties reuse the trimmed surface instead of rebuilding it
+        repeated = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
+                                "*Tie, name=BlockOnPlate, adjust=no\n"
+                                "PLATETOP, BLOCKBASE\n"
+                                "*Tie, name=BlockOnPlateAgain, adjust=no\n")
+        body, conv, rep = convert_str(repeated)
+        assert body.count("*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT") == 1
+        assert "PLATETOP_NEAR, BLOCKBASE" in body
+        assert body.count("PLATETOP_NEAR, BLOCKBASE") == 2
 
-    # an unbounded membrane expansion is not trimmed using its reference-face coordinates
-    membrane = text.replace("*Element, type=C3D8, elset=PLATE\n",
-                            "2001, 49.5, 49.5, 10.\n2002, 50.5, 49.5, 10.\n"
-                            "2003, 50.5, 50.5, 10.\n2004, 49.5, 50.5, 10.\n"
-                            "*Element, type=C3D8, elset=PLATE\n")
-    membrane = membrane.replace("*Elset, elset=BLOCKBOTTOM, generate\n",
-                                "*Element, type=M3D4, elset=MEMMASTER\n"
-                                "2000, 2001, 2002, 2003, 2004\n"
-                                "*Membrane Section, elset=MEMMASTER, material=STEEL\n20.\n"
-                                "*Elset, elset=BLOCKBOTTOM, generate\n")
-    membrane = membrane.replace("BLOCKBOTTOM, S1\n", "MEMMASTER, SPOS\n")
-    body, conv, rep = convert_str(membrane)
-    assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
-    assert "PLATETOP, BLOCKBASE" in body
-    assert "MEMMASTER, SPOS" in body
+        # an unbounded membrane expansion is not trimmed using its reference-face coordinates
+        membrane = text.replace("*Element, type=C3D8, elset=PLATE\n",
+                                "2001, 49.5, 49.5, 10.\n2002, 50.5, 49.5, 10.\n"
+                                "2003, 50.5, 50.5, 10.\n2004, 49.5, 50.5, 10.\n"
+                                "*Element, type=C3D8, elset=PLATE\n")
+        membrane = membrane.replace("*Elset, elset=BLOCKBOTTOM, generate\n",
+                                    "*Element, type=M3D4, elset=MEMMASTER\n"
+                                    "2000, 2001, 2002, 2003, 2004\n"
+                                    "*Membrane Section, elset=MEMMASTER, material=STEEL\n20.\n"
+                                    "*Elset, elset=BLOCKBOTTOM, generate\n")
+        membrane = membrane.replace("BLOCKBOTTOM, S1\n", "MEMMASTER, SPOS\n")
+        body, conv, rep = convert_str(membrane)
+        assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
+        assert "PLATETOP, BLOCKBASE" in body
+        assert "MEMMASTER, SPOS" in body
 
-    nodal_shell = membrane.replace("*Element, type=M3D4, elset=MEMMASTER\n",
-                                  "*Element, type=S4, elset=MEMMASTER\n")
-    nodal_shell = nodal_shell.replace("*Membrane Section, elset=MEMMASTER, material=STEEL\n20.\n",
-                                      "*Nodal Thickness\n2001, 20.\n2002, 20.\n2003, 20.\n2004, 20.\n"
-                                      "*Shell Section, elset=MEMMASTER, material=STEEL, "
-                                      "nodal thickness\n0.1\n")
-    body, conv, rep = convert_str(nodal_shell)
-    assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
-    assert "PLATETOP, BLOCKBASE" in body
+        nodal_shell = membrane.replace("*Element, type=M3D4, elset=MEMMASTER\n",
+                                      "*Element, type=S4, elset=MEMMASTER\n")
+        nodal_shell = nodal_shell.replace("*Membrane Section, elset=MEMMASTER, material=STEEL\n20.\n",
+                                          "*Nodal Thickness\n2001, 20.\n2002, 20.\n2003, 20.\n2004, 20.\n"
+                                          "*Shell Section, elset=MEMMASTER, material=STEEL, "
+                                          "nodal thickness\n0.1\n")
+        body, conv, rep = convert_str(nodal_shell)
+        assert "*SURFACE, NAME=PLATETOP_NEAR" not in body
+        assert "PLATETOP, BLOCKBASE" in body
 
-    # an undefined node on a slave face stops the conversion, as Abaqus stops on it (and does not
-    # raise KeyError)
-    undefined = text.replace("1, 1, 2, 13, 12, 122, 123, 134, 133\n",
-                             "1, 1, 2, 13, 12, 999999, 123, 134, 133\n")
-    assert deck_error(undefined).startswith("element 1 (C3D8) names node 999999,")
+        # an undefined node on a slave face stops the conversion, as Abaqus stops on it (and does not
+        # raise KeyError)
+        undefined = text.replace("1, 1, 2, 13, 12, 122, 123, 134, 133\n",
+                                 "1, 1, 2, 13, 12, 999999, 123, 134, 133\n")
+        assert deck_error(undefined).startswith("element 1 (C3D8) names node 999999,")
 
 
 def test_tied_contact_pair_slave_surface_trimmed_as_a_ties():
-    # a TIED *CONTACT PAIR is written as a *TIE, for which ccx prints 'no tied MPC generated' for
-    # every slave node away from the master: its slave surface is trimmed as a *TIE's
-    # (validate_with_ccx.py tie_leftovers_pair_trimmed: the same answer, 16 warnings for 112)
-    text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
-    pair = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
-                        "*Surface Interaction, name=GLUE\n*Contact Pair, interaction=GLUE, tied\n")
-    assert pair != text
-    body, conv, rep = convert_str(pair)
-    faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
-    assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
-    assert re.search(r"\*TIE, NAME=ABQ2CCX_TIED\d+\nPLATETOP_NEAR, BLOCKBASE\n", body)
-    assert "*CONTACT PAIR, TIED: slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces" in rep.text()
-    assert not conv.reduced_physics
-    # an ADJUST that reaches every slave face: the deck's surface
-    body, _, _ = convert_str(pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=1000."))
-    assert "_NEAR" not in body and re.search(r"POSITION TOLERANCE=1000\.?\nPLATETOP, BLOCKBASE\n", body)
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # a TIED *CONTACT PAIR is written as a *TIE, for which ccx prints 'no tied MPC generated' for
+        # every slave node away from the master: its slave surface is trimmed as a *TIE's
+        # (validate_with_ccx.py tie_leftovers_pair_trimmed: the same answer, 16 warnings for 112)
+        text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
+        pair = text.replace("*Tie, name=BlockOnPlate, adjust=no\n",
+                            "*Surface Interaction, name=GLUE\n*Contact Pair, interaction=GLUE, tied\n")
+        assert pair != text
+        body, conv, rep = convert_str(pair)
+        faces = re.search(r"\*SURFACE, NAME=PLATETOP_NEAR, TYPE=ELEMENT\n((?:\d+, S2\n)+)", body)
+        assert faces and len(faces.group(1).splitlines()) == 16, body[:200]
+        assert re.search(r"\*TIE, NAME=ABQ2CCX_TIED\d+\nPLATETOP_NEAR, BLOCKBASE\n", body)
+        assert "*CONTACT PAIR, TIED: slave surface PLATETOP -> PLATETOP_NEAR, the 16 of its 100 faces" in rep.text()
+        assert not conv.reduced_physics
+        # an ADJUST that reaches every slave face: the deck's surface
+        body, _, _ = convert_str(pair.replace("interaction=GLUE, tied", "interaction=GLUE, tied, adjust=1000."))
+        assert "_NEAR" not in body and re.search(r"POSITION TOLERANCE=1000\.?\nPLATETOP, BLOCKBASE\n", body)
 
 
 TIED_NSET_BLOCKS = (HEX + "*NODE\n15, 0.,0.,{z}\n16, 1.,0.,{z}\n17, 1.,1.,{z}\n18, 0.,1.,{z}\n"
@@ -1386,21 +1404,22 @@ def test_offset_shell_nodes_on_solids_get_knot_beams():
 
 
 def test_tie_slave_trimming_on_a_shell_master_with_a_section_thickness():
-    # a master on conventional shells with a section thickness is trimmed (its expanded face
-    # lies the half thickness off, which the boxes include), so the restriction to bounded
-    # masters (membranes and NODAL THICKNESS shells are left alone: the test above) does not
-    # switch trimming off for a shell such as a shaker's shroud
-    text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
-    head = text[:text.index("1001, ")]                     # (the plate's nodes only)
-    plate = text[text.index("*Element, type=C3D8, elset=PLATE"):text.index("*Element, type=C3D8, elset=BLOCK")]
-    deck = (head + "2001, 40., 40., 10.5\n2002, 60., 40., 10.5\n2003, 60., 60., 10.5\n2004, 40., 60., 10.5\n"
-            + plate + "*Element, type=S4, elset=SHEET\n2001, 2001, 2002, 2003, 2004\n"
-            "*Surface, type=ELEMENT, name=PLATETOP\nPLATE, S2\n*Surface, type=ELEMENT, name=SHEETBASE\nSHEET, SNEG\n"
-            "*Solid Section, elset=PLATE, material=STEEL\n*Shell Section, elset=SHEET, material=STEEL\n1.\n"
-            "*Material, name=STEEL\n*Elastic\n210000., 0.3\n*Tie, name=T, position tolerance=0.1\nPLATETOP, SHEETBASE\n"
-            "*Nset, nset=BASE, generate\n1, 121, 1\n*Boundary\nBASE, ENCASTRE\n")
-    body, conv, rep = convert_str(deck)
-    assert "PLATETOP_NEAR, SHEETBASE" in body, [ln for ln in rep.text().splitlines() if "TIE" in ln]
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # a master on conventional shells with a section thickness is trimmed (its expanded face
+        # lies the half thickness off, which the boxes include), so the restriction to bounded
+        # masters (membranes and NODAL THICKNESS shells are left alone: the test above) does not
+        # switch trimming off for a shell such as a shaker's shroud
+        text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
+        head = text[:text.index("1001, ")]                     # (the plate's nodes only)
+        plate = text[text.index("*Element, type=C3D8, elset=PLATE"):text.index("*Element, type=C3D8, elset=BLOCK")]
+        deck = (head + "2001, 40., 40., 10.5\n2002, 60., 40., 10.5\n2003, 60., 60., 10.5\n2004, 40., 60., 10.5\n"
+                + plate + "*Element, type=S4, elset=SHEET\n2001, 2001, 2002, 2003, 2004\n"
+                "*Surface, type=ELEMENT, name=PLATETOP\nPLATE, S2\n*Surface, type=ELEMENT, name=SHEETBASE\nSHEET, SNEG\n"
+                "*Solid Section, elset=PLATE, material=STEEL\n*Shell Section, elset=SHEET, material=STEEL\n1.\n"
+                "*Material, name=STEEL\n*Elastic\n210000., 0.3\n*Tie, name=T, position tolerance=0.1\nPLATETOP, SHEETBASE\n"
+                "*Nset, nset=BASE, generate\n1, 121, 1\n*Boundary\nBASE, ENCASTRE\n")
+        body, conv, rep = convert_str(deck)
+        assert "PLATETOP_NEAR, SHEETBASE" in body, [ln for ln in rep.text().splitlines() if "TIE" in ln]
 
 
 def test_quoted_names_with_commas_written_with_underscores():
@@ -4720,16 +4739,17 @@ def test_damping_beta_with_connector_springs_and_gap_elements():
 
 
 def test_damping_beta_beside_a_tied_contact_pair():
-    # code check G2-2: a TIED contact pair is a *TIE in ccx, which damps no contact there, so
-    # the materials' one BETA stays (validate_with_ccx rayleigh_tied_pair); a pair ccx gets as
-    # contact still differs
-    deck = STACKED_CUBES.replace("*Conductivity\n1.\n", "*Density\n1.\n*Damping, beta=1e-3\n")
-    body, conv, rep = convert_str(deck.format(si="", pair=", tied, type=SURFACE TO SURFACE",
-                                              proc="*Dynamic", el="C3D8"))
-    assert "*TIE" in body and damping_lines(body) == ["*DAMPING, ALPHA=0., BETA=0.001"]
-    assert conv.reduced_physics == []
-    body, conv, rep = convert_str(deck.format(si="", pair="", proc="*Dynamic", el="C3D8"))
-    assert damping_lines(body) == [] and "contact (Abaqus damps none): 0" in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # code check G2-2: a TIED contact pair is a *TIE in ccx, which damps no contact there, so
+        # the materials' one BETA stays (validate_with_ccx rayleigh_tied_pair); a pair ccx gets as
+        # contact still differs
+        deck = STACKED_CUBES.replace("*Conductivity\n1.\n", "*Density\n1.\n*Damping, beta=1e-3\n")
+        body, conv, rep = convert_str(deck.format(si="", pair=", tied, type=SURFACE TO SURFACE",
+                                                  proc="*Dynamic", el="C3D8"))
+        assert "*TIE" in body and damping_lines(body) == ["*DAMPING, ALPHA=0., BETA=0.001"]
+        assert conv.reduced_physics == []
+        body, conv, rep = convert_str(deck.format(si="", pair="", proc="*Dynamic", el="C3D8"))
+        assert damping_lines(body) == [] and "contact (Abaqus damps none): 0" in rep.text()
 
 
 MODE_STEPS = "*Frequency\n4\n*End Step\n*Step\n*Modal Dynamic\n0.01, 1."
@@ -7849,35 +7869,36 @@ def test_contact_forces_left_out_where_ccx_segfaults():
 
 
 def test_contact_output_requests_ccx_cannot_write():
-    # ccx writes contact output only for *CONTACT PAIR contact (a model without one gets an
-    # empty block), and 2.23 aborts on it in a model with axisymmetric elements once the .frd
-    # gets S too (its stress error estimate comes with S) — unless every pair is face-to-face;
-    # node-to-surface contact of plane / axisymmetric elements lands on the nodes of their
-    # expanded 3-D form, which the 2-D .frd lacks (probed)
-    req = "*Output, field\n*Node Output\nU\n*Element Output\nS\n*Contact Output\nCSTRESS\n"
-    body, _, rep = convert_str(HEX + "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE" not in body and "*EL FILE\nS\n" in body
-    assert "*CONTACT OUTPUT dropped: the ccx model has no contact pair" in rep.text()
-    body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
-                               "*Contact pair, interaction=SI, tied\nA, B\n*Step\n*Static\n" + req +
-                               "*End Step\n")
-    assert "*TIE" in body and "*CONTACT FILE" not in body
-    axi = QUAD.format("CAX4")
-    body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" + req +
-                               "*End Step\n")
-    assert "*CONTACT FILE" not in body
-    assert ("*CONTACT OUTPUT dropped: ccx 2.23 aborts writing contact output in a model with "
-            "axisymmetric elements") in rep.text()
-    body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" +
-                               req.replace("*Element Output\nS\n", "") + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body and "expanded 3-D form" in rep.text()
-    body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", axi, ("S1", "S3")) +
-                               "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body and "*CONTACT OUTPUT" not in rep.text()
-    body, _, rep = convert_str(_contact(mesh=QUAD.format("CPE4"), faces=("S1", "S3")) +
-                               "*Step\n*Static\n" + req + "*End Step\n")
-    assert "*CONTACT FILE\nCSTR\n" in body
-    assert "*CONTACT OUTPUT: ccx writes node-to-surface contact output of plane" in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # ccx writes contact output only for *CONTACT PAIR contact (a model without one gets an
+        # empty block), and 2.23 aborts on it in a model with axisymmetric elements once the .frd
+        # gets S too (its stress error estimate comes with S) — unless every pair is face-to-face;
+        # node-to-surface contact of plane / axisymmetric elements lands on the nodes of their
+        # expanded 3-D form, which the 2-D .frd lacks (probed)
+        req = "*Output, field\n*Node Output\nU\n*Element Output\nS\n*Contact Output\nCSTRESS\n"
+        body, _, rep = convert_str(HEX + "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE" not in body and "*EL FILE\nS\n" in body
+        assert "*CONTACT OUTPUT dropped: the ccx model has no contact pair" in rep.text()
+        body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
+                                   "*Contact pair, interaction=SI, tied\nA, B\n*Step\n*Static\n" + req +
+                                   "*End Step\n")
+        assert "*TIE" in body and "*CONTACT FILE" not in body
+        axi = QUAD.format("CAX4")
+        body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" + req +
+                                   "*End Step\n")
+        assert "*CONTACT FILE" not in body
+        assert ("*CONTACT OUTPUT dropped: ccx 2.23 aborts writing contact output in a model with "
+                "axisymmetric elements") in rep.text()
+        body, _, rep = convert_str(_contact(mesh=axi, faces=("S1", "S3")) + "*Step\n*Static\n" +
+                                   req.replace("*Element Output\nS\n", "") + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body and "expanded 3-D form" in rep.text()
+        body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", axi, ("S1", "S3")) +
+                                   "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body and "*CONTACT OUTPUT" not in rep.text()
+        body, _, rep = convert_str(_contact(mesh=QUAD.format("CPE4"), faces=("S1", "S3")) +
+                                   "*Step\n*Static\n" + req + "*End Step\n")
+        assert "*CONTACT FILE\nCSTR\n" in body
+        assert "*CONTACT OUTPUT: ccx writes node-to-surface contact output of plane" in rep.text()
 
 
 def test_preselect_contact_output():
@@ -7917,31 +7938,32 @@ def test_preselect_contact_output():
 
 
 def test_preselect_contact_output_left_out_where_ccx_cannot_write_it():
-    # Abaqus contact ccx has no contact pair for — a tied pair (a *TIE in ccx), general
-    # contact (not converted) — and node-to-surface pairs of plane and axisymmetric elements
-    # (ccx 2.23 aborts on their contact output in an axisymmetric model; in a plane one it
-    # lands on nodes the 2-D .frd lacks): no *CONTACT FILE, a note why
-    deck = "*Step\n*Static\n" + PRESELECT + "*End Step\n"
-    no_pair = "CSTRESS, CDISP left out: the ccx model has no contact pair"
-    body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
-                               "*Contact pair, interaction=SI, tied\nA, B\n" + deck)
-    assert "*TIE" in body and "*CONTACT FILE" not in body and no_pair in rep.text()
-    body, _, rep = convert_str(HEX + "*Contact\n*Contact Inclusions, all exterior\n" +
-                               deck.replace("*Static", "*Dynamic, Explicit\n, 1.e-4"))
-    assert "*CONTACT FILE" not in body and "CSTRESS left out: the ccx model has no contact" in rep.text()
-    for elem in ("CAX4", "CPE4", "CPS4", "M3D4"):
-        body, _, rep = convert_str(_contact(mesh=QUAD.format(elem), faces=("S1", "S3")) + deck)
-        assert "*CONTACT FILE" not in body, elem
-        assert ("ccx 2.23 aborts" if elem == "CAX4" else "expanded 3-D form") in rep.text(), elem
-        body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", QUAD.format(elem),
-                                            ("S1", "S3")) + deck)
-        assert "*EL FILE\nS, E\n*CONTACT FILE\nCDIS, CSTR\n" in _step(body, 1), elem
-    # a beam makes ccx write the .frd in 3-D, expanded nodes included: plane elements then
-    # have it, axisymmetric ones still not
-    beam = "*NODE\n9, 5.,0.\n10, 6.,0.\n*ELEMENT, TYPE=B31, ELSET=BEAM\n9, 9, 10\n"
-    for elem, ok in (("CPE4", True), ("CAX4", False)):
-        body, _, rep = convert_str(_contact(mesh=QUAD.format(elem) + beam, faces=("S1", "S3")) + deck)
-        assert ("*CONTACT FILE\nCDIS, CSTR\n" in body) == ok, elem
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # Abaqus contact ccx has no contact pair for — a tied pair (a *TIE in ccx), general
+        # contact (not converted) — and node-to-surface pairs of plane and axisymmetric elements
+        # (ccx 2.23 aborts on their contact output in an axisymmetric model; in a plane one it
+        # lands on nodes the 2-D .frd lacks): no *CONTACT FILE, a note why
+        deck = "*Step\n*Static\n" + PRESELECT + "*End Step\n"
+        no_pair = "CSTRESS, CDISP left out: the ccx model has no contact pair"
+        body, _, rep = convert_str(HEX + "*Surface, name=A\nEALL, S1\n*Surface, name=B\nEALL, S2\n"
+                                   "*Contact pair, interaction=SI, tied\nA, B\n" + deck)
+        assert "*TIE" in body and "*CONTACT FILE" not in body and no_pair in rep.text()
+        body, _, rep = convert_str(HEX + "*Contact\n*Contact Inclusions, all exterior\n" +
+                                   deck.replace("*Static", "*Dynamic, Explicit\n, 1.e-4"))
+        assert "*CONTACT FILE" not in body and "CSTRESS left out: the ccx model has no contact" in rep.text()
+        for elem in ("CAX4", "CPE4", "CPS4", "M3D4"):
+            body, _, rep = convert_str(_contact(mesh=QUAD.format(elem), faces=("S1", "S3")) + deck)
+            assert "*CONTACT FILE" not in body, elem
+            assert ("ccx 2.23 aborts" if elem == "CAX4" else "expanded 3-D form") in rep.text(), elem
+            body, _, rep = convert_str(_contact(", type=SURFACE TO SURFACE", QUAD.format(elem),
+                                                ("S1", "S3")) + deck)
+            assert "*EL FILE\nS, E\n*CONTACT FILE\nCDIS, CSTR\n" in _step(body, 1), elem
+        # a beam makes ccx write the .frd in 3-D, expanded nodes included: plane elements then
+        # have it, axisymmetric ones still not
+        beam = "*NODE\n9, 5.,0.\n10, 6.,0.\n*ELEMENT, TYPE=B31, ELSET=BEAM\n9, 9, 10\n"
+        for elem, ok in (("CPE4", True), ("CAX4", False)):
+            body, _, rep = convert_str(_contact(mesh=QUAD.format(elem) + beam, faces=("S1", "S3")) + deck)
+            assert ("*CONTACT FILE\nCDIS, CSTR\n" in body) == ok, elem
 
 
 def test_contact_output_variable_preselect():
@@ -9268,44 +9290,45 @@ def test_general_contact_rigid_and_unwritable():
 
 
 def test_self_contact_approximate_and_tied():
-    # --approximate: the self-contact lines as ccx's 'S, S' with TYPE=SURFACE TO SURFACE, a card
-    # of their own after the card's other lines ([APPROX]; measured on a strip folding onto
-    # itself: validate_with_ccx self_contact_approx)
-    deck = HEX + ("*Surface, name=S\nEALL, S2\n*Surface, name=T\nEALL, S1\n*Surface Interaction, "
-                  "name=I\n*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, "
-                  "material=M\n*Boundary\n1, 1, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n"
-                  "*Contact File\nCDIS\n*End Step\n")
-    flag = ("--approximate: *CONTACT PAIR self-contact written as ccx's 'S, S' with TYPE=SURFACE TO "
-            "SURFACE")
-    for line in ("S", "S, S", "s, S,"):
-        body, conv, rep = convert_str(deck.replace("*Material", f"*Contact Pair, interaction=I, "
-                                                                f"type=node to surface\n{line}\n"
-                                                                f"*Material"), approximate=True)
-        assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n" in body
-        assert conv.reduced_physics == [flag] and "*CONTACT FILE" in body
-        assert "[APPROX] *CONTACT PAIR self-contact" in rep.text()
-    body, conv, _ = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\nT, S\n"
-                                                          "S, S\n*Material"), approximate=True)
-    assert ("*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nT, S\n*CONTACT PAIR, "
-            "INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n*MATERIAL") in body
-    # (ccx takes the last card's type, surface-to-surface, for 'T, S' too: warned)
-    assert sorted(conv.reduced_physics) == sorted([flag, MIXED_CONTACT_TYPES])
-    _, conv, rep = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\n*Material"))
-    assert "rerun with --approximate to write it as 'S, S'" in rep.text()
-    assert conv.reduced_physics == ["*CONTACT PAIR self-contact"]
-    # TIED self-contact is no Abaqus input ("not allowed with self-contact"), and ccx loops on
-    # '*TIE S, S' (probed): left out, warned, with or without --approximate
-    for approx in (False, True):
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # --approximate: the self-contact lines as ccx's 'S, S' with TYPE=SURFACE TO SURFACE, a card
+        # of their own after the card's other lines ([APPROX]; measured on a strip folding onto
+        # itself: validate_with_ccx self_contact_approx)
+        deck = HEX + ("*Surface, name=S\nEALL, S2\n*Surface, name=T\nEALL, S1\n*Surface Interaction, "
+                      "name=I\n*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=EALL, "
+                      "material=M\n*Boundary\n1, 1, 3\n*Step\n*Static\n*Cload\n7, 3, 1.\n"
+                      "*Contact File\nCDIS\n*End Step\n")
+        flag = ("--approximate: *CONTACT PAIR self-contact written as ccx's 'S, S' with TYPE=SURFACE TO "
+                "SURFACE")
+        for line in ("S", "S, S", "s, S,"):
+            body, conv, rep = convert_str(deck.replace("*Material", f"*Contact Pair, interaction=I, "
+                                                                    f"type=node to surface\n{line}\n"
+                                                                    f"*Material"), approximate=True)
+            assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n" in body
+            assert conv.reduced_physics == [flag] and "*CONTACT FILE" in body
+            assert "[APPROX] *CONTACT PAIR self-contact" in rep.text()
+        body, conv, _ = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\nT, S\n"
+                                                              "S, S\n*Material"), approximate=True)
+        assert ("*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nT, S\n*CONTACT PAIR, "
+                "INTERACTION=I, TYPE=SURFACE TO SURFACE\nS, S\n*MATERIAL") in body
+        # (ccx takes the last card's type, surface-to-surface, for 'T, S' too: warned)
+        assert sorted(conv.reduced_physics) == sorted([flag, MIXED_CONTACT_TYPES])
+        _, conv, rep = convert_str(deck.replace("*Material", "*Contact Pair, interaction=I\nS\n*Material"))
+        assert "rerun with --approximate to write it as 'S, S'" in rep.text()
+        assert conv.reduced_physics == ["*CONTACT PAIR self-contact"]
+        # TIED self-contact is no Abaqus input ("not allowed with self-contact"), and ccx loops on
+        # '*TIE S, S' (probed): left out, warned, with or without --approximate
+        for approx in (False, True):
+            body, conv, rep = convert_str(deck.replace(
+                "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS, S\nT\nT, S\n*Material"),
+                approximate=approx)
+            assert body.count("\n*TIE") == 1 and "\nT, S\n" in body and "\nS, S\n" not in body
+            assert "\n** S, S\n** T\n" in body and conv.reduced_physics == []
+            assert "TIED is not allowed with self-contact" in rep.text()
         body, conv, rep = convert_str(deck.replace(
-            "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS, S\nT\nT, S\n*Material"),
-            approximate=approx)
-        assert body.count("\n*TIE") == 1 and "\nT, S\n" in body and "\nS, S\n" not in body
-        assert "\n** S, S\n** T\n" in body and conv.reduced_physics == []
-        assert "TIED is not allowed with self-contact" in rep.text()
-    body, conv, rep = convert_str(deck.replace(
-        "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS\n*Material"))
-    assert "\n*TIE" not in body and "\n** *CONTACT PAIR, INTERACTION=I, TIED, ADJUST=0.\n** S\n" in body
-    assert conv.reduced_physics == [] and "is no Abaqus input" in rep.text()
+            "*Material", "*Contact Pair, interaction=I, tied, adjust=0.\nS\n*Material"))
+        assert "\n*TIE" not in body and "\n** *CONTACT PAIR, INTERACTION=I, TIED, ADJUST=0.\n** S\n" in body
+        assert conv.reduced_physics == [] and "is no Abaqus input" in rep.text()
 
 
 def test_main_secondary_read_as_master_slave():
@@ -19352,7 +19375,8 @@ def test_parameter_names_without_blanks():
         assert got[0] == want[0] and got[2].entries == want[2].entries
         assert got[1].reduced_physics == want[1].reduced_physics
     body, conv, _ = got
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.1" in body and "2, 9, 10, 11, 12" in body
+    assert "*TIE GLUE: " in body and "tied by *EQUATIONs, position tolerance 0.1\n" in body    # (its rows)
+    assert "2, 9, 10, 11, 12" in body
     assert "*COUPLING, REF NODE=100, SURFACE=TOPS, CONSTRAINT NAME=PULL" in body
     assert not any("NO ROTATION" in r for r in conv.reduced_physics)    # (solids: no rotations)
     for card in ("*Hyperelastic, neohooke", "*Hyperelastic,\nneohooke"):      # also continued
@@ -24475,61 +24499,63 @@ def test_tie_tolerance_rules_shared():
 
 
 def test_tie_without_a_tolerance_gets_abaqus_default():
-    # ccx's default tolerance (2.5 % of a master triangle's centroid-to-edge distance) is 10 to 20
-    # times smaller than Abaqus' (5 % / 10 % of the typical master facet diagonal for the node- /
-    # surface-to-surface formulation, Mesh tie constraints): two blocks 0.02 apart were not tied
-    # at all ('no tied MPC generated', displacements 1e12; validate_with_ccx tie_default_tolerance)
-    up = dict(z="1.02", slave="\nUP, S1")
-    body, conv, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up))
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.141421\nSL, MA\n" in body
-    assert not conv.reduced_physics and "lie farther than" not in rep.text()
-    # the node-to-surface formulation, a node-based slave, Abaqus/Explicit: 5 %
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE, TYPE=NODE TO SURFACE\nSL, MA\n", **up))
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(
-        z="1.02", slave=", TYPE=NODE\n15\n16\n17\n18", tie="*TIE, NAME=GLUE\nSL, MA\n"))
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
-    explicit = TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up).replace(
-        "*ELASTIC\n100., 0.3\n", "*ELASTIC\n100., 0.3\n*DENSITY\n1e-3\n").replace(
-        "*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-3\n")
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in convert_str(explicit)[0]
-    # a tolerance given stays; slave nodes beyond it are counted (neither code ties them)
-    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
-        tie="*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n", **up))
-    assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n" in body
-    assert ("*TIE GLUE: 4 of the 4 nodes of slave surface SL lie farther than the position tolerance "
-            "0.01 from master surface MA") in rep.text()
-    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", z="1.2",
-                                                       slave="\nUP, S1"))
-    assert "4 of the 4 nodes of slave surface SL lie farther than the position tolerance 0.141421" in rep.text()
-    # the note on node-based masters only where the master is one (it was printed for every tie)
-    assert "node-based" not in rep.text()
-    body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
-        z="1.", slave="\nUP, S1", tie="*NSET, NSET=MN\n5, 6, 7, 8\n*SURFACE, NAME=MN, TYPE=NODE\nMN\n"
-                                      "*TIE, NAME=GLUE\nSL, MN\n"))
-    assert "*TIE, NAME=GLUE\nSL, MN\n" in body
-    assert "*TIE GLUE: master surface MN is node-based; ccx accepts only an element-based master" in rep.text()
-    # a cyclic-symmetry tie keeps ccx's own pairing tolerance: said so
-    _, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=C, CYCLIC SYMMETRY\nSL, MA\n", **up))
-    assert "*TIE, CYCLIC SYMMETRY without POSITION TOLERANCE: ccx pairs the sector faces' nodes" in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # ccx's default tolerance (2.5 % of a master triangle's centroid-to-edge distance) is 10 to 20
+        # times smaller than Abaqus' (5 % / 10 % of the typical master facet diagonal for the node- /
+        # surface-to-surface formulation, Mesh tie constraints): two blocks 0.02 apart were not tied
+        # at all ('no tied MPC generated', displacements 1e12; validate_with_ccx tie_default_tolerance)
+        up = dict(z="1.02", slave="\nUP, S1")
+        body, conv, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up))
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.141421\nSL, MA\n" in body
+        assert not conv.reduced_physics and "lie farther than" not in rep.text()
+        # the node-to-surface formulation, a node-based slave, Abaqus/Explicit: 5 %
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE, TYPE=NODE TO SURFACE\nSL, MA\n", **up))
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(
+            z="1.02", slave=", TYPE=NODE\n15\n16\n17\n18", tie="*TIE, NAME=GLUE\nSL, MA\n"))
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in body
+        explicit = TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", **up).replace(
+            "*ELASTIC\n100., 0.3\n", "*ELASTIC\n100., 0.3\n*DENSITY\n1e-3\n").replace(
+            "*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-3\n")
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.0707107\nSL, MA\n" in convert_str(explicit)[0]
+        # a tolerance given stays; slave nodes beyond it are counted (neither code ties them)
+        body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
+            tie="*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n", **up))
+        assert "*TIE, NAME=GLUE, POSITION TOLERANCE=0.01\nSL, MA\n" in body
+        assert ("*TIE GLUE: 4 of the 4 nodes of slave surface SL lie farther than the position tolerance "
+                "0.01 from master surface MA") in rep.text()
+        body, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=GLUE\nSL, MA\n", z="1.2",
+                                                           slave="\nUP, S1"))
+        assert "4 of the 4 nodes of slave surface SL lie farther than the position tolerance 0.141421" in rep.text()
+        # the note on node-based masters only where the master is one (it was printed for every tie)
+        assert "node-based" not in rep.text()
+        body, _, rep = convert_str(TIED_NSET_BLOCKS.format(
+            z="1.", slave="\nUP, S1", tie="*NSET, NSET=MN\n5, 6, 7, 8\n*SURFACE, NAME=MN, TYPE=NODE\nMN\n"
+                                          "*TIE, NAME=GLUE\nSL, MN\n"))
+        assert "*TIE, NAME=GLUE\nSL, MN\n" in body
+        assert "*TIE GLUE: master surface MN is node-based; ccx accepts only an element-based master" in rep.text()
+        # a cyclic-symmetry tie keeps ccx's own pairing tolerance: said so
+        _, _, rep = convert_str(TIED_NSET_BLOCKS.format(tie="*TIE, NAME=C, CYCLIC SYMMETRY\nSL, MA\n", **up))
+        assert "*TIE, CYCLIC SYMMETRY without POSITION TOLERANCE: ccx pairs the sector faces' nodes" in rep.text()
 
 
 def test_tie_cascade_is_one_helper():
-    # the *TIE and the TIED *CONTACT PAIR (written as a *TIE) take one cascade: membrane node
-    # surface, shell form, shared nodes, trimmed slave (it was written out twice)
-    src = open(A.__file__, encoding="utf-8").read()
-    assert src.count("self._shared_tie_slave(") == 1 and src.count("self._trimmed_tie_slave(") == 1
-    assert src.count("Abaqus does not tie those nodes; ccx 2.23 ties each one") == 1
-    # a tied contact pair's tolerance: its ADJUST (Abaqus ties only the slave nodes within it, or
-    # without one only those in contact at the start: no default distance)
-    pair = ("*SURFACE INTERACTION, NAME=I\n*CONTACT PAIR, INTERACTION=I, TIED{}\nSL, MA\n")
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.02", slave="\nUP, S1", tie=pair.format(", ADJUST=0.05")))
-    assert "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.05\nSL, MA\n" in body
-    body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.", slave="\nUP, S1", tie=pair.format("")))
-    assert "*TIE, NAME=ABQ2CCX_TIED1\nSL, MA\n" in body
+    with _ties_left_to_ccx():     # (the *TIE route of the pairs left to ccx)
+        # the *TIE and the TIED *CONTACT PAIR (written as a *TIE) take one cascade: membrane node
+        # surface, shell form, shared nodes, trimmed slave (it was written out twice)
+        src = open(A.__file__, encoding="utf-8").read()
+        assert src.count("self._shared_tie_slave(") == 1 and src.count("self._trimmed_tie_slave(") == 1
+        assert src.count("Abaqus does not tie those nodes; ccx 2.23 ties each one") == 1
+        # a tied contact pair's tolerance: its ADJUST (Abaqus ties only the slave nodes within it, or
+        # without one only those in contact at the start: no default distance)
+        pair = ("*SURFACE INTERACTION, NAME=I\n*CONTACT PAIR, INTERACTION=I, TIED{}\nSL, MA\n")
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.02", slave="\nUP, S1", tie=pair.format(", ADJUST=0.05")))
+        assert "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.05\nSL, MA\n" in body
+        body, _, _ = convert_str(TIED_NSET_BLOCKS.format(z="1.", slave="\nUP, S1", tie=pair.format("")))
+        assert "*TIE, NAME=ABQ2CCX_TIED1\nSL, MA\n" in body
 
 
-# an Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (the master) first
+    # an Abaqus/Explicit pair as Abaqus/CAE writes it: the rigid plate (the master) first
 EXPLICIT_PAIR = (
     "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
     "7, 1., 1., 1.\n8, 0., 1., 1.\n11, -1., -1., 1.1\n12, 2., -1., 1.1\n13, 2., 2., 1.1\n14, -1., 2., 1.1\n"
@@ -24817,38 +24843,39 @@ def mapped_tie(kind, adeg=70.0, tip=False, twin=False):
 
 
 def test_tie_default_tolerance_only_where_ccx_search_is_safe():
-    # ccx ties a slave node to the face its search from the nearest face centre ends on (Abaqus:
-    # its nearest point): with Abaqus' larger tolerance it tied nodes through a plate 0.05 thick,
-    # a clamp, a wedge's other face, a ring's other side, a channel's other wall.  Such a tie is
-    # written without the tolerance, as before, warned and flagged; a plain one gets it
-    body, conv, rep = convert_str(thin_plate_tie(("S2",)))
-    assert "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS\n" in body and not conv.reduced_physics
-    flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; its "
-            "own may leave slave nodes untied)")
-    for deck, why in ((thin_plate_tie(("S2", "S1")), "not joined to its nearest one"),
-                      (thin_plate_tie(("S2", "S1"), 0.01), "not joined to its nearest one"),
-                      (thin_clamp_tie(), "not joined"),
-                      (thin_side_tie("butt"), "more than 60. degrees off its nearest one"),
-                      (mapped_tie("wedge", adeg=70.0), "not joined"), (mapped_tie("wedge", adeg=150.0), "not joined"),
-                      (mapped_tie("wedge", adeg=120.0, tip=True), "more than 60. degrees off"),
-                      (mapped_tie("ring"), "not joined"), (mapped_tie("slot"), "not joined"),
-                      (mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n"),
-                       "a master face between two solid elements")):
-        body, conv, rep = convert_str(deck)
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # ccx ties a slave node to the face its search from the nearest face centre ends on (Abaqus:
+        # its nearest point): with Abaqus' larger tolerance it tied nodes through a plate 0.05 thick,
+        # a clamp, a wedge's other face, a ring's other side, a channel's other wall.  Such a tie is
+        # written without the tolerance, as before, warned and flagged; a plain one gets it
+        body, conv, rep = convert_str(thin_plate_tie(("S2",)))
+        assert "*TIE, NAME=T, POSITION TOLERANCE=0.141421\nSLV, MAS\n" in body and not conv.reduced_physics
+        flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; its "
+                "own may leave slave nodes untied)")
+        for deck, why in ((thin_plate_tie(("S2", "S1")), "not joined to its nearest one"),
+                          (thin_plate_tie(("S2", "S1"), 0.01), "not joined to its nearest one"),
+                          (thin_clamp_tie(), "not joined"),
+                          (thin_side_tie("butt"), "more than 60. degrees off its nearest one"),
+                          (mapped_tie("wedge", adeg=70.0), "not joined"), (mapped_tie("wedge", adeg=150.0), "not joined"),
+                          (mapped_tie("wedge", adeg=120.0, tip=True), "more than 60. degrees off"),
+                          (mapped_tie("ring"), "not joined"), (mapped_tie("slot"), "not joined"),
+                          (mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n"),
+                           "a master face between two solid elements")):
+            body, conv, rep = convert_str(deck)
+            assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
+            assert "Abaqus' default position tolerance (" in rep.text() and why in rep.text()
+            assert conv.reduced_physics == [flag] or flag in conv.reduced_physics
+        # a tip face 20 degrees off the wedge's faces: safe
+        body, conv, _ = convert_str(mapped_tie("wedge", adeg=140.0, tip=True))
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+        # each side of the ring on its own: two ties, which ccx searches together (written without
+        # the tolerance; its gap leaves slave nodes beyond ccx's default: flagged)
+        body, conv, rep = convert_str(mapped_tie("ring", twin=True))
         assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
-        assert "Abaqus' default position tolerance (" in rep.text() and why in rep.text()
-        assert conv.reduced_physics == [flag] or flag in conv.reduced_physics
-    # a tip face 20 degrees off the wedge's faces: safe
-    body, conv, _ = convert_str(mapped_tie("wedge", adeg=140.0, tip=True))
-    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
-    # each side of the ring on its own: two ties, which ccx searches together (written without
-    # the tolerance; its gap leaves slave nodes beyond ccx's default: flagged)
-    body, conv, rep = convert_str(mapped_tie("ring", twin=True))
-    assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
-    assert "ccx searches all ties' master faces together" in " ".join(rep.text().split())
-    # a shell slave on both faces keeps the shell form (its own tolerance), warned
-    _, conv, rep = convert_str(thin_side_tie("shell"))
-    assert "the deck's surfaces are kept" in rep.text()
+        assert "ccx searches all ties' master faces together" in " ".join(rep.text().split())
+        # a shell slave on both faces keeps the shell form (its own tolerance), warned
+        _, conv, rep = convert_str(thin_side_tie("shell"))
+        assert "the deck's surfaces are kept" in rep.text()
 
 
 def overhang_tie(gap, overhang=0.5, allfaces=True):
@@ -24882,22 +24909,23 @@ def overhang_tie(gap, overhang=0.5, allfaces=True):
 
 
 def test_tie_ccx_would_tie_nodes_abaqus_leaves_free():
-    # ccx's walk turns back at a convex edge of the master and ties the node to the triangle it
-    # stands on where the node lies within the tolerance of its PLANE, however far from the edge:
-    # a block overhanging a master of all faces of another, 0.02 apart, had its overhang tied onto
-    # the edge (17 % off a twin of Abaqus' rule; a channel's tongue made ccx stop).  Abaqus leaves
-    # nodes beyond the tolerance free: such a tie is written as before, warned with their count
-    body, conv, rep = convert_str(overhang_tie(0.02))
-    assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
-    m = re.search(r"ccx would tie (\d+) slave node\(s\) farther than it from the master", " ".join(rep.text().split()))
-    assert m and int(m.group(1)) > 0 and conv.reduced_physics
-    # in contact (gap 0), and a master of the top face only (no edge to turn back at): safe
-    for deck in (overhang_tie(0.0), overhang_tie(0.02, allfaces=False)):
-        body, conv, rep = convert_str(deck)
-        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics, deck[:40]
-    # the walk as ccx takes it: from the triangle with the nearest centre; inside a face: no node
-    _, conv, _ = convert_str(overhang_tie(0.0, overhang=-0.25))
-    assert not conv.reduced_physics
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # ccx's walk turns back at a convex edge of the master and ties the node to the triangle it
+        # stands on where the node lies within the tolerance of its PLANE, however far from the edge:
+        # a block overhanging a master of all faces of another, 0.02 apart, had its overhang tied onto
+        # the edge (17 % off a twin of Abaqus' rule; a channel's tongue made ccx stop).  Abaqus leaves
+        # nodes beyond the tolerance free: such a tie is written as before, warned with their count
+        body, conv, rep = convert_str(overhang_tie(0.02))
+        assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
+        m = re.search(r"ccx would tie (\d+) slave node\(s\) farther than it from the master", " ".join(rep.text().split()))
+        assert m and int(m.group(1)) > 0 and conv.reduced_physics
+        # in contact (gap 0), and a master of the top face only (no edge to turn back at): safe
+        for deck in (overhang_tie(0.0), overhang_tie(0.02, allfaces=False)):
+            body, conv, rep = convert_str(deck)
+            assert "POSITION TOLERANCE=" in body and not conv.reduced_physics, deck[:40]
+        # the walk as ccx takes it: from the triangle with the nearest centre; inside a face: no node
+        _, conv, _ = convert_str(overhang_tie(0.0, overhang=-0.25))
+        assert not conv.reduced_physics
 
 
 def second_tie(deck, how="tie"):
@@ -24918,45 +24946,47 @@ def second_tie(deck, how="tie"):
 
 
 def test_tie_default_tolerance_only_in_a_deck_of_one_tie():
-    # ccx triangulates the master faces of all its ties together (tiedcontact.c): its walk crosses
-    # from one tie's master onto another's, and tolloc is averaged over all of them, so the walk
-    # of one tie that _tie_ambiguous follows does not hold (PR 46's seventh review: 3 to 8 nodes
-    # 1.2 to 3.5 times the tolerance away tied).  With two ties Abaqus' tolerance is not written:
-    # a tie with slave nodes beyond ccx's own default warned with their count and flagged
-    one = overhang_tie(0.02, allfaces=False)    # (safe on its own: its overhang is never tied)
-    body, conv, _ = convert_str(one)
-    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
-    flag = ("*TIE written without Abaqus' default position tolerance in a deck of several ties (ccx "
-            "searches their master faces together)")
-    for how in ("tie", "pair"):                 # (a tied contact pair is written as a *TIE)
-        body, conv, rep = convert_str(second_tie(one, how))
-        ties = [ln for ln in body.splitlines() if ln.startswith("*TIE")]
-        assert len(ties) == 2 and not any("POSITION TOLERANCE" in ln for ln in ties), (how, ties)
-        text = " ".join(rep.text().split())
-        m = re.search(r"\*TIE T: .*?ccx searches all ties' master faces together \(the deck has 2 \*TIE "
-                      r"cards\): (\d+) slave node\(s\) lie farther than it from the master.*?; (\d+) slave "
-                      r"node\(s\) lie within it but farther than ccx's own default", text)
-        assert m and int(m.group(1)) > 0 and int(m.group(2)) > 0, (how, text[:3000])
-        assert conv.reduced_physics == [flag]
-        # the second tie, in contact: every slave node within ccx's default, nothing to say
-        assert "S2BOT / master M2TOP" not in text
-    # a line that is not written (every slave node a node of its master) is no tie to ccx
-    body, conv, _ = convert_str(one.replace("*NSET, NSET=BOT\n", "*SURFACE, NAME=LOWTOP\nLOW, S2\n*TIE, "
-                                            "NAME=T3\nLOWTOP, MAS\n*NSET, NSET=BOT\n"))
-    assert "every slave node of LOWTOP is a node of MAS" in body
-    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
-    # a slave on both faces of a plate, one tie per face, in contact: ccx's default ties every node
-    body, conv, rep = convert_str(thin_clamp_tie(True))
-    assert not any("POSITION TOLERANCE" in ln for ln in body.splitlines() if ln.startswith("*TIE"))
-    assert not conv.reduced_physics and "default position tolerance" not in rep.text()
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # ccx triangulates the master faces of all its ties together (tiedcontact.c): its walk crosses
+        # from one tie's master onto another's, and tolloc is averaged over all of them, so the walk
+        # of one tie that _tie_ambiguous follows does not hold (PR 46's seventh review: 3 to 8 nodes
+        # 1.2 to 3.5 times the tolerance away tied).  With two ties Abaqus' tolerance is not written:
+        # a tie with slave nodes beyond ccx's own default warned with their count and flagged
+        one = overhang_tie(0.02, allfaces=False)    # (safe on its own: its overhang is never tied)
+        body, conv, _ = convert_str(one)
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+        flag = ("*TIE written without Abaqus' default position tolerance in a deck of several ties (ccx "
+                "searches their master faces together)")
+        for how in ("tie", "pair"):                 # (a tied contact pair is written as a *TIE)
+            body, conv, rep = convert_str(second_tie(one, how))
+            ties = [ln for ln in body.splitlines() if ln.startswith("*TIE")]
+            assert len(ties) == 2 and not any("POSITION TOLERANCE" in ln for ln in ties), (how, ties)
+            text = " ".join(rep.text().split())
+            m = re.search(r"\*TIE T: .*?ccx searches all ties' master faces together \(the deck has 2 \*TIE "
+                          r"cards\): (\d+) slave node\(s\) lie farther than it from the master.*?; (\d+) slave "
+                          r"node\(s\) lie within it but farther than ccx's own default", text)
+            assert m and int(m.group(1)) > 0 and int(m.group(2)) > 0, (how, text[:3000])
+            assert conv.reduced_physics == [flag]
+            # the second tie, in contact: every slave node within ccx's default, nothing to say
+            assert "S2BOT / master M2TOP" not in text
+        # a line that is not written (every slave node a node of its master) is no tie to ccx
+        body, conv, _ = convert_str(one.replace("*NSET, NSET=BOT\n", "*SURFACE, NAME=LOWTOP\nLOW, S2\n*TIE, "
+                                                "NAME=T3\nLOWTOP, MAS\n*NSET, NSET=BOT\n"))
+        assert "every slave node of LOWTOP is a node of MAS" in body
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+        # a slave on both faces of a plate, one tie per face, in contact: ccx's default ties every node
+        body, conv, rep = convert_str(thin_clamp_tie(True))
+        assert not any("POSITION TOLERANCE" in ln for ln in body.splitlines() if ln.startswith("*TIE"))
+        assert not conv.reduced_physics and "default position tolerance" not in rep.text()
 
 
 def test_tie_master_face_listed_twice_is_one_face():
-    # a master face listed twice is one face to ccx: the walk is followed over it once (a face
-    # listed twice made a pair of triangles on every edge, and the walk ended between them)
-    deck = overhang_tie(0.02, allfaces=False).replace("LOW, S2\n", "LOW, S2\nLOW, S2\n")
-    body, conv, _ = convert_str(deck)
-    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # a master face listed twice is one face to ccx: the walk is followed over it once (a face
+        # listed twice made a pair of triangles on every edge, and the walk ended between them)
+        deck = overhang_tie(0.02, allfaces=False).replace("LOW, S2\n", "LOW, S2\nLOW, S2\n")
+        body, conv, _ = convert_str(deck)
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
 
 
 def test_tie_element_side_master_with_nodes_beyond_the_tolerance():
@@ -25012,17 +25042,18 @@ def concave_quadratic_tie(sag):
 
 
 def test_tie_concave_quadratic_master_counts_its_sag():
-    # a slave node 0.1 above a C3D20 face's corner plane, the face 0.03 lower at its midsides:
-    # 0.16 from the face (Abaqus: beyond the tolerance 0.14, free), 0.13 from ccx's central
-    # triangles (tied).  Measured to the flat corner facet (0.1) it was taken as within the
-    # tolerance; the face's sag away from the node now counts -> written without it, flagged
-    body, conv, rep = convert_str(concave_quadratic_tie(0.03))
-    assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
-    assert "ccx would tie 4 slave node(s) farther than it" in " ".join(rep.text().split())
-    assert conv.reduced_physics
-    # flat (no sag): 0.1 from the face, tied by both
-    body, conv, _ = convert_str(concave_quadratic_tie(0.0))
-    assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # a slave node 0.1 above a C3D20 face's corner plane, the face 0.03 lower at its midsides:
+        # 0.16 from the face (Abaqus: beyond the tolerance 0.14, free), 0.13 from ccx's central
+        # triangles (tied).  Measured to the flat corner facet (0.1) it was taken as within the
+        # tolerance; the face's sag away from the node now counts -> written without it, flagged
+        body, conv, rep = convert_str(concave_quadratic_tie(0.03))
+        assert "POSITION TOLERANCE" not in "".join(l for l in body.splitlines() if l.startswith("*TIE"))
+        assert "ccx would tie 4 slave node(s) farther than it" in " ".join(rep.text().split())
+        assert conv.reduced_physics
+        # flat (no sag): 0.1 from the face, tied by both
+        body, conv, _ = convert_str(concave_quadratic_tie(0.0))
+        assert "POSITION TOLERANCE=" in body and not conv.reduced_physics
 
 
 def far_overhang_tie(n):
@@ -25046,15 +25077,16 @@ def far_overhang_tie(n):
 
 
 def test_tie_safety_check_fast_on_slave_nodes_far_beyond_the_master():
-    # the walk of ccx followed for slave nodes far past a small master: the nearest triangle
-    # centre from a k-d tree (a search of the cells ring by ring took (distance / size)^4: a
-    # shroud of 2601 slave nodes 234 s), and only for nodes beyond the tolerance
-    import time
-    t0 = time.perf_counter()
-    _, conv, rep = convert_str(far_overhang_tie(44))    # (2025 slave nodes)
-    took = time.perf_counter() - t0
-    assert took < 20.0, took
-    assert re.search(r"ccx would tie \d+ slave node\(s\) farther than it", " ".join(rep.text().split()))
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # the walk of ccx followed for slave nodes far past a small master: the nearest triangle
+        # centre from a k-d tree (a search of the cells ring by ring took (distance / size)^4: a
+        # shroud of 2601 slave nodes 234 s), and only for nodes beyond the tolerance
+        import time
+        t0 = time.perf_counter()
+        _, conv, rep = convert_str(far_overhang_tie(44))    # (2025 slave nodes)
+        took = time.perf_counter() - t0
+        assert took < 20.0, took
+        assert re.search(r"ccx would tie \d+ slave node\(s\) farther than it", " ".join(rep.text().split()))
 
 
 def thin_side_tie(kind):
@@ -27491,79 +27523,80 @@ def test_unread_node_surface_on_rigid_plane_members_left_out():
 
 
 def test_tie_on_one_surface_or_on_shared_nodes():
-    # Abaqus ties nothing between identical surfaces and no node the slave and master
-    # surfaces share (Mesh tie constraints); ccx 2.23 loops without end on both (probed)
-    body, conv, rep = convert_str(HEX_MODEL + "*Surface, name=ST\nEALL, S2\n*Tie, name=T1\nST, ST\n")
-    assert "** *TIE, NAME=T1\n** ST, ST" in body and "is both its slave and its master" in rep.text()
-    assert not conv.reduced_physics
-    two = ("*Node\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n17,1,1,1\n"
-           "18,0,1,1\n9,0,0,2\n10,1,0,2\n11,1,1,2\n12,0,1,2\n*Element, type=C3D8, elset=A\n"
-           "1,1,2,3,4,5,6,7,8\n*Element, type=C3D8, elset=B\n2,5,6,17,18,9,10,11,12\n"
-           "*Surface, name=ATOP\nA, S2\n*Surface, name=BBOT\nB, S1\n*Tie, name=T1\nBBOT, ATOP\n"
-           "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n"
-           "*Solid Section, elset=B, material=M\n")
-    body, conv, rep = convert_str(two)
-    assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n*TIE, NAME=T1, POSITION TOLERANCE=0.141421\n" \
-        "BBOT_NODES, ATOP\n" in body
-    assert "shares 2 node(s) with the faces of master surface ATOP" in rep.text()
-    assert not conv.reduced_physics
-    # a TIED contact pair, written as a *TIE, likewise (ccx looped without end on it; probed)
-    body, conv, _ = convert_str(two.replace("*Tie, name=T1\n", "*Surface Interaction, name=SI\n"
-                                                                 "*Contact Pair, interaction=SI, tied\n"))
-    assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n" in body and "\nBBOT_NODES, ATOP\n" in body
-    assert not conv.reduced_physics
-    # every slave node shared: the pair is left out (a comment); a shared slave on shells (an S4
-    # plate on an S4 master, no node form) is commented out and flagged, naming the pair
-    body, conv, rep = convert_str(two.replace("2,5,6,17,18,", "2,5,6,7,8,").replace(
-        "*Tie, name=T1\n", "*Surface Interaction, name=SI\n*Contact Pair, interaction=SI, tied\n"))
-    assert "every slave node of BBOT is a node of ATOP" in body and "\nBBOT, ATOP" not in body
-    assert "*CONTACT PAIR, TIED slave surface BBOT: every node of it" in rep.text() and not conv.reduced_physics
-    # one slave on two masters (A's elements), sharing x = 0 with one and x = 2 with the other:
-    # each line leaves out the nodes of both (ccx looped on a node of one tied to the other)
-    multi = ("*Node\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,0,1,0\n5,1,1,0\n6,2,1,0\n7,0,0,1\n8,1,0,1\n9,2,0,1\n"
-             "10,0,1,1\n11,1,1,1\n12,2,1,1\n102,1,0,1\n105,1,1,1\n107,0,0,2\n108,1,0,2\n109,2,0,2\n110,0,1,2\n"
-             "111,1,1,2\n112,2,1,2\n*Element, type=C3D8, elset=A\n1,1,2,5,4,7,8,11,10\n2,2,3,6,5,8,9,12,11\n"
-             "*Element, type=C3D8, elset=B\n11,7,102,105,10,107,108,111,110\n12,102,9,12,105,108,109,112,111\n"
-             "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n*Solid Section, "
-             "elset=B, material=M\n*Surface, name=AT1\n1, S2\n*Surface, name=AT2\n2, S2\n*Surface, name=BB\n"
-             "B, S1\n*Tie, name=T1\nBB, AT1\nBB, AT2\n")
-    body, conv, _ = convert_str(multi)
-    assert _card_at(body, "*SURFACE, NAME=BB_NODES, TYPE=NODE") == ["102", "105"]
-    assert {"BB_NODES, AT1", "BB_NODES, AT2"} <= set(body.splitlines()) and not conv.reduced_physics
-    # but a node of one master that lies on another (B on A1's nodes, A2 a block of its own nodes
-    # beside A1): Abaqus ties it to that other master, so its line keeps it (left out: A2's edge
-    # loose, 22 % off)
-    edge = ("*Node\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,0,1,0\n5,1,1,0\n6,2,1,0\n7,0,0,1\n8,1,0,1\n9,2,0,1\n"
-            "10,0,1,1\n11,1,1,1\n12,2,1,1\n103,2,0,1\n106,2,1,1\n107,0,0,2\n108,1,0,2\n109,2,0,2\n110,0,1,2\n"
-            "111,1,1,2\n112,2,1,2\n201,1,0,0\n204,1,1,0\n207,1,0,1\n210,1,1,1\n*Element, type=C3D8, elset=A1\n"
-            "1,1,2,5,4,7,8,11,10\n*Element, type=C3D8, elset=A2\n2,201,3,6,204,207,9,12,210\n*Element, "
-            "type=C3D8, elset=B\n11,7,8,11,10,107,108,111,110\n12,8,103,106,11,108,109,112,111\n*Material, "
-            "name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A1, material=M\n*Solid Section, elset=A2, "
-            "material=M\n*Solid Section, elset=B, material=M\n*Surface, name=AT1\nA1, S2\n*Surface, name=AT2\n"
-            "A2, S2\n*Surface, name=BB\nB, S1\n*Tie, name=T1\nBB, AT1\nBB, AT2\n")
-    body, conv, _ = convert_str(edge)
-    assert _card_at(body, "*SURFACE, NAME=BB_NODES, TYPE=NODE") == ["103", "106"]
-    assert sorted(_card_at(body, "*SURFACE, NAME=BB_NODES~1, TYPE=NODE"), key=int) == ["8", "11", "103", "106"]
-    # (two ties, which ccx searches together: 103 and 106 lie beyond AT1's tolerance, flagged)
-    assert {"BB_NODES, AT1", "BB_NODES~1, AT2"} <= set(body.splitlines())
-    assert conv.reduced_physics == ["*TIE written without Abaqus' default position tolerance in a deck of "
-                                    "several ties (ccx searches their master faces together)"]
-    plates = ("*Node\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,2,0,0\n6,2,1,0\n*Element, type=S4, elset=A\n"
-              "1,1,2,3,4\n*Element, type=S4, elset=B\n2,2,5,6,3\n*Surface, name=AT\nA, SPOS\n"
-              "*Surface, name=BT\nB, SPOS\n*Material, name=M\n*Elastic\n1000., 0.3\n*Shell Section, "
-              "elset=A, material=M\n0.1\n*Shell Section, elset=B, material=M\n0.1\n*Surface Interaction, "
-              "name=SI\n*Contact Pair, interaction=SI, tied\nBT, AT\n")
-    body, conv, rep = convert_str(plates)
-    assert "** BT, AT" in body and "*CONTACT PAIR, TIED: slave surface BT shares nodes" in rep.text()
-    assert "*CONTACT PAIR, TIED whose slave surface shares nodes with its master (left out)" in conv.reduced_physics
-    plane = ("*Node\n1,0,0\n2,1,0\n3,1,1\n4,0,1\n12,1,0\n13,1,1\n5,2,0\n6,2,1\n"
-             "*Element, type=CPS4, elset=A\n1,1,2,3,4\n*Element, type=CPS4, elset=B\n2,2,5,6,13\n"
-             "*Surface, name=AR\nA, S2\n*Surface, name=BL\nB, S4\n*Tie, name=T1\nBL, AR\n"
-             "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n1.\n"
-             "*Solid Section, elset=B, material=M\n1.\n")
-    body, conv, rep = convert_str(plane)                 # (plane faces: a node surface of the others)
-    assert "*SURFACE, NAME=BL_NODES, TYPE=NODE\n13\n*TIE, NAME=T1, POSITION TOLERANCE=0.1\nBL_NODES, AR\n" in body
-    assert not conv.reduced_physics
+    with _ties_left_to_ccx():     # (the *TIE route PR 46's rules keep)
+        # Abaqus ties nothing between identical surfaces and no node the slave and master
+        # surfaces share (Mesh tie constraints); ccx 2.23 loops without end on both (probed)
+        body, conv, rep = convert_str(HEX_MODEL + "*Surface, name=ST\nEALL, S2\n*Tie, name=T1\nST, ST\n")
+        assert "** *TIE, NAME=T1\n** ST, ST" in body and "is both its slave and its master" in rep.text()
+        assert not conv.reduced_physics
+        two = ("*Node\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n17,1,1,1\n"
+               "18,0,1,1\n9,0,0,2\n10,1,0,2\n11,1,1,2\n12,0,1,2\n*Element, type=C3D8, elset=A\n"
+               "1,1,2,3,4,5,6,7,8\n*Element, type=C3D8, elset=B\n2,5,6,17,18,9,10,11,12\n"
+               "*Surface, name=ATOP\nA, S2\n*Surface, name=BBOT\nB, S1\n*Tie, name=T1\nBBOT, ATOP\n"
+               "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n"
+               "*Solid Section, elset=B, material=M\n")
+        body, conv, rep = convert_str(two)
+        assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n*TIE, NAME=T1, POSITION TOLERANCE=0.141421\n" \
+            "BBOT_NODES, ATOP\n" in body
+        assert "shares 2 node(s) with the faces of master surface ATOP" in rep.text()
+        assert not conv.reduced_physics
+        # a TIED contact pair, written as a *TIE, likewise (ccx looped without end on it; probed)
+        body, conv, _ = convert_str(two.replace("*Tie, name=T1\n", "*Surface Interaction, name=SI\n"
+                                                                     "*Contact Pair, interaction=SI, tied\n"))
+        assert "*SURFACE, NAME=BBOT_NODES, TYPE=NODE\n17\n18\n" in body and "\nBBOT_NODES, ATOP\n" in body
+        assert not conv.reduced_physics
+        # every slave node shared: the pair is left out (a comment); a shared slave on shells (an S4
+        # plate on an S4 master, no node form) is commented out and flagged, naming the pair
+        body, conv, rep = convert_str(two.replace("2,5,6,17,18,", "2,5,6,7,8,").replace(
+            "*Tie, name=T1\n", "*Surface Interaction, name=SI\n*Contact Pair, interaction=SI, tied\n"))
+        assert "every slave node of BBOT is a node of ATOP" in body and "\nBBOT, ATOP" not in body
+        assert "*CONTACT PAIR, TIED slave surface BBOT: every node of it" in rep.text() and not conv.reduced_physics
+        # one slave on two masters (A's elements), sharing x = 0 with one and x = 2 with the other:
+        # each line leaves out the nodes of both (ccx looped on a node of one tied to the other)
+        multi = ("*Node\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,0,1,0\n5,1,1,0\n6,2,1,0\n7,0,0,1\n8,1,0,1\n9,2,0,1\n"
+                 "10,0,1,1\n11,1,1,1\n12,2,1,1\n102,1,0,1\n105,1,1,1\n107,0,0,2\n108,1,0,2\n109,2,0,2\n110,0,1,2\n"
+                 "111,1,1,2\n112,2,1,2\n*Element, type=C3D8, elset=A\n1,1,2,5,4,7,8,11,10\n2,2,3,6,5,8,9,12,11\n"
+                 "*Element, type=C3D8, elset=B\n11,7,102,105,10,107,108,111,110\n12,102,9,12,105,108,109,112,111\n"
+                 "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n*Solid Section, "
+                 "elset=B, material=M\n*Surface, name=AT1\n1, S2\n*Surface, name=AT2\n2, S2\n*Surface, name=BB\n"
+                 "B, S1\n*Tie, name=T1\nBB, AT1\nBB, AT2\n")
+        body, conv, _ = convert_str(multi)
+        assert _card_at(body, "*SURFACE, NAME=BB_NODES, TYPE=NODE") == ["102", "105"]
+        assert {"BB_NODES, AT1", "BB_NODES, AT2"} <= set(body.splitlines()) and not conv.reduced_physics
+        # but a node of one master that lies on another (B on A1's nodes, A2 a block of its own nodes
+        # beside A1): Abaqus ties it to that other master, so its line keeps it (left out: A2's edge
+        # loose, 22 % off)
+        edge = ("*Node\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,0,1,0\n5,1,1,0\n6,2,1,0\n7,0,0,1\n8,1,0,1\n9,2,0,1\n"
+                "10,0,1,1\n11,1,1,1\n12,2,1,1\n103,2,0,1\n106,2,1,1\n107,0,0,2\n108,1,0,2\n109,2,0,2\n110,0,1,2\n"
+                "111,1,1,2\n112,2,1,2\n201,1,0,0\n204,1,1,0\n207,1,0,1\n210,1,1,1\n*Element, type=C3D8, elset=A1\n"
+                "1,1,2,5,4,7,8,11,10\n*Element, type=C3D8, elset=A2\n2,201,3,6,204,207,9,12,210\n*Element, "
+                "type=C3D8, elset=B\n11,7,8,11,10,107,108,111,110\n12,8,103,106,11,108,109,112,111\n*Material, "
+                "name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A1, material=M\n*Solid Section, elset=A2, "
+                "material=M\n*Solid Section, elset=B, material=M\n*Surface, name=AT1\nA1, S2\n*Surface, name=AT2\n"
+                "A2, S2\n*Surface, name=BB\nB, S1\n*Tie, name=T1\nBB, AT1\nBB, AT2\n")
+        body, conv, _ = convert_str(edge)
+        assert _card_at(body, "*SURFACE, NAME=BB_NODES, TYPE=NODE") == ["103", "106"]
+        assert sorted(_card_at(body, "*SURFACE, NAME=BB_NODES~1, TYPE=NODE"), key=int) == ["8", "11", "103", "106"]
+        # (two ties, which ccx searches together: 103 and 106 lie beyond AT1's tolerance, flagged)
+        assert {"BB_NODES, AT1", "BB_NODES~1, AT2"} <= set(body.splitlines())
+        assert conv.reduced_physics == ["*TIE written without Abaqus' default position tolerance in a deck of "
+                                        "several ties (ccx searches their master faces together)"]
+        plates = ("*Node\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,2,0,0\n6,2,1,0\n*Element, type=S4, elset=A\n"
+                  "1,1,2,3,4\n*Element, type=S4, elset=B\n2,2,5,6,3\n*Surface, name=AT\nA, SPOS\n"
+                  "*Surface, name=BT\nB, SPOS\n*Material, name=M\n*Elastic\n1000., 0.3\n*Shell Section, "
+                  "elset=A, material=M\n0.1\n*Shell Section, elset=B, material=M\n0.1\n*Surface Interaction, "
+                  "name=SI\n*Contact Pair, interaction=SI, tied\nBT, AT\n")
+        body, conv, rep = convert_str(plates)
+        assert "** BT, AT" in body and "*CONTACT PAIR, TIED: slave surface BT shares nodes" in rep.text()
+        assert "*CONTACT PAIR, TIED whose slave surface shares nodes with its master (left out)" in conv.reduced_physics
+        plane = ("*Node\n1,0,0\n2,1,0\n3,1,1\n4,0,1\n12,1,0\n13,1,1\n5,2,0\n6,2,1\n"
+                 "*Element, type=CPS4, elset=A\n1,1,2,3,4\n*Element, type=CPS4, elset=B\n2,2,5,6,13\n"
+                 "*Surface, name=AR\nA, S2\n*Surface, name=BL\nB, S4\n*Tie, name=T1\nBL, AR\n"
+                 "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=A, material=M\n1.\n"
+                 "*Solid Section, elset=B, material=M\n1.\n")
+        body, conv, rep = convert_str(plane)                 # (plane faces: a node surface of the others)
+        assert "*SURFACE, NAME=BL_NODES, TYPE=NODE\n13\n*TIE, NAME=T1, POSITION TOLERANCE=0.1\nBL_NODES, AR\n" in body
+        assert not conv.reduced_physics
 
 
 def test_kinematic_coupling_mass_member_gets_a_massless_tetrahedron():
@@ -35128,7 +35161,7 @@ EXAMPLES_WITH_FINDINGS = {
     "planar_b22_two_elements": ("a planar beam in *FREQUENCY (its out-of-plane modes)", 1, 2, 0),
     "planar_pinned_beam": ("a planar beam in *FREQUENCY (its out-of-plane modes)", 1, 2, 0),
     "planar_pinned_circ_beam": ("a planar circular-section beam (B32R) in *FREQUENCY", 2, 3, 0),
-    "shaker_assembly": ("a CAE export with connectors, ties and a shroud of STRI65", 8, 10, 11),
+    "shaker_assembly": ("a CAE export with connectors, ties and a shroud of STRI65", 7, 9, 11),
     "thermal_no_initial_temperature": ("a heated circular-section beam (B32R)", 1, 2, 0),
 }
 
@@ -35487,6 +35520,331 @@ def test_review_66b_e1_after_a_heat_step_and_jc_composite_plies():
     assert "Johnson-Cook material(s) TI under a shell, beam or membrane section" in rep.text(), rep.text()
 
 
+def _eq_rows(body):
+    """Every *EQUATION row of a converted deck: [(node, DOF, coefficient), ...]."""
+    lines = [ln for ln in body.splitlines() if not ln.startswith("**")]
+    rows, i = [], 0
+    while i < len(lines):
+        if lines[i].upper() != "*EQUATION":
+            i += 1
+            continue
+        i += 1
+        while i < len(lines) and not lines[i].startswith("*"):
+            n, t = int(lines[i]), []
+            i += 1
+            while len(t) < 3 * n:
+                t += [x.strip() for x in lines[i].split(",") if x.strip()]
+                i += 1
+            rows.append([(int(t[k]), int(t[k + 1]), float(t[k + 2])) for k in range(0, len(t), 3)])
+    return rows
+
+
+def _node_xyz(body):
+    """Node -> its written coordinates."""
+    xyz, inside = {}, False
+    for ln in body.splitlines():
+        if ln.startswith("*"):
+            u = ln.upper()
+            inside = u.startswith("*NODE") and not u.startswith(("*NODE PRINT", "*NODE FILE", "*NODE OUTPUT"))
+        elif inside and ln.strip() and not ln.startswith("**"):
+            f = ln.split(",")
+            xyz[int(f[0])] = tuple(float(x) for x in f[1:4])
+    return xyz
+
+
+def _tie_notes(rep):
+    """(label, tied, free, tolerance) of each tie line the converter wrote as equations."""
+    return [(m.group(1), int(m.group(2)), int(m.group(3)), float(m.group(4))) for m in re.finditer(
+        r"(\*TIE \S+|\*CONTACT PAIR, TIED): slave \S+ / master \S+ -> \*EQUATIONs: (\d+) slave node\(s\) "
+        r"tied .*? (\d+) farther than the position tolerance ([0-9.e+-]+) left free", " ".join(rep.text().split()))]
+
+
+def test_tie_written_as_equations_of_each_slave_nodes_nearest_master_point():
+    # ccx's master search (from the nearest triangle centre, over every tie's triangles) tied an
+    # overhang's nodes beyond the tolerance onto the master's edge (17 % off) and others to other
+    # faces: the converter ties each slave node within Abaqus' tolerance to its nearest master
+    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free
+    body, conv, rep = convert_str(overhang_tie(0.02))
+    assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
+    assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0844083)]
+    rows, xyz = _eq_rows(body), _node_xyz(body)
+    tied = sorted({rw[0][0] for rw in rows})
+    assert len(rows) == 3 * 35 and len(tied) == 35
+    for rw in rows:                             # the slave node's DOF first; the weights sum to 1
+        assert rw[0][2] == 1.0 and abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
+        assert {d for _, d, _ in rw} == {rw[0][1]} and all(n <= 50 for n, _, _ in rw[1:])
+    assert all(abs(xyz[n][2]) < 1e-12 and xyz[n][0] <= 2.0 + 1e-12 for n in tied)      # moved onto it
+    assert all(xyz[n][0] > 2.1 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
+    # ADJUST=NO: the gap kept (a deck without NLGEOM: the rows are linear in any case)
+    body, _, rep = convert_str(overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n"))
+    assert _tie_notes(rep)[0][1:3] == (35, 14) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
+
+
+def test_tie_equations_need_no_pooling_rule():
+    # ccx triangulates every *TIE's master together (its walk crosses between them, one tolerance
+    # for all), which made PR 46 write two ties without Abaqus' tolerance, flagged: as equations
+    # each line keeps its own tolerance, a tied contact pair's too, and nothing is flagged
+    one = overhang_tie(0.02, allfaces=False)
+    for how, label in (("tie", "*TIE T2"), ("pair", "*CONTACT PAIR, TIED")):
+        body, conv, rep = convert_str(second_tie(one, how))
+        assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
+        assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
+    # a tied pair's ADJUST is its tolerance
+    pair = second_tie(one, "pair").replace("*CONTACT PAIR, INTERACTION=SI, TIED\n", "*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.05\n")
+    assert _tie_notes(convert_str(pair)[2])[1] == ("*CONTACT PAIR, TIED", 4, 0, 0.05)
+
+
+def test_tie_equations_tie_temperatures_where_a_step_solves_for_them():
+    # ccx's own tie ties DOF 11 in heat transfer and coupled steps (gentiedmpc.f): so do the rows
+    cond = overhang_tie(0.0, allfaces=False).replace("*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*CONDUCTIVITY\n"
+                                                    "50.\n*EXPANSION\n1e-5\n")
+    heat = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n"
+                        "BOT, 11, 11, 0.\n*END STEP\n")
+    rows = _eq_rows(convert_str(heat)[0])
+    assert len(rows) == 35 and {rw[0][1] for rw in rows} == {11}
+    coupled = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n"
+                           "1., 1.\n*BOUNDARY\nBOT, 11, 11, 0.\n*END STEP\n")
+    rows = _eq_rows(convert_str(coupled)[0])
+    assert len(rows) == 4 * 35 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
+
+
+def test_tie_equation_on_a_held_slave_node_keeps_both():
+    # a *BOUNDARY on a slave node: ccx's own tie drops the tie in that DOF (gentiedmpc.f; probed,
+    # 12 % off where the BC does not hold the master too); the row keeps it, its dependent moved to
+    # a master term (_settle_dependents)
+    deck = overhang_tie(0.0, allfaces=False).replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n60, 1, 1\n")
+    body, conv, _ = convert_str(deck)
+    assert "60,1,1" in _bc_lines(body)
+    row = [rw for rw in _eq_rows(body) if (60, 1) in [(n, d) for n, d, _ in rw]]
+    assert len(row) == 1 and row[0][0][0] != 60 and not conv.reduced_physics
+
+
+def _quadratic_blocks(ns, typ="C3D20"):
+    """A master C3D20 brick 0..1 x 0..1 x -1..0 and a slave plate of ns x ns C3D20 0.5 thick on it,
+    its bottom tied to the brick's top: an Abaqus deck."""
+    nodes, ids = [], {}
+
+    def node(key, xyz):
+        if key not in ids:
+            ids[key] = len(ids) + 1
+            nodes.append(f"{ids[key]}, {xyz[0]:.9g}, {xyz[1]:.9g}, {xyz[2]:.9g}")
+        return ids[key]
+
+    def bricks(tag, n, z0, z1, eid):
+        out = []
+        for a in range(n):
+            for b in range(n):
+                cor = [(2 * a + i, 2 * b + j, k) for k in (0, 2) for i, j in ((0, 0), (2, 0), (2, 2), (0, 2))]
+                mid = [tuple((p + q) // 2 for p, q in zip(cor[u], cor[v])) for u, v in
+                       ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+                conn = [node((tag,) + g, (g[0] / (2 * n), g[1] / (2 * n), z0 + (z1 - z0) * g[2] / 2)) for g in cor + mid]
+                out.append(f"{eid}, " + ", ".join(map(str, conn[:15])) + ",\n" + ", ".join(map(str, conn[15:])))
+                eid += 1
+        return out
+    low, up = bricks("L", 1, -1.0, 0.0, 1), bricks("U", ns, 0.0, 0.5, 101)
+    base = [ids[k] for k in ids if k[0] == "L" and k[3] == 0]
+    return ("*HEADING\nquadratic tie\n*NODE\n" + "\n".join(nodes) + f"\n*ELEMENT, TYPE={typ}, ELSET=LOW\n" +
+            "\n".join(low) + f"\n*ELEMENT, TYPE={typ}, ELSET=UP\n" + "\n".join(up) +
+            "\n*NSET, NSET=BOT\n" + ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*SOLID SECTION, ELSET=LOW, MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n"
+            "LOW, S2\n*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*END STEP\n")
+
+
+def test_tie_equations_on_quadratic_faces():
+    # an 8-node master face: its serendipity functions at the nearest point (corner weights may be
+    # negative), midside slave nodes tied like the corners (probed: ccx's own tie to 2e-9)
+    body, conv, rep = convert_str(_quadratic_blocks(3))
+    assert _tie_notes(rep) == [("*TIE T", 40, 0, 0.141421)] and not conv.reduced_physics      # 7 x 7 - 9 shared
+    rows = _eq_rows(body)
+    assert max(len(rw) for rw in rows) == 9 and any(c > 0 for rw in rows for _, _, c in rw[1:])
+    for rw in rows:
+        assert abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
+
+
+def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
+    # ADJUST=NO with a gap in a deck that runs NLGEOM: Abaqus turns the gap with the master, linear
+    # rows (and ccx's tie) do not: the line keeps ccx's *TIE, as before; so do a TIED NSET and a
+    # shell slave (their own forms)
+    nl = overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n").replace("*STEP\n", "*STEP, NLGEOM\n")
+    body, _, rep = convert_str(nl)
+    assert [ln for ln in body.splitlines() if ln.startswith("*TIE")] == ["*TIE, NAME=T, ADJUST=NO"] and not _tie_notes(rep)
+    assert _tie_notes(convert_str(nl.replace("*STEP, NLGEOM\n", "*STEP\n"))[2])     # (small strain: rows)
+    tied = overhang_tie(0.0).replace("*TIE, NAME=T\n", "*NSET, NSET=TN\n60, 61\n*TIE, NAME=T, TIED NSET=TN\n")
+    body, _, rep = convert_str(tied)
+    assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
+    body, _, rep = convert_str(_skin())
+    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"] and not _tie_notes(rep)
+    # a tied node with a *TRANSFORM: its local DOFs and an OP=NEW's helper form know ccx's tie
+    tr = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
+                                                    "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n")
+    body, _, rep = convert_str(tr)
+    assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
+
+
+def _tet_master_tie(overhang):
+    """A unit cube of 6 C3D10 (Kuhn's split) below z = 0, its top faces the master, and a C3D8
+    plate 0.25 thick on it (4 x 2) reaching ``overhang`` past its x = 1 edge, its bottom tied (no
+    tolerance: Abaqus' default, 10 % of the longest edge of the top triangles, 0.141)."""
+    ids, nodes = {}, []
+
+    def node(p):
+        k = tuple(round(c, 9) for c in p)
+        if k not in ids:
+            ids[k] = len(ids) + 1
+            nodes.append(f"{ids[k]}, {p[0]:.9g}, {p[1]:.9g}, {p[2]:.9g}")
+        return ids[k]
+    tets, top = [], []
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        c = [[0.0, 0.0, -1.0]]
+        for ax in perm:
+            q = list(c[-1])
+            q[ax] += 1.0
+            c.append(q)
+        if (c[1][0] - c[0][0]) * ((c[2][1] - c[0][1]) * (c[3][2] - c[0][2]) - (c[2][2] - c[0][2]) * (c[3][1] - c[0][1])) - \
+                (c[1][1] - c[0][1]) * ((c[2][0] - c[0][0]) * (c[3][2] - c[0][2]) - (c[2][2] - c[0][2]) * (c[3][0] - c[0][0])) + \
+                (c[1][2] - c[0][2]) * ((c[2][0] - c[0][0]) * (c[3][1] - c[0][1]) - (c[2][1] - c[0][1]) * (c[3][0] - c[0][0])) < 0:
+            c[1], c[2] = c[2], c[1]
+        mid = [[(c[u][k] + c[v][k]) / 2 for k in range(3)] for u, v in ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))]
+        conn = [node(q) for q in c + mid]
+        tets.append(f"{len(tets) + 1}, " + ", ".join(map(str, conn)))
+        for lab, f in (("S1", (0, 1, 2)), ("S2", (0, 3, 1)), ("S3", (1, 3, 2)), ("S4", (2, 3, 0))):
+            if all(abs(c[i][2]) < 1e-12 for i in f):
+                top.append(f"{len(tets)}, {lab}")
+    plate = {}
+    for k, z in enumerate((0.0, 0.25)):
+        for j in range(3):
+            for i in range(5):
+                plate[i, j, k] = len(ids) + 1000 + len(plate)
+                nodes.append(f"{plate[i, j, k]}, {(1.0 + overhang) * i / 4:.9g}, {0.5 * j:.9g}, {z}")
+    bricks = [f"{101 + i + 4 * j}, " + ", ".join(str(plate[i + a, j + b, k]) for k in (0, 1)
+                                               for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) for j in range(2) for i in range(4)]
+    base = [n for k, n in ids.items() if abs(k[2] + 1.0) < 1e-9]
+    return ("*HEADING\ntet master\n*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D10, ELSET=LOW\n" +
+            "\n".join(tets) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(bricks) + "\n*NSET, NSET=BOT\n" +
+            ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n" + "\n".join(top) +
+            "\n*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_equations_tie_by_distance_alone():
+    # Abaqus ties a slave node by its distance to the closest point of the master surface, "which
+    # may be on the edge of the master surface or within a facet" ("Mesh tie constraints"): no
+    # rule on where it projects. A plate 0.12 past a C3D10 master's edge (the default tolerance
+    # 0.141): all 15 slave nodes tied (a reach measured from the 6-node faces left 3 free); a
+    # given tolerance above the default reaches past the edge as far as it says
+    body, conv, rep = convert_str(_tet_master_tie(0.12))
+    assert _tie_notes(rep) == [("*TIE T", 15, 0, 0.141421)] and not conv.reduced_physics
+    wide = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*TIE, NAME=T, POSITION TOLERANCE=0.6\n")
+    assert _tie_notes(convert_str(wide)[2]) == [("*TIE T", 49, 0, 0.6)]
+
+
+def test_tie_on_a_rigid_body_stays_ccx_tie():
+    # a tie slave or master on a *RIGID BODY: rows on its nodes hang on ccx's nonlinear rigid
+    # MPCs, and a later *BOUNDARY, OP=NEW on another of its nodes stopped ccx ('*ERROR in
+    # cascade', a corpus deck in its third step); ccx's own tie skips such a slave DOF: the line
+    # keeps ccx's *TIE, as before
+    rb = "*Node\n100, 0.5, 0.5, 3.\n*Rigid Body, ref node=100, elset=B\n"
+    for line in ("SB, SA", "SA, SB"):
+        tie = f"*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\n{line}\n"
+        body, _, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie + rb, held="ABOT", load="BTOP"))
+        assert any(ln.startswith("*TIE, NAME=T1") for ln in body.splitlines()) and not _tie_notes(rep), line
+
+
+def test_tie_equations_overconstrained_by_inconsistent_bcs_warned():
+    # a slave face held at -0.01 and its master at 0 in x: no row satisfies both; ccx would stop
+    # on the row, Abaqus reports the overconstraint: the rows go, warned with the nodes and what
+    # stays (the *BOUNDARY)
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    deck = TWO_BLOCKS_DECK.format(con=tie, held="ABOT", load="BTOP").replace(
+        "*Cload\n", "*Boundary\nBBOT, 1, 1, -0.01\nATOP, 1, 1, 0.\n*Cload\n", 1)
+    _, conv, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    m = re.search(r"\[WARNING\][^\[]*Overconstraint: (\d+) tie equation\(s\) of slave node\(s\) 21, 22, 23, 24 left out", text)
+    assert m and int(m.group(1)) == 4 and "The *BOUNDARY (or that constraint) is kept there" in text, text
+
+
+def test_tie_line_that_ties_nothing_is_warned():
+    # every slave node beyond the tolerance: Abaqus ties none either; warned, with the distance
+    _, conv, rep = convert_str(overhang_tie(0.5, allfaces=False))
+    text = " ".join(rep.text().split())
+    assert "[WARNING]" in rep.text() and "*TIE T: slave SL / master MAS ties no slave node: the nearest lies 0.5 " \
+        "from the master, beyond the position tolerance 0.0707107" in text, text
+
+def test_tie_on_a_shell_master_through_a_rigid_offset():
+    # a solid slave half a thickness off a shell master: Abaqus ties it to the shell's side through
+    # a rigid offset, u = u_m + theta_m x d (ccx tied both sides of a shell to one face: a soft
+    # shell's shear slide 0, probed; the rows 0.6 % off the closed form) -> knots on the master
+    # nodes, rows on their DOFs 4-6
+    base = _skin(tie="*Tie, name=T1\nTOP, SKIN\n", z="0.05")
+    body, conv, rep = convert_str(base)
+    assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and _tie_notes(rep)
+    rows = _eq_rows(body)
+    knots = set(conv.summary().knot_beams)
+    rot = {n for rw in rows for n, d, _ in rw if d >= 4}
+    assert rot and rot <= knots and all(rw[0][1] <= 3 for rw in rows)
+    assert not any("master surface on shells" in r for r in conv.reduced_physics)
+    # its nodes within the shell (on its reference surface): no side to tie to, as before
+    body, conv, rep = convert_str(_skin(tie="*Tie, name=T1\nTOP, SKIN\n"))
+    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.191421") == ["TOP, SKIN"] and not _tie_notes(rep)
+
+
+def test_tie_master_faces_between_solid_elements_are_left_out():
+    # a master listing faces inside its body: no slave node outside it is nearer to one; the rows
+    # are those of the master without them
+    tip = mapped_tie("wedge", adeg=70.0, tip=True)
+    inner = tip.replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")
+    rows = _eq_rows(convert_str(tip)[0])
+    assert inner != tip and rows and _eq_rows(convert_str(inner)[0]) == rows
+
+
+def test_tie_equations_scale_with_the_slave_nodes():
+    # the planner's search: a grid of the master faces, Newton on each candidate face; a
+    # generated deck of 100,000 slave nodes converted in 13.5 s (8.5 s in the planner and
+    # _settle_dependents), about linear in the nodes
+    import time
+    deck = overhang_tie(0.0, allfaces=False)
+    nodes, elems, nid = [], [], 3000
+    ids = {}
+    for k, z in enumerate((0.0, 0.25)):
+        for j in range(45):
+            for i in range(45):
+                nid += 1
+                ids[i, j, k] = nid
+                nodes.append(f"{nid}, {2.0 * i / 44:.9g}, {2.0 * j / 44:.9g}, {z}")
+    for j in range(44):
+        for i in range(44):
+            c = [ids[i + a, j + b, k] for k in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            elems.append(f"{5000 + i + 44 * j}, " + ", ".join(map(str, c)))
+    deck = deck.replace("*TIE, NAME=T\nSL, MAS\n", "*TIE, NAME=T\nSL, MAS\n*SURFACE, NAME=SL2\nP, S1\n*TIE, NAME=T2\n"
+                        "SL2, MAS\n").replace("*MATERIAL", "*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, "
+                                              "ELSET=P\n" + "\n".join(elems) + "\n*SOLID SECTION, ELSET=P, MATERIAL=M\n*MATERIAL", 1)
+    t0 = time.perf_counter()
+    body, conv, rep = convert_str(deck)
+    took = time.perf_counter() - t0
+    notes = _tie_notes(rep)
+    assert notes[1][1] >= 2000 and took < 30.0, (notes, took)
+
+
+def test_face_nearest_point():
+    # the nearest point of a face: inside (Newton), beyond an edge or a corner (the edges), on a
+    # curved 8-node face; a triangle in area coordinates
+    sq = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+    d, a, b = A.face_nearest(sq, (0.25, 0.75, 0.1))
+    assert abs(d - 0.1) < 1e-12 and abs(a + 0.5) < 1e-12 and abs(b - 0.5) < 1e-12
+    d, a, b = A.face_nearest(sq, (1.5, 0.5, 0.0))
+    assert abs(d - 0.5) < 1e-12 and abs(a - 1.0) < 1e-12 and abs(b) < 1e-12
+    d, a, b = A.face_nearest(sq, (2.0, 2.0, 0.0))
+    assert abs(d - math.sqrt(2.0)) < 1e-12 and (a, b) == (1.0, 1.0)
+    tri = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    d, a, b = A.face_nearest(tri, (1.0, 1.0, 0.0))
+    assert abs(d - math.sqrt(0.5)) < 1e-12 and abs(a - 0.5) < 1e-12 and abs(b - 0.5) < 1e-12
+    bulge = sq + [(0.5, 0.0, 0.0), (1.0, 0.5, 0.0), (0.5, 1.0, 0.0), (0.0, 0.5, 0.0)]
+    bulge[4] = (0.5, 0.0, 0.2)                  # (the edge 1-2 bowed up: the face curved)
+    d, a, b = A.face_nearest(bulge, (0.5, 0.0, 0.5))
+    assert abs(d - 0.3) < 1e-9 and abs(a) < 1e-9 and abs(b + 1.0) < 1e-9
+
+
 def test_json_writes_only_documented_keys():
     # --help's list of --json keys lacked reduced_physics_ccx_223, ccx_223_defects,
     # needs_ccx_224 and ccx_target: every key written, on every path, is in JSON_KEYS, which
@@ -35766,19 +36124,24 @@ def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
     mpc = "*MPC\n" + "".join(f"PIN, {d}, {i}\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8)))
     tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
     short = "is short: part of their reaction goes through equations"
+    # (a *TIE on solids is the converter's rows: both sides lose what they carry, warned once)
     for con, held, load, what in ((eq, "ATOP", "BTOP", "(*EQUATION terms)"), (eq, "BBOT", "ABOT", "(*EQUATION terms)"),
                                   (mpc, "ATOP", "BTOP", "(*MPC nodes)"), (mpc, "BBOT", "ABOT", "(*MPC nodes)"),
-                                  (tie, "ATOP", "BTOP", "(a *TIE's master nodes)"), (eq, "ABOT", "BTOP", None),
-                                  (mpc, "ABOT", "BTOP", None), (tie, "ABOT", "BTOP", None)):
+                                  (tie, "ATOP", "BTOP", "(a *TIE's equations)"), (tie, "BBOT", "ABOT", "(a *TIE's equations)"),
+                                  (eq, "ABOT", "BTOP", None), (mpc, "ABOT", "BTOP", None), (tie, "ABOT", "BTOP", None)):
         _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=con, held=held, load=load))
         text = " ".join(rep.text().split())
         assert (short in text) == (what is not None) and (what is None or what in text), (held, con[:9], text)
+        assert text.count(short) <= 1 and "a *BOUNDARY holds" not in text, text
         assert not conv.reduced_physics, conv.reduced_physics
-    _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT"))
-    text = " ".join(rep.text().split())
-    assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a " \
-        "displacement" in text and "4 of them are held in all three, so not tied at all" in text, text
-    assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
+    with _ties_left_to_ccx():                   # (a tie left on ccx's *TIE card)
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="ATOP", load="BTOP"))
+        assert "(a *TIE's master nodes)" in " ".join(rep.text().split()) and not conv.reduced_physics
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT"))
+        text = " ".join(rep.text().split())
+        assert "*TIE T1: a *BOUNDARY holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a " \
+            "displacement" in text and "4 of them are held in all three, so not tied at all" in text, text
+        assert "*TIE T1: slave nodes held by a *BOUNDARY" in conv.reduced_physics, conv.reduced_physics
 
 
 LEGACY_BESIDE_COUPLING_DECK = """*HEADING
@@ -35971,22 +36334,29 @@ def test_johnson_cook_damage_beside_a_surface_interaction():
 
 
 def test_review_201_held_tie_slave_counts_the_nodes_ccx_ties():
-    # PR 71's review, 1: a held slave node beyond the tie's position tolerance is tied by neither
-    # program (ccx prints no 'not active'): no flag; ccx unties a held DOF alone (probed on 2.24:
-    # a slave face held in x only printed 'DOF 1 ... not active' for its 4 nodes, y and z tied)
+    with _ties_left_to_ccx():     # (the *TIE route PR 71's rule is for)
+        # PR 71's review, 1: a held slave node beyond the tie's position tolerance is tied by neither
+        # program (ccx prints no 'not active'): no flag; ccx unties a held DOF alone (probed on 2.24:
+        # a slave face held in x only printed 'DOF 1 ... not active' for its 4 nodes, y and z tied)
+        tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+        far = TWO_BLOCKS_DECK.replace("*Element, type=C3D8, elset=B\n", "*Node\n31,5,0,0\n32,6,0,0\n33,6,1,0\n"
+                                      "34,5,1,0\n35,5,0,1\n36,6,0,1\n37,6,1,1\n38,5,1,1\n*Element, type=C3D8, elset=B\n"
+                                      "3,31,32,33,34,35,36,37,38\n")
+        far = far.replace("*Nset, nset=ABOT\n1,2,3,4\n", "*Nset, nset=ABOT\n1,2,3,4,31,32,33,34\n")
+        _, conv, rep = convert_str(far.format(con=tie, held="ABOT", load="BTOP").replace("*Cload\n", "*Boundary\n35, 1, 1\n*Cload\n"))
+        assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, (conv.reduced_physics, rep.text())
+        _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT").replace(
+            "BBOT, 1, 3\n", "BBOT, 1, 1\nABOT, 2, 3\n"))
+        text = " ".join(rep.text().split())
+        assert "holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a displacement: ccx makes " \
+            "no tie equation in a held DOF (that DOF alone: the node's others stay tied)" in text, text
+        assert "not tied at all" not in text and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
+    # written as equations instead, the held slave nodes keep their BC and their tie (Abaqus moves
+    # the BC onto the master): no warning, no flag
     tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
-    far = TWO_BLOCKS_DECK.replace("*Element, type=C3D8, elset=B\n", "*Node\n31,5,0,0\n32,6,0,0\n33,6,1,0\n"
-                                  "34,5,1,0\n35,5,0,1\n36,6,0,1\n37,6,1,1\n38,5,1,1\n*Element, type=C3D8, elset=B\n"
-                                  "3,31,32,33,34,35,36,37,38\n")
-    far = far.replace("*Nset, nset=ABOT\n1,2,3,4\n", "*Nset, nset=ABOT\n1,2,3,4,31,32,33,34\n")
-    _, conv, rep = convert_str(far.format(con=tie, held="ABOT", load="BTOP").replace("*Cload\n", "*Boundary\n35, 1, 1\n*Cload\n"))
-    assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, (conv.reduced_physics, rep.text())
     _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="BBOT", load="ABOT").replace(
         "BBOT, 1, 3\n", "BBOT, 1, 1\nABOT, 2, 3\n"))
-    text = " ".join(rep.text().split())
-    assert "holds 4 node(s) of its slave surface SB that ccx ties (node 21, ...) in a displacement: ccx makes " \
-        "no tie equation in a held DOF (that DOF alone: the node's others stay tied)" in text, text
-    assert "not tied at all" not in text and conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"]
+    assert "a *BOUNDARY holds" not in rep.text() and not conv.reduced_physics, conv.reduced_physics
 
 
 def test_review_201_a_surface_emptied_with_its_set_goes_with_its_cards():
@@ -36001,6 +36371,7 @@ def test_review_201_a_surface_emptied_with_its_set_goes_with_its_cards():
     assert "I1_SG" not in cards and "*TIE" not in cards and "*COUPLING" not in cards and "*KINEMATIC\n" not in cards, cards
     assert "Surface I1_SG left out with *TIE line, *COUPLING card on it: every line of it names an empty set" \
         in " ".join(rep.text().split()), rep.text()
+    assert not conv._tie_eq and "*EQUATION" not in cards      # (no rows for a tie of an emptied surface)
     assert not conv.reduced_physics, conv.reduced_physics
 
 
