@@ -9,6 +9,12 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+### Details
+
 ## 1.8.1 (November 2026)
 
 ### Overview
