@@ -32703,6 +32703,21 @@ def test_long_frequent_messages_end_with_their_docs_row():
         assert msgs and all(len(m) < 300 for m in msgs), (name, msgs)
 
 
+def test_notes_every_cae_deck_got_are_gone_where_nothing_is_lost():
+    """Task 192 item 4: '*END ASSEMBLY dropped (Abaqus-only organisational card ...)' on 665
+    of 1052 corpus decks, beside the flattening's own note, and 'Output variable STATUSXFEM
+    dropped' on 331 (CAE's default field output names it) in decks without XFEM, where Abaqus
+    writes nothing for it: no note there; with *ENRICHMENT the note stays."""
+    body, conv, rep = convert(os.path.join(EXAMPLES, "assembly_comma_names.inp"))
+    assert "*END ASSEMBLY dropped" not in rep.text() and "flattened to one mesh" in rep.text(), rep.text()
+    out = "*Output, field\n*Element Output\nS, STATUSXFEM\n"
+    body, conv, rep = convert_str(HEX_MODEL + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
+    assert "STATUSXFEM" not in rep.text(), rep.text()
+    enr = "*Enrichment, name=Crack-1, type=PROPAGATION CRACK, elset=EALL\n"
+    body, conv, rep = convert_str(HEX_MODEL + enr + "*Step\n*Static\n*Cload\n7, 3, 1.\n" + out + "*End Step\n")
+    assert "Output variable STATUSXFEM dropped" in rep.text(), rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

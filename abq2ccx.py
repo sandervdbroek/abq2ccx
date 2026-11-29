@@ -5434,6 +5434,10 @@ DROP_KEYWORDS = {
     "PART", "END PART", "INSTANCE", "END INSTANCE", "ASSEMBLY", "END ASSEMBLY",
     "PREPRINT", "MANIFEST", "END LOAD CASE",
 }
+# (dropped without a note of their own: flatten_assembly's note says the deck was flattened)
+ASSEMBLY_FRAME_KEYWORDS = {"PART", "END PART", "INSTANCE", "END INSTANCE", "ASSEMBLY", "END ASSEMBLY"}
+# XFEM output variables (CAE's default field output names them): no output without *ENRICHMENT
+XFEM_VARS = {"STATUSXFEM", "PHILSM", "PSILSM"}
 # Dropped, but loudly (they can change the model -> the user must check).
 DROP_WARN_KEYWORDS = {
     "UNIT SYSTEM": "*UNIT SYSTEM is unsupported by ccx and was dropped (informational only).",
@@ -46685,8 +46689,9 @@ class _Output:
                             "on a shell or beam).", once=True)
                 vu = "COOR"
             elif vu in ABQ_DROP_VARS:
-                report.note(f"Output variable {vu} dropped (no ccx equivalent; derive in "
-                            f"post-processing).", once=True)
+                if vu not in XFEM_VARS or self._xfem:      # (nothing to output without XFEM)
+                    report.note(f"Output variable {vu} dropped (no ccx equivalent; derive in "
+                                f"post-processing).", once=True)
                 continue
             if vu == "JCCRT":
                 if not self._jc_damage_kept:
@@ -51395,6 +51400,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self.opt = options
         self._converted = False          # convert() ran
         self._bare_end: Optional[Block] = None   # a *END that ends the deck (_check_keywords)
+        self._xfem = False                         # the deck has *ENRICHMENT (_check_keywords)
         self._approx = bool(getattr(options, "approximate", False))
         self._abaqus_umat = bool(getattr(options, "abaqus_umat", False))
         # the ccx version the deck is for (ccx_at_least)
@@ -52273,7 +52279,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                              "applied to the deck (ccx has no parametric input).", once=True)
             return []
         if kw in DROP_KEYWORDS:
-            self.report.note(f"*{kw} dropped (Abaqus-only organisational card; no ccx meaning).", once=True)
+            if kw not in ASSEMBLY_FRAME_KEYWORDS:    # (the flattening's own note says it)
+                self.report.note(f"*{kw} dropped (Abaqus-only organisational card; no ccx meaning).",
+                                 once=True)
             return []
         if b is self._bare_end:
             self.report.note("*END at the end of the deck dropped (it is no Abaqus keyword; nothing "
@@ -52456,7 +52464,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         """Warn of each keyword that is none of Abaqus' or ccx's (a misspelled *BOUNDRY), flag
         it (reduced physics; Report.unknown_keywords) and leave it to passthrough
         to comment out.  A bare *END that ends the deck, as some mesh writers leave one, takes
-        nothing from the model: dropped with a note."""
+        nothing from the model: dropped with a note.  (Also: whether the deck has XFEM.)"""
+        self._xfem = any(b.keyword == "ENRICHMENT" for b in blocks)
         for b in blocks:
             if known_keyword(b.keyword):
                 continue
