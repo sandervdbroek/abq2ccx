@@ -15230,7 +15230,7 @@ class _Mesh:
                 f = [x for x in rec if x != ""]
                 if len(f) < 2:              # (one-surface lines: _plan_self_contact)
                     continue
-                plan = self._tie_eq.get((id(b), record_key(f)))
+                plan = self._tie_eq.get(self._tie_eq_key(b, f))
                 if plan is not None:                # (_plan_tie_equations)
                     out += self._tie_equation_lines("*CONTACT PAIR, TIED", f[0].strip(), f[1].strip(), plan)
                     continue
@@ -39413,9 +39413,9 @@ class _Constraints:
                 continue
             for rec in merged_data_records(b):
                 f = [x.strip() for x in rec if x.strip()]
-                key = (id(b), record_key(f))
-                if len(f) < 2 or f[0].upper() == f[1].upper() or key in self._tie_to_rigid:
+                if len(f) < 2 or f[0].upper() == f[1].upper() or (id(b), record_key(f)) in self._tie_to_rigid:
                     continue
+                key = self._tie_eq_key(b, f)
                 plan = self._tie_equation_plan(f[0], f[1], b, pair, dofs, solid)
                 if plan is not None:
                     plan["name"] = (b.param("NAME") or "").strip()
@@ -39423,6 +39423,12 @@ class _Constraints:
                     knots += [n for n in plan["knots"] if n not in knots]
         if knots:                                   # (a shell master's rotations: _tie_equation_plan)
             self._add_knot_beams([n for n in knots if n not in self._knots], blocks)
+
+    @staticmethod
+    def _tie_eq_key(b: Block, fields: Sequence[str]) -> Tuple[object, Tuple[str, ...]]:
+        """_tie_eq's key of line ``fields`` of tie card ``b``: the *TIE card's identity, and a
+        TIED *CONTACT PAIR line by its surfaces alone (the contact planners copy the card)."""
+        return ("TIED" if b.keyword == "CONTACT PAIR" else id(b)), record_key(fields)
 
     def _tie_equation_plan(self, slave: str, master: str, b: Block, pair: bool,
                            dofs: Tuple[int, ...], solid: Dict[int, bool]) -> Optional[dict]:
@@ -39605,7 +39611,7 @@ class _Constraints:
                 f = [x.strip().upper() for x in rec if x.strip()]
                 if len(f) >= 2 and f[0] != f[1]:
                     self._tie_masters.setdefault(f[0], set()).add(f[1])
-                    if (id(b), record_key(f)) in self._tie_to_rigid or (id(b), record_key(f)) in self._tie_eq:
+                    if (id(b), record_key(f)) in self._tie_to_rigid or self._tie_eq_key(b, f) in self._tie_eq:
                         continue                    # (a rigid body's, or equations: not triangulated)
                     sl, ma = set(self._surface_member_nodes(f[0])), set(self._surface_member_nodes(f[1]))
                     nset = "" if pair else (b.param("TIED NSET") or "").strip().upper()

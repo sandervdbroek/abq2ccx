@@ -13615,36 +13615,9 @@ def check_tie_default_tolerance(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance (blocks 0.02 apart, Abaqus' default "
           f"tolerance): top nodes vs the merged mesh, max difference {err:.1e} of max |u| {scale:.4f}; "
           f"'no tied MPC' warnings {wa}")
-    failures = 0 if ok else 1
-    # ties where ccx's search, given Abaqus' tolerance, would tie nodes to another face than their
-    # nearest (the far face of a plate 0.05 thick: half a block's nodes tied through; a clamp; a
-    # block butted to the plate's end; a sharp wedge of 70 degrees: 19 % off; a wedge of 120
-    # degrees with its tip face; a thin ring with blocks on both sides; a tongue between two
-    # plates; a block overhanging all faces of another 0.02 apart: ccx tied its overhang, which
-    # Abaqus leaves free, onto the edge, 17 % off): written as before, without the tolerance,
-    # warned and flagged
-    flag = ("*TIE written without Abaqus' default position tolerance (ccx's search would misuse it; "
-            "its own may leave slave nodes untied)")
-    for what, deck in (("master on both faces of a thin plate", thin_plate_tie(("S2", "S1"), 0.01)),
-                       ("one slave surface on both faces of a thin plate", thin_clamp_tie()),
-                       ("a block butted to a thin plate's end face", thin_side_tie("butt")),
-                       ("sharp wedge of 70 degrees", mapped_tie("wedge", adeg=70.0)),
-                       ("wedge of 120 degrees, tip face in the master", mapped_tie("wedge", adeg=120.0, tip=True)),
-                       ("thin quarter ring", mapped_tie("ring")), ("tongue between two plates", mapped_tie("slot")),
-                       ("a block overhanging a master of all faces of another, 0.02 apart", overhang_tie(0.02))):
-        tag = re.sub(r"\W+", "_", what)[:40]
-        src = os.path.join(tmp, f"tie_amb_{tag}_src.inp")
-        with open(src, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(deck)
-        inp = os.path.join(tmp, f"tie_amb_{tag}.inp")
-        _rep, conv = convert(src, inp)
-        with open(inp, encoding="utf-8") as fh:
-            ties = [ln for ln in fh.read().splitlines() if ln.startswith("*TIE")]
-        ok = ties and not any("POSITION TOLERANCE" in ln for ln in ties) and flag in conv.reduced_physics
-        print(f"{'PASS' if ok else 'FAIL'}  tie_default_tolerance ({what}): written without Abaqus' tolerance, "
-              f"as before, and flagged ({len(ties)} *TIE card(s))")
-        failures += 0 if ok else 1
-    return failures
+    # (the shapes where ccx's own search, given Abaqus' tolerance, tied other nodes or faces:
+    # tie_equations_nearest, now that the converter writes ties as equations)
+    return 0 if ok else 1
 
 
 def overhang_tie(gap, overhang=0.5, allfaces=True):
@@ -13866,6 +13839,302 @@ EXPLICIT_RIGID_FIRST = (
     "RP, 4, 6\n*AMPLITUDE, NAME=RAMP\n0., 0., 1.e-4, 1.\n*STEP\n*DYNAMIC, EXPLICIT\n, 1.e-4\n"
     "*BOUNDARY, AMPLITUDE=RAMP\nRP, 3, 3, -0.2\n*CONTACT PAIR, INTERACTION=I, MECHANICAL CONSTRAINT="
     "KINEMATIC, CPSET=Int-1\nSurf-master, Surf-slave\n*END STEP\n")
+
+
+def tie_deck_parts(text):
+    """(nodes, elements, surfaces, tie lines) of a generated Abaqus deck: {node: xyz}, {elem:
+    (type, nodes)}, {name: ("NODE", nodes) or ("ELEMENT", [(elem, face)])}, [(slave, master)]."""
+    X, E, ES, NS, SU, TI = {}, {}, {}, {}, {}, []
+    kw, prm, buf = "", {}, []
+    for raw in text.splitlines() + ["*END"]:
+        ln = raw.strip()
+        if not ln or ln.startswith("**"):
+            continue
+        if ln.startswith("*"):
+            kw = ln.split(",")[0].strip().upper()
+            prm = {p.split("=")[0].strip().upper(): (p.split("=", 1)[1].strip().upper() if "=" in p else "")
+                   for p in ln.split(",")[1:]}
+            continue
+        f = [x.strip() for x in ln.split(",")]
+        if kw == "*NODE":
+            X[int(f[0])] = tuple(float(x) for x in f[1:4])
+        elif kw == "*ELEMENT":
+            buf += [int(x) for x in f if x]
+            if not ln.endswith(","):
+                E[buf[0]] = (prm.get("TYPE", ""), buf[1:])
+                ES.setdefault(prm.get("ELSET", ""), []).append(buf[0])
+                buf = []
+        elif kw in ("*ELSET", "*NSET"):
+            D, vals = (ES, prm["ELSET"]) if kw == "*ELSET" else (NS, prm["NSET"])
+            ids = [x for x in f if x]
+            if "GENERATE" in prm:
+                a, b, c = (int(x) for x in (ids + ["1"])[:3])
+                D.setdefault(vals, []).extend(range(a, b + 1, c))
+            else:
+                D.setdefault(vals, []).extend(int(x) if x.isdigit() else y for x in ids
+                                             for y in ([int(x)] if x.isdigit() else D[x.upper()]))
+        elif kw == "*SURFACE":
+            name = prm["NAME"]
+            if prm.get("TYPE") == "NODE":
+                SU.setdefault(name, ("NODE", []))[1].extend([int(f[0])] if f[0].isdigit() else NS[f[0].upper()])
+            else:
+                es = [int(f[0])] if f[0].isdigit() else ES[f[0].upper()]
+                SU.setdefault(name, ("ELEMENT", []))[1].extend((e, (f + [""])[1].upper()) for e in es)
+        elif kw == "*TIE" or (kw == "*CONTACT PAIR" and "TIED" in prm):
+            TI.append((f[0].upper(), f[1].upper()))
+    return X, E, SU, TI
+
+
+_HEX_FACES = {"S1": (0, 1, 2, 3), "S2": (4, 7, 6, 5), "S3": (0, 4, 5, 1), "S4": (1, 5, 6, 2), "S5": (2, 6, 7, 3),
+              "S6": (3, 7, 4, 0)}
+
+
+def tie_nearest_gap(X, face, p):
+    """(distance, weights) of the point of 4-node face ``face`` nearest to ``p`` (a 24 x 24 grid,
+    then a pattern search): an independent projection for tie_equations_nearest."""
+    P = [X[n] for n in face]
+
+    def at(s, t):
+        w = [(1 - s) * (1 - t), s * (1 - t), s * t, (1 - s) * t]
+        return math.dist([sum(w[i] * P[i][k] for i in range(4)) for k in range(3)], p), w
+    best = min((at(i / 24, j / 24)[0], i / 24, j / 24) for i in range(25) for j in range(25))
+    d, s, t = best
+    h = 1 / 24
+    while h > 1e-12:
+        moved = False
+        for ds, dt in ((h, 0), (-h, 0), (0, h), (0, -h)):
+            a, b = min(max(s + ds, 0.0), 1.0), min(max(t + dt, 0.0), 1.0)
+            dd = at(a, b)[0]
+            if dd < d - 1e-15:
+                d, s, t, moved = dd, a, b, True
+        if not moved:
+            h /= 2
+    return d, at(s, t)[1]
+
+
+def tie_nearest_check(src_text, conv_text, u):
+    """For each tie line of the source deck written as equations: (slave nodes within the
+    converter's tolerance of their nearest master point (tie_nearest_gap), tied, tied beyond it,
+    untied within it, max |u_slave - u(nearest point)| / max |u|)."""
+    X, E, SU, TI = tie_deck_parts(src_text)
+    tols = [float(t) for t in re.findall(r"tied by \*EQUATIONs, position tolerance ([0-9.eE+-]+)", conv_text)]
+    terms = set()
+    lines = conv_text.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.strip().upper() == "*EQUATION":
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith("*"):
+                terms.update(int(x) for x in lines[j].split(",")[0::3] if x.strip().isdigit() and "," in lines[j])
+                j += 1
+    scale = max((math.sqrt(sum(x * x for x in v)) for v in u.values()), default=1.0) or 1.0
+    out = []
+    for (sl, ma), tol in zip(TI, tols):
+        faces = [[E[e][1][i] for i in _HEX_FACES[f]] for e, f in SU[ma][1] if len(E[e][1]) == 8]
+        mn = {n for f in faces for n in f}
+        sn = sorted(set(SU[sl][1]) if SU[sl][0] == "NODE" else
+                    {E[e][1][i] for e, f in SU[sl][1] for i in _HEX_FACES[f]})
+        within, err, band = set(), 0.0, set()
+        for n in sn:
+            if n in mn:
+                continue
+            near = [f for f in faces if min(math.dist(X[n], X[m]) for m in f) <= tol + max(math.dist(X[f[0]], X[m]) for m in f)]
+            got = min((tie_nearest_gap(X, f, X[n]) + (f,) for f in near), default=None, key=lambda g: g[0])
+            if got is None or got[0] > tol * (1 + 1e-6):
+                if got is not None and got[0] <= tol * (1 + 1e-4):
+                    band.add(n)
+                continue
+            if got[0] >= tol * (1 - 1e-4):
+                band.add(n)
+            within.add(n)
+            um = [sum(w * u[m][k] for w, m in zip(got[1], got[2])) for k in range(3)]
+            err = max(err, math.dist(um, u[n]) / scale)
+        tied = {n for n in sn if n in terms and n not in mn}
+        out.append((len(within), len(tied), len((tied - within) - band), len((within - tied) - band), err))
+    return out
+
+
+def two_tie_deck(kind):
+    """overhang_tie (top-face master) with a second tie, as PR 46's review built them: "h1" a
+    second block on the same master (gap 0, both overhanging); "h2b" a block butted 0.03 off the
+    master block's x = 0 side and tied to it (the first tie 0.03 apart too); "h3" two cubes of
+    1000 tied far away (ccx's pooled default tolerance grew with them)."""
+    deck = overhang_tie(0.03 if kind == "h2b" else 0.0, allfaces=False)
+    nodes, nid = [], 5000
+
+    def block(x, y, z, n, eid):
+        nonlocal nid
+        ids = {}
+        for k in range(n[2] + 1):
+            for j in range(n[1] + 1):
+                for i in range(n[0] + 1):
+                    nid += 1
+                    ids[i, j, k] = nid
+                    nodes.append(f"{nid}, {x[0] + (x[1] - x[0]) * i / n[0]:.9g}, {y[0] + (y[1] - y[0]) * j / n[1]:.9g}, "
+                                 f"{z[0] + (z[1] - z[0]) * k / n[2]:.9g}")
+        out = []
+        for k in range(n[2]):
+            for j in range(n[1]):
+                for i in range(n[0]):
+                    c = [ids[i + a, j + b, k + c] for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                    out.append(f"{eid}, " + ", ".join(map(str, c)))
+                    eid += 1
+        return out
+    if kind == "h1":
+        el = block((-0.5, 0.5), (0.5, 1.5), (0.0, 0.5), (4, 4, 1), 5001)
+        extra = "*SURFACE, NAME=SL2\nB2, S1\n*TIE, NAME=T2\nSL2, MAS\n"
+    elif kind == "h2b":
+        el = block((-0.53, -0.03), (0.0, 2.0), (-1.0, 0.0), (2, 4, 2), 5001)
+        extra = ("*SURFACE, NAME=SL2\nB2, S4\n*SURFACE, NAME=SIDE\n" + "".join(f"{1 + 4 * j}, S6\n" for j in range(4)) +
+                 "*TIE, NAME=T2\nSL2, SIDE\n")
+    else:
+        el = block((5000.0, 6000.0), (0.0, 1000.0), (0.0, 1000.0), (1, 1, 1), 5001) + \
+            block((5000.0, 6000.0), (0.0, 1000.0), (1000.0, 2000.0), (1, 1, 1), 5002)
+        el, el2 = el[:1], el[1:]
+        extra = ("*ELEMENT, TYPE=C3D8, ELSET=B3\n" + "\n".join(el2) + "\n*SOLID SECTION, ELSET=B3, MATERIAL=M\n"
+                 "*SURFACE, NAME=SL2\nB3, S1\n*SURFACE, NAME=M2\nB2, S2\n*TIE, NAME=T2\nSL2, M2\n"
+                 "*NSET, NSET=FAR\n5001, 5002, 5003, 5004\n*BOUNDARY\nFAR, 1, 3\n")
+    return deck.replace("*NSET, NSET=BOT\n", "*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=B2\n" +
+                        "\n".join(el) + "\n*SOLID SECTION, ELSET=B2, MATERIAL=M\n" + extra + "*NSET, NSET=BOT\n")
+
+
+def shell_master_deck():
+    """Two hard blocks (3 x 3 C3D8, E 1000) on either face of a soft S4 plate (2 x 2, E 1, thickness
+    0.05, nodes at z = 0), their faces half its thickness off its nodes, tied to its sides; the
+    lower block held at its base, the upper one pulled along x by 0.16 in all."""
+    nodes, nid = [], 0
+    for j in range(3):
+        for i in range(3):
+            nid += 1
+            nodes.append(f"{nid}, {i:.1f}, {j:.1f}, 0.")
+    sh = [f"{1 + i + 2 * j}, {1 + i + 3 * j}, {2 + i + 3 * j}, {5 + i + 3 * j}, {4 + i + 3 * j}" for j in range(2) for i in range(2)]
+
+    def block(base, z0, z1):
+        ids = {}
+        for k, z in enumerate((z0, z1)):
+            for j in range(4):
+                for i in range(4):
+                    ids[i, j, k] = base + i + 4 * j + 16 * k
+                    nodes.append(f"{ids[i, j, k]}, {2 * i / 3:.9g}, {2 * j / 3:.9g}, {z}")
+        return [f"{base + i + 3 * j}, " + ", ".join(str(ids[i + a, j + b, c]) for c in (0, 1)
+                                                    for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)))
+                for j in range(3) for i in range(3)]
+    up, lo = block(101, 0.025, 1.025), block(201, -1.025, -0.025)
+    return ("*HEADING\nblocks on both faces of a soft shell\n*NODE\n" + "\n".join(nodes) +
+            "\n*ELEMENT, TYPE=S4, ELSET=SH\n" + "\n".join(sh) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(up) +
+            "\n*ELEMENT, TYPE=C3D8, ELSET=LO\n" + "\n".join(lo) +
+            "\n*NSET, NSET=FIX, GENERATE\n201, 216, 1\n*NSET, NSET=PULL, GENERATE\n117, 132, 1\n"
+            "*NSET, NSET=FACES\n116, 232\n*MATERIAL, NAME=SOFT\n*ELASTIC\n1., 0.3\n*MATERIAL, NAME=HARD\n*ELASTIC\n1000., 0.3\n"
+            "*SHELL SECTION, ELSET=SH, MATERIAL=SOFT\n0.05\n*SOLID SECTION, ELSET=UP, MATERIAL=HARD\n"
+            "*SOLID SECTION, ELSET=LO, MATERIAL=HARD\n*SURFACE, NAME=MAS\nSH, SPOS\nSH, SNEG\n*SURFACE, NAME=BOTHS\n"
+            "UP, S1\nLO, S2\n*TIE, NAME=T1\nBOTHS, MAS\n*BOUNDARY\nFIX, 1, 3\n*STEP\n*STATIC\n*CLOAD\nPULL, 1, 0.01\n"
+            "*NODE PRINT, NSET=FACES\nU\n*END STEP\n")
+
+
+@check("tie_equations_nearest", "ties written as equations: each slave node within Abaqus' tolerance tied to its "
+       "nearest master point, on the shapes ccx's own tie search mis-tied")
+def check_tie_equations_nearest(ccx, env, tmp, shared):
+    # PR 46's reviews found ccx's master search (from the nearest triangle centre, over the
+    # triangles of every *TIE of a deck) tying overhangs beyond the tolerance, other faces of
+    # wedges, thin plates and channels, and pooling two ties' tolerances: up to 100 % off Abaqus'
+    # rule.  The converter writes the ties as equations of each slave node's nearest master point:
+    # checked here with an independent projection (tie_nearest_gap) on those shapes — the slave
+    # nodes tied are exactly those within the tolerance, each at its nearest point
+    review_run = shared["review_run"]
+    failures = 0
+    shapes = (("h1: two ties on one top-face master", two_tie_deck("h1")),
+              ("h2b: a top master beside a side tie, 0.03 apart", two_tie_deck("h2b")),
+              ("h3: a second tie of 1000-unit faces", two_tie_deck("h3")),
+              ("utong: a tongue in a channel", mapped_tie("slot")),
+              ("farover: an overhang over all faces, 0.02 apart", overhang_tie(0.02)),
+              ("lapall: a lap over all faces, 0.005 apart", overhang_tie(0.005)),
+              ("kink: a 60-degree wedge", mapped_tie("wedge", adeg=60.0)),
+              ("wedge: a 20-degree wedge", mapped_tie("wedge", adeg=20.0)),
+              ("interior: master faces between solid elements",
+               mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")))
+    for what, deck in shapes:
+        tag = "tie_eq_" + re.sub(r"\W+", "_", what.split(":")[0])
+        nodes = sorted(tie_deck_parts(deck)[0])
+        deck = deck.replace("*STEP\n*STATIC\n*END STEP\n", "*NSET, NSET=PALL\n" + "\n".join(
+            ", ".join(map(str, nodes[i:i + 16])) for i in range(0, len(nodes), 16)) +
+            "\n*STEP\n*STATIC\n*CLOAD\n148, 1, 0.5\n148, 3, -1.\n*NODE PRINT, NSET=PALL\nU\n*END STEP\n")
+        u = review_run(deck, tag, dat_displacements)
+        if not u:
+            failures += 1
+            continue
+        with open(os.path.join(tmp, f"{tag}.inp"), encoding="utf-8") as fh:
+            conv = fh.read()
+        got = tie_nearest_check(deck, conv, u)
+        ok = bool(got) and all(w == t and b == 0 and m == 0 and e < 1e-6 for w, t, b, m, e in got) and \
+            not any(ln.startswith("*TIE") for ln in conv.splitlines())
+        print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest ({what}): " + "; ".join(
+            f"{t} of {w} within the tolerance tied, {b} beyond it tied, {m} within it untied, nearest-point "
+            f"difference {e:.1e}" for w, t, b, m, e in got))
+        failures += 0 if ok else 1
+    # a shell master: the blocks tied to its sides through rigid offsets; the soft shell's shear
+    # gives their faces the slide F t / (G A) (ccx's own tie put both on one face: slide 0)
+    u = review_run(shell_master_deck(), "tie_eq_shell_master", dat_displacements)
+    if not u:
+        return failures + 1
+    slide = u[116][0] - u[232][0]
+    want = 0.16 * 0.05 / (1.0 / 2.6 * 4.0)
+    ok = abs(slide / want - 1.0) < 0.02
+    print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest (blocks on both faces of a soft shell master): "
+          f"slide {slide:.5f} vs F t / (G A) {want:.5f}")
+    return failures + (0 if ok else 1)
+
+
+@check("tie_equation_procedures", "two blocks tied by the converter's equations vs merged: frequency, "
+       "buckling, implicit and explicit dynamics, heat transfer, coupled")
+def check_tie_equation_procedures(ccx, env, tmp, shared):
+    # ccx's tie MPCs are plain linear MPCs, as *EQUATION's are: the rows must give the merged
+    # mesh's answer in every procedure (probed on 2.23 and 2.24: to the printed digits; the
+    # static case: tie_default_tolerance)
+    review_run = shared["review_run"]
+    failures = 0
+    static = ("*STEP\n*STATIC\n*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n")
+    steps = {"frequency": ("*STEP\n*FREQUENCY\n4\n*END STEP\n",
+                           lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")),
+             "buckling": ("*STEP\n*BUCKLE\n2\n*CLOAD\nTOP, 3, -1.\n*END STEP\n",
+                          lambda p: dat_eigen_table(p, "B U C K L I N G")),
+             "implicit dynamics": ("*STEP\n*DYNAMIC\n1.e-4, 2.e-3\n*CLOAD\nTOP, 1, 1.\n*NODE PRINT, NSET=TOP\n"
+                                   "U\n*END STEP\n", dat_displacements),
+             "explicit dynamics": ("*STEP\n*DYNAMIC, EXPLICIT\n1.e-5, 2.e-3\n*CLOAD\nTOP, 1, 1.\n*NODE PRINT, "
+                                   "NSET=TOP\nU\n*END STEP\n", dat_displacements),
+             "heat transfer": ("*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\nBOT, 11, 11, 0.\n*CFLUX\n"
+                               "TOP, 11, 1.\n*NODE PRINT, NSET=TOP\nNT\n*END STEP\n", dat_last_temperatures),
+             "coupled": ("*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n1., 1.\n*BOUNDARY\nBOT, 11, 11, "
+                         "0.\n*CFLUX\nTOP, 11, 1.\n*CLOAD\nTOP, 1, 1.\n*NODE PRINT, NSET=TOP\nU, NT\n*END STEP\n",
+                         lambda p: (dat_displacements(p), dat_last_temperatures(p)))}
+    for what, (step, read) in steps.items():
+        got = []
+        for merged in (False, True):
+            deck = tie_gap_blocks(0.02, merged).replace(static, step).replace(
+                "*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1.e-3\n*CONDUCTIVITY\n1.\n*EXPANSION\n1.e-3\n")
+            ids = re.findall(r"^(\d+), ", deck.split("*ELEMENT")[0], re.M)
+            if what in ("heat transfer", "coupled"):
+                deck = deck.replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n" if what == "coupled" else "")
+                deck = deck.replace("*STEP\n", "*INITIAL CONDITIONS, TYPE=TEMPERATURE\n" +
+                                    "".join(f"{n}, 0.\n" for n in ids) + "*STEP\n", 1)
+            got.append(review_run(deck, "tie_eq_proc_" + re.sub(r"\W+", "_", what) + ("_merged" if merged else ""), read))
+        if not all(got):
+            failures += 1
+            continue
+        a, b = got
+        if what in ("frequency", "buckling"):
+            err = eigen_apart(a, b)
+            ok = err < 1e-6
+        else:
+            pairs = list(zip(a, b)) if isinstance(a, tuple) else [(a, b)]
+            err = 0.0
+            for x, y in pairs:
+                vals = [v if isinstance(v, list) else [v] for v in y.values()]
+                scale = max(abs(t) for v in vals for t in v) or 1.0
+                err = max([err] + [abs(p - q) / scale for n in y for p, q in zip(x[n] if isinstance(x[n], list) else [x[n]],
+                                                                                    y[n] if isinstance(y[n], list) else [y[n]])])
+            ok = err < 1e-7
+        print(f"{'PASS' if ok else 'FAIL'}  tie_equation_procedures ({what}): tied vs merged, largest difference {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
 
 
 @check("explicit_pair_rigid_first", "an Abaqus/Explicit contact pair naming its rigid master first")

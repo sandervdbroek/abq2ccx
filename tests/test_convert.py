@@ -35484,6 +35484,234 @@ def test_review_66b_e1_after_a_heat_step_and_jc_composite_plies():
     assert "Johnson-Cook material(s) TI under a shell, beam or membrane section" in rep.text(), rep.text()
 
 
+def _eq_rows(body):
+    """Every *EQUATION row of a converted deck: [(node, DOF, coefficient), ...]."""
+    lines = [ln for ln in body.splitlines() if not ln.startswith("**")]
+    rows, i = [], 0
+    while i < len(lines):
+        if lines[i].upper() != "*EQUATION":
+            i += 1
+            continue
+        i += 1
+        while i < len(lines) and not lines[i].startswith("*"):
+            n, t = int(lines[i]), []
+            i += 1
+            while len(t) < 3 * n:
+                t += [x.strip() for x in lines[i].split(",") if x.strip()]
+                i += 1
+            rows.append([(int(t[k]), int(t[k + 1]), float(t[k + 2])) for k in range(0, len(t), 3)])
+    return rows
+
+
+def _node_xyz(body):
+    """Node -> its written coordinates."""
+    xyz, inside = {}, False
+    for ln in body.splitlines():
+        if ln.startswith("*"):
+            u = ln.upper()
+            inside = u.startswith("*NODE") and not u.startswith(("*NODE PRINT", "*NODE FILE", "*NODE OUTPUT"))
+        elif inside and ln.strip() and not ln.startswith("**"):
+            f = ln.split(",")
+            xyz[int(f[0])] = tuple(float(x) for x in f[1:4])
+    return xyz
+
+
+def _tie_notes(rep):
+    """(label, tied, free, tolerance) of each tie line the converter wrote as equations."""
+    return [(m.group(1), int(m.group(2)), int(m.group(3)), float(m.group(4))) for m in re.finditer(
+        r"(\*TIE \S+|\*CONTACT PAIR, TIED): slave \S+ / master \S+ -> \*EQUATIONs: (\d+) slave node\(s\) "
+        r"tied .*? (\d+) farther than the position tolerance ([0-9.e+-]+) left free", " ".join(rep.text().split()))]
+
+
+def test_tie_written_as_equations_of_each_slave_nodes_nearest_master_point():
+    # ccx's master search (from the nearest triangle centre, over every tie's triangles) tied an
+    # overhang's nodes beyond the tolerance onto the master's edge (17 % off) and others to other
+    # faces: the converter ties each slave node within Abaqus' tolerance to its nearest master
+    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free
+    body, conv, rep = convert_str(overhang_tie(0.02))
+    assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
+    assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0844083)]
+    rows, xyz = _eq_rows(body), _node_xyz(body)
+    tied = sorted({rw[0][0] for rw in rows})
+    assert len(rows) == 3 * 35 and len(tied) == 35
+    for rw in rows:                             # the slave node's DOF first; the weights sum to 1
+        assert rw[0][2] == 1.0 and abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
+        assert {d for _, d, _ in rw} == {rw[0][1]} and all(n <= 50 for n, _, _ in rw[1:])
+    assert all(abs(xyz[n][2]) < 1e-12 and xyz[n][0] <= 2.0 + 1e-12 for n in tied)      # moved onto it
+    assert all(xyz[n][0] > 2.1 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
+    # ADJUST=NO: the gap kept (a deck without NLGEOM: the rows are linear in any case)
+    body, _, rep = convert_str(overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n"))
+    assert _tie_notes(rep)[0][1:3] == (35, 14) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
+
+
+def test_tie_equations_need_no_pooling_rule():
+    # ccx triangulates every *TIE's master together (its walk crosses between them, one tolerance
+    # for all), which made PR 46 write two ties without Abaqus' tolerance, flagged: as equations
+    # each line keeps its own tolerance, a tied contact pair's too, and nothing is flagged
+    one = overhang_tie(0.02, allfaces=False)
+    for how, label in (("tie", "*TIE T2"), ("pair", "*CONTACT PAIR, TIED")):
+        body, conv, rep = convert_str(second_tie(one, how))
+        assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
+        assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
+
+
+def test_tie_equations_tie_temperatures_where_a_step_solves_for_them():
+    # ccx's own tie ties DOF 11 in heat transfer and coupled steps (gentiedmpc.f): so do the rows
+    cond = overhang_tie(0.0, allfaces=False).replace("*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*CONDUCTIVITY\n"
+                                                    "50.\n*EXPANSION\n1e-5\n")
+    heat = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n"
+                        "BOT, 11, 11, 0.\n*END STEP\n")
+    rows = _eq_rows(convert_str(heat)[0])
+    assert len(rows) == 35 and {rw[0][1] for rw in rows} == {11}
+    coupled = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n"
+                           "1., 1.\n*BOUNDARY\nBOT, 11, 11, 0.\n*END STEP\n")
+    rows = _eq_rows(convert_str(coupled)[0])
+    assert len(rows) == 4 * 35 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
+
+
+def test_tie_equation_on_a_held_slave_node_keeps_both():
+    # a *BOUNDARY on a slave node: ccx's own tie drops the tie in that DOF (gentiedmpc.f; probed,
+    # 12 % off where the BC does not hold the master too); the row keeps it, its dependent moved to
+    # a master term (_settle_dependents)
+    deck = overhang_tie(0.0, allfaces=False).replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n60, 1, 1\n")
+    body, conv, _ = convert_str(deck)
+    assert "60,1,1" in _bc_lines(body)
+    row = [rw for rw in _eq_rows(body) if (60, 1) in [(n, d) for n, d, _ in rw]]
+    assert len(row) == 1 and row[0][0][0] != 60 and not conv.reduced_physics
+
+
+def _quadratic_blocks(ns, typ="C3D20"):
+    """A master C3D20 brick 0..1 x 0..1 x -1..0 and a slave plate of ns x ns C3D20 0.5 thick on it,
+    its bottom tied to the brick's top: an Abaqus deck."""
+    nodes, ids = [], {}
+
+    def node(key, xyz):
+        if key not in ids:
+            ids[key] = len(ids) + 1
+            nodes.append(f"{ids[key]}, {xyz[0]:.9g}, {xyz[1]:.9g}, {xyz[2]:.9g}")
+        return ids[key]
+
+    def bricks(tag, n, z0, z1, eid):
+        out = []
+        for a in range(n):
+            for b in range(n):
+                cor = [(2 * a + i, 2 * b + j, k) for k in (0, 2) for i, j in ((0, 0), (2, 0), (2, 2), (0, 2))]
+                mid = [tuple((p + q) // 2 for p, q in zip(cor[u], cor[v])) for u, v in
+                       ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+                conn = [node((tag,) + g, (g[0] / (2 * n), g[1] / (2 * n), z0 + (z1 - z0) * g[2] / 2)) for g in cor + mid]
+                out.append(f"{eid}, " + ", ".join(map(str, conn[:15])) + ",\n" + ", ".join(map(str, conn[15:])))
+                eid += 1
+        return out
+    low, up = bricks("L", 1, -1.0, 0.0, 1), bricks("U", ns, 0.0, 0.5, 101)
+    base = [ids[k] for k in ids if k[0] == "L" and k[3] == 0]
+    return ("*HEADING\nquadratic tie\n*NODE\n" + "\n".join(nodes) + f"\n*ELEMENT, TYPE={typ}, ELSET=LOW\n" +
+            "\n".join(low) + f"\n*ELEMENT, TYPE={typ}, ELSET=UP\n" + "\n".join(up) +
+            "\n*NSET, NSET=BOT\n" + ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*SOLID SECTION, ELSET=LOW, MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\n"
+            "LOW, S2\n*SURFACE, NAME=SL\nUP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n"
+            "*END STEP\n")
+
+
+def test_tie_equations_on_quadratic_faces():
+    # an 8-node master face: its serendipity functions at the nearest point (corner weights may be
+    # negative), midside slave nodes tied like the corners (probed: ccx's own tie to 2e-9)
+    body, conv, rep = convert_str(_quadratic_blocks(3))
+    assert _tie_notes(rep) == [("*TIE T", 40, 0, 0.141421)] and not conv.reduced_physics      # 7 x 7 - 9 shared
+    rows = _eq_rows(body)
+    assert max(len(rw) for rw in rows) == 9 and any(c > 0 for rw in rows for _, _, c in rw[1:])
+    for rw in rows:
+        assert abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
+
+
+def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
+    # ADJUST=NO with a gap in a deck that runs NLGEOM: Abaqus turns the gap with the master, linear
+    # rows (and ccx's tie) do not: the line keeps ccx's *TIE, as before; so do a TIED NSET and a
+    # shell slave (their own forms)
+    nl = overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n").replace("*STEP\n", "*STEP, NLGEOM\n")
+    body, _, rep = convert_str(nl)
+    assert [ln for ln in body.splitlines() if ln.startswith("*TIE")] == ["*TIE, NAME=T, ADJUST=NO"] and not _tie_notes(rep)
+    assert _tie_notes(convert_str(nl.replace("*STEP, NLGEOM\n", "*STEP\n"))[2])     # (small strain: rows)
+    tied = overhang_tie(0.0).replace("*TIE, NAME=T\n", "*NSET, NSET=TN\n60, 61\n*TIE, NAME=T, TIED NSET=TN\n")
+    body, _, rep = convert_str(tied)
+    assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
+    body, _, rep = convert_str(_skin())
+    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"] and not _tie_notes(rep)
+
+
+def test_tie_on_a_shell_master_through_a_rigid_offset():
+    # a solid slave half a thickness off a shell master: Abaqus ties it to the shell's side through
+    # a rigid offset, u = u_m + theta_m x d (ccx tied both sides of a shell to one face: a soft
+    # shell's shear slide 0, probed; the rows 0.6 % off the closed form) -> knots on the master
+    # nodes, rows on their DOFs 4-6
+    base = _skin(tie="*Tie, name=T1\nTOP, SKIN\n", z="0.05")
+    body, conv, rep = convert_str(base)
+    assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and _tie_notes(rep)
+    rows = _eq_rows(body)
+    knots = set(conv.summary().knot_beams)
+    rot = {n for rw in rows for n, d, _ in rw if d >= 4}
+    assert rot and rot <= knots and all(rw[0][1] <= 3 for rw in rows)
+    assert not any("master surface on shells" in r for r in conv.reduced_physics)
+    # its nodes within the shell (on its reference surface): no side to tie to, as before
+    body, conv, rep = convert_str(_skin(tie="*Tie, name=T1\nTOP, SKIN\n"))
+    assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.191421") == ["TOP, SKIN"] and not _tie_notes(rep)
+
+
+def test_tie_master_faces_between_solid_elements_are_left_out():
+    # a master listing faces inside its body: no slave node outside it is nearer to one; the rows
+    # are those of the master without them
+    tip = mapped_tie("wedge", adeg=70.0, tip=True)
+    inner = tip.replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")
+    rows = _eq_rows(convert_str(tip)[0])
+    assert inner != tip and rows and _eq_rows(convert_str(inner)[0]) == rows
+
+
+def test_tie_equations_scale_with_the_slave_nodes():
+    # the planner's search: a grid of the master faces, Newton on each candidate face; a
+    # generated deck of 100,000 slave nodes converted in 13.5 s (8.5 s in the planner and
+    # _settle_dependents), about linear in the nodes
+    import time
+    deck = overhang_tie(0.0, allfaces=False)
+    nodes, elems, nid = [], [], 3000
+    ids = {}
+    for k, z in enumerate((0.0, 0.25)):
+        for j in range(45):
+            for i in range(45):
+                nid += 1
+                ids[i, j, k] = nid
+                nodes.append(f"{nid}, {2.0 * i / 44:.9g}, {2.0 * j / 44:.9g}, {z}")
+    for j in range(44):
+        for i in range(44):
+            c = [ids[i + a, j + b, k] for k in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            elems.append(f"{5000 + i + 44 * j}, " + ", ".join(map(str, c)))
+    deck = deck.replace("*TIE, NAME=T\nSL, MAS\n", "*TIE, NAME=T\nSL, MAS\n*SURFACE, NAME=SL2\nP, S1\n*TIE, NAME=T2\n"
+                        "SL2, MAS\n").replace("*MATERIAL", "*NODE\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, "
+                                              "ELSET=P\n" + "\n".join(elems) + "\n*SOLID SECTION, ELSET=P, MATERIAL=M\n*MATERIAL", 1)
+    t0 = time.perf_counter()
+    body, conv, rep = convert_str(deck)
+    took = time.perf_counter() - t0
+    notes = _tie_notes(rep)
+    assert notes[1][1] >= 2000 and took < 30.0, (notes, took)
+
+
+def test_face_nearest_point():
+    # the nearest point of a face: inside (Newton), beyond an edge or a corner (the edges), on a
+    # curved 8-node face; a triangle in area coordinates
+    sq = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+    d, a, b = A.face_nearest(sq, (0.25, 0.75, 0.1))
+    assert abs(d - 0.1) < 1e-12 and abs(a + 0.5) < 1e-12 and abs(b - 0.5) < 1e-12
+    d, a, b = A.face_nearest(sq, (1.5, 0.5, 0.0))
+    assert abs(d - 0.5) < 1e-12 and abs(a - 1.0) < 1e-12 and abs(b) < 1e-12
+    d, a, b = A.face_nearest(sq, (2.0, 2.0, 0.0))
+    assert abs(d - math.sqrt(2.0)) < 1e-12 and (a, b) == (1.0, 1.0)
+    tri = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    d, a, b = A.face_nearest(tri, (1.0, 1.0, 0.0))
+    assert abs(d - math.sqrt(0.5)) < 1e-12 and abs(a - 0.5) < 1e-12 and abs(b - 0.5) < 1e-12
+    bulge = sq + [(0.5, 0.0, 0.0), (1.0, 0.5, 0.0), (0.5, 1.0, 0.0), (0.0, 0.5, 0.0)]
+    bulge[4] = (0.5, 0.0, 0.2)                  # (the edge 1-2 bowed up: the face curved)
+    d, a, b = A.face_nearest(bulge, (0.5, 0.0, 0.5))
+    assert abs(d - 0.3) < 1e-9 and abs(a) < 1e-9 and abs(b + 1.0) < 1e-9
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
