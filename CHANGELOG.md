@@ -13,7 +13,33 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Counts and messages that match what you read.** The numbers of warnings and notes from
+  `--json` and `--summary` are now those the report shows (a message repeated at several places
+  counts once), `--help` lists every `--json` key, and three misleading messages are right: a
+  gasket section without a material says that the material is what is missing, and a
+  distribution table or film property that nothing uses is no longer reported as lost physics.
+
 ### Details
+
+* **Report counts, `--json` keys, three messages, test and CI fixes** — `--json`'s
+  `counts.warnings` / `notes` and the `--summary` column `warnings` count the report's messages
+  as listed (`Report.counts()`, the numbers of its head: 45 notes, not 52, on
+  `examples/shaker_assembly.inp`). The former numbers, one per element of `entries`, are
+  `counts.warning_entries` / `note_entries`; `Report.n_warnings` / `n_notes` still count
+  entries. `--help`'s list of keys is made from `JSON_KEYS` (it lacked
+  `reduced_physics_ccx_223`, `ccx_223_defects`, `needs_ccx_224` and `ccx_target`), and a unit
+  test fails on a written key that it or the user guide lacks. A `*GASKET SECTION` or
+  `*COHESIVE SECTION` without an `ELSET` or a `MATERIAL` says which is missing and that ccx
+  stops on the elements, which get no section from it (a gasket section with `ELSET` and
+  `BEHAVIOR` was told it had "no ELSET/MATERIAL"). A `*DISTRIBUTION TABLE` that no
+  `*DISTRIBUTION` names, and a `*FILM PROPERTY` that no `*FILM`, `*SFILM` or `*CFILM` line
+  names, are notes: still commented out, but no reduced physics and not among the commented
+  cards. `validate_with_ccx.py`: `dynamic_from_stressed_state` measures the defect
+  `reduced_dynamic`; `--bugs` exits 1 where a check crashes, and names it.
+  `ABQ2CCX_CORPUS_SOLVE` takes `1`, `0` or nothing; any other value is an error. The CI cache
+  key of each CalculiX environment holds its spec. `docs/generate_reference.py` writes the
+  README's number of checks, and `--check` fails on a wrong one; the keyword reference names
+  ccx 2.22 to 2.24.
 
 ## 1.8.0 (November 2026)
 
