@@ -36396,6 +36396,175 @@ def test_review_201_the_converters_own_empty_set_gets_a_note():
     assert "ABQ2CCX_ALL_ELEMENTS" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**"))
 
 
+def test_clip_and_integrate_polygons():
+    # the pieces of the surface-to-surface weights: a convex clip (Sutherland-Hodgman), a degree-4
+    # rule on a fan of triangles (exact for x^2 y^2 on a square), the face coordinates of a point
+    sq = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    tri = [(0.5, -0.5), (1.5, 0.5), (0.5, 1.5)]
+    clip = A.clip_convex(tri, sq)
+    assert abs(A.polygon_area(clip) - 0.5) < 1e-12 and A.clip_convex([(2.0, 2.0), (3.0, 2.0), (3.0, 3.0)], sq) == []
+    assert abs(sum(w * x * x * y * y for (x, y), w in A.polygon_points(sq)) - 1 / 9) < 1e-14
+    skew = [(0.0, 0.0), (2.0, 0.0), (2.5, 1.0), (0.5, 1.0)]          # (a parallelogram: affine)
+    for P in (skew, [(0.0, 0.0), (2.0, 0.0), (1.8, 1.2), (0.1, 0.9)]):    # (and a general quadrilateral)
+        for a, b in ((0.3, -0.4), (-0.9, 0.7)):
+            N = A.linear_face_shape(4, a, b)
+            x = (sum(N[i] * P[i][0] for i in range(4)), sum(N[i] * P[i][1] for i in range(4)))
+            got = A.face_natural_2d(P, x)
+            assert abs(got[0] - a) < 1e-10 and abs(got[1] - b) < 1e-10, (P, got)
+
+
+def _mortar_rows(deck):
+    """{slave node: {master node: weight}} of a converted deck's DOF-1 tie rows."""
+    body = convert_str(deck)[0]
+    return {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == 1}
+
+
+def test_tie_surface_to_surface_weights():
+    # Abaqus/Standard's default tie is surface-to-surface: the master averaged over each slave
+    # node's share of the slave surface (dual mortar): each row a partition of unity that
+    # reproduces a linear field (the patch test: 4 % for node-to-surface rows on unlike meshes,
+    # probed), the master nodes under the node's slave faces; at the slave surface's edge (part
+    # of a face off the master) a node keeps its node-to-surface row, counted in the note
+    deck = overhang_tie(0.0, allfaces=False)
+    rows = _mortar_rows(deck)
+    xyz = _node_xyz(convert_str(deck)[0])
+    longer = 0
+    for n, ws in rows.items():
+        assert abs(sum(ws.values()) - 1.0) < 1e-9
+        for k in (0, 1):
+            assert abs(sum(w * xyz[m][k] for m, w in ws.items()) - xyz[n][k]) < 1e-9, (n, ws)
+        longer += len(ws) > 4
+    assert longer >= 5
+    notes = " ".join(convert_str(deck)[2].text().split())
+    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 28 with " \
+        "surface-to-surface weights" in notes and ", 7 node to surface" in notes, notes
+    # node to surface where Abaqus ties so: TYPE=NODE TO SURFACE, a tied pair without
+    # TYPE=SURFACE TO SURFACE, an Abaqus/Explicit deck: rows of at most 4 terms (a face's nodes)
+    n2s = (deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"),
+           deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.07\n"),
+           deck.replace("*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-5\n").replace("*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1e-3\n"))
+    for d in n2s:
+        assert rows_ok(d), d[-200:]
+
+
+def rows_ok(deck):
+    rows = _mortar_rows(deck)
+    return rows and all(len(ws) <= 4 for ws in rows.values())
+
+
+def _skewed_tie(skew, warp=0.0):
+    """A 4 x 4 C3D8 master block (2 x 2 x 1) and a 5 x 5 slave plate 0.5 thick on it, the plate's
+    inner nodes moved alternately by ``skew`` of its element size along (0.6, 0.4) (quadrilaterals
+    that are no parallelograms) and its bottom's inner nodes by ``warp`` of it out of plane."""
+    nodes, ids = [], {}
+
+    def grid(tag, n, z0, z1, eoff, sk):
+        h = 2.0 / n
+        for k, z in enumerate((z0, z1)):
+            for j in range(n + 1):
+                for i in range(n + 1):
+                    inner = 0 < i < n and 0 < j < n
+                    t = (-1) ** (i + j) * sk * h if inner else 0.0
+                    dz = (-1) ** (i + j) * warp * h if inner and k == 0 and tag == "U" else 0.0
+                    ids[tag, i, j, k] = len(ids) + 1
+                    nodes.append(f"{ids[tag, i, j, k]}, {i * h + 0.6 * t:.12g}, {j * h + 0.4 * t:.12g}, {z + dz:.12g}")
+        return [f"{eoff + i + n * j}, " + ", ".join(str(ids[tag, i + a, j + b, c]) for c in (0, 1)
+                                                  for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) for j in range(n) for i in range(n)]
+    low, up = grid("L", 4, -1.0, 0.0, 1, 0.0), grid("U", 5, 0.0, 0.5, 101, skew)
+    base = [ids["L", i, j, 0] for j in range(5) for i in range(5)]
+    return ("*HEADING\nskewed slave\n*NODE, NSET=NALL\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=LOW\n" +
+            "\n".join(low) + "\n*ELEMENT, TYPE=C3D8, ELSET=UP\n" + "\n".join(up) + "\n*NSET, NSET=BOT\n" +
+            ", ".join(map(str, base)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=LOW, "
+            "MATERIAL=M\n*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=MAS\nLOW, S2\n*SURFACE, NAME=SL\n"
+            "UP, S1\n*TIE, NAME=T\nSL, MAS\n*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_surface_to_surface_weights_on_skewed_and_warped_faces():
+    # M, D and the numerators integrated at the same points (the clipped pieces): biorthogonal
+    # under that rule, so a row reproduces a linear field on any linear face, a parallelogram or
+    # not (the review: 69 of 81 nodes fell back at 10 % skew, the rows kept 7e-6 off); ADJUST moves
+    # a node onto the point its row reproduces (a warped slave face: 2.1e-4 in a uniform stretch
+    # where the node went to its nearest point instead)
+    for skew in (0.1, 0.3):
+        deck = _skewed_tie(skew)
+        body, _, rep = convert_str(deck)
+        assert "36 slave node(s) tied within the position tolerance of their nearest master point, 36 with " \
+            "surface-to-surface weights" in " ".join(rep.text().split()), skew
+        src = {}
+        for ln in deck.split("*ELEMENT")[0].splitlines()[3:]:
+            f = ln.split(",")
+            src[int(f[0])] = tuple(float(x) for x in f[1:4])
+        for rw in _eq_rows(body):
+            if rw[0][1] == 1:
+                for k in range(3):
+                    assert abs(sum(-c * src[m][k] for m, _d, c in rw[1:]) - src[rw[0][0]][k]) < 1e-9, (skew, rw)
+    body, _, _ = convert_str(_skewed_tie(0.0, warp=0.08))
+    xyz = _node_xyz(body)
+    moved = 0
+    for rw in _eq_rows(body):
+        if rw[0][1] == 1:
+            for k in range(3):
+                assert abs(sum(-c * xyz[m][k] for m, _d, c in rw[1:]) - xyz[rw[0][0]][k]) < 1e-10, rw
+            moved += abs(xyz[rw[0][0]][2]) > 1e-10      # (every one on the master's plane)
+    assert moved == 0
+
+
+def test_tie_note_says_why_node_to_surface():
+    # the note of a tie written with node-to-surface weights says why
+    deck = overhang_tie(0.0, allfaces=False)
+    for d, why in ((deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"), "TYPE=NODE TO SURFACE"),
+                   (_quadratic_blocks(3), "quadratic faces"),
+                   (deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, "
+                                 "ADJUST=0.07\n"), "a tied contact pair (its default)")):
+        assert f"Abaqus' node-to-surface rule: {why})" in " ".join(convert_str(d)[2].text().split()), why
+
+
+def _curved_tie(ns, nm):
+    """Two layers of a ring (r 10-11 and 11-12, 0.5 rad, 1 deep, C3D8): the outer one's inner face
+    (``ns`` segments) tied to the inner one's outer face (``nm`` segments), the slave nodes on the
+    master's arc."""
+    nodes, ids = [], {}
+
+    def ring(tag, n, r0, r1, eoff):
+        for k in range(2):
+            for j in range(n + 1):
+                for i in range(2):
+                    r, t = (r0, r1)[i], 0.5 * j / n
+                    ids[tag, i, j, k] = len(ids) + 1
+                    nodes.append(f"{ids[tag, i, j, k]}, {r * math.cos(t):.12g}, {r * math.sin(t):.12g}, {float(k)}")
+        return [f"{eoff + j}, " + ", ".join(str(ids[tag, i, jj, k]) for k in (0, 1) for i, jj in
+                                           ((0, j), (1, j), (1, j + 1), (0, j + 1))) for j in range(n)]
+    inner, outer = ring("I", nm, 10.0, 11.0, 1), ring("O", ns, 11.0, 12.0, 101)
+    held = [ids["I", 0, j, k] for j in range(nm + 1) for k in range(2)]
+    return ("*HEADING\ncurved tie\n*NODE, NSET=NALL\n" + "\n".join(nodes) + "\n*ELEMENT, TYPE=C3D8, ELSET=IN\n" +
+            "\n".join(inner) + "\n*ELEMENT, TYPE=C3D8, ELSET=OUT\n" + "\n".join(outer) + "\n*NSET, NSET=HELD\n" +
+            ", ".join(map(str, held)) + "\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=IN, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=OUT, MATERIAL=M\n*SURFACE, NAME=MAS\nIN, S4\n*SURFACE, NAME=SL\nOUT, S6\n*TIE, NAME=T\n"
+            "SL, MAS\n*BOUNDARY\nHELD, 1, 3\n*STEP\n*STATIC\n*END STEP\n")
+
+
+def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
+    # a slave coarser than its curved master: each row's averaged point lies inside the master's
+    # chords (2 segments on 20: 0.05 off it, the tolerance 0.034), and ADJUST moved the nodes there
+    # (the review): a node whose row point lies farther than a quarter of the tolerance from its
+    # nearest master point keeps the node-to-surface row and ADJUST, counted; a finer slave does not.
+    # The tie's note says the slave is coarser (Abaqus advises the finer surface as the slave)
+    deck = _curved_tie(2, 20)
+    body, _, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    assert "6 slave node(s) tied within the position tolerance of their nearest master point, 0 with " \
+        "surface-to-surface weights" in text and "6 whose averaged point lies farther than a quarter of the " \
+        "position tolerance from the master" in text, text
+    src = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:4]) for ln in deck.split("*ELEMENT")[0].splitlines()[3:]}
+    xyz = _node_xyz(body)
+    assert all(math.dist(xyz[n], src[n]) < 1e-9 for n in src)          # (on the master already: not moved)
+    assert "the slave surface SL is coarser than its master MAS" in text
+    _, _, rep = convert_str(_curved_tie(16, 20))
+    text = " ".join(rep.text().split())
+    assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
+    assert "is coarser than its master" not in text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
