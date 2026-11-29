@@ -24181,7 +24181,14 @@ class _Materials:
         a *BOUNDARY with a nonzero or moving value (a hold at zero alone does not).  Also any
         temperature-displacement step in a deck with a *HEAT GENERATION material (Abaqus'
         HETVAL heats it whatever the step's cards say: alexasafonov_pultrusion, PR 66's
-        review).
+        review).  A heat transfer step leaves no stress itself, but ccx carries its temperatures
+        into the next steps: in a deck with *EXPANSION any general step after a heat transfer
+        step with a load or BC computes the thermal stress, so a dynamic step after that starts
+        stressed (PR 66's re-review, film_st: a film heat step, a *STATIC step without load,
+        then *DYNAMIC: 2.23 -9.149e-3, 2.24 -7.340e-3), while a dynamic step right after the
+        heat step starts unstressed (-7.340e-3 on both: not flagged).  Without *EXPANSION a
+        temperature change leaves no stress: the heat step then arms nothing, but the heat loads
+        of a temperature-displacement step are counted all the same (over-counting there).
         Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
         step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
         value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, CAX4R 0.14,
@@ -24203,6 +24210,7 @@ class _Materials:
         stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
         loads = set(LOAD_CARD_FIELD) - {"BOUNDARY"}
         heats = any(b.keyword == "HEAT GENERATION" for b in blocks)
+        expands = any(b.keyword == "EXPANSION" for b in blocks)
 
         def nonzero(t: str) -> bool:
             try:
@@ -24211,6 +24219,7 @@ class _Materials:
                 return True
         at: List[int] = []
         before = after = False                  # stress left by a step before; one flagged after one
+        heated = False                          # a heat transfer step changed the temperatures
         for st in self.steps.steps:
             p = st.procedure
             if p is None or st.perturbation:
@@ -24220,8 +24229,10 @@ class _Materials:
             if dyn and (before or stressed):
                 at.append(st.no)
                 after = after or before
-            if st.proc != "HEAT TRANSFER" and (heats and st.proc.endswith("TEMPERATURE-DISPLACEMENT")) or \
-                    st.proc != "HEAT TRANSFER" and any(
+            if st.proc == "HEAT TRANSFER":
+                heated = heated or any(c.keyword in loads or c.keyword == "BOUNDARY" for c in st.cards)
+                continue
+            if (heats and st.proc.endswith("TEMPERATURE-DISPLACEMENT")) or (heated and expands) or any(
                     c.keyword in loads or (c.keyword == "BOUNDARY" and (
                         c.uparam("TYPE") in ("VELOCITY", "ACCELERATION") or any(
                             len(r) > 3 and r[3].strip() and nonzero(r[3]) for r in merged_data_records(c))))
@@ -24298,8 +24309,10 @@ class _Materials:
         converges to twice the temperature there.  So they count too, with C3D8R.  A single
         element counts not (PR 66's review: a single CPS4RT under a point flux differs, 2.23
         2.000, 2.24 1.893, CPS4 1.600; but counting one would flag the corpus' 21 one-element
-        material tests, pantale_* / qll007_*, whose temperature is uniform, where these elements
-        are exact)."""
+        material tests, pantale_* / qll007_*, heated uniformly, where the mechanics are exact:
+        PR 66's re-review, one CPS4RT under a uniform heat source, the displacements equal to
+        every digit on both versions, though 2.23 prints node temperatures of 9.33 and 0.67
+        where 2.24 prints 5.00 everywhere)."""
         types = self._deck_ccx_types()
         hit = [t for t in ("C3D8R", "CPS4R", "CPE4R", "CAX4R", "S4R") if types.get(t)]
         if self.ccx_at_least("2.24") or sum(types[t] for t in hit) < 2 or \
@@ -24531,7 +24544,10 @@ class _Materials:
         there too (6 Oct 2026).  Probed: review C1's S4 plate, converted: 2.23 exit 201, 2.24
         solved.  The card is written for both (a 2.24 deck); for 2.23 the stop is warned where a
         shell, beam or membrane section is written: a continuum shell's *SHELL SECTION (SC8R ->
-        C3D8I) becomes a *SOLID SECTION, which 2.23 runs (PR 66's review, jc/sc8r: exit 0)."""
+        C3D8I) becomes a *SOLID SECTION, which 2.23 runs (PR 66's review, jc/sc8r: exit 0).  A
+        composite *SHELL SECTION / *SHELL GENERAL SECTION names its materials on the ply lines
+        (thickness, points, material): read too (PR 66's re-review, jc/comp: exit 201,
+        'nonexistent material'); *MEMBRANE SECTION and the beam sections name one MATERIAL."""
         if self.ccx_at_least("2.24"):
             return
         jc = {(self._card_material.get(id(b)) or "").upper() for b in blocks
@@ -24541,9 +24557,15 @@ class _Materials:
             types = {ccx_type(self.geom.elements[e][0]) for e in self.geom.elset((b.param("ELSET") or "").strip())
                      if e in self.geom.elements}
             return any(not t.startswith("C3D") for t in types)
-        hit = sorted({(b.param("MATERIAL") or "").strip() for b in blocks
-                      if b.keyword in ("SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION", "MEMBRANE SECTION")
-                      and (b.param("MATERIAL") or "").strip().upper() in jc and structural(b)})
+        def materials(b: Block) -> List[str]:      # (a composite shell's plies: thickness, points, material)
+            mats = [(b.param("MATERIAL") or "").strip()]
+            if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("COMPOSITE"):
+                mats += [r[2].strip() for r in merged_data_records(b) if len(r) > 2 and r[2].strip()]
+            return [m for m in mats if m]
+        hit = sorted({m for b in blocks
+                      if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION", "BEAM SECTION",
+                                       "BEAM GENERAL SECTION", "MEMBRANE SECTION") and structural(b)
+                      for m in materials(b) if m.upper() in jc})
         if hit:
             self.report.warn(f"Johnson-Cook material(s) {', '.join(hit)} under a shell, beam or membrane "
                              f"section: ccx 2.23 finds a Johnson-Cook material from solid sections only "
@@ -50064,16 +50086,18 @@ class _PostPasses:
     # a material 1 whose first constant is below this fraction of the bodies' in contact gives a
     # degenerate stick slope and HARD stiffness (_contact_defaults; the probe in its docstring)
     STICK_SLOPE_FLOOR = 1e-2
-    # ... and below this one, not repaired but warned and flagged.  Probed (PR 66's review, re-run):
-    # a steel block (E 210000) pressed on a steel base at 10 MPa and slid, HARD contact, face-to-
-    # face, ccx 2.24, the first material at a share of the steel's (its slope and K are ccx's from
-    # it): the friction force at Abaqus' elastic slip 0.0025 / at 0.05 (mu N 3), and the sink of
-    # the block's bottom under the pressure (the base's compression included):
+    # ... and below this one, not repaired but warned and flagged.  Probed (PR 66's review, re-run;
+    # the deck: the task notes' friction-slope-repair/probes/sweep/zone.py, sweep.py's 1 x 1 x 1
+    # steel block, E 210000, 2x2x2 C3D8, on a 2 x 2 x 0.5 base of 5x5x1), pressed at 10 MPa and
+    # slid, HARD contact, face-to-face, ccx 2.24, the first material at a share of the steel's
+    # (its slope and K are ccx's from it): the friction force at Abaqus' elastic slip 0.0025 / at
+    # 0.05 (mu N 3), and the sink of the block's bottom (the base's compression included):
     #   100 % (the steel first)  3.000 / 3.000  1.67e-5
     #    20 %                    3.000 / 3.000  2.10e-5 (1.3 x)
     #     5 %                    3.000 / 3.000  3.37e-5 (2.0 x)
     #     2 %                    2.48  / 3.000  6.12e-5 (3.7 x)
-    # (the review: 2.49 at 2 %, mu N from 0.0023 on at 5 %; 2.23 alike).  A flag from 5 % on would
+    # (the review's own block: 2.491 at 2 %, mu N from 0.0023 on at 5 %, sinks 1.3 / 2.6 / 5.0 x at
+    # 20 / 5 / 2 %: the ratios depend on the deck; 2.23 alike).  A flag from 5 % on would
     # fail --strict on ordinary polymer-on-steel decks whose friction is right, so 3 %.
     STICK_SLOPE_WARN = 3e-2
 
@@ -50310,9 +50334,9 @@ class _PostPasses:
                              f"from the first constant of its first material, {mat} ({num(e)}), which "
                              f"is {share:.2%} of the softest body in contact ({mats[low][0]}, "
                              f"{num(mats[low][1])}): the contact may sink in or slide before it holds "
-                             f"(probed: a steel block pressed and slid, at 2 % the friction force at "
-                             f"Abaqus' elastic slip 2.48 of mu N = 3 and the block sinking 3.7 times "
-                             f"as far as with the steel first; at 5 % mu N and 2.0 times). Give the "
+                             f"(for example, a steel block pressed and slid: at 2 % the friction force "
+                             f"at Abaqus' elastic slip about 2.5 of mu N = 3, and the block sinking "
+                             f"further than with the steel first). Give the "
                              f"interaction its own stick slope or a LINEAR behaviour, or put a "
                              f"contacting body's material first.", once=True)
             self._reduces(f"contact of interaction {inter} with ccx's defaults from a material "
@@ -50323,11 +50347,14 @@ class _PostPasses:
                              f"material, {mat}); ccx 2.24 takes none and would lose the friction.",
                              once=True)
         if unfilled and unknown:                 # (a template's "#E": ccx stops on that card)
-            self.report.warn(f"*FRICTION without a stick slope: ccx takes half the first constant of "
-                             f"its first material ({mat}), which is no number here, so none is "
-                             f"written; ccx stops on that material card anyway. Give the material its "
-                             f"constants, or a stick slope (the second field of the ccx *FRICTION "
-                             f"line).", once=True)
+            whose = (f"ccx 2.24 takes none, and ccx 2.23's default, half the first constant of its "
+                     f"first material ({mat}), is no number here" if self.ccx_at_least("2.24") else
+                     f"ccx 2.23 takes half the first constant of its first material ({mat}), which is "
+                     f"no number here")
+            self.report.warn(f"*FRICTION without a stick slope: {whose}, so none is written; ccx stops "
+                             f"on that material card "
+                             f"anyway. Give the material its constants, or a stick slope (the second "
+                             f"field of the ccx *FRICTION line).", once=True)
         elif unfilled:                           # (rows before the HARD cards' new lines)
             why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
                    if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "

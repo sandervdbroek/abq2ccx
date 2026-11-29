@@ -33493,10 +33493,10 @@ def test_contact_defaults_warned_between_1_and_3_percent():
     assert said == ["Contact of interaction SI: ccx takes the stick slope and the hard-contact stiffness "
                     "from the first constant of its first material, AAA (4200.0), which is 2.00% of the "
                     "softest body in contact (TOPMAT, 210000.0): the contact may sink in or slide before "
-                    "it holds (probed: a steel block pressed and slid, at 2 % the friction force at "
-                    "Abaqus' elastic slip 2.48 of mu N = 3 and the block sinking 3.7 times as far as with "
-                    "the steel first; at 5 % mu N and 2.0 times). Give the interaction its own stick slope "
-                    "or a LINEAR behaviour, or put a contacting body's material first."], said
+                    "it holds (for example, a steel block pressed and slid: at 2 % the friction force at "
+                    "Abaqus' elastic slip about 2.5 of mu N = 3, and the block sinking further than with "
+                    "the steel first). Give the interaction its own stick slope or a LINEAR behaviour, or "
+                    "put a contacting body's material first."], said
     assert "contact of interaction SI with ccx's defaults from a material 2.0% of the bodies' (may sink in " \
         "or slide before it holds)" in conv.reduced_physics, conv.reduced_physics
     # 20 %: nothing; the deck's own LINEAR K and tension: no default left to ccx, nothing
@@ -33513,10 +33513,16 @@ def test_contact_defaults_warned_between_1_and_3_percent():
     assert "ccx takes the tension at large clearances from the first constant" in rep.text(), rep.text()
     # a first constant that is no number: the frictionless warning says so (not "0")
     free = hard.replace("*Contact Pair, interaction=SI\nSSLAV, SMAST\n", "")
-    _, _, rep = convert_str(free.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."))
-    assert "ccx takes half the first constant of its first material (AAA), which is no number here, so " \
-        "none is written; ccx stops on that material card anyway" in rep.text() and "which is 0 here" not in \
-        rep.text() and "frictionless" not in rep.text(), rep.text()
+    _, _, rep = convert_str(free.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."),
+                            ccx_version=None)
+    # (the sentence follows the target: 2.24 has no default; PR 66's re-review)
+    assert "ccx 2.24 takes none, and ccx 2.23's default, half the first constant of its first material " \
+        "(AAA), is no number here, so none is written; ccx stops on that material card anyway" in rep.text() \
+        and "which is 0 here" not in rep.text() and "frictionless" not in rep.text(), rep.text()
+    _, _, rep = convert_str(free.format(first=SOFT_FIRST.format(card="*Elastic\n#E, 0.3"), top="210000."),
+                            ccx_version="2.23")
+    assert "ccx 2.23 takes half the first constant of its first material (AAA), which is no number here, " \
+        "so none is written" in rep.text(), rep.text()
     # ELASTIC SLIP / SLIP TOLERANCE: what replaces them
     body, _, rep = convert_str(two.replace("*Friction\n", "*Friction, slip tolerance=0.005\n"))
     assert "*FRICTION parameter SLIP TOLERANCE dropped (Abaqus' allowed elastic slip, at which its stick " \
@@ -33984,6 +33990,32 @@ def test_review_66_contact_warning_bound_is_3_percent():
     assert "which is 2.00% of the softest body in contact" in rep.text() and other_reduced(conv)
     _, conv, rep = convert_str(hard.format(first=SOFT_FIRST.format(card="*Elastic\n10500., 0.3"), top="210000."))
     assert "Contact of interaction" not in rep.text() and not other_reduced(conv), rep.text()
+
+
+def test_review_66b_e1_after_a_heat_step_and_jc_composite_plies():
+    # PR 66's re-review, 1: a heat transfer step, a *STATIC step without load, then *DYNAMIC: ccx
+    # carries the heat step's temperatures into the static step, which leaves thermal stress
+    # (with *EXPANSION): flagged (2.23 -9.149e-3, 2.24 -7.340e-3); the heat step straight into
+    # *DYNAMIC starts unstressed (-7.340e-3 on both): not flagged; without *EXPANSION: not flagged
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n*Conductivity\n1.\n"
+                              "*Specific Heat\n1.\n*Expansion\n1e-3\n").replace("C3D8,", "C3D8RT,") + \
+        "*Surface, name=TOP\nEALL, S2\n*Initial Conditions, type=TEMPERATURE\nNALL, 20.\n"
+    e1 = "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the equilibrium)"
+    heat = "*Step\n*Heat Transfer, steady state\n*Sfilm\nTOP, F, 100., 10.\n*End Step\n"
+    static = "*Step\n*Static\n*End Step\n"
+    dyn = "*Step\n*Dynamic\n0.01, 0.1\n*End Step\n"
+    for deck, hit in ((model + heat + static + dyn, True), (model + heat + dyn, False),
+                      (model.replace("*Expansion\n1e-3\n", "") + heat + static + dyn, False)):
+        _, _, rep = convert_str(deck)
+        assert (e1 in rep.reduced_223) == hit, deck[-120:]
+    # 2. a composite *SHELL SECTION names its Johnson-Cook material on a ply line: ccx 2.23 stops
+    # on it ('nonexistent material'): warned
+    comp = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=S4, elset=P\n"
+            "1, 1, 2, 3, 4\n*Shell Section, elset=P, composite\n0.05, 3, TI\n0.05, 3, TI\n*Material, name=TI\n"
+            "*Elastic\n110000., 0.3\n*Plastic, hardening=JOHNSON COOK\n900., 300., 0.3, 1., 1878., 293.\n"
+            "*Boundary\n1, 1, 6\n4, 1, 6\n*Step, nlgeom\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
+    _, _, rep = convert_str(comp, ccx_version="2.23")
+    assert "Johnson-Cook material(s) TI under a shell, beam or membrane section" in rep.text(), rep.text()
 
 
 if __name__ == "__main__":
