@@ -24287,8 +24287,7 @@ class _Materials:
         element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  2-D and
         shell reduced elements are exact on both versions under a uniform in-plane flux (S4R,
         CPS4R), not under another (below).  Rule: two or more elements of these types and a
-        step that solves for temperatures (Step.temp_dof); one element of the plane, axisymmetric
-        or shell types below.
+        step that solves for temperatures (Step.temp_dof).
 
         The reduced plane, axisymmetric and shell elements (CPS4R, CPE4R, CAX4R, S4R, which ccx
         expands into C3D8R) are wrong too where the field is not uniform (PR 56's review; probed
@@ -24296,13 +24295,15 @@ class _Materials:
         the other far corner by mesh: CPE4R / CPS4R / S4R on 2.23 1.000, 1.088, 1.113, 1.120 for
         n = 2, 4, 8, 16, on 2.24 0.746, 0.626, 0.563, 0.560; CPE4 / CPS4 / S4 at n = 32 / 64
         0.5610 / 0.5611 on both; CAX4R (radius 1 .. 2) 2.23 0.143, 2.24 0.0715, CAX4 0.0716): 2.23
-        converges to twice the temperature there.  So they count too, with C3D8R, already one of
-        them (PR 66's review: a single CPS4RT under a point flux, 2.23 2.000, 2.24 1.893, CPS4
-        1.600), while one C3D8R is exact."""
+        converges to twice the temperature there.  So they count too, with C3D8R.  A single
+        element counts not (PR 66's review: a single CPS4RT under a point flux differs, 2.23
+        2.000, 2.24 1.893, CPS4 1.600; but counting one would flag the corpus' 21 one-element
+        material tests, pantale_* / qll007_*, whose temperature is uniform, where these elements
+        are exact)."""
         types = self._deck_ccx_types()
         hit = [t for t in ("C3D8R", "CPS4R", "CPE4R", "CAX4R", "S4R") if types.get(t)]
-        if self.ccx_at_least("2.24") or not any(st.temp_dof for st in self.steps.steps) or not (
-                types.get("C3D8R", 0) >= 2 or any(t != "C3D8R" for t in hit)):
+        if self.ccx_at_least("2.24") or sum(types[t] for t in hit) < 2 or \
+                not any(st.temp_dof for st in self.steps.steps):
             return
         self.report.warn(f"Heat conduction in {', '.join(hit)} elements: ccx 2.23 integrates it at "
                          f"the element's one point without hourglass control, so the temperatures of "

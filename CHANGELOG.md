@@ -1288,8 +1288,7 @@ entries. The GitHub release notes use the same section.
   - From PR 66's review: E1 counts every load card the converter handles that can leave stress
     (`*SFILM`, `*SRADIATE`, `*DSFLUX` and the connector cards were missing) and any
     temperature-displacement step of a deck with `*HEAT GENERATION` (alexasafonov_pultrusion
-    regains its flag); E3 counts a single plane, axisymmetric or shell element (one C3D8R stays
-    exact); wording: `*NORMAL` at one node "varies by deck", the A9 (b) numbers "for example",
+    regains its flag); wording: `*NORMAL` at one node "varies by deck", the A9 (b) numbers "for example",
     the warning for a first constant that is no number no longer says "frictionless".
 * **Report: one order, grouped texts, `--brief`, false flags** (task 192)
   - `Report.groups()`: the terminal (`console`), the `.log` (`text`) and the deck header
