@@ -32618,6 +32618,43 @@ def test_combined_weighted_node_surfaces_under_a_coupling():
     assert "node-based *SURFACE weights" in conv.reduced_physics, conv.reduced_physics
 
 
+def test_dynamic_step_after_another_with_a_knot_bc_and_an_amplitude_warned():
+    """Task 196: ccx (2.23 and 2.24) leaves the amplitude numbers of a knot's SPCs unset
+    (knotmpc.f) and reads them at a *DYNAMIC step after another step when the deck has an
+    amplitude: a crash there, at random on macOS, every time with conda-forge's 2.24 on Linux
+    and Windows (validate_with_ccx.py transform_knot_dynamic, its twin too).  Warned, not
+    flagged: the folded S4 strip and a B32R cantilever whose dynamic step moves beam nodes,
+    not the same decks with a *STATIC second step."""
+    import validate_with_ccx as V
+    msg = "reads amplitude numbers it never set"
+    for deck in (V.folded_strip_deck(True), V.folded_strip_deck(False)):
+        body, conv, rep = convert_str(deck)
+        assert msg in rep.text() and not any("amplitude" in x for x in conv.reduced_physics), rep.text()
+        body, conv, rep = convert_str(deck.replace("*DYNAMIC\n0.05, 1.\n", "*STATIC\n"))
+        assert msg not in rep.text()
+    beam = ("*NODE, NSET=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0.5, 0., 0.\n5, 1.5, 0., 0.\n"
+            "*ELEMENT, TYPE=B32R, ELSET=B\n1, 1, 4, 2\n2, 2, 5, 3\n*BEAM SECTION, ELSET=B, MATERIAL=M, "
+            "SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n*MATERIAL, NAME=M\n*ELASTIC\n2.1e5, 0.3\n*DENSITY\n7.8e-9\n"
+            "*BOUNDARY\n1, 1, 6\n*STEP\n*STATIC\n*BOUNDARY\n2, 1, 3, 0.005\n3, 1, 3, 0.01\n*END STEP\n"
+            "*STEP\n*DYNAMIC\n0.01, 1.\n*BOUNDARY\n2, 1, 3, 0.01\n3, 1, 3, 0.02\n*END STEP\n")
+    assert msg in convert_str(beam)[2].text()
+    assert msg not in convert_str(beam.replace("*DYNAMIC\n0.01, 1.\n", "*STATIC\n"))[2].text()
+
+
+def test_face_to_face_tabular_flag_follows_the_target():
+    """Task 196: conda-forge's ccx 2.24 build reads a TABULAR pressure-overclosure in face-to-face
+    contact (its fix-f2f-tabular-overclosure patch; probed: 4.29 where 2.23 and upstream's 2.24
+    sources give no contact force).  For a 2.24 target the warning names the builds and the
+    model is not flagged; for 2.23 it is, as before."""
+    si = "*Surface Behavior, pressure-overclosure=TABULAR\n0., 0.\n100., 0.01\n150., 0.02\n"
+    deck = STACKED_CUBES.format(si=si, pair=", type=SURFACE TO SURFACE", proc="*Static", el="C3D8")
+    body, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert not any("TABULAR" in x for x in conv.reduced_physics), conv.reduced_physics
+    assert "conda-forge's 2.24 build is fixed and reads it" in rep.text()
+    body, conv, rep = convert_str(deck, ccx_version="2.23")
+    assert any("TABULAR on a face-to-face pair" in x for x in conv.reduced_physics)
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
