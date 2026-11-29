@@ -24539,6 +24539,98 @@ def test_legacy_kinematic_couplings_on_one_reference_node_become_one():
     assert any("kinematic couplings of different DOFs" in r for r in conv.reduced_physics)
 
 
+def test_coupling_members_grouped_by_the_translations_they_couple():
+    # members of one reference node that couple the same translations make one coupling whatever
+    # rotations they couple (each member's rotations tied on their own): solid '1, 3' lines beside
+    # shell '1, 6' lines, in one card or two, were two couplings (27 % off one coupling); shells of
+    # '1, 6' and '1, 3' lines too (30 %); validate_with_ccx kinematic_coupling_cards_merged
+    kc = "*KINEMATIC COUPLING, REF NODE=100\n"
+    solids = "".join(f"{n}, 1, 3\n" for n in (5, 6, 7, 8))
+    for cards in (kc + solids + "11, 1, 6\n14, 1, 6\n", kc + solids + kc + "11, 1, 6\n14, 1, 6\n"):
+        body, conv, rep = convert_str(SHELL_SOLID_KC.format(cards=cards))
+        assert body.count("*COUPLING,") == 1 and not conv.reduced_physics, cards
+        assert "different DOFs" not in rep.text()
+        rot = {n for row in _all_equations(body) for n, d, _c in row if d >= 4}
+        assert {11, 14} <= rot
+    cards = kc + "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11)) + "14, 1, 3\n"
+    body, conv, _ = convert_str(SHELL_SOLID_KC.format(cards=cards))
+    rot = {n for row in _all_equations(body) for n, d, _c in row if d >= 4}
+    assert body.count("*COUPLING,") == 1 and not conv.reduced_physics and 11 in rot and 14 not in rot
+    # a legacy card whose solid members have '1, 6' lines beside a *COUPLING of '1, 6' on a shell
+    # node: DOFs 4-6 of a solid couple nothing, so the cards match (they were split: 22 % off)
+    cards = (kc + "".join(f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11)) + "*SURFACE, NAME=SB, TYPE=NODE\n14\n"
+             "*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n1, 6\n")
+    body, conv, rep = convert_str(SHELL_SOLID_KC.format(cards=cards))
+    assert body.count("*COUPLING,") == 1 and "SURFACE=ABQ2CCX_REF100_COUPLED" in body and not conv.reduced_physics
+    # couplings of other translations stay apart, warned without the "1-2 %" those were
+    two = ("*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*KINEMATIC COUPLING, REF NODE=100\n"
+           "7, 1, 2\n8, 1, 2\n")
+    _, conv, rep = convert_str(TWO_KC.format(cards=two))
+    line = next(x for x in rep.text().splitlines() if "Kinematic couplings of different DOFs" in x)
+    assert "1-2 %" not in line and conv.reduced_physics
+    # a connector's directions kept fixed under NLGEOM: the warning names the steps that leave
+    # node a's rotations free (here the first; the second step holds them)
+    _, _, rep = convert_str(C1_LATER)
+    assert "which the deck does not give for all three in step(s) 1;" in rep.text()
+
+
+C1_LATER = """*HEADING
+cartesian connector with elasticity, CAE style
+*NODE
+1, 0., 0., 0.
+2, 0., 0., 0.
+3, 5., 0., 0.
+*ELEMENT, TYPE=MASS, ELSET=M
+1, 2
+2, 3
+*MASS, ELSET=M
+1.
+*ELEMENT, TYPE=CONN3D2, ELSET=C1
+101, 1, 2
+*ELEMENT, TYPE=CONN3D2, ELSET=C2
+102, , 3
+*ORIENTATION, NAME="Datum csys-1"
+0.8660254037844387, 0.5, 0., -0.5, 0.8660254037844387, 0.
+1, 0.
+*CONNECTOR SECTION, ELSET=C1, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR SECTION, ELSET=C2, BEHAVIOR=BEH
+CARTESIAN,
+"Datum csys-1",
+*CONNECTOR BEHAVIOR, NAME=BEH
+*CONNECTOR ELASTICITY, COMPONENT=1
+100.,
+*CONNECTOR ELASTICITY, COMPONENT=2
+200.,
+*CONNECTOR ELASTICITY, COMPONENT=3
+400.,
+*NSET, NSET=NALL
+1, 2, 3
+*BOUNDARY
+1, 1, 3
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+2, 1, 10.
+2, 3, 10.
+3, 1, 10.
+3, 3, 10.
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+*STEP, NLGEOM
+*STATIC
+*BOUNDARY
+1, 4, 6
+*CLOAD
+2, 1, 20.
+*NODE PRINT, NSET=NALL
+U
+*END STEP
+"""
+
+
 def test_rotation_lines_of_a_coupling_on_solid_nodes_are_no_reduced_physics():
     # CAE writes a partial DOF selection as lines '1, 1' ... '6, 6': on solid nodes there are no
     # rotations to couple, the output is exact — no 'rotations are NOT coupled' warning or flag

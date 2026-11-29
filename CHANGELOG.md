@@ -306,6 +306,11 @@ entries. The GitHub release notes use the same section.
   of conda-forge's 2.24 on Linux and Windows). A
   face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
   2.24, which conda-forge's build reads correctly.
+* **More correct answers.** Kinematic couplings on one reference node whose members couple the
+  same translations now make one coupling even where the members couple different rotations
+  (solid nodes with `1, 3` lines beside shell nodes with `1, 6`, shells of both kinds, or a
+  legacy card beside a `*COUPLING`). They became two couplings, which ccx does not move as one
+  body: 22 to 30 % off.
 
 * **Review follow-ups.** Inputs on which ccx stopped now run: a dashpot card whose elements were
   all left out, a composite solid section on an untwisted cylindrical orientation or with layers
@@ -1262,6 +1267,18 @@ entries. The GitHub release notes use the same section.
     `TYPE=SOLUTION` card is the same for both targets, values 7+ not 0; 59 decks lose a 2.23-only flag (`TYPE=SOLUTION` 48, E3 7, E1
     2, E2 1, E4 1), none gains a 2.24-only one, 2 keep the hyperelastic D1 flag under 2.24's
     limit; no gated deck's flags change.
+* **Kinematic couplings grouped by translations** — handle_coupling groups a *KINEMATIC COUPLING
+  card's members by the translations they couple (a member of rotations only keeps a group of
+  them) and ties each member's rotations on its own (_rotation_ties, as before per group): solid
+  `1, 3` lines beside shell `1, 6` lines, in one card or two, and shells of `1, 6` and `1, 3`
+  lines are one coupling (they were two: 27 % / 30 % off). _plan_shared_ref_couplings merges
+  cards whose members couple the same translations and whose members with rotations the same
+  rotations (a solid member's DOFs 4-6 match anything), writing the merged *KINEMATIC lines of
+  those DOFs: a legacy card of solid and shell members beside a *COUPLING of the other shell node
+  is one coupling (was 22 % off). The split warning no longer quotes "probed: 1-2 %" (such
+  splits were 22-35 % off); the warning on a connector's fixed directions names the steps that
+  leave node a's rotations free. `validate_with_ccx.py kinematic_coupling_cards_merged`: three
+  more cases against the node-set card, 0 difference on 2.23 and 2.24.
 
 * **Report: one order, grouped texts, `--brief`, false flags** (task 192)
   - `Report.groups()`: the terminal (`console`), the `.log` (`text`) and the deck header
