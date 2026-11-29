@@ -122,7 +122,7 @@ the row or the [version notes](#version-notes) say otherwise.
 | ccx stops on a `*SURFACE` line without a face label; Abaqus takes the elements' faces on the model's exterior and trims an open such surface (`TRIM=YES`, the default but for the master of a finite-sliding contact pair) | writes those faces, trimmed by Abaqus' rule: a face at the perimeter goes where another of its nodes is an element corner of the surface or its normal turns over 30°, until none does | Abaqus 2017 "Element-based surface definition"; its verification decks `ele_trim2d`, `ele_trim3d`, `ele_trimdef` (which surfaces keep faces, which empty); `validate_with_ccx.py free_surface_trimmed` |
 | ccx 2.23 reports no reaction force at a `*RIGID BODY` `REF NODE` that is one of the body's own nodes; the physics is unaffected | gives the body a free reference node at the same place, which takes the BCs, loads, output, `*TRANSFORM` and initial velocity of the reference point; the original node stays a member (a node another constraint uses keeps its role, warned) | probed (a block pushed through contact: about 1e-15 at such a reference node, the full force at a free one); `validate_with_ccx.py rigid_ref_member_contact` |
 | ccx ignores BCs and moments on DOFs 4–6 of a `*RIGID BODY`'s `REF NODE`; the body's rotation lives on DOFs 1–3 of its `ROT NODE`, as a total rotation vector | adds an explicit `ROT NODE` and moves them there | probed; sources `nonlinmpc.f`, `gen3dmpc.f` |
-| ccx's `*MPC BEAM` keeps the distance between two nodes (Abaqus `LINK`, not Abaqus `BEAM`) and rejects nodes of 1-D and 2-D elements | `LINK` → ccx `*MPC BEAM` under NLGEOM, a linearised `*EQUATION` otherwise; Abaqus `BEAM` → `*RIGID BODY` | probed |
+| ccx's `*MPC BEAM` keeps the distance between two nodes (Abaqus `LINK`, not Abaqus `BEAM`); 2.23 rejects nodes of 1-D and 2-D elements; 2.24 accepts them with a warning ("It may work or not") but stops (exit 201) as soon as the link turns (beams, shells), and crashed on trusses | `LINK` → ccx `*MPC BEAM` under NLGEOM on solid nodes, a linearised `*EQUATION` without NLGEOM; under NLGEOM on beam, shell, truss, membrane or plane nodes commented out, reduced physics (both versions); Abaqus `BEAM` → `*RIGID BODY` | probed; PR 66's review (B31 out of plane, S4, a pair at 0.4 % of the load) |
 | ccx reads one MPC per `*MPC` card: its type from the first line, every later node as one more node of that MPC; and it reserves a `BEAM` MPC's extra node once per card | writes each `PLANE` and `STRAIGHT` line, and the `*MPC BEAM` of each `LINK` node pair, in a card of its own | sources `mpcs.f`, `allocation.f`; probed (2 to 9 `BEAM` lines in one card stop ccx: "increase nk_"; a second `PLANE` or `STRAIGHT` line's nodes silently end up on the first line's plane or line) |
 | A rotational DOF of a non-knot shell or beam node does nothing in an `*EQUATION` | ties `*MPC TIE` rotations through knots, and knots the shell/beam nodes of the deck's own `*EQUATION` terms on DOFs 4-6 (an explicit deck: warned, ccx's explicit solver stops on knots) | probed (a `TIE`d joint behaved as a hinge); 2.23 and 2.24: two `B31` beams joined by equations on DOFs 1-6 deflected -39.6 (hinge), -8.51 knotted as the `*MPC TIE` twin, two `S4` strips 1.8e10 → 0.6008; `validate_with_ccx.py equation_rotation_joint` |
 | ccx 2.23 mis-assembles an `*EQUATION` that holds a DOF twice — also once it has expanded local terms of a transformed node into the node's global DOFs, as two local translations of one node do whose axes share a global component — unless another MPC is first substituted into it (only then are repeated terms merged); the constraint holds, the answer is wrong | writes a node's local terms in an `*MPC` equation only where no two share a global DOF, else through a twin node (see `*TRANSFORM`); sums a deck's repeated `*EQUATION` terms and routes its local terms the same way; the settling pass writes no equation with several local translations of one node | sources `mafillsm.f` (cross terms of repeated DOFs counted once), `cascade.c`; probed (an untransformed equation with a term split into halves: 78-100 % of max \|u\| off); `validate_with_ccx.py equation_tie` |
@@ -272,7 +272,8 @@ the row or the [version notes](#version-notes) say otherwise.
   on both versions): implicit dynamics from a stressed state on `C3D8R`, `C3D20R`, `S4R`,
   `CPS4R`, `CPE4R`, `CAX4R`, `M3D4R`, `B31R` (a preloaded cantilever swings to 3-4 times its
   static tip); explicit mass of `C3D8I`, `S4`, `B31`, `B21` (5/32 of it); heat conduction in
-  `C3D8R` (no hourglass control); face-to-face contact on faces with midside nodes (no
+  `C3D8R`, `CPS4R`, `CPE4R`, `CAX4R`, `S4R` (no hourglass control: a point flux gives twice the
+  temperature on 2-D meshes); face-to-face contact on faces with midside nodes (no
   equilibrium); in modal steps a `*CLOAD` on an `*EQUATION`'s dependent DOF and base motion that
   starts with a velocity jump (half the response); an ABAQUSNL user material under an
   `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier
@@ -280,6 +281,13 @@ the row or the [version notes](#version-notes) say otherwise.
   for 2.23 only too: conda-forge's 2.24 build reads it, upstream's 2.24 does not (warned).
   The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
   INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
+* For a 2.24 target (the default): acceleration output `A` in a `*DYNAMIC` step of a deck with a contact pair
+  (2.24 writes it only there); the cards that rely on 2.24 carry "** abq2ccx: needs ccx 2.24". Warned and flagged: implicit dynamics
+  on `S4R`, `CPS4R`, `CPE4R`, `CAX4R`, `M3D4R`, `B31R` only, whose integration points 2.24 sizes for
+  one while it integrates their mass at eight (results depend on unrelated memory: an S4R
+  cantilever's tip 0.25 alone, 0.51 with an unconnected held `C3D8` in the deck, which sizes them
+  right; upstream's 2.24 and conda-forge's alike). Warned for 2.23 (`--ccx-version 2.23`), where ccx stops: Johnson-Cook under shell, beam and membrane sections;
+  `*NORMAL` on beam nodes.
 * Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, `C3D8R` hourglass control from
   2.3.
 

@@ -63,11 +63,18 @@ entries. The GitHub release notes use the same section.
 * **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
   and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
   that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
-  and C3D8I elements, heat conduction in C3D8R elements, surface-to-surface contact on
+  and C3D8I elements, heat conduction in reduced-integration elements, surface-to-surface contact on
   quadratic faces, two modal-step cases, user materials under a local orientation at large
   strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
   ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
   so the choice of ccx version is visible per deck.
+* **What ccx 2.24 can do is used, and its own defect is warned.** Writing for ccx 2.24, now the
+  default, accelerations are written in dynamic steps of models with penalty contact (ccx 2.23
+  wrote none). Warned:
+  dynamics on models made only of reduced-integration shells, plane elements or B31R beams,
+  whose results ccx 2.24 makes depend on unrelated memory (upstream's build and conda-forge's
+  alike). Writing for 2.23 (`--ccx-version 2.23`), Johnson-Cook plasticity on shells and beam
+  normals are warned: 2.23 stops on them.
 * **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
   where Windows Terminal lost the line break after them, so the next line ran on from them; the
   report is wrapped to the width of the terminal it is shown in.
@@ -1160,13 +1167,15 @@ entries. The GitHub release notes use the same section.
   of the November review; nothing for 2.24), each with its rule in the docstring and probed on
   both versions:
   - E1 `_warn_223_dynamic_start`: a step ccx runs as implicit dynamics (`*DYNAMIC`, transient
-    coupled) after another general step or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
+    coupled) after a step that can leave stress (a load, a temperature, a heat load, a nonzero
+    or moving BC; not a heat transfer step) or with initial stresses, on C3D8R, C3D20R, S4R, CPS4R,
     CPE4R, CAX4R, M3D4R or B31R (`E1_TYPES`; C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R,
     CPE8R, CAX8R, M3D4 right on both);
   - E2 `_warn_223_explicit_mass`: an explicit step with C3D8I, S4, B31 or B21 (SC8R written as
     C3D8I);
-  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R elements and a step that solves for
-    temperatures (one element is exact; C3D8 is no exact cure, so nothing is rewritten);
+  - E3 `_warn_223_c3d8r_conduction`: two or more C3D8R, CPS4R, CPE4R, CAX4R or S4R elements and a
+    step that solves for temperatures (one C3D8R is exact; C3D8 is no exact cure, so nothing is
+    rewritten; a CPE4R square under a point flux converges to twice the temperature on 2.23);
   - E4 `_warn_223_f2f_quadratic`: a pair ccx gets as face-to-face whose surface has midside
     nodes;
   - E5 `_warn_223_modal_steps`: a modal step's `*CLOAD` on an `*EQUATION`'s dependent DOF with
@@ -1262,6 +1271,42 @@ entries. The GitHub release notes use the same section.
   leave node a's rotations free. `validate_with_ccx.py kinematic_coupling_cards_merged`: three
   more cases against the node-set card, 0 difference on 2.23 and 2.24.
 
+* **ccx 2.24's own defects and what it reads that 2.23 did not** (task 189, items 4 and 5):
+  - `_warn_224_dynamic_sizing` (A9 b): a 2.24 target (the default), an implicit dynamic step
+    and only elements whose 2.24 `ipdyn` is below 8 with one of S4R, CPS4R, CPE4R, CAX4R, M3D4R,
+    B31R (`IPDYN_224`, from allocation.f): warned, reduced physics; no cure is written (an
+    unconnected held C3D8 makes 2.24 repeatable, but no reference tells 2.23's from 2.24's
+    answer). The tag build and conda-forge's 2.24 give the same numbers to every digit (an S4R
+    cantilever's tip 0.25028 alone, 0.50761 with the unconnected element; CPS4R 4.418e-3 /
+    5.295e-3). Issue draft in the task notes. A9 (c): unit test of the split DOF ranges; A9 (d): the converter
+    writes no `*COMPLEX FREQUENCY`.
+  - A10 for 2.24 (the default): `A` kept in `*NODE FILE` / `*NODE PRINT` of a `*DYNAMIC` step in a deck with a
+    penalty contact pair, the last pair card being ccx's type for the run (`_penalty_contact`).
+    `*MPC LINK` under NLGEOM on rotating (beam or shell) nodes stays commented out and flagged
+    for 2.24 too (`_link_mode`): 2.24 accepts the distance MPC there but stops (exit 201) as
+    soon as the link turns (PR 66's review: B31 out of plane, S4, a pair at 0.4 % of the
+    load). For 2.23: `_warn_223_jc_sections` where a shell, beam or membrane section is
+    written (not a continuum shell's solid section), the `*NORMAL` beam warning in
+    `handle_normal`. `CF` on a node-to-surface pair stays dropped (2.24 writes nothing there
+    either, with a warning).
+  - From PR 56's review: E1 and E7 as above (E7 compares the nodes the sets hold); E3 covers
+    the reduced 2-D and shell elements; E4 counts C3D10T (the `TYPE=SOLUTION` mark and the single
+    `--run` warning went into task 194).
+  - From PR 63's review: an interaction whose material-1 constant is between 1 % and 3 % of the
+    softest contacting body's (`STICK_SLOPE_WARN`, set by PR 66's review; not repaired: 2.23's
+    value stays) is warned and flagged where it uses ccx's defaults (probed: a steel block
+    pressed and slid, at 2 % the friction force at Abaqus' elastic slip 2.48 of mu N 3 and the
+    block sinking 3.7 times as far as with the steel first, at 5 % mu N and 2.0 times); in the
+    corpus the two louisepb dry-fibre decks (1.5 %). A HARD or LINEAR card
+    with data whose K or tension is not positive takes them from the repaired body too; the
+    `ELASTIC SLIP` / `SLIP TOLERANCE` note says what replaces them; a first constant that is no
+    number is named so; a user material first is named as such; a multi-point `TYPE=SOLUTION`
+    card whose state variables after the 6th are lost on 2.23 in any form says so.
+  - From PR 66's review: E1 counts every load card the converter handles that can leave stress
+    (`*SFILM`, `*SRADIATE`, `*DSFLUX` and the connector cards were missing) and any
+    temperature-displacement step of a deck with `*HEAT GENERATION` (alexasafonov_pultrusion
+    regains its flag); wording: `*NORMAL` at one node "varies by deck", the A9 (b) numbers "for example",
+    the warning for a first constant that is no number no longer says "frictionless".
 * **Report: one order, grouped texts, `--brief`, false flags** (task 192)
   - `Report.groups()`: the terminal (`console`), the `.log` (`text`) and the deck header
     (`header_comment_lines`) give the reduced-physics summary, then the warnings, then the
