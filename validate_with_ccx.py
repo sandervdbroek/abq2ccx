@@ -19627,7 +19627,8 @@ def check_t116(ccx, env, tmp, shared):
     # a collapsed S4R / S4 (ccx stopped in gen3dnor): as S3R, exactly; S4 under --approximate
     # (which writes the triangle and its twin as S6, their neighbour as S8R, a strip one element
     # wide and so S8: _plan_s8r_strips, task 173)
-    S4R_REDUCED = "element S4R (ccx 2.23 bends it only through its C3D8R's hourglass stiffness)"
+    S4R_REDUCED = (f"element S4R (ccx {TARGET or A.CCX_TARGET_DEFAULT} bends it only through its C3D8R's "
+                   f"hourglass stiffness)")      # (the flag names the version converted for)
     S6_APPROX = "--approximate: Element S3 (1 elements) written as S6"
     S8_APPROX = "--approximate: S8R strips one element wide written as S8"
     for kind, reduced, approx in (("coll_s4r", [S4R_REDUCED], False),
