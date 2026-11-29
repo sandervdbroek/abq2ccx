@@ -6,20 +6,67 @@ physics.
 
 From 1.6.0 on, each version opens with an overview in plain language (what now converts, what
 gives more correct answers, what changed in using the converter), followed by the detailed
-entries. The GitHub release notes use the same section.
+entries. The GitHub release notes use the same section. A version with many changes has a
+"Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
-## Unreleased
+## 1.8.0 (November 2026)
 
 ### Overview
 
-* **Deck reading.** Several decks were read other than Abaqus reads them, some without a word:
-  a comment after a blank data line lost the blank (a beam then took its section points as its n1
-  direction, so deflections came out wrong), a UTF-8 byte-order mark or UTF-16 text destroyed the first
-  card or the whole deck, non-ASCII names merged, an element whose line goes on lost nodes, a
-  `*PARAMETER` division of integers kept the fraction, and a part's `GENERATE` set reaching past
-  its labels took the next instance's nodes, so loads and BCs acted there. These now read as in
-  Abaqus; a few other slips are warned (a parameter given twice, an `*NGEN` increment that misses
-  the end node, a zero-length `*INSTANCE` rotation axis, a model with no free DOF).
+This release follows a review of the whole converter against CalculiX 2.24, which came out in
+November 2026.
+
+* **CalculiX 2.24 is supported and is the default.** A deck is now written for ccx 2.24 (what
+  `conda install calculix` gives since November 2026). **For ccx 2.23, convert with
+  `--ccx-version 2.23`**; with `--run` the converter asks the ccx it runs for its version.
+  Decks from earlier abq2ccx versions went wrong on ccx 2.24 without a message in two common
+  cases, both repaired: contact with friction ran frictionless, and rubber materials with a
+  zero D2 or D3 (the usual Abaqus Yeoh card) stopped ccx. A deck written for 2.23 is warned
+  where 2.23 computes something wrongly that 2.24 computes right, and the report says how many
+  such items ccx 2.24 would not have.
+* **More correct answers.** Many conversions ran in ccx but gave another answer than Abaqus,
+  most of them without a message; they now give Abaqus' answer, or the report says what
+  differs. Among them: decks read other than Abaqus reads them (a comment after a blank data
+  line, non-ASCII names, a part's generated set reaching into the next instance); rotational
+  springs, and equations on the rotations of shell and beam nodes, which ccx ignored;
+  kinematic couplings that share a reference node; shells with an offset on solid faces; ties
+  on plane and axisymmetric elements; ties without a tolerance, as Abaqus/CAE writes them;
+  Abaqus/Explicit contact pairs, whose surfaces ccx took the other way round; contact that sank
+  in because ccx takes its stiffness from the deck's first material; material data that ccx
+  reads in another order; `Z RECTANGULAR` orientations; and eigenfrequency cards written for
+  another eigensolver.
+* **Fewer ccx failures.** Many kinds of input on which ccx stopped, crashed or ran without end
+  now convert to a deck that runs, or are left out with the reason: point masses held only by
+  constraints, heat transfer steps beside frequency or buckling steps, contact enforcement
+  options, tied pairs that share nodes, spherical orientations and more. Faulty input that
+  ended the converter itself in an internal error now gives a deck or a message.
+* **Honest labels.** More cases in which ccx solves a weaker model than the deck describes are
+  marked as reduced physics, and several marks that were wrong on exact conversions are gone.
+  `--strict` therefore fails on some decks it passed before, and passes others it failed.
+* **Reaction forces.** Where the converter ties extra nodes to a support (layered solids,
+  incompatible-mode plane elements and others), the printed reaction total is now the full
+  reaction. Where ccx itself leaves part of a reaction out, the deck is warned.
+* **Easier to use.** The report gives its messages in one order on the terminal, in the `.log`
+  and in the deck's header, gives a repeated message once, and `--brief` shortens it. The
+  converter no longer overwrites a file it did not write, and reports a misspelled keyword with
+  a suggestion. Some exit codes changed, which matters for scripts: see "Safer command line"
+  below.
+* **Faster on large models.** Wide set ranges, thousands of springs or connectors, many load
+  lines and many materials convert in about a second where they took up to half a minute.
+* **Tested on both ccx versions.** The validation suite (157 checks) and the continuous tests
+  run on ccx 2.23 and on ccx 2.24.
+* **Upgrading from 1.7.0.** Results change for some decks, on purpose: the deck is written for
+  ccx 2.24 unless `--ccx-version 2.23` is given; contact whose stiffness ccx took from a soft
+  or converter-made first material is stiffer; a tie may now carry Abaqus' default tolerance;
+  the two surfaces of an Abaqus/Explicit contact pair may be written the other way round; and
+  constraints on shell and beam rotations that ccx ignored now act.
+
+### Changes by area
+
+The same changes in more words, grouped; each bullet is one change as it was made.
+
+#### Using the converter
+
 * **CalculiX 2.24 is the default.** ccx 2.24 (what `conda install calculix` gives since November
   2026) is now supported, and the converter writes for it unless told otherwise. **On ccx 2.23,
   convert with `--ccx-version 2.23`.** A deck written for 2.24 marks the few cards that 2.23
@@ -29,18 +76,51 @@ entries. The GitHub release notes use the same section.
   that one; it also finds upstream's `ccx_2.24` / `ccx_2.23` on `PATH`, says which ccx it runs,
   and warns, naming those cards, when the ccx is older than the version the deck was written
   for. The deck's header, the report's first line and `--json` say which version that is.
+* **Safer command line.** The converter no longer overwrites a file it did not write (with
+  `-o`, or two inputs writing one output name), no longer converts its own output again, and
+  reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
+  program's `<output>.log` and `<output>.ccx.log` are kept too, `-o -` is refused, and a
+  Fortran comment such as `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source (a line
+  read so that names a card is warned). Scripts:
+  a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
+  with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
+  full list is below.
+* **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
+  gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
+* **A report that is easier to read.** The terminal, the `.log` and the converted deck's header
+  now give the messages in the same order: what ccx solves differently first, then the
+  warnings, then the notes. A message that applies at several places is given once, with the
+  places listed. `--brief` shows each message's first sentence only. The ten long messages that
+  converted decks print most are short now, with a link to the evidence in the documentation.
+  Some exact conversions are no longer marked as reduced physics or warned, so `--strict` no
+  longer fails on them: a velocity boundary condition on a node with local axes, a `C3D8T`
+  element, a spring between two corners of a shell edge, and connector behaviours the
+  connectors carry.
+* **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
+  where Windows Terminal lost the line break after them, so the next line ran on from them; the
+  report is wrapped to the width of the terminal it is shown in.
+* **Clearer reports.** Rotation lines of a kinematic coupling on solid nodes (what Abaqus/CAE
+  writes for a partial DOF selection) no longer raise a false "rotations are NOT coupled"
+  warning. Connectors without a section, sections without connectors, an undefined connector
+  behaviour and a behaviour on a `LINK` connector's rotations are now warned instead of
+  dropped silently. A spring connector between nodes without rotations under NLGEOM is now
+  written instead of commented out.
+* **Faster on large models.** Very wide set ranges (`1, 9999999` for "all nodes"), thousands of
+  springs, dashpots or connectors, many distributed load lines, large coupling constraints and
+  many materials now convert in about a second or less where they took up to half a minute, and
+  wide ranges no longer need gigabytes of memory. A Python program that converts many decks no
+  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning, and
+  labels in a range that name nothing no longer reach the conversion: a `*TIE`, `*NFILL`,
+  `*EQUATION` or initial condition on such a set acts on, and warns of, the existing ones only.
+  `*ELCOPY` now copies its set once, as Abaqus: a copy whose number the set also named was
+  copied again. Copies that replace existing elements are warned.
+
+#### CalculiX 2.24 and 2.23
+
 * **Friction was lost on ccx 2.24.** With earlier versions of abq2ccx, every contact with
   `*FRICTION` ran frictionless on ccx 2.24, without a message: the converter left the stick
   slope to ccx, and 2.24 no longer fills one in. The slope is now written, the value ccx 2.23
   used, so results on 2.23 do not change and 2.24 gives the same.
-* **Contact that was soft and barely held on ccx 2.23 either.** ccx takes a contact's default
-  stiffness (Abaqus' "hard" contact) and its friction stick slope from the first constant of
-  the deck's first material, whichever that is. Where that is a material the converter adds
-  (the soft one of the knot beams for rigid couplings), has no stiffness, or is below 1 % of the
-  bodies in contact, the surfaces sank into each other and slid far before friction held.
-  Both are now taken from the softest body in contact there, giving what ccx gives with that
-  material first, with a note giving the old values; results on ccx 2.23 change for such decks
-  (3 of the corpus decks).
 * **Hyperelastic materials with a zero D2 or D3** (the usual Abaqus Yeoh card, and Ogden or
   polynomial forms of order 2 or 3) stopped ccx 2.24. Such a D is now written as 1e30, so its
   term vanishes as in Abaqus. On ccx 2.23 this changes results: 2.23 put a stiffer default in
@@ -52,6 +132,14 @@ entries. The GitHub release notes use the same section.
   variables is written in the layout ccx reads (no ccx read the old one; ccx 2.23 still reads
   only 6 per point, warned); explicit output intervals use 2.24's stable increments when
   writing for 2.24; `--run` names a diverged step that ccx 2.24 ends without an error line.
+* **Contact that was soft and barely held on ccx 2.23 either.** ccx takes a contact's default
+  stiffness (Abaqus' "hard" contact) and its friction stick slope from the first constant of
+  the deck's first material, whichever that is. Where that is a material the converter adds
+  (the soft one of the knot beams for rigid couplings), has no stiffness, or is below 1 % of the
+  bodies in contact, the surfaces sank into each other and slid far before friction held.
+  Both are now taken from the softest body in contact there, giving what ccx gives with that
+  material first, with a note giving the old values; results on ccx 2.23 change for such decks
+  (3 of the corpus decks).
 * **Messages true for ccx 2.24.** Writing for ccx 2.24 (now the default), the converter no
   longer warns about ccx 2.23 bugs that 2.24 fixed, and no longer marks such decks as reduced
   physics: thermal expansion in turned material axes under NLGEOM, `*BOUNDARY, FIXED` on nodes
@@ -60,6 +148,19 @@ entries. The GitHub release notes use the same section.
   which reads it there (2.23 gave every card to the last material). One case is newly flagged
   for 2.24: a rigid coupling of some translations on a shell or beam reference node, which 2.23
   refused and 2.24 runs without coupling it reliably. Results for 2.23 do not change.
+* **What ccx 2.24 can do is used, and its own defect is warned.** Writing for ccx 2.24, now the
+  default, accelerations are written in dynamic steps of models with penalty contact (ccx 2.23
+  wrote none). Warned:
+  dynamics on models made only of reduced-integration shells, plane elements or B31R beams,
+  whose results ccx 2.24 makes depend on unrelated memory (upstream's build and conda-forge's
+  alike). Writing for 2.23 (`--ccx-version 2.23`), Johnson-Cook plasticity on shells and beam
+  normals are warned: 2.23 stops on them.
+* **Clearer warnings for ccx 2.24 as conda-forge builds it.** A model whose dynamic step follows
+  another step and moves a beam node or a knot is warned that ccx may crash at that step's start
+  (a ccx defect: at random, in one to two of five probed runs on macOS and in every probed run
+  of conda-forge's 2.24 on Linux and Windows). A
+  face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
+  2.24, which conda-forge's build reads correctly.
 * **ccx 2.23 defects that 2.24 fixes are now flagged.** Written for ccx 2.23, a deck is warned
   and marked as reduced physics where 2.23 computes it wrongly and 2.24 right: implicit dynamics
   that starts from a loaded state on reduced-integration elements, explicit dynamics on S4, B31
@@ -68,25 +169,33 @@ entries. The GitHub release notes use the same section.
   strain, temperature-dependent foams and `*TEMPERATURE, OP=NEW` after an amplitude. The report
   ends with how many of its reduced-physics items ccx 2.24 would not have (`--json` lists them),
   so the choice of ccx version is visible per deck.
-* **What ccx 2.24 can do is used, and its own defect is warned.** Writing for ccx 2.24, now the
-  default, accelerations are written in dynamic steps of models with penalty contact (ccx 2.23
-  wrote none). Warned:
-  dynamics on models made only of reduced-integration shells, plane elements or B31R beams,
-  whose results ccx 2.24 makes depend on unrelated memory (upstream's build and conda-forge's
-  alike). Writing for 2.23 (`--ccx-version 2.23`), Johnson-Cook plasticity on shells and beam
-  normals are warned: 2.23 stops on them.
-* **Terminal report on Windows.** The report's lines no longer reach the terminal's last column,
-  where Windows Terminal lost the line break after them, so the next line ran on from them; the
-  report is wrapped to the width of the terminal it is shown in.
+
+#### More correct answers: reading the deck
+
+* **Deck reading.** Several decks were read other than Abaqus reads them, some without a word:
+  a comment after a blank data line lost the blank (a beam then took its section points as its n1
+  direction, so deflections came out wrong), a UTF-8 byte-order mark or UTF-16 text destroyed the first
+  card or the whole deck, non-ASCII names merged, an element whose line goes on lost nodes, a
+  `*PARAMETER` division of integers kept the fraction, and a part's `GENERATE` set reaching past
+  its labels took the next instance's nodes, so loads and BCs acted there. These now read as in
+  Abaqus; a few other slips are warned (a parameter given twice, an `*NGEN` increment that misses
+  the end node, a zero-length `*INSTANCE` rotation axis, a model with no free DOF).
+
+#### More correct answers: constraints, couplings and ties
+
 * **More correct answers.** A kinematic coupling of rotations only (`*KINEMATIC` lines such as
   `4, 6`) on shell or beam nodes now couples them. The line was dropped, so those rotations
   stayed free and a moment or rotation on the reference node reached nothing.
-* **More correct answers.** Rotational springs (`SPRING1` / `SPRING2` on DOFs 4-6), which ccx
-  ignored without a message, now act. A spring on a constrained node (an `*EQUATION`, rigid body
-  or coupling) now feels a prescribed displacement on the constraint's other nodes, which ccx's
-  linear solve dropped.
-* **Fewer ccx failures.** A point mass on a node that only `*EQUATION`s or a `*KINEMATIC
-  COUPLING` tie no longer stops ccx.
+* **More correct answers.** Kinematic couplings on one reference node whose members couple the
+  same translations now make one coupling even where the members couple different rotations
+  (solid nodes with `1, 3` lines beside shell nodes with `1, 6`, shells of both kinds, or a
+  legacy card beside a `*COUPLING`). They became two couplings, which ccx does not move as one
+  body: 22 to 30 % off.
+* **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
+  ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
+  if hinged (deflection 40 instead of 8.75), two shell strips as a mechanism. Two legacy
+  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) that couple the
+  same DOFs now move their nodes as one rigid body, as in Abaqus; they were 35 % off.
 * **More correct answers.** A shell with a section offset whose nodes are also nodes of a solid
   (a skin merged with a block's face) is now joined to the solid at its reference surface, as in
   Abaqus: ccx joined the shell's midsurface, 11 % off in bending for a skin of a fifth of the
@@ -102,119 +211,6 @@ entries. The GitHub release notes use the same section.
   plane or axisymmetric elements now ties them. ccx tied none of those faces' nodes, so the model
   was singular (answers some 1e14 times too large). Such a tie that should carry temperatures, or
   move slave nodes onto the master, is warned and flagged: ccx does neither for these elements.
-* **Fewer ccx failures.** A tied contact pair whose slave surface shares nodes with its master
-  no longer makes ccx loop without end; the shared nodes stay out of the tie, as Abaqus leaves
-  them, as for a `*TIE`.
-* **Leaner tie output.** Tied contact pairs get the slave-surface trimming that `*TIE` got in
-  1.7.0: the same answers without a ccx warning for every slave node away from the master.
-* **More correct answers.** Shells joined at a knot (where the converter attaches a small helper
-  beam, for example to carry a load in a modal step) are now held against their free twisting
-  about the shell's normal in more cases: off the global axes in models with a modal transient
-  step, on nodes with a local coordinate system, and where a boundary condition holds them in
-  some steps only. Without that hold ccx found spurious buckling factors (0.93 for 3.18), gave
-  a plate 0.36 of its deflection, or stopped. Models with a modal transient step whose
-  constraints act on such knots are now warned that ccx may crash at random there.
-* **Honest flags for weaker physics.** The converter now says so where ccx runs a model with
-  weaker physics than the deck's: creeping shells, plastic or creeping continuum shells (ccx
-  bends them at 2 points through the thickness), stabilized `*VISCO` and coupled
-  temperature-displacement steps (ccx has no stabilization), a strain-free `*MODEL CHANGE, ADD`
-  in a step ccx reads as linear (where ccx stops), and `--approximate`'s general contact where
-  bodies' faces end flush.
-* **Shell strips under `--approximate`.** An `S8R` strip one element wide drifts in ccx's
-  nonlinear solver (up to many times its deflection); `--approximate` now writes it as `S8`,
-  which keeps the right answer.
-* **Continuum-shell stacks judged by their middle.** A plastic or creeping continuum shell is
-  now flagged where the middle of its stack's thickness crosses it: alone through the thickness
-  (1.155 times the fully plastic moment) or the middle one of an odd stack (1.017 for 3), not in
-  an even stack, nor in two shells bonded by a cohesive layer.
-* **Shell strips flagged in linear models too.** An `S8R` strip one element wide is now
-  flagged in every model, not only where ccx iterates: its displacements carry a spurious pinch
-  through the thickness (up to twice the true largest displacement), and `*BUCKLE` can find
-  spurious modes at buckling factors 4-5 times too low; its stresses, reactions and frequencies
-  are right. `--approximate` writes such strips as `S8` in every model.
-* **More correct answers.** `*BOUNDARY, FIXED` on a translation of a node with a `*TRANSFORM`,
-  where earlier loads moved it, now holds the node where the step finds it. ccx held it at the
-  wrong value (the global component read as the local one), with a warning.
-* **More correct answers.** An `*EQUATION` or a `*TIE` on a node with a `*TRANSFORM` and a
-  boundary condition of its own now holds after a later `*BOUNDARY, OP=NEW`. ccx let go of it
-  there without a message (a gap of a third of the motion in a test cube).
-* **More correct answers.** A connector spring or dashpot (`*CONNECTOR ELASTICITY` / `DAMPING`)
-  turned or moved further than the model's size, in a nonlinear or dynamic step, no longer flips
-  its force: a 0.11 rad turn on a 5 cm model came out 1.8 times too large in one direction.
-* **Honest flag for nonlinear springs.** A nonlinear spring (`*SPRING, NONLINEAR`) in a static
-  step without NLGEOM is now warned: ccx solves such a step linearly and takes the spring's
-  initial stiffness (0.6 where 0.7 is right).
-
-* **More correct answers.** In a static perturbation step with `*LOAD CASE`s after a loaded
-  base state, a later load case that holds a node at zero (its base-state position, in Abaqus)
-  now holds it there: ccx held it where the previous load case left it (in a test cube, off by
-  nearly the load case's whole response). A load case's own output requests no longer carry
-  into the later load cases, and a card Abaqus does not allow inside a load case is warned.
-* **Fewer ccx failures.** A `*GAP CONDUCTANCE` written before its interaction's `*SURFACE
-  BEHAVIOR` no longer stops ccx: it is written after it.
-* **New `--approximate` form.** Surface-to-surface contact pairs with a `TABULAR` or
-  `EXPONENTIAL` pressure-overclosure law are written node-to-surface. ccx's face-to-face contact
-  carried no force with a `TABULAR` law and did not converge with `EXPONENTIAL`; node-to-surface
-  contact gives Abaqus' force.
-* **New warnings.** Two ccx traps around nodes with a `*TRANSFORM` are now reported: in a
-  dynamic step, holding such a node along one of its turned axes after it has started moving
-  gives a different motion than in Abaqus (flagged as reduced physics); and in a model with a
-  kinematic coupling, ccx stops at a `*BOUNDARY, OP=NEW`.
-* **New warning.** In a dynamic step, moving such a node along one of its turned axes by a
-  prescribed displacement gives a slightly different motion than in Abaqus (under 1 % in a test
-  cube); flagged as reduced physics.
-
-* **Fewer ccx failures.** A model with a heat transfer step whose other steps are only
-  frequency, buckling or modal steps no longer stops ccx where shells or beams carry a moment
-  or a rotation constraint, and plane, membrane and truss models no longer get frequencies
-  near zero without a message: ccx set such a run up as heat transfer alone, with no rotations
-  at the shell and beam joints and without the ties it builds those elements with. A heat
-  transfer step is no longer taken for one that turns those joints, so such models are no
-  longer flagged for it.
-* **More correct answers.** A nonlinear dashpot (`*DASHPOT, NONLINEAR`), which ccx does not
-  have, damped with the table's last force as its coefficient (twice too much for a table of
-  slope 2 ending at a velocity of 2). It is now a linear dashpot of the table's slope at zero
-  velocity: right for a straight table through zero on both sides of it while the velocity
-  stays within the table, warned for any other.
-* **More correct answers.** A rotational spring (`SPRING1` / `SPRING2` on DOFs 4-6) in a part
-  whose instance is rotated now acts about the part's turned axes. It acted about the global axes
-  and was flagged (a beam tip 1.7 times too far); on solid nodes it is left out without the flag.
-
-* **More correct answers.** A rotation prescribed on a shell node about two axes at once in a
-  geometrically nonlinear step now turns the shell as the rotation vector Abaqus reads it.
-  ccx read the same values as other angles: a test strip's turned edge came out 3-7 % off.
-
-* **Fewer ccx failures.** A model with a static step and then a heat transfer step, and no
-  initial temperatures, no longer crashes ccx in the heat step. Shell or beam models with
-  rotation constraints or moments, where ccx still stops in such a heat step after a linear
-  step, are now warned.
-
-* **Honest flags for weaker physics.** A model with truss elements and a heat transfer step is
-  now warned where a step depends on the mass (frequency, modal and dynamic steps): ccx runs
-  trusses with another mass there (a truss grid's first eigenvalue 2.4 times too high), while
-  static results stay exact.
-
-* **More correct answers.** A model whose elastic, density or expansion data depend on
-  temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
-  took the data's first row (a test cube came out twice as soft), without a message.
-* **More correct answers.** A `*FREQUENCY` data line written for the subspace eigensolver
-  (number of vectors, iterations) gave wrong frequencies (0.01 Hz for 62,776 Hz), and a Lanczos
-  shift point stopped ccx: ccx reads other fields there. Only the fields ccx reads are written
-  now. A lower frequency bound, which makes ccx list fewer modes than Abaqus, is warned.
-* **More correct answers.** In a coupled temperature-displacement analysis, changing a
-  concentrated load with `*CLOAD, OP=NEW` (what Abaqus/CAE writes) also removed the
-  concentrated heat fluxes in ccx, and a step after a frequency or buckling step lost the heat
-  loads: the temperatures fell to their boundary values without a message. They are now given
-  again.
-* **New warnings.** Initial velocities with a modal dynamic step (ccx starts it at rest when the
-  frequency step is in the same deck); `*STATIC, LONG TERM` with viscoelasticity (and ADIABATIC,
-  FULLY PLASTIC where they act); `*CONTACT DAMPING` given as a fraction of critical damping
-  (commented out: ccx would read it as a coefficient); a BC released in a step whose amplitude
-  Abaqus ramps, in a model whose answer depends on the path (plasticity, creep, a user material
-  with state variables, contact, inertia; Abaqus ramps its reaction off, ccx frees it at once); a
-  base state solved again in one static step after a base step that is not static, or with such a
-  material.
-
 * **More correct answers.** A `*TIE` without a position tolerance, as Abaqus/CAE writes it, now
   gets Abaqus' default (10 % of the typical master facet size, 5 % node-to-surface). ccx's own is
   10 to 20 times smaller: two blocks 0.01 apart were not tied at all, and the answers were some
@@ -224,82 +220,79 @@ entries. The GitHub release notes use the same section.
   without it, and the report says so (reduced physics). In a deck of more than one tie, whose
   master faces ccx searches together, the tolerance is not written; a tie with slave nodes that
   ccx's own default does not reach is reported the same way.
+* **Leaner tie output.** Tied contact pairs get the slave-surface trimming that `*TIE` got in
+  1.7.0: the same answers without a ccx warning for every slave node away from the master.
+* **More correct answers.** Shells joined at a knot (where the converter attaches a small helper
+  beam, for example to carry a load in a modal step) are now held against their free twisting
+  about the shell's normal in more cases: off the global axes in models with a modal transient
+  step, on nodes with a local coordinate system, and where a boundary condition holds them in
+  some steps only. Without that hold ccx found spurious buckling factors (0.93 for 3.18), gave
+  a plate 0.36 of its deflection, or stopped. Models with a modal transient step whose
+  constraints act on such knots are now warned that ccx may crash at random there.
+* **More correct answers.** `*BOUNDARY, FIXED` on a translation of a node with a `*TRANSFORM`,
+  where earlier loads moved it, now holds the node where the step finds it. ccx held it at the
+  wrong value (the global component read as the local one), with a warning.
+* **More correct answers.** An `*EQUATION` or a `*TIE` on a node with a `*TRANSFORM` and a
+  boundary condition of its own now holds after a later `*BOUNDARY, OP=NEW`. ccx let go of it
+  there without a message (a gap of a third of the motion in a test cube).
+
+#### More correct answers: contact
+
 * **More correct answers.** Abaqus/Explicit contact pairs now get the roles Abaqus gives them: a
   rigid or analytical surface the master, a node-based surface the slave, `WEIGHT` as given. The
   line was written as it stood, which ccx reads as slave, master, so a rigid plate named first
   (as Abaqus/CAE writes it) passed through the block it was pushed onto. Pairs Abaqus weights
   both ways are one-way in ccx (warned). `*CONTACT PAIR, OP=DELETE` now removes the pair; it
   added it a second time.
-* **Fewer ccx failures.** `*SURFACE BEHAVIOR` with `PENALTY`, `AUGMENTED LAGRANGE`, `DIRECT`, `NO
-  SEPARATION` or `PRESSURE-OVERCLOSURE=SCALE FACTOR` (hard contact in Abaqus), and a
-  surface-to-surface contact pair with a node-based slave, no longer stop ccx. A deck whose
-  contact pairs are of two types is warned: ccx uses the last card's type for all of them.
-* **More correct answers.** `*EQUATION` terms on the rotations of shell and beam nodes now act.
-  ccx ignored them without a message: two beams joined by equations on all six DOFs behaved as
-  if hinged (deflection 40 instead of 8.75), two shell strips as a mechanism. Two legacy
-  `*KINEMATIC COUPLING` cards on one reference node (or one and a `*COUPLING`) that couple the
-  same DOFs now move their nodes as one rigid body, as in Abaqus; they were 35 % off.
-* **Clearer reports.** Rotation lines of a kinematic coupling on solid nodes (what Abaqus/CAE
-  writes for a partial DOF selection) no longer raise a false "rotations are NOT coupled"
-  warning. Connectors without a section, sections without connectors, an undefined connector
-  behaviour and a behaviour on a `LINK` connector's rotations are now warned instead of
-  dropped silently. A spring connector between nodes without rotations under NLGEOM is now
-  written instead of commented out.
-* **Output that matches Abaqus'.** History node output at nodes with a local coordinate system is
-  printed in global axes, as Abaqus prints it. Beam section forces (`SF`, `SM`), the reaction flux
-  `RFL`, `COORD` and an Abaqus `*SECTION PRINT` now reach ccx; rotations and moments at a rigid
-  body's reference point are printed from the node that carries them. Abaqus variables that only
-  share their first four letters with a ccx label (`PEEQT`, `MAXECRT`) are no longer printed as
-  that other quantity, and `*RESTART, READ` says what it needs.
-* **Testing on ccx 2.23 and 2.24.** The validation suite now also runs on ccx 2.24 and says
-  which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
-  which test decks change their outcome or results between two ccx binaries.
 
-* **Test and release tooling.** The tests now run from the source release, and a release is
-  installed and tested before it is uploaded. The validation suite goes on after a check that
-  crashes, can run checks in parallel, and can say which of the ccx defects it measures a ccx
-  still has.
+#### More correct answers: springs, dashpots and connectors
 
-* **Fewer ccx failures.** Fourteen kinds of Abaqus input on which ccx stopped or crashed, with
-  no word from the converter, now convert or are commented out with the reason: rate-dependent
-  yield other than Johnson-Cook, trusses without an area, `*NORMAL` lines naming sets, combined
-  and cutting-plane surfaces and beam-end surface labels, `*STEP, PERTURBATION, NLGEOM`, welded
-  or beam connectors between B21 beams, Marlow and user hyperelasticity, rotary inertia off a
-  rigid body, step data before the first step, collapsed M3D4 membranes, element types such as
-  C3D10I, S4RS and DS4, a film coefficient given as a `*FILM PROPERTY`, a name quoted in one
-  place only, and ccx's own `*SUBMODEL, INPUT=`.
+* **More correct answers.** Rotational springs (`SPRING1` / `SPRING2` on DOFs 4-6), which ccx
+  ignored without a message, now act. A spring on a constrained node (an `*EQUATION`, rigid body
+  or coupling) now feels a prescribed displacement on the constraint's other nodes, which ccx's
+  linear solve dropped.
+* **More correct answers.** A rotational spring (`SPRING1` / `SPRING2` on DOFs 4-6) in a part
+  whose instance is rotated now acts about the part's turned axes. It acted about the global axes
+  and was flagged (a beam tip 1.7 times too far); on solid nodes it is left out without the flag.
+* **More correct answers.** A nonlinear dashpot (`*DASHPOT, NONLINEAR`), which ccx does not
+  have, damped with the table's last force as its coefficient (twice too much for a table of
+  slope 2 ending at a velocity of 2). It is now a linear dashpot of the table's slope at zero
+  velocity: right for a straight table through zero on both sides of it while the velocity
+  stays within the table, warned for any other.
+* **More correct answers.** A connector spring or dashpot (`*CONNECTOR ELASTICITY` / `DAMPING`)
+  turned or moved further than the model's size, in a nonlinear or dynamic step, no longer flips
+  its force: a 0.11 rad turn on a 5 cm model came out 1.8 times too large in one direction.
 
-* **No more crashes on faulty input.** Inputs that ended the converter in an internal error now
-  give a deck or a message: a `JOIN`, `HINGE` or `CARTESIAN` connector section before a `BEAM`
-  or `WELD` one, an `*EQUATION` with a zero coefficient, and numbers such as `1e400` or `nan`
-  where a count, coordinate or angle is expected. A deck whose elements name a node it does not
-  define is no longer converted (exit code 1): Abaqus stops on it too, and the message names the
-  element and the node. If the converter still fails, the message now names the card and line, or
-  the pass, so that the deck can be cut down.
-* **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
-  `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
-  no longer stop ccx.
-* **Reaction forces at supports the converter ties extra nodes to.** Where the converter gives a
-  node copies tied to it (`CPS4I` / `CPE4I` slabs, composite elements split into plies, a truss
-  end moved off a beam node, embedded elements, quadratic membranes), ccx's reaction at that
-  node left out the copies' share: a `CPS4I` edge printed half its reaction, a layered solid's
-  support a wrong total. A `*NODE PRINT` of RF over a node set now prints those copies with the
-  set, so its total is the applied load; where a copy is tied to nodes outside the set too, or a
-  spring or connector acts through a helper node, the converter says the total is short.
+#### More correct answers: loads, boundary conditions and steps
+
+* **More correct answers.** In a static perturbation step with `*LOAD CASE`s after a loaded
+  base state, a later load case that holds a node at zero (its base-state position, in Abaqus)
+  now holds it there: ccx held it where the previous load case left it (in a test cube, off by
+  nearly the load case's whole response). A load case's own output requests no longer carry
+  into the later load cases, and a card Abaqus does not allow inside a load case is warned.
+* **More correct answers.** In a coupled temperature-displacement analysis, changing a
+  concentrated load with `*CLOAD, OP=NEW` (what Abaqus/CAE writes) also removed the
+  concentrated heat fluxes in ccx, and a step after a frequency or buckling step lost the heat
+  loads: the temperatures fell to their boundary values without a message. They are now given
+  again.
+* **More correct answers.** A load on a composite continuum shell (written as one solid per
+  ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
 * **`*MODEL CHANGE` on a layered element.** Removing (or adding) a composite element split into
   plies by its number took its first ply only; it now takes every ply (2.6 % off on a two-ply
   strip).
-* **Faster on large models.** Very wide set ranges (`1, 9999999` for "all nodes"), thousands of
-  springs, dashpots or connectors, many distributed load lines, large coupling constraints and
-  many materials now convert in about a second or less where they took up to half a minute, and
-  wide ranges no longer need gigabytes of memory. A Python program that converts many decks no
-  longer keeps memory after each. Gaps in a `GENERATE` range are now a note, not a warning, and
-  labels in a range that name nothing no longer reach the conversion: a `*TIE`, `*NFILL`,
-  `*EQUATION` or initial condition on such a set acts on, and warns of, the existing ones only.
-  `*ELCOPY` now copies its set once, as Abaqus: a copy whose number the set also named was
-  copied again. Copies that replace existing elements are warned.
-* **More correct answers.** A load on a composite continuum shell (written as one solid per
-  ply) that a later step gives again now replaces the earlier one, as in Abaqus; ccx got both.
+* **More correct answers.** A rotation prescribed on a shell node about two axes at once in a
+  geometrically nonlinear step now turns the shell as the rotation vector Abaqus reads it.
+  ccx read the same values as other angles: a test strip's turned edge came out 3-7 % off.
+* **More correct answers.** A `*FREQUENCY` data line written for the subspace eigensolver
+  (number of vectors, iterations) gave wrong frequencies (0.01 Hz for 62,776 Hz), and a Lanczos
+  shift point stopped ccx: ccx reads other fields there. Only the fields ccx reads are written
+  now. A lower frequency bound, which makes ccx list fewer modes than Abaqus, is warned.
+
+#### More correct answers: materials and orientations
+
+* **More correct answers.** A model whose elastic, density or expansion data depend on
+  temperature, without initial temperatures, is now read at temperature 0 as in Abaqus: ccx
+  took the data's first row (a test cube came out twice as soft), without a message.
 * **More correct answers.** Some material data reached ccx in a form it reads differently,
   without a message; they are now written as ccx reads them:
   - An anisotropic heat conductivity (`*CONDUCTIVITY, TYPE=ANISO`): ccx reads its constants in
@@ -310,44 +303,75 @@ entries. The GitHub release notes use the same section.
     are renamed.
   - Creep and hyperelastic data that depend on field variables: they are now read at the field's
     value, as other material data are.
-* **Honest flags for weaker physics.** A dropped `*VISCOELASTIC` now says which stiffness ccx
-  keeps and how much stiffer Abaqus' instantaneous response is, and is flagged only where that
-  changes an answer. A time-hardening creep law that
-  counts creep time (`TIME=CREEP`) after a step without creep is warned with the factor on the
-  creep strain.
 * **More correct answers.** An `*ORIENTATION` with `SYSTEM=Z RECTANGULAR` now gives the axes it
   defines. ccx read its points as a rectangular system's, so the material had other axes without
   a message (an orthotropic block moved 0.4 times as far as it should). A cylindrical system
   turned by an additional rotation keeps the turn on solids; it was dropped.
+
+#### Output and reaction forces
+
+* **Output that matches Abaqus'.** History node output at nodes with a local coordinate system is
+  printed in global axes, as Abaqus prints it. Beam section forces (`SF`, `SM`), the reaction flux
+  `RFL`, `COORD` and an Abaqus `*SECTION PRINT` now reach ccx; rotations and moments at a rigid
+  body's reference point are printed from the node that carries them. Abaqus variables that only
+  share their first four letters with a ccx label (`PEEQT`, `MAXECRT`) are no longer printed as
+  that other quantity, and `*RESTART, READ` says what it needs.
+* **Reaction forces at supports the converter ties extra nodes to.** Where the converter gives a
+  node copies tied to it (`CPS4I` / `CPE4I` slabs, composite elements split into plies, a truss
+  end moved off a beam node, embedded elements, quadratic membranes), ccx's reaction at that
+  node left out the copies' share: a `CPS4I` edge printed half its reaction, a layered solid's
+  support a wrong total. A `*NODE PRINT` of RF over a node set now prints those copies with the
+  set, so its total is the applied load; where a copy is tied to nodes outside the set too, or a
+  spring or connector acts through a helper node, the converter says the total is short.
+
+#### Fewer failures (ccx and the converter)
+
+* **Fewer ccx failures.** Fourteen kinds of Abaqus input on which ccx stopped or crashed, with
+  no word from the converter, now convert or are commented out with the reason: rate-dependent
+  yield other than Johnson-Cook, trusses without an area, `*NORMAL` lines naming sets, combined
+  and cutting-plane surfaces and beam-end surface labels, `*STEP, PERTURBATION, NLGEOM`, welded
+  or beam connectors between B21 beams, Marlow and user hyperelasticity, rotary inertia off a
+  rigid body, step data before the first step, collapsed M3D4 membranes, element types such as
+  C3D10I, S4RS and DS4, a film coefficient given as a `*FILM PROPERTY`, a name quoted in one
+  place only, and ccx's own `*SUBMODEL, INPUT=`.
+* **Fewer ccx failures.** A deck with initial temperatures and a point mass tied by
+  `*EQUATION`s, and one with set-based equations on node sets with names such as `E1` or `E2`,
+  no longer stop ccx.
+* **Fewer ccx failures.** A point mass on a node that only `*EQUATION`s or a `*KINEMATIC
+  COUPLING` tie no longer stops ccx.
+* **Fewer ccx failures.** A tied contact pair whose slave surface shares nodes with its master
+  no longer makes ccx loop without end; the shared nodes stay out of the tie, as Abaqus leaves
+  them, as for a `*TIE`.
+* **Fewer ccx failures.** A `*GAP CONDUCTANCE` written before its interaction's `*SURFACE
+  BEHAVIOR` no longer stops ccx: it is written after it.
+* **Fewer ccx failures.** A model with a heat transfer step whose other steps are only
+  frequency, buckling or modal steps no longer stops ccx where shells or beams carry a moment
+  or a rotation constraint, and plane, membrane and truss models no longer get frequencies
+  near zero without a message: ccx set such a run up as heat transfer alone, with no rotations
+  at the shell and beam joints and without the ties it builds those elements with. A heat
+  transfer step is no longer taken for one that turns those joints, so such models are no
+  longer flagged for it.
+* **Fewer ccx failures.** A model with a static step and then a heat transfer step, and no
+  initial temperatures, no longer crashes ccx in the heat step. Shell or beam models with
+  rotation constraints or moments, where ccx still stops in such a heat step after a linear
+  step, are now warned.
+* **Fewer ccx failures.** `*SURFACE BEHAVIOR` with `PENALTY`, `AUGMENTED LAGRANGE`, `DIRECT`, `NO
+  SEPARATION` or `PRESSURE-OVERCLOSURE=SCALE FACTOR` (hard contact in Abaqus), and a
+  surface-to-surface contact pair with a node-based slave, no longer stop ccx. A deck whose
+  contact pairs are of two types is warned: ccx uses the last card's type for all of them.
 * **Fewer ccx failures.** A spherical orientation on solids whose material depends on its axes,
   and an orientation whose additional rotation angle is a `*DISTRIBUTION`, no longer stop ccx:
   each element gets the axes at its centre, as Abaqus takes them. An orientation that an Abaqus
   user subroutine defines (`SYSTEM=USER`), which ccx cannot call, is commented out and flagged
   where the material depends on it. A `*TRANSFORM` that Abaqus would reject (no node set, or no
   data line) is commented out with a warning; ccx stopped on it.
-* **Safer command line.** The converter no longer overwrites a file it did not write (with
-  `-o`, or two inputs writing one output name), no longer converts its own output again, and
-  reports a misspelled keyword such as `*BOUNDRY` as unknown (with a suggestion). Another
-  program's `<output>.log` and `<output>.ccx.log` are kept too, `-o -` is refused, and a
-  Fortran comment such as `*STEP, uses` no longer ends a `*USER SUBROUTINE`'s source (a line
-  read so that names a card is warned). Scripts:
-  a failed ccx run now exits with 5 (was 1), a model without a node or an unmatched file pattern
-  with 1, and `--json` adds `exit_code`, the run's error and unmatched or skipped inputs. The
-  full list is below.
-* **Python API.** `convert_text` writes no temporary file (it works in a read-only folder and
-  gives the same text each time), and `max_ply_elements` and `result.reduced_physics` are new.
-* **Clearer warnings for ccx 2.24 as conda-forge builds it.** A model whose dynamic step follows
-  another step and moves a beam node or a knot is warned that ccx may crash at that step's start
-  (a ccx defect: at random, in one to two of five probed runs on macOS and in every probed run
-  of conda-forge's 2.24 on Linux and Windows). A
-  face-to-face contact with a tabular pressure-overclosure curve is no longer flagged for ccx
-  2.24, which conda-forge's build reads correctly.
-* **More correct answers.** Kinematic couplings on one reference node whose members couple the
-  same translations now make one coupling even where the members couple different rotations
-  (solid nodes with `1, 3` lines beside shell nodes with `1, 6`, shells of both kinds, or a
-  legacy card beside a `*COUPLING`). They became two couplings, which ccx does not move as one
-  body: 22 to 30 % off.
-
+* **No more crashes on faulty input.** Inputs that ended the converter in an internal error now
+  give a deck or a message: a `JOIN`, `HINGE` or `CARTESIAN` connector section before a `BEAM`
+  or `WELD` one, an `*EQUATION` with a zero coefficient, and numbers such as `1e400` or `nan`
+  where a count, coordinate or angle is expected. A deck whose elements name a node it does not
+  define is no longer converted (exit code 1): Abaqus stops on it too, and the message names the
+  element and the node. If the converter still fails, the message now names the card and line, or
+  the pass, so that the deck can be cut down.
 * **Review follow-ups.** Inputs on which ccx stopped now run: a dashpot card whose elements were
   all left out, a composite solid section on an untwisted cylindrical orientation or with layers
   naming another orientation, and the contact laws HERTZ, JKR and SCALE FACTOR (written as hard
@@ -357,15 +381,71 @@ entries. The GitHub release notes use the same section.
   the deck's last (ccx gave the Mohr-Coulomb data to another material). Membranes in an explicit
   step and a modal base motion on beams or shells, which ccx gets wrong, are now marked as
   reduced physics, and a mode count that is not a whole number is warned.
-* **A report that is easier to read.** The terminal, the `.log` and the converted deck's header
-  now give the messages in the same order: what ccx solves differently first, then the
-  warnings, then the notes. A message that applies at several places is given once, with the
-  places listed. `--brief` shows each message's first sentence only. The ten long messages that
-  converted decks print most are short now, with a link to the evidence in the documentation.
-  Some exact conversions are no longer marked as reduced physics or warned, so `--strict` no
-  longer fails on them: a velocity boundary condition on a node with local axes, a `C3D8T`
-  element, a spring between two corners of a shell edge, and connector behaviours the
-  connectors carry.
+
+#### Honest flags and new warnings
+
+* **Honest flags for weaker physics.** The converter now says so where ccx runs a model with
+  weaker physics than the deck's: creeping shells, plastic or creeping continuum shells (ccx
+  bends them at 2 points through the thickness), stabilized `*VISCO` and coupled
+  temperature-displacement steps (ccx has no stabilization), a strain-free `*MODEL CHANGE, ADD`
+  in a step ccx reads as linear (where ccx stops), and `--approximate`'s general contact where
+  bodies' faces end flush.
+* **Shell strips flagged in linear models too.** An `S8R` strip one element wide is now
+  flagged in every model, not only where ccx iterates: its displacements carry a spurious pinch
+  through the thickness (up to twice the true largest displacement), and `*BUCKLE` can find
+  spurious modes at buckling factors 4-5 times too low; its stresses, reactions and frequencies
+  are right. `--approximate` writes such strips as `S8` in every model.
+* **Continuum-shell stacks judged by their middle.** A plastic or creeping continuum shell is
+  now flagged where the middle of its stack's thickness crosses it: alone through the thickness
+  (1.155 times the fully plastic moment) or the middle one of an odd stack (1.017 for 3), not in
+  an even stack, nor in two shells bonded by a cohesive layer.
+* **Honest flag for nonlinear springs.** A nonlinear spring (`*SPRING, NONLINEAR`) in a static
+  step without NLGEOM is now warned: ccx solves such a step linearly and takes the spring's
+  initial stiffness (0.6 where 0.7 is right).
+* **Honest flags for weaker physics.** A model with truss elements and a heat transfer step is
+  now warned where a step depends on the mass (frequency, modal and dynamic steps): ccx runs
+  trusses with another mass there (a truss grid's first eigenvalue 2.4 times too high), while
+  static results stay exact.
+* **Honest flags for weaker physics.** A dropped `*VISCOELASTIC` now says which stiffness ccx
+  keeps and how much stiffer Abaqus' instantaneous response is, and is flagged only where that
+  changes an answer. A time-hardening creep law that
+  counts creep time (`TIME=CREEP`) after a step without creep is warned with the factor on the
+  creep strain.
+* **New warnings.** Two ccx traps around nodes with a `*TRANSFORM` are now reported: in a
+  dynamic step, holding such a node along one of its turned axes after it has started moving
+  gives a different motion than in Abaqus (flagged as reduced physics); and in a model with a
+  kinematic coupling, ccx stops at a `*BOUNDARY, OP=NEW`.
+* **New warning.** In a dynamic step, moving such a node along one of its turned axes by a
+  prescribed displacement gives a slightly different motion than in Abaqus (under 1 % in a test
+  cube); flagged as reduced physics.
+* **New warnings.** Initial velocities with a modal dynamic step (ccx starts it at rest when the
+  frequency step is in the same deck); `*STATIC, LONG TERM` with viscoelasticity (and ADIABATIC,
+  FULLY PLASTIC where they act); `*CONTACT DAMPING` given as a fraction of critical damping
+  (commented out: ccx would read it as a coefficient); a BC released in a step whose amplitude
+  Abaqus ramps, in a model whose answer depends on the path (plasticity, creep, a user material
+  with state variables, contact, inertia; Abaqus ramps its reaction off, ccx frees it at once); a
+  base state solved again in one static step after a base step that is not static, or with such a
+  material.
+
+#### New under `--approximate`
+
+* **New `--approximate` form.** Surface-to-surface contact pairs with a `TABULAR` or
+  `EXPONENTIAL` pressure-overclosure law are written node-to-surface. ccx's face-to-face contact
+  carried no force with a `TABULAR` law and did not converge with `EXPONENTIAL`; node-to-surface
+  contact gives Abaqus' force.
+* **Shell strips under `--approximate`.** An `S8R` strip one element wide drifts in ccx's
+  nonlinear solver (up to many times its deflection); `--approximate` now writes it as `S8`,
+  which keeps the right answer.
+
+#### Testing and tooling
+
+* **Testing on ccx 2.23 and 2.24.** The validation suite now also runs on ccx 2.24 and says
+  which ccx it runs, as the corpus test does. A new tool, `tools/corpus_census.py`, shows
+  which test decks change their outcome or results between two ccx binaries.
+* **Test and release tooling.** The tests now run from the source release, and a release is
+  installed and tested before it is uploaded. The validation suite goes on after a check that
+  crashes, can run checks in parallel, and can say which of the ccx defects it measures a ccx
+  still has.
 
 ### Details
 

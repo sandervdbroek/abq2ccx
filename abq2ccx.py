@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from typing import (Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple,
                     TypeVar, Union)
 
-__version__ = "1.7.1.dev0"
+__version__ = "1.8.0"
 
 # ---------------------------------------------------------------------------
 # Element reference data
