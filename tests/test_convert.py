@@ -11,13 +11,17 @@ expectations.
 """
 
 import dataclasses
+import gc
 import io
 import math
 import os
+import random
 import re
 import shutil
 import sys
 import tempfile
+import tracemalloc
+import weakref
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -28,6 +32,10 @@ EXAMPLES = os.path.join(ROOT, "examples")
 
 class Opt:
     solid_dof = False
+    # the suite was written against ccx 2.23's behaviour: convert / convert_str convert for
+    # 2.23 unless a test names another version (ccx_version="2.24"); ccx_version=None is the
+    # converter's own default (CCX_TARGET_DEFAULT, 2.24 since 29 Nov 2026)
+    ccx_version = "2.23"
 
 
 def convert(path, **overrides):
@@ -1810,7 +1818,8 @@ def test_generate_lines_read_by_position():
         except ValueError:
             pass
     # the handler: the blank last member was compacted away (1, , 4 read as 1 to 4)
-    _, conv, rep = convert_str("*NODE\n1, 0., 0., 0.\n*NSET, NSET=A, GENERATE\n1, , 4\n9, 1, -4\n")
+    _, conv, rep = convert_str("*NODE\n1, 0., 0., 0.\n5, 1., 0., 0.\n9, 2., 0., 0.\n"
+                               "*NSET, NSET=A, GENERATE\n1, , 4\n9, 1, -4\n")
     assert conv.geom.nset("A") == [9, 5, 1]
     assert "Skipped a *NSET, GENERATE line (set A) with a blank first or last member" in rep.text()
     assert conv.reduced_physics == ["*NSET, GENERATE line (set A) with a blank first or last member skipped"]
@@ -6026,9 +6035,14 @@ def test_orientation_zero_additional_rotation_on_a_cylindrical_system():
     assert conv.reduced_physics == [] and "zero angle" in rep.text()
     _, conv, rep = convert_str(deck.replace("1, 0.", "1, 30."))
     assert conv.reduced_physics == [] and "no card uses it" in rep.text()
-    _, conv, _ = convert_str(deck.replace("1, 0.", "1, 30.") + COMPOSITE_MAT
-                             + "*Solid Section, elset=EALL, material=CFRP, orientation=ORI\n")
-    assert conv.reduced_physics == ["*ORIENTATION additional rotation on a non-rectangular system dropped"]
+    # an orthotropic solid that names the turned system: each element's turned axes (task 187)
+    # (one set per element, at its centre: HEX's element spans 90 degrees of the system and has
+    # nodes on its axis, which Abaqus' integration points see apart — warned, PR #51 review)
+    body, conv, rep = convert_str(deck.replace("1, 0.", "1, 30.") + COMPOSITE_MAT
+                                  + "*Solid Section, elset=EALL, material=CFRP, orientation=ORI\n")
+    assert "*ORIENTATION, NAME=ORI\nORI_AXES\n" in body, body
+    assert conv.reduced_physics == ["*ORIENTATION ORI: material directions at element centres, up to 83 "
+                                    "degrees apart within an element"], conv.reduced_physics
 
 
 def test_equation_node_sets_pair_in_sorted_order():
@@ -8793,7 +8807,7 @@ def test_courant_length_matches_ccx_223():
               ("B31R", line2, rect, 1.228787e-08), ("B32R", line3, rect, 5.898175e-09),
               ("B32", line3, {"circ": 0.1}, 4.170640e-09)]
     for typ, pts, sec, dt in probes:
-        got = k * A.courant_length(typ, pts, sec)
+        got = k * A.courant_length(typ, pts, sec, "2.23")
         assert abs(got / dt - 1) < 2e-4, (typ, got, dt)
     assert A.courant_length("SPRINGA", line2, {}) is None and A.courant_length("S4", quad, {}) is None
     # ccx runs B21 / T2D2 as B31 / T3D2 (sized as C3D8I)
@@ -8806,10 +8820,10 @@ def test_courant_length_matches_ccx_223():
             "1000., 0.3\n*Density\n1e-9\n*Cohesive Section, elset=GLUE, material=G, "
             "response=continuum\n")
     _, conv, _ = convert_str(HEX + STEEL + glue + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n")
-    assert conv._courant[1] == 2
+    assert conv._courant["2.23"][1] == 2
     lamina = STEEL.replace("*Elastic\n210000., 0.3", "*Elastic, type=LAMINA\n100000., 8000.")
     _, conv, _ = convert_str(HEX + lamina + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n")
-    assert conv._courant is False
+    assert conv._courant["2.23"] is False
 
 
 def test_cload_orientation_warned():
@@ -13343,8 +13357,9 @@ def test_hyperfoam_n1_written_as_n2():
     assert got == ["*HYPERFOAM", "mu, 2., 0.1"] and red == ["*HYPERFOAM, N=1 (no stiffness in ccx 2.23)"]
     got, red, rep = conv("*Hyperfoam, n=1, dependencies=0\n2.e6, 2., 0.1\n")
     assert got == ["*HYPERFOAM, N=2", "1000000., 2., 1000000., 2., 0.1, 0.1"] and not red
+    # DEPENDENCIES=1 is collapsed to the field's state first (task 190), then rewritten alike
     got, red, rep = conv("*Hyperfoam, n=1, dependencies=1\n2.e6, 2., 0.1, , 1.\n")
-    assert got[0] == "*HYPERFOAM, N=1" and "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" in red
+    assert got == ["*HYPERFOAM, N=2", "1000000., 2., 1000000., 2., 0.1, 0.1"] and not red, (got, red)
     # TEST DATA INPUT: ccx reads no test data, and reads the card as an N=1 one without
     # coefficients (probed: a singular matrix): commented out, as *HYPERELASTIC's
     body, c, rep = convert_str(deck.format("*Hyperfoam, test data input, poisson=0.\n*Uniaxial Test "
@@ -20577,7 +20592,7 @@ def test_json_has_the_instances_and_the_run():
     seen = {}
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
         seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds,
                     target=target)
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved",
@@ -20622,7 +20637,7 @@ def test_batch_triage_json_lines_and_summary_csv():
     summary = os.path.join(d, "new", "summary.csv")             # (its folder made)
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved", "log": "x.ccx.log",
                 "results": [{"step": 1, "procedure": "STATIC", "time": 1.0},
                             {"step": 2, "procedure": "FREQUENCY", "frequencies": [1.5, 2.5]}]}
@@ -20796,10 +20811,12 @@ def test_terminal_report_is_grouped_numbered_wrapped_and_versioned():
             head[-1] += " " + line.strip()
         else:
             head.append(line)
-    assert code == 0 and head[0] == f"abq2ccx {A.__version__}: wrote {os.path.join(d, 'a_ccx.inp')} from {deck}", err
+    assert code == 0 and head[0] == f"abq2ccx {A.__version__}: wrote {os.path.join(d, 'a_ccx.inp')} from {deck} " \
+        f"for ccx 2.24 (the default; --ccx-version 2.23 for ccx 2.23)", err
     assert re.fullmatch(r"  \d+ nodes, 1 elements \| \d+ warning\(s\), \d+ note\(s\), \d+ commented card\(s\)", head[1]), head
     assert head[2] == f"  Full report: {os.path.join(d, 'a_ccx.log')} (and at the top of the converted deck)"
-    assert log.startswith(f"abq2ccx {A.__version__}: {deck} -> {os.path.join(d, 'a_ccx.inp')} (") and "\n\n[" in log
+    assert log.startswith(f"abq2ccx {A.__version__}: {deck} -> {os.path.join(d, 'a_ccx.inp')} for ccx 2.24 (") \
+        and "\n\n[" in log
 
 
 def test_instance_map_lines_stay_short_of_the_width_at_every_width():
@@ -22089,7 +22106,7 @@ def test_continuum_shell_plies_split_with_shared_interface_nodes():
     # faces: the top on the last ply, the bottom on the first, a side face on every ply
     assert _card_at(body, "*SURFACE, NAME=TOP") == ["PLATE_S2_PLIES, S2"] and g.elset("PLATE_S2_PLIES") == [4, 6]
     assert g.elset("PLATE_S1_PLIES") == [1, 2] and g.elset("E2_S4_PLIES") == [2, 5, 6]
-    assert "ABQ2CCX_E2_S4_PLIES, P4, 1." in body and "ABQ2CCX_PLIES_2, BZ, -1." in body
+    assert "2, P4, 1.\n5, P4, 1.\n6, P4, 1." in body and "ABQ2CCX_PLIES_2, BZ, -1." in body
     assert g.elset("ABQ2CCX_PLIES_2") == [2, 5, 6]
     assert "PLATE_S2_PLIES, P2, 0.1" in body                     # *DSLOAD on the top face
     # one solid section per material and layer angle, with the ply axes; ENCASTRE on solids
@@ -23047,8 +23064,9 @@ def test_spherical_orientation_on_a_plain_shell_sphere():
     s, c = math.sin(math.radians(5.0)), math.cos(math.radians(5.0))
     assert max(abs(x - y) for x, y in zip(_orientation_values(body, "ABQ2CCX_AXES1")[:3], (-s, c, 0.0))) < 1e-9
     assert _orientation_values(body, "ABQ2CCX_AXES1")[5] > 0.7            # direction 2 up the meridian
-    assert "*ELSET, ELSET=CAP_AX1" in body and "*ORIENTATION, NAME=SPH, SYSTEM=RECTANGULAR" in body
-    assert "no element reads it" in rep.text() and not other_reduced(conv)
+    # no card ccx reads names the spherical card any more: commented out (PR #51 review)
+    assert "*ELSET, ELSET=CAP_AX1" in body and "\n** *ORIENTATION, NAME=SPH, SYSTEM=SPHERICAL\n" in body
+    assert "no card ccx reads names it" in rep.text() and not other_reduced(conv)
     # membranes alike (ccx takes their axes unprojected: a = direction 1, b = normal x it)
     body, conv, _ = convert_str(deck.replace("type=S4R", "type=M3D4").replace("*Shell Section", "*Membrane Section"))
     assert _orientation_values(body, "ABQ2CCX_AXES1")[:3] == _orientation_values(convert_str(deck)[0], "ABQ2CCX_AXES1")[:3]
@@ -23057,12 +23075,15 @@ def test_spherical_orientation_on_a_plain_shell_sphere():
     body, _, _ = convert_str(deck.replace("0., 0., 1.\n*Shell", "0., 0., 1.\n1, 90.\n*Shell"))
     want = (-math.cos(math.radians(45.0)) * c, -math.cos(math.radians(45.0)) * s, math.sin(math.radians(45.0)))
     assert max(abs(x - y) for x, y in zip(_orientation_values(body, "ABQ2CCX_AXES1")[:3], want)) < 2e-3
-    # a solid that reads the card too takes it rectangular: reduced physics, as before
+    # a solid that reads the card too gets a copy of its own with its per-element axes, the
+    # shells their axes cards, and the spherical card no reader (PR #51 review: it was written
+    # rectangular, degenerate, and ccx exited 255)
     block = "*Node\n" + "".join(f"{101 + k}, {k % 2}., {k // 2 % 2}., {k // 4}.\n" for k in range(8)) + \
         "*Element, type=C3D8, elset=BLOCK\n9, 101, 102, 104, 103, 105, 106, 108, 107\n"
-    _, conv, rep = convert_str(deck + block + "*Solid Section, elset=BLOCK, material=CFRP, orientation=SPH\n")
-    assert "SYSTEM=SPHERICAL is unsupported by ccx" in rep.text()
-    assert "*ORIENTATION, SYSTEM=SPHERICAL written rectangular" in other_reduced(conv)
+    body, conv, rep = convert_str(deck + block + "*Solid Section, elset=BLOCK, material=CFRP, orientation=SPH\n")
+    assert "*SOLID SECTION, ELSET=BLOCK, MATERIAL=CFRP, ORIENTATION=SPH_SOLID" in body, body
+    assert "*ORIENTATION, NAME=SPH_SOLID\nSPH_AXES\n" in body and "\n** *ORIENTATION, NAME=SPH" in body
+    assert "*ORIENTATION, SYSTEM=SPHERICAL written rectangular" not in conv.reduced_physics
 
 
 def test_spherical_orientation_on_continuum_shells():
@@ -23074,12 +23095,12 @@ def test_spherical_orientation_on_continuum_shells():
     body, conv, rep = convert_str(deck + "*Shell Section, elset=CAP, material=CFRP, orientation=SPH\n0.02\n")
     vals = [float(x) for x in _card_at(body, "*DISTRIBUTION, NAME=CAP_AXES")[0].split(",")]
     assert vals[0] == 1 and max(abs(x - y) for x, y in zip(vals[1:4], (-s, c, 0.0))) < 1e-9
-    assert "no element reads it" in rep.text() and conv.reduced_physics == ["element SC8R -> C3D8I"]
+    assert "no card ccx reads names it" in rep.text() and conv.reduced_physics == ["element SC8R -> C3D8I"]
     body, conv, rep = convert_str(deck + "*Shell Section, elset=CAP, composite, orientation=SPH\n"
                                   "1., 3, CFRP, 0.\n1., 3, CFRP, 90.\n")
     vals = [float(x) for x in _card_at(body, "*DISTRIBUTION, NAME=CAP_PLY1_AXES")[0].split(",")]
     assert max(abs(x - y) for x, y in zip(vals[1:4], (-s, c, 0.0))) < 1e-9
-    assert "no element reads it" in rep.text()
+    assert "no card ccx reads names it" in rep.text()
     assert conv.reduced_physics == ["element SC8R / SC6R composite continuum shells -> one C3D8I / C3D6 solid per ply"]
 
 
@@ -23105,13 +23126,17 @@ def test_isotropic_sections_lose_nothing_on_a_spherical_orientation():
             body, conv, _ = convert_str(block + mat + SPH_ORIENTATION + solid + extra)
             assert _card(body, head) == ["1., 0., 0., 0., 1., 0."] and not other_reduced(conv)
             assert ("ORIENTATION=SPH" in body) == (mat == ISO_STEEL)
-    # an orthotropic section and a spring use the axes: reduced physics, the card as before
-    for deck in (block + COMPOSITE_MAT + SPH_ORIENTATION + solid.replace("STEEL", "CFRP"),
-                 block + ISO_STEEL + SPH_ORIENTATION + solid + "*Element, type=SPRINGA, elset=SP\n19, 101, 108\n"
-                 "*Spring, elset=SP, orientation=SPH\n\n10.\n"):
-        body, conv, _ = convert_str(deck)
-        assert _card(body, head) == ["0., 0., 0., 0., 0., 1."]
-        assert other_reduced(conv) == ["*ORIENTATION, SYSTEM=SPHERICAL written rectangular"]
+    # an orthotropic solid section gets each element's spherical axes (task 187); a spring uses
+    # the axes too: reduced physics, the card as before
+    body, conv, _ = convert_str(block + COMPOSITE_MAT + SPH_ORIENTATION + solid.replace("STEEL", "CFRP"))
+    assert "*ORIENTATION, NAME=SPH\nSPH_AXES\n" in body, body
+    assert [r for r in other_reduced(conv) if "at element centres" not in r] == []
+    body, conv, _ = convert_str(block + ISO_STEEL + SPH_ORIENTATION + solid + "*Element, type=SPRINGA, "
+                                "elset=SP\n19, 101, 108\n*Spring, elset=SP, orientation=SPH\n\n10.\n")
+    # its rectangular reading (the centre at the origin) gives no axes: never written (ccx exits
+    # 255 on it), commented out, so ccx stops on the spring, warned (PR #51 review)
+    assert "\n** *ORIENTATION, NAME=SPH, SYSTEM=SPHERICAL\n" in body and head not in body
+    assert other_reduced(conv) == ["*ORIENTATION SPH (no axes ccx can take)"], other_reduced(conv)
     # isotropic shells, membranes and continuum shells (stacked along the orientation, as in
     # Abaqus' LE3 hemisphere) alike, also beside orthotropic shells with their own directions
     cap = "*Node\n" + "".join(ln + "\n" for ln in SPHERE_PATCH_NODES.splitlines()[:6]) + \
@@ -23148,8 +23173,11 @@ def test_isotropic_sections_lose_nothing_by_a_dropped_cylindrical_rotation():
             body, conv, _ = convert_str(HEX + mat + cyl + sec)
             assert not conv.reduced_physics and "1, 30." not in body
             assert ("*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL" in body.splitlines()) == (mat == DEFORMATION_STEEL)
+        # an orthotropic section: the plain card's turned axes go element by element (task 187),
+        # a distribution's rotation is still dropped
         _, conv, _ = convert_str(HEX + COMPOSITE_MAT.replace("CFRP", "STEEL") + cyl + sec)
-        assert conv.reduced_physics == ["*ORIENTATION additional rotation on a non-rectangular system dropped"]
+        assert [r for r in conv.reduced_physics if "at element centres" not in r] == (
+            [] if cyl == plain else ["*ORIENTATION additional rotation on a non-rectangular system dropped"])
     assert "no direction dependence lose nothing" in convert_str(HEX + ISO_STEEL + plain + sec)[2].text()
 
 
@@ -27629,7 +27657,7 @@ def test_imperfection_two_pass_run():
     runs = []
 
     def fake_run(out_path, override, quiet, digest=True, instances=(), model=None, expanded=None,
-                 timeout=None, holds=None, target=None):
+                 timeout=None, holds=None, target=None, needs=()):
         runs.append(os.path.basename(out_path))
         if out_path.endswith("_imperfection.inp"):
             text = open(out_path, encoding="utf-8").read()
@@ -29389,7 +29417,11 @@ def test_hyperelastic_d1_warning_follows_the_target():
 def test_ccx_target_version_option_header_and_json():
     import argparse
     import json
-    body, conv, rep = convert_str(HEX + STEEL)
+    # the default target is 2.24 (since 29 Nov 2026); --ccx-version 2.23 converts for 2.23
+    body, conv, rep = convert_str(HEX + STEEL, ccx_version=None)
+    assert conv.ccx_target == "2.24" == A.CCX_TARGET_DEFAULT and conv.ccx_at_least("2.24")
+    assert rep.header_comment_lines()[1].endswith(" for CalculiX 2.24")
+    body, conv, rep = convert_str(HEX + STEEL, ccx_version="2.23")
     assert conv.ccx_target == "2.23" and conv.ccx_at_least("2.23") and not conv.ccx_at_least("2.24")
     assert rep.header_comment_lines()[1].endswith(" for CalculiX 2.23")
     _, conv, rep = convert_str(HEX + STEEL, ccx_version="2.24")
@@ -29402,8 +29434,8 @@ def test_ccx_target_version_option_header_and_json():
     r = A.convert_text(HEX + STEEL, ccx_version="2.24", base_dir=tempfile.gettempdir())
     assert "for CalculiX 2.24" in r.text.splitlines()[1]
     assert A.ccx_target_for("2.24") == "2.24" and A.ccx_target_for("2.21") == "2.23" and \
-        A.ccx_target_for("2.30") == "2.24" and A.ccx_target_for(A.CCX_DEVELOPMENT) == "2.23" and \
-        A.ccx_target_for(None) == "2.23"
+        A.ccx_target_for("2.30") == "2.24" and A.ccx_target_for(A.CCX_DEVELOPMENT) == "2.24" and \
+        A.ccx_target_for(None) == "2.24"
     d = tempfile.mkdtemp()
     try:
         deck = os.path.join(d, "deck.inp")
@@ -29412,7 +29444,12 @@ def test_ccx_target_version_option_header_and_json():
         out = io.StringIO()
         import contextlib
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = A.main([deck, "--check", "--json", "--ccx-version", "2.24"])
+            code = A.main([deck, "--check", "--json", "--ccx-version", "2.23"])
+        doc = json.loads(out.getvalue())
+        assert code == 0 and doc["ccx_target"] == "2.23", doc
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = A.main([deck, "--check", "--json"])
         doc = json.loads(out.getvalue())
         assert code == 0 and doc["ccx_target"] == "2.24", doc
         code, err = _main_code([deck, "--check", "--ccx-version", "2.22"])
@@ -29420,15 +29457,15 @@ def test_ccx_target_version_option_header_and_json():
         # --run: the version of the ccx that will run, unless --ccx-version gives one
         saved = A.find_ccx, A.ccx_version
         A.find_ccx = lambda override=None: ("/fake/ccx", {})
-        A.ccx_version = lambda exe, env=None: "2.24"
+        A.ccx_version = lambda exe, env=None: "2.23"
         try:
             args = argparse.Namespace(run=True, check=False, ccx=None, ccx_version=None)
-            assert A._target_options(args).ccx_version == "2.24" and args.ccx_version is None
-            args.ccx_version = "2.23"
+            assert A._target_options(args).ccx_version == "2.23" and args.ccx_version is None
+            args.ccx_version = "2.24"
             assert A._target_options(args) is args
             A.ccx_version = lambda exe, env=None: A.CCX_DEVELOPMENT
             assert A._target_options(argparse.Namespace(run=True, check=False, ccx=None,
-                                                        ccx_version=None)).ccx_version == "2.23"
+                                                        ccx_version=None)).ccx_version == "2.24"
         finally:
             A.find_ccx, A.ccx_version = saved
     finally:
@@ -29446,7 +29483,7 @@ def test_courant_factors_follow_the_target():
                                  ("S4", quad, {"t": 0.5}, 0.9 / 0.125), ("B31", line2, rect, 0.9 / 0.125),
                                  ("B31R", line2, rect, 0.938 / 0.625), ("CPS4R", quad, {"t": 0.5}, 0.938 / 0.625),
                                  ("M3D4", quad, {"t": 0.5}, 1.0)):
-        got = A.courant_length(typ, pts, sec, "2.24") / A.courant_length(typ, pts, sec)
+        got = A.courant_length(typ, pts, sec, "2.24") / A.courant_length(typ, pts, sec, "2.23")
         assert abs(got / ratio - 1) < 1e-12, (typ, got, ratio)
     deck = HEX.replace("C3D8,", "C3D8R,") + STEEL + "*Step\n*Dynamic, Explicit\n, 1.e-4\n*End Step\n"
     dts = [convert_str(deck, ccx_version=v)[1]._explicit_stable_increment([], None) for v in ("2.23", "2.24")]
@@ -30712,7 +30749,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
         assert code == 1 and "abq2ccx: converted 1/3 deck(s); 2 failed\n" in err, err
 
         def fail(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None):
+                 holds=None, target=None, needs=()):
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
@@ -30847,6 +30884,1029 @@ def test_options_take_max_ply_elements_and_a_converter_converts_once():
         raise AssertionError("a second convert() ran")
 
 
+def _events(deck):
+    """The trace events (lines, calls) inside abq2ccx while ``deck`` converts: a loop over the
+    whole model for each of its cards shows as events that grow faster than the deck."""
+    count = [0]
+
+    def inside(frame, event, arg):
+        count[0] += 1
+        return inside
+
+    def entry(frame, event, arg):
+        return inside(frame, event, arg) if frame.f_code.co_filename == A.__file__ else None
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    old = sys.gettrace()
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        sys.settrace(entry)
+        try:
+            convert(path)
+        finally:
+            sys.settrace(old)
+    finally:
+        os.unlink(path)
+    return count[0]
+
+
+def _grows_with_the_deck(deck, n):
+    one, two = _events(deck(n)), _events(deck(2 * n))
+    assert two < 2.4 * one, f"{n}: {one} events, {2 * n}: {two}"
+
+
+def test_a_long_generate_range_takes_the_labels_there_are():
+    # "1, 9999999" for "all nodes" was written out in full before it was cut to the mesh
+    # (1e7: 1.8 GB, 1e9: not to be held), and the labels naming nothing were warned
+    for last in (10 ** 7, 10 ** 9):
+        deck = (HEX_MODEL + f"*Nset, nset=EVERY, generate\n1, {last}\n*Elset, elset=ALL_E, generate\n"
+                f"{last}, 1, -1\n*Step\n*Static\n*Dload\nALL_E, P2, 1.\n*Node print, nset=EVERY\nU\n*End Step\n")
+        tracemalloc.start()
+        try:
+            body, conv, rep = convert_str(deck)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 5e7, (last, peak)
+        assert conv.geom.nset("EVERY") == list(range(1, 9)) and "*NSET, NSET=EVERY, GENERATE\n1, 8, 1" in body
+        assert conv.geom.elset("ALL_E") == [1] and "*ELSET, ELSET=ALL_E\n1\n" in body
+        assert f"*NSET EVERY: {last - 8} label(s) of its GENERATE range name no node" in rep.text()
+        assert f"*ELSET ALL_E: {last - 1} label(s) of its GENERATE range name no element" in rep.text()
+        assert "reference undefined" not in rep.text()
+
+
+def test_a_long_generate_range_holds_later_labels_and_passes_to_the_sets_that_name_it():
+    # a set given before its nodes keeps them, a set naming it has its labels and gaps, and a
+    # label given on its own that names nothing is still warned
+    deck = ("*Nset, nset=EARLY, generate\n1, 300000\n*Nset, nset=MIX, generate\n3, 300000\n1, 2\n" + HEX_MODEL +
+            "*Nset, nset=BOTH\nEARLY, 5000000\n*Nset, nset=SHORT, generate\n7, 20\n"
+            "*Step\n*Static\n*Node print, nset=BOTH\nU\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert conv.geom.nset("EARLY") == list(range(1, 9)) and conv.geom.nset("SHORT") == [7, 8]
+    assert conv.geom.nset("MIX") == [3, 4, 5, 6, 7, 8, 1, 2]       # as written out
+    assert "*NSET, NSET=BOTH, GENERATE\n1, 8, 1" in body and "*NSET, NSET=SHORT\n7, 8\n" in body
+    text = rep.text()
+    assert "*NSET EARLY: 299992 label(s)" in text and "*NSET BOTH: 299992 label(s)" in text
+    assert "*NSET BOTH: 1 member(s) reference undefined nodes" in text, text
+    assert "*NSET SHORT: 12 label(s) of its GENERATE range name no node" in text
+
+
+def test_long_generate_ranges_of_parts_and_instances():
+    cube = "".join(f"{i}, {x}, {y}, {z}\n" for i, (x, y, z) in enumerate(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1))
+
+    def deck(part, asm):
+        return ("*Part, name=P\n*Node\n" + cube + "*Element, type=C3D8, elset=EALL\n1, 1,2,3,4,5,6,7,8\n"
+                f"*Nset, nset=PN, generate\n1, {part}\n*Solid Section, elset=EALL, material=M\n*End Part\n"
+                "*Assembly, name=A\n*Instance, name=I1, part=P\n*End Instance\n"
+                "*Instance, name=I2, part=P\n2., 0., 0.\n*End Instance\n"
+                f"*Nset, nset=AN, instance=I2, generate\n1, {asm}\n*End Assembly\n"
+                "*Material, name=M\n*Elastic\n1000., 0.3\n*Step\n*Static\n*Node print, nset=AN\nU\n*End Step\n")
+    # as the same sets written with ranges short enough to write out
+    short, _, _ = convert_str(deck(50000, 60000))
+    tracemalloc.start()
+    try:
+        body, conv, rep = convert_str(deck(10 ** 7, 10 ** 8))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5e7, peak
+    assert body == short
+    assert conv.geom.nset("AN") == list(range(9, 17))
+    assert f"*NSET AN: {10 ** 8 - 8} label(s)" in rep.text() and f"*NSET I2_PN: {10 ** 7 - 8} label(s)" in rep.text()
+
+
+def test_a_generate_range_converts_alike_whatever_its_length():
+    # a range past the mesh (99 999 or 100 001) must give one conversion, for node and
+    # element sets of the deck, a part, an instance and the assembly, before the mesh or after
+    nodes, elements = HEX.split("*ELEMENT", 1)
+    elements = "*ELEMENT" + elements
+
+    def sets(last, kind="", extra=""):
+        return (f"*Nset, nset={kind}NN, generate{extra}\n1, {last}\n"
+                f"*Elset, elset={kind}EE, generate{extra}\n{last}, 1, -1\n"
+                f"*Nset, nset={kind}NEST\n3, {kind}NN\n")
+
+    def tail(names):
+        return ("*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1.\n*Step\n*Static\n*Boundary\n"
+                f"{names[0]}, 1, 3\n*Dload\n{names[1]}, GRAV, 9.81, 0., 0., -1.\n*Node print, "
+                f"nset={names[2]}\nU\n*End Step\n")
+    flat = lambda mesh: lambda last: (mesh(last) + "*Solid Section, elset=EALL, material=M\n" +  # noqa: E731
+                                      tail(("NN", "EE", "NEST")))
+    part = lambda body, asm="": lambda last: (  # noqa: E731
+        "*Part, name=P\n" + body(last) + "*Solid Section, elset=EALL, material=M\n*End Part\n"
+        "*Assembly, name=A\n*Instance, name=I, part=P\n*End Instance\n*Instance, name=J, part=P\n"
+        "2., 0., 0.\n*End Instance\n" + asm.format(last=last) + "*End Assembly\n")
+    decks = {
+        "before the mesh": flat(lambda n: nodes + sets(n) + elements),
+        "before the nodes": flat(lambda n: sets(n) + HEX),
+        "after the mesh": flat(lambda n: HEX + sets(n)),
+        "part": lambda n: part(lambda m: HEX + sets(m))(n) + tail(("I.NN", "J.EE", "I.NEST")),
+        "part, before": lambda n: part(lambda m: sets(m) + HEX)(n) + tail(("I.NN", "J.EE", "I.NEST")),
+        "instance": lambda n: ("*Part, name=P\n*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n" +
+                               sets(n) + HEX + "*Solid Section, elset=EALL, material=M\n*End Instance\n"
+                               "*End Assembly\n" + tail(("I.NN", "I.EE", "I.NEST"))),
+        "assembly": lambda n: part(lambda m: HEX, sets("{last}", "A", ", instance=J"))(n) +
+        tail(("ANN", "AEE", "ANEST")),
+    }
+    for how, deck in decks.items():
+        got = [convert_str(deck(n)) for n in (99999, 100001, 10 ** 7)]
+        assert got[0][0] == got[1][0] == got[2][0], how
+        texts = [re.sub(r"\d+ label\(s\) of its", "N label(s) of its", r[2].text()) for r in got]
+        texts = [re.sub(r"tmp\w+\.inp", "deck.inp", t) for t in texts]
+        assert texts[0] == texts[1] == texts[2], (how, texts[0], texts[1])
+
+
+def test_a_long_set_given_before_the_mesh_is_read_as_written_out():
+    # before the mesh was read, a set with a long range was empty: *NCOPY copied none of its
+    # nodes, *ELCOPY none of its elements, *NSET, ELSET= took none
+    nodes, elements = HEX.split("*ELEMENT", 1)
+    elements = "*ELEMENT" + elements
+    for last in (399, 399999):
+        _, conv, _ = convert_str(f"*Nset, nset=EARLY, generate\n5, {last}\n" + HEX +
+                                 "*Ncopy, old set=EARLY, change number=1000, shift, new set=COP\n0., 0., 5.\n")
+        assert sorted(conv.geom.nset("COP")) == [1005, 1006, 1007, 1008]
+        _, conv, _ = convert_str(f"*Elset, elset=EE, generate\n1, {last}\n" + HEX + "*Nset, nset=FROM, elset=EE\n")
+        assert sorted(conv.geom.nset("FROM")) == list(range(1, 9))
+    # *ELCOPY copies the elements the set holds as the card is read, each once (Abaqus): with
+    # the set itself as NEW SET it never finished, and a copy taking a label that the set's
+    # range or list holds was copied again
+    two = HEX + "*Element, type=C3D8\n2, 1,2,3,4,5,6,7,8\n"
+    for members in ("generate\n1, 8", "generate\n1, 20000001", "generate\n20000001, 1, -1"):
+        _, conv, _ = convert_str(f"*Elset, elset=EE, {members}\n" + two +
+                                 "*Elcopy, old set=EE, element shift=100, shift nodes=0, new set=EE\n")
+        assert sorted(conv.geom.elements) == [1, 2, 101, 102], (members, sorted(conv.geom.elements))
+        assert sorted(set(conv.geom.elset("EE"))) == [1, 2, 101, 102], members
+    for members in ("generate\n1, 301", "\n1, 2", "generate\n301, 1, -1"):
+        _, conv, _ = convert_str(f"*Elset, elset=EE, {members}\n" + HEX +
+                                 "*Elcopy, old set=EE, element shift=1, shift nodes=0, new set=EC\n")
+        assert sorted(conv.geom.elements) == [1, 2] and conv.geom.elset("EC") == [2], (members, conv.geom.elements)
+
+
+def test_a_held_sets_order_is_the_written_out_lists():
+    # whether a part's or an instance's set comes out from the lowest label (a run counting
+    # down) was given up past a million labels; checked against the labels written out
+    for trial in range(4000):
+        rng = random.Random(trial)
+        first, g = rng.randrange(0, 60), rng.randrange(1, 5)
+        pieces = []
+        for _ in range(rng.randrange(1, 5)):
+            k = rng.randrange(0, 8)
+            if rng.random() < 0.8:
+                a = first - g * k + (rng.randrange(-2, 3) if rng.random() < 0.1 else 0)
+                step = rng.choice((-g, -g, -g, g, -2 * g, 2 * g, -1))
+                n = rng.randrange(1, 7)
+                pieces.append(range(a, a + step * n, step))
+            else:
+                pieces.append([first - g * rng.randrange(0, 8) for _ in range(rng.randrange(1, 4))])
+        ids = list(dict.fromkeys(i for p in pieces for i in p))
+        want = len(ids) >= 3 and ids[1] < ids[0] and all(b - a == ids[1] - ids[0] for a, b in zip(ids, ids[1:]))
+        assert A._counts_down(pieces) == want, (trial, pieces, ids)
+    big = 10 ** 9
+    assert A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(1, big, 1)])
+    assert not A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(1, big + 2, 1)])
+    assert A._counts_down([range(big, big // 2, -1), range(big // 2, 0, -1), range(7, 1, -3)])
+    assert not A._counts_down([range(big, 0, -2), range(big - 1, 0, -2)])
+
+
+def test_a_gapped_set_keeps_the_elements_a_pass_takes_out():
+    # *ROTARY INERTIA on a set with a gap: the elements taken out of the mesh left the set
+    # before the pass read it, so the card was said to be lost (reduced physics)
+    deck = RIGID_PLATE + ("*ELEMENT, TYPE=MASS, ELSET=PM\n10, 9\n*MASS, ELSET=PM\n6.\n"
+                          "*ELEMENT, TYPE=ROTARYI, ELSET=PI\n11, 9\n*ELSET, ELSET=PIG, GENERATE\n11, 12\n"
+                          "*ROTARY INERTIA, ELSET={}\n1.5, 2., 1., 0., 0., 0.\n*STEP\n*FREQUENCY\n3\n*END STEP\n")
+    (body, conv, rep), (want, base, _) = convert_str(deck.format("PIG")), convert_str(deck.format("PI"))
+    assert conv.reduced_physics == base.reduced_physics and "no rotary-inertia element" not in rep.text(), rep.text()
+    assert body == want, body
+    g = A.Geometry()
+    for e in (1, 2, 3):
+        g.add_element(e, "MASS", [1])
+    g.elsets.hold("S", [range(1, 10 ** 9)])
+    g.remove_element(2)
+    assert g.elset("S") == [1, 2, 3]
+    g.elsets.discard("S", {2})
+    assert g.elset("S") == [1, 3]
+
+
+def test_the_gap_note_counts_each_label_once():
+    deck = (HEX_MODEL + "*Nset, nset=MIX, generate\n27, 1, -1\n1, 200001, 2\n5, 5, 1\n0, 150000, 7\n"
+            "-5, 150000, 1\n*Step\n*Static\n*Node print, nset=MIX\nU\n*End Step\n")
+    labels = set()
+    for a, b, c in ((27, 1, -1), (1, 200001, 2), (5, 5, 1), (0, 150000, 7), (-5, 150000, 1)):
+        labels.update(range(a, b + (1 if c > 0 else -1), c))
+    rep = convert_str(deck)[2]
+    assert f"*NSET MIX: {len(labels - set(range(1, 9)))} label(s) of its GENERATE range" in rep.text(), rep.text()
+    for trial in range(200):                    # against the labels written out
+        rng = random.Random(trial)
+        ranges = [range(a, a + rng.randrange(-60, 61), rng.choice((-7, -3, -1, 1, 2, 4, 6, 11)))
+                  for a in (rng.randrange(-40, 90) for _ in range(rng.randrange(1, 6)))]
+        assert A.distinct_labels(ranges) == len({i for r in ranges for i in r}), ranges
+    assert A.distinct_labels([range(1, 10 ** 9, 2), range(2, 10 ** 9, 2), range(1, 10 ** 9, 3)]) == 10 ** 9 - 1
+
+
+def test_a_long_set_takes_the_labels_the_converter_makes():
+    # a range past the mesh holds the nodes and elements made while converting, in their
+    # places, as the range written out would (a circular beam's midside nodes)
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
+            "*Nset, nset=PAST, generate\n{a}, {b}, {c}\n*Nset, nset=PAIR, generate\n{a}, {b}, {c}\n*Nset, nset=PAIR\n1,\n"
+            "*Beam Section, section=CIRC, elset=B, material=M\n0.1\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "*Step\n*Static\n*Boundary\nPAST, 1, 3\n*Node print, nset=PAIR\nU\n*End Step\n")
+    for a, b, c, want in ((1, 100, 1, [1, 2, 3, 4, 5]), (1, 10 ** 7, 1, [1, 2, 3, 4, 5]),
+                          (100, 1, -1, [1, 2, 3, 4, 5]), (10 ** 7, 1, -1, [1, 2, 3, 4, 5])):
+        body, conv, _ = convert_str(deck.format(a=a, b=b, c=c))
+        assert conv.geom.nset("PAST") == (want if c > 0 else want[::-1]), (a, b, conv.geom.nset("PAST"))
+        assert "*NSET, NSET=PAST, GENERATE\n1, 5, 1" in body, body
+    # a held set keeps what the converter takes out of it, and gets what it adds
+    g = A.Geometry()
+    for e in (1, 2, 3):
+        g.add_element(e, "C3D8", [])
+    g.elsets.hold("S", [range(1, 10 ** 9)])
+    g.elsets.discard("S", {2})
+    g.elsets.add("S", [1])
+    g.add_element(4, "MASS", [])
+    assert g.elset("S") == [1, 3, 4, 1]
+    g.remove_element(3)                     # (still a member, as of a set written out)
+    assert g.elset("S") == [1, 3, 4, 1]
+    g.elsets.discard("S", {3})
+    assert g.elset("S") == [1, 4, 1]
+    g.elsets["S"] = [4]
+    g.add_element(5, "MASS", [])
+    assert g.elset("S") == [4]
+
+
+def test_new_labels_come_from_one_counter():
+    # every node and element the converter makes took a pass over the whole mesh for its label
+    g = A.Geometry()
+    for n in (1, 9, 5):
+        g.add_node(n, (0.0, 0.0, 0.0))
+    for e in (7, 2):
+        g.add_element(e, "C3D8", [])
+    assert (g.top_node(), g.top_element()) == (9, 7)
+    for _ in range(3):                          # two users in turn get distinct labels
+        g.add_node(g.top_node() + 1, (0.0, 0.0, 0.0))
+        g.add_element(g.top_element() + 1, "MASS", [1])
+    assert (g.top_node(), g.top_element()) == (12, 10) and len(g.nodes) == 6 and len(g.elements) == 5
+    for e in (10, 9, 8):                        # a freed label is given again, as before
+        g.remove_element(e)
+    assert g.top_element() == 7
+    g.set_aside(7)                              # a connector keeps its label
+    assert g.top_element() == 7 and 7 not in g.elements
+    g.add_node(3, (0.0, 0.0, 0.0))
+    assert g.top_node() == 12
+    g.nodes[13] = (0.0, 0.0, 0.0)               # a write past add_node onto the next label
+    assert g.top_node() == 13
+    # springs, dashpots and point masses on one mesh: no label twice
+    deck = (HEX_MODEL + "*Transform, nset=TOP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+            "*Element, type=SPRING1, elset=SP\n2, 5\n3, 6\n*Element, type=DASHPOT1, elset=DA\n4, 7\n"
+            "*Spring, elset=SP\n1\n100.\n*Dashpot, elset=DA\n2\n10.\n*Step\n*Dynamic\n0.1, 1.\n*End Step\n")
+    deck = deck.replace("*Transform", "*Nset, nset=TOP\n5, 6, 7, 8\n*Transform")
+    body, conv, rep = convert_str(deck)
+    labels = [int(ln.split(",")[0]) for card in ("\n" + body.split("*STEP")[0]).split("\n*NODE\n")[1:]
+              for ln in card.split("\n*", 1)[0].split("\n") if ln[:1].isdigit()]
+    assert labels == list(range(1, 12)), labels
+
+
+def test_converted_loads_meet_their_clashes_through_an_index():
+    # each converted load looked at every other one (16 000 *DLOAD lines on beams: 23 s)
+    def deck(n, extra=""):
+        return ("*Node\n" + "".join(f"{i}, {i - 1}.0, 0., 0.\n" for i in range(1, n + 2)) +
+                "*Element, type=B31, elset=BM\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, n + 1)) +
+                "*Elset, elset=THREE\n3\n*Beam Section, section=RECT, elset=BM, material=M\n0.1, 0.1\n0., 1., 0.\n*Material, name=M\n"
+                "*Elastic\n210000., 0.3\n*Amplitude, name=A\n0., 0., 1., 1.\n*Boundary\n1, 1, 6\n*Step\n*Static\n"
+                "*Dload\n" + "".join(f"{i}, PZ, 1.\n" for i in range(1, n + 1)) + extra + "*End Step\n")
+    _grows_with_the_deck(deck, 600)
+    body, conv, rep = convert_str(deck(6, "*Dload, amplitude=A\nTHREE, PZ, 1.\n"))
+    assert "shares nodes with another converted load (PZ on 2)" in " ".join(rep.text().split()), rep.text()
+    emit = A.EmitState()
+    for k, nodes in enumerate(((1, 2), (3, 4), (2, 3))):
+        key, forces = ("DLOAD", str(k), "PZ"), {(n, 3): 1.0 for n in nodes}
+        emit.nodal_loads[key] = (forces, None)
+    assert [k[1] for k in emit.loads_sharing({(3, 3): 0.0})] == ["1", "2"]
+    emit.nodal_loads[("DLOAD", "0", "PZ")][0][(4, 3)] = 1.0          # forces added to a load
+    emit.index_load(("DLOAD", "0", "PZ"), [(4, 3)], new=False)
+    del emit.nodal_loads[("DLOAD", "2", "PZ")]
+    assert [k[1] for k in emit.loads_sharing({(4, 3): 0.0})] == ["0", "1"]
+
+
+def test_constraint_settling_grows_with_the_deck():
+    # a pass over every later *BOUNDARY for each *EQUATION on a node with a *TRANSFORM, and
+    # over an equation's terms for each term (a distributing coupling on 10 000 nodes: 10 s)
+    def deck(n):
+        nodes = "".join(f"{2 * i + k + 1}, {i}., {k}., 0.\n" for i in range(n) for k in (0, 1))
+        elems = "".join(f"{i + 1}, {2 * i + 1}, {2 * i + 3}, {2 * i + 4}, {2 * i + 2}\n" for i in range(n - 1))
+        return ("*Node, nset=NALL\n" + nodes + "*Element, type=CPS4, elset=E\n" + elems +
+                "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+                "*Transform, nset=NALL\n0.8, 0.6, 0., -0.6, 0.8, 0.\n*Equation\n" +
+                "".join(f"2\n{2 * i + 2}, 2, 1., {2 * i + 1}, 2, -1.\n" for i in range(n)) +
+                "*Boundary\n" + "".join(f"{2 * i + 1}, 1, 1\n" for i in range(n)) + "*Step\n*Static\n*End Step\n")
+    _grows_with_the_deck(deck, 500)
+    assert A.repeated([(1, 1), (2, 1), (1, 1), (1, 2)]) == {(1, 1)} and A.repeated([(1, 1), (1, 2)]) == set()
+
+
+def test_material_planners_grow_with_the_deck():
+    # the planners that add or order material cards went through every card for each material
+    # (2000 materials: 5 s)
+    def deck(n):
+        nodes = "".join(f"{4 * i + j + 1}, {i}., {j % 2}., {j // 2}.\n" for i in range(n + 1) for j in range(4))
+        out = "*Node\n" + nodes
+        for e in range(n):
+            a, b = 4 * e, 4 * e + 4
+            out += (f"*Element, type=C3D8, elset=E{e}\n{e + 1}, {a + 1}, {b + 1}, {b + 2}, {a + 2}, "
+                    f"{a + 3}, {b + 3}, {b + 4}, {a + 4}\n*Solid Section, elset=E{e}, material=M{e}\n"
+                    f"*Material, name=M{e}\n*Creep, law=TIME\n1e-12, 3., 0.\n*Elastic\n1000., 0.3\n")
+        return out + ("*Initial Conditions, type=TEMPERATURE\n1, 20.\n*Step\n*Visco\n0.1, 1.\n*End Step\n"
+                      "*Step\n*Heat Transfer, steady state\n1., 1.\n*End Step\n")
+    _grows_with_the_deck(deck, 300)
+    body = convert_str(deck(3))[0]
+    for m in range(3):
+        cards = body.split(f"*MATERIAL, NAME=M{m}\n")[1].split("*MATERIAL")[0].split("*SOLID")[0]
+        assert re.findall(r"(?m)^\*([A-Z ]+)", cards)[:4] == ["ELASTIC", "CREEP", "CONDUCTIVITY",
+                                                               "SPECIFIC HEAT"], cards
+    blocks = [A.Block("A", {}, []), A.Block("B", {}, []), A.Block("C", {}, [])]
+    a, b, c = blocks
+    edits = A.BlockEdits()
+    edits.insert_after(a, [A.Block("A1", {}, [])])
+    edits.insert_after(a, [A.Block("A0", {}, [])])
+    edits.gone.add(id(b))
+    edits.insert_after(b, [A.Block("B1", {}, [])])
+    edits.instead[id(c)] = [A.Block("C1", {}, []), A.Block("C2", {}, [])]
+    edits.apply(blocks)
+    assert [x.keyword for x in blocks] == ["A", "A0", "A1", "B1", "C1", "C2"]
+
+
+def test_loads_on_numbered_split_elements_name_the_plies_and_replace_earlier_ones():
+    # every face line of a split element made an element set of its own, so a later step's load
+    # on the same face was a second load: the earlier one was given again beside it (ccx: step 2
+    # 48 % off on this deck's shape)
+    nodes = "".join(f"{3 * (2 * k + j) + i + 1}, {i}., {j}., {0.2 * k}\n" for k in (0, 1) for j in (0, 1)
+                    for i in (0, 1, 2))
+    deck = ("*Node\n" + nodes + "*Element, type=SC8R, elset=LAM\n1, 1,2,5,4,7,8,11,10\n2, 2,3,6,5,8,9,12,11\n"
+            "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n2.\n*Shell Section, elset=LAM, composite\n"
+            "0.1, 3, M, 0.\n0.1, 3, M, 90.\n*Surface, name=TOP\n1, S2\n2, S2\n*Surface, name=SIDE\n2, S4\n"
+            "*Boundary\n1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n")
+    for p in (1.0, 2.0):
+        deck += (f"*Step\n*Static\n*Dload\n1, P2, {p}\n2, P4, {p}\n2, GRAV, {p}, 0., 0., -1.\n*Dsload\n"
+                 f"TOP, P, {p / 10}\nSIDE, P, {p / 5}\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert _card_at(body, "*SURFACE, NAME=TOP") == ["3, S2", "4, S2"], body
+    assert _card_at(body, "*SURFACE, NAME=SIDE") == ["2, S4", "4, S4"]
+    assert "given again" not in body
+    second = body.split("*STEP")[2]
+    for line in ("3, P2, 2.0", "2, P4, 2.0", "4, P4, 2.0", "ABQ2CCX_PLIES_2, GRAV, 2.0, 0., 0., -1.",
+                 "3, P2, 0.2", "4, P2, 0.2", "2, P4, 0.4", "4, P4, 0.4"):
+        assert line in second, (line, second)
+    assert "1.0" not in second and body.count("*ELSET, ELSET=ABQ2CCX_PLIES_2") == 1
+    assert not any(name.startswith(("ABQ2CCX_E1_S", "ABQ2CCX_E2_S")) for name in conv.geom.elsets)
+    # one set a set and face, however often the face is named
+    deck = deck.replace("2, S4\n", "LAM, S4\n").replace("2, P4, ", "LAM, P4, ")
+    body, conv, _ = convert_str(deck)
+    assert [n for n in conv.geom.elsets if n.startswith("LAM_S4")] == ["LAM_S4_PLIES"]
+
+
+def test_reading_a_deck_leaves_nothing_for_the_cyclic_collector():
+    # the reader's own recursion held the deck's lines in a cycle, which a conversion (the
+    # collector off) does not free: up to 20 MB kept per conversion in a long-running process
+    fd, path = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(HEX_MODEL + "*Step\n*Static\n*End Step\n")
+    gc.collect()
+    gc.disable()
+    try:
+        report = A.Report()
+        gone = weakref.ref(report)
+        blocks = A.read_blocks(path, report)
+        del report, blocks
+        assert gone() is None
+        result = A.convert_file(path)
+        held = [weakref.ref(result.report), weakref.ref(result.geometry)]
+        del result
+        assert [r() for r in held] == [None, None]
+    finally:
+        gc.enable()
+        os.unlink(path)
+
+
+T190_CUBE = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*ELEMENT, TYPE={etype}, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*MATERIAL, NAME=M
+{mat}{steps}"""
+
+T190_STATIC = "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n*CLOAD\nTOP, 3, 1.\n*END STEP\n"
+T190_HEAT = "*STEP\n*HEAT TRANSFER, STEADY STATE\n*BOUNDARY\nBOT, 11, 11, 0.\nTOP, 11, 11, 1.\n*END STEP\n"
+
+
+def _t190_card(body, head):
+    """The data lines of the live card whose keyword line is ``head``."""
+    rest = body.split("\n" + head + "\n", 1)[1]
+    return [ln for ln in rest.split("\n*", 1)[0].split("\n") if ln and not ln.startswith("**")]
+
+
+def _t190_nums(line):
+    return [float(x) if x.strip() else 0.0 for x in line.split(",")]
+
+
+def test_anisotropic_conductivity_written_in_ccx_order():
+    """B6: *CONDUCTIVITY, TYPE=ANISO passed in Abaqus' order (k11, k12, k22, k13, k23, k33);
+    ccx reads k11, k22, k33, k12, k13, k23 (heat flow along y 0 for 20).  Written in ccx's
+    order, after a DEPENDENCIES collapse too; ORTHO keeps its order, which is ccx's
+    (validate_with_ccx.py conductivity_aniso_order)."""
+    deck = T190_CUBE.format(etype="DC3D8", mat="*CONDUCTIVITY, TYPE=ANISO\n10., 2., 20., 3., 4., 30.\n",
+                            steps=T190_HEAT)
+    body, conv, rep = convert_str(deck)
+    assert _t190_nums(_t190_card(body, "*CONDUCTIVITY, TYPE=ANISO")[0])[:6] == [10., 20., 30., 2., 3., 4.], body
+    assert "constants written in ccx's order" in rep.text()
+    dep = ("*CONDUCTIVITY, TYPE=ANISO, DEPENDENCIES=1\n10., 2., 20., 3., 4., 30., , 0.\n"
+           "99., 98., 97., 96., 95., 94., , 1.\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="DC3D8", mat=dep, steps=T190_HEAT))
+    rows = _t190_card(body, "*CONDUCTIVITY, TYPE=ANISO")
+    assert len(rows) == 1 and _t190_nums(rows[0])[:6] == [10., 20., 30., 2., 3., 4.], rows
+    body, conv, rep = convert_str(T190_CUBE.format(etype="DC3D8", mat="*CONDUCTIVITY, TYPE=ORTHO\n10., 20., 30.\n",
+                                                   steps=T190_HEAT))
+    assert _t190_card(body, "*CONDUCTIVITY, TYPE=ORTHO") == ["10., 20., 30."], body
+
+
+def test_hyperelastic_model_keyword_written_before_n():
+    """B7: ccx applies *HYPERELASTIC's parameters in order, a model keyword resetting N to 1,
+    so 'N=2, OGDEN' ran as a one-term Ogden (stress 0.463 for 0.585 at 20 % stretch): the model keyword is
+    written first.  MODULI (how a *VISCOELASTIC card's moduli are given) is dropped, as on
+    *ELASTIC and *HYPERFOAM (validate_with_ccx.py hyperelastic_parameter_order)."""
+    mat = "*HYPERELASTIC, N=2, MODULI=LONG TERM, OGDEN\n0.8, 2., 0.2, -2., 0.01, 0.01\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+    assert "\n*HYPERELASTIC, OGDEN, N=2\n0.8, 2., 0.2, -2., 0.01, 0.01\n" in body, body
+    assert "model keyword written before N=" in rep.text() and "MODULI=LONG TERM dropped" in rep.text()
+    for mat, head in (("*ELASTIC, MODULI=INSTANTANEOUS\n1000., 0.3\n", "\n*ELASTIC\n1000., 0.3\n"),
+                      ("*HYPERFOAM, N=2, MODULI=LONG TERM\n1., 2., 1., -2., 0., 0.\n", "\n*HYPERFOAM, N=2\n")):
+        body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+        assert head in body and "MODULI" not in body.split("*MATERIAL, NAME=M")[1], body
+
+
+def test_johnson_cook_materials_named_apart_in_9_characters():
+    """B10: ccx stores a Johnson-Cook material as JOHNSONCOOK<name> and finds it for a section
+    by the first 9 characters of the name, so CAE's 'Material-1' and 'Material-2' shared the
+    first one's data (probed: 241 / 241 where 241 / 838 is right).  The second is renamed on
+    its *MATERIAL card and on every card that names it, a composite layer line too
+    (validate_with_ccx.py johnson_cook_material_names); a material without Johnson-Cook keeps
+    its name, as does an orthotropic one with a user creep law unless it clashes too."""
+    two = """*NODE, NSET=NALL
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+11, 2., 0., 0.
+12, 2., 1., 0.
+13, 2., 0., 1.
+14, 2., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EA
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*ELEMENT, TYPE=C3D8, ELSET=EB
+2, 2, 11, 12, 3, 6, 13, 14, 7
+*SOLID SECTION, ELSET=EA, MATERIAL=Material-1
+*SOLID SECTION, ELSET=EB, MATERIAL=Material-2
+*MATERIAL, NAME=Material-1
+*ELASTIC
+210000., 0.3
+*PLASTIC, HARDENING=JOHNSON COOK
+200., 300., 0.5, 1., 1500., 20.
+*MATERIAL, NAME=Material-2
+*ELASTIC
+210000., 0.3
+*PLASTIC, HARDENING=JOHNSON COOK
+800., 300., 0.5, 1., 1500., 20.
+*BOUNDARY
+1, 1, 3
+*STEP, NLGEOM
+*STATIC
+*CLOAD
+7, 3, 1.
+*END STEP
+"""
+    body, conv, rep = convert_str(two)
+    assert "*MATERIAL, NAME=M1_Material-2\n" in body and "*MATERIAL, NAME=Material-1\n" in body, body
+    assert "*SOLID SECTION, ELSET=EB, MATERIAL=M1_Material-2" in body
+    assert "*SOLID SECTION, ELSET=EA, MATERIAL=Material-1" in body
+    assert "Material-2 -> M1_Material-2" in rep.text()
+    # the first without Johnson-Cook: no clash (ccx finds it by its whole name)
+    body, conv, rep = convert_str(two.replace("*PLASTIC, HARDENING=JOHNSON COOK\n200., 300., 0.5, 1., 1500., 20.\n", ""))
+    assert "M1_" not in body
+    # a composite shell layer naming the renamed material
+    shell = two.replace("*SOLID SECTION, ELSET=EB, MATERIAL=Material-2\n",
+                        "*ELEMENT, TYPE=S4, ELSET=SH\n9, 11, 12, 14, 13\n*SHELL SECTION, ELSET=SH, COMPOSITE\n"
+                        "0.1, 3, Material-2\n0.1, 3, Material-1\n*SOLID SECTION, ELSET=EB, MATERIAL=Material-2\n")
+    body, conv, rep = convert_str(shell)
+    assert "M1_Material-2" in body.split("*SHELL SECTION")[1].split("\n*")[0], body
+
+
+def test_creep_dependencies_and_creep_time():
+    """B14: *CREEP with DEPENDENCIES went to ccx as written, which reads the field rows as
+    temperature rows (CEEQ 0.1 where Abaqus at field 0 gives 1e-3): collapsed as other
+    material cards.  TIME= went to ccx unread: dropped; with TIME=CREEP (not Abaqus'
+    default, TOTAL) after a step without creep, warned with the factor and flagged."""
+    creep = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, DEPENDENCIES=1\n1.E-10, 3., 0., , 0.\n1.E-8, 3., 0., , 1.\n"
+    steps = ("*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n1., 1.\n*CLOAD\nTOP, 3, 25.\n*END STEP\n"
+             "*STEP\n*VISCO, CETOL=1.E-6\n0.001, 10., 1.E-8, 0.05\n*END STEP\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=creep, steps=steps))
+    assert "\n*CREEP\n1.E-10, 3., 0.\n" in body or "\n*CREEP\n1.E-10, 3., 0.," in body, body
+    assert "DEPENDENCIES" not in body.split("*MATERIAL, NAME=M")[1]
+    timed = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, TIME=CREEP\n1.E-9, 3., -0.5\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed, steps=steps))
+    assert "TIME=" not in body.split("*MATERIAL, NAME=M")[1].split("*STEP")[0], body
+    assert "creep strain in step 2 is 0.733 times Abaqus'" in rep.text(), rep.text()
+    assert "*CREEP, TIME=CREEP run on the total time" in conv.reduced_physics
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed.replace("TIME=CREEP", "TIME=TOTAL"),
+                                                   steps=steps))
+    assert not any("TIME=CREEP" in x for x in conv.reduced_physics) and "TIME=TOTAL dropped" in rep.text()
+
+
+def test_viscoelastic_warning_names_the_moduli_kept():
+    """R05 #18: *VISCOELASTIC was dropped advising *DAMPING, whatever MODULI= said.  The
+    warning says which moduli ccx keeps (the *ELASTIC as given: long-term by default,
+    MODULI=LONG TERM) and by what factor the instantaneous ones differ (1 / (1 - sum g_i),
+    bulk 1 / (1 - sum k_i)); reduced physics."""
+    mat = "*ELASTIC\n1000., 0.3\n*VISCOELASTIC, TIME=PRONY\n0.3, 0.1, 1.\n0.3, 0.1, 10.\n"
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=T190_STATIC))
+    text = rep.text()
+    assert "ccx keeps the long-term moduli its *ELASTIC gives (MODULI=LONG TERM)" in text, text
+    assert "shear modulus is 2.5 times the long-term one, the bulk modulus 1.25 times" in text
+    assert "*VISCOELASTIC of material M (the long-term moduli kept)" in conv.reduced_physics
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat.replace("*ELASTIC\n", "*ELASTIC, MODULI=INSTANTANEOUS\n"),
+                                                   steps=T190_STATIC))
+    assert "ccx keeps the instantaneous moduli" in rep.text() and "DAMPING" not in rep.text()
+
+
+def test_viscoelastic_and_creep_time_flag_only_what_differs():
+    """PR #54 review: a dropped *VISCOELASTIC flagged reduced physics where the conversion is
+    exact: instantaneous moduli kept and only static steps, long-term ones kept and only
+    *STATIC, LONG TERM steps, and frequency-domain data in a deck without steady-state dynamics
+    (they act only there).  A note there; flagged where some step uses another stiffness.  And
+    creep time counts the transient *SOILS (CONSOLIDATION) only, as Abaqus' page says."""
+    prony = "*VISCOELASTIC, TIME=PRONY\n0.3, 0.1, 1.\n"
+    for mat, steps in (("*ELASTIC, MODULI=INSTANTANEOUS\n1000., 0.3\n" + prony, T190_STATIC),
+                       ("*ELASTIC\n1000., 0.3\n" + prony, T190_STATIC.replace("*STATIC\n", "*STATIC, LONG TERM\n")),
+                       ("*ELASTIC\n1000., 0.3\n*VISCOELASTIC, FREQUENCY=TABULAR\n0.1, 0.1, 0.1, 0.1, 10.\n",
+                        T190_STATIC)):
+        body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=mat, steps=steps))
+        assert not any("VISCOELASTIC" in x for x in conv.reduced_physics), (mat, conv.reduced_physics)
+        assert "\n** *VISCOELASTIC" in body
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat="*ELASTIC\n1000., 0.3\n*VISCOELASTIC, "
+                                                   "FREQUENCY=TABULAR\n0.1, 0.1, 0.1, 0.1, 10.\n", steps=T190_STATIC))
+    assert "frequency-domain data act only in steady-state dynamics steps" in rep.text()
+    # the long-term moduli kept, Abaqus' static step uses the instantaneous ones: flagged
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat="*ELASTIC\n1000., 0.3\n" + prony,
+                                                   steps=T190_STATIC))
+    assert "*VISCOELASTIC of material M (the long-term moduli kept)" in conv.reduced_physics
+    # a steady-state *SOILS step has no creep: creep time lags the total time after it
+    timed = "*ELASTIC\n200000., 0.3\n*CREEP, LAW=TIME, TIME=CREEP\n1.E-9, 3., -0.5\n"
+    steps = ("*BOUNDARY\nBOT, 1, 3\n*STEP\n*SOILS\n1., 1.\n*CLOAD\nTOP, 3, 25.\n*END STEP\n"
+             "*STEP\n*VISCO, CETOL=1.E-6\n0.001, 10., 1.E-8, 0.05\n*END STEP\n")
+    body, conv, rep = convert_str(T190_CUBE.format(etype="C3D8", mat=timed, steps=steps))
+    assert "*CREEP, TIME=CREEP run on the total time" in conv.reduced_physics, rep.text()
+
+
+T187_CUBE = """*NODE, NSET=NALL
+1, 1., 0., 0.
+2, 2., 0., 0.
+3, 2., 1., 0.
+4, 1., 1., 0.
+5, 1., 0., 1.
+6, 2., 0., 1.
+7, 2., 1., 1.
+8, 1., 1., 1.
+11, 2., 2., 0.
+12, 1., 2., 0.
+15, 2., 2., 1.
+16, 1., 2., 1.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+2, 4, 3, 11, 12, 8, 7, 15, 16
+*NSET, NSET=BOT
+1, 2, 3, 4, 11, 12
+*NSET, NSET=TOP
+5, 6, 7, 8, 15, 16
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def _t187_card(body, head):
+    """The data lines of the card whose keyword line is ``head``."""
+    rest = body.split(head + "\n", 1)[1]
+    return [ln for ln in rest.split("\n*", 1)[0].split("\n") if ln and not ln.startswith("**")]
+
+
+def _t187_axes(line):
+    """A distribution line's label and its a, b."""
+    f = [x.strip() for x in line.split(",")]
+    return f[0], tuple(float(x) for x in f[1:4]), tuple(float(x) for x in f[4:7])
+
+
+def _t187_unit(v):
+    n = sum(x * x for x in v) ** 0.5
+    return tuple(x / n for x in v)
+
+
+def _t187_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _t187_close(u, v, tol=1e-9):
+    return all(abs(x - y) < tol for x, y in zip(u, v))
+
+
+def test_z_rectangular_orientation_as_rectangular_points():
+    """B5: ccx reads every system but CYLINDRICAL as rectangular, a on local x; Abaqus' Z
+    RECTANGULAR has a on local z and b in the local x-z plane.  The card passed with no word
+    (zrect.inp: 5.65e-4 where the rectangular twin gives 1.41e-3); it is written as the
+    rectangular points of the same axes, with COORDINATES, NODES, an origin and the rotation
+    line (validate_with_ccx.py z_rectangular_orientation)."""
+    # z' along global x, b along y: x' = y, y' = z' x x' = z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR\n1., 0., 0., 0., 1., 0.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    head = "*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR"
+    a = [float(x) for x in _t187_card(body, head)[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+    assert "Z RECTANGULAR" not in body and "O1" in conv._orient_axes
+    assert "SYSTEM=Z RECTANGULAR (a on local z" in rep.text()
+    # an origin c (measured from), b with a z part (dropped), the rotation line kept
+    ori = ("*ORIENTATION, NAME=O1, SYSTEM=z rectangular\n6., 5., 5., 6., 7., 5., 5., 5., 5.\n"
+           "3, 30.\n")
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    lines = _t187_card(body, head)
+    a = [float(x) for x in lines[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+    assert lines[1].replace(" ", "") in ("3,30.", "3,30"), lines
+    # DEFINITION=NODES: the nodes' coordinates (a = node 2 - node 1 on z', b = node 4 - node 1)
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=NODES\n2, 4, 1\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    a = [float(x) for x in _t187_card(body, head)[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+
+
+def test_user_orientation_commented_out_with_a_flag():
+    """SYSTEM=USER (an ORIENT subroutine) went out without data and ccx stopped ('nonexistent
+    orientation') without a converter message: the card is commented out, the sections that
+    name it lose the name, and a direction-dependent material gets a reduced-physics flag."""
+    body, conv, rep = convert_str(T187_CUBE.format(ori="*ORIENTATION, NAME=O1, SYSTEM=USER\n"))
+    assert "\n** *ORIENTATION, NAME=O1, SYSTEM=USER\n" in body, body
+    assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M\n" in body
+    assert "ORIENT subroutine, which ccx cannot call" in rep.text()
+    assert "*ORIENTATION O1 left out (its sections in global axes)" in conv.reduced_physics
+    iso = T187_CUBE.format(ori="*ORIENTATION, NAME=O1, SYSTEM=USER\n").replace(
+        "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,\n2000.\n",
+        "*ELASTIC\n1000., 0.3\n")
+    body, conv, rep = convert_str(iso)
+    assert "\n** *ORIENTATION, NAME=O1, SYSTEM=USER\n" in body and not conv.reduced_physics
+
+
+def test_spherical_and_turned_cylindrical_orientations_get_per_element_axes():
+    """C13: a spherical system was renamed RECTANGULAR with the same points (a = its centre, the
+    origin: ccx 2.23 and 2.24 exit 255); a cylindrical one lost its additional rotation.  The
+    solid sections that name them get a *DISTRIBUTION of each element's axes at its centre
+    (validate_with_ccx.py spherical_orientation_solid)."""
+    centres = {1: (1.5, 0.5, 0.5), 2: (1.5, 1.5, 0.5)}
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "SPHERICAL" not in body and "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    assert len(lines) == 2, lines
+    for ln in lines:
+        e, a, b = _t187_axes(ln)
+        r = _t187_unit(centres[int(e)])                       # 1 radial
+        t = _t187_unit(_t187_cross((0., 0., 1.), r))           # 2 circumferential
+        assert _t187_close(a, r, 1e-9) and _t187_close(b, t, 1e-9), (ln, r, t)
+    # (one set of axes per element: the block's elements span 31 degrees of the sphere, warned)
+    assert [x for x in conv.reduced_physics if "at element centres" not in x] == []
+    assert "a spherical system -> a *DISTRIBUTION" in rep.text()
+    # cylindrical, turned 30 degrees about 1 (radial): 2 = cos 30 t + sin 30 z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n1, 30.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    c, s = 3 ** 0.5 / 2, 0.5
+    for ln in lines:
+        e, a, b = _t187_axes(ln)
+        p = centres[int(e)]
+        r = _t187_unit((p[0], p[1], 0.))
+        t = _t187_unit(_t187_cross((0., 0., 1.), r))
+        assert _t187_close(a, r) and _t187_close(b, (c * t[0], c * t[1], s)), (ln, r, t)
+    assert [x for x in conv.reduced_physics if "at element centres" not in x] == []
+    assert "additional rotation on a non-rectangular system dropped" not in rep.text()
+
+
+def test_angle_distribution_and_local_directions():
+    """An additional rotation's angle given by a *DISTRIBUTION ('3, ANG') was written as it is
+    (ccx: 'expected angle of rotation'); the solid sections that name it get each element's
+    turned axes, and the angle distribution and its table no card.  Where that cannot be
+    done the rotation is left out, warned and flagged.  LOCAL DIRECTIONS=n reached ccx with
+    its direction lines dropped silently."""
+    dist = ("*DISTRIBUTION, NAME=ANG, LOCATION=ELEMENT, TABLE=TAB\n, 0.\n2, 30.\n"
+            "*DISTRIBUTION TABLE, NAME=TAB\nANGLE\n")
+    ori = dist + "*ORIENTATION, NAME=O1\n0., 1., 0., -1., 0., 0.\n3, ANG\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "ANG\n" not in body.split("*ORIENTATION, NAME=O1\n")[1].split("\n*")[0]
+    assert "NAME=ANG" not in body and "*DISTRIBUTION TABLE" not in body, body
+    got = {int(e): (a, b) for e, a, b in map(_t187_axes, _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES"))}
+    assert _t187_close(got[1][0], (0., 1., 0.)) and _t187_close(got[1][1], (-1., 0., 0.)), got
+    c, s = 3 ** 0.5 / 2, 0.5
+    assert _t187_close(got[2][0], (-s, c, 0.)) and _t187_close(got[2][1], (-c, -s, 0.)), got
+    assert not conv.reduced_physics
+    # a shell section names it: the rotation is left out, warned and flagged
+    shell = T187_CUBE.format(ori=ori).replace(
+        "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n",
+        "*NODE\n21, 0., 0., 5.\n22, 1., 0., 5.\n23, 1., 1., 5.\n24, 0., 1., 5.\n"
+        "*ELEMENT, TYPE=S4, ELSET=SH\n9, 21, 22, 23, 24\n*SHELL SECTION, ELSET=SH, MATERIAL=M, "
+        "ORIENTATION=O1\n0.1\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n").replace(
+        "*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n21, 1, 6\n22, 1, 6\n")
+    body, conv, rep = convert_str(shell)
+    assert "ANG" not in body.split("*ORIENTATION, NAME=O1\n")[1].split("\n*")[0], body
+    assert "its additional rotation's angle is the *DISTRIBUTION ANG" in rep.text()
+    assert conv.reduced_physics
+    # LOCAL DIRECTIONS: the parameter and its lines dropped, with a note
+    ori = ("*ORIENTATION, NAME=O1, LOCAL DIRECTIONS=2\n0., 1., 0., -1., 0., 0.\n3, 0.\n"
+           "1., 0., 0.\n0., 1., 0.\n")
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "LOCAL DIRECTIONS" not in body and "*ORIENTATION, NAME=O1\n0., 1., 0., -1., 0., 0.\n" in body, body
+    assert "LOCAL DIRECTIONS: its local direction lines dropped" in rep.text()
+
+
+def test_orientation_system_and_definition_have_one_reader():
+    """R06 #13: SYSTEM= was read in eight places, each its own way (no strip, startswith, a
+    dead abbreviation list), none knowing Z RECTANGULAR or USER; DEFINITION= likewise; and the
+    distribution label rule (blank / element / element set) three times.  One reader each."""
+    def ori(**p):
+        return A.Block("ORIENTATION", A.OrderedDict((k.replace("_", " "), v) for k, v in p.items()), [])
+    cases = {None: "RECTANGULAR", " rectangular ": "RECTANGULAR", "R": "RECTANGULAR",
+             "Z RECTANGULAR": "Z RECTANGULAR", "z  Rect": "Z RECTANGULAR", "cylindrical": "CYLINDRICAL",
+             "C": "CYLINDRICAL", "Spherical": "SPHERICAL", "USER": "USER"}
+    for v, want in cases.items():
+        assert A.orientation_system(ori(SYSTEM=v) if v else ori()) == want, (v, want)
+    for v, want in {None: "COORDINATES", "coordinates": "COORDINATES", " Nodes": "NODES",
+                    "OFFSET TO NODES": "OFFSET TO NODES", "offset  to nodes": "OFFSET TO NODES"}.items():
+        assert A.orientation_definition(ori(DEFINITION=v) if v else ori()) == want, (v, want)
+    _, conv, _ = convert_str(T187_CUBE.format(ori="*ORIENTATION, NAME=O1\n1., 0., 0., 0., 1., 0.\n"))
+    assert conv._dist_targets("") is None and conv._dist_targets("2") == [2]
+    assert conv._dist_targets("EALL") == [1, 2] and conv._dist_targets("NOSUCH") == []
+
+
+def test_orientation_notes_and_malformed_transforms():
+    """R06 #15: 'additional-rotation line kept (needs ccx >= ~2.15)' was printed for every CAE
+    deck ('3, 0.'); nothing for a zero angle now, and no version hint.  R06 #18: malformed
+    *TRANSFORM cards (no data line, an undefined NSET, TYPE=X, no NSET) reached ccx (which
+    stops on all but the TYPE) without a message: warned and commented out."""
+    ori = "*ORIENTATION, NAME=O1\n1., 0., 0., 0., 1., 0.\n3, 0.\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "additional" not in rep.text().lower() and "2.15" not in rep.text(), rep.text()
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori.replace("3, 0.", "3, 30.")))
+    assert "*ORIENTATION additional rotation kept" in rep.text() and "2.15" not in rep.text()
+    tr = ("*NSET, NSET=MON\n7\n*TRANSFORM, NSET=TOP, TYPE=S\n0., 0., 0., 0., 0., 1.\n"
+          "*TRANSFORM, NSET=MON\n*TRANSFORM, NSET=NOSUCH, TYPE=C\n0., 0., 0., 0., 0., 1.\n"
+          "*TRANSFORM, NSET=BOT, TYPE=X\n1., 0., 0., 0., 1.\n*TRANSFORM, TYPE=C\n0., 0., 0., 0., 0., 1.\n")
+    deck = T187_CUBE.format(ori="").replace(", ORIENTATION=O1", "").replace("*STEP\n", tr + "*STEP\n")
+    body, conv, rep = convert_str(deck)
+    text = rep.text()
+    for why in ("it has no data line (points a and b)", "its node set NOSUCH is not defined or empty",
+                "TYPE=X is not an Abaqus transformation", "it names no node set (NSET=)"):
+        assert f"*TRANSFORM: {why}" in text, (why, text)
+    for card in ("*TRANSFORM, NSET=MON\n", "*TRANSFORM, NSET=NOSUCH, TYPE=C\n",
+                 "*TRANSFORM, NSET=BOT, TYPE=X\n", "*TRANSFORM, TYPE=C\n"):
+        assert "\n** " + card in body and "\n" + card not in body, (card, body)
+    live = [ln for ln in body.split("\n") if ln.startswith("*TRANSFORM")]
+    assert live and all("NSET=ABQ2CCX_TR" in ln or "NSET=TOP" in ln for ln in live), live
+    assert "several *TRANSFORM" not in text
+
+
+T187_SHELL = """*NODE
+21, 1., 0., 3.
+22, 2., 0., 3.
+23, 2., 1., 3.
+24, 1., 1., 3.
+*ELEMENT, TYPE=S4, ELSET=SH
+9, 21, 22, 23, 24
+*SHELL SECTION, ELSET=SH, MATERIAL=M, ORIENTATION=O1
+0.1
+"""
+
+
+def _t187_live(body, kw):
+    return [ln for ln in body.split("\n") if ln.upper().startswith(kw)]
+
+
+def test_spherical_orientation_shared_by_a_solid_and_a_shell():
+    """PR #51 review: a spherical orientation named by a solid and a shell section skipped the
+    per-element route and was written rectangular with the centre as point a (degenerate: ccx
+    2.23 and 2.24 exit 255).  The solid sections get a copy of their own (O1_SOLID) with each
+    element's axes, the shell its axes cards, and the spherical card, which no card ccx reads
+    names any more, is commented out.  Alike for a turned cylindrical system and a
+    distribution angle shared with a shell."""
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    deck = T187_CUBE.format(ori=ori).replace("*BOUNDARY\n", T187_SHELL + "*BOUNDARY\n", 1)
+    body, conv, rep = convert_str(deck)
+    assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1_SOLID" in body, body
+    assert "*ORIENTATION, NAME=O1_SOLID\nO1_AXES\n" in body
+    assert "\n** *ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n" in body
+    assert not any("O1" in ln and "SPHERICAL" in ln for ln in _t187_live(body, "*ORIENTATION"))
+    assert "for its plain solid sections (as O1_SOLID)" in rep.text()
+    assert not any("SPHERICAL written rectangular" in x for x in conv.reduced_physics)
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    assert sorted(int(ln.split(",")[0]) for ln in lines) == [1, 2]          # the solid's elements only
+    # a turned cylindrical system and a distribution angle, shared with the shell
+    for ori in ("*ORIENTATION, NAME=O1, SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n1, 30.\n",
+                "*DISTRIBUTION, NAME=ANG, LOCATION=ELEMENT\n, 0.\n2, 30.\n"
+                "*ORIENTATION, NAME=O1\n0., 1., 0., -1., 0., 0.\n3, ANG\n"):
+        deck = T187_CUBE.format(ori=ori).replace("*BOUNDARY\n", T187_SHELL + "*BOUNDARY\n", 1)
+        body, conv, rep = convert_str(deck)
+        assert "*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1_SOLID" in body, body
+        assert "*ORIENTATION, NAME=O1_SOLID\nO1_AXES\n" in body
+
+
+def test_z_rectangular_orientation_by_distribution():
+    """PR #51 review: a Z RECTANGULAR system given by a *DISTRIBUTION of points was written
+    RECTANGULAR with the raw points (0.716 off its hand-written twin on both ccx versions, no
+    warning): every line's points are converted as the plain card's are."""
+    ori = ("*DISTRIBUTION, NAME=D, LOCATION=ELEMENT, TABLE=TAB\n, 1., 0., 0., 0., 1., 0.\n"
+           "2, 0., 0., 1., 1., 0., 0.\n*DISTRIBUTION TABLE, NAME=TAB\nCOORD3D, COORD3D\n"
+           "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR\nD\n")
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    rows = {}
+    for card in [c for c in body.split("\n*DISTRIBUTION") if c.startswith(", NAME=")]:
+        for ln in card.split("\n")[1:]:
+            if ln.startswith("*") and not ln.startswith("**"):
+                break
+            if ln and not ln.startswith("**"):
+                f = [x.strip() for x in ln.split(",")]
+                rows[f[0]] = [float(x) for x in f[1:7]]
+    # z' = (1, 0, 0), b = (0, 1, 0): x' = (0, 1, 0), y' = z' x x' = (0, 0, 1)
+    assert _t187_close(rows[""], (0., 1., 0., 0., 0., 1.)), rows
+    # z' = (0, 0, 1), b = (1, 0, 0): x' = (1, 0, 0), y' = (0, 1, 0)
+    assert _t187_close(rows["2"], (1., 0., 0., 0., 1., 0.)), rows
+    assert "SYSTEM=Z RECTANGULAR by *DISTRIBUTION D" in rep.text()
+
+
+def test_spherical_orientation_with_no_axes_at_an_element_centre():
+    """PR #51 review: an element whose centre is the sphere's centre has no axes there; with no
+    other element the old degenerate card was written (exit 255).  It takes the axes at its
+    first node, warned that no single set represents it, and flagged; the axes are one set per
+    element (said in the note), and a system that turns them by more than 5 degrees across an
+    element is warned and flagged."""
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n1.5, 0.5, 0.5, 1.5, 0.5, 1.5\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    lines = _t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")
+    e, a, b = _t187_axes([ln for ln in lines if ln.startswith("1,")][0])
+    # node 1 (1, 0, 0) seen from the centre (1.5, 0.5, 0.5): radial (-0.5, -0.5, -0.5)
+    assert _t187_close(a, _t187_unit((-0.5, -0.5, -0.5))), a
+    text = rep.text()
+    assert "no single set of axes represents such an element" in text
+    assert "one set of axes per element, at its centre" in text
+    assert "turns the material directions by up to" in text and "refine the mesh" in text
+    assert any("axes at a node of the elements around its centre" in x for x in conv.reduced_physics)
+    assert not any(ln.startswith("0., 0., 0.") for ln in _t187_card(body, "*ORIENTATION, NAME=O1"))
+
+
+def test_quoted_orientation_values_and_names():
+    """PR #51 review: SYSTEM="Z RECTANGULAR" in quotes was read as RECTANGULAR (2.28 off), and
+    a quoted name gave '*DISTRIBUTION, NAME="SPH O"_AXES': quotes are stripped from SYSTEM= and
+    DEFINITION=, and the names the converter builds come from the unquoted name."""
+    ori = '*ORIENTATION, NAME=O1, SYSTEM="Z RECTANGULAR"\n1., 0., 0., 0., 1., 0.\n'
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    a = [float(x) for x in _t187_card(body, "*ORIENTATION, NAME=O1, SYSTEM=RECTANGULAR")[0].split(",")]
+    assert _t187_close(a, (0., 1., 0., 0., 0., 1.)), a
+    ori = '*ORIENTATION, NAME="SPH O", SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n'
+    deck = T187_CUBE.format(ori=ori).replace("ORIENTATION=O1", 'ORIENTATION="SPH O"')
+    body, conv, rep = convert_str(deck)
+    assert "*DISTRIBUTION, NAME=SPH_O_AXES" in body and '"_AXES' not in body, body
+
+
+def test_z_rectangular_offset_to_nodes_converted_once():
+    """PR #51 re-review: SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES had its axes
+    converted twice (by the offset route, then again by the distribution route: 0.953 off its
+    twin on both ccx versions): the offset route's card is RECTANGULAR once its lines are."""
+    # local nodes 2 - 1 on z', 4 - 1 in the x'-z' plane: element 1 runs from node 1 (1, 0, 0) to
+    # node 2 (2, 0, 0) and node 4 (1, 1, 0): z' = x, x' = y, y' = z' x x' = z
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=Z RECTANGULAR, DEFINITION=OFFSET TO NODES\n2, 4, 1\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    card = [c for c in body.split("\n*DISTRIBUTION") if c.startswith(", NAME=")][0]
+    rows = {}
+    for ln in card.split("\n")[1:]:
+        if ln.startswith("*") and not ln.startswith("**"):
+            break
+        if ln and not ln.startswith("**"):
+            f = [x.strip() for x in ln.split(",")]
+            rows[f[0]] = [float(x) for x in f[1:7]]
+    assert _t187_close(rows["1"], (0., 1., 0., 0., 0., 1.)), rows
+    assert "SYSTEM=Z RECTANGULAR by *DISTRIBUTION" not in rep.text()
+
+
+def test_composite_solid_sections_take_the_per_element_copy():
+    """PR #51 re-review: the plies of a composite *SOLID SECTION kept naming the spherical card
+    (exit 201 with the centre at the origin, unflagged; its rectangular reading elsewhere).
+    A composite solid section whose orientation is the section's ORIENTATION= (layers with an
+    angle or none) or the one every layer names takes the per-element axes as a plain one;
+    the ply split turns them per element by the layers' angles."""
+    sph = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    comp = ("*MATERIAL, NAME=MI\n*ELASTIC\n50000., 0.3\n"
+            "*SOLID SECTION, ELSET=EALL, COMPOSITE\n0.5, , M, O1\n0.5, , MI, O1\n")
+    for sec in (comp, comp.replace("COMPOSITE\n0.5, , M, O1\n0.5, , MI, O1", "COMPOSITE, ORIENTATION=O1\n0.5, , M, 0.\n0.5, , MI,")):
+        deck = T187_CUBE.format(ori=sph).replace("*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n", sec)
+        body, conv, rep = convert_str(deck)
+        live = [ln for ln in body.split("\n") if ln.startswith("*SOLID SECTION")]
+        assert live and not any("ORIENTATION=O1\n" in ln + "\n" for ln in live), live
+        assert not any("SPHERICAL" in ln for ln in _t187_live(body, "*ORIENTATION")), body
+        assert not any("no axes ccx can take" in x or "written rectangular" in x for x in conv.reduced_physics)
+    # a layer naming another orientation as well: the deck's card stays, never unread and silent
+    other = comp.replace("0.5, , MI, O1", "0.5, , MI, O2") + "*ORIENTATION, NAME=O2\n1., 0., 0., 0., 1., 0.\n"
+    deck = T187_CUBE.format(ori=sph).replace("*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1\n", other)
+    body, conv, rep = convert_str(deck)
+    assert "*ORIENTATION O1 (no axes ccx can take)" in conv.reduced_physics, conv.reduced_physics
+    assert "composite solid layers that name O1 stop ccx" in rep.text()
+
+
+T187_ON_AXIS = """*NODE, NSET=NALL
+1, -0.5, -0.5, 1.
+2, 0.5, -0.5, 1.
+3, 0.5, 0.5, 1.
+4, -0.5, 0.5, 1.
+5, -0.5, -0.5, 2.
+6, 0.5, -0.5, 2.
+7, 0.5, 0.5, 2.
+8, -0.5, 0.5, 2.
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL
+0., 0., 0., 0., 0., 1.
+*SOLID SECTION, ELSET=EALL, MATERIAL=M, ORIENTATION=O1
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+*END STEP
+"""
+
+
+def test_element_centred_on_the_axis_keeps_the_axis_direction():
+    """PR #51 re-review: an element centred on the polar axis took its first node's axes (1.09
+    off an integration-point reference), though axis 1, along the pole, is defined at its
+    centre: kept, axis 2 along the global axis least aligned with it (0.21).  An element
+    around the sphere's centre is warned that no single set of axes represents it.  A system
+    that turns the axes exactly 5 degrees across an element is not flagged (round-off)."""
+    body, conv, rep = convert_str(T187_ON_AXIS)
+    e, a, b = _t187_axes(_t187_card(body, "*DISTRIBUTION, NAME=O1_AXES")[0])
+    assert _t187_close(a, (0., 0., 1.)) and _t187_close(b, (1., 0., 0.)), (a, b)
+    assert "lies on its system's axis, where only the axis direction is defined" in rep.text()
+    centred = T187_ON_AXIS.replace(", 1.\n", ", -0.5\n").replace(", 2.\n", ", 0.5\n")
+    body, conv, rep = convert_str(centred)
+    assert "no single set of axes represents such an element" in rep.text(), rep.text()
+    # a 10-degree wedge of a turned cylindrical system: 5 degrees from its centre to its nodes
+    import math as _m
+    c, s = _m.cos(_m.radians(5.0)), _m.sin(_m.radians(5.0))
+    pts = [(1.0 * c, -1.0 * s), (1.1 * c, -1.1 * s), (1.1 * c, 1.1 * s), (1.0 * c, 1.0 * s)]
+    nodes = "".join(f"{i + 1 + 4 * k}, {x!r}, {y!r}, {0.1 * k}\n" for k in (0, 1) for i, (x, y) in enumerate(pts))
+    wedge = T187_ON_AXIS.split("*ELEMENT")[0].split("\n", 1)[0] + "\n" + nodes + "*ELEMENT" + \
+        T187_ON_AXIS.split("*ELEMENT", 1)[1]
+    wedge = wedge.replace("SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n",
+                          "SYSTEM=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n1, 30.\n")
+    body, conv, rep = convert_str(wedge)
+    assert "O1_AXES" in body and "turns the material directions" not in rep.text(), rep.text()
+
+
 # --- task 189: messages and flags that follow the target ccx version -----------------------
 
 def test_turned_expansions_under_nlgeom_flagged_for_223_only():
@@ -30952,9 +32012,13 @@ def test_hyperfoam_n1_messages_follow_the_target():
             "*Boundary\n1, 1, 3\n*Step\n*Frequency\n2\n*End Step\n")
     body, conv, rep = convert_str(deck.format("*Hyperfoam\n2.e6, 2., 0.1\n"), ccx_version="2.24")
     assert "*HYPERFOAM, N=2" in body and "ccx 2.24 solves N=1 too" in rep.text()
-    card = "*Hyperfoam, dependencies=1\n2.e6, 2., 0.1, , 1.\n"
+    # (a card that cannot be rewritten: a row that does not read as numbers; DEPENDENCIES are
+    # collapsed first since task 190, so such a card is rewritten too)
+    card = "*Hyperfoam\nMU1, 2., 0.1\n"
     _, conv, rep = convert_str(deck.format(card))
     assert "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" in conv.reduced_physics
+    body, conv, rep = convert_str(deck.format("*Hyperfoam, dependencies=1\n2.e6, 2., 0.1, , 1.\n"))
+    assert "*HYPERFOAM, N=2" in body and "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" not in conv.reduced_physics
     _, conv, rep = convert_str(deck.format(card), ccx_version="2.24")
     assert "*HYPERFOAM, N=1 (no stiffness in ccx 2.23)" not in conv.reduced_physics and \
         "N=1 kept as written" not in rep.text()
@@ -31183,7 +32247,7 @@ def test_report_counts_the_flags_ccx_224_would_not_have():
             fh.write(deck)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            A.main([src, "--check", "--json"])
+            A.main([src, "--check", "--json", "--ccx-version", "2.23"])
         doc = json.loads(out.getvalue())
         assert doc["reduced_physics_ccx_223"] == ["implicit dynamics from a stressed state on reduced-integration "
                                                   "elements (ccx 2.23 loses the equilibrium)"], doc
@@ -31226,6 +32290,210 @@ def test_review_53_findings():
         A._warn_ccx_version("ccx_new_probe", "2.24", "2.23")
     assert err.getvalue() == ""
 
+
+T187_COMPOSITE = """*NODE, NSET=NALL
+1, 1.5, 0.3, 0.4
+2, 2.5, 0.3, 0.4
+3, 2.5, 1.3, 0.4
+4, 1.5, 1.3, 0.4
+5, 1.5, 0.3, 1.4
+6, 2.5, 0.3, 1.4
+7, 2.5, 1.3, 1.4
+8, 1.5, 1.3, 1.4
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BOT
+1, 2, 3, 4
+*NSET, NSET=TOP
+5, 6, 7, 8
+*MATERIAL, NAME=M
+*ELASTIC, TYPE=ENGINEERING CONSTANTS
+100000., 10000., 5000., 0.3, 0.3, 0.3, 4000., 3000.,
+2000.
+{ori}*SOLID SECTION, ELSET=EALL, COMPOSITE, ORIENTATION=O1{stack}
+0.3333333333, 3, M, 0.
+0.3333333333, 3, M, 45.
+0.3333333333, 3, M, 90.
+*BOUNDARY
+BOT, 1, 3
+*STEP
+*STATIC
+*CLOAD
+TOP, 3, 1.
+TOP, 1, 0.5
+*END STEP
+"""
+
+
+def _t187_turn(f, k, deg):
+    """Frame f (e1, e2, e3) turned about its axis k (1-based) by deg, right-handed."""
+    import math as _m
+    c, s = _m.cos(_m.radians(deg)), _m.sin(_m.radians(deg))
+    j, m = k % 3, (k + 1) % 3
+    e = list(f)
+    e[j] = tuple(c * x + s * y for x, y in zip(f[j], f[m]))
+    e[m] = tuple(-s * x + c * y for x, y in zip(f[j], f[m]))
+    return tuple(e)
+
+
+def test_composite_layer_angles_turn_about_the_orientation_rotation_axis():
+    """PR #51 round four: the per-element copy kept only the distribution, so a composite's
+    layer angles turned about axis 1 whatever the orientation's rotation axis (CAE writes
+    '3, 0.': 0.25-0.47 off per-layer twins on both ccx, no warning).  The copy keeps the axis:
+    each ply's axes are the system's at the element centre turned by the orientation's and
+    the layer's angle about that axis (validate_with_ccx.py spherical_orientation_solid)."""
+    centre = (2.0, 0.8, 0.9)
+    r = _t187_unit(centre)
+    base = (r, _t187_unit(_t187_cross((0., 0., 1.), r)))
+    base = (base[0], base[1], _t187_cross(base[0], base[1]))
+    for k in (1, 2, 3):
+        ori = f"*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n{k}, 10.\n"
+        body, conv, rep = convert_str(T187_COMPOSITE.format(ori=ori, stack=""))
+        want = _t187_turn(_t187_turn(base, k, 10.0), k, 45.0)
+        got = [float(x) for x in _t187_card(body, "*ORIENTATION, NAME=EALL_PLY2_ORI")[0].split(",")]
+        assert _t187_close(got[:3], want[0], 1e-6) and _t187_close(got[3:], want[1], 1e-6), (k, got, want)
+
+
+def test_stack_direction_orientation_and_node_points_on_the_per_element_route():
+    """PR #51 round four: STACK DIRECTION=ORIENTATION on a section given the per-element copy
+    stacked along direction 3, warned ('no fixed axes here'), where Abaqus stacks along the
+    orientation's rotation axis (0.111 off): the copy keeps its system's axes for it.  And a
+    spherical system by DEFINITION=NODES on the per-element route kept DEFINITION=NODES on a
+    card whose data became the distribution: commented out, ccx stopping on its sections."""
+    ori = "*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL\n0., 0., 0., 0., 0., 1.\n"
+    body, conv, rep = convert_str(T187_COMPOSITE.format(ori=ori, stack=", STACK DIRECTION=ORIENTATION"))
+    assert "no fixed axes here" not in rep.text() and "taken as direction 3" not in rep.text(), rep.text()
+    ori = "*NODE\n101, 0., 0., 0.\n102, 0., 0., 1.\n*ORIENTATION, NAME=O1, SYSTEM=SPHERICAL, DEFINITION=NODES\n101, 102\n"
+    body, conv, rep = convert_str(T187_CUBE.format(ori=ori))
+    assert "*ORIENTATION, NAME=O1\nO1_AXES\n" in body, body
+    assert not any("no axes ccx can take" in x for x in conv.reduced_physics), conv.reduced_physics
+
+
+def test_default_target_names_the_cards_that_need_224():
+    # task 194: 2.24 is the default target, so a deck written for 2.24 and run on 2.23 is the
+    # common mistake: the report lists the cards that rely on 2.24 (each after a "needs ccx
+    # 2.24" line) once, --json too, and --run's warning about an older ccx names them
+    import contextlib
+    import json
+    deck = HEX + ("*Material, name=M\n*User Material, constants=2\n210000., 0.3\n*Depvar\n10\n*Solid "
+                  "Section, elset=EALL, material=M\n*Initial Conditions, type=SOLUTION\n"
+                  "EALL, 1., 2., , , , , ,\n8., 9., 10.\n*Step\n*Static\n*End Step\n")
+    body, conv, rep = convert_str(deck, ccx_version=None)
+    assert conv.ccx_target == "2.24" and "** abq2ccx: needs ccx 2.24: ccx 2.23 reads one line of this " \
+        "card (6 state variables of its first point)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
+    assert rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], rep.needs_224
+    said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
+    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24 (*INITIAL CONDITIONS, TYPE=SOLUTION), "
+                    "each after an 'abq2ccx: needs ccx 2.24' line that says how ccx 2.23 differs: on ccx "
+                    "2.23 they give other results, without an error. For ccx 2.23, convert with "
+                    "--ccx-version 2.23."], said
+    _, _, rep = convert_str(deck, ccx_version="2.23")
+    assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
+    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0
+    one = deck.replace("C3D8,", "C3D8R,")
+    body, _, rep = convert_str(one, ccx_version=None)
+    assert "needs ccx 2.24" in body and rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+    body, _, rep = convert_str(one.replace("EALL, 1., 2., , , , , ,\n8., 9., 10.",
+                                           "EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."), ccx_version=None)
+    assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6.\n0., 0., 0., 0.\n" in body \
+        and "needs ccx 2.24" not in body and not rep.needs_224, body
+    _, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n", ccx_version=None)
+    assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
+    fixed = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n*Dynamic, explicit\n" \
+        ", 0.001\n*Boundary\n7, 2, 2\n7, 3, 3\n*End Step\n"
+    _, _, rep = convert_str(fixed, ccx_version=None)
+    assert rep.needs_224 == ["*BOUNDARY, FIXED"], rep.needs_224
+    # an explicit step's output FREQUENCY from 2.24's stable increment (C3D8R: 2.23's is 0.625 /
+    # 0.938 of it; probed on the bar below: 2.23 wrote 32 frames for the 20 asked, 21 with
+    # the 2.23 deck's FREQUENCY=6); a C3D8 bar's is the same on both: no mark
+    with open(os.path.join(EXAMPLES, "explicit_default_output_bar.inp"), encoding="utf-8") as fh:
+        bar = fh.read()
+    body, _, rep = convert_str(bar.replace("type=C3D8,", "type=C3D8R,"), ccx_version=None)
+    assert "** abq2ccx: needs ccx 2.24: FREQUENCY=4 from ccx 2.24's stable increment; ccx 2.23's is " \
+        "smaller here, so it writes this output more often than the deck asks (FREQUENCY=6 for " \
+        "2.23)\n*NODE FILE, FREQUENCY=4\n" in body and rep.needs_224 == ["*NODE FILE, FREQUENCY"], body
+    body, _, rep = convert_str(bar.replace("type=C3D8,", "type=C3D8R,"), ccx_version="2.23")
+    assert "*NODE FILE, FREQUENCY=6\n" in body and "needs ccx" not in body and not rep.needs_224
+    body, _, rep = convert_str(bar, ccx_version=None)
+    assert "needs ccx" not in body and not rep.needs_224
+    # --json, and the terminal's first line
+    d = tempfile.mkdtemp()
+    try:
+        src = os.path.join(d, "deck.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main([src, "--check", "--json"])
+        doc = json.loads(out.getvalue())
+        assert doc["ccx_target"] == "2.24" and doc["needs_ccx_224"] == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            A.main([src, "--check"])
+        said = " ".join(err.getvalue().split())                # (wrapped to the terminal)
+        assert said.startswith(f"abq2ccx {A.__version__}: checked {src} for ccx 2.24 (the default; "
+                               f"--ccx-version 2.23 for ccx 2.23) 8 nodes"), said[:300]
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            A.main([src, "--check", "--ccx-version", "2.23"])
+        said = " ".join(err.getvalue().split())
+        assert said.startswith(f"abq2ccx {A.__version__}: checked {src} for ccx 2.23 8 nodes"), said[:300]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # --run on an older ccx: the cards, and how to convert for it
+    for exe in ("ccx_needs_probe", "ccx_plain_probe", "ccx_dev_probe"):
+        A._ccx_warned.discard(exe)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24", ["*BOUNDARY, FIXED (2)"])
+        A._warn_ccx_version("ccx_plain_probe", "2.23", "2.24", [])
+        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24", ["*BOUNDARY, FIXED"])
+    lines = err.getvalue().splitlines()
+    assert lines[0] == ("abq2ccx: warning: ccx_needs_probe is ccx 2.23, but the deck was converted for "
+                        "ccx 2.24 (--ccx-version): ccx 2.23 gives other results with its card(s) that "
+                        "need ccx 2.24 (*BOUNDARY, FIXED (2); the 'abq2ccx: needs ccx 2.24' lines), "
+                        "without an error. Convert with --ccx-version 2.23, or run a ccx 2.24."), lines[0]
+    assert "no card in it needs ccx 2.24, but it leaves out the warnings and reduced-physics flags of " \
+        "ccx 2.23's own defects. Convert with --ccx-version 2.23" in lines[1], lines[1]
+    assert lines[2].endswith("(--ccx-version names it: 2.23, 2.24); if it is a ccx 2.23, convert with "
+                             "--ccx-version 2.23: ccx 2.23 gives other results with its card(s) that "
+                             "need ccx 2.24 (*BOUNDARY, FIXED; the 'abq2ccx: needs ccx 2.24' lines)."), lines[2]
+
+
+def test_dynamic_step_after_another_with_a_knot_bc_and_an_amplitude_warned():
+    """Task 196: ccx (2.23 and 2.24) leaves the amplitude numbers of a knot's SPCs unset
+    (knotmpc.f) and reads them at a *DYNAMIC step after another step when the deck has an
+    amplitude: a crash there, at random on macOS, every time with conda-forge's 2.24 on Linux
+    and Windows (validate_with_ccx.py transform_knot_dynamic, its twin too).  Warned, not
+    flagged: the folded S4 strip and a B32R cantilever whose dynamic step moves beam nodes,
+    not the same decks with a *STATIC second step."""
+    import validate_with_ccx as V
+    msg = "reads amplitude numbers it never set"
+    for deck in (V.folded_strip_deck(True), V.folded_strip_deck(False)):
+        body, conv, rep = convert_str(deck)
+        assert msg in rep.text() and not any("amplitude" in x for x in conv.reduced_physics), rep.text()
+        body, conv, rep = convert_str(deck.replace("*DYNAMIC\n0.05, 1.\n", "*STATIC\n"))
+        assert msg not in rep.text()
+    beam = ("*NODE, NSET=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0.5, 0., 0.\n5, 1.5, 0., 0.\n"
+            "*ELEMENT, TYPE=B32R, ELSET=B\n1, 1, 4, 2\n2, 2, 5, 3\n*BEAM SECTION, ELSET=B, MATERIAL=M, "
+            "SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n*MATERIAL, NAME=M\n*ELASTIC\n2.1e5, 0.3\n*DENSITY\n7.8e-9\n"
+            "*BOUNDARY\n1, 1, 6\n*STEP\n*STATIC\n*BOUNDARY\n2, 1, 3, 0.005\n3, 1, 3, 0.01\n*END STEP\n"
+            "*STEP\n*DYNAMIC\n0.01, 1.\n*BOUNDARY\n2, 1, 3, 0.01\n3, 1, 3, 0.02\n*END STEP\n")
+    assert msg in convert_str(beam)[2].text()
+    assert msg not in convert_str(beam.replace("*DYNAMIC\n0.01, 1.\n", "*STATIC\n"))[2].text()
+
+
+def test_face_to_face_tabular_flag_follows_the_target():
+    """Task 196: conda-forge's ccx 2.24 build reads a TABULAR pressure-overclosure in face-to-face
+    contact (its fix-f2f-tabular-overclosure patch; probed: 4.29 where 2.23 and upstream's 2.24
+    sources give no contact force).  For a 2.24 target the warning names the builds and the
+    model is not flagged; for 2.23 it is, as before."""
+    si = "*Surface Behavior, pressure-overclosure=TABULAR\n0., 0.\n100., 0.01\n150., 0.02\n"
+    deck = STACKED_CUBES.format(si=si, pair=", type=SURFACE TO SURFACE", proc="*Static", el="C3D8")
+    body, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert not any("TABULAR" in x for x in conv.reduced_physics), conv.reduced_physics
+    assert "conda-forge's 2.24 build is fixed and reads it" in rep.text()
+    body, conv, rep = convert_str(deck, ccx_version="2.23")
+    assert any("TABULAR on a face-to-face pair" in x for x in conv.reduced_physics)
 
 # --- task 189 part 3: ccx 2.24's own defects and what it reads that 2.23 did not ------------
 
