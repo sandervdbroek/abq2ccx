@@ -253,13 +253,13 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   `*ORIENTATION`; a temperature-dependent `*HYPERFOAM`; `*TEMPERATURE, OP=NEW` keeping an earlier
   amplitude. The NLGEOM thermal-expansion problems, FIXED on `*TRANSFORM` nodes, `*DAMAGE
   INITIATION` per material and `*HYPERFOAM` N=1 are right on 2.24 (their warnings are 2.23's).
-* For a 2.24 target: acceleration output `A` in a `*DYNAMIC` step of a deck with a contact pair
+* For a 2.24 target (the default): acceleration output `A` in a `*DYNAMIC` step of a deck with a contact pair
   (2.24 writes it only there); `*MPC LINK` under NLGEOM on beam or shell nodes as `*MPC BEAM`; the
   cards that rely on 2.24 carry "** abq2ccx: needs ccx 2.24". Warned and flagged: implicit dynamics
   on `S4R`, `CPS4R`, `CPE4R`, `CAX4R`, `M3D4R`, `B31R` only, whose integration points 2.24 sizes for
   one while it integrates their mass at eight (results depend on unrelated memory: an S4R
   cantilever's tip 0.25 alone, 0.51 with an unconnected held `C3D8` in the deck, which sizes them
-  right). Warned for 2.23, where ccx stops: Johnson-Cook under shell, beam and membrane sections;
+  right; upstream's 2.24 and conda-forge's alike). Warned for 2.23 (`--ccx-version 2.23`), where ccx stops: Johnson-Cook under shell, beam and membrane sections;
   `*NORMAL` on beam nodes.
 * Older versions gate some cards: `*MEMBRANE SECTION` from 2.14, the `*ORIENTATION` rotation
   line from about 2.15, `C3D8R` hourglass control from 2.3.
