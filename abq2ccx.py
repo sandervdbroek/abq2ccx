@@ -887,8 +887,14 @@ class Report:
         # kept here so deck reading, mesh generation and assembly flattening record it too)
         self.reduced: List[str] = []
         self.reduced_223: List[str] = []    # those ccx 2.24 would not have (Converter._reduces_223)
+        # for a 2.24 target: the ccx 2.23 defects the model would hit there (Converter._check_223)
+        self.would_223: List[str] = []
         # the cards that rely on ccx 2.24 (Converter._needs_224_cards): "*BOUNDARY, FIXED (2)"
         self.needs_224: List[str] = []
+        # ... each with what ccx 2.23 does with it ("*NODE FILE, FREQUENCY: ccx 2.23 writes more
+        # output frames (the same results)"), and those ccx 2.23 cannot read in any form
+        self.needs_224_effects: List[str] = []
+        self.needs_224_any: List[str] = []
         # the instances of a flattened assembly (flatten_assembly): name, part, ccx label
         # ranges, offsets and renamed sets and surfaces
         self.instances: List[dict] = []
@@ -22839,8 +22845,8 @@ class _Materials:
                 notes.append("NSTATV: the largest *DEPVAR in the model (Abaqus: the material's own)")
             for text in notes:
                 self.report.note(f"Abaqus-UMAT interface, {text}.", once=True)
-            if nl and not self.ccx_at_least("2.24"):
-                self._warn_223_umat_orientation(blocks, set(ren))
+            if nl:
+                self._check_223(lambda: self._warn_223_umat_orientation(blocks, set(ren)))
         if not ren:
             return blocks
 
@@ -49310,13 +49316,17 @@ class _PostPasses:
                 continue
             if new:
                 # (ccx 2.23 reads the first point's first line: right only for one point whose
-                # state variables after the 6th are 0)
+                # state variables after the 6th are 0; one point with others is the 2.23 deck's
+                # card too, which loses them as well)
                 try:
-                    lossy = len(rows) > 1 or any(pf(x) != 0.0 for f in rows for x in f[8:] if x)
+                    lossy = any(pf(x) != 0.0 for f in rows for x in f[8:] if x)
                 except ValueError:
                     lossy = True
-                res += ([f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state "
-                         f"variables of its first point)"] if lossy else []) + [out[h]]
+                mark = (f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state variables "
+                        f"of its first point)" if len(rows) > 1 else
+                        f"{NEEDS_224_MARK}: ccx 2.23 reads only 6 of these state variables, in any "
+                        f"form (the deck converted for 2.23 loses the others too)" if lossy else None)
+                res += ([mark] if mark else []) + [out[h]]
             lost = False
             for f in rows:
                 v = (f[2:] + ["0."] * count)[:count]
@@ -52694,10 +52704,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_expansion_as_ortho(blocks)
         self._plan_elastic_expansion(blocks)
         self._check_nlgeom_expansion(blocks)
-        self._warn_223_dynamic_start(blocks)
-        self._warn_223_explicit_mass()
-        self._warn_223_c3d8r_conduction()
-        self._warn_223_hyperfoam_temperature(blocks)
+        self._check_223(lambda: self._warn_223_dynamic_start(blocks))
+        self._check_223(lambda: self._warn_223_explicit_mass())
+        self._check_223(lambda: self._warn_223_c3d8r_conduction())
+        self._check_223(lambda: self._warn_223_hyperfoam_temperature(blocks))
         self._plan_coupled_inertia(blocks)
         self._warn_released_bcs(blocks)
         self._warn_resolved_base(blocks)
@@ -52757,7 +52767,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_dashpot_steps(blocks)            # after _plan_dashpots: its rows
         self._plan_circ_explicit_increment(blocks)
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
-        self._warn_223_f2f_quadratic(blocks)    # (the pairs ccx gets face-to-face)
+        self._check_223(lambda: self._warn_223_f2f_quadratic(blocks))    # (the pairs ccx gets face-to-face)
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
         self._plan_output(blocks)               # last: it reads the final mesh (knot beams too)
@@ -52832,8 +52842,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
-        self._warn_223_modal_steps(deck)        # (the equations and loads as written)
-        self._warn_223_temperature_op_new(deck)
+        self._check_223(lambda: self._warn_223_modal_steps(deck))        # (the equations and loads as written)
+        self._check_223(lambda: self._warn_223_temperature_op_new(deck))
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
@@ -52849,6 +52859,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             self.report.warn("Reduced physics — ccx solves a different model than this Abaqus deck: "
                              + "; ".join(self.reduced_physics) + ". Its results are not the deck's "
                              "own solution (see the warnings above).")
+        if self.report.would_223:
+            names = [w.split(" (")[0] for w in self.report.would_223]
+            self.report.note(f"On ccx 2.23 this model would hit {len(names)} known defect(s) of that "
+                             f"version ({'; '.join(names)}): convert with --ccx-version 2.23 to see them.",
+                             at="")
         if self.report.reduced_223:
             k, n = len(self.report.reduced_223), len(self.reduced_physics)
             self.report.note(f"{k} of these {n} reduced-physics item(s) are ccx 2.23 defects that ccx "
@@ -52866,7 +52881,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         (_solution_layout), an explicit step's output FREQUENCY from 2.24's stable increment
         (_group_control), *BOUNDARY, FIXED on a *TRANSFORM translation (NEEDS_224_FIXED) and a
         *DAMAGE INITIATION that 2.23 gives another material (handle_damage_initiation)."""
-        found: "OrderedDict[str, int]" = OrderedDict()
+        found: "OrderedDict[Tuple[str, bool], int]" = OrderedDict()   # (card, in any form) -> n
         for i, ln in enumerate(out):
             if not ln.startswith(NEEDS_224_MARK):
                 continue
@@ -52876,15 +52891,38 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             kw, params = parse_keyword_line(card.strip())
             name = "*" + kw + "".join(f", {k}" if not v or k != "TYPE" else f", {k}={v.upper()}"
                                       for k, v in params.items() if k in ("TYPE", "FIXED", "FREQUENCY"))
-            found[name] = found.get(name, 0) + 1
-        self.report.needs_224 = [f"{k} ({n})" if n > 1 else k for k, n in found.items()]
+            key = (name, "in any form" in ln)
+            found[key] = found.get(key, 0) + 1
+
+        def effect(name: str, anyform: bool) -> str:
+            if anyform:
+                return "ccx 2.23 reads only 6 state variables of each point, in any form"
+            if name.endswith(", FREQUENCY"):
+                return "ccx 2.23 writes more output frames (the same results)"
+            if "TYPE=SOLUTION" in name:
+                return "ccx 2.23 reads 6 state variables of the first point and starts the rest at 0"
+            if name.endswith(", FIXED"):
+                return "ccx 2.23 holds the global component"
+            if name == "*DAMAGE INITIATION":
+                return "ccx 2.23 gives it to the deck's last material"
+            return "ccx 2.23 runs it to other results"
+        counts: "OrderedDict[str, int]" = OrderedDict()
+        for (name, _anyform), n in found.items():
+            counts[name] = counts.get(name, 0) + n
+        self.report.needs_224 = [f"{k} ({n})" if n > 1 else k for k, n in counts.items()]
+        self.report.needs_224_effects = [f"{k}{f' ({n})' if n > 1 else ''}: {effect(*k_any)}"
+                                         for k_any, n in found.items() for k in (k_any[0],)]
+        self.report.needs_224_any = [k for (k, anyform) in found if anyform]
         if found:
             n = sum(found.values())
-            self.report.note(f"Written for ccx {self.ccx_target}: {n} card(s) rely on ccx 2.24 "
-                             f"({', '.join(self.report.needs_224)}), each after an "
-                             f"'{NEEDS_224_MARK[3:]}' line that says how ccx 2.23 differs: on ccx "
-                             f"2.23 they give other results, without an error. For ccx 2.23, "
-                             f"convert with --ccx-version 2.23.", at="")
+            fix = any(not anyform for (_k, anyform) in found)
+            advice = ("For ccx 2.23, convert with --ccx-version 2.23" + (
+                " (it does not help where ccx 2.23 reads the card in no form)" if self.report.needs_224_any
+                else "") + "." if fix else "Converting for ccx 2.23 does not help: ccx 2.23 reads "
+                "them in no form.")
+            self.report.note(f"Written for ccx {self.ccx_target}: {n} card(s) rely on ccx 2.24, each "
+                             f"after an '{NEEDS_224_MARK[3:]}' line ({'; '.join(self.report.needs_224_effects)}"
+                             f"), without an error on ccx 2.23. {advice}", at="")
 
     def _comma_free_names(self, blocks: List[Block]) -> List[Block]:
         """The deck with every quoted name that holds a comma ("COLD PLATE, ASSY-1") written
@@ -53981,6 +54019,28 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         """_reduces for a ccx 2.23 defect that ccx 2.24 does not have (written for a 2.23
         target only): the report's summary counts them (task 189 item 6)."""
         self.report.reduce(what, ccx_223=True)
+
+    def _check_223(self, check: Callable[[], None]) -> None:
+        """Run ``check``, one of the _warn_223_* checks (E1-E7: a ccx 2.23 defect 2.24 does not
+        have).  For a 2.23 target as it is; for a 2.24 one as for 2.23, its warnings and flags
+        taken back and what it found kept in Report.would_223: the deck's cards are the 2.23
+        deck's there, so on ccx 2.23 it would be wrong as that deck is, only without the
+        warning (one note at the end, --json ccx_223_defects)."""
+        if not self.ccx_at_least("2.24"):
+            check()
+            return
+        rep = self.report
+        saved = (self.ccx_target, len(rep.entries), set(rep._seen), list(rep.reduced),
+                 list(rep.reduced_223), dict(rep.where))
+        self.ccx_target = "2.23"
+        try:
+            check()
+            found = [w for w in rep.reduced_223 if w not in saved[4]]
+        finally:
+            self.ccx_target = saved[0]
+            del rep.entries[saved[1]:]
+            rep._seen, rep.reduced[:], rep.reduced_223[:], rep.where = saved[2], saved[3], saved[4], saved[5]
+        rep.would_223 += [w for w in found if w not in rep.would_223]
 
     @property
     def reduced_physics(self) -> List[str]:
@@ -56846,20 +56906,23 @@ def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = 
                       needs: Sequence[str] = ()) -> None:
     """Say once per executable that ``exe`` is not a ccx version the converter targets, or
     that its version is unknown or older than ``target``, the version the deck was converted
-    for (``needs``: its cards that need ccx 2.24, Report.needs_224)."""
+    for (``needs``: its cards that need ccx 2.24, each with what ccx 2.23 does with it,
+    Report.needs_224_effects)."""
     if exe in _ccx_warned:
         return
-    cards = (f"its card(s) that need ccx 2.24 ({', '.join(needs)}; the '{NEEDS_224_MARK[3:]}' "
+    cards = (f"its card(s) that need ccx 2.24 ({'; '.join(needs)}; the '{NEEDS_224_MARK[3:]}' "
              f"lines)" if needs else "")
+    nofix = bool(needs) and all("in any form" in n for n in needs)
     if version in CCX_VERSIONS:
         if target and _version_key(version) < _version_key(target):
             _ccx_warned.add(exe)
-            what = (f"ccx {version} gives other results with {cards}, without an error" if cards else
+            what = (f"ccx {version} runs {cards} differently, without an error" if cards else
                     f"no card in it needs ccx {target}, but it leaves out the warnings and "
                     f"reduced-physics flags of ccx {version}'s own defects")
+            advice = (f"Run a ccx {target}: converting for {version} does not help there" if nofix else
+                      f"Convert with --ccx-version {version}, or run a ccx {target}")
             sys.stderr.write(f"abq2ccx: warning: {exe} is ccx {version}, but the deck was converted "
-                             f"for ccx {target} (--ccx-version): {what}. Convert with --ccx-version "
-                             f"{version}, or run a ccx {target}.\n")
+                             f"for ccx {target} (--ccx-version): {what}. {advice}.\n")
         return
     _ccx_warned.add(exe)
     known = f"abq2ccx targets ccx {CCX_VERSIONS[0]}-{CCX_VERSIONS[-1]}"
@@ -56867,8 +56930,9 @@ def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = 
     if version == CCX_DEVELOPMENT or not version:
         what = (f"{exe} says it is 'Version {CCX_DEVELOPMENT}' (a build of CalculiX's git sources)"
                 if version else f"could not tell which ccx version {exe} is")
-        old = (f"; if it is a ccx 2.23, convert with --ccx-version 2.23: ccx 2.23 gives other "
-               f"results with {cards}" if cards and target and _version_key(target) >= (2, 24) else "")
+        old = ("; if it is a ccx 2.23, " + ("" if nofix else "convert with --ccx-version 2.23: ") +
+               f"ccx 2.23 runs {cards} differently" if cards and target and _version_key(target) >= (2, 24)
+               else "")
         sys.stderr.write(f"abq2ccx: warning: {what}, so abq2ccx cannot tell which ccx it is{used} "
                          f"(--ccx-version names it: {', '.join(CCX_VERSIONS)}){old}.\n")
     elif _version_key(version) > _version_key(CCX_VERSIONS[-1]):
@@ -57412,6 +57476,7 @@ def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = Non
         "ok": not error and report.n_warnings == 0 and report.n_commented == 0,
         "status": status, "reduced_physics": [] if error else list(report.reduced),
         "reduced_physics_ccx_223": [] if error else list(report.reduced_223),
+        "ccx_223_defects": [] if error else list(report.would_223),
         "needs_ccx_224": [] if error else list(report.needs_224),
         "unknown_keywords": list(report.unknown_keywords),
         "instances": report.instances, "ccx_target": report.ccx_target,
@@ -57609,7 +57674,7 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         sys.stderr.write(f"abq2ccx: ccx not run on {out_path}: --strict findings (exit 3).\n")
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224) \
+                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224_effects) \
         if args.run and wrote and not strict and not empty else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
     code = 1 if empty else 3 if strict else 5 if run and run["code"] else 0

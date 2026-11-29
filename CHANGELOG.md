@@ -1196,6 +1196,14 @@ entries. The GitHub release notes use the same section.
   (5e-21) and `jasiuk_research_group_boundarycond_2` keep theirs: no contact pair uses their
   interaction (their general contact is dropped); `lcharleux_indentation_axi_target` (`#E`)
   is left.
+* **PR 60's review on a 2.24 target** — `_check_223` runs the `_warn_223_*` checks (E1-E7) for a
+  2.24 target as for 2.23, takes their warnings and flags back and keeps what they found in
+  `Report.would_223`: one note "On ccx 2.23 this model would hit k known defect(s) ...: convert
+  with --ccx-version 2.23 to see them", `--json` `ccx_223_defects`. A one-point
+  `TYPE=SOLUTION` card with state variables after the 6th (the same card for both targets: 2.23
+  loses them in either) is marked "in any form" and gets no advice to convert for 2.23
+  (`Report.needs_224_any`). The note on marked cards and `--run`'s warning say per kind what
+  2.23 does (`Report.needs_224_effects`: for an explicit output FREQUENCY only more frames).
 
 ## 1.7.0 (November 2026)
 

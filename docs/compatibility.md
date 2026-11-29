@@ -227,7 +227,12 @@ of the probes on the bundled examples ([testing](testing.md#2-end-to-end--valida
   times on `C3D8I`-based ones, so it writes that much more output: a bar probed with 20 frames
   asked, 32 and 158). Two more exist in the converter: `*BOUNDARY, FIXED` on a `*TRANSFORM`
   node's translation in an explicit step (2.23 holds the global component) and a `*DAMAGE
-  INITIATION` on another material than the deck's last (2.23 gives it to the last one).
+  INITIATION` on another material than the deck's last (2.23 gives it to the last one). A
+  one-point `TYPE=SOLUTION` card with state variables after the 6th is the same for both
+  targets and ccx 2.23 loses them in either: its mark says so, without the advice to convert
+  for 2.23. A deck written for 2.24 that ccx 2.23 would compute wrongly with the same cards
+  (the 2.23 defects flagged for a 2.23 target: implicit dynamics from a stressed state on
+  reduced elements, ...) says so in one note (`--json`: `ccx_223_defects`).
 * For both: `*FRICTION` gets ccx 2.23's default stick slope, half the first material's first
   constant (2.24 applies none and lost the friction: a block pushed sideways under pressure gave
   a tangential reaction mu N = 3.000 on 2.23 and 0 on 2.24), except where that is degenerate:

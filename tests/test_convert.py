@@ -29533,7 +29533,7 @@ def test_initial_solution_written_in_ccxs_layout():
     ic = body.split("*INITIAL CONDITIONS, TYPE=SOLUTION\n")[1].split("\n*")[0].split("\n")
     assert ic[:2] == ["1, 1, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."] and len(ic) == 16 and \
         ic[14:] == ["1, 8, 1., 2., 0., 0., 0., 0.", "0., 8., 9., 10."], ic
-    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION") == 1 and "ccx 2.23 reads 6" not in rep.text()
+    assert body.count("*INITIAL CONDITIONS, TYPE=SOLUTION") == 1 and "ccx 2.23 reads 6 of the" not in rep.text()
     # ccx 2.23 reads a point's first line and then stops reading the card: a card per point; its
     # second line kept only where it holds a value (2.24 reads it, 2.23 skips it: warned)
     body, conv, rep = convert_str(deck.format(rec))
@@ -32383,16 +32383,24 @@ def test_default_target_names_the_cards_that_need_224():
         "card (6 state variables of its first point)\n*INITIAL CONDITIONS, TYPE=SOLUTION\n" in body
     assert rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], rep.needs_224
     said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
-    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24 (*INITIAL CONDITIONS, TYPE=SOLUTION), "
-                    "each after an 'abq2ccx: needs ccx 2.24' line that says how ccx 2.23 differs: on ccx "
-                    "2.23 they give other results, without an error. For ccx 2.23, convert with "
-                    "--ccx-version 2.23."], said
+    assert said == ["Written for ccx 2.24: 1 card(s) rely on ccx 2.24, each after an 'abq2ccx: needs ccx "
+                    "2.24' line (*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads 6 state variables of the "
+                    "first point and starts the rest at 0), without an error on ccx 2.23. For ccx 2.23, "
+                    "convert with --ccx-version 2.23."], said
     _, _, rep = convert_str(deck, ccx_version="2.23")
     assert not rep.needs_224 and not any(m.startswith("Written for") for _, m in rep.entries)
-    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0
+    # one integration point (C3D8R): 2.23 reads its first line, right where variables 7+ are 0;
+    # with others, the 2.23 deck's card is the same and loses them too: no "convert" advice (PR 60)
     one = deck.replace("C3D8,", "C3D8R,")
     body, _, rep = convert_str(one, ccx_version=None)
-    assert "needs ccx 2.24" in body and rep.needs_224 == ["*INITIAL CONDITIONS, TYPE=SOLUTION"]
+    assert "** abq2ccx: needs ccx 2.24: ccx 2.23 reads only 6 of these state variables, in any form (the " \
+        "deck converted for 2.23 loses the others too)\n*INITIAL CONDITIONS" in body and \
+        rep.needs_224 == rep.needs_224_any == ["*INITIAL CONDITIONS, TYPE=SOLUTION"], body
+    said = [m for _, m in rep.entries if m.startswith("Written for ccx 2.24")]
+    assert len(said) == 1 and said[0].endswith("(*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 reads only 6 "
+                                               "state variables of each point, in any form), without an error "
+                                               "on ccx 2.23. Converting for ccx 2.23 does not help: ccx 2.23 "
+                                               "reads them in no form."), said
     body, _, rep = convert_str(one.replace("EALL, 1., 2., , , , , ,\n8., 9., 10.",
                                            "EALL, 1., 2., 3., 4., 5., 6., 0.,\n0., , 0."), ccx_version=None)
     assert "*INITIAL CONDITIONS, TYPE=SOLUTION\n1, 1, 1., 2., 3., 4., 5., 6.\n0., 0., 0., 0.\n" in body \
@@ -32444,19 +32452,28 @@ def test_default_target_names_the_cards_that_need_224():
         A._ccx_warned.discard(exe)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24", ["*BOUNDARY, FIXED (2)"])
+        A._warn_ccx_version("ccx_needs_probe", "2.23", "2.24",
+                            ["*BOUNDARY, FIXED (2): ccx 2.23 holds the global component"])
         A._warn_ccx_version("ccx_plain_probe", "2.23", "2.24", [])
-        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24", ["*BOUNDARY, FIXED"])
+        A._warn_ccx_version("ccx_dev_probe", A.CCX_DEVELOPMENT, "2.24",
+                            ["*NODE FILE, FREQUENCY: ccx 2.23 writes more output frames (the same results)"])
+        A._warn_ccx_version("ccx_any_probe", "2.23", "2.24", ["*INITIAL CONDITIONS, TYPE=SOLUTION: ccx 2.23 "
+                                                              "reads only 6 state variables of each point, in any form"])
     lines = err.getvalue().splitlines()
     assert lines[0] == ("abq2ccx: warning: ccx_needs_probe is ccx 2.23, but the deck was converted for "
-                        "ccx 2.24 (--ccx-version): ccx 2.23 gives other results with its card(s) that "
-                        "need ccx 2.24 (*BOUNDARY, FIXED (2); the 'abq2ccx: needs ccx 2.24' lines), "
-                        "without an error. Convert with --ccx-version 2.23, or run a ccx 2.24."), lines[0]
+                        "ccx 2.24 (--ccx-version): ccx 2.23 runs its card(s) that need ccx 2.24 (*BOUNDARY, "
+                        "FIXED (2): ccx 2.23 holds the global component; the 'abq2ccx: needs ccx 2.24' "
+                        "lines) differently, without an error. Convert with --ccx-version 2.23, or run a "
+                        "ccx 2.24."), lines[0]
     assert "no card in it needs ccx 2.24, but it leaves out the warnings and reduced-physics flags of " \
         "ccx 2.23's own defects. Convert with --ccx-version 2.23" in lines[1], lines[1]
     assert lines[2].endswith("(--ccx-version names it: 2.23, 2.24); if it is a ccx 2.23, convert with "
-                             "--ccx-version 2.23: ccx 2.23 gives other results with its card(s) that "
-                             "need ccx 2.24 (*BOUNDARY, FIXED; the 'abq2ccx: needs ccx 2.24' lines)."), lines[2]
+                             "--ccx-version 2.23: ccx 2.23 runs its card(s) that need ccx 2.24 (*NODE FILE, "
+                             "FREQUENCY: ccx 2.23 writes more output frames (the same results); the "
+                             "'abq2ccx: needs ccx 2.24' lines) differently."), lines[2]
+    assert lines[3].endswith("Run a ccx 2.24: converting for 2.23 does not help there."), lines[3]
+    for exe in ("ccx_needs_probe", "ccx_plain_probe", "ccx_dev_probe", "ccx_any_probe"):
+        A._ccx_warned.discard(exe)
 
 
 def test_dynamic_step_after_another_with_a_knot_bc_and_an_amplitude_warned():
@@ -32667,6 +32684,42 @@ def test_hard_contact_stiffness_repaired_with_the_stick_slope():
     assert body.index("*MATERIAL, NAME=STEEL") < body.index("*MATERIAL, NAME=AAA") and \
         "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "Contact of interaction" not in rep.text()
 
+
+def test_224_target_names_the_223_defects_the_model_would_hit():
+    # PR 60's review: a deck written for 2.24 whose cards are the 2.23 deck's, but which ccx 2.23
+    # computes wrongly (E1-E7), says so once without --run: the checks run as for 2.23, their
+    # warnings and flags taken back (Converter._check_223)
+    import contextlib
+    import json
+    model = HEX_MODEL.replace("*Elastic\n1000., 0.3\n", "*Elastic\n1000., 0.3\n*Density\n1.\n")
+    deck = model.replace("C3D8,", "C3D8R,") + "*Step\n*Static\n*Cload\n7, 2, 1.\n*End Step\n*Step\n*Dynamic\n" \
+        "0.01, 0.1\n*Cload\n7, 2, 1.\n*End Step\n"
+    _, conv, rep = convert_str(deck, ccx_version="2.24")
+    assert not conv.reduced_physics and not rep.reduced_223 and rep.would_223 == [
+        "implicit dynamics from a stressed state on reduced-integration elements (ccx 2.23 loses the "
+        "equilibrium)"] and rep.n_warnings == 0, (rep.would_223, rep.text())
+    said = [m for _, m in rep.entries if m.startswith("On ccx 2.23")]
+    assert said == ["On ccx 2.23 this model would hit 1 known defect(s) of that version (implicit dynamics "
+                    "from a stressed state on reduced-integration elements): convert with --ccx-version 2.23 "
+                    "to see them."], said
+    _, conv, rep = convert_str(deck, ccx_version="2.23")
+    assert not rep.would_223 and rep.reduced_223 and not any(m.startswith("On ccx 2.23") for _, m in rep.entries)
+    _, _, rep = convert_str(deck.replace("C3D8R,", "C3D8,"), ccx_version="2.24")
+    assert not rep.would_223 and not any(m.startswith("On ccx 2.23") for _, m in rep.entries)
+    fd, src = tempfile.mkstemp(suffix=".inp")
+    os.close(fd)
+    try:
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            A.main([src, "--check", "--json"])
+        doc = json.loads(out.getvalue())
+        assert doc["ccx_223_defects"] == ["implicit dynamics from a stressed state on reduced-integration "
+                                          "elements (ccx 2.23 loses the equilibrium)"] and \
+            doc["reduced_physics_ccx_223"] == [], doc
+    finally:
+        os.remove(src)
 
 
 if __name__ == "__main__":
