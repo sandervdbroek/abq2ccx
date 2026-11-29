@@ -6846,6 +6846,98 @@ def face_nearest(ps: Sequence[Vec], p: Vec) -> Tuple[float, float, float]:
     return best
 
 
+# A 6-point rule of degree 4 on a triangle (Dunavant): barycentric coordinates, weight (sum 1).
+_TRI_RULE4 = tuple((bc, w) for al, w in ((0.445948490915965, 0.223381589678011),
+                                        (0.091576213509771, 0.109951743655322))
+                   for bc in ((al, al, 1 - 2 * al), (al, 1 - 2 * al, al), (1 - 2 * al, al, al)))
+
+
+def clip_convex(subject: Sequence[Tuple[float, float]], clip: Sequence[Tuple[float, float]]
+                ) -> List[Tuple[float, float]]:
+    """Polygon ``subject`` (2-D) clipped by convex polygon ``clip`` (counterclockwise):
+    Sutherland-Hodgman."""
+    out = list(subject)
+    for i in range(len(clip)):
+        a, b = clip[i], clip[(i + 1) % len(clip)]
+        inp, out = out, []
+        for j in range(len(inp)):
+            p, q = inp[j], inp[(j + 1) % len(inp)]
+            sp = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            sq = (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])
+            if sp >= 0.0:
+                out.append(p)
+            if (sp >= 0.0) != (sq >= 0.0):
+                t = sp / (sp - sq)
+                out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        if not out:
+            break
+    return out
+
+
+def polygon_area(P: Sequence[Tuple[float, float]]) -> float:
+    """The signed area of 2-D polygon ``P`` (positive counterclockwise)."""
+    return 0.5 * sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
+
+
+def polygon_points(P: Sequence[Tuple[float, float]]) -> List[Tuple[Tuple[float, float], float]]:
+    """Integration points (2-D point, weight) of convex polygon ``P``: a fan of triangles from its
+    first corner, each with _TRI_RULE4 (exact for the products of two bilinear functions on a
+    parallelogram)."""
+    c = P[0]
+    out = []
+    for i in range(1, len(P) - 1):
+        a, b = P[i], P[i + 1]
+        area = abs((a[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (a[1] - c[1])) / 2
+        for (l0, l1, l2), w in _TRI_RULE4:
+            out.append(((l0 * c[0] + l1 * a[0] + l2 * b[0], l0 * c[1] + l1 * a[1] + l2 * b[1]), w * area))
+    return out
+
+
+def linear_face_shape(n: int, a: float, b: float) -> List[float]:
+    """_shape "area" of a 3- or 4-node face, without the derivatives."""
+    if n == 3:
+        return [1.0 - a - b, a, b]
+    return [(1 - a) * (1 - b) / 4, (1 + a) * (1 - b) / 4, (1 + a) * (1 + b) / 4, (1 - a) * (1 + b) / 4]
+
+
+# The dual basis of a linear triangle and of a parallelogram: psi_i = sum_k A_ik phi_k (A = D M^-1)
+_DUAL_TRI = ((3.0, -1.0, -1.0), (-1.0, 3.0, -1.0), (-1.0, -1.0, 3.0))
+_DUAL_PARALLELOGRAM = ((4.0, -2.0, 1.0, -2.0), (-2.0, 4.0, -2.0, 1.0), (1.0, -2.0, 4.0, -2.0), (-2.0, 1.0, -2.0, 4.0))
+
+
+def face_natural_2d(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> Tuple[float, float]:
+    """The face coordinates (_shape "area") of 2-D point ``x`` in the linear face of corners ``P``
+    (3: area coordinates, exact; 4: Newton on the bilinear map)."""
+    if len(P) == 3:
+        (x0, y0), (x1, y1), (x2, y2) = P
+        det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        return (((x[0] - x0) * (y2 - y0) - (x2 - x0) * (x[1] - y0)) / det,
+                ((x1 - x0) * (x[1] - y0) - (x[0] - x0) * (y1 - y0)) / det)
+    u = ((P[1][0] - P[0][0] + P[2][0] - P[3][0]) / 4, (P[1][1] - P[0][1] + P[2][1] - P[3][1]) / 4)
+    v = ((P[3][0] - P[0][0] + P[2][0] - P[1][0]) / 4, (P[3][1] - P[0][1] + P[2][1] - P[1][1]) / 4)
+    det = u[0] * v[1] - u[1] * v[0]
+    skew = abs(P[0][0] - P[1][0] + P[2][0] - P[3][0]) + abs(P[0][1] - P[1][1] + P[2][1] - P[3][1])
+    if skew <= 1e-12 * (abs(u[0]) + abs(u[1]) + abs(v[0]) + abs(v[1])) and det != 0.0:   # (a parallelogram)
+        rx = x[0] - (P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4
+        ry = x[1] - (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4
+        return (rx * v[1] - ry * v[0]) / det, (u[0] * ry - u[1] * rx) / det
+    a = b = 0.0
+    for _ in range(20):
+        N, da, db = _shape("area", 4, a, b)
+        fx = sum(N[i] * P[i][0] for i in range(4)) - x[0]
+        fy = sum(N[i] * P[i][1] for i in range(4)) - x[1]
+        j11, j12 = sum(da[i] * P[i][0] for i in range(4)), sum(db[i] * P[i][0] for i in range(4))
+        j21, j22 = sum(da[i] * P[i][1] for i in range(4)), sum(db[i] * P[i][1] for i in range(4))
+        det = j11 * j22 - j12 * j21
+        if det == 0.0:
+            break
+        sa, sb = (j12 * fy - j22 * fx) / det, (j21 * fx - j11 * fy) / det
+        a, b = a + sa, b + sb
+        if abs(sa) + abs(sb) < 1e-14:
+            break
+    return a, b
+
+
 def ccx_integration_points(typ: str, xyz: Sequence[Vec]) -> Optional[List[Vec]]:
     """Where ccx 2.23 integrates an element of its type ``typ`` on nodes ``xyz``: the
     ELEMENT_IP_COUNT points in its order — for a plane or axisymmetric element those of the
@@ -39643,6 +39735,24 @@ class _Constraints:
         ties: Dict[int, Dict[int, float]] = {}
         gap = 0.0
         keep = [n for n in nodes if n not in mnodes]
+        # surface-to-surface weights (_mortar_weights) where Abaqus uses that formulation: an
+        # Abaqus/Standard deck, element-based slave and master surfaces of linear faces, a *TIE
+        # without TYPE=NODE TO SURFACE (a tied contact pair: TYPE=SURFACE TO SURFACE, its
+        # default being node to surface)
+        form = (b.param("TYPE") or "").replace(" ", "").upper()
+        s2s = not half and not node_based and not self._explicit_deck and all(len(fc[0]) in (3, 4) for fc in faces) \
+            and (form == "SURFACETOSURFACE" if pair else form != "NODETOSURFACE")
+        sfaces: List[List[int]] = []
+        if s2s:
+            types: Dict[str, str] = {}
+            for token, face in sd[1]:
+                for e in self._resolve_elements(token):
+                    fs, corners = self._facet(e, face, types)
+                    if len(fs) != corners or corners not in (3, 4):
+                        s2s = False
+                    sfaces.append(fs)
+        mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
+        s2s_nodes = fell = 0
         for n in keep:
             p = xyz[n]
             best: Optional[Tuple[float, int, float, float]] = None
@@ -39669,6 +39779,15 @@ class _Constraints:
             ws = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
             s = sum(w for _, w in ws)
             ws = [(m, w / s) for m, w in ws]
+            move = ws                               # (ADJUST: the nearest point)
+            if s2s:
+                if n in mortar:
+                    ws = mortar[n]
+                    s2s_nodes += 1
+                else:
+                    fell += 1
+                if rigid and any(m in rigid for m, _ in ws):
+                    return None
             mech = tuple(k for k in dofs if k <= 3)
             if self._transformed and any(m in self._transformed for m in [n] + [m for m, _ in ws]):
                 return None                         # (local DOFs: ccx's tie and the OP=NEW helper form)
@@ -39689,7 +39808,7 @@ class _Constraints:
                 rows.append([(n, 11, 1.0)] + [(m, 11, -w) for m, w in ws])
             ties[n] = dict(ws)
             if adjust:
-                q = tuple(sum(w * xyz[m][k] for m, w in ws) + off[k] for k in range(3))
+                q = tuple(sum(w * xyz[m][k] for m, w in move) + off[k] for k in range(3))
                 if q != tuple(p):
                     moved[n] = q
             else:
@@ -39704,8 +39823,130 @@ class _Constraints:
         for n, q in moved.items():
             xyz[n] = q
         return {"nearest": nearest, "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
-                "moved": len(moved), "shared": len(nodes) - len(keep),
+                "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": s2s_nodes,
+                "fell": fell, "missed": len(missed & set(ties)),
                 "knots": sorted(n for n in knots if n not in self._knots)}
+
+    def _mortar_weights(self, sfaces: List[List[int]], faces: list, grid: dict, cell: float, tol: float
+                        ) -> Tuple[Dict[int, List[Tuple[int, float]]], set]:
+        """Surface-to-surface (dual mortar) weights of the slave nodes of linear slave faces
+        ``sfaces`` on the linear master ``faces`` (_tie_equation_plan's, found through ``grid``):
+        per slave node s, u_s = sum_m (int psi_s N_m dA / int psi_s dA) u_m, one slave node per
+        row, as Abaqus' surface-to-surface constraint "involves only one slave node (and multiple
+        master nodes)" and is "enforced in an average sense over a finite region"; psi the dual
+        basis of the slave face (A = D M^-1), the integrals over each slave face's overlap with
+        the master faces facing it, both projected onto the slave face's plane (along its
+        normal), clipped (clip_convex) and integrated (polygon_points: exact for a uniform
+        field on parallelograms, the patch test).  -> ({node: [(master node, weight)]}, the
+        nodes whose projection along the slave normal misses the master, which Abaqus ties node
+        to surface).  A node without its whole share of slave face covered (an edge, a failed
+        clip, a degenerate face) gets no weights here: its node-to-surface row stays."""
+        xyz = self.geom.nodes
+        num: Dict[int, Dict[int, float]] = {}
+        cov: Dict[int, float] = {}
+        full: Dict[int, float] = {}
+        normal: Dict[int, Vec] = {}
+        near: Dict[int, set] = {}
+        mn = []
+        for fn, ps, _lo, _hi, _d in faces:
+            v = vcross(vsub(ps[2], ps[0]), vsub(ps[3], ps[1])) if len(fn) == 4 else vcross(vsub(ps[1], ps[0]), vsub(ps[2], ps[0]))
+            mn.append(vunit(v) if vnorm(v) > 0.0 else None)
+        for sf in sfaces:
+            P = [xyz[n] for n in sf]
+            v = vcross(vsub(P[2], P[0]), vsub(P[3], P[1])) if len(sf) == 4 else vcross(vsub(P[1], P[0]), vsub(P[2], P[0]))
+            if vnorm(v) == 0.0:
+                continue
+            ns = vunit(v)
+            c = tuple(sum(p[k] for p in P) / len(P) for k in range(3))
+            e1 = vsub(P[1], P[0])
+            e1 = vunit(vsub(e1, vscale(ns, vdot(e1, ns))))
+            e2 = vcross(ns, e1)
+
+            def flat(q: Vec) -> Tuple[float, float]:
+                r = vsub(q, c)
+                return vdot(r, e1), vdot(r, e2)
+            S = [flat(q) for q in P]
+            if polygon_area(S) <= 0.0:
+                continue
+            k_s = len(sf)
+            area = polygon_area(S)
+            if k_s == 3 or abs(S[0][0] - S[1][0] + S[2][0] - S[3][0]) + abs(S[0][1] - S[1][1] + S[2][1] - S[3][1]) \
+                    <= 1e-12 * math.sqrt(area):
+                A = _DUAL_TRI if k_s == 3 else _DUAL_PARALLELOGRAM
+                D = [area / k_s] * k_s
+            else:                                   # (a general quadrilateral: M and D integrated)
+                pts = [(linear_face_shape(4, *face_natural_2d(S, x)), w) for x, w in polygon_points(S)]
+                M = [[sum(ph[i] * ph[j] * w for ph, w in pts) for j in range(4)] for i in range(4)]
+                D = [sum(ph[i] * w for ph, w in pts) for i in range(4)]
+                inv = [small_solve(M, [1.0 if r == j else 0.0 for r in range(4)]) for j in range(4)]
+                if any(col is None for col in inv):
+                    continue
+                A = [[D[i] * inv[k][i] for k in range(4)] for i in range(4)]   # (M symmetric)
+            for i, n in enumerate(sf):
+                full[n] = full.get(n, 0.0) + D[i]
+                normal[n] = vadd(normal.get(n, (0.0, 0.0, 0.0)), ns)
+            lo = [min(q[k] for q in P) - tol for k in range(3)]
+            hi = [max(q[k] for q in P) + tol for k in range(3)]
+            seen: set = set()
+            for key in itertools.product(*[range(math.floor(lo[k] / cell), math.floor(hi[k] / cell) + 1) for k in range(3)]):
+                for j in grid.get(key, ()):
+                    if j in seen:
+                        continue
+                    seen.add(j)
+                    fm, pm, flo, fhi, _ = faces[j]
+                    if mn[j] is None or vdot(mn[j], ns) > -0.1 or any(flo[k] > hi[k] or fhi[k] < lo[k] for k in range(3)):
+                        continue                    # (a master face that does not face the slave face)
+                    Q = [flat(q) for q in pm]
+                    clip = clip_convex(Q, S)
+                    if len(clip) < 3 or abs(polygon_area(clip)) <= 1e-12 * polygon_area(S):
+                        continue
+                    for n in sf:
+                        near.setdefault(n, set()).add(j)
+                    k_m = len(fm)
+                    acc = [[0.0] * k_m for _ in range(k_s)]
+                    for x, w in polygon_points(clip):
+                        phi = linear_face_shape(k_s, *face_natural_2d(S, x))
+                        Nm = linear_face_shape(k_m, *face_natural_2d(Q, x))
+                        for i in range(k_s):
+                            Ai = A[i]
+                            psi = sum(Ai[k] * phi[k] for k in range(k_s)) * w
+                            ai = acc[i]
+                            for jm in range(k_m):
+                                ai[jm] += psi * Nm[jm]
+                    for i, n in enumerate(sf):
+                        cov[n] = cov.get(n, 0.0) + sum(acc[i])
+                        row = num.setdefault(n, {})
+                        for m, v in zip(fm, acc[i]):
+                            row[m] = row.get(m, 0.0) + v
+        out: Dict[int, List[Tuple[int, float]]] = {}
+        missed: set = set()
+        for n, row in num.items():
+            # (Abaqus: node to surface where the projection along the slave normal misses the master)
+            nrm = vunit(normal[n]) if vnorm(normal[n]) > 0.0 else None
+            if nrm is None or not self._normal_hits(xyz[n], nrm, [faces[j][1] for j in near.get(n, ())]):
+                missed.add(n)
+                continue
+            if not (0.999999 * full[n] <= cov.get(n, 0.0) <= 1.000001 * full[n]):
+                continue                            # (part of its region off the master, or twice on it)
+            ws = [(m, v / cov[n]) for m, v in sorted(row.items()) if abs(v / cov[n]) > 1e-9]
+            t = sum(w for _, w in ws)
+            out[n] = [(m, w / t) for m, w in ws]
+        return out, missed
+
+    @staticmethod
+    def _normal_hits(p: Vec, nrm: Vec, polys: List[List[Vec]]) -> bool:
+        """Whether the line through ``p`` along ``nrm`` meets one of the faces ``polys``."""
+        e1 = vcross(nrm, (1.0, 0.0, 0.0) if abs(nrm[0]) < 0.9 else (0.0, 1.0, 0.0))
+        e1 = vunit(e1)
+        e2 = vcross(nrm, e1)
+        for ps in polys:
+            Q = [(vdot(vsub(q, p), e1), vdot(vsub(q, p), e2)) for q in ps]
+            if polygon_area(Q) < 0.0:
+                Q = Q[::-1]
+            if all((Q[(i + 1) % len(Q)][0] - Q[i][0]) * (-Q[i][1]) - (Q[(i + 1) % len(Q)][1] - Q[i][1]) * (-Q[i][0])
+                   >= -1e-9 * (abs(Q[i][0]) + abs(Q[i][1]) + 1e-30) for i in range(len(Q))):
+                return True
+        return False
 
     def _tie_equation_lines(self, label: str, slave: str, master: str, plan: dict) -> List[str]:
         """The cards of a tie line written as *EQUATIONs (_tie_equation_plan), and its note."""
@@ -39713,8 +39954,14 @@ class _Constraints:
         tol = short_real(plan["tol"], 6)
         self.report.note(
             f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
-            f"to their nearest master point (u = sum N_i u_i of that face, Abaqus' node-to-surface "
-            f"rule{', each moved onto it' if plan['moved'] else ''}), {plan['free']} farther than the "
+            f"within the position tolerance of their nearest master point" +
+            (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
+             f"master averaged over each node's share of the slave surface, dual mortar), "
+             f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
+             f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
+             f"falls back, the others at the slave surface's edge or not integrable)"
+             if plan["s2s"] else " (u = sum N_i u_i of that face, Abaqus' node-to-surface rule)") +
+            f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
             f"position tolerance {tol} left free, as in Abaqus" +
             (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
             " — the converter's choice, not ccx's master search.")

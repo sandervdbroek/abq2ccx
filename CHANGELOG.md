@@ -13,6 +13,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Ties across unlike meshes carry a uniform stress exactly.** A tie written as equations now
+  averages the master over each slave node's share of the slave surface, Abaqus/Standard's
+  default (surface-to-surface) formulation, where Abaqus uses it: a uniform stress or
+  temperature gradient across the tie of two unlike meshes comes out exact, where the previous
+  weights (and CalculiX's own tie) were up to 4 % off. Explicit decks, `TYPE=NODE TO SURFACE`,
+  node-based slaves, tied contact pairs and quadratic faces keep the node-to-surface weights.
 * **Ties the converter decides itself.** A `*TIE` or a tied contact pair between solid parts,
   and a solid part tied to a shell's face, is now written as equations that tie each slave node
   within Abaqus' position tolerance to its nearest master point, the other nodes free, as
@@ -39,6 +45,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Surface-to-surface tie weights** — `_mortar_weights` (dual mortar): per linear slave face the
+  master faces facing it are projected onto its plane, clipped (`clip_convex`) and integrated
+  (`polygon_points`, a degree-4 rule on a fan of triangles; `face_natural_2d`), giving
+  u_s = Σ (∫ψ_s N_m / ∫ψ_s) u_m with ψ the slave face's dual basis (closed form on triangles and
+  parallelograms). Applied on linear faces of an Abaqus/Standard deck without `TYPE=NODE TO
+  SURFACE` (a tied pair only with `TYPE=SURFACE TO SURFACE`); per slave node, node to surface
+  where its projection along the slave normal misses the master (as Abaqus) or its share of the
+  slave surface lies partly off it; counted in the tie's note. The tied nodes and ADJUST are
+  unchanged. Validate `tie_s2s_weights` (patch tests through and along the interface, a strip, a
+  quarter tube); `tie_equations_nearest` checks the nearest-point rows with `TYPE=NODE TO
+  SURFACE` and the default weights within 1e-3 of them. 100,000 slave nodes on unlike meshes:
+  35 s, the deck about 1.5 times the node-to-surface one.
 * **Ties as equations** — a planner (`_plan_tie_equations`, `_tie_equation_plan`) takes every
   `*TIE` line and tied `*CONTACT PAIR` line on solid elements (and a solid slave on a shell
   master's sides) and writes per slave node within the tolerance (given; Abaqus' default; a

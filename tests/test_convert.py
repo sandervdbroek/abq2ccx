@@ -36396,6 +36396,62 @@ def test_review_201_the_converters_own_empty_set_gets_a_note():
     assert "ABQ2CCX_ALL_ELEMENTS" not in "\n".join(ln for ln in body.splitlines() if not ln.startswith("**"))
 
 
+def test_clip_and_integrate_polygons():
+    # the pieces of the surface-to-surface weights: a convex clip (Sutherland-Hodgman), a degree-4
+    # rule on a fan of triangles (exact for x^2 y^2 on a square), the face coordinates of a point
+    sq = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    tri = [(0.5, -0.5), (1.5, 0.5), (0.5, 1.5)]
+    clip = A.clip_convex(tri, sq)
+    assert abs(A.polygon_area(clip) - 0.5) < 1e-12 and A.clip_convex([(2.0, 2.0), (3.0, 2.0), (3.0, 3.0)], sq) == []
+    assert abs(sum(w * x * x * y * y for (x, y), w in A.polygon_points(sq)) - 1 / 9) < 1e-14
+    skew = [(0.0, 0.0), (2.0, 0.0), (2.5, 1.0), (0.5, 1.0)]          # (a parallelogram: affine)
+    for P in (skew, [(0.0, 0.0), (2.0, 0.0), (1.8, 1.2), (0.1, 0.9)]):    # (and a general quadrilateral)
+        for a, b in ((0.3, -0.4), (-0.9, 0.7)):
+            N = A.linear_face_shape(4, a, b)
+            x = (sum(N[i] * P[i][0] for i in range(4)), sum(N[i] * P[i][1] for i in range(4)))
+            got = A.face_natural_2d(P, x)
+            assert abs(got[0] - a) < 1e-10 and abs(got[1] - b) < 1e-10, (P, got)
+
+
+def _mortar_rows(deck):
+    """{slave node: {master node: weight}} of a converted deck's DOF-1 tie rows."""
+    body = convert_str(deck)[0]
+    return {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == 1}
+
+
+def test_tie_surface_to_surface_weights():
+    # Abaqus/Standard's default tie is surface-to-surface: the master averaged over each slave
+    # node's share of the slave surface (dual mortar): each row a partition of unity that
+    # reproduces a linear field (the patch test: 4 % for node-to-surface rows on unlike meshes,
+    # probed), the master nodes under the node's slave faces; at the slave surface's edge (part
+    # of a face off the master) a node keeps its node-to-surface row, counted in the note
+    deck = overhang_tie(0.0, allfaces=False)
+    rows = _mortar_rows(deck)
+    xyz = _node_xyz(convert_str(deck)[0])
+    longer = 0
+    for n, ws in rows.items():
+        assert abs(sum(ws.values()) - 1.0) < 1e-9
+        for k in (0, 1):
+            assert abs(sum(w * xyz[m][k] for m, w in ws.items()) - xyz[n][k]) < 1e-9, (n, ws)
+        longer += len(ws) > 4
+    assert longer >= 5
+    notes = " ".join(convert_str(deck)[2].text().split())
+    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 28 with " \
+        "surface-to-surface weights" in notes and ", 7 node to surface" in notes, notes
+    # node to surface where Abaqus ties so: TYPE=NODE TO SURFACE, a tied pair without
+    # TYPE=SURFACE TO SURFACE, an Abaqus/Explicit deck: rows of at most 4 terms (a face's nodes)
+    n2s = (deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"),
+           deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.07\n"),
+           deck.replace("*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-5\n").replace("*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1e-3\n"))
+    for d in n2s:
+        assert rows_ok(d), d[-200:]
+
+
+def rows_ok(deck):
+    rows = _mortar_rows(deck)
+    return rows and all(len(ws) <= 4 for ws in rows.values())
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

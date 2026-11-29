@@ -13530,7 +13530,10 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
     # of the block's edges, so Abaqus' rule ties them all (ccx's search tied none of the others,
     # and the converter followed it until the rule was read): counted, not compared.
     failures = 0
-    text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read()
+    # (node to surface: the slave surface trimmed by hand is a node set, and at the plate's
+    # edge of the block a surface-to-surface node falls back to it anyway)
+    text = open(os.path.join(EXAMPLES, "tie_slave_trimmed.inp"), encoding="utf-8").read().replace(
+        "*Tie, name=BlockOnPlate, adjust=no", "*Tie, name=BlockOnPlate, adjust=no, type=node to surface")
     X, E, SU, TI = tie_deck_parts(text)
     base = {n for e, f in SU["BLOCKBASE"][1] for n in (E[e][1][i] for i in _HEX_FACES[f])}
     lo = [min(X[n][k] for n in base) for k in range(2)]
@@ -14070,8 +14073,17 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
               ("wedge: a 20-degree wedge", mapped_tie("wedge", adeg=20.0)),
               ("interior: master faces between solid elements",
                mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")))
-    for what, deck in shapes:
-        tag = "tie_eq_" + re.sub(r"\W+", "_", what.split(":")[0])
+    # (the nearest-point rows are node to surface: TYPE=NODE TO SURFACE; the default,
+    # surface-to-surface weights on these linear faces, ties the same nodes, the answer within
+    # 1e-3 of it — no conforming reference exists for these shapes: tie_s2s_weights has them)
+    for what, deck0 in shapes:
+      # (the master block held at its whole base: overhang_tie holds one edge, a mechanism whose
+      # answers two weightings cannot be compared by)
+      deck0 = deck0.replace("*NSET, NSET=BOT\n1, 2, 3, 4, 5\n", "*NSET, NSET=BOT, GENERATE\n1, 25, 1\n")
+      for form in ("n2s", "s2s"):
+        deck = re.sub(r"^(\*TIE, NAME=[^\n]*)$", r"\1, TYPE=NODE TO SURFACE", deck0, flags=re.M | re.I) \
+            if form == "n2s" else deck0
+        tag = "tie_eq_" + form + "_" + re.sub(r"\W+", "_", what.split(":")[0])
         nodes = sorted(tie_deck_parts(deck)[0])
         deck = deck.replace("*STEP\n*STATIC\n*END STEP\n", "*NSET, NSET=PALL\n" + "\n".join(
             ", ".join(map(str, nodes[i:i + 16])) for i in range(0, len(nodes), 16)) +
@@ -14083,11 +14095,19 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
         with open(os.path.join(tmp, f"{tag}.inp"), encoding="utf-8") as fh:
             conv = fh.read()
         got = tie_nearest_check(deck, conv, u)
-        ok = bool(got) and all(w == t and b == 0 and m == 0 and e < 1e-6 for w, t, b, m, e in got) and \
-            not any(ln.startswith("*TIE") for ln in conv.splitlines())
-        print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest ({what}): " + "; ".join(
-            f"{t} of {w} within the tolerance tied, {b} beyond it tied, {m} within it untied, nearest-point "
-            f"difference {e:.1e}" for w, t, b, m, e in got))
+        if form == "n2s":
+            n2s_u = u
+            ok = bool(got) and all(w == t and b == 0 and m == 0 and e < 1e-6 for w, t, b, m, e in got)
+            off = ""
+        else:
+            sc = max(math.sqrt(sum(x * x for x in v)) for v in n2s_u.values()) or 1.0
+            apart = max(math.dist(u[n], n2s_u[n]) for n in u if n in n2s_u) / sc
+            ok = bool(got) and all(w == t and b == 0 and m == 0 for w, t, b, m, e in got) and apart < 1e-3
+            off = f"; surface-to-surface weights {apart:.1e} from node to surface"
+        ok = ok and not any(ln.startswith("*TIE") for ln in conv.splitlines())
+        print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest ({what}, {form}): " + "; ".join(
+            f"{t} of {w} within the tolerance tied, {b} beyond it tied, {m} within it untied" +
+            (f", nearest-point difference {e:.1e}" if form == "n2s" else "") for w, t, b, m, e in got) + off)
         failures += 0 if ok else 1
     # a shell master: the blocks tied to its sides through rigid offsets; the soft shell's shear
     # gives their faces the slide F t / (G A) (ccx's own tie put both on one face: slide 0)
@@ -14100,6 +14120,144 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest (blocks on both faces of a soft shell master): "
           f"slide {slide:.5f} vs F t / (G A) {want:.5f}")
     return failures + (0 if ok else 1)
+
+
+def s2s_deck(shape, case, conforming=False, fine=False, n2s=False):
+    """Decks of tie_s2s_weights: "patch", a 3 x 3 x 3 C3D8 block tied on a 2 x 2 x 2 one (case "x",
+    "y", "z": a uniform strain along it; "tx", "tz": a temperature gradient along it); "strip", a
+    cantilever 20 x 2 x 2 cut at x = 10, the free half 3 x 3 across on 2 x 2 (``fine``: 3 x 3 both),
+    a pressure on its top; "curved", a quarter tube of two layers, 12 outer segments on 8 inner
+    (``fine``: 12 both), a pressure inside. ``conforming``: the two parts share their nodes."""
+    nodes, keys, elems = [], {}, {}
+
+    def node(p):
+        k = tuple(round(c, 6) for c in p)
+        if k not in keys or not conforming and k[3:]:
+            keys[k] = len(nodes) + 1
+            nodes.append(f"{len(nodes) + 1}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}")
+        return keys[k]
+
+    def block(name, n, lo, hi, f=lambda x, y, z: (x, y, z)):
+        g = {}
+        for k in range(n[2] + 1):
+            for j in range(n[1] + 1):
+                for i in range(n[0] + 1):
+                    p = f(*[lo[a] + (hi[a] - lo[a]) * (i, j, k)[a] / n[a] for a in range(3)])
+                    key = tuple(round(c, 6) for c in p)
+                    if not conforming and name == "B":
+                        key = key + ("B",)
+                    if key not in keys:
+                        keys[key] = len(nodes) + 1
+                        nodes.append(f"{len(nodes) + 1}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}")
+                    g[i, j, k] = keys[key]
+        elems[name] = [[g[i + a, j + b, k + c] for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                       for k in range(n[2]) for j in range(n[1]) for i in range(n[0])]
+    cyl = lambda r, t, z: (r * math.cos(t), r * math.sin(t), z)
+    if shape == "patch":
+        block("A", (2, 2, 2), (0, 0, 0), (10, 10, 10))
+        block("B", (3, 3, 3), (0, 0, 10), (10, 10, 20))
+        ma, sl = "A, S2", "B, S1"
+    elif shape == "strip":
+        na = 3 if fine else 2
+        block("A", (5, na, na), (0, 0, 0), (10, 2, 2))
+        block("B", (5, na if conforming else 3, na if conforming else 3), (10, 0, 0), (20, 2, 2))
+        ma, sl = "AX, S4", "BX, S6"
+    else:
+        block("A", (1, 12 if fine else 8, 1), (10, 0, 0), (11, math.pi / 2, 1), cyl)
+        block("B", (1, (12 if fine else 8) if conforming else 12, 1), (11, 0, 0), (12, math.pi / 2, 1), cyl)
+        ma, sl = "A, S4", "B, S6"
+    xyz = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:]) for ln in nodes}
+    out = ["*HEADING", f"tie_s2s_weights {shape} {case}", "*NODE, NSET=NALL"] + nodes
+    eid = 0
+    for name, es in elems.items():
+        out.append(f"*ELEMENT, TYPE=C3D8, ELSET={name}")
+        for c in es:
+            eid += 1
+            out.append(f"{eid}, " + ", ".join(map(str, c)))
+    ida = list(range(1, len(elems["A"]) + 1))
+    idb = list(range(len(elems["A"]) + 1, eid + 1))
+    if shape == "strip":                    # (the elements at the cut)
+        out += ["*ELSET, ELSET=AX"] + [str(e) for e in ida if any(abs(xyz[n][0] - 10) < 1e-9 for n in elems["A"][e - 1])]
+        out += ["*ELSET, ELSET=BX"] + [str(e) for e in idb if any(abs(xyz[n][0] - 10) < 1e-9 for n in elems["B"][e - 1 - len(ida)])]
+    on = lambda k, v: [n for n, p in xyz.items() if abs(p[k] - v) < 1e-9]
+    sets = lambda name, ns: [f"*NSET, NSET={name}"] + [", ".join(map(str, ns[i:i + 16])) for i in range(0, len(ns), 16)]
+    if not conforming:
+        out += [f"*SURFACE, NAME=MA\n{ma}", f"*SURFACE, NAME=SL\n{sl}",
+                "*TIE, NAME=T1" + (", TYPE=NODE TO SURFACE" if n2s else ""), "SL, MA"]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "210000., 0.3", "*CONDUCTIVITY", "50.",
+            "*SOLID SECTION, ELSET=A, MATERIAL=M", "*SOLID SECTION, ELSET=B, MATERIAL=M"]
+    if shape == "patch" and not case.startswith("t"):
+        k = "xyz".index(case)
+        hi = 20.0 if k == 2 else 10.0
+        out += sets("X0", on(0, 0)) + sets("Y0", on(1, 0)) + sets("Z0", on(2, 0)) + sets("HI", on(k, hi))
+        out += ["*BOUNDARY", "X0, 1, 1", "Y0, 2, 2", "Z0, 3, 3", "*STEP", "*STATIC", "*BOUNDARY",
+                f"HI, {k + 1}, {k + 1}, {0.001 * hi:.6g}", "*NODE PRINT, NSET=NALL", "U", "*END STEP"]
+    elif shape == "patch":
+        k = "xyz".index(case[1])
+        hi = 20.0 if k == 2 else 10.0
+        out += sets("LO", on(k, 0)) + sets("HI", on(k, hi))
+        out += ["*STEP", "*HEAT TRANSFER, STEADY STATE", "1., 1.", "*BOUNDARY", "LO, 11, 11, 0.",
+                f"HI, 11, 11, {hi:.6g}", "*NODE PRINT, NSET=NALL", "NT", "*END STEP"]
+    elif shape == "strip":
+        top = [e for e in idb if max(xyz[n][2] for n in elems["B"][e - 1 - len(ida)]) > 2 - 1e-9]
+        out += sets("X0", on(0, 0)) + ["*ELSET, ELSET=BTOP"] + [", ".join(map(str, top[i:i + 16])) for i in range(0, len(top), 16)]
+        out += ["*BOUNDARY", "X0, 1, 3", "*STEP", "*STATIC", "*DLOAD", "BTOP, P2, 1.", "*NODE PRINT, NSET=NALL", "U", "*END STEP"]
+    else:
+        out += sets("Y0", on(1, 0)) + sets("X0", on(0, 0))
+        out += ["*BOUNDARY", "Y0, 2, 2", "X0, 1, 1", "NALL, 3, 3", "*STEP", "*STATIC", "*DLOAD", "A, P6, 10.",
+                "*NODE PRINT, NSET=NALL", "U", "*END STEP"]
+    return "\n".join(out) + "\n", xyz
+
+
+@check("tie_s2s_weights", "ties across unlike meshes with surface-to-surface weights: patch tests, a strip, a "
+       "curved interface")
+def check_tie_s2s_weights(ccx, env, tmp, shared):
+    # Abaqus/Standard's default tie is surface-to-surface ("enforces constraints in an average sense
+    # over a finite region"): the converter's dual-mortar weights pass the patch test across a 3 x 3
+    # on 2 x 2 interface (a uniform strain, a temperature gradient: exact in every direction) where
+    # node-to-surface rows (TYPE=NODE TO SURFACE, ccx's own tie alike) are 4.1 % / 2.2 % off through
+    # the interface; a bending strip and a quarter tube cut across unlike meshes come closer to the
+    # mesh of their parts made conforming (probed: 1.33e-3 vs 1.49e-3, 1.44e-2 vs 1.56e-2)
+    review_run = shared["review_run"]
+    failures = 0
+
+    def keyed(xyz, v):
+        return {tuple(round(c, 5) for c in xyz[n]): (x if isinstance(x, list) else [x]) for n, x in v.items() if n in xyz}
+
+    def apart(got, ref):
+        ks = [k for k in got if k in ref]
+        sc = max(math.sqrt(sum(x * x for x in ref[k])) for k in ks)
+        return max(math.sqrt(sum((a - b) ** 2 for a, b in zip(got[k], ref[k]))) for k in ks) / sc
+    for case in ("x", "y", "z", "tx", "tz"):
+        errs = []
+        for n2s in (False, True):
+            text, xyz = s2s_deck("patch", case, n2s=n2s)
+            read = dat_last_temperatures if case.startswith("t") else dat_displacements
+            v = review_run(text, f"tie_s2s_patch_{case}_{'n2s' if n2s else 's2s'}", read)
+            if not v:
+                errs.append(math.inf)
+                continue
+            k = "xyz".index(case[-1])
+            exact = {key: ([key[k]] if case.startswith("t") else
+                           [1e-3 * key[a] if a == k else -0.3e-3 * key[a] for a in range(3)]) for key in keyed(xyz, v)}
+            errs.append(apart(keyed(xyz, v), exact))
+        ok = errs[0] < 1e-6 and (errs[1] > 1e-2 if case in ("z", "tz") else errs[1] < 1e-6)
+        print(f"{'PASS' if ok else 'FAIL'}  tie_s2s_weights (patch, {'a temperature gradient' if case.startswith('t') else 'a uniform strain'} "
+              f"along {case[-1]}): surface-to-surface {errs[0]:.1e} off the closed form, node to surface {errs[1]:.1e}")
+        failures += 0 if ok else 1
+    for shape in ("strip", "curved"):
+        ref_text, ref_xyz = s2s_deck(shape, "", conforming=True)
+        ref = review_run(ref_text, f"tie_s2s_{shape}_ref", dat_displacements)
+        errs = []
+        for n2s in (False, True):
+            text, xyz = s2s_deck(shape, "", n2s=n2s)
+            v = review_run(text, f"tie_s2s_{shape}_{'n2s' if n2s else 's2s'}", dat_displacements)
+            errs.append(apart(keyed(xyz, v), keyed(ref_xyz, ref)) if v and ref else math.inf)
+        ok = errs[0] < errs[1] < math.inf
+        print(f"{'PASS' if ok else 'FAIL'}  tie_s2s_weights ({'a bending strip cut' if shape == 'strip' else 'a quarter tube of two layers'} "
+              f"across unlike meshes): surface-to-surface {errs[0]:.3g} off its parts made conforming, node to surface {errs[1]:.3g}")
+        failures += 0 if ok else 1
+    return failures
 
 
 @check("tie_equation_procedures", "two blocks tied by the converter's equations vs merged: frequency, "
