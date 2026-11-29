@@ -1142,9 +1142,11 @@ entries. The GitHub release notes use the same section.
 * **Review follow-ups** (task 197; the list with each item's state is in the hand-over)
   - `handle_dashpot`: a `*DASHPOT` card whose DASHPOT1 / DASHPOT2 elements were all left out is
     commented out (ccx stopped on the empty set).
-  - Composite solid sections on the per-element orientation route: a cylindrical system without
-    a turn (`3, 0.` or no rotation line) and a layup whose layers name another orientation take
-    it (ccx exited 201 on both).
+  - Composite solid sections on the per-element orientation route: on a cylindrical system
+    without a turn (`3, 0.` or no rotation line), those whose layers turn the axes by an angle
+    (`_layers_turn`; layers naming the section's orientation or leaving it blank keep ccx's own
+    `CYLINDRICAL` card, exact), and a layup whose layers name another orientation (ccx exited
+    201 on both).
   - `_check_mode_count`: a `*FREQUENCY` / `*BUCKLE` count that is not a positive whole number is
     warned (Abaqus rejects it, ccx stops).
   - `_warn_explicit_membranes`, `_warn_structural_base_motion`: membranes in an explicit dynamic
@@ -1159,14 +1161,20 @@ entries. The GitHub release notes use the same section.
     (yield 10 at -100 and 30 at 100: 10 before, 20 now, on 2.23 and 2.24).
   - `_mohr_coulomb_last`: ccx gives `*MOHR COULOMB` to the last material it counts, so the
     Mohr-Coulomb material is written after the others (-100 before, -17.32 now on 2.23); with a
-    `*SURFACE INTERACTION` (a material for ccx, counted after them) or two Mohr-Coulomb
-    materials it cannot be, warned and flagged.
+    `*SURFACE INTERACTION` (a material for ccx, counted after them) or two used Mohr-Coulomb
+    materials it cannot be, warned and flagged. A Mohr-Coulomb material no section uses: its
+    Mohr-Coulomb cards commented out (a note). ccx 2.23 gives `*DAMAGE INITIATION` to the last
+    material too: for a 2.23 target another material's Johnson-Cook card is left out with its
+    `DUCT` output (`_mc_last`), for a 2.24 one it is marked as needing 2.24.
+  - `by_size` / `size_key`: equation terms ordered by size to 10 significant digits, equal ones
+    in their given order (symmetric coupling nodes came in another order on Windows).
   - No false weights flag on the sources of a `*SURFACE, COMBINE` that only a distributing
     coupling reads (the combined lines carry the weights).
   - docs/compatibility.md: the unverified "rotation line from about 2.15" claim is removed.
-  - Corpus: 2 decks change, neither gated: idaholab_fundation_norsand (its Mohr-Coulomb
-    material written last), idaholab_hopper_hypoplastic (the new Mohr-Coulomb flag beside its
-    contact interactions).
+  - Corpus: 2 decks change cards, neither gated: idaholab_fundation_norsand and
+    idaholab_hopper_hypoplastic, whose Mohr-Coulomb material no section uses (its cards
+    commented out: ccx gave them to the NorSand user material, and to a surface interaction);
+    2 more only in a note's wording; no flag changes.
 
 * **ccx 2.24 is the default target** (task 194) — `CCX_TARGET_DEFAULT = "2.24"`; a build that
   says "Version DEVELOPMENT", or whose version cannot be read, gets it too (the git sources have
