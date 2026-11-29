@@ -9,10 +9,27 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
-## Unreleased
+## 1.8.1 (November 2026)
 
 ### Overview
 
+Ties are the main change: where the converter can, it now decides a tie itself, as Abaqus
+does, instead of leaving it to CalculiX's own tie search.
+
+* **Ties the converter decides itself.** A `*TIE` or a tied contact pair between solid parts,
+  and a solid part tied to a shell's face, is now written as equations that tie each slave node
+  within Abaqus' position tolerance to its nearest master point, the other nodes free, as
+  Abaqus does. CalculiX's own tie search is no longer used for them: it could tie an overhang
+  beyond the tolerance, tie nodes through a thin part, across a channel or to a wedge's other
+  face, mix the tolerances of a deck's ties, drop the tie at a node with a boundary condition,
+  and tie both sides of a shell to one face. Ties of shells, membranes and plane elements keep
+  their previous forms.
+* **Ties across unlike meshes carry a uniform stress exactly.** A tie written as equations now
+  averages the master over each slave node's share of the slave surface, Abaqus/Standard's
+  default (surface-to-surface) formulation, where Abaqus uses it: a uniform stress or
+  temperature gradient across the tie of two unlike meshes comes out exact, where the previous
+  weights (and CalculiX's own tie) were up to 4 % off. Explicit decks, `TYPE=NODE TO SURFACE`,
+  node-based slaves, tied contact pairs and quadratic faces keep the node-to-surface weights.
 * **Shell skins tied to solids by equations too.** A shell surface tied to the face of a solid
   part (a skin on a block, a shell edge standing on a solid face) is now written as equations
   on the shell nodes' translations, like the solid ties: CalculiX's own tie is no longer used
@@ -23,20 +40,6 @@ entries. The GitHub release notes use the same section. A version with many chan
   and heat-transfer or Abaqus/Explicit decks keep their previous forms. A tie whose slave nodes
   all sit on master nodes (triangles on quadrilaterals, say) now ties each to its master node,
   exactly as a merged mesh; the averaged weights were up to 4 % off there.
-* **Ties across unlike meshes carry a uniform stress exactly.** A tie written as equations now
-  averages the master over each slave node's share of the slave surface, Abaqus/Standard's
-  default (surface-to-surface) formulation, where Abaqus uses it: a uniform stress or
-  temperature gradient across the tie of two unlike meshes comes out exact, where the previous
-  weights (and CalculiX's own tie) were up to 4 % off. Explicit decks, `TYPE=NODE TO SURFACE`,
-  node-based slaves, tied contact pairs and quadratic faces keep the node-to-surface weights.
-* **Ties the converter decides itself.** A `*TIE` or a tied contact pair between solid parts,
-  and a solid part tied to a shell's face, is now written as equations that tie each slave node
-  within Abaqus' position tolerance to its nearest master point, the other nodes free, as
-  Abaqus does. CalculiX's own tie search is no longer used for them: it could tie an overhang
-  beyond the tolerance, tie nodes through a thin part, across a channel or to a wedge's other
-  face, mix the tolerances of a deck's ties, drop the tie at a node with a boundary condition,
-  and tie both sides of a shell to one face. Ties of shells, membranes and plane elements keep
-  their previous forms.
 * **Counts and messages that match what you read.** The numbers of warnings and notes from
   `--json` and `--summary` are now those the report shows (a message repeated at several places
   counts once). **This changes the numbers a script reads:** `counts.warnings` and
@@ -52,6 +55,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   miss part of the force, and warns where a held tie slave node leaves ccx's model without that
   tie in the held direction. A false warning on connectors held by a connector to ground is
   gone, and a Johnson-Cook damage card beside a contact interaction no longer stops ccx 2.23.
+* **Upgrading from 1.8.0.** Results change, on purpose, for decks with a `*TIE` or a tied
+  contact pair on solid parts or of a shell skin on a solid: the tie is written as equations
+  (the converted deck is larger), and across unlike meshes its weights are the
+  surface-to-surface ones. The warning and note counts in `--json` and `--summary` have a
+  new meaning (see above).
 
 ### Details
 
