@@ -35645,6 +35645,28 @@ def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
     assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
     body, _, rep = convert_str(_skin())
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"] and not _tie_notes(rep)
+    # a tied node with a *TRANSFORM: its local DOFs and an OP=NEW's helper form know ccx's tie
+    tr = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
+                                                    "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n")
+    body, _, rep = convert_str(tr)
+    assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
+
+
+def test_tie_equations_leave_free_what_misses_the_master():
+    # a position tolerance far above Abaqus' default reaches nodes well beyond the master's edge:
+    # their projection misses it (ccx ties none, Abaqus' surface ends there): free, the rows those
+    # of the default tolerance; a row whose DOFs are all held or eliminated elsewhere (a node of a
+    # held master node's coupling): left out, as ccx's tie skips such a DOF
+    deck = overhang_tie(0.0, allfaces=False)
+    wide = deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, POSITION TOLERANCE=100.\n")
+    assert _eq_rows(convert_str(wide)[0]) == _eq_rows(convert_str(deck)[0])
+    held = deck.replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n*NSET, NSET=CP\n60\n*SURFACE, NAME=CPS, "
+                        "TYPE=NODE\nCP\n*NODE\n900, 5., 5., 5.\n*COUPLING, CONSTRAINT NAME=C, REF NODE=900, "
+                        "SURFACE=CPS\n*KINEMATIC\n*BOUNDARY\n900, 1, 6\n*NSET, NSET=MH\n" +
+                        ", ".join(map(str, range(26, 51))) + "\n*BOUNDARY\nMH, 1, 3\n")
+    body, _, rep = convert_str(held)
+    assert "row(s) left out whose every DOF has a *BOUNDARY or is eliminated" in " ".join(rep.text().split())
+    assert "Possible overconstraint" not in rep.text()
 
 
 def test_tie_on_a_shell_master_through_a_rigid_offset():

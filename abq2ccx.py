@@ -39426,6 +39426,10 @@ class _Constraints:
                     knots += [n for n in plan["knots"] if n not in knots]
         if knots:                                   # (a shell master's rotations: _tie_equation_plan)
             self._add_knot_beams([n for n in knots if n not in self._knots], blocks)
+        # (a row _settle_dependents cannot settle, every DOF held or eliminated elsewhere: left
+        # out there, as ccx's own tie skips such a DOF)
+        self._tie_row_dofs = {frozenset((n, d) for n, d, _ in rw) for plan in self._tie_eq.values()
+                              for rw in plan["rows"]}
 
     @staticmethod
     def _tie_eq_key(b: Block, fields: Sequence[str]) -> Tuple[object, Tuple[str, ...]]:
@@ -39436,8 +39440,9 @@ class _Constraints:
     def _tie_equation_plan(self, slave: str, master: str, b: Block, pair: bool,
                            dofs: Tuple[int, ...], solid: Dict[int, bool]) -> Optional[dict]:
         """The *EQUATIONs of tie line ``slave, master`` of card ``b`` (_plan_tie_equations), or
-        None where the line stays ccx's *TIE: not on solid elements alone, a node with a
-        *TRANSFORM whose axes the rows cannot use, ADJUST=NO with a gap in a deck that runs
+        None where the line stays ccx's *TIE: not on solid elements alone, a tied node with a
+        *TRANSFORM (a BC on its local DOFs before a *BOUNDARY, OP=NEW: the helper form of
+        _opnew_loosened, which knows ccx's tie), ADJUST=NO with a gap in a deck that runs
         NLGEOM (the rows keep the gap vector unturned, as ccx's tie does).  Abaqus' rules
         ('Mesh tie constraints'): the slave nodes but the master's own ('Any nodes shared
         between the slave and master surfaces will not be tied'); the given position
@@ -39514,6 +39519,10 @@ class _Constraints:
             for key in itertools.product(*[range(math.floor((lo[k] - tol) / cell),
                                                  math.floor((hi[k] + tol) / cell) + 1) for k in range(3)]):
                 grid.setdefault(key, []).append(i)
+        # a node farther along the face than this beyond the master's edge stays free: its
+        # projection misses the master (ccx: 2.5 % of a triangle's size; Abaqus' surfaces end
+        # there) — only a tolerance above Abaqus' default reaches so far
+        reach = 0.1 * self._mean_diagonal([fc[1] for fc in faces])
         rows: List[List[Tuple[int, int, float]]] = []
         knots: set = set()
         moved: Dict[int, Vec] = {}
@@ -39539,14 +39548,23 @@ class _Constraints:
                 continue
             d, i, a, c = best
             fn, off = faces[i][0], faces[i][4]
-            N = _shape("area", len(fn), a, c)[0]
+            N, na, nb = _shape("area", len(fn), a, c)
+            if d > reach:                           # (beyond the master's edge, along its face?)
+                ps = faces[i][1]
+                q = tuple(sum(N[j] * ps[j][k] for j in range(len(fn))) for k in range(3))
+                nrm = vcross(tuple(sum(na[j] * ps[j][k] for j in range(len(fn))) for k in range(3)),
+                             tuple(sum(nb[j] * ps[j][k] for j in range(len(fn))) for k in range(3)))
+                r = vsub(p, q)
+                if vnorm(nrm) > 0.0 and vnorm(vsub(r, vscale(vunit(nrm), vdot(r, vunit(nrm))))) > reach:
+                    continue
+
             ws = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
             s = sum(w for _, w in ws)
             ws = [(m, w / s) for m, w in ws]
             mech = tuple(k for k in dofs if k <= 3)
+            if self._transformed and any(m in self._transformed for m in [n] + [m for m, _ in ws]):
+                return None                         # (local DOFs: ccx's tie and the OP=NEW helper form)
             if half:                                # u = sum N (u_i + theta_i x d), at knots
-                if self._transformed and any(m in self._transformed for m in [n] + [m for m, _ in ws]):
-                    return None
                 mid = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))
                 if vdot(vsub(p, mid), off) < 0.25 * vdot(off, off):
                     return None                     # (a node within the shell: on no side of it)
@@ -39558,10 +39576,7 @@ class _Constraints:
                     rows.append(rw)
                 knots.update(m for m, _ in ws)
             elif mech:
-                got = self._embed_eq_rows(n, ws, mech, plan=True)
-                if got is None:
-                    return None
-                rows += got
+                rows += [[(n, k, 1.0)] + [(m, k, -w) for m, w in ws] for k in mech]
             if 11 in dofs:
                 rows.append([(n, 11, 1.0)] + [(m, 11, -w) for m, w in ws])
             ties[n] = dict(ws)
@@ -39596,8 +39611,7 @@ class _Constraints:
                 f"*EQUATIONs, position tolerance {tol}"]
         if not rows:
             return head
-        return head + self._twin_lines(rows) + ["*EQUATION"] + \
-            [x for rw in rows for x in equation_rows(rw, "{:.12g}".format)]
+        return head + ["*EQUATION"] + [x for rw in rows for x in equation_rows(rw, "{:.12g}".format)]
 
     def _plan_tie_masters(self, blocks: List[Block]) -> None:
         """Slave surface -> the master surfaces of every *TIE / TIED *CONTACT PAIR line that
@@ -52564,7 +52578,7 @@ class _PostPasses:
                     break
             return None                        # too large to tell: taken as independent
         final: List[Optional[List[Tuple[int, int, str]]]] = []
-        moved = dropped = redundant = rewritten = 0
+        moved = dropped = tie_dropped = redundant = rewritten = 0
         stuck: List[Tuple[int, int]] = []
         for e, (ci, terms) in enumerate(eqs):
             flush(ci)
@@ -52646,6 +52660,9 @@ class _PostPasses:
             elif frozenset(dofs) in self._gen_ties and len(terms) == 2:
                 final.append(None)
                 dropped += 1
+            elif frozenset(dofs) in self._tie_row_dofs:
+                final.append(None)                  # (_plan_tie_equations' rows)
+                tie_dropped += 1
             else:
                 final.append(terms)
                 stuck.append(dofs[0])
@@ -52663,6 +52680,11 @@ class _PostPasses:
                              f"one closing a loop of ties): each holds anyway, by the equations "
                              f"before it and zero BCs of every step, and ccx cannot take it; Abaqus "
                              f"drops it too. The same model ({DOCS_ROWS['redundant']}).")
+        if tie_dropped:
+            self.report.note(f"*TIE written as *EQUATIONs: {tie_dropped} row(s) left out whose every DOF "
+                             f"has a *BOUNDARY or is eliminated by another constraint (ccx stops on "
+                             f"them; its own tie skips such a slave DOF, and Abaqus removes a redundant "
+                             f"or overconstraining tie there).", once=True)
         if dropped:
             self.report.note("Coupled rotation not tied where the node's DOF has a *BOUNDARY and "
                              "the body's rotation DOF is already fixed or eliminated (ccx stops on a "
@@ -54017,6 +54039,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._offset_knots: set = set()            # knots of offset shells on solids (_plan_offset_solid_knots)
         self._tie_masters: Dict[str, set] = {}     # tie slave surface -> its masters (_plan_tie_masters)
         self._tie_eq: Dict[Tuple[int, Tuple[str, ...]], dict] = {}     # tie lines as *EQUATIONs (_plan_tie_equations)
+        self._tie_row_dofs: set = set()         # their rows' DOFs (_settle_dependents may leave them out)
         self._coupling_plan: Dict[int, dict] = {}  # id(*COUPLING / *KINEMATIC COUPLING) -> plan
         # *DISTRIBUTION orientations (see _plan_distributions)
         self._dist_cards: Dict[str, Block] = {}    # NAME -> *DISTRIBUTION, "" too (_plan_deck_facts)

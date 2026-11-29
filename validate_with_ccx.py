@@ -13538,17 +13538,19 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
         written = open(inp, encoding="utf-8").read()
         d, status, out = run_ccx(ccx, env, inp)
         res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {},
-                     out.count("no tied MPC"), "PLATETOP_NEAR" in written)
+                     out.count("no tied MPC"), re.findall(r"(\d+) slave node\(s\) tied by \*EQUATIONs", written))
         shutil.rmtree(d, ignore_errors=True)
     (a, wa, ta), (b, wb, tb) = res["trimmed"], res["whole"]
     nodes = sorted(set(a) & set(b))
     if len(nodes) == 25:
         scale = max(abs(x) for n in nodes for x in b[n])
         err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a[n], b[n])), scale)
-        ok = err < 1e-12 and scale > 1e-4 and ta and not tb and wa < wb
-        print(f"{'PASS' if ok else 'FAIL'}  tie_slave_trimmed (slave faces near the master only): 25 "
-              f"block nodes vs the untrimmed tie, max difference {err:.1e} of max |u| {scale:.4f}; "
-              f"'no tied MPC' warnings {wa} instead of {wb}")
+        # (written as equations of the slave nodes within the tolerance, the plate's nodes beyond
+        # the block's edge free at any tolerance: the same rows)
+        ok = err < 1e-12 and scale > 1e-4 and ta and ta == tb and wa == wb == 0
+        print(f"{'PASS' if ok else 'FAIL'}  tie_slave_trimmed (slave nodes near the master only): 25 "
+              f"block nodes vs the tie of position tolerance 1000, max difference {err:.1e} of max |u| "
+              f"{scale:.4f}; slave nodes tied {ta} / {tb}")
         failures += 0 if ok else 1
     else:
         print(f"FAIL  tie_slave_trimmed: did not solve ({len(a)} / {len(b)} nodes printed)")
@@ -21485,11 +21487,12 @@ def check_tie_leftovers(ccx, env, tmp, shared):
         got, want = runs[0][0][-1], runs[1][0][-1]
         err = max(abs(a - b) for n, v in want.items() for a, b in zip(got.get(n, [math.inf] * 3), v))
         moved = max(abs(x) for v in want.values() for x in v)
-        ok = err <= 1e-12 * moved and moved > 1e-4 and runs[0][3] < runs[1][3] and \
-            "*CONTACT PAIR, TIED: slave surface PLATETOP -> PLATETOP_NEAR" in runs[0][1]
+        tied = [re.findall(r"\*CONTACT PAIR, TIED: slave PLATETOP / master \S+ -> \*EQUATIONs: (\d+) slave", r[1])
+                for r in runs]
+        ok = err <= 1e-12 * moved and moved > 1e-4 and tied[0] and tied[0] == tied[1]
         print(f"{'PASS' if ok else 'FAIL'}  tie_leftovers_pair_trimmed (a TIED *CONTACT PAIR of a plate's "
-              f"whole top on a small block): the block nodes as the untrimmed pair ({err:.1e} apart; |u| "
-              f"{moved:.4g}); 'no tied MPC' warnings {runs[0][3]} instead of {runs[1][3]}")
+              f"whole top on a small block): the block nodes as the pair whose ADJUST reaches every face "
+              f"({err:.1e} apart; |u| {moved:.4g}); slave nodes tied {tied[0]} / {tied[1]}")
     failures += 0 if ok else 1
     return failures
 
@@ -21600,7 +21603,8 @@ def check_tied_pair_shared(ccx, env, tmp, shared):
             got, want = runs[i][0][0], runs[j][0][0]
             err = max(abs(a - b) for n, v in want.items() for a, b in zip(got.get(n, [math.inf] * 3), v[:3]))
             moved = max(abs(x) for v in want.values() for x in v[:3])
-            ok = err <= 1e-9 * moved and moved > 1e-3 and "BBOT_NODES" in runs[i][1]
+            ok = err <= 1e-9 * moved and moved > 1e-3 and ("BBOT_NODES" in runs[i][1] or
+                                                         "of the master itself not tied" in runs[i][1])
             print(f"{'PASS' if ok else 'FAIL'}  tied_pair_shared{tag} (C3D8 blocks, {what}): the top nodes as the "
                   f"blocks merged ({err:.1e} apart; |u| {moved:.4g}; before: " +
                   ("exact; a guard: leaving those nodes out ties the edge to nothing, 22 % off)" if tag == "_edge"
