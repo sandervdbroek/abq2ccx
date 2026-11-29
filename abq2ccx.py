@@ -13780,6 +13780,21 @@ class _Mesh:
                 data += [", ".join([str(e), str(moved.get((e, n), n))] + c) for e, n, c in pairs]
                 continue
             data.append(", ".join([f[0], str(moved[key])] + f[2:]) if key in moved else ln)
+        beams = [e for e in {pint(ln.split(",")[0]) for ln in data if _INT_TOKEN(ln.split(",")[0].strip())}
+                 if e in self.geom.elements and ccx_type(self.geom.elements[e][0]).startswith(("B21", "B31", "B32"))]
+        if beams and not self.ccx_at_least("2.24"):
+            # ccx 2.23 writes a *NORMAL-fixed beam node's normal to a fresh slot while the element
+            # points at the old one (gen3dnor.f, fixed 16 Aug 2026): probed, a B31 cantilever
+            # with the default normal given at every node stops ('nonpositive jacobian') on 2.23
+            # and solves as without the card on 2.24.  Given at one node only, it varies by deck:
+            # in my probe 2.23 stopped and 2.24 crashed (exit 255), in PR 66's review's 2.23 ran
+            # (exit 0) to a wrong answer and 2.24 right.  A 2.23 cure would turn the normals into
+            # per-element section axes.
+            self.report.warn(f"*NORMAL on beam nodes (element {beams[0]}{', ...' if len(beams) > 1 else ''}): "
+                             f"ccx 2.23 mixes up the normals it stores for such nodes and stops "
+                             f"('nonpositive jacobian', probed) or computes another section; ccx 2.24 "
+                             f"reads a normal given at every node of the beams right (--ccx-version "
+                             f"2.24). Or give the direction as the *BEAM SECTION's n1.", once=True)
         if empty:
             self.report.warn(f"*NORMAL line(s) naming an element or node set "
                              f"({', '.join(empty[:3])}): no element of the set has a node of the "
@@ -16986,8 +17001,8 @@ class _Mesh:
             self.report.warn(f"Element {what}: {why}. Rerun with --approximate to write them as "
                              f"S4 (within 2.5 % on those plates), or as S8R where an element is "
                              f"more than {S4_MAX_WIDTH:g} thicknesses wide, or mesh with S4 or S8R.")
-            self._reduces("element S4R (ccx 2.23 bends it only through its C3D8R's hourglass "
-                          "stiffness)")
+            self._reduces(f"element S4R (ccx {self.ccx_target} bends it only through its C3D8R's "
+                          f"hourglass stiffness)")
             return
         thick = self._section_thickness(blocks, ("SHELL SECTION", "SHELL GENERAL SECTION"))
         corners = self._linear_shell_corners()
@@ -17340,8 +17355,8 @@ class _Mesh:
         else:
             self.report.warn(f"Element {what}: {why}. Rerun with --approximate to write them as "
                              f"{fix}.")
-            self._reduces(f"element {ct} (ccx 2.23 bends it only through its C3D8R's hourglass "
-                          f"stiffness" + (", which its depth inflates)" if ratio else ")"))
+            self._reduces(f"element {ct} (ccx {self.ccx_target} bends it only through its C3D8R's "
+                          f"hourglass stiffness" + (", which its depth inflates)" if ratio else ")"))
 
     def _note_flat_bricks(self, flat: List[float]) -> None:
         """A note when most of the deck's C3D8R bricks (``flat``: each one's middle size over its
@@ -24875,7 +24890,9 @@ class _Materials:
                              f"axes: TYPE=ORTHO would lose that shear there without an error.", once=True)
 
     # ccx types whose implicit dynamic step start ccx 2.23 integrates at the mass matrix's points
-    # (_warn_223_dynamic_start); S8R / CPS8R / CPE8R / CAX8R (C3D20R bricks too) were right
+    # (_warn_223_dynamic_start).  The deck's own C3D20R is hit; the C3D20R bricks ccx expands
+    # S8R / CPS8R / CPE8R / CAX8R into carry a suffix in their label and keep their own
+    # integration there (e_c3d.f: lakon '20R  ' only), so those were right on both
     E1_TYPES = frozenset({"C3D8R", "C3D20R", "S4R", "CPS4R", "CPE4R", "CAX4R", "M3D4R", "B31R"})
 
     def _warn_223_dynamic_start(self, blocks: List[Block]) -> None:
@@ -24884,25 +24901,58 @@ class _Materials:
         the internal forces for the initial accelerations with intscheme=1, the mass matrix's
         integration, on reduced-integration elements into arrays sized for their own points
         (nonlingeo.c; moved after that call on 13 Apr 2026, ccx 2.24): a model that starts the
-        step stressed leaves its equilibrium.  Rule: such a step after another general step,
-        or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type writes it).
+        step stressed leaves its equilibrium.  Rule: such a step after a general step that can
+        leave stress, or in a deck with initial stresses, on an element of E1_TYPES (as ccx_type
+        writes it).  A step other than a pure heat transfer one can leave stress (loads stay in
+        force in later steps) through any load card the converter handles (LOAD_CARD_FIELD):
+        *CLOAD, *DLOAD, *DSLOAD, *CONNECTOR LOAD and *CONNECTOR MOTION directly; *TEMPERATURE
+        through thermal strain; the heat loads *CFLUX, *DFLUX (BF: heat generation), *DSFLUX,
+        *FILM, *SFILM, *RADIATE and *SRADIATE through the temperatures they change in a
+        temperature-displacement step (they stress a body with expansion, and in a purely
+        mechanical step ccx does not read them, so counting them there flags no more than a
+        deck that applies them); *BASE MOTION only in modal steps, which are not general ones;
+        a *BOUNDARY with a nonzero or moving value (a hold at zero alone does not).  Also any
+        temperature-displacement step in a deck with a *HEAT GENERATION material (Abaqus'
+        HETVAL heats it whatever the step's cards say: alexasafonov_pultrusion, PR 66's
+        review).  A heat transfer step leaves no stress itself, but ccx carries its temperatures
+        into the next steps: in a deck with *EXPANSION any general step after a heat transfer
+        step with a load or BC computes the thermal stress, so a dynamic step after that starts
+        stressed (PR 66's re-review, film_st: a film heat step, a *STATIC step without load,
+        then *DYNAMIC: 2.23 -9.149e-3, 2.24 -7.340e-3), while a dynamic step right after the
+        heat step starts unstressed (-7.340e-3 on both: not flagged).  Without *EXPANSION a
+        temperature change leaves no stress: the heat step then arms nothing, but the heat loads
+        of a temperature-displacement step are counted all the same (over-counting there).
         Probed on both versions, a cantilever of four elements loaded at the tip in a *STATIC
         step, then held in a *DYNAMIC step (0.05, 0.5): the tip's largest drift from the static
-        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, C3D20R 1e4
-        (diverges), CAX4R 0.14, M3D4R 0.026, two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
+        value, relative, on 2.23 C3D8R 3.6, CPS4R / CPE4R 4.1, S4R 3.2, B31R 3.6, CAX4R 0.14,
+        M3D4R 0.026, C3D20R 1e4 (diverging; PR 56's review: 0.004 in its own cantilever, so it
+        depends on the model), two *DYNAMIC steps 11; 0 on 2.24 for all.  Right
         on both: C3D8, C3D20, S4, S8R, CPS4, CPE4, CAX4, CPS8R, CPE8R, CAX8R, M3D4.  A transient
         coupled step after the preload (C3D8RT) drifts on 2.23 alike; a balanced initial
         stress shifts a first *DYNAMIC step's C3D8R answer by 5 % (C3D8 the same on both).  A
-        step from an unstressed state is right on both.  An earlier step that loads nothing
-        is flagged too (rare)."""
+        step from an unstressed state is right on both (PR 56's review: after a static step
+        without load, or a heat transfer step).  Not settled: reduced elements that carry no
+        stiffness that matters (henannresearchgroup_sheargrav_3d's one dummy C3D8RT, E 1e-5):
+        their own internal forces are the wrong ones, so a sound rule would weigh their
+        stiffness against the model's; they are flagged."""
         if self.ccx_at_least("2.24"):
             return
         hit = sorted({ccx_type(t) for t, _c in self.geom.elements.values()} & self.E1_TYPES)
         if not hit:
             return
         stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS" for b in blocks)
+        loads = set(LOAD_CARD_FIELD) - {"BOUNDARY"}
+        heats = any(b.keyword == "HEAT GENERATION" for b in blocks)
+        expands = any(b.keyword == "EXPANSION" for b in blocks)
+
+        def nonzero(t: str) -> bool:
+            try:
+                return pf(t) != 0.0
+            except ValueError:                  # (a parameter or a name: it may move the DOF)
+                return True
         at: List[int] = []
-        before = after = False                  # a general step before; one flagged after one
+        before = after = False                  # stress left by a step before; one flagged after one
+        heated = False                          # a heat transfer step changed the temperatures
         for st in self.steps.steps:
             p = st.procedure
             if p is None or st.perturbation:
@@ -24912,7 +24962,15 @@ class _Materials:
             if dyn and (before or stressed):
                 at.append(st.no)
                 after = after or before
-            before = True
+            if st.proc == "HEAT TRANSFER":
+                heated = heated or any(c.keyword in loads or c.keyword == "BOUNDARY" for c in st.cards)
+                continue
+            if (heats and st.proc.endswith("TEMPERATURE-DISPLACEMENT")) or (heated and expands) or any(
+                    c.keyword in loads or (c.keyword == "BOUNDARY" and (
+                        c.uparam("TYPE") in ("VELOCITY", "ACCELERATION") or any(
+                            len(r) > 3 and r[3].strip() and nonzero(r[3]) for r in merged_data_records(c))))
+                    for c in st.cards):
+                before = True
         if not at:
             return
         why = " or ".join(w for w, has in (("an earlier step", after), ("initial stresses", stressed)) if has)
@@ -24921,8 +24979,8 @@ class _Materials:
                          f"step's initial accelerations from internal forces integrated at the wrong "
                          f"points on these elements, so the model leaves its equilibrium (probed: a "
                          f"cantilever preloaded statically, then held in *DYNAMIC, swings to 3-4 times "
-                         f"its static deflection; on C3D20R it diverges). ccx 2.24 computes it right "
-                         f"(--ccx-version 2.24).", once=True)
+                         f"its static deflection; C3D20R from 0.4 % off to diverging, by the model). "
+                         f"ccx 2.24 computes it right (--ccx-version 2.24).", once=True)
         self._reduces_223("implicit dynamics from a stressed state on reduced-integration elements "
                           "(ccx 2.23 loses the equilibrium)")
 
@@ -24970,23 +25028,41 @@ class _Materials:
         a column of three -3.7 .. 9.7 (0 .. 3), 2 x 2 x 1 0 .. 1.56 (0 .. 1), one element
         exact; 2.24 exact in all; a point flux stops 2.23 ('too many cutbacks').  C3D8 is no
         exact cure: under the point flux C3D8 gives 3.37, 2.24's C3D8R 6.17 (the deck's
-        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  Not
-        flagged: 2-D and shell reduced elements, exact on both versions under a uniform
-        in-plane flux (S4R, CPS4R; under a lumped one 2.23 and 2.24 differ by 10 %, with no
-        reference to tell).  Rule: two or more C3D8R elements and a step that solves for
-        temperatures (Step.temp_dof)."""
-        if self.ccx_at_least("2.24") or self._deck_ccx_types().get("C3D8R", 0) < 2 or \
+        element; Abaqus' C3D8RT is hourglass-controlled too), so nothing is rewritten.  2-D and
+        shell reduced elements are exact on both versions under a uniform in-plane flux (S4R,
+        CPS4R), not under another (below).  Rule: two or more elements of these types and a
+        step that solves for temperatures (Step.temp_dof).
+
+        The reduced plane, axisymmetric and shell elements (CPS4R, CPE4R, CAX4R, S4R, which ccx
+        expands into C3D8R) are wrong too where the field is not uniform (PR 56's review; probed
+        on both versions, a unit square, T = 0 on one side, a point flux at the far corner, NT at
+        the other far corner by mesh: CPE4R / CPS4R / S4R on 2.23 1.000, 1.088, 1.113, 1.120 for
+        n = 2, 4, 8, 16, on 2.24 0.746, 0.626, 0.563, 0.560; CPE4 / CPS4 / S4 at n = 32 / 64
+        0.5610 / 0.5611 on both; CAX4R (radius 1 .. 2) 2.23 0.143, 2.24 0.0715, CAX4 0.0716): 2.23
+        converges to twice the temperature there.  So they count too, with C3D8R.  A single
+        element counts not (PR 66's review: a single CPS4RT under a point flux differs, 2.23
+        2.000, 2.24 1.893, CPS4 1.600; but counting one would flag the corpus' 21 one-element
+        material tests, pantale_* / qll007_*, heated uniformly, where the mechanics are exact:
+        PR 66's re-review, one CPS4RT under a uniform heat source, the displacements equal to
+        every digit on both versions, though 2.23 prints node temperatures of 9.33 and 0.67
+        where 2.24 prints 5.00 everywhere)."""
+        types = self._deck_ccx_types()
+        hit = [t for t in ("C3D8R", "CPS4R", "CPE4R", "CAX4R", "S4R") if types.get(t)]
+        if self.ccx_at_least("2.24") or sum(types[t] for t in hit) < 2 or \
                 not any(st.temp_dof for st in self.steps.steps):
             return
-        self.report.warn("Heat conduction in C3D8R elements (C3D8RT and the like): ccx 2.23 integrates "
-                         "it at the element's one point without hourglass control, so the "
-                         "temperatures of a mesh of such elements oscillate (probed: a 2 x 2 x 2 block "
-                         "under a uniform flux -8.6 to 12.6 where 0 to 2 is exact), and the thermal "
-                         "strains with them. ccx 2.24 controls it (--ccx-version 2.24).", once=True)
-        self._reduces_223("heat conduction in C3D8R elements (ccx 2.23: no hourglass control)")
+        self.report.warn(f"Heat conduction in {', '.join(hit)} elements: ccx 2.23 integrates it at "
+                         f"the element's one point without hourglass control, so the temperatures of "
+                         f"a mesh of such elements are wrong wherever the field is not uniform, and "
+                         f"the thermal strains with them (probed: a 2 x 2 x 2 C3D8R block -8.6 to 12.6 "
+                         f"where 0 to 2 is exact; a CPE4R or S4R square under a point flux converges "
+                         f"to twice the temperature). ccx 2.24 controls it (--ccx-version 2.24).",
+                         once=True)
+        self._reduces_223("heat conduction in reduced-integration elements (ccx 2.23: no hourglass "
+                          "control)")
 
     # ccx types with midside nodes on their faces (as ccx expands them: 2-D and shell ones too)
-    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?")
+    _QUADRATIC_FACES = re.compile(r"(C3D(10|15|20|27)|S(6|8|9)|M3D(6|8|9)|C(PS|PE|AX)(6|8))R?T?")
 
     def _warn_223_f2f_quadratic(self, blocks: List[Block]) -> None:
         """ccx 2.23 (target): face-to-face (SURFACE TO SURFACE) contact on faces with midside
@@ -25139,6 +25215,95 @@ class _Materials:
             self.report.note(f"{text}; the end state is the same here (no plasticity, creep, "
                              f"stateful user material or contact){umat}, the increments in between "
                              f"differ.", once=True)
+
+    # ccx 2.24's integration points per element for its dynamic arrays (allocation.f ipdyn, by
+    # the written type): mi(1) is their largest in a deck with a dynamic step
+    IPDYN_224 = {"C3D20": 27, "C3D20R": 27, "C3D8R": 8, "C3D10": 4, "C3D4": 4, "C3D15": 9, "C3D6": 2,
+                 "C3D8": 8, "C3D8I": 8, "CPE3": 2, "CPS3": 2, "CAX3": 2, "M3D3": 2, "S3": 2,
+                 "CPE4R": 1, "CPS4R": 1, "CAX4R": 1, "M3D4R": 1, "S4R": 1, "CPE4": 8, "CPS4": 8,
+                 "CAX4": 8, "M3D4": 8, "S4": 8, "CPE6": 9, "CPS6": 9, "CAX6": 9, "M3D6": 9, "S6": 9,
+                 "CPE8R": 8, "CPS8R": 8, "CAX8R": 8, "M3D8R": 8, "S8R": 8, "CPE8": 27, "CPS8": 27,
+                 "CAX8": 27, "M3D8": 27, "S8": 27, "B31": 8, "B21": 8, "T3D2": 8, "T2D2": 8, "B31R": 1,
+                 "B32": 27, "T3D3": 27, "B32R": 50}
+    # types ccx expands into C3D8R bricks, whose mass it integrates at 8 points (e_c3d.f intscheme 1)
+    A9_TYPES = frozenset({"S4R", "CPS4R", "CPE4R", "CAX4R", "M3D4R", "B31R"})
+
+    def _warn_224_dynamic_sizing(self) -> None:
+        """ccx 2.24 (target): a deck with an implicit dynamic step sizes its integration-point
+        arrays by allocation.f's ipdyn (12 Oct 2026), which S4R, CPS4R, CPE4R, CAX4R, M3D4R and
+        B31R set to 1, though ccx integrates the mass of the C3D8R bricks they expand into at 8
+        points (e_c3d.f, intscheme 1): unless another element of the deck raises it to 8, the
+        answer depends on the arrays' neighbours.  Probed on both versions: an S4R cantilever
+        (review C1 #3's, tip load, NLGEOM) ends at a tip of 0.250 on 2.24 alone, 0.5076 with
+        an unconnected held C3D8 in the deck, 0.5077 with an S4 or a C3D20 instead (2.23: 0.383
+        in all); review C1's CPS4R / CPE4R decks 4.42e-3 / 4.25e-3 alone, 5.30e-3 / 5.22e-3
+        with the C3D8 (2.23 5.64e-3 / 5.37e-3; their static tip 6.20e-3 / 5.83e-3 on both).
+        conda-forge's 2.24 build gives the tag build's numbers to every digit (the same
+        allocation.f).  The numbers depend on the deck (PR 66's review, its own S4R cantilever
+        on 2.24: 0.481 alone, 0.327 with the C3D8), so the message gives them as an example; the
+        decks are probes/a9b/abq/a9_S4R_r1 / a9_S4Rd_r1 of the task notes.  In-plane wave
+        dynamics of the S4R strip agree on both versions with and without.  No
+        reference settles which of 2.23 and 2.24-with-an-element is right for these decks (the
+        two integrate the step on other increment paths), so nothing is written: warned,
+        reduced physics.  Rule: an implicit dynamic step (*DYNAMIC without EXPLICIT, a
+        transient coupled step) and an element of A9_TYPES, with no element whose IPDYN_224 is
+        8 or more (knot beams, B31, count)."""
+        if not self.ccx_at_least("2.24"):
+            return
+        if not any((st.proc == "DYNAMIC" and not st.explicit) or
+                   (st.proc in ("COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT") and
+                    st.procedure is not None and not st.procedure.has("STEADY STATE"))
+                   for st in self.steps.steps if not st.perturbation):
+            return
+        types = {ccx_type(t) for t, _c in self.geom.elements.values()}
+        hit = sorted(types & self.A9_TYPES)
+        if not hit or max((self.IPDYN_224.get(t, 1) for t in types), default=1) >= 8:
+            return
+        self.report.warn(f"Implicit dynamics on {', '.join(hit)} elements only: ccx 2.24 sizes the "
+                         f"integration points of a dynamic run for one point per element of these "
+                         f"types but integrates their mass at eight, so the answer depends on the "
+                         f"memory next to those arrays (for example, probed: an S4R cantilever's tip "
+                         f"0.25 alone, 0.51 with an unconnected element of another type in the deck; "
+                         f"other decks move otherwise). An element "
+                         f"of 8 or more points in the deck (an unconnected, fully held C3D8) sizes "
+                         f"them right; ccx 2.23 is not affected (--ccx-version 2.23).", once=True)
+        self._reduces("implicit dynamics on S4R / CPS4R / CPE4R / CAX4R / M3D4R / B31R only (ccx 2.24 "
+                      "sizes their integration points for one)")
+
+    def _warn_223_jc_sections(self, blocks: List[Block]) -> None:
+        """ccx 2.23 (target) looks a Johnson-Cook material up (plastics.f renames it
+        JOHNSONCOOK<name>) for *SOLID SECTION only and stops on a shell, beam or membrane section
+        naming it ('*ERROR reading *SHELL SECTION: nonexistent material'); ccx 2.24 looks it up
+        there too (6 Oct 2026).  Probed: review C1's S4 plate, converted: 2.23 exit 201, 2.24
+        solved.  The card is written for both (a 2.24 deck); for 2.23 the stop is warned where a
+        shell, beam or membrane section is written: a continuum shell's *SHELL SECTION (SC8R ->
+        C3D8I) becomes a *SOLID SECTION, which 2.23 runs (PR 66's review, jc/sc8r: exit 0).  A
+        composite *SHELL SECTION / *SHELL GENERAL SECTION names its materials on the ply lines
+        (thickness, points, material): read too (PR 66's re-review, jc/comp: exit 201,
+        'nonexistent material'); *MEMBRANE SECTION and the beam sections name one MATERIAL."""
+        if self.ccx_at_least("2.24"):
+            return
+        jc = {(self._card_material.get(id(b)) or "").upper() for b in blocks
+              if b.keyword == "PLASTIC" and is_johnson_cook(b.uparam("HARDENING")) and self._plastic_kept(b)}
+        jc.discard("")
+        def structural(b: Block) -> bool:          # (elements written as other than C3D*)
+            types = {ccx_type(self.geom.elements[e][0]) for e in self.geom.elset((b.param("ELSET") or "").strip())
+                     if e in self.geom.elements}
+            return any(not t.startswith("C3D") for t in types)
+        def materials(b: Block) -> List[str]:      # (a composite shell's plies: thickness, points, material)
+            mats = [(b.param("MATERIAL") or "").strip()]
+            if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("COMPOSITE"):
+                mats += [r[2].strip() for r in merged_data_records(b) if len(r) > 2 and r[2].strip()]
+            return [m for m in mats if m]
+        hit = sorted({m for b in blocks
+                      if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION", "BEAM SECTION",
+                                       "BEAM GENERAL SECTION", "MEMBRANE SECTION") and structural(b)
+                      for m in materials(b) if m.upper() in jc})
+        if hit:
+            self.report.warn(f"Johnson-Cook material(s) {', '.join(hit)} under a shell, beam or membrane "
+                             f"section: ccx 2.23 finds a Johnson-Cook material from solid sections only "
+                             f"and stops ('nonexistent material', probed); ccx 2.24 runs it "
+                             f"(--ccx-version 2.24).", once=True)
 
     def _warn_223_hyperfoam_temperature(self, blocks: List[Block]) -> None:
         """ccx 2.23 (target) reads a *HYPERFOAM row's temperature from its third field (alpha1
@@ -25309,22 +25474,30 @@ class _Materials:
         both versions (review C1 #7's deck, converted): a step-1 *TEMPERATURE, AMPLITUDE=A,
         then an OP=NEW card naming one node: the others at 10 for the initial 20 and U
         -0.0075 on 2.23, 0 on 2.24.  Rule: a step whose *TEMPERATURE OP=NEW ccx acts on, after
-        a *TEMPERATURE card with AMPLITUDE= whose node or set the OP=NEW step's cards do not
-        name again."""
+        a *TEMPERATURE card with AMPLITUDE= naming a node that the OP=NEW step's cards do not
+        name again (by the nodes of the sets as written)."""
         if self.ccx_at_least("2.24"):
             return
-        amped: Dict[str, int] = {}                   # node / set token -> step it was given in
+        sets = self._mesh_sets.read(deck)
+
+        def nodes(tok: str) -> set:                # (a set the deck does not hold: by its name)
+            tok = tok.strip()
+            if _INT_TOKEN(tok):
+                return {int(tok)}
+            got = sets.members("NSET", tok)
+            return set(got) if got is not None else {tok.upper()}
+        amped: set = set()                           # nodes an amplitude temperature card names
         hit: List[int] = []
         for st in deck.steps:
             temps = [c for c in st.cards if c.keyword == "TEMPERATURE"]
             if st.acting("TEMPERATURE") is not None and amped:
-                named = {r[0].strip().upper() for c in temps for r in c.records() if r and r[0].strip()}
-                if any(tok not in named for tok in amped):
+                named = {n for c in temps for r in c.records() if r and r[0].strip() for n in nodes(r[0])}
+                if amped - named:
                     hit.append(st.number)
-                amped = {}
+                amped = set()
             for c in temps:
                 if c.param("AMPLITUDE"):
-                    amped.update((r[0].strip().upper(), st.number) for r in c.records() if r and r[0].strip())
+                    amped |= {n for r in c.records() if r and r[0].strip() for n in nodes(r[0])}
         if not hit:
             return
         self.report.warn(f"*TEMPERATURE, OP=NEW in step(s) {', '.join(map(str, hit))} after a "
@@ -26226,8 +26399,14 @@ class _Materials:
             if k not in ("DEPENDENCIES",):
                 level = self.report.warn if k in ("EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR",
                                                   "TAUMAX") else self.report.note
-                level(f"*FRICTION parameter {k} dropped (ccx's *FRICTION takes only mu and a "
-                      f"stick slope).", once=True)
+                why = ("ccx's *FRICTION takes only mu and a stick slope" if k not in (
+                    "ELASTIC SLIP", "SLIP TOLERANCE") else
+                    "Abaqus' allowed elastic slip, at which its stick stiffness reaches mu p, so that "
+                    "the stiffness follows the contact pressure; ccx's stick slope is one constant, "
+                    "written as ccx 2.23 takes it (half its first material's first constant, or the "
+                    "softest contacting body's where that is degenerate), which does not follow the "
+                    "pressure")
+                level(f"*FRICTION parameter {k} dropped ({why}).", once=True)
                 if level == self.report.warn:
                     self._reduces(f"*FRICTION, {k}")
         if b.has("DEPENDENCIES"):            # rows: mu, slip rate, pressure, T, fields...
@@ -31713,13 +31892,15 @@ class _Constraints:
     def handle_coupling(self, b: Block) -> List[str]:
         """Abaqus standalone ``*KINEMATIC COUPLING, REF NODE=r`` (data: node/nset, first DOF,
         last DOF — one line per member).  The lines become node surfaces with ccx
-        ``*COUPLING`` + ``*KINEMATIC``, one per set of coupled DOFs with a *KINEMATIC line per
-        run of them (ccx couples translations; the reference node's rotations still drive
-        them, and unlike *RIGID BODY its DOFs 4-6 take BCs and moments): ccx 2.23 exits 255 on
-        two couplings of one node, and two of other nodes on one reference node do not turn as
-        one body (probed), so a member's lines are joined (per node where sets with other DOFs
-        share one); rotation ranges on knotted shell/beam members become *EQUATION ties to
-        those DOFs.  (The newer *COUPLING/*KINEMATIC/*DISTRIBUTING are native ccx keywords.)
+        ``*COUPLING`` + ``*KINEMATIC``, one per set of coupled translations with a *KINEMATIC
+        line per run of them (ccx couples translations; the reference node's rotations still
+        drive them, and unlike *RIGID BODY its DOFs 4-6 take BCs and moments): ccx 2.23 exits
+        255 on two couplings of one node, and two of other nodes on one reference node do not
+        turn as one body (probed: solid members with '1, 3' lines beside shell members with
+        '1, 6' 27 % off one coupling), so a member's lines are joined (per node where sets with
+        other DOFs share one) and members of the same translations make one coupling whatever
+        rotations they couple; each member's rotation ranges on knotted shell/beam nodes become
+        *EQUATION ties to those DOFs.  (The newer *COUPLING/*KINEMATIC/*DISTRIBUTING are native ccx keywords.)
         A card with a DOF field that does not read is commented out (_coupling_groups)."""
         ref = self._ref_node(b)
         recs = self._kinematic_coupling_records(b)
@@ -31738,30 +31919,26 @@ class _Constraints:
         if id(b) in self._kin_ties_refused:
             return self._ties_refused_lines(b)
         own: "OrderedDict[str, set]" = OrderedDict()            # member -> the DOFs it couples
-        across: set = set()                                     # ... on a line over DOFs 3 and 4
         for tok, dofs in recs:
             own.setdefault(tok, set()).update(dofs)
-            across.update([tok] if {3, 4} <= dofs else [])
         held: Dict[int, set] = {}
         if any(held.setdefault(n, ds) != ds for tok, ds in own.items() for n in self._resolve_nodes(tok)):
             per_node: "OrderedDict[str, set]" = OrderedDict()
             for tok, ds in own.items():
                 for n in self._resolve_nodes(tok):
                     per_node.setdefault(str(n), set()).update(ds)
-                    across.update([str(n)] if tok in across else [])
             own = per_node
-        groups: "OrderedDict[Tuple[Tuple[int, int], ...], List[str]]" = OrderedDict()
-        # (a member without rotations couples nothing on DOFs 4-6: it joins the group of a member
-        # with rotations whose translations match, else one of its translations — so cards of
-        # '1, 3' and '1, 6' lines on solid nodes make one coupling, and no card is split by it)
+        groups: "OrderedDict[Tuple[int, ...], List[str]]" = OrderedDict()
+        # (members are grouped by the translations they couple: one coupling moves them as one
+        # body; each member's rotations are tied on their own below — so '1, 3' lines on solid
+        # nodes and '1, 6' lines on shell nodes make one coupling, as do shells with '1, 3' and
+        # '1, 6'; a member of rotations only keeps a group of its rotations)
         turns = {tok: any(n in self._rot_nodes for n in self._resolve_nodes(tok)) for tok in own}
-        keys = [tuple(sorted(ds)) for tok, ds in own.items() if turns[tok]]
+        rots = {tok: ds & {4, 5, 6} for tok, ds in own.items()}
         for tok, ds in own.items():
-            if not turns[tok] and ds & {4, 5, 6} and ds & {1, 2, 3}:
-                trans = ds & {1, 2, 3}
-                ds = next((set(k) for k in keys if set(k) & {1, 2, 3} == trans), trans)
+            if not turns[tok] and rots[tok] and ds & {1, 2, 3}:
                 self._note_no_rotations("*KINEMATIC COUPLING")
-            groups.setdefault(tuple(sorted(ds)), []).append(tok)
+            groups.setdefault(tuple(sorted(ds & {1, 2, 3} or ds)), []).append(tok)
         if plan.get("kind") == "unsupported":
             self._warn_rigid_unsupported()
         self._synth_counter += 1
@@ -31776,30 +31953,28 @@ class _Constraints:
         coupled = any(d <= 3 for ds in groups for d in ds)
         along: List[Tuple[List[int], Sequence[int]]] = []     # (with an ORIENTATION: tied at the end)
         for gi, (ds, ms) in enumerate(groups.items(), 1):
-            nodes = [n for m in ms for n in self._resolve_nodes(m)]
             lines: List[str] = []
-            # the runs of its DOFs, the translations' and rotations' apart as the lines give them
-            whole = any(m in across for m in ms)
-            for lo, hi in [r for lo, hi in dof_runs(ds) for r in
-                           ([(lo, hi)] if whole or not lo <= 3 < hi else [(lo, 3), (4, hi)])]:
-                if hi > 3 and coupled:
-                    if frame is None:
-                        ties += self._rotation_ties(nodes, ref, 0, range(max(lo, 4), hi + 1))
-                    else:
-                        along.append((nodes, range(max(lo, 4), hi + 1)))
-                if hi > 3 and any(n in self._rot_nodes and n not in self._knots for n in nodes):
-                    self.report.warn("*KINEMATIC COUPLING DOFs above 3 clamped: ccx *KINEMATIC couples "
-                                     "translations only, so the rotations of the coupled shell/beam "
-                                     "nodes are free.", once=True)
-                if lo > 3:
-                    if not any(n in self._rot_nodes for n in nodes):
-                        self._note_no_rotations("*KINEMATIC COUPLING")
-                    elif not any(n in self._knots for n in nodes) or not coupled:
-                        self.report.warn("*KINEMATIC COUPLING line couples only rotational DOFs "
-                                         "(4..6); ccx couples translations only — line dropped, "
-                                         "rotations are NOT coupled.", once=True)
-                        self._reduces("*KINEMATIC COUPLING rotation-only line dropped")
-                    continue
+            for m in ms:                            # (each member's rotations, tied on their own)
+                nodes = self._resolve_nodes(m)
+                for lo, hi in dof_runs(rots[m]):
+                    if coupled:
+                        if frame is None:
+                            ties += self._rotation_ties(nodes, ref, 0, range(lo, hi + 1))
+                        else:
+                            along.append((nodes, range(lo, hi + 1)))
+                    if any(n in self._rot_nodes and n not in self._knots for n in nodes):
+                        self.report.warn("*KINEMATIC COUPLING DOFs above 3 clamped: ccx *KINEMATIC "
+                                         "couples translations only, so the rotations of the coupled "
+                                         "shell/beam nodes are free.", once=True)
+                    if own[m] <= {4, 5, 6}:
+                        if not any(n in self._rot_nodes for n in nodes):
+                            self._note_no_rotations("*KINEMATIC COUPLING")
+                        elif not any(n in self._knots for n in nodes) or not coupled:
+                            self.report.warn("*KINEMATIC COUPLING line couples only rotational DOFs "
+                                             "(4..6); ccx couples translations only — line dropped, "
+                                             "rotations are NOT coupled.", once=True)
+                            self._reduces("*KINEMATIC COUPLING rotation-only line dropped")
+            for lo, hi in dof_runs(set(ds) & {1, 2, 3}):
                 if top == 2 and hi > 2:
                     self._note_planar_kinematic()
                     if lo > 2:
@@ -31812,7 +31987,8 @@ class _Constraints:
         ties += self._rotation_ties_per_member(along, ref, 0, frame)
         if out:
             self.report.note("*KINEMATIC COUPLING -> node-surface *COUPLING + *KINEMATIC per set of "
-                             "coupled DOFs (ccx 2.23 stops on two couplings of one node).", once=True)
+                             "coupled translations, each member's rotations tied on their own (ccx 2.23 "
+                             "stops on two couplings of one node).", once=True)
         if sum(1 for ln in out if ln.startswith("*COUPLING")) > 1:
             self._warn_split_couplings(ref, 1)
         return (out + ties) or self._commented(b, "*KINEMATIC COUPLING couples no translational "
@@ -31822,13 +31998,16 @@ class _Constraints:
         """Kinematic couplings on one reference node — *COUPLING + *KINEMATIC cards and legacy
         *KINEMATIC COUPLING cards: Abaqus moves all their nodes with that node as one rigid body,
         ccx 2.23 turns each coupling about a rotation of its own (probed: a bar end coupled as
-        nodes 3, 6, 9 and node 12 apart moved 1-2 % off one coupling of all four; a cube face
+        nodes 3, 6, 9 and node 12 apart moved 1-2 % off one coupling of all four; solid and shell
+        members coupled apart 22-30 % off; a cube face
         coupled as two legacy cards of two nodes each 35 % off one card, the face not rigid; two
         that share a node stop ccx, exit 255).  Legacy cards in the same axes become one card of
-        all their lines (handle_coupling then writes one coupling per DOF set, and warns of
-        several).  Where the cards couple the same DOFs (DOFs 4-6 count on members with
-        rotations only) in the same axes, they become one: the first *COUPLING card on a node
-        surface of all their nodes (each card's own, _coupling_nodes: within its INFLUENCE
+        all their lines (handle_coupling then writes one coupling per set of translations, and
+        warns of several).  Where every member couples the same translations and every member
+        with rotations the same rotations (DOFs 4-6 of a member without rotations couple nothing,
+        so a solid's '1, 6' matches a solid's '1, 3'; probed: such cards apart 22 % off one
+        coupling) in the same axes, they become one: the first *COUPLING card (its *KINEMATIC
+        lines those DOFs) on a node surface of all their nodes (each card's own, _coupling_nodes: within its INFLUENCE
         RADIUS; a legacy card's lines), the other cards left out — exact.  Otherwise warned,
         reduced physics."""
         pairs = [(i, b) for i, b in enumerate(blocks) if b.keyword == "COUPLING" and
@@ -31860,7 +32039,7 @@ class _Constraints:
                                  f"body (probed: 35 % apart).", once=True)
             if len(group) < 2:
                 continue
-            members, dofs = [], []
+            members, dofs, pers = [], [], []
             for i, b in group:
                 if b.keyword == "KINEMATIC COUPLING":
                     lines = self._kinematic_coupling_lines(b)
@@ -31869,10 +32048,8 @@ class _Constraints:
                     for ns, ds in lines:
                         for n in ns:
                             per.setdefault(n, set()).update(ds)
-                    # (DOFs 4-6 of a member without rotations couple nothing)
-                    sets = {frozenset(ds if n in self._rot_nodes or not ds & {1, 2, 3} else ds & {1, 2, 3})
-                            for n, ds in per.items()}
-                    dofs.append(set(sets.pop()) if len(sets) == 1 else {0})
+                    pers.append(per)
+                    dofs.append(set().union(*per.values()) if per else set())
                     continue
                 members.append([n for n in self._coupling_nodes(b)[0] if n != ref])
                 ds: set = set()
@@ -31885,24 +32062,32 @@ class _Constraints:
                 except ValueError:
                     ds = {0}
                 dofs.append(ds)
+                pers.append({n: set(ds or range(1, 7)) for n in members[-1]})
             # a card of rotations only of shell/beam nodes makes no ccx coupling: its rotations
             # are tied to the node's own DOFs 4-6 (_ties_beside) or to a ROT NODE (_plan_ties_refs)
             keep = [k for k, (ms, ds) in enumerate(zip(members, dofs))
                     if not (self._mechanical and ds and ds <= {4, 5, 6} and ms and
                             all(n in self._rot_nodes for n in ms))]
-            group, members, dofs = ([x[k] for k in keep] for x in (group, members, dofs))
+            group, members, dofs, pers = ([x[k] for k in keep] for x in (group, members, dofs, pers))
             if len(group) < 2:
                 continue
-            span = set(range(1, 7)) if any(n in self._rot_nodes for ms in members for n in ms) \
-                else {1, 2, 3}
-            sets = [frozenset((ds or set(range(1, 7))) & span | (ds - set(range(1, 7)))) for ds in dofs]
-            if len(set(sets)) > 1 or len({(b.param("ORIENTATION") or "").strip().upper()
-                                          for _, b in group}) > 1:
+            # one coupling where every member couples the same translations and every member with
+            # rotations the same rotations (DOFs 4-6 of a member without rotations couple nothing:
+            # a solid's '1, 6' line or its card's DOFs 4-6 match any)
+            trans = {frozenset(ds & {1, 2, 3}) for per in pers for ds in per.values()}
+            turn = {frozenset(ds & {4, 5, 6}) for per in pers for n, ds in per.items()
+                    if n in self._rot_nodes}
+            if any(0 in ds for ds in dofs) or len(trans) > 1 or len(turn) > 1 or \
+                    len({(b.param("ORIENTATION") or "").strip().upper() for _, b in group}) > 1:
                 mixed.append(ref)
                 continue
+            want = set(next(iter(trans), frozenset())) | set(next(iter(turn), frozenset()))
             first = next((k for k, (_, b) in enumerate(group) if b.keyword == "COUPLING"), None)
             if first is None:
                 continue                            # (legacy cards only: one card above)
+            kin = blocks[group[first][0] + 1]       # (its DOFs: the members' common ones)
+            if want and set().union(*[set(range(lo, hi + 1)) for lo, hi in self._kinematic_runs(kin)]) != want:
+                kin.data = [f"{lo}, {hi}" for lo, hi in dof_runs(want)]
             group = [group[first]] + group[:first] + group[first + 1:]
             self._reserve_names()
             name = self._fresh_name(f"ABQ2CCX_REF{ref}_COUPLED")
@@ -31918,7 +32103,7 @@ class _Constraints:
             self.report.note(f"{len(group)} kinematic coupling cards on reference node {ref} "
                              f"(e.g.) coupling the same DOFs -> one coupling of all their nodes "
                              f"(node surface {name}): ccx 2.23 turns each coupling about a rotation "
-                             f"of its own, Abaqus moves them as one body (probed: 1-2 % apart).",
+                             f"of its own, Abaqus moves them as one body (probed: 1 to 35 % apart).",
                              once=True)
         for i, surf in reversed(inserts):
             blocks.insert(i, surf)
@@ -31926,6 +32111,17 @@ class _Constraints:
             blocks[:] = [x for x in blocks if id(x) not in gone]
         if mixed:
             self._warn_split_couplings(mixed[0], len(mixed))
+
+    @staticmethod
+    def _kinematic_runs(b: Block) -> List[Tuple[int, int]]:
+        """The (first, last) DOF runs of a *KINEMATIC card's lines (no line: 1 to 6)."""
+        runs = []
+        for rec in merged_data_records(b):
+            g = trimmed_fields(rec)
+            if g and g[0]:
+                lo = pint(g[0])
+                runs.append((lo, pint(g[1]) if len(g) > 1 and g[1] else lo))
+        return runs or [(1, 6)]
 
     def _note_no_rotations(self, what: str) -> None:
         """A kinematic coupling line of DOFs 4-6 on members without rotations (solid nodes):
@@ -31940,7 +32136,7 @@ class _Constraints:
         self.report.warn(f"Kinematic couplings of different DOFs (or axes) on one reference node "
                          f"({count} node(s), e.g. {ref}): Abaqus moves all their nodes with it as "
                          f"one rigid body, ccx 2.23 turns each coupling about a rotation of its own "
-                         f"(probed: 1-2 % off one coupling of all the nodes) — verify.", once=True)
+                         f"— verify.", once=True)
         self._reduces("kinematic couplings of different DOFs on one reference node (ccx turns "
                       "them apart)")
 
@@ -34750,12 +34946,22 @@ class _Constraints:
                              f"distance constraint at the initial geometry, as in an Abaqus "
                              f"small-displacement analysis; exact).", once=True)
             return ("link-eq", pairs)
-        if any(n in self._expanded for p in pairs for n in p):
+        expanded = [n for p in pairs for n in p if n in self._expanded]
+        if expanded:
+            # (ccx 2.24 accepts the MPC on such nodes with a warning, but it does not converge
+            # once the link turns: PR 66's review, a B31 link turned out of plane, an S4 one,
+            # a pair at 0.4 % of the load: exit 201; only tiny rotations ran; the same deck on
+            # solid nodes converges.  Commented out for both versions, flagged)
             return ("skip", f"{what} under NLGEOM on a node of a beam, truss, shell, membrane or "
-                            f"plane element: ccx's distance MPC (*MPC BEAM) rejects such nodes "
-                            f"('*ERROR in gen3dmpc: nodes belonging to 1D/2D elements must not be "
-                            f"subject to a BEAM MPC') and a linear *EQUATION is exact for small "
-                            f"rotations only; commented out — the constraint is missing.")
+                            f"plane element: ccx's distance MPC (*MPC BEAM) "
+                            + ("rejects such nodes ('*ERROR in gen3dmpc: nodes belonging to 1D/2D "
+                               "elements must not be subject to a BEAM MPC')"
+                               if not self.ccx_at_least("2.24") else
+                               "is accepted on such nodes by ccx 2.24 with a warning ('It may work "
+                               "or not'), but stops it (exit 201) as soon as the link turns (probed: "
+                               "linked beams and shells; only tiny rotations run; trusses crash)")
+                            + "; a linear *EQUATION is exact for small rotations only; commented "
+                            "out — the constraint is missing.")
         if not self._nl_all and not self._approx:
             return ("skip", f"{what} in a deck whose first step is linear and a later one NLGEOM: "
                             f"Abaqus linearises the link in the small-displacement step, while "
@@ -35196,8 +35402,10 @@ class _Constraints:
                  if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2}
         held: Optional[set] = None              # (node, DOF) held at zero in every step
         every: Optional[set] = None             # (node, DOF) with a BC in every step
+        self._conn_held_steps = []              # ... held at zero, per step
         for active in self.steps.states(lambda b: given[id(b)], skip=self.steps.lc2, blocks=blocks):
             now = {k for k, z in active.items() if z}
+            self._conn_held_steps.append(now)
             held = now if held is None else held & now
             every = set(active) if every is None else every & set(active)
         self._conn_held = held or set()
@@ -35912,11 +36120,13 @@ class _Constraints:
 
     def _note_conn_components(self, items: List[dict]) -> None:
         """The report's notes on connector components written (_plan_connector_rows)."""
+        free = sorted({k for it in items if it["route"] == "rows" for k in it.get("fixed_dirs") or ()})
         if any(it.get("fixed_dirs") for it in items if it["route"] == "rows"):
             self.report.warn("Connector under NLGEOM whose local directions follow a node without "
                              "rotations of its own: Abaqus gives it connector-only rotations and asks "
-                             "for BCs on them, which the deck does not give for all three; the "
-                             "directions are kept fixed, as such BCs keep them — verify.", once=True)
+                             "for BCs on them, which the deck does not give for all three"
+                             + (f" in step(s) {', '.join(map(str, free))}" if free else "") +
+                             "; the directions are kept fixed, as such BCs keep them — verify.", once=True)
         live = [s for it in items if it["route"] == "rows" for s in it.get("live", ())]
         if any(s["k"] or s["c"] for s in live):
             self.report.note("Connector behaviour (*CONNECTOR ELASTICITY / DAMPING, linear) and JOINTC "
@@ -36685,7 +36895,9 @@ class _Constraints:
                             all((n, g) in held for g in ((6,) if it["dim"] == 2 else (4, 5, 6)))
                             for n in ends) and it.get("ttype") != "AXIAL"
                 if live and still and any(not all((n, g) in held for g in (4, 5, 6)) for n in kept):
-                    it["fixed_dirs"] = True         # (warned where it is written: _warn_fixed_dirs)
+                    # (warned where it is written, naming the steps that leave them free)
+                    it["fixed_dirs"] = [k for k, now in enumerate(self._conn_held_steps, 1)
+                                        if any(not all((n, g) in now for g in (4, 5, 6)) for n in kept)]
                 if not all(exact(eq) for eq in eqs) or (live and not still):
                     if self._approx and not explicit:
                         it["approx"] = True
@@ -47709,8 +47921,21 @@ class _Output:
                             "their base quantity (ccx writes whole tensors).", once=True)
                 vu = mcomp.group(1)
             if vu == "A":
-                report.note("Output variable A (acceleration) dropped: ccx 2.23 writes no "
-                            "accelerations (*NODE FILE / *NODE PRINT have no such label).", once=True)
+                st = next((x for x in self.steps.steps if any(c is b for c in x.cards)), None)
+                proc = st.proc if st is not None else self.emit.proc
+                if self.ccx_at_least("2.24") and cc in ("NODE FILE", "NODE PRINT") and \
+                        proc == "DYNAMIC" and self._penalty_contact:
+                    report.note("Output variable A (acceleration) kept: ccx 2.24 writes it in a "
+                                "*DYNAMIC step of a deck with a contact pair (probed: implicit and "
+                                "explicit, face-to-face and node-to-surface).", once=True)
+                    outvars.append("A")
+                    continue
+                report.note("Output variable A (acceleration) dropped: " + (
+                    "ccx 2.24 writes accelerations only in a *DYNAMIC step of a deck with a contact "
+                    "pair (penalty contact; elsewhere it warns and drops them, probed)."
+                    if self.ccx_at_least("2.24") else
+                    "ccx 2.23 writes no accelerations (*NODE FILE / *NODE PRINT have no such "
+                    "label)."), once=True)
                 continue
             if base_ssd and re.fullmatch(r"TU[123]?", vu):
                 report.note("Output variable TU -> U in a steady-state dynamics step with *BASE "
@@ -47780,7 +48005,7 @@ class _Output:
                    CCX_NODE_PRINT_LABELS if cc == "NODE PRINT" else CCX_FILE_LABELS)
         kept: List[str] = []
         for v in outvars:
-            if ccx_label_ok(v, allowed):
+            if ccx_label_ok(v, allowed) or (v == "A" and self.ccx_at_least("2.24")):   # (2.24's)
                 kept.append(v)
             elif v.upper()[:4] in allowed:      # (ccx compares the first four letters)
                 report.note(f"Output variable {v} dropped from *{cc} (not a ccx label there: ccx "
@@ -50558,7 +50783,9 @@ class _PostPasses:
                 except ValueError:
                     lossy = True
                 mark = (f"{NEEDS_224_MARK}: ccx 2.23 reads one line of this card (6 state variables "
-                        f"of its first point)" if len(rows) > 1 else
+                        f"of its first point" + ("; the deck converted for 2.23 gives each point its "
+                                                 "first 6, the others ccx 2.23 reads in no form)"
+                                                 if lossy else ")") if len(rows) > 1 else
                         f"{NEEDS_224_MARK}: ccx 2.23 reads only 6 of these state variables, in any "
                         f"form (the deck converted for 2.23 loses the others too)" if lossy else None)
                 res += ([mark] if mark else []) + [out[h]]
@@ -50592,6 +50819,20 @@ class _PostPasses:
     # a material 1 whose first constant is below this fraction of the bodies' in contact gives a
     # degenerate stick slope and HARD stiffness (_contact_defaults; the probe in its docstring)
     STICK_SLOPE_FLOOR = 1e-2
+    # ... and below this one, not repaired but warned and flagged.  Probed (PR 66's review, re-run;
+    # the deck: the task notes' friction-slope-repair/probes/sweep/zone.py, sweep.py's 1 x 1 x 1
+    # steel block, E 210000, 2x2x2 C3D8, on a 2 x 2 x 0.5 base of 5x5x1), pressed at 10 MPa and
+    # slid, HARD contact, face-to-face, ccx 2.24, the first material at a share of the steel's
+    # (its slope and K are ccx's from it): the friction force at Abaqus' elastic slip 0.0025 / at
+    # 0.05 (mu N 3), and the sink of the block's bottom (the base's compression included):
+    #   100 % (the steel first)  3.000 / 3.000  1.67e-5
+    #    20 %                    3.000 / 3.000  2.10e-5 (1.3 x)
+    #     5 %                    3.000 / 3.000  3.37e-5 (2.0 x)
+    #     2 %                    2.48  / 3.000  6.12e-5 (3.7 x)
+    # (the review's own block: 2.491 at 2 %, mu N from 0.0023 on at 5 %, sinks 1.3 / 2.6 / 5.0 x at
+    # 20 / 5 / 2 %: the ratios depend on the deck; 2.23 alike).  A flag from 5 % on would
+    # fail --strict on ordinary polymer-on-steel decks whose friction is right, so 3 %.
+    STICK_SLOPE_WARN = 3e-2
 
     def _contact_bodies(self, out: List[str]) -> Dict[str, List[str]]:
         """Surface interaction (upper case) -> the materials (upper case) of the elements
@@ -50719,6 +50960,7 @@ class _PostPasses:
             return repairs[inter or ""]
 
         done: "OrderedDict[str, List[str]]" = OrderedDict()   # interaction -> what was written
+        kept: "OrderedDict[str, List[str]]" = OrderedDict()   # interaction -> defaults left to ccx
         rows = [i + 1 for i, ln in enumerate(out) if ln[:1] == "*" and
                 ln[1:].split(",")[0].strip().upper() == "FRICTION" and i + 1 < len(out) and
                 out[i + 1][:1] not in ("*", "")]
@@ -50736,18 +50978,54 @@ class _PostPasses:
                     f"stick slope {num(x)} (ccx's: {num(old) if old > 0 else '0, frictionless'})")
             else:
                 same = True
+                kept.setdefault(inter or "?", []).append("the stick slope")
         unfilled = any(len(out[i].split(",")) < 2 or not out[i].split(",")[1].strip() for i in rows)
         hard = []
         for i, ln in enumerate(out):
             if ln[:1] != "*" or ln[1:2] == "*":
                 continue
             kw, params = parse_keyword_line(ln.strip())
-            if kw == "SURFACE BEHAVIOR" and \
-                    "".join((params.get("PRESSURE-OVERCLOSURE") or "").split()).upper() == "HARD" and \
-                    (i + 1 >= len(out) or out[i + 1][:1] in ("*", "")):
-                low = repair(owner(i))
+            po = "".join((params.get("PRESSURE-OVERCLOSURE") or "").split()).upper()
+            if kw != "SURFACE BEHAVIOR" or po not in ("HARD", "LINEAR"):
+                continue
+            inter = owner(i)
+            low = repair(inter)
+            if po == "HARD" and (i + 1 >= len(out) or out[i + 1][:1] in ("*", "")):
                 if low:
-                    hard.append((i, params, owner(i), mats[low][1]))
+                    hard.append((i, params, inter, mats[low][1]))
+                else:
+                    kept.setdefault(inter or "?", []).append("the hard-contact stiffness")
+                continue
+            if i + 1 >= len(out) or out[i + 1][:1] in ("*", ""):
+                continue
+            # (a data line: ccx reads K, the tension at large clearances, c0, and takes a K or a
+            # tension that is not positive from material 1 too: 50 x / 1 / 70000 x its constant)
+            f = [x.strip() for x in out[i + 1].split(",")] + ["", ""]
+
+            def positive(x: str) -> bool:
+                try:
+                    return pf(x) > 0
+                except ValueError:
+                    return False
+            miss = [k for k in (0, 1) if not positive(f[k])]
+            if not miss:
+                continue
+            if not low:
+                kept.setdefault(inter or "?", []).append(
+                    "the hard-contact stiffness" if 0 in miss else "the tension at large clearances")
+                continue
+            ec = mats[low][1]
+            if 0 in miss:
+                f[0] = num(50.0 * ec)
+            if 1 in miss:
+                f[1] = num(ec / 70000.0)
+            out[i + 1] = ", ".join(x for x in f[:3] if x) if f[2] else f"{f[0]}, {f[1]}"
+            done.setdefault(inter or "?", []).append(
+                f"PRESSURE-OVERCLOSURE={po} {out[i + 1]} (" + " and ".join(
+                    "K" if k == 0 else "the tension" for k in miss) +
+                " as ccx's own default from that body; from its first material ccx's: " + " and ".join(
+                    (f"K {num(50.0 * e) if e > 0 else 0}") if k == 0 else
+                    (f"tension {num(e / 70000.0) if e > 0 else 0}") for k in miss) + ")")
         for i, params, inter, ec in reversed(hard):
             params["PRESSURE-OVERCLOSURE"] = "LINEAR"
             out[i:i + 1] = [emit_keyword("SURFACE BEHAVIOR", params),
@@ -50761,8 +51039,10 @@ class _PostPasses:
             was = (f"{mat or 'none'}, first constant {num(e)}" + (", a material the converter "
                    "writes, not the deck's" if helper else "") if e > 0 else
                    f"{mat or 'none'}, which has no positive first constant")
+            first = mats.get((mat or "").upper(), ("", 0.0, ""))
             why = ("" if helper or e <= 0 else
-                   f", below {self.STICK_SLOPE_FLOOR:.0%} of {mats[low][0]}'s: the surfaces sink in "
+                   ", a *USER MATERIAL's constant, which ccx takes as a modulus" if first[2] == "USER MATERIAL"
+                   else f", below {self.STICK_SLOPE_FLOOR:.0%} of {mats[low][0]}'s: the surfaces sink in "
                    f"and slide far before the contact holds")
             body = ("the softest body in contact" if low in bodies.get(inter, []) else
                     "the softest material of the deck: no body in contact has a modulus")
@@ -50775,12 +51055,40 @@ class _PostPasses:
                              f"first material ({was}{why}). Written from {mats[low][0]} ({body}, "
                              f"first constant {num(mats[low][1])}) instead: {'; '.join(what)}"
                              f"{change}.", once=True)
+        for inter, what in kept.items():
+            if unknown or helper or old <= 0 or inter not in bodies:
+                continue
+            ref = [m for m in bodies[inter] if usable(m)] or own
+            low = min(ref, key=lambda m: mats[m][1]) if ref else None
+            if low is None or not e < self.STICK_SLOPE_WARN * mats[low][1]:
+                continue
+            share = e / mats[low][1]
+            self.report.warn(f"Contact of interaction {inter}: ccx takes {' and '.join(dedup(what))} "
+                             f"from the first constant of its first material, {mat} ({num(e)}), which "
+                             f"is {share:.2%} of the softest body in contact ({mats[low][0]}, "
+                             f"{num(mats[low][1])}): the contact may sink in or slide before it holds "
+                             f"(for example, a steel block pressed and slid: at 2 % the friction force "
+                             f"at Abaqus' elastic slip about 2.5 of mu N = 3, and the block sinking "
+                             f"further than with the steel first). Give the "
+                             f"interaction its own stick slope or a LINEAR behaviour, or put a "
+                             f"contacting body's material first.", once=True)
+            self._reduces(f"contact of interaction {inter} with ccx's defaults from a material "
+                          f"{share:.1%} of the bodies' (may sink in or slide before it holds)")
         if same:
             self.report.note(f"*FRICTION: stick slope {num(old)} written, the value ccx 2.23 took "
                              f"when none is given (half the first constant of the deck's first "
                              f"material, {mat}); ccx 2.24 takes none and would lose the friction.",
                              once=True)
-        if unfilled:                             # (rows before the HARD cards' new lines)
+        if unfilled and unknown:                 # (a template's "#E": ccx stops on that card)
+            whose = (f"ccx 2.24 takes none, and ccx 2.23's default, half the first constant of its "
+                     f"first material ({mat}), is no number here" if self.ccx_at_least("2.24") else
+                     f"ccx 2.23 takes half the first constant of its first material ({mat}), which is "
+                     f"no number here")
+            self.report.warn(f"*FRICTION without a stick slope: {whose}, so none is written; ccx stops "
+                             f"on that material card "
+                             f"anyway. Give the material its constants, or a stick slope (the second "
+                             f"field of the ccx *FRICTION line).", once=True)
+        elif unfilled:                           # (rows before the HARD cards' new lines)
             why = ("ccx 2.24 takes none (ccx 2.23 took half the first constant of its first material, "
                    if self.ccx_at_least("2.24") else "ccx 2.23 takes half the first constant of its "
                    "first material (") + f"{mat or 'none'}, which is {e:g} here)"
@@ -52846,6 +53154,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # default) (_plan_material_cards; handle_viscoelastic)
         self._mat_moduli: Dict[str, Tuple[str, str]] = {}
         self._damage_224_only: set = set()
+        self._penalty_contact = False
         self._jc_damage_kept = False
         self._mc_last: Optional[str] = None        # the Mohr-Coulomb material written last
         # id(*EXPANSION, TYPE=ANISO) written as TYPE=ORTHO -> its material's name
@@ -53213,6 +53522,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._amass: Dict[int, Tuple[float, List[Tuple[str, float]]]] = {}   # _plan_anisotropic_masses
         self._amass_rows: List[List[Tuple[int, int, float]]] = []     # its nodes' *EQUATIONs
         self._conn_held: set = set()               # (node, DOF) held at zero in every step
+        self._conn_held_steps: List[set] = []      # ... in each step (_plan_connector_rows)
         self._conn_bc_dofs: set = set()            # (node, DOF) with a BC in any step
         self._conn_turned: set = set()             # nodes with moments / prescribed rotations
         self._conn_rot: set = set()                # rotation nodes made for connector rotations
@@ -53955,6 +54265,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._check_223(lambda: self._warn_223_dynamic_start(blocks))
         self._check_223(lambda: self._warn_223_explicit_mass())
         self._check_223(lambda: self._warn_223_c3d8r_conduction())
+        self._warn_224_dynamic_sizing()
+        self._warn_223_jc_sections(blocks)
         self._check_223(lambda: self._warn_223_hyperfoam_temperature(blocks))
         self._plan_coupled_inertia(blocks)
         self._warn_released_bcs(blocks)
@@ -54018,6 +54330,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_contact_pairs(blocks)        # after _plan_rigid: rigid surfaces; before:
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
         self._warn_mixed_contact_types(blocks)  # after both: the TYPEs ccx gets
+        # (a penalty contact pair in the deck: ccx 2.24 then writes accelerations in *DYNAMIC)
+        # (ccx takes one contact type for the run, the last pair card's: with a MORTAR one last,
+        # 2.24 only warns about A; PR 66's review)
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")]
+        self._penalty_contact = bool(pairs) and "MORTAR" not in pairs[-1].uparam("TYPE").replace(" ", "")
         self._check_223(lambda: self._warn_223_f2f_quadratic(blocks))    # (the pairs ccx gets face-to-face)
         self._plan_rigid_contact_increment(blocks)  # after it: the TYPEs ccx gets
         self._complete_temperature_ic()         # after every planner that adds knot nodes
@@ -54148,9 +54465,16 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             key = (name, "in any form" in ln)
             found[key] = found.get(key, 0) + 1
 
+        partly = {name for i, ln in enumerate(out) if ln.startswith(NEEDS_224_MARK) and "in no form" in ln
+                  for name in [n for (n, _a) in found]
+                  if "TYPE=SOLUTION" in name}
+
         def effect(name: str, anyform: bool) -> str:
             if anyform:
                 return "ccx 2.23 reads only 6 state variables of each point, in any form"
+            if name in partly:
+                return ("ccx 2.23 reads 6 state variables of the first point and starts the rest at 0 "
+                        "(converted for 2.23: each point's first 6, the others in no form)")
             if name.endswith(", FREQUENCY"):
                 return "ccx 2.23 writes more output frames (the same results)"
             if "TYPE=SOLUTION" in name:
@@ -54171,8 +54495,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             n = sum(found.values())
             fix = any(not anyform for (_k, anyform) in found)
             advice = ("For ccx 2.23, convert with --ccx-version 2.23" + (
-                " (it does not help where ccx 2.23 reads the card in no form)" if self.report.needs_224_any
-                else "") + "." if fix else "Converting for ccx 2.23 does not help: ccx 2.23 reads "
+                " (it does not help where ccx 2.23 reads the card in no form)" if
+                self.report.needs_224_any or partly else "") + "." if fix else "Converting for ccx 2.23 does not help: ccx 2.23 reads "
                 "them in no form.")
             self.report.note(f"Written for ccx {self.ccx_target}: {n} card(s) rely on ccx 2.24, each "
                              f"after an '{NEEDS_224_MARK[3:]}' line ({'; '.join(self.report.needs_224_effects)}"
