@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   factors or none, and asks for a much tighter accuracy than CalculiX's default, which could skip
   a factor or give one a few per cent off (issue 78). The buckling step takes longer for it, most
   of all where the load does not buckle the model: then factors of 0 come out.
+* **Buckling factors of 2-D models are no longer twice too high.** For six kinds of plane and
+  axisymmetric elements (among them `CPS4`, `CPE4`, `CPS8R` and `CAX8R`) CalculiX's `*BUCKLE`
+  gives exactly twice the right factor and says nothing. The converter now writes that step's
+  loads twice as large, which gives the right factors; the static results CalculiX prints before
+  the buckling modes are doubled with them. Where a model mixes these with other elements it
+  warns and marks the results as reduced physics. It now also warns, for every kind of element,
+  of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
+  low there after heating and too high after cooling.
 * **Springs in a buckling step are flagged.** CalculiX counts the stiffness of every spring twice
   when it computes buckling factors, so a structure that springs brace seems stronger than it is
   (a braced column: 435 for 287). A two-node spring that itself carries load gives factors that
@@ -130,18 +138,40 @@ entries. The GitHub release notes use the same section. A version with many chan
   eigenvalue (`LANCZOS`) is warned, reduced physics; so is a missing number of factors, on which
   ccx stops; a real count (`4.`) becomes an integer. The `--run` digest warns of factors of 0. New
   check `buckle_data_line`.
+* **`*BUCKLE` on 2-D elements.** ccx integrates the brick it expands a `CPE4`, `CPS4`, `CAX4`,
+  `CPE8R`, `CPS8R` or `CAX8R` into over half the thickness and mirrors the result; in a
+  `*BUCKLE` step it leaves out the mirrored half of the stress stiffness of the step's load
+  (`e_c3d.f`), so its factors are exactly twice too high (a column: 513.14; the same column in bricks:
+  256.57; on 2.23 and 2.24, with or without a preload). The step's `*CLOAD`, `*DLOAD` and `*DSLOAD`
+  values and prescribed displacements are now written twice as large, with a note and a comment
+  at each card; the displacements, stresses and reaction forces before the modes are doubled
+  too. This goes by the deck as written, so elements that `--approximate` retypes (`CPS4R` to
+  `CPS4`) and loads that become others (`*CONNECTOR LOAD`, `*CONNECTOR MOTION`) are in. In a model
+  with other elements that take stresses, or where one of the step's loads has no number to
+  double (a submodel's values, `*BOUNDARY, FIXED`), nothing is doubled and the step is warned
+  instead, reduced physics. Elements without stress of their own do not count: masses, springs, a
+  rigid body's, and those that `*MODEL CHANGE` removed in an earlier step. New check
+  `buckle_plane_elements`.
+* **`*BUCKLE` after a preload that changes the temperatures.** ccx solves the buckling load case with the base state's
+  temperatures as a load (`arpackbu.c`), so it adds their thermal strain to the stresses the
+  factor scales, on every element type: on a column free to expand 3.15 for 121 after heating by 3
+  degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
+  temperatures differ from the initial ones, or may (a step that solves for them), and a material
+  in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
   of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, linear or
   nonlinear, also after a preload step and also those written for connectors with elasticity
   (probed on ccx 2.23 and 2.24, a clamped column with a spring of 20 across its top: 434.6, the closed
   form of a spring of 40, 435.4; of 20: 286.8). With half the stiffness written the factor is right
-  (286.5) where the springs carry little of the load. A `SPRINGA` that carries load is wrong either way:
+  (286.5) where the springs carry little of the load. The loads now written twice as large on 2-D elements
+  do not change this (a `CPE8R` column: 365.0 for 232.3, 231.9 with half the stiffness). A `SPRINGA` that carries load is wrong either way:
   the stiffness of its force enters once, unscaled, so a column that props a pin-ended strut buckles at
   127 for 70.8, and the factor times the load falls from 128 to 79 as the load grows to 60. The
   factors come out too high, which is unsafe. Neither fault has an exact form in ccx, so no card
   changes; the warning gives the half stiffness and, for a loaded `SPRINGA`, an `NLGEOM` `*STATIC`
-  step on a slightly imperfect model (70.7). New check `buckle_springs`.
+  step on a slightly imperfect model (70.7). Springs without stiffness, and those a `*MODEL CHANGE`
+  removed in an earlier step, are not warned of. New check `buckle_springs`.
 * **Plane and axisymmetric models: nodes that only springs, dashpots, gaps, connectors or point masses
   use are held out of the plane** where a spring, dashpot, gap or connector is on them. Held by the
   deck in DOFs 1 and 2 (or on in-plane springs), such a node was free in DOF 3 without stiffness: ccx
