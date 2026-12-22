@@ -39922,8 +39922,8 @@ class _Constraints:
                            dry: bool = False) -> Optional[dict]:
         """The *EQUATIONs of tie line ``slave, master`` of card ``b`` (_plan_tie_equations), or
         None where the line stays ccx's *TIE: not on solid elements alone, a tied node with a
-        *TRANSFORM (a BC on its local DOFs before a *BOUNDARY, OP=NEW: the helper form of
-        _opnew_loosened, which knows ccx's tie), ADJUST=NO with a gap in a deck that runs
+        *TRANSFORM whose axes are undefined there, or in a tie of shells or on a rigid
+        constraint's nodes (else its rows are written in local DOFs: _tie_local_rows), ADJUST=NO with a gap in a deck that runs
         NLGEOM (the rows keep the gap vector unturned, as ccx's tie does).  Abaqus' rules
         ('Mesh tie constraints'): the slave nodes but the master's own ('Any nodes shared
         between the slave and master surfaces will not be tied'); the given position
@@ -40112,8 +40112,10 @@ class _Constraints:
                     return None                     # (shells: not probed; a held node: no DOF of its row is free)
                 hung.update({self._tie_elim[m] for m, _ in ws if m in rigid})
             mech = () if by_body else tuple(k for k in dofs if k <= 3)
-            if self._transformed and any(m in self._transformed for m in [n] + [m for m, _ in ws]):
-                return None                         # (local DOFs: ccx's tie and the OP=NEW helper form)
+            turned = [m for m in [n] + [m for m, _ in ws] if m in self._transformed]
+            if turned and (half or flat or rigid and any(m in rigid for m in [n] + [m for m, _ in ws]) or
+                           any(isinstance(self._mpc_frame(m), str) for m in turned)):
+                return None                         # (not probed, or axes undefined: ccx's tie)
             if half:                                # u = sum N (u_i + theta_i x d), at knots
                 mid = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))
                 if vdot(vsub(p, mid), off) < 0.25 * vdot(off, off):
@@ -40125,7 +40127,7 @@ class _Constraints:
                            if abs(t[2]) > 1e-10]
                     rows.append(rw)
                 knots.update(m for m, _ in ws)
-            elif mech:
+            elif mech:                              # (global DOFs: a *TRANSFORM's, _tie_local_rows)
                 rows += [[(n, k, 1.0)] + [(m, k, -w) for m, w in ws] for k in mech]
             if 11 in dofs:
                 rows.append([(n, 11, 1.0)] + [(m, 11, -w) for m, w in ws])
@@ -40165,6 +40167,7 @@ class _Constraints:
         for n, q in moved.items():
             if joined is None or n not in joined:   # (the bodies' nodes: where they joined)
                 xyz[n] = q
+        rows = self._tie_local_rows(rows)
         by = {n: ws for n, ws in ties.items() if joined and n in joined}     # (in no displacement row)
         own = {n: ws for n, ws in ties.items() if n not in by}
         return {"hung": hung, "by_body": len(by), "nearest": nearest, "slaves": set(own),
@@ -40173,6 +40176,26 @@ class _Constraints:
                 "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s, "off_master": off_master,
                 "coarse": coarse, "shell": bool(flat),
                 "knots": sorted(n for n in knots if n not in self._knots)}
+
+    def _tie_local_rows(self, rows: List[List[Tuple[int, int, float]]]) -> List[List[Tuple[int, int, float]]]:
+        """A tie's ``rows``, in global DOFs, as ccx reads them on nodes with a *TRANSFORM: such a
+        slave node's three translation rows along its own local axes, a master node's terms in its
+        local DOFs or on its twin (_embed_eq_rows, which makes the twins).  A tie equates the
+        global displacements, whatever the nodes' *TRANSFORMs (probed on 2.23 and 2.24, slave,
+        master and both sides turned, oblique, permuted and cylindrical axes: the plain deck's
+        displacements to the printed digits, static to explicit)"""
+        if not self._transformed:
+            return rows
+        out: List[List[Tuple[int, int, float]]] = []
+        done: set = set()
+        for rw in rows:
+            n = rw[0][0]
+            if rw[0][1] > 3 or not any(m in self._transformed for m, _d, _c in rw):
+                out.append(rw)
+            elif n not in done:
+                done.add(n)
+                out += self._embed_eq_rows(n, [(m, -c) for m, _d, c in rw[1:]], (1, 2, 3), plan=True) or []
+        return out
 
     def _shell_tie_nodes(self, sd: Tuple[str, list], nodes: Sequence[int]) -> Dict[int, float]:
         """The slave ``nodes`` of tie slave surface ``sd`` as conventional shells' (each node's
@@ -40325,27 +40348,34 @@ class _Constraints:
         """The cards of a tie line written as *EQUATIONs (_tie_equation_plan), and its note."""
         rows = plan["rows"]
         tol = short_real(plan["tol"], 6)
-        self.report.note(
-            f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
-            f"within the position tolerance of their nearest master point" +
-            (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
-             f"master averaged over each node's share of the slave surface, dual mortar), "
-             f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
-             f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
-             f"falls back, {plan['off_master']} whose averaged point lies farther than a quarter of the "
-             f"position tolerance from the master (a slave coarser than its curved master), the others at "
-             f"the slave surface's edge or not integrable)"
-             if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
-             f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
-            (", in the shell nodes' translations (a solid master has no rotations to tie them to)"
-             if plan.get("shell") else "") +
-            (f", {plan['by_body']} of them by the rigid constraint both sides belong to, without equations of "
-             f"their displacements" if plan["by_body"] else "") +
-            f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
-            f"position tolerance {tol} left free, as in Abaqus" +
-            (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
-            " — the converter's choice, not ccx's master search.")
-        if plan.get("coarse"):
+        whole = plan["by_body"] and plan["by_body"] == plan["tied"]
+        if whole:                                   # (no weights to tell of)
+            self.report.note(f"{label}: slave {slave} / master {master}: its {plan['tied']} slave node(s) within "
+                             f"the position tolerance {tol} are tied by the rigid constraint both sides belong to, "
+                             f"without equations of their displacements; {plan['free']} farther than it left free, "
+                             f"as in Abaqus.")
+        else:
+            self.report.note(
+                f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
+                f"within the position tolerance of their nearest master point" +
+                (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
+                 f"master averaged over each node's share of the slave surface, dual mortar), "
+                 f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
+                 f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
+                 f"falls back, {plan['off_master']} whose averaged point lies farther than a quarter of the "
+                 f"position tolerance from the master (a slave coarser than its curved master), the others at "
+                 f"the slave surface's edge or not integrable)"
+                 if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
+                 f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
+                (", in the shell nodes' translations (a solid master has no rotations to tie them to)"
+                 if plan.get("shell") else "") +
+                (f", {plan['by_body']} of them by the rigid constraint both sides belong to, without equations of "
+                 f"their displacements" if plan["by_body"] else "") +
+                f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
+                f"position tolerance {tol} left free, as in Abaqus" +
+                (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
+                " — the converter's choice, not ccx's master search.")
+        if plan.get("coarse") and not whole:
             self.report.note(f"{label}: the slave surface {slave} is coarser than its master {master} (its "
                              f"facets {plan['coarse']:.3g} times as large): Abaqus advises the finer surface "
                              f"as the slave; a surface-to-surface tie is softer there (probed: a C3D8I strip "
@@ -40362,7 +40392,8 @@ class _Constraints:
                 f"*EQUATIONs" + (f", {by} by a rigid constraint" if by else "") + f", position tolerance {tol}"]
         if not rows:
             return head
-        return head + ["*EQUATION"] + [x for rw in rows for x in equation_rows(rw, "{:.12g}".format)]
+        return head + self._twin_lines(rows) + \
+            ["*EQUATION"] + [x for rw in rows for x in equation_rows(rw, "{:.12g}".format)]
 
     def _plan_tie_masters(self, blocks: List[Block]) -> None:
         """Slave surface -> the master surfaces of every *TIE / TIED *CONTACT PAIR line that
@@ -54497,8 +54528,11 @@ class _PostPasses:
             def pick(d: int) -> Optional[int]:  # (equations.f: its own direction first)
                 return next((g for g in (d, d % 3 + 1, (d + 1) % 3 + 1) if isinstance(ax, tuple) and
                              g not in taken and abs(ax[d - 1][g - 1]) >= 1e-5), None)
-            for _, terms in eqs if n not in why else ():    # the deck's own, read before
-                if terms[0][0] == n and 1 <= terms[0][1] <= 3:
+            # (the deck's own, read before; one whose first term has a BC gets another there:
+            # _settle_dependents.  So does a twin's row, whose three rows took every DOF of the
+            # node and left the tie of a transformed master node loose after an OP=NEW)
+            for _, terms in eqs if n not in why else ():
+                if terms[0][0] == n and 1 <= terms[0][1] <= 3 and terms[0][1] not in held[n]:
                     taken.add(pick(terms[0][1]))
             for d in sorted(held[n]) if n not in why else ():
                 g = pick(d)

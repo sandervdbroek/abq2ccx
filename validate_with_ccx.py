@@ -14418,6 +14418,49 @@ def check_tie_rigid_members(ccx, env, tmp, shared):
     return failures
 
 
+def tie_turned_deck(side, held, merged=False):
+    """tie_gap_blocks without the gap, tied nodes with an oblique *TRANSFORM: ``side`` "slave",
+    "master" or "both"; ``held``: a BC on two local DOFs of two tied nodes (the slave ones, on side
+    "slave") in step 1 that a *BOUNDARY, OP=NEW releases in step 2.  ``merged``: the upper block on
+    the lower one's nodes (which have the *TRANSFORM of ``held``), no tie."""
+    ma, sl = range(10, 19), range(101, 110)
+    turned = [11, 14] if merged else list(ma) * (side != "slave") + list(sl) * (side != "master")
+    on = (11, 14) if merged or side != "slave" else (102, 105)
+    out = "*NODE PRINT, NSET=TOP, GLOBAL=YES\nU\n*END STEP\n"
+    bc = "*BOUNDARY\n" + "".join(f"{n}, 1, 1, 0.01\n{n}, 3, 3, -0.02\n" for n in on) if held else ""
+    head = tie_gap_blocks(0.0, merged).split("*STEP\n")[0]
+    return (head + "*NSET, NSET=TURNED\n" + "".join(f"{n}\n" for n in turned) +
+            "*TRANSFORM, NSET=TURNED\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n*STEP\n*STATIC\n" + bc +
+            "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n" + out + "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\nBOT, 1, 3\n"
+            "*CLOAD, OP=NEW\nTOP, 2, 1.\n" + out)
+
+
+@check("tie_transformed_nodes", "ties whose slave or master nodes have a *TRANSFORM, also with BCs of their own, vs merged")
+def check_tie_transformed_nodes(ccx, env, tmp, shared):
+    # the tie equates global displacements; its rows are written in the DOFs ccx reads on such nodes
+    # (local ones, or an untransformed twin's).  A BC on a turned slave node's local DOFs: ccx's own
+    # tie dropped the tie there (3.2e-1 off, 1.0e-1 after its release); a BC on a turned master
+    # node goes to a helper node, so that a later *BOUNDARY, OP=NEW does not loosen the tie
+    review_run = shared["review_run"]
+    failures = 0
+
+    def read(path):
+        return [{n: u for n, u in b.items() if n >= 110} for b in dat_node_blocks(path)]
+    for held in (False, True):
+        ref = review_run(tie_turned_deck("both", held, merged=True), f"tie_turned_ref_{held}", read)
+        for side in ("slave", "master", "both"):
+            got = review_run(tie_turned_deck(side, held), f"tie_turned_{side}_{held}", read)
+            ok = bool(got and ref) and len(got) == len(ref) == 2 and all(set(a) == set(b) for a, b in zip(got, ref))
+            errs = [max(abs(p - q) for n in b for p, q in zip(a[n], b[n])) / max(abs(q) for u in b.values() for q in u)
+                    for a, b in zip(got, ref)] if ok else [math.inf]
+            ok = max(errs) < 1e-6
+            print(f"{'PASS' if ok else 'FAIL'}  tie_transformed_nodes ({'both sides' if side == 'both' else 'the ' + side} "
+                  f"turned{', two nodes held in two local DOFs, then released' if held else ''}): tied vs merged, "
+                  f"steps 1 / 2 {' / '.join('%.1e' % e for e in errs)}")
+            failures += 0 if ok else 1
+    return failures
+
+
 def tie_skin_deck(merged, step, tri=False):
     """An S4 skin (0.5 thick) on the top face of a C3D8 cantilever (20 x 4 x 2, 8 x 2 x 2): with
     ``merged`` the skin on the block's own nodes, else on nodes of its own tied by a *TIE (slave

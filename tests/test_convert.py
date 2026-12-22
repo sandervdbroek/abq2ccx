@@ -35685,11 +35685,51 @@ def test_tie_left_to_ccx_where_the_rows_cannot_carry_it():
     assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
     body, _, rep = convert_str(_skin(z="-0.05"))
     assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.191421") == ["SKIN, TOP"] and not _tie_notes(rep)
-    # a tied node with a *TRANSFORM: its local DOFs and an OP=NEW's helper form know ccx's tie
-    tr = overhang_tie(0.0, allfaces=False).replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
-                                                    "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n")
-    body, _, rep = convert_str(tr)
-    assert any(ln.startswith("*TIE") for ln in body.splitlines()) and not _tie_notes(rep)
+
+
+def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
+    # a tie equates global displacements; ccx reads *EQUATION terms on a node with a *TRANSFORM in
+    # its local axes: a turned slave node's rows are written along them, a turned master node goes
+    # through its untransformed twin where one equation would hold several of its local DOFs (the
+    # plain deck's displacements to the printed digits on 2.23 and 2.24, validate_with_ccx.py
+    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off)
+    plain = overhang_tie(0.0, allfaces=False)
+    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(plain)[0])}
+    ax = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    body, conv, rep = convert_str(plain.replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
+                                                "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n"))
+    assert not any(ln.startswith("*TIE") for ln in body.splitlines()) and _tie_notes(rep) and not conv._twins
+    got = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(body)}
+    assert set(got) == set(want) and {k: v for k, v in got.items() if k[0] != 60} == \
+        {k: v for k, v in want.items() if k[0] != 60}
+    for j in range(3):                          # e_j . u_60 = sum N_i e_j . u_i
+        g = next(k for k in range(3) if ax[j][k])
+        assert sorted((n, d, c) for n, d, c in got[60, j + 1]) == \
+            sorted((n, d, c * ax[j][g]) for n, d, c in want[60, g + 1]), (j, got[60, j + 1])
+    # matching nodes on a master whose nodes are turned obliquely: u_s = u_twin, u_twin = u_m
+    lines, conv, text = _rigid_tie("*Transform, nset=ATOP\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n", moves=[
+        (_TWO_BLOCK_REFS, "")])
+    rows = _eq_rows("\n".join(lines))
+    assert sorted(conv._twins) == [5, 6, 7, 8] and len(rows) == 24 and not conv.reduced_physics
+    twin = conv._twins
+    assert [(21, d, 1.0) for d in (1, 2, 3)] == [rw[0] for rw in rows if rw[0][0] == 21]
+    assert all(rw[1:] == [(twin[5], rw[0][1], -1.0)] for rw in rows if rw[0][0] == 21)
+
+
+def test_tie_of_a_transformed_master_node_holds_after_op_new():
+    # a BC on a turned master node's local DOF, then *BOUNDARY, OP=NEW: ccx loosened the node's
+    # equations with it, so the BC goes to a helper node, whose equation needs a free DOF of the
+    # node: the three rows of its twin took them all, the helper was refused and the tie came
+    # loose (2.3e-2, validate opnew_helper_tie). The twin's row of the held DOF frees it
+    con = ("*Transform, nset=ATOP\n1., 1., 0.5, -1., 1., 1.\n")
+    s2 = "*End Step\n*Step\n*Static\n*Boundary, op=NEW\nABOT, 1, 3\n*Cload, op=NEW\nBTOP, 3, 1.\n*End Step\n"
+    lines, conv, text = _rigid_tie(con, moves=[(_TWO_BLOCK_REFS, ""), ("*Cload\n", "*Boundary\n7, 2, 2, 0.01\n*Cload\n"),
+                                               ("*End Step\n", s2)])
+    assert not conv.reduced_physics and "(node 7 (*EQUATION terms)): written on a helper node" in text, text
+    rows = _eq_rows("\n".join(lines))
+    first = [rw[0][:2] for rw in rows]
+    assert first.count((7, 2)) == 1 and len(set(first)) == len(first), first       # (the helper's row alone)
+    assert not any(ln.replace(" ", "").startswith("7,2,2") for ln in lines)
 
 
 def _tet_master_tie(overhang):
