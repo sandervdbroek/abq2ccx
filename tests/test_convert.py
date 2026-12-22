@@ -37359,6 +37359,104 @@ def test_buckle_follower_loads_flagged():
     assert run(_deck_step("Static", press))[0] == []
 
 
+def test_plane_model_nodes_of_springs_alone_held_in_the_plane():
+    # a node only springs, dashpots, gaps or point masses use is free in DOF 3 in ccx, without stiffness:
+    # it stops with exit 255 and no message (probed); the nodes of plane elements are not
+    note = "that only springs, dashpots, gaps or point masses use"
+    spring = "*Element, type=SPRINGA, elset=S\n50, 3, 90\n*Spring, elset=S\n\n100.\n"
+
+    def deck(types="CPS4", line=spring, bc="90, 1, 2\n", steps=None, far="90, 1., 3.", extra=""):
+        plane = ("*Element, type=B21, elset=E\n1, 1, 2\n2, 2, 3\n*Beam Section, elset=E, material=M, section=RECT\n"
+                 ".1, .1\n0., 0., -1.\n") if types == "B21" else \
+            f"*Element, type={types}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n"
+        return ("*Node\n1, 5., 0.\n2, 6., 0.\n3, 6., 1.\n4, 5., 1.\n" + far.replace("90, 1.", "90, 6.") + "\n" + plane +
+                "*Material, name=M\n*Elastic\n1e4, 0.3\n" + extra + line + "*Boundary\n1, 1, 2\n4, 1, 2\n" + bc +
+                (steps or _deck_step("Static", "*Cload\n3, 1, 1.\n")))
+
+    def held(*args, **kw):
+        body, conv, rep = convert_str(deck(*args, **kw))
+        lines = [ln for part in re.findall(r"held in the plane(?: again)?\n\*BOUNDARY\n((?:\d.*\n)+)", body)
+                 for ln in part.splitlines()]
+        assert (note in rep.text()) == bool(lines) and not conv.reduced_physics
+        return lines
+    for types in ("CPS4", "CPE4", "CAX4", "B21"):
+        assert held(types) == ["90, 3, 3"], types
+    two = "*Element, type={0}, elset=S\n50, 3, 90\n"
+    for line in (two.format("SPRING2") + "*Spring, elset=S\n2, 2\n100.\n",
+                 two.format("DASHPOTA") + "*Dashpot, elset=S\n\n1.\n",
+                 two.format("GAPUNI") + "*Gap, elset=S\n0.1, 0., 1., 0.\n",
+                 two.format("CONN2D2") + "*Connector Section, elset=S, behavior=B\nAXIAL,\n"
+                 "*Connector Behavior, name=B\n*Connector Elasticity, component=1\n100.\n",
+                 spring + "*Element, type=MASS, elset=MS\n60, 90\n*Mass, elset=MS\n0.5\n"):
+        assert held(line=line) == ["90, 3, 3"], line
+    # held by the deck, a point mass alone (ccx gives it no DOFs), a spring that leaves the plane, one
+    # along DOF 3 and a load along it: left as they are
+    assert held(bc="90, ENCASTRE\n") == held(bc="90, 1, 3\n") == []
+    assert held(line="*Element, type=MASS, elset=MS\n60, 90\n*Mass, elset=MS\n0.5\n") == []
+    assert held(far="90, 1., 3., 1.") == []
+    assert held(line=two.format("SPRING2") + "*Spring, elset=S\n3, 3\n100.\n") == []
+    assert held(steps=_deck_step("Static", "*Cload\n90, 3, 1.\n")) == []
+    # an equation on DOF 3 decides there; one on DOF 2 does not
+    for d, want in ((3, []), (2, ["90, 3, 3"])):
+        eq = f"*Equation\n2\n90, {d}, 1., 2, {d}, -1.\n"
+        assert held(line=spring + eq, bc="90, 1, 1\n") == want, d
+    # turned axes: the DOF along z, whichever it is; none: warned
+    turn = "*Nset, nset=T\n90\n*Transform, nset=T\n{0}\n"
+    assert held(extra=turn.format("1., 1., 0., -1., 1., 0.")) == ["90, 3, 3"]
+    assert held(extra=turn.format("0., 1., 0., 0., 0., 1."), bc="90, 1, 1\n90, 3, 3\n") == ["90, 2, 2"]
+    skewed = "0., 1., 1., 1., 0., 0."
+    _, _, rep = convert_str(deck(extra=turn.format(skewed)))
+    assert "under a *TRANSFORM with no axis along z" in rep.text() and note not in rep.text()
+    _, _, rep = convert_str(deck(extra=turn.format(skewed), bc="90, 1, 3\n"))
+    assert "with no axis along z" not in rep.text()
+    # again after an OP=NEW that leaves the node free, not after one that holds it
+    second = "*Boundary, op=NEW\n1, 1, 2\n4, 1, 2\n90, 1, {0}\n"
+    one = _deck_step("Static", "*Cload\n3, 1, 1.\n")
+    for bc, last, want in (("90, 1, 2\n", 2, 2), ("90, 1, 2\n", 3, 1), ("90, ENCASTRE\n", 2, 1),
+                           ("90, ENCASTRE\n", 6, 0)):
+        got = held(bc=bc, steps=one + _deck_step("Static", second.format(last) + "4, 1, 2, 0.01\n"))
+        assert got == ["90, 3, 3"] * want, (bc, last)
+    # a 3-D model, and springs without any plane element, are not touched
+    solid = BUCKLE_CUBE + "*Node\n90, 1., 1., 3.\n" + spring.replace("50, 3", "50, 7") + "*Boundary\n90, 1, 2\n"
+    assert note not in convert_str(solid + one)[2].text()
+    loose = "*Node\n3, 0., 0.\n90, 0., 1.\n" + spring + "*Boundary\n90, 1, 2\n3, 1, 1\n"
+    assert note not in convert_str(loose + one)[2].text()
+
+
+def test_springs_in_a_buckle_step_flagged():
+    # ccx adds a spring's stiffness in both assemblies of *BUCKLE (probed: a braced column buckles as
+    # with twice the spring); a SPRINGA's force is not scaled with the factor
+    flag = "springs counted twice in a *BUCKLE step (factors too high)"
+    axial = "A SPRINGA between two nodes of the deck (e.g. element 50)"
+    load = "*Cload\n7, 3, -1.\n"
+    buckle = _deck_step("Buckle\n2", load)
+
+    def run(line, steps=buckle):
+        _, conv, rep = convert_str(BUCKLE_CUBE + "*Node\n90, 1., 1., 3.\n" + line + "*Boundary\n90, 1, 6\n" + steps)
+        text = " ".join(rep.text().split())
+        assert (flag in conv.reduced_physics) == ("ccx counts their stiffness twice" in text)
+        return flag in conv.reduced_physics, axial in text, text
+    el = "*Element, type={0}, elset=S\n50, 7{1}\n"
+    springa = el.format("SPRINGA", ", 90") + "*Spring, elset=S{0}\n\n{1}\n"
+    assert run(springa.format("", "100."))[:2] == (True, True)
+    assert run(springa.format(", NONLINEAR", "-100., -1.\n100., 1."))[:2] == (True, True)
+    assert run(el.format("SPRING1", "") + "*Spring, elset=S\n1\n100.\n")[:2] == (True, False)
+    assert run(el.format("SPRING2", ", 90") + "*Spring, elset=S\n1, 1\n100.\n")[:2] == (True, False)
+    # the springs written for connectors too
+    conn = (el.format("CONN3D2", ", 90") + "*Connector Section, elset=S, behavior=B\n{0},\n*Connector Behavior, name=B\n"
+            "*Connector Elasticity, component=1\n100.\n")
+    got = run(conn.format("CARTESIAN"))
+    assert got[:2] == (True, False) and "1 spring element(s), 1 of them connectors' (step 1)" in got[2]
+    got = run(conn.format("AXIAL"))
+    assert got[0] and "A SPRINGA between two nodes of the deck" in got[2]
+    # nothing to count twice: no stiffness, a dashpot, no *BUCKLE step
+    assert not run(springa.format("", "0."))[0]
+    assert not run(el.format("DASHPOTA", ", 90") + "*Dashpot, elset=S\n\n1.\n")[0]
+    assert not run(springa.format("", "100."), _deck_step("Static", load))[0]
+    got = run(springa.format("", "100."), _deck_step("Static", load) + buckle)
+    assert got[0] and "(step 2)" in got[2]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

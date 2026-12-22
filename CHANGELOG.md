@@ -33,6 +33,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   factors or none, and asks for a much tighter accuracy than CalculiX's default, which could skip
   a factor or give one a few per cent off (issue 78). The buckling step takes longer for it, most
   of all where the load does not buckle the model: then factors of 0 come out.
+* **Springs in a buckling step are flagged.** CalculiX counts the stiffness of every spring twice
+  when it computes buckling factors, so a structure that springs brace seems stronger than it is
+  (a braced column: 435 for 287). A two-node spring that itself carries load gives factors that
+  also change with the size of the load. The converter now warns, marks the results as reduced
+  physics, and says when half the stiffness gives the right factors and how to check the rest.
+* **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
+  only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
+  CalculiX stopped without a message. The converter now holds it there.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -122,6 +130,26 @@ entries. The GitHub release notes use the same section. A version with many chan
   eigenvalue (`LANCZOS`) is warned, reduced physics; so is a missing number of factors, on which
   ccx stops; a real count (`4.`) becomes an integer. The `--run` digest warns of factors of 0. New
   check `buckle_data_line`.
+* **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
+  time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
+  of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, linear or
+  nonlinear, also after a preload step and also those written for connectors with elasticity
+  (probed on ccx 2.23 and 2.24, a clamped column with a spring of 20 across its top: 434.6, the closed
+  form of a spring of 40, 435.4; of 20: 286.8). With half the stiffness written the factor is right
+  (286.5) where the springs carry little of the load. A `SPRINGA` that carries load is wrong either way:
+  the stiffness of its force enters once, unscaled, so a column that props a pin-ended strut buckles at
+  127 for 70.8, and the factor times the load falls from 128 to 79 as the load grows to 60. The
+  factors come out too high, which is unsafe. Neither fault has an exact form in ccx, so no card
+  changes; the warning gives the half stiffness and, for a loaded `SPRINGA`, an `NLGEOM` `*STATIC`
+  step on a slightly imperfect model (70.7). New check `buckle_springs`.
+* **Plane and axisymmetric models: nodes that only springs, dashpots, gaps, connectors or point masses
+  use are held out of the plane** where a spring, dashpot, gap or connector is on them. Held by the
+  deck in DOFs 1 and 2 (or on in-plane springs), such a node was free in DOF 3 without stiffness: ccx
+  exited with 255 and no message, or gave a point mass a 0 Hz mode. The constraint is model data, repeated
+  after a `*BOUNDARY, OP=NEW` that would release it, and acts on whichever local axis lies along z
+  under a `*TRANSFORM` (none: warned). Left as they are: 3-D models, a spring that leaves the plane or acts
+  in DOF 3, a node with a force in DOF 3, and one whose DOF 3 an `*EQUATION` or another constraint
+  decides. New check `plane_spring_nodes`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
