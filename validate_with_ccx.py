@@ -24535,24 +24535,31 @@ def check_buckle_load_stiffness(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
-@check("buckle_data_line", "an Abaqus *BUCKLE data line (maximum eigenvalue, number of vectors, iterations), and "
-       "more factors than ccx's default number of Lanczos vectors has equations for: the factors come out")
+@check("buckle_data_line", "a clamped arch's buckling factors from Abaqus *BUCKLE data lines (maximum "
+       "eigenvalue, number of vectors, iterations), against the dense eigenvalues of ccx's matrices, and "
+       "more factors than ccx's default number of Lanczos vectors has equations for")
 def check_buckle_data_line(ccx, env, tmp, shared):
     # issue 78: ccx reads an accuracy, Lanczos vectors and iterations in Abaqus' fields.  Passed on,
-    # 8 vectors gave the arch's 4th factor 17 % too high; 60 factors want 300 vectors of the arch's
-    # 288 equations, and ccx wrote 60 factors of 0 (exit 0)
-    def run(line, tag):
-        return shared["review_run"](buckle_ring_deck(line, 0.694, arch=True, t=0.05), "buckle_line_" + tag,
+    # 8 vectors gave the arch of 12 elements a 4th factor 17 % too high; ccx's default accuracy (0.01)
+    # left out the 4th of 60 elements (447.55) with its default vectors and gave '1' as 75.19; 60
+    # factors want 300 vectors of 288 equations, and ccx wrote 60 factors of 0 (exit 0)
+    def run(line, tag, n=60):
+        return shared["review_run"](buckle_ring_deck(line, 0.694, arch=True, t=0.05, n=n), "buckle_line_" + tag,
                                     lambda dat: dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T"))
-    plain, line, many = run("4", "plain"), run("4, 1000., 8, 30", "abaqus"), run("60", "many")
-    if not (plain and line and many):
+    exact = (73.6079, 398.913, 416.030, 439.670)        # (scipy eigh of the *BUCKLE, SOLVER=MATRIXSTORAGE pair)
+    cases = [(line, run(line, tag)) for line, tag in (("4", "plain"), ("4, , 40", "vectors"),
+                                                      ("4, 1000., 8, 30", "abaqus"), ("1", "one"))]
+    plain, many = run("4", "short", 12), run("60", "many", 12)
+    if not all(f for _, f in cases) or not plain or not many:
         return 1
-    err = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(line, plain))
-    off = max(abs(ccx_ratio(a, b) - 1) for a, b in zip(plain, many))
-    ok = len(line) == len(plain) == 4 and len(many) == 60 and err < 1e-6 and off < 5e-3 and all(many)
-    print(f"{'PASS' if ok else 'FAIL'}  buckle_data_line (a clamped arch, 288 equations): '4, 1000., 8, 30' gives "
-          f"the factors of '4' ({', '.join(f'{x:.5g}' for x in line)}; {err:.1e} apart), 60 factors come out "
-          f"(the first four {off:.1e} from those; ccx's default vectors: all 0)")
+    err = {line: max(abs(ccx_ratio(x, y) - 1) for x, y in zip(f, exact)) for line, f in cases}
+    off = max(abs(ccx_ratio(x, y) - 1) for x, y in zip(plain, many))
+    ok = all(len(f) == int(line[0]) for line, f in cases) and max(err.values()) < 1e-4 and \
+        len(many) == 60 and off < 5e-3 and all(many)
+    print(f"{'PASS' if ok else 'FAIL'}  buckle_data_line (a clamped arch): the exact factors "
+          f"({', '.join(f'{x:.5g}' for x in exact)}) within {max(err.values()):.1e} from the lines "
+          f"{', '.join(repr(line) for line, _ in cases)}; 60 factors of one with 288 equations come out (the "
+          f"first four {off:.1e} from those of '4'; ccx's default vectors: all 0)")
     return 0 if ok else 1
 
 

@@ -445,7 +445,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `empty_instance_set_cards`: cards on a part's set that names no label of its instance (left empty), a \*TIE of a surface on it among them, vs the deck without them: the deck runs, the same displacements
 - `legacy_coupling_beside_coupling`: a legacy \*KINEMATIC COUPLING (shell members with rotations) beside a \*COUPLING of translations on one reference node vs one legacy card of all their lines
 - `buckle_load_stiffness`: a ring under external pressure: ccx's \*BUCKLE gives the dead load's 4 EI/R^3 (flagged: Abaqus' has the load stiffness, 3 EI/R^3), an NLGEOM \*STATIC step on an imperfect ring the pressure's 3 EI/R^3
-- `buckle_data_line`: an Abaqus \*BUCKLE data line (maximum eigenvalue, number of vectors, iterations), and more factors than ccx's default number of Lanczos vectors has equations for: the factors come out
+- `buckle_data_line`: a clamped arch's buckling factors from Abaqus \*BUCKLE data lines (maximum eigenvalue, number of vectors, iterations), against the dense eigenvalues of ccx's matrices, and more factors than ccx's default number of Lanczos vectors has equations for
 - `other_decks`: other decks: confirm they are accepted and solve
 
 <!-- end of the generated checks -->
