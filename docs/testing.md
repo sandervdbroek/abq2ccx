@@ -16,7 +16,7 @@ tests take about 20 minutes, most of it ccx solving the gated decks, which needs
 7 GB for one deck; run ccx under a file-size cap (`ulimit -f 4194304`) so that a runaway job
 cannot fill the disk. Under pytest the tests that run ccx on corpus decks run only when asked
 to, with `ABQ2CCX_CORPUS_SOLVE=1` (`0` or unset: they are skipped; any other value is an
-error):
+error of these tests; nothing else reads the variable):
 
 ```bash
 ABQ2CCX_CORPUS_SOLVE=1 python -m pytest tests/test_corpus.py -q -rs
@@ -31,8 +31,8 @@ and an `abq2ccx --run` on Ubuntu and on Windows (there on Python 3.13, whose `op
 defaults to the code page) with conda-forge's `calculix` 2.23 build 2 (`calculix-2.23-pl5321h484372f_2`;
 on Windows built by MinGW GCC against the UCRT), so CI solves with the ccx the checks were
 written on (Ubuntu packages 2.21; later conda-forge builds of 2.23 add fixes made after its
-release). Two more legs run the same with conda-forge's `calculix` 2.24; they may fail without
-failing the workflow. That build is not upstream's 2.24 source as it is: the feedstock patches
+release). Two more legs run the same with conda-forge's `calculix` 2.24 build 0; they may fail
+without failing the workflow. That build is not upstream's 2.24 source as it is: the feedstock patches
 face-to-face `TABULAR` contact (upstream's gives no contact force), rotational DOFs on plane-
 element nodes and many malformed inputs (an `*ERROR` and exit 201 instead of a crash). Run the
 suite on it locally the same way, `CCX=<env>/bin/ccx python3 validate_with_ccx.py` (macOS arm64,
@@ -50,9 +50,9 @@ wheel into a fresh environment and runs the tests from the unpacked sdist
 ([`tools/check_dist.py`](../tools/check_dist.py); `MANIFEST.in` puts what they read into it), and
 a release does the same before it uploads. The actions are pinned by commit
 ([Dependabot](../.github/dependabot.yml) proposes newer ones) and each leg's conda environment
-is cached under a key that holds its calculix spec; a newer build under an unchanged spec is
-used once the cache is gone. The corpus stays local: it downloads 1052 decks and needs about
-20 minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
+is cached under a key that holds its calculix spec with the build number, so a rebuilt package
+is used only once the pin in `ci.yml` is raised. The corpus stays local: it downloads 1052
+decks and needs about 20 minutes. pyflakes lints every Python file (on Ubuntu), and `validate_with_ccx.py` fails
 on a SKIP that is not on its `EXPECTED_SKIPS` list (its last line is the SKIP total): a SKIP can
 hide a regression.
 
@@ -99,12 +99,14 @@ keyword of the converter's tables through a small deck (no exception; a dropped 
 in a warning), with the cards whose messages are wrong listed in it.
 
 A test that needs what a conversion planned reads `conv.summary()`, a copy as plain data
-(knot beams, rotation nodes, the forms of transformed rotations, twin and midside nodes, the
-mass scale, the nodes and elements added, the reduced physics), not the converter's private
-attributes, so that the converter can be restructured under the tests. Some tests still read
-private attributes (most `_sect_axes`, `_free_refs`, `_sms_target`, `_conn_act`,
-`_dist_plans`): to move one over, add a field to `ConversionSummary` in `abq2ccx.py` (a copy of
-plain types, filled in `Converter.summary`) and read that.
+(knot beams, rotation nodes, the forms of transformed rotations, twin and midside nodes, beam
+section axes, free reference nodes, node normals, the orientations with known axes, the nodes
+trusses and connectors are led to, the distributing couplings, mass scaling, the nodes and
+elements added, the reduced physics), not the converter's private attributes, so that the
+converter can be restructured under the tests. Some tests still read private attributes (most
+`_model_span`, `_u1`, `_conn_plan`, `_kin_dyn`, `_kin_hold_bc`, `_beam_n1`, `_dist_targets`): to
+move one over, add a field to `ConversionSummary` in `abq2ccx.py` (a copy of plain types, filled
+in `Converter.summary`) and read that.
 
 ## 2. End-to-end — `validate_with_ccx.py`
 

@@ -21,6 +21,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   passes on Abaqus' solver settings from the `*BUCKLE` line, with which CalculiX could give wrong
   factors or none, and asks for a much tighter accuracy than CalculiX's default, which could skip
   a factor or give one a few per cent off (issue 78).
+* **`--brief` is now brief.** Many of the messages converted decks print most were one long
+  sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
+  short sentence that says what was done, with the detail after it. Messages that
+  `--brief` now cuts earlier keep what ccx does, or what helps, in that sentence. The full report
+  says the same as before, and no converted card changes.
 
 ### Details
 
@@ -48,6 +53,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   for. A positive minimum eigenvalue (`LANCZOS`) is warned, reduced physics; so is a missing
   number of factors, on which ccx stops; a real count (`4.`) becomes an integer. The `--run` digest
   warns of factors of 0. New check `buckle_data_line`.
+* **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
+  the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
+  a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
+  that lost the consequence in ccx or the remedy by this (such as `--ccx-version 2.24` or
+  `--approximate`) were reordered, so that it is in the first sentence. Over the corpus
+  `--brief` now prints 38 % fewer characters of messages. `ABQ2CCX_CORPUS_SOLVE` is read only by
+  the tests that run ccx on the corpus: a mistyped value no longer stops
+  `tools/corpus_census.py` or the other corpus tests.
+  The CI legs with ccx 2.24 pin conda-forge's build number, as those with 2.23 do, so the cached
+  environment is always the build named. `Converter.summary()` gives ten more plans as plain data
+  (section axes, free reference nodes, distributing couplings, connector helper nodes, ...), and
+  the unit tests read those instead of private attributes.
 
 ## 1.8.1 (November 2026)
 
