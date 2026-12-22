@@ -101,8 +101,8 @@ in a warning), with the cards whose messages are wrong listed in it.
 A test that needs what a conversion planned reads `conv.summary()`, a copy as plain data
 (knot beams, rotation nodes, the forms of transformed rotations, twin and midside nodes, beam
 section axes, free reference nodes, node normals, the orientations with known axes, the nodes
-trusses and connectors are led to, the distributing couplings, mass scaling, the nodes and
-elements added, the reduced physics), not the converter's private attributes, so that the
+trusses and connectors are led to, the distributing couplings, the ties written as equations,
+mass scaling, the nodes and elements added, the reduced physics), not the converter's private attributes, so that the
 converter can be restructured under the tests. Some tests still read private attributes (most
 `_model_span`, `_u1`, `_conn_plan`, `_kin_dyn`, `_kin_hold_bc`, `_beam_n1`, `_dist_targets`): to
 move one over, add a field to `ConversionSummary` in `abq2ccx.py` (a copy of plain types, filled

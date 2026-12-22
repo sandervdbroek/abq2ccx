@@ -23828,8 +23828,8 @@ def test_tie_on_quadratic_membranes_ties_their_own_nodes():
         assert conv.reduced_physics == ["*TIE T1: slave nodes held by a *BOUNDARY"], conv.reduced_physics
     # as equations the held edge keeps both its BC and its tie
     body, conv, _ = convert_str(deck)
-    plan = next(iter(conv._tie_eq.values()))
-    assert plan["slaves"] == {1, 3, 13, 11, 2, 8, 12, 6} and "*TIE" not in "\n".join(_live(body))
+    (plan,) = conv.summary().tie_equations
+    assert plan["slaves"] == (1, 2, 3, 6, 8, 11, 12, 13) and "*TIE" not in "\n".join(_live(body))
     assert not conv.reduced_physics, conv.reduced_physics
 
 
@@ -23968,8 +23968,8 @@ def test_tie_slave_on_plane_element_faces_becomes_a_node_surface():
     assert conv.geom.nodes[5][1] == 1.0 and not conv.reduced_physics
     _, conv, _ = convert_str(curved.replace("-.5, 1.075", "-.5, 1.085").replace(".5, 1.075", ".5, 1.085"))
     assert abs(conv.geom.nodes[15][1] - 1.075) < 1e-3 and not conv.reduced_physics
-    plan = next(iter(conv._tie_eq.values()))
-    assert all(len(row) == 4 for row in plan["rows"] if row[0][0] in (15, 23)) and plan["slaves"] == {11, 12, 15, 21, 23}
+    (plan,) = conv.summary().tie_equations
+    assert all(len(row) == 4 for row in plan["rows"] if row[0][0] in (15, 23)) and plan["slaves"] == (11, 12, 15, 21, 23)
     # left on *TIE: temperatures, an explicit step, ADJUST=NO with a gap under NLGEOM, a *TRANSFORM
     left = [td, deck.format(typ="CPE4R", sec="1.", tie="*Tie, name=T1\nSL, MA\n").replace("*Static\n", "*Dynamic, explicit\n, 1.\n").replace(
             "*Elastic\n", "*Density\n1e-3\n*Elastic\n"),
@@ -23978,7 +23978,7 @@ def test_tie_slave_on_plane_element_faces_becomes_a_node_surface():
                         "*Nset, nset=TN\n3\n")]
     for text in left:
         body, conv, _ = convert_str(text)
-        assert "SL_NODES, MA" in body and not conv._tie_eq
+        assert "SL_NODES, MA" in body and not conv.summary().tie_equations
 
 
 def test_tied_pair_of_a_membrane_on_a_rigid_surface_counts_its_thickness():
@@ -35984,7 +35984,7 @@ def test_tie_on_a_rigid_body_joins_its_nodes_to_the_body():
         body = next(ln for ln in lines if ln.startswith("*RIGID BODY"))
         name = re.search(r"NSET=(\w+)", body).group(1)
         assert _set_members(lines, f"*NSET, NSET={name}") == [5, 6, 7, 8] + list(range(21, 29))
-        assert not conv.reduced_physics and "a node tied to a rigid face moves with the body" in text, text
+        assert not conv.reduced_physics and "of reference node 100, whose motion is the tie. " in text, text
     # across a gap ADJUST moves the joining nodes onto the rigid face (the swapped slave side)
     up = [(f"{n},{x},{y},1\n", f"{n},{x},{y},1.05\n") for n, x, y in ((21, 0, 0), (22, 1, 0), (23, 1, 1), (24, 0, 1))]
     lines, _, _ = _rigid_tie(rb, card="*Tie, name=T1, position tolerance=0.2\n", moves=up)
@@ -36026,8 +36026,8 @@ def test_tie_on_a_rigid_body_kept_where_a_node_cannot_join():
         assert "*TIE, NAME=T1" in "\n".join(lines), con
         loose = " in DOFs 1 and 2" if "1, 2" in con and "Coupling" in con else ""   # (what is loose is said)
         assert f"*TIE T1: slave nodes of a rigid constraint left untied{loose}" in conv.reduced_physics, con
-        assert ("(it does in DOF 3)" in text) == bool(loose), text
-        assert "follow a *RIGID BODY or kinematic coupling: ccx makes no tie equation" in text, text
+        assert ("In DOF 3 the tie holds. " in text) == bool(loose), text
+        assert f"ccx leaves 4 slave node(s) of SB untied{loose}, so the parts can come loose. " in text, text
     # a BC the reference node's own BCs impose (a symmetry plane) goes with the node: exact
     lines, conv, _ = _rigid_tie(rb + "*Nset, nset=SYM\n5, 8, 21, 24, 25, 28, 100\n*Boundary\nSYM, XSYMM\n",
                                 moves=[("100, 0.5, 0.5, 3.", "100, 0., 0.5, 3.")])
@@ -36087,7 +36087,7 @@ def test_rigid_punch_tied_at_too_few_master_nodes_is_flagged():
         assert says in text and "tied by the rigid constraint both sides belong to" not in text, (args, text)
     # an element on the reference node may hold it: warned, not flagged
     _, conv, text = _punch(*q, con="*Element, type=SPRING1, elset=SP\n99, 900\n*Spring, elset=SP\n4\n5.\n")
-    assert not conv.reduced_physics and "only the other constraints on its reference node" in text
+    assert not conv.reduced_physics and "may turn about the 1 master node(s) that hold it. Only the elements" in text
     # over no master node: ccx's *TIE stays, flagged as loose
     _, conv, _ = _punch(*q, n=1)
     assert conv.reduced_physics == ["*TIE T1: slave nodes of a rigid constraint left untied"]
@@ -36103,10 +36103,10 @@ def test_plane_tie_on_a_rigid_slave_edge_warns():
             "*Rigid Body, ref node=90, elset=UP\n*Tie, name=T1\n%s\n*Boundary\n1, 1, 2\n2, 1, 2\n"
             "*Step\n*Static\n*Cload\n90, 1, 1.\n*End Step\n")
     _, conv, rep = convert_str(deck % "SL, MA")
-    assert "on plane or axisymmetric elements follow a *RIGID BODY" in " ".join(rep.text().split())
+    assert "ccx stops on this tie of plane or axisymmetric elements" in " ".join(rep.text().split())
     assert "*TIE T1: slave nodes of a rigid constraint on plane elements (ccx stops)" in conv.reduced_physics
     _, conv, rep = convert_str(deck % "MA, SL")
-    assert "on plane or axisymmetric elements follow" not in " ".join(rep.text().split())
+    assert "ccx stops on this tie of plane" not in " ".join(rep.text().split())
 
 
 def _tie_two_blocks():
@@ -36119,13 +36119,13 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
     # (validate_with_ccx.py tie_held_slaves: the merged mesh, BCs on the slave nodes too)
     # a membrane skin whose edge LEFT, nodes of the slave surface, is held: BC and tie both kept
     body, conv, rep = convert_str(LM4_SKIN + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
-    plan = next(iter(conv._tie_eq.values()))
-    assert plan["slaves"] == {1, 2, 5, 4} and "*TIE" not in "\n".join(_live(body)) and not conv.reduced_physics
+    (plan,) = conv.summary().tie_equations
+    assert plan["slaves"] == (1, 2, 4, 5) and "*TIE" not in "\n".join(_live(body)) and not conv.reduced_physics
     assert "a slave on membranes" in rep.text() or "matching nodes" in rep.text()
     # weights as ccx's own tie's on unlike meshes (node to surface; a solid slave: surface to surface)
     off = LM4_SKIN.replace("2, 1., 0., 0.\n", "2, 0.6, 0., 0.\n").replace("5, 1., 1., 0.\n", "5, 0.6, 1., 0.\n")
     _, conv, rep = convert_str(off + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
-    row = next(rw for rw in next(iter(conv._tie_eq.values()))["rows"] if rw[0][:2] == (2, 1))
+    row = next(rw for rw in conv.summary().tie_equations[0]["rows"] if rw[0][:2] == (2, 1))
     assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "a slave on membranes" in rep.text()
     # solid faces whose nodes a shell shares: the solid's rule; a web of an unread section, or a
     # truss on such a node: as before
@@ -36135,7 +36135,7 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
                        ("offset", "*Element, type=S4, elset=WEB\n901, 21, 22, 26, 25\n*Shell Section, elset=WEB, material=S, offset=0.5\n0.1\n"),
                        ("truss", "*Element, type=T3D2, elset=WEB\n901, 21, 25\n*Solid Section, elset=WEB, material=S\n0.1\n")):
         body, conv, _ = convert_str(web.format(extra))
-        n[tag] = sum(len(p["slaves"]) for p in conv._tie_eq.values())
+        n[tag] = sum(len(p["slaves"]) for p in conv.summary().tie_equations)
         assert ("*TIE" in "\n".join(_live(body))) == (tag != "web"), tag
     assert n == {"web": 4, "offset": 0, "truss": 0}, n
 
@@ -36144,7 +36144,7 @@ def test_tie_of_a_shell_on_the_master_s_own_nodes_ties_nothing():
     # (no slave node left: the line is left out as before, no empty equations)
     body, conv, _ = convert_str(_skin(face="").replace("*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n",
                                 "*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 15, 16, 17, 18\n"))
-    assert not conv._tie_eq and "every slave node of SKIN is a node of TOP" in body
+    assert not conv.summary().tie_equations and "every slave node of SKIN is a node of TOP" in body
 
 
 def test_reaction_warning_counts_only_master_nodes_a_slave_is_tied_to():

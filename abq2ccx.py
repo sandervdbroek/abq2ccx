@@ -39814,24 +39814,23 @@ class _Constraints:
                 self._join_body(body, ns, inserts)
                 own(c, ns)
                 what = "*RIGID BODY" if body["kind"] == "rb" else "kinematic coupling"
-                side = (f"its slave nodes on {f[0]} are the body's, so the {len(ns)} node(s) of {f[1]} within "
-                        f"the position tolerance of them join it" if c in swap else
-                        f"its master nodes on {f[1]} are the body's, so the {len(ns)} slave node(s) they tie join it")
+                swaps = c in swap
                 self.report.note(
-                    f"{label}: slave {f[0]} / master {f[1]} on nodes of the {what} of reference node "
-                    f"{body['ref']}: {side} (a node tied to a rigid face moves with the body), as "
-                    + ("Abaqus/Standard swaps master and slave there" if c in swap and body["kind"] == "rb" else
-                       "the tie holds them") +
+                    f"{label}: {len(ns)} node(s) of {f[1] if swaps else f[0]} join the {what} of reference node "
+                    f"{body['ref']}, whose motion is the tie. " + (
+                        f"The slave nodes on {f[0]} are the body's, so the nodes of {f[1]} within the position "
+                        f"tolerance of them move with it" if swaps else
+                        f"The master nodes on {f[1]} are the body's, so the nodes of {f[0]} tied to them move with it") +
+                    (", as Abaqus/Standard swaps master and slave there" if swaps and body["kind"] == "rb" else "") +
                     ". ccx's own tie makes no equation on a slave node that a rigid constraint moves, and "
                     "follows the finite rotation of rigid master nodes only linearly.")
                 if c in loose:
                     self.report.warn(
-                        f"{label}: {loose[c]} slave node(s) of {f[0]} that the {what} of reference node "
-                        f"{body['ref']} moves are tied to master faces reaching beyond the nodes that joined "
-                        f"it: those faces follow it at the joined nodes only. Abaqus/Standard takes no such "
-                        f"model (a tie's slave nodes should not be in another constraint; it stops on a "
-                        f"slave surface that is partly rigid) — swap the tie's surfaces, or couple the "
-                        f"master's nodes.", once=True)
+                        f"{label}: master faces of {f[1]} follow the {what} of reference node {body['ref']} at the "
+                        f"nodes that joined it only. {loose[c]} slave node(s) of {f[0]} that it moves are tied to "
+                        f"faces reaching beyond those nodes. Swap the tie's surfaces, or couple the master's "
+                        f"nodes: Abaqus/Standard takes no such model (a tie's slave nodes should not be in another "
+                        f"constraint; it stops on a slave surface that is partly rigid).", once=True)
                     self._reduces(f"{label}: slave nodes moved by a rigid constraint, tied to it at the "
                                   f"joined master nodes only")
             few += [(c, label, f, k, m) for c, (k, m) in partly.items()]
@@ -39842,16 +39841,17 @@ class _Constraints:
                 about = "any axis through it" if len(axes) > 1 else \
                     f"their line, ({', '.join(short_real(x, 3) for x in axes[0])})"
                 self.report.warn(
-                    f"{label}: {joined_n} node(s) of master {f[1]} lie within the position tolerance of the rigid "
-                    f"face {f[0]}, too few to hold the *RIGID BODY of reference node {bodies[c]['ref']}: it can turn "
-                    f"about {about}, and " + (
-                        "nothing else in the deck holds that rotation (ccx then gives huge displacements, or stops)"
-                        if sure else "only the other constraints on its reference node may hold that rotation") +
-                    f". The other {left_n} tied slave node(s) lie on master faces between those nodes. "
+                    f"{label}: the *RIGID BODY of reference node {bodies[c]['ref']} " +
+                    ("is free to turn about" if sure else "may turn about") + f" the {joined_n} master node(s) that "
+                    f"hold it. " + (
+                        "Nothing else in the deck holds that rotation, so ccx gives huge displacements, or stops."
+                        if sure else "Only the elements or constraints on its reference node or members can hold that "
+                        "rotation.") + f" Refine {f[1]} under the body, or hold the reference node's rotations. "
+                    f"Only {joined_n} node(s) of {f[1]} lie within the position tolerance of the rigid face {f[0]}, "
+                    f"too few to hold it about {about}; {left_n} slave node(s) lie on master faces between them. "
                     f"Abaqus/Standard swaps the surfaces of such a tie, so it ties the master's nodes to the "
                     "rigid face too; its surface-to-surface ties also take the nodes of a face of which 'a "
-                    "significant portion' is covered (no number is documented: not modelled). Refine "
-                    f"{f[1]} under the body, or hold the reference node's rotations.", once=True)
+                    "significant portion' is covered (no number is documented: not modelled).", once=True)
                 if sure:
                     self._reduces(f"{label}: a rigid body tied at too few master nodes, free to turn about them")
         for before, card in inserts:
@@ -40610,21 +40610,20 @@ class _Constraints:
         tol = short_real(plan["tol"], 6)
         whole = plan["by_body"] and plan["by_body"] == plan["tied"]
         if whole and plan.get("partly") and not plan["partly"][2]:
-            self.report.note(f"{label}: slave {slave} / master {master}: its {plan['tied']} slave node(s) within the "
-                             f"position tolerance {tol} follow the rigid constraint that the master nodes at them "
-                             f"joined, without equations; {plan['partly'][0]} of them lie on master faces that did "
-                             f"not join wholly and are tied at the joined nodes only (warned).")
+            self.report.note(f"{label}: slave {slave} / master {master}: tied by the rigid constraint that the master "
+                             f"nodes joined, not by equations. It moves the {plan['tied']} slave node(s) within the "
+                             f"position tolerance {tol}; {plan['partly'][0]} of them lie on master faces that did not "
+                             f"join wholly and are tied at the joined nodes only (warned).")
         elif whole and plan.get("partly"):
             left, joined, _ = plan["partly"]
-            self.report.note(f"{label}: slave {slave} / master {master}: its {plan['tied']} slave node(s) within the "
-                             f"position tolerance {tol} are the rigid body's, which holds the {joined} master node(s) "
-                             f"that joined it, without equations; {left} of them lie on master faces between those "
-                             f"nodes and are not tied there, as in Abaqus/Standard's tie with the surfaces swapped.")
+            self.report.note(f"{label}: slave {slave} / master {master}: the rigid body holds the {joined} master "
+                             f"node(s) that joined it, not by equations. Of its {plan['tied']} slave node(s) within the "
+                             f"position tolerance {tol}, {left} lie on master faces between those nodes and are not "
+                             f"tied there, as in Abaqus/Standard's tie with the surfaces swapped.")
         elif whole:                                 # (no weights to tell of)
-            self.report.note(f"{label}: slave {slave} / master {master}: its {plan['tied']} slave node(s) within "
-                             f"the position tolerance {tol} are tied by the rigid constraint both sides belong to, "
-                             f"without equations of their displacements; {plan['free']} farther than it left free, "
-                             f"as in Abaqus.")
+            self.report.note(f"{label}: slave {slave} / master {master}: tied by the rigid constraint both sides belong "
+                             f"to, not by equations. It holds the {plan['tied']} slave node(s) within the position "
+                             f"tolerance {tol}; {plan['free']} farther than it are left free, as in Abaqus.")
         else:
             self.report.note(
                 f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
@@ -51036,26 +51035,26 @@ class _Output:
                 rest = [d for d in (1, 2, 3) if d not in took]
                 names = lambda ds: f"DOF{'s' if len(ds) > 1 else ''} {' and '.join(map(str, sorted(ds)))}"  # noqa: E731
                 self.report.warn(
-                    f"{label}: {len(hit)} node(s) of its slave surface {slave} (node {hit[0]}"
-                    f"{', ...' if len(hit) > 1 else ''}) follow a *RIGID BODY or kinematic coupling: ccx "
-                    f"makes no tie equation on a DOF another constraint eliminates, so the tie does not "
-                    f"hold there" + (f" in {names(took)} (it does in {names(rest)})" if rest else "") +
-                    " and the parts can come loose. Abaqus/Standard swaps master and slave "
-                    "where the whole slave surface lies on a rigid body, and does not allow other "
-                    "constraints on a tie's slave nodes. Make the other surface the slave, or add its "
-                    "nodes to the rigid body or coupling.", once=True)
+                    f"{label}: ccx leaves {len(hit)} slave node(s) of {slave} untied" +
+                    (f" in {names(took)}" if rest else "") + ", so the parts can come loose. " +
+                    (f"In {names(rest)} the tie holds. " if rest else "") +
+                    "Make the other surface the slave, or add its nodes to the rigid body or coupling: node(s) "
+                    f"{hit[0]}{', ...' if len(hit) > 1 else ''} follow a *RIGID BODY or kinematic coupling, and "
+                    "ccx makes no tie equation on a DOF another constraint eliminates. Abaqus/Standard swaps "
+                    "master and slave where the whole slave surface lies on a rigid body, and does not allow "
+                    "other constraints on a tie's slave nodes.", once=True)
                 self._reduces(f"{label}: slave nodes of a rigid constraint left untied" +
                               (f" in {names(took)}" if rest else ""))
         if flat and (len(bodies) != 1 or any(m not in elim for m in own) or any(elim[n] not in bodies for n in flat)):
             hit = self._edge_tied_nodes(flat, slave, master, tol)
             if hit:
                 self.report.warn(
-                    f"{label}: {len(hit)} node(s) of its slave surface {slave} (node {hit[0]}"
-                    f"{', ...' if len(hit) > 1 else ''}) on plane or axisymmetric elements follow a *RIGID BODY or "
-                    "kinematic coupling: ccx stops on such a tie ('*ERROR in cascade'), which eliminates the same "
-                    "DOFs again. Abaqus/Standard swaps master and slave where the whole slave surface lies on a "
-                    "rigid body, and does not allow other constraints on a tie's slave nodes. Make the other "
-                    "surface the slave, or add its nodes to the rigid body or coupling.", once=True)
+                    f"{label}: ccx stops on this tie of plane or axisymmetric elements ('*ERROR in cascade'). Make "
+                    f"the other surface the slave, or add its nodes to the rigid body or coupling: {len(hit)} "
+                    f"node(s) of its slave surface {slave} (node {hit[0]}{', ...' if len(hit) > 1 else ''}) follow a "
+                    "*RIGID BODY or kinematic coupling, which eliminates the DOFs the tie would eliminate again. "
+                    "Abaqus/Standard swaps master and slave where the whole slave surface lies on a rigid body, "
+                    "and does not allow other constraints on a tie's slave nodes.", once=True)
                 self._reduces(f"{label}: slave nodes of a rigid constraint on plane elements (ccx stops)")
         if bodies and any(n not in elim for n in self._surface_member_nodes(slave)):
             self._warn_turning_masters(label, bodies)
@@ -51097,11 +51096,10 @@ class _Output:
         free = sorted(r for r, _q in bodies & self._tie_turning)
         if not free:
             return
-        self.report.warn(f"{label}: some of its slave nodes are tied to master nodes that follow the rigid "
-                         f"constraint of reference node {free[0]}, in a deck with NLGEOM: ccx turns such a "
-                         f"tie with the body only linearly in the rotation (probed: 2 % of the "
-                         f"displacements off at 0.1 rad, up to 22 % at 0.3; exact where it does not turn). "
-                         f"Abaqus turns it with the body.", once=True)
+        self.report.warn(f"{label}: ccx turns this tie with the rigid body only linearly, where Abaqus turns it fully. "
+                         f"Some of its slave nodes are tied to master nodes that follow the rigid constraint of "
+                         f"reference node {free[0]}, in a deck with NLGEOM (probed: 2 % of the displacements off "
+                         f"at 0.1 rad, up to 22 % at 0.3; exact where it does not turn).", once=True)
         self._reduces(f"{label}: master nodes of a rigid constraint that can turn under NLGEOM")
 
     def _note_tied_reactions(self, blocks: List[Block]) -> None:
@@ -55255,6 +55253,10 @@ class ConversionSummary(NamedTuple):
     # axes (None: the global or the node's own), the DOFs held besides ("holds") and why it stays
     # ccx's card ("why"; None where it is written as equations)
     distributing_couplings: List[Dict[str, Any]]
+    # each tie line written as equations, in the deck's order: its *TIE ("name"), the slave nodes
+    # it ties ("slaves"), its rows ("rows": [(node, DOF, coefficient), ...], the slave's term
+    # first) and whether they have surface-to-surface weights ("averaged")
+    tie_equations: List[Dict[str, Any]]
     mass_scaling_increments: Dict[int, float]  # explicit step -> ccx's minimum increment (--approximate)
     mass_scale: Optional[float]      # what the deck's masses are divided by, or None
     added_nodes: Tuple[int, ...]     # nodes of the model that the deck does not define
@@ -57945,6 +57947,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                  "axes": None if p.get("axes") is None else [tuple(a) for a in p["axes"]],
                  "holds": p.get("holds", 0), "why": p.get("why")}
                 for p in self._dist_plans.values()],
+            tie_equations=[{"name": p.get("name", ""), "slaves": tuple(sorted(p["slaves"])),
+                            "rows": [[tuple(t) for t in rw] for rw in p["rows"]], "averaged": bool(p["s2s_nodes"])}
+                           for p in self._tie_eq.values()],
             mass_scaling_increments=dict(self._sms_target), mass_scale=self._mass_scale,
             added_nodes=tuple(sorted(set(self.geom.nodes) - nodes)) if nodes else (),
             added_elements=tuple(sorted(set(self.geom.elements) - elements)) if nodes else (),
