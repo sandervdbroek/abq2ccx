@@ -24469,6 +24469,125 @@ def check_legacy_coupling_beside_coupling(ccx, env, tmp, shared):
     return 1
 
 
+def buckle_ring_deck(line="2", p=1.0, imperfection=0.0, statics=(), arch=False, t=0.02, n=12):
+    """A quarter ring of ``n`` C3D20R, mean radius 1, thickness ``t``, width 0.1 held in z (E 1e6,
+    nu 0), symmetry at its ends (``arch``: clamped at one, free at the other), under the external
+    pressure ``p`` in a *BUCKLE step with the data line ``line``; with ``statics`` (pressures)
+    instead that many NLGEOM *STATIC steps, each printing the radial displacement of node set TOP
+    at one end.  ``imperfection``: the radius 1 + it x cos 2 theta."""
+    ids, xyz = {}, []
+
+    def node(i, j, k):                  # half steps: along the arc, through the thickness, in z
+        if (i, j, k) not in ids:
+            ids[i, j, k] = len(ids) + 1
+            a = math.pi / 2 * i / (2 * n)
+            r = 1.0 - t / 2 + t * j / 2 + imperfection * math.cos(2 * a)
+            xyz.append((r * math.cos(a), r * math.sin(a), 0.05 * k))
+        return ids[i, j, k]
+    lines = []
+    for e in range(n):
+        i = 2 * e
+        corner, mid = ((i, 0), (i, 2), (i + 2, 2), (i + 2, 0)), ((i, 1), (i + 1, 2), (i + 2, 1), (i + 1, 0))
+        el = [node(a, b, k) for ring, ks in ((corner, (0, 2)), (mid, (0, 2)), (corner, (1,)))
+              for k in ks for a, b in ring]
+        lines += [f"{e + 1}, " + ", ".join(map(str, el[:12])) + ",", ", ".join(map(str, el[12:]))]
+    ends = [[v for (i, _j, _k), v in ids.items() if i == at] for at in (0, 2 * n)]
+    lines = ["*NODE, NSET=NALL"] + [f"{v}, " + ", ".join(f"{c:.12g}" for c in x) for v, x in enumerate(xyz, 1)] + \
+        ["*ELEMENT, TYPE=C3D20R, ELSET=EALL"] + lines + \
+        ["*NSET, NSET=TOP"] + [f"{v}," for v in ends[0]] + ["*NSET, NSET=SIDE"] + [f"{v}," for v in ends[1]] + \
+        ["*SURFACE, NAME=OUTER", "EALL, S4", "*MATERIAL, NAME=M", "*ELASTIC", "1.e6, 0.",
+         "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*BOUNDARY", "NALL, 3, 3"] + \
+        (["TOP, 1, 3"] if arch else ["TOP, 2, 2", "SIDE, 1, 1"])
+    if not statics:
+        return "\n".join(lines + ["*STEP", "*BUCKLE", line, "*DSLOAD", f"OUTER, P, {p:.12g}", "*END STEP"]) + "\n"
+    for q in statics:
+        lines += ["*STEP, NLGEOM", "*STATIC", "0.25, 1.", "*DSLOAD", f"OUTER, P, {q:.12g}",
+                  "*NODE PRINT, NSET=TOP", "U", "*END STEP"]
+    return "\n".join(lines) + "\n"
+
+
+def buckle_rigid_plate_deck(factors):
+    """Two C3D8 on top of each other (1 x 1 x 4, E 1e6, nu 0.3), clamped below and tied above to a
+    rigid plate of 15 x 15 R3D4, pressed down at its reference point: 18 equations in ccx."""
+    grid = range(16)
+    lines = ["*NODE"] + [f"{1 + i + 2 * j + 4 * k}, {i}., {j}., {2 * k}."
+                         for k in range(3) for j in (0, 1) for i in (0, 1)] + \
+        [f"{1000 + i + 16 * j}, {i - 7}., {j - 7}., 4." for j in grid for i in grid] + ["5000, 0.5, 0.5, 4."] + \
+        ["*ELEMENT, TYPE=C3D8, ELSET=EALL", "1, 1, 2, 4, 3, 5, 6, 8, 7", "2, 5, 6, 8, 7, 9, 10, 12, 11",
+         "*ELEMENT, TYPE=R3D4, ELSET=RIG"] + \
+        [f"{n}, {n}, {n + 1}, {n + 17}, {n + 16}"
+         for n in (1000 + i + 16 * j for j in grid[:-1] for i in grid[:-1])] + \
+        ["*NSET, NSET=TOP", "9, 10, 11, 12", "*RIGID BODY, REF NODE=5000, ELSET=RIG, TIE NSET=TOP",
+         "*MATERIAL, NAME=M", "*ELASTIC", "1.e6, 0.3", "*SOLID SECTION, ELSET=EALL, MATERIAL=M",
+         "*BOUNDARY", "1, 1, 3", "2, 1, 3", "3, 1, 3", "4, 1, 3",
+         "*STEP", "*BUCKLE", str(factors), "*CLOAD", "5000, 3, -1.", "*END STEP"]
+    return "\n".join(lines) + "\n"
+
+
+@check("buckle_load_stiffness", "a ring under external pressure: ccx's *BUCKLE gives the dead load's 4 EI/R^3 "
+       "(flagged: Abaqus' has the load stiffness, 3 EI/R^3), an NLGEOM *STATIC step on an imperfect ring "
+       "the pressure's 3 EI/R^3")
+def check_buckle_load_stiffness(ccx, env, tmp, shared):
+    # issue 78: Abaqus' *BUCKLE includes the load stiffness of a pressure, which turns with the
+    # surface; ccx's only the stress stiffness.  The nonlinear step grows as A p / (pc - p)
+    # (Southwell), where the warning sends the user
+    ei = 1.0e6 * 0.02 ** 3 / 12 / 1.01                  # (per width, the pressure on the outer face)
+    ps = (0.5, 1.0, 1.5)
+    f = shared["review_run"](buckle_ring_deck(), "buckle_ring", lambda dat: dat_eigen_table(
+        dat, "B U C K L I N G   F A C T O R   O U T P U T"))
+
+    def ends(dat):                                      # {step: max |u_r| of TOP at the step's end}
+        return {b[0]: max(abs(r[1]) for r in b[4]) for b in A.dat_blocks(dat) if b[3] is not None}
+    u = shared["review_run"](buckle_ring_deck(statics=ps, imperfection=1e-3), "buckle_ring_static", ends)
+    if not f or not u or sorted(u) != [1, 2, 3]:
+        return 1
+    s = [p / u[k] for k, p in enumerate(ps, 1)]
+    pc = (ps[2] - s[2] * (ps[2] - ps[1]) / (s[2] - s[1])) / ei
+    _, conv = convert(os.path.join(tmp, "buckle_ring_src.inp"), os.path.join(tmp, "buckle_ring_again.inp"))
+    flag = [r for r in conv.reduced_physics if r.startswith("load stiffness of follower loads")]
+    ok = abs(f[0] / ei / 4 - 1) < 0.02 and abs(pc / 3 - 1) < 0.02 and len(flag) == 1
+    print(f"{'PASS' if ok else 'FAIL'}  buckle_load_stiffness (a ring under external pressure, R/t 50): ccx's "
+          f"*BUCKLE {f[0] / ei:.4g} EI/R^3, the closed form 4 of a load that keeps its direction "
+          f"({'flagged' if flag else 'NOT flagged'}: Abaqus' has the load stiffness, 3); an NLGEOM *STATIC "
+          f"step on an imperfect ring {pc:.4g}, the closed form 3 of a pressure")
+    return 0 if ok else 1
+
+
+@check("buckle_data_line", "a clamped arch's buckling factors from Abaqus *BUCKLE data lines (maximum "
+       "eigenvalue, number of vectors, iterations), against the dense eigenvalues of ccx's matrices, "
+       "more factors than ccx's default number of Lanczos vectors has equations for, and a pillar of 18 "
+       "equations under a rigid plate of 256 nodes")
+def check_buckle_data_line(ccx, env, tmp, shared):
+    # issue 78: ccx reads an accuracy, Lanczos vectors and iterations in Abaqus' fields.  Passed on,
+    # 8 vectors gave the arch of 12 elements a 4th factor 17 % too high; ccx's default accuracy (0.01)
+    # left out the 4th of 60 elements (447.55) with its default vectors and gave '1' as 75.19; 60
+    # factors want 300 vectors of 288 equations, and ccx wrote 60 factors of 0 (exit 0).  A rigid
+    # plate's nodes have no equations: counted, they gave the pillar 20 vectors and factors of 0
+    def run(line, tag, n=60, deck=None):
+        return shared["review_run"](deck or buckle_ring_deck(line, 0.694, arch=True, t=0.05, n=n), "buckle_line_" + tag,
+                                    lambda dat: dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T"))
+    exact = (73.6079, 398.913, 416.030, 439.670)        # (scipy eigh of the *BUCKLE, SOLVER=MATRIXSTORAGE pair)
+    cases = [(line, run(line, tag)) for line, tag in (("4", "plain"), ("4, , 40", "vectors"),
+                                                      ("4, 1000., 8, 30", "abaqus"), ("1", "one"))]
+    plain, many = run("4", "short", 12), run("60", "many", 12)
+    pillar = [run(str(n), f"rigid{n}", deck=buckle_rigid_plate_deck(n)) for n in (1, 2, 3)]
+    if not all(f for _, f in cases) or not plain or not many or not all(pillar):
+        return 1
+    err = {line: max(abs(ccx_ratio(x, y) - 1) for x, y in zip(f, exact)) for line, f in cases}
+    off = max(abs(ccx_ratio(x, y) - 1) for x, y in zip(plain, many))
+    ok = all(len(f) == int(line[0]) for line, f in cases) and max(err.values()) < 1e-4 and \
+        len(many) == 60 and off < 5e-3 and all(many)
+    stiff = (29408.4, 31482.2, 31482.2)                 # (as above, of the pillar's 18 equations)
+    far = max(abs(ccx_ratio(x, y) - 1) for f in pillar for x, y in zip(f, stiff))
+    ok = ok and [len(f) for f in pillar] == [1, 2, 3] and far < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  buckle_data_line (a clamped arch): the exact factors "
+          f"({', '.join(f'{x:.5g}' for x in exact)}) within {max(err.values()):.1e} from the lines "
+          f"{', '.join(repr(line) for line, _ in cases)}; 60 factors of one with 288 equations come out (the "
+          f"first four {off:.1e} from those of '4'; ccx's default vectors: all 0); 1, 2 and 3 factors "
+          f"of a pillar of 18 equations under a rigid plate of 256 nodes within {far:.1e}")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
