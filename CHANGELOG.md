@@ -13,6 +13,17 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **More ties are decided by the converter, and boundary conditions on tied nodes no longer
+  loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
+  shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
+  on nodes with a local coordinate system. A boundary condition on a slave node used to drop the
+  tie there; now both hold. A solid part tied to the nodes of a rigid body or a kinematic coupling
+  now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
+  and followed a turning body only linearly when it was the master. The warning that printed
+  reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
+* **Rigid bodies given by an element set no longer crash CalculiX at random.** With element numbers
+  that form a regular series, CalculiX could read memory that was not its own and stop as the job
+  started, most often on Windows. The converter now writes such a set in a form it reads correctly.
 * **Buckling under pressure is flagged, and CalculiX is asked for accurate buckling factors.**
   Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
   does not, and no CalculiX input adds the effect, so the factors can be far off (a closed ring
@@ -30,6 +41,60 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
+  the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
+  * *Rigid bodies and couplings.* On a tie of solids (a `*TIE` or a tied `*CONTACT PAIR`), the
+    nodes tied to nodes of one `*RIGID BODY` or kinematic coupling of all three translations alone
+    join that body, moved onto the master unless `ADJUST=NO`. ccx makes no tie equation for a
+    slave node that a body moves (the loaded part floated, 1e13 times the displacements, or
+    ccx stopped), and ties to a turning master linearly (2e-2 to 2e-1 off in `NLGEOM`). A node with
+    a `*BOUNDARY`, `*TRANSFORM` or `*EQUATION` of its own, or of two bodies, cannot join: the tie stays
+    a `*TIE`, now warned and flagged as reduced physics where slave nodes stay untied (with the
+    degrees of freedom that stay loose, where a coupling takes only some). A rigid face, on
+    either side of the tie, that meets one node of the other surface, or nodes in a line, can turn
+    about them (displacements of 1e12, without a word from ccx): warned, and flagged where nothing
+    else is found on the body that may stop it, such as springs or contact. Plane and axisymmetric
+    elements of a rigid body as the slave, on which ccx stops with `*ERROR in cascade`, are warned of
+    and flagged too. New check `tie_rigid_members`.
+  * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
+    degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
+    (up to 0.4 off); it is exact now. New check `tie_transformed_nodes`.
+  * *Membranes, shared nodes, plane and axisymmetric elements.* A slave surface of membranes on
+    solid faces, one of solid faces whose nodes shells or membranes share (or of both), and `CPS`,
+    `CPE` and `CAX` elements tied to each other are equations, in Abaqus/Standard decks without a
+    temperature step. With a boundary condition on slave nodes ccx's tie was 0.01 to 12 times the
+    displacements off; the equations equal the merged mesh (plane stress: 2e-2, as ccx's merged
+    nodes share the expanded thickness). Without one the answers are as before, but for slave
+    nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
+    before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
+    the merged answer to 1e-9 in axisymmetric models too.
+  * *Weights.* The ties of the last two points (a tied node with a `*TRANSFORM`; membranes, solid
+    faces that share nodes with a shell or membrane, plane elements) keep the node-to-surface
+    weights of ccx's own tie, so on unlike meshes too their answers without a boundary condition
+    stay as they were. On those with a `*TRANSFORM` or shared nodes the surface-to-surface weights
+    of the other solid ties were measured, on meshes of 3 on 4 to 12 on 16 elements: up to 2.2
+    times farther from a fine mesh in shear on the coarser ones, nearer when pulled apart. New
+    check `tie_unlike_shared_nodes`.
+  * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
+    counts only the master nodes a slave node is tied to, not the whole surface.
+  * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
+    `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
+    generalized plane strain elements.
+
+* **Boundary conditions on a transformed node that the deck's own `*EQUATION`s eliminate in all
+  three directions, released by a later `*BOUNDARY, OP=NEW`** (no tie needed). Such conditions go
+  to a helper node, so that their release does not loosen the equations (as since 1.8.0 for a node
+  with a direction to spare); this case was left as written and flagged. Two blocks joined by
+  equations, one node held and then released: 8.9e-2 off the merged mesh before, 7e-15 now, on ccx
+  2.23 and 2.24.
+
+* **`*RIGID BODY, ELSET=` on a set written as a range.** ccx keeps an `*ELSET, GENERATE` range as
+  first, last, -increment, and its reader of `*RIGID BODY` takes each of the three as an element, so
+  it reads memory before its arrays (`rigidbodys.f`, 2.23 and 2.24): the run goes on, or crashes as the
+  job starts without a message, by what lies there. The converter writes any set of regularly spaced
+  numbers as a range; the sets a `*RIGID BODY` names are now listed member by member. With that memory
+  guarded, ccx crashed on every deck with the range and on none with the list. Node sets and all other
+  cards read ranges correctly and are unchanged.
 * **`*BUCKLE` with follower loads warned, reduced physics** (issue 78). Abaqus includes the load
   stiffness of pressures (P, HP, pipe pressures), follower tractions and edge loads, `*CLOAD,
   FOLLOWER` and centrifugal loads in an eigenvalue buckling step, those of the step and of its

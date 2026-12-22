@@ -9029,11 +9029,12 @@ def shell_tie_deck(kind, typ="S4"):
     raise ValueError(kind)
 
 
-def tie_2d_face_deck(typ, merged, pair=False, nu=0.0):
+def tie_2d_face_deck(typ, merged, pair=False, nu=0.0, held=False):
     """Two 4 x 1 strips of ``typ`` (CPS4 / CPE4 / CAX4, or quadratic CAX8R; x 0-2, r 1-3), the
     lower's base held, the upper on its top: the upper's bottom faces (S1) tied to the lower's
     top faces (S3) — by a *TIE, or a TIED *CONTACT PAIR (``pair``) — or ``merged``, the strips
-    sharing those nodes; the upper's top pulled along x, then along y; Poisson's ratio ``nu``."""
+    sharing those nodes; the upper's top pulled along x, then along y; Poisson's ratio ``nu``;
+    ``held``: a BC on two of the upper's tied nodes."""
     quad = typ.endswith(("8", "8R"))
     h = 2 if quad else 1                                    # (grid steps per element)
     x0 = 1.0 if typ.startswith("CAX") else 0.0
@@ -9060,6 +9061,8 @@ def tie_2d_face_deck(typ, merged, pair=False, nu=0.0):
                 "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED\nSL, MA" if pair else
                 "*TIE, NAME=T1\nSL, MA"]
     out += ["*BOUNDARY\nBASE, 1, 2"]
+    if held:
+        out += [f"{up[(h, 0)]}, 1, 2", f"{up[(3 * h, 0)]}, 2, 2, 0.0002"]
     for d in (1, 2):
         out += ["*STEP", "*STATIC", "*CLOAD, OP=NEW"] + [f"{n}, {d}, 20." for n in top] + \
             ["*NODE PRINT, NSET=TOP", "U", "*END STEP"]
@@ -14334,13 +14337,275 @@ def check_tie_equation_procedures(ccx, env, tmp, shared):
     return failures
 
 
-def tie_skin_deck(merged, step, tri=False):
+def rigid_tie_deck(case, step, merged):
+    """Two C3D8 blocks (10 x 10 x 20, 2 x 2 x 4 each), the upper one on the lower one's top face:
+    tied by a *TIE, or with ``merged`` on its nodes. ``case``: the upper block a *RIGID BODY, its
+    bottom the slave (rb_slave); the lower block's upper half one, its top the master (rb_master);
+    a kinematic coupling on the slave or master face (kin_slave, kin_master), or on its x <= 5
+    half (kin_half_slave, kin_half_master)."""
+    X, E, at = {}, {}, {}
+
+    def block(z0):
+        side = z0 > 0.0
+        for i, j, k in itertools.product(range(2), range(2), range(4)):
+            conn = []
+            for c in (0, 1):
+                for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                    q = (5.0 * (i + a), 5.0 * (j + b), z0 + 5.0 * (k + c))
+                    key = (side and not (merged and q[2] == 20.0), q)
+                    if key not in at:
+                        at[key] = len(at) + 1
+                        X[at[key]] = q
+                    conn.append(at[key])
+            E[len(E) + 1] = conn
+    block(0.0)
+    block(20.0)
+    ref = 1000
+    X[ref] = (5.0, 5.0, 40.0 if case == "rb_slave" else 20.0)
+    top = [e for e in E if e <= 16 and max(X[n][2] for n in E[e]) == 20.0]
+    bot = [e for e in E if e > 16 and min(X[n][2] for n in E[e]) == 20.0]
+    side = sorted({n for e in (bot if case.endswith("slave") else top) for n in E[e] if X[n][2] == 20.0 and
+                   ("half" not in case or X[n][0] <= 5.0)})
+    grp = lambda name, ns: f"*NSET, NSET={name}\n" + "".join(f"{n}\n" for n in ns)
+    load = "TOPB, 2, 0.5\n" if case != "rb_slave" else ""
+    steps = {"static": f"*STEP\n*STATIC\n*CLOAD\nREF, 1, 10.\nREF, 3, -20.\nREF, 5, 100.\nREF, 6, 50.\n{load}",
+             "NLGEOM": "*STEP, NLGEOM=YES\n*STATIC\n0.25, 1.\n*BOUNDARY\nREF, 1, 1, 2.\nREF, 5, 5, 0.3\n"
+                       "REF, 6, 6, 0.2\n" + ("*CLOAD\n" + load if load else ""),
+             "frequency": "*STEP\n*FREQUENCY\n6\n"}
+    upper = [e for e in E if e <= 16 and min(X[n][2] for n in E[e]) >= 10.0]
+    body = ("*RIGID BODY, ELSET=B, REF NODE=REF\n" if case == "rb_slave" else
+            "*ELSET, ELSET=AUP\n" + "".join(f"{e}\n" for e in upper) + "*RIGID BODY, ELSET=AUP, REF NODE=REF\n"
+            if case == "rb_master" else
+            "*SURFACE, NAME=CPL, TYPE=NODE\n" + "".join(f"{n}\n" for n in side) +
+            "*COUPLING, CONSTRAINT NAME=C, REF NODE=REF, SURFACE=CPL\n*KINEMATIC\n")
+    return ("*HEADING\na tie on nodes of a rigid constraint\n*NODE\n" +
+            "".join(f"{n}, {x}, {y}, {z}\n" for n, (x, y, z) in X.items()) +
+            "".join(f"*ELEMENT, TYPE=C3D8, ELSET={'A' if e <= 16 else 'B'}\n{e}, " + ", ".join(map(str, c)) + "\n"
+                    for e, c in E.items()) +
+            grp("BASE", [n for n, q in X.items() if q[2] == 0.0]) +
+            grp("TOPB", [n for n, q in X.items() if q[2] == 40.0 and n != ref]) + grp("REF", [ref]) +
+            "*SURFACE, NAME=MASTER\n" + "".join(f"{e}, S2\n" for e in top) +
+            "*SURFACE, NAME=SLAVE\n" + "".join(f"{e}, S1\n" for e in bot) +
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*SOLID SECTION, ELSET=A, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=B, MATERIAL=M\n" + body + ("" if merged else "*TIE, NAME=T\nSLAVE, MASTER\n") +
+            "*BOUNDARY\nBASE, 1, 3\n" + steps[step] + "*NODE PRINT, NSET=TOPB\nU\n*END STEP\n")
+
+
+@check("tie_rigid_members", "ties on nodes a *RIGID BODY or kinematic coupling moves: the tied nodes join it, as merged")
+def check_tie_rigid_members(ccx, env, tmp, shared):
+    # ccx's own tie makes no equation on a slave node that a rigid constraint eliminates ('is not
+    # active'): a rigid block tied as the slave floated (|u| 1e13, no word); on a rigid master it
+    # follows a finite rotation only linearly (2-22 % off at 0.36 rad). The tied nodes join the
+    # rigid constraint instead: the merged mesh to the printed digits on 2.23 and 2.24
+    review_run = shared["review_run"]
+    failures = 0
+    for case in ("rb_slave", "rb_master", "kin_slave", "kin_master", "kin_half_slave", "kin_half_master"):
+        errs = []
+        for step in ("static", "NLGEOM", "frequency"):
+            read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" else \
+                dat_displacements
+            a, b = (review_run(rigid_tie_deck(case, step, merged), f"tie_rigid_{case}_{step}{'_merged' if merged else ''}",
+                               read) for merged in (False, True))
+            if not a or not b:
+                errs.append(math.inf)
+            elif step == "frequency":
+                errs.append(eigen_apart(a, b))
+            else:                               # (the printed nodes in the same order, numbered alike or not)
+                va, vb = [a[n] for n in sorted(a)], [b[n] for n in sorted(b)]
+                errs.append(max(abs(p - q) for x, y in zip(va, vb) for p, q in zip(x, y)) /
+                            max(abs(q) for y in vb for q in y) if len(va) == len(vb) else math.inf)
+        ok = max(errs) < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  tie_rigid_members ({case}): tied vs merged, static / NLGEOM / frequency "
+              f"{' / '.join('%.1e' % e for e in errs)}")
+        failures += 0 if ok else 1
+    return failures
+
+
+def tie_turned_deck(side, held, merged=False):
+    """tie_gap_blocks without the gap, tied nodes with an oblique *TRANSFORM: ``side`` "slave",
+    "master" or "both"; ``held``: a BC on two local DOFs of two tied nodes (the slave ones, on side
+    "slave") in step 1 that a *BOUNDARY, OP=NEW releases in step 2.  ``merged``: the upper block on
+    the lower one's nodes (which have the *TRANSFORM of ``held``), no tie."""
+    ma, sl = range(10, 19), range(101, 110)
+    turned = [11, 14] if merged else list(ma) * (side != "slave") + list(sl) * (side != "master")
+    on = (11, 14) if merged or side != "slave" else (102, 105)
+    out = "*NODE PRINT, NSET=TOP, GLOBAL=YES\nU\n*END STEP\n"
+    bc = "*BOUNDARY\n" + "".join(f"{n}, 1, 1, 0.01\n{n}, 3, 3, -0.02\n" for n in on) if held else ""
+    head = tie_gap_blocks(0.0, merged).split("*STEP\n")[0]
+    return (head + "*NSET, NSET=TURNED\n" + "".join(f"{n}\n" for n in turned) +
+            "*TRANSFORM, NSET=TURNED\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n*STEP\n*STATIC\n" + bc +
+            "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n" + out + "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\nBOT, 1, 3\n"
+            "*CLOAD, OP=NEW\nTOP, 2, 1.\n" + out)
+
+
+@check("tie_transformed_nodes", "ties whose slave or master nodes have a *TRANSFORM, vs merged (with BCs on the slave nodes: "
+       "wrong as ccx's *TIE; without, or on the master: regression guards)")
+def check_tie_transformed_nodes(ccx, env, tmp, shared):
+    # the tie equates global displacements; its rows are written in the DOFs ccx reads on such nodes
+    # (local ones, or an untransformed twin's).  A BC on a turned slave node's local DOFs: ccx's own
+    # tie dropped the tie there (3.2e-1 off, 1.0e-1 after its release); a BC on a turned master
+    # node goes to a helper node, so that a later *BOUNDARY, OP=NEW does not loosen the tie.
+    # Only "the slave turned, two nodes held" fails with ccx's own *TIE; the three results without
+    # a BC, and "the master" / "both sides" with one (it sits on master nodes there), pass with it
+    # too: they guard the rows in local DOFs
+    review_run = shared["review_run"]
+    failures = 0
+
+    def read(path):
+        return [{n: u for n, u in b.items() if n >= 110} for b in dat_node_blocks(path)]
+    for held in (False, True):
+        ref = review_run(tie_turned_deck("both", held, merged=True), f"tie_turned_ref_{held}", read)
+        for side in ("slave", "master", "both"):
+            got = review_run(tie_turned_deck(side, held), f"tie_turned_{side}_{held}", read)
+            ok = bool(got and ref) and len(got) == len(ref) == 2 and all(set(a) == set(b) for a, b in zip(got, ref))
+            errs = [max(abs(p - q) for n in b for p, q in zip(a[n], b[n])) / max(abs(q) for u in b.values() for q in u)
+                    for a, b in zip(got, ref)] if ok else [math.inf]
+            ok = max(errs) < 1e-6
+            print(f"{'PASS' if ok else 'FAIL'}  tie_transformed_nodes ({'both sides' if side == 'both' else 'the ' + side} "
+                  f"turned{', two nodes held in two local DOFs, then released' if held else ''}): tied vs merged, "
+                  f"steps 1 / 2 {' / '.join('%.1e' % e for e in errs)}")
+            failures += 0 if ok else 1
+    return failures
+
+
+def tie_unlike_deck(kind, ns, nm, merged=False):
+    """Two unit cubes of C3D8I, the upper (ns x ns x ns, the slave) on the lower one (nm x nm x nm), whose
+    base is held; ``merged``: one mesh through both, no tie.  ``kind``: "S4 web" / "M3D4 skin" (a sheet on
+    the upper cube's nodes, on its y = 0 side / its tied face) or "*TRANSFORM" (oblique, on its tied
+    nodes).  Step 1 pulls the top (z), step 2 shears it (x), by a uniform traction's nodal loads.
+    Returns the deck and node -> coordinates."""
+    xyz, els, at = {}, {}, {}
+    for name, n, z0 in (("A", nm, 0.0), ("B", ns, 1.0)):
+        below = at
+        at = {}
+        for k, j, i in itertools.product(range(n + 1), repeat=3):
+            if merged and name == "B" and k == 0:
+                at[i, j, k] = below[i, j, n]
+                continue
+            at[i, j, k] = len(xyz) + 1
+            xyz[len(xyz) + 1] = (i / n, j / n, z0 + k / n)
+        els[name] = [((i, j, k), [at[i + a, j + b, k + c] for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))])
+                     for k, j, i in itertools.product(range(n), repeat=3)]
+    n, grid = ns, list(itertools.product(range(ns), repeat=2))
+    out, eid, ends = ["*HEADING", f"{kind}, {ns} on {nm}", "*NODE"] + [
+        f"{i}, {x:.12g}, {y:.12g}, {z:.12g}" for i, (x, y, z) in xyz.items()], 0, {"A": [], "B": []}
+    for name, side in (("A", nm - 1), ("B", 0)):
+        out.append(f"*ELEMENT, TYPE=C3D8I, ELSET={name}")
+        for ijk, c in els[name]:
+            eid += 1
+            out.append(f"{eid}, " + ", ".join(map(str, c)))
+            if ijk[2] == side:
+                ends[name].append(eid)
+    if "TRANSFORM" not in kind:
+        quads = [[at[i, 0, k], at[i + 1, 0, k], at[i + 1, 0, k + 1], at[i, 0, k + 1]] if "web" in kind else
+                 [at[i, k, 0], at[i + 1, k, 0], at[i + 1, k + 1, 0], at[i, k + 1, 0]] for i, k in grid]
+        out += [f"*ELEMENT, TYPE={kind.split()[0]}, ELSET=SHEET"]
+        out += [f"{eid + i}, " + ", ".join(map(str, q)) for i, q in enumerate(quads, 1)]
+        out += ["*MATERIAL, NAME=MS", "*ELASTIC", "20000., 0.3",
+                f"*{'SHELL' if kind[0] == 'S' else 'MEMBRANE'} SECTION, ELSET=SHEET, MATERIAL=MS", "0.05"]
+    elif not merged:
+        out += ["*NSET, NSET=TIED"] + [str(at[i, j, 0]) for i, j in itertools.product(range(n + 1), repeat=2)]
+        out += ["*TRANSFORM, NSET=TIED", "0.6, 0.64, 0.48, -0.8, 0.48, 0.36"]
+    out += ["*NSET, NSET=ALLN"] + [str(i) for i in xyz] + ["*NSET, NSET=BASE"] + [str(i) for i, p in xyz.items() if p[2] == 0.0]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SOLID SECTION, ELSET=A, MATERIAL=M",
+            "*SOLID SECTION, ELSET=B, MATERIAL=M"]
+    if not merged:
+        out += ["*SURFACE, NAME=MASTER"] + [f"{e}, S2" for e in ends["A"]] + ["*SURFACE, NAME=SLAVE"]
+        out += [f"{e}, S1" for e in ends["B"]] + ["*TIE, NAME=T, POSITION TOLERANCE=0.01", "SLAVE, MASTER"]
+    out += ["*BOUNDARY", "BASE, 1, 3"]
+    share = [(0.5 if i in (0, n) else 1.0) / n for i in range(n + 1)]
+    for d in (3, 1):
+        out += ["*STEP", "*STATIC", "*CLOAD, OP=NEW"]
+        out += [f"{at[i, j, n]}, {d}, {10 * share[i] * share[j]:.12g}" for i, j in itertools.product(range(n + 1), repeat=2)]
+        out += ["*NODE PRINT, NSET=ALLN, GLOBAL=YES", "U", "*END STEP"]
+    return "\n".join(out) + "\n", xyz
+
+
+@check("tie_unlike_shared_nodes", "ties across unlike meshes whose slave nodes a shell or membrane shares or that have a "
+       "*TRANSFORM: node-to-surface weights, vs a fine merged mesh (a regression guard: ccx's *TIE has them too)")
+def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
+    # these two kinds of tie keep the node-to-surface weights of ccx's own *TIE, which carried them
+    # before they were equations.  Slave 3 x 3 on master 4 x 4 against a merged mesh of 12, in shear:
+    # nearer than the merged mesh of 4, where surface-to-surface weights are farther (pulled apart it is
+    # the other way round: docs/compatibility.md has the refinement series).  ccx's own *TIE passes:
+    # all three results guard the choice of weights (with surface-to-surface ones they fail)
+    review_run = shared["review_run"]
+    failures = 0
+    for i, kind in enumerate(("S4 web", "M3D4 skin", "*TRANSFORM")):
+        got = []
+        for tag, ns, nm, merged in (("tied", 3, 4, False), ("coarse", 4, 4, True), ("fine", 12, 12, True)):
+            text, xyz = tie_unlike_deck(kind, ns, nm, merged)
+            blocks = review_run(text, f"tie_unlike_{i}_{tag}", dat_node_blocks)
+            got.append([{tuple(round(c, 6) for c in xyz[n]): u for n, u in b.items() if n in xyz} for b in blocks or []])
+        fine = got.pop()
+        errs = [[max(math.dist(b[p][:3], f[p][:3]) for p in b if p in f) / max(math.hypot(*u[:3]) for u in f.values())
+                 for b, f in zip(bs, fine)] for bs in got] if all(len(g) == 2 for g in got + [fine]) else [[math.inf] * 2] * 2
+        ok = errs[0][1] < 0.8 * errs[1][1] < math.inf
+        print(f"{'PASS' if ok else 'FAIL'}  tie_unlike_shared_nodes ({kind}{' on the slave nodes' if i == 2 else ' sharing the slave nodes'}, "
+              f"3 x 3 on 4 x 4): off a merged mesh of 12 in shear {errs[0][1]:.2e} (a merged mesh of 4: {errs[1][1]:.2e}), "
+              f"pulled {errs[0][0]:.2e} ({errs[1][0]:.2e})")
+        failures += 0 if ok else 1
+    return failures
+
+
+def tie_web_deck(typ, merged, held):
+    """tie_gap_blocks without the gap, with two ``typ`` (S4, M3D4) on the upper block's y = 0 side:
+    they share its nodes down to the tied face; ``held``: a BC on two tied nodes of the web in step
+    1 that a *BOUNDARY, OP=NEW releases in step 2.  ``merged``: the upper block and the web on the
+    lower block's nodes, no tie."""
+    head = tie_gap_blocks(0.0, merged).split("*STEP\n")[0]
+    low = (10, 11, 12) if merged else (101, 102, 103)
+    web = "".join(f"{90 + i}, {low[i]}, {low[i + 1]}, {111 + i}, {110 + i}\n" for i in (0, 1))
+    bc = f"*BOUNDARY\n{low[1]}, 3, 3, -0.02\n{low[2]}, 1, 3\n" if held else ""
+    out = "*NODE PRINT, NSET=TOP, GLOBAL=YES\nU\n*END STEP\n"
+    return (head + f"*ELEMENT, TYPE={typ}, ELSET=WEB\n{web}*MATERIAL, NAME=WM\n*ELASTIC\n20000., 0.3\n"
+            f"*{'MEMBRANE' if typ[0] == 'M' else 'SHELL'} SECTION, ELSET=WEB, MATERIAL=WM\n0.05\n*STEP\n*STATIC\n" + bc +
+            "*CLOAD\nTOP, 1, 1.\nTOP, 3, -2.\n" + out + "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\nBOT, 1, 3\n"
+            "*CLOAD, OP=NEW\nTOP, 2, 1.\n" + out)
+
+
+@check("tie_held_slaves", "BCs on the slave nodes of a tied membrane skin, of a solid that shares them with a shell or "
+       "membrane, and of plane / axisymmetric parts, vs merged")
+def check_tie_held_slaves(ccx, env, tmp, shared):
+    # ccx's own tie makes no equation in a slave DOF that a *BOUNDARY holds: it left the master
+    # free there (0.01 to 10 off); Abaqus keeps both.  As equations the BC and the tie both act:
+    # the merged mesh's answer
+    review_run = shared["review_run"]
+    failures = 0
+    cases = [(f"M3D{3 if tri else 4} skin, {step}", lambda merged, tri=tri, step=step:
+              tie_skin_deck(merged, step, tri=tri, membrane=True), step == "frequency", lambda n: n < 10001)
+             for tri, step in ((False, "static_bc"), (True, "static_bc"), (False, "frequency"))]
+    cases += [(f"{typ} web on the tied block's nodes{', two of them held, then released' if held else ''}",
+               lambda merged, typ=typ, held=held: tie_web_deck(typ, merged, held), False, lambda n: n >= 110)
+              for typ, held in (("S4", False), ("S4", True), ("M3D4", True))]
+    cases += [(f"{typ} strips, two slave nodes held", lambda merged, typ=typ: tie_2d_face_deck(typ, merged, nu=0.3, held=True),
+               False, lambda n: True) for typ in ("CPE4", "CAX4", "CAX8R")]
+    for i, (what, deck, eigen, own) in enumerate(cases):
+        read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if eigen else dat_node_blocks
+        got, ref = [review_run(deck(m), f"tie_held_{i}{'_ref' if m else ''}", read) for m in (False, True)]
+        written = open(os.path.join(tmp, f"tie_held_{i}.inp"), encoding="utf-8").read()
+        rows = "*EQUATION" in written and not re.search(r"^\*TIE", written, re.M | re.I)
+        if not got or not ref or len(got) != len(ref):
+            err = math.inf
+        elif eigen:
+            err = eigen_apart(got, ref)
+        else:
+            err = max(ccx_ratio(max(abs(p - q) for n in b if own(n) for p, q in zip(a.get(n, [math.inf] * 3), b[n])),
+                                max(abs(q) for n in b if own(n) for q in b[n])) for a, b in zip(got, ref))
+        ok = rows and err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  tie_held_slaves ({what}): tied {'by equations' if rows else 'NOT by equations'} "
+              f"vs merged, largest difference {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
+def tie_skin_deck(merged, step, tri=False, membrane=False):
     """An S4 skin (0.5 thick) on the top face of a C3D8 cantilever (20 x 4 x 2, 8 x 2 x 2): with
     ``merged`` the skin on the block's own nodes, else on nodes of its own tied by a *TIE (slave
     SKIN's SNEG side, master the block's top faces); ``step``: static, static_bc (a BC on the
     skin's y = 0 edge, slave DOFs whose master is free), frequency, nlgeom (the fixed end turned
     rigidly 30 degrees about y with a tip load), buckle (the tip pushed along -x); ``tri``: each
-    skin quadrilateral as two S3."""
+    skin quadrilateral as two S3; ``membrane``: M3D4 / M3D3 elements."""
     nx, ny, nz = 8, 2, 2
     X, nid = {}, {}
     for k in range(nz + 1):
@@ -14366,9 +14631,10 @@ def tie_skin_deck(merged, step, tri=False):
     out = ["*HEADING", "skin tied to a cantilever", "*NODE, NSET=NALL"] + \
         [f"{n}, {p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}" for n, p in sorted(X.items())]
     out += ["*ELEMENT, TYPE=C3D8, ELSET=BLOCK"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in els]
-    out += [f"*ELEMENT, TYPE={'S3' if tri else 'S4'}, ELSET=SKIN"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in skin]
+    out += [f"*ELEMENT, TYPE={'M3D' if membrane else 'S'}{3 if tri else 4}, ELSET=SKIN"] + [f"{e}, " + ", ".join(map(str, c)) for e, c in skin]
     out += ["*MATERIAL, NAME=M", "*ELASTIC", "210000., 0.3", "*DENSITY", "7.85e-9",
-            "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M", "*SHELL SECTION, ELSET=SKIN, MATERIAL=M", "0.5"]
+            "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M",
+            f"*{'MEMBRANE' if membrane else 'SHELL'} SECTION, ELSET=SKIN, MATERIAL=M", "0.5"]
     if not merged:
         out += ["*SURFACE, NAME=TOPF"] + [f"{e}, S2" for e, c in els if X[c[4]][2] == 2.0]
         out += ["*SURFACE, NAME=SKINS", "SKIN, SNEG", "*TIE, NAME=T1", "SKINS, TOPF"]
@@ -21910,10 +22176,10 @@ def check_tie_offset_knots(ccx, env, tmp, shared):
     return failures
 
 
-@check("tie_2d_faces", "*TIE slaves on plane / axisymmetric element faces: a node surface of their nodes")
+@check("tie_2d_faces", "*TIE slaves on plane / axisymmetric element faces: equations of their nodes")
 def check_tie_2d_faces(ccx, env, tmp, shared):
     # --- ccx 2.23 ties none of the face nodes of the solids it expands plane / axisymmetric
-    # elements to (singular); a node surface of the edges' nodes ties them as Abaqus does
+    # elements to (singular); equations of the edges' nodes tie them as Abaqus does
     failures = 0
 
     def run(tag, deck):
@@ -21929,7 +22195,7 @@ def check_tie_2d_faces(ccx, env, tmp, shared):
             print(f"FAIL  {tag}: did not solve ({status})")
         return res
     for typ, pair, nu, tol in (("CPS4", False, 0.0, 1e-9), ("CPS4", True, 0.0, 1e-9), ("CPE4", False, 0.3, 1e-9),
-                               ("CAX4", False, 0.0, 3e-4), ("CAX8R", False, 0.3, 3e-4)):
+                               ("CAX4", False, 0.0, 1e-9), ("CAX8R", False, 0.3, 1e-9)):
         tag = f"{typ}{'_pair' if pair else ''}{'_nu' if nu else ''}"
         runs = [run(f"t2f_{tag}", tie_2d_face_deck(typ, False, pair, nu)),
                 run(f"t2f_{tag}_ref", tie_2d_face_deck(typ, True, nu=nu))]
@@ -21940,11 +22206,11 @@ def check_tie_2d_faces(ccx, env, tmp, shared):
                       for a, b in zip(g.get(n, [math.inf] * 3), v[:3]))
             moved = min(max(abs(x) for v in w.values() for x in v[:3]) for w in want)
             ok = err <= tol * moved and moved > 1e-5 and not runs[0][2] and \
-                "on plane / axisymmetric elements -> node surface SL_NODES" in runs[0][1]
+                "(u = sum N_i u_i of that face, Abaqus' node-to-surface rule: plane or axisymmetric" in runs[0][1]
             print(f"{'PASS' if ok else 'FAIL'}  tie_2d_faces_{tag} ({typ} strips, the upper's bottom faces "
                   f"tied to the lower's top{' by a TIED *CONTACT PAIR' if pair else ''}, nu {nu:g}, pulled along "
                   f"x, then y): its top nodes as the strips merged in both steps ({err:.1e} apart; |u| {moved:.4g} "
-                  f"at least{'; CAX: its wedge' if typ.startswith('CAX') else ''}; before: singular, 7e14 x |u|)")
+                  f"at least; before: singular, 7e14 x |u|)")
         failures += 0 if ok else 1
     return failures
 
