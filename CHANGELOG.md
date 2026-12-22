@@ -43,8 +43,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   low there after heating and too high after cooling.
 * **Frequencies under pressure are flagged where CalculiX gets them wrong.** When a pressurised
   structure vibrates, the pressure turns with its surface, and CalculiX counts that effect
-  twice on every surface that does not lie square to a global axis. The converter now warns,
-  marks the results as reduced physics, and says how to put it right in the converted deck.
+  twice on every surface that does not lie square to a global axis. On some surfaces at 45
+  degrees it even stops without a message. The converter now warns, marks the results as
+  reduced physics, and says how to put it right in the converted deck.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -160,12 +161,22 @@ entries. The GitHub release notes use the same section. A version with many chan
   axis. Probed on solids, shells, plane and axisymmetric elements: turning a model by 30 or
   0.001 degrees changes its frequencies, and a ring at half its buckling pressure has 0.383 of
   the unloaded square of the frequency (closed form 0.495). The warning gives the number of
-  such faces; a model whose loaded faces are all square to an axis gets none. It names the way
-  round it: half the pressure on those faces, on a `*DLOAD` card in the ccx deck's
-  `*FREQUENCY` step, changes the load stiffness alone (the ring: 0.500). A `*FREQUENCY` step
-  after a `*STEADY STATE DYNAMICS` step, where ccx has dropped the pressure and so leaves the
-  term out, is warned on any face. `*MATRIX GENERATE` steps are warned too. No card changes. New
-  check `frequency_pressure_stiffness`.
+  such faces; a model whose loaded faces are all square to an axis gets none. For shells and
+  membranes it looks at the faces of the solids ccx expands them into, which a neighbour, a
+  given normal or a varying thickness can tilt. The way round it: load those faces again on a
+  `*DLOAD` card in the ccx deck's `*FREQUENCY` step, with half the numbers of the ccx deck's own
+  lines (both lines of a shell's pressure), which changes the load stiffness alone (the ring:
+  0.500).
+  - **Faces at 45 degrees between y and z that contain the x direction** (one in the middle of a
+    quarter pipe along x, say): ccx divides by zero there. It stops without a message (exit 255:
+    `C3D8R`, `C3D20` and others) or gives wrong frequencies (`C3D8`), also where the pressure has
+    ended, and half the pressure is no cure. Warned separately; the y coordinates times 1.000001
+    are the cure.
+  - **After a `*STEADY STATE DYNAMICS` step** ccx holds that step's pressures alone, so the next
+    `*FREQUENCY` step has their load stiffness, or none. Warned where they are not those of the
+    `NLGEOM` step.
+  - Elements that `*MODEL CHANGE` has removed do not count. `*MATRIX GENERATE` steps are warned
+    too. No card changes. New check `frequency_pressure_stiffness`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
