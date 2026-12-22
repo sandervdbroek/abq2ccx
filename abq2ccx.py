@@ -58253,9 +58253,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
     # the steps that leave the displacements ccx holds as they are (probed)
     _KEEP_DISPLACEMENTS = ("FREQUENCY", "HEAT TRANSFER")
+    # the steps of both that ccx iterates without NLGEOM too
+    _COUPLED = ("COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT")
 
     def _warn_steps_after_buckle(self, deck: EmittedDeck) -> None:
-        """Warn of an NLGEOM static step whose iterations ccx starts from a *BUCKLE step.  At the
+        """Warn of a step whose iterations ccx starts from a *BUCKLE step's displacements.  At the
         end of a *BUCKLE step ccx holds the displacements of its load (arpackbu.c: vold = v), not
         the base state's any more, up to the next step that solves for displacements; the loads
         and temperatures do not carry on (probed: the same face, DOF or temperature loaded again).
@@ -58263,15 +58265,17 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         to the last digit).  Probed on 2.23 and 2.24, a cantilever 10 long and 0.5 thick bent by
         that load:
 
-        * a *STATIC step without NLGEOM is exact;
+        * a *STATIC step without NLGEOM is exact (without contact, which ccx does not iterate there);
         * an NLGEOM one ends within 0.2 % where the tip moved up to 1, up to 6 % off (converged) at 2,
           and can stop with 'too many cutbacks' at 4;
         * a displacement it prescribes on a DOF free until then ramps from there in every
           increment but the last (spcmatch.f: from vold; -0.0062 for -0.0005 in the first), not
           with an *AMPLITUDE, nor on a DOF a BC held before (which ramps from its value);
-        * contact is found from there (0.36 the wrong way in the first increment for 0.02).
+        * contact is found from there (2.24: 0.36 the wrong way in the first increment for 0.02);
+        * a (un)coupled temperature-displacement step behaves likewise and iterates without NLGEOM
+          too, where its loads give the right increments and only such a displacement is off.
 
-        The last two are flagged.  A *DYNAMIC step and a perturbation *FREQUENCY or *BUCKLE step
+        The displacements and the contact are flagged.  A *DYNAMIC step and a perturbation *FREQUENCY or *BUCKLE step
         are warned and flagged in handle_step and _perturbation_after_buckle."""
         def dofs(c: EmittedCard, moved: bool) -> set:
             """The (node, DOF) of *BOUNDARY card ``c`` (``moved``: those given a value not 0)."""
@@ -58296,24 +58300,28 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             bcs = [c for c in st.cards if c.keyword == "BOUNDARY"]
             own = {k for c in bcs for k in dofs(c, False)}
             twice = self._doubled_buckles.get(src, "")
-            if src and proc in ("STATIC", "VISCO") and st.head.has("NLGEOM") and st.head.uparam("NLGEOM") != "NO":
+            nl = st.head.has("NLGEOM") and st.head.uparam("NLGEOM") != "NO"
+            off: List[str] = []         # why its increments before the last are wrong
+            if src and (proc in self._COUPLED or nl and proc in ("STATIC", "VISCO")):
                 ramps = any(dofs(c, True) - held for c in bcs if not c.has("AMPLITUDE"))
                 off = ["ramps this step's prescribed displacements from there" +
                        ("" if preload else " (not those with an *AMPLITUDE)")] * ramps + \
                       ["looks for the contact from there"] * contact
+            if off or src and nl and proc in ("STATIC", "VISCO", *self._COUPLED):
                 self.report.warn(
                     f"*{proc} (step {st.number}) after the *BUCKLE step {src}: ccx starts its iterations from the "
                     f"displacements of that step's load"
                     f"{f' (twice as large here, as the load is written doubled for {twice})' if twice else ''}, "
                     f"Abaqus from the last general step's. "
                     + (f"ccx also {' and '.join(off)}, so the increments before the last are wrong. " if off else "") +
-                    "The step ends right where that load moves the model little (probed on a cantilever: within "
-                    "0.2 % for a tenth of its length); from about a fifth of the length it can end some per "
-                    "cent off, or ccx stops with 'too many cutbacks'. Put the *BUCKLE step last, or in a "
+                    ("The step ends right where that load moves the model little (probed on a cantilever: within "
+                     "0.2 % for a tenth of its length); from about a fifth of the length it can end some per "
+                     "cent off, or ccx stops with 'too many cutbacks'. " if nl or contact else "") +
+                    "Put the *BUCKLE step last, or in a "
                     "deck of its own.", once=True)
                 if off:
-                    self._reduces(f"*{proc} step under NLGEOM after a *BUCKLE step (ccx starts it from that "
-                                  f"step's displacements)")
+                    self._reduces(f"*{proc} step after a *BUCKLE step (ccx starts it from that step's "
+                                  f"displacements)")
             elif src and twice and (proc == "DYNAMIC" or st.perturbation and proc in ("FREQUENCY", "BUCKLE")):
                 self.report.note(
                     f"*{proc} (step {st.number}) after the *BUCKLE step {src}: the displacements ccx starts it from "

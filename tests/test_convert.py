@@ -37557,7 +37557,7 @@ def test_steps_after_a_buckle_step_start_from_its_load():
     # an NLGEOM static step from them (probed on 2.23 and 2.24: a CPE8R cantilever stops with 'too many cutbacks'
     # after the doubled load, not after the load itself; the loads do not carry on).  Prescribed displacements
     # ramp from there (-0.0062 for -0.0005 in the first increment), not on a DOF held before or with an amplitude
-    flag = "*{} step under NLGEOM after a *BUCKLE step (ccx starts it from that step's displacements)"
+    flag = "*{} step after a *BUCKLE step (ccx starts it from that step's displacements)"
     push, move = "*Cload\n3, 2, -1.5\n", "*Boundary{}\n4, 2, 2, -0.01\n"
     amp = "*Amplitude, name=UP\n0., 0., 1., 1.\n"
     buckle, nl = _deck_step("Buckle\n1", push), ", nlgeom"
@@ -37569,7 +37569,7 @@ def test_steps_after_a_buckle_step_start_from_its_load():
         assert len(warned) <= 1 and all(m.startswith(f"*{proc} (step {len(steps)}) after the *BUCKLE step ") for m in warned)
         assert ("(twice as large here, as the load is written doubled for CPS4)" in "".join(warned)) == (
             bool(warned) and typ == "CPS4")
-        off = [r for r in conv.reduced_physics if "starts it from that step's displacements" in r and "NLGEOM" in r]
+        off = [r for r in conv.reduced_physics if "starts it from that step's displacements" in r]
         assert off == ([flag.format(proc)] if off else []) and bool(off) == ("increments before the last are wrong" in "".join(warned))
         return bool(warned), bool(off)
     for typ in ("CPS4", "CPS4R"):
@@ -37586,6 +37586,14 @@ def test_steps_after_a_buckle_step_start_from_its_load():
             assert run(steps, typ) == want, (typ, steps)
         assert run([buckle, _deck_step("Static", move.format(", amplitude=UP"), nl)], typ, amp) == (True, False)
     assert run([buckle, _deck_step("Visco, cetol=1.E-3", push, nl)], proc="VISCO") == (True, False)
+    # a (un)coupled step iterates without NLGEOM too: its loads are right there, a pushed node's increments are not
+    td, text = "*Conductivity\n1.\n*Specific Heat\n1.\n*Density\n1.\n", _plane_square("CPS4").replace("=CPS4", "=CPS4T")
+    for proc in ("Coupled Temperature-Displacement", "Uncoupled Temperature-Displacement"):
+        for cards, par, want in ((push, "", (0, 0)), (push, nl, (1, 0)), (move.format(""), "", (1, 1)), (move.format(""), nl, (1, 1))):
+            _, conv, rep = convert_str(text.replace("*Solid", td + "*Solid") + buckle + _deck_step(proc + ", steady state", cards, par))
+            said = [m for _, m in rep.entries if m.startswith(f"*{proc.upper()} (step 2) after the *BUCKLE step 1: ccx starts")]
+            assert (len(said), flag.format(proc.upper()) in conv.reduced_physics) == want, (proc, cards, par)
+            assert ("too many cutbacks" in "".join(said)) == bool(par), (proc, cards, par)
     # the steps warned of on their own are farther off after a doubled load
     for typ, twice in (("CPS4", True), ("CPS4R", False)):
         for proc in ("Dynamic\n0.1, 1.", "Frequency\n1", "Buckle\n1"):

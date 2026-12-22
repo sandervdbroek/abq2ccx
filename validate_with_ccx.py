@@ -25039,7 +25039,7 @@ def check_buckle_heated_preload(ccx, env, tmp, shared):
 def check_buckle_later_steps(ccx, env, tmp, shared):
     # arpackbu.c leaves the load case's displacements in vold; the reference is the deck without the
     # *BUCKLE step
-    flag = "*STATIC step under NLGEOM after a *BUCKLE step (ccx starts it from that step's displacements)"
+    flag = "*STATIC step after a *BUCKLE step (ccx starts it from that step's displacements)"
     model = buckle_plane_deck("CPE8R").split("*STEP\n")[0].replace("1.e6, 0.\n", "1.e6, 0.3\n")
     model += "*NSET, NSET=TIP\n403\n*AMPLITUDE, NAME=UP\n0., 0., 1., 1.\n"
     preload = "*STEP, NLGEOM\n*STATIC\n0.5, 1.\n*CLOAD\nTIP, 2, -20.\nTIP, 1, 0.1\n*END STEP\n"
