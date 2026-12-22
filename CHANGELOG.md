@@ -41,6 +41,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   warns and marks the results as reduced physics. It now also warns, for every kind of element,
   of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
   low there after heating and too high after cooling.
+* **Steps after a buckling or frequency step are now warned of where CalculiX gets them wrong.**
+  After such a step CalculiX stops iterating: a static step without `NLGEOM` runs straight through
+  a contact, or with the initial stiffness of a rubber or foam, or crashes with some materials. A
+  step with `NLGEOM` after a buckling step does iterate, but starts from the displacements the
+  buckling load caused, which can make it stop or end off where they are large, sooner in the 2-D
+  models whose buckling load is now written twice as large. The warnings name the steps and say
+  what helps: a deck of its own for the buckling or frequency step, or, after a frequency step,
+  `NLGEOM` on the static step.
 * **Springs in a buckling step are flagged.** CalculiX counts the stiffness of every spring twice
   when it computes buckling factors, so a structure that springs brace seems stronger than it is
   (a braced column: 435 for 287). A two-node spring that itself carries load gives factors that
@@ -160,6 +168,32 @@ entries. The GitHub release notes use the same section. A version with many chan
   degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
   temperatures differ from the initial ones, or may (a step that solves for them), and a material
   in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
+* **Steps after a `*BUCKLE` or `*FREQUENCY` step.** At the end of a `*BUCKLE` step ccx holds the
+  displacements of the step's load alone (`arpackbu.c`), so the step after a doubled load starts
+  from twice as far: exactly what the load itself, given twice as large, leaves behind. The loads,
+  boundary values and temperatures do not carry on. Measured on ccx 2.23 and 2.24 on cantilevers,
+  against the same deck without the `*BUCKLE` step: a `*STATIC` step with `NLGEOM` ends within 0.2
+  % where the buckling load moved the tip by up to a tenth of the length; from a fifth on it can
+  stop with 'too many cutbacks' or end off (5.9 % in a step of one increment that holds a
+  preload), and so it can after a small buckling load under a strong pressure that turns with the
+  surface. A boundary condition of a node that was free ramps from there as well, a new support
+  too, so every increment but the last is wrong (-0.0062 for -0.0005, and 0.570 for 0.0054, in the
+  first of four), unless it has an `*AMPLITUDE`. Such steps (`*STATIC`, `*VISCO` and (un)coupled
+  temperature-displacement, every element type) are now warned of; with such a boundary condition,
+  or in a model with contact, also reduced physics. A coupled step without `NLGEOM` is warned of
+  only for these two. For `*DYNAMIC` and perturbation `*FREQUENCY` and `*BUCKLE` steps after a
+  `*BUCKLE` step, which were warned of before, a note says that a doubled load puts them farther
+  off. A `*STATIC` or `*VISCO` step without `NLGEOM` has another problem, after a `*FREQUENCY`
+  step too: ccx iterates it for a contact pair or a nonlinear material only until such a step
+  (`frequencys.f`, `buckles.f`), then solves it linearly. It is right to the last digit with
+  elastic materials and no contact. A tip pushed against a block that stops it at 0.050 ends at
+  0.097; a `*HYPERELASTIC` or `*HYPERFOAM` material keeps its initial stiffness (0.0138 for
+  0.0044); with a `*DEFORMATION PLASTICITY`, `*MOHR COULOMB` or `*USER MATERIAL` ccx crashes, with
+  the first two in a `*BUCKLE` step already. Now warned, reduced physics, up to the next step that
+  brings the iterations back (`NLGEOM`, `*DYNAMIC`, heat transfer or (un)coupled); with `NLGEOM`
+  on the step the results are right again after a `*FREQUENCY` step, but after a `*BUCKLE` step
+  only where its load is small, as above. No converted card changes. New checks
+  `buckle_later_steps` and `lost_iterations`.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
   of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, also
