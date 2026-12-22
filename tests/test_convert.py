@@ -37552,6 +37552,13 @@ def test_buckle_after_a_preload_with_temperatures_warned():
         "them): where they are not the initial ones, ccx's factors are wrong" in rep.text()
 
 
+# a second square above _plane_square's, its lower side facing that one's upper side
+_FACING = ("*Node\n11, 1., 1.1\n12, 2., 1.1\n13, 2., 2.1\n14, 1., 2.1\n*Element, type=CPS4, elset=TOP\n11, 11, 12, 13, 14\n"
+           "*Solid Section, elset=TOP, material=M\n1.\n*Boundary\n13, 1, 2\n14, 1, 2\n*Surface, name=SA\nTOP, S1\n"
+           "*Surface, name=SB\nEALL, S3\n*Surface Interaction, name=I\n*Surface Behavior, pressure-overclosure=LINEAR\n1.e5\n"
+           "*Contact Pair, interaction=I, type=SURFACE TO SURFACE, small sliding\nSA, SB\n")
+
+
 def test_steps_after_a_buckle_step_start_from_its_load():
     # ccx keeps the displacements of a *BUCKLE step's load, twice as large where the load is doubled, and starts
     # an NLGEOM static step from them (probed on 2.23 and 2.24: a CPE8R cantilever stops with 'too many cutbacks'
@@ -37570,12 +37577,17 @@ def test_steps_after_a_buckle_step_start_from_its_load():
         assert ("(twice as large here, as the load is written doubled for CPS4)" in "".join(warned)) == (
             bool(warned) and typ == "CPS4")
         off = [r for r in conv.reduced_physics if "starts it from that step's displacements" in r]
-        assert off == ([flag.format(proc)] if off else []) and bool(off) == ("increments before the last are wrong" in "".join(warned))
+        assert off == ([flag.format(proc)] if off else []) and bool(off) == ("so the increments before the last " in "".join(warned))
+        assert ("so the increments before the last are wrong" in "".join(warned)) == (bool(off) and not model.endswith("SA, SB\n"))
+        assert all("in a deck of its own, after the same steps as here" in m for m in warned)
         return bool(warned), bool(off)
     for typ in ("CPS4", "CPS4R"):
         for steps, want in (([buckle, static], (True, False)), ([static, buckle, static], (True, False)),
                             ([buckle, _deck_step("Frequency\n1"), static], (True, False)),
                             ([buckle, moved], (True, True)), ([static, buckle, moved], (True, True)),
+                            # (a new support, of 0, ramps from there too: 0.570 for 0.0054)
+                            ([buckle, _deck_step("Static", "*Boundary\n4, 2\n", nl)], (True, True)),
+                            ([buckle, _deck_step("Static", "*Boundary\n1, 2\n", nl)], (True, False)),
                             # held before the *BUCKLE step, or by its own card in a first one
                             ([moved, buckle, moved], (True, False)),
                             ([_deck_step("Buckle\n1", move.format("")), moved], (True, False)),
@@ -37586,6 +37598,8 @@ def test_steps_after_a_buckle_step_start_from_its_load():
             assert run(steps, typ) == want, (typ, steps)
         assert run([buckle, _deck_step("Static", move.format(", amplitude=UP"), nl)], typ, amp) == (True, False)
     assert run([buckle, _deck_step("Visco, cetol=1.E-3", push, nl)], proc="VISCO") == (True, False)
+    assert run([buckle, static], model=_FACING) == (True, True)          # contact is looked for from there
+    assert run([buckle, static], model=_FACING.replace("small sliding", "tied")) == (True, False)
     # a (un)coupled step iterates without NLGEOM too: its loads are right there, a pushed node's increments are not
     td, text = "*Conductivity\n1.\n*Specific Heat\n1.\n*Density\n1.\n", _plane_square("CPS4").replace("=CPS4", "=CPS4T")
     for proc in ("Coupled Temperature-Displacement", "Uncoupled Temperature-Displacement"):
@@ -37605,6 +37619,51 @@ def test_steps_after_a_buckle_step_start_from_its_load():
     # the deck with the *BUCKLE step last says nothing of it
     _, _, rep = convert_str(_plane_square("CPS4") + static + buckle)
     assert "after the *BUCKLE step" not in rep.text()
+
+
+def test_static_steps_without_iterations_after_an_eigenvalue_step_warned():
+    # ccx stops iterating at a *FREQUENCY or *BUCKLE step (iperturb(1) = 0) and solves a *STATIC or *VISCO step without
+    # NLGEOM after it linearly, up to a step it iterates (probed on 2.23 and 2.24: 0.0969 for 0.0500 through a
+    # contact block, a foam 0.0138 for 0.0044, a segfault with a user material; NLGEOM on the step: right)
+    text = _plane_square("CPS4").replace("*Solid", "*Density\n1.\n*Conductivity\n1.\n*Specific Heat\n1.\n*Solid", 1)
+    elastic, push = text[text.index("*Elastic"):text.index("*Density")], "*Cload\n3, 2, -1.5\n"
+    static, nl = _deck_step("Static", push), _deck_step("Static", push, ", nlgeom")
+    freq, buckle, pert = _deck_step("Frequency\n1"), _deck_step("Buckle\n1", push), _deck_step("Static", push, ", perturbation")
+    dyn, heat = _deck_step("Dynamic\n0.1, 1.", push), _deck_step("Heat Transfer, steady state", "*Boundary\n1, 11, 11, 0.\n")
+    law = {"contact": "without looking for contact", "foam": "with the initial stiffness of a *HYPERFOAM material",
+           "rubber": "with the initial stiffness of a *HYPERELASTIC material", "user": "and crashes with a *USER MATERIAL material",
+           "soil": "and crashes with a *MOHR COULOMB material"}
+    decks = {"contact": text + _FACING, "foam": text.replace(elastic, "*Hyperfoam, n=1\n4.e5, 8., 0.3\n"),
+             "rubber": text.replace(elastic, "*Hyperelastic, neo hooke\n1.6e5, 1.e-6\n"),
+             "user": text.replace(elastic, "*User Material, constants=2\n1.e6, 0.3\n"),
+             "soil": text.replace(elastic, elastic + "*Mohr Coulomb\n30., 30.\n*Mohr Coulomb Hardening\n500., 0.\n")}
+
+    def run(deck, steps):
+        _, conv, rep = convert_str(deck + "".join(steps))
+        return ([m for _, m in rep.entries if "ccx stops iterating at such a step" in m],
+                [r for r in conv.reduced_physics if "without NLGEOM after a *" in r])
+    for name, deck in decks.items():
+        warned, flags = run(deck, [static, freq, static])
+        assert len(warned) == 1 and warned[0].startswith("*STATIC (step 3, no NLGEOM) after the *FREQUENCY step 2: "), (name, warned)
+        assert "NLGEOM on the step brings the iterations back" in warned[0] and \
+            "run the *FREQUENCY step (and the steps that use the modes) in a deck of its own, after the same steps as here" in warned[0]
+        assert flags == [f"*STATIC step without NLGEOM after a *FREQUENCY step (ccx solves it linearly, {law[name]})"], (name, flags)
+        assert run(deck, [freq, nl]) == ([], []), name
+    deck = decks["contact"]
+    warned, flags = run(deck, [buckle, _deck_step("Visco, cetol=1.E-3", push)])
+    assert warned[0].startswith("*VISCO (step 2, no NLGEOM) after the *BUCKLE step 1: ") and flags == [
+        "*VISCO step without NLGEOM after a *BUCKLE step (ccx solves it linearly, without looking for contact)"]
+    warned, _ = run(deck, [freq, buckle, static, static])        # one message, the later step too
+    assert len(warned) == 1 and warned[0].startswith("*STATIC (steps 3 and 4, no NLGEOM) after the *FREQUENCY and *BUCKLE steps 1 and 2: ")
+    # a perturbation step after a general one is written as a general one; without one, linear is Abaqus' own
+    warned, flags = run(deck, [static, freq, pert])
+    assert len(warned) == len(flags) == 1 and "NLGEOM on" not in warned[0]
+    for steps in ([freq, pert], [static, freq], [static, static], [freq, dyn, static], [freq, heat, static], [freq, nl, static]):
+        assert run(deck, steps) == ([], []), steps
+    # nothing to iterate for: elastic, a tied pair, a material no element uses; a yielding one has its own message
+    for deck in (text, text + _FACING.replace("small sliding", "tied"), text + "*Material, name=X\n*Hyperfoam, n=1\n4.e5, 8., 0.3\n",
+                 text.replace(elastic, elastic + "*Plastic\n2000., 0.\n") + _FACING):
+        assert run(deck, [freq, static]) == ([], []), deck
 
 
 if __name__ == "__main__":

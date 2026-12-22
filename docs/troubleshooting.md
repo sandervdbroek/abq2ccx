@@ -183,10 +183,14 @@ converter comments `*TEMPERATURE` out there.
   step in ccx: right for small elastic perturbations, but later steps start from its deformed
   state (warned). ccx refuses temperatures in a `*BUCKLE` step, so a thermal buckling load is
   lost (warned).
-* **An `NLGEOM` step stops with 'too many cutbacks' right after a `*BUCKLE` step.** ccx starts it
-  from the displacements of the buckling load, not from the last general step's (warned). If that
-  load bends the model far, ccx may not find its way back. Put the `*BUCKLE` step last, or in a
-  deck of its own.
+* **An `NLGEOM` step stops with 'too many cutbacks' right after a `*BUCKLE` step.** ccx starts
+  it from the displacements of the buckling load, not from the last general step's (warned).
+  If that load bends the model far, ccx may not find its way back. Run the `*BUCKLE` step in a
+  deck of its own, after the same steps, and leave it out of this one.
+* **A `*STATIC` step after a `*FREQUENCY` or `*BUCKLE` step goes through its contact.** ccx
+  stops iterating at such a step and solves the static steps after it without `NLGEOM`
+  linearly, also with a rubber or foam (warned). Give the step `NLGEOM`, or run the
+  `*FREQUENCY` or `*BUCKLE` step in a deck of its own, after the same steps.
 * **Results at beam and shell nodes are missing from the `.frd`.** ccx writes a model with
   beams or shells expanded to 3-D, under new node numbers. The converter sends history output
   to the `.dat`, prints the node sets the `.frd` cannot show, and adds `OUTPUT=2D` only when

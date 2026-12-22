@@ -10115,6 +10115,8 @@ CCX_BUGS = {
     "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
                      "stresses",
     "buckle_state": "the step after a *BUCKLE step starts from the displacements of the buckling load",
+    "lost_iterations": "a *STATIC step without NLGEOM after a *FREQUENCY or *BUCKLE step is solved linearly in "
+                       "a model with contact or a hyperelastic material",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -25035,13 +25037,13 @@ def check_buckle_heated_preload(ccx, env, tmp, shared):
 
 @check("buckle_later_steps", "*STATIC steps after a *BUCKLE step whose load is doubled (CPE8R): its loads do not "
        "carry on, but an NLGEOM step starts from its displacements, so it stops where they are "
-       "large and ramps a prescribed displacement from there: warned", bug="buckle_state")
+       "large and ramps a prescribed displacement and a new support from there: warned", bug="buckle_state")
 def check_buckle_later_steps(ccx, env, tmp, shared):
     # arpackbu.c leaves the load case's displacements in vold; the reference is the deck without the
     # *BUCKLE step
     flag = "*STATIC step after a *BUCKLE step (ccx starts it from that step's displacements)"
     model = buckle_plane_deck("CPE8R").split("*STEP\n")[0].replace("1.e6, 0.\n", "1.e6, 0.3\n")
-    model += "*NSET, NSET=TIP\n403\n*AMPLITUDE, NAME=UP\n0., 0., 1., 1.\n"
+    model += "*NSET, NSET=TIP\n403\n*NSET, NSET=MID\n203\n*AMPLITUDE, NAME=UP\n0., 0., 1., 1.\n"
     preload = "*STEP, NLGEOM\n*STATIC\n0.5, 1.\n*CLOAD\nTIP, 2, -20.\nTIP, 1, 0.1\n*END STEP\n"
     force, push = "*CLOAD\nTIP, 2, -30.\nTIP, 1, 0.5\n", "*BOUNDARY{}\nTIP, 2, 2, -0.002\n"
     end = lambda f: "*DLOAD\n39, P3, {0}\n40, P3, {0}\n".format(f)
@@ -25053,7 +25055,9 @@ def check_buckle_later_steps(ccx, env, tmp, shared):
             ("bent_far", preload, "*CLOAD\nTIP, 1, 14.\n", ", NLGEOM", "", True, "stops"),
             ("pushed", "", "*CLOAD\nTIP, 2, -60.\n", ", NLGEOM", push.format(""), True, "ramp"),
             ("pushed_by_an_amplitude", "", "*CLOAD\nTIP, 2, -60.\n", ", NLGEOM", push.format(", AMPLITUDE=UP"),
-             True, "same")):
+             True, "same"),
+            ("a_new_support", "", "*CLOAD\nTIP, 1, 5.\n", ", NLGEOM", "*BOUNDARY\nMID, 1, 1, 0.\n*CLOAD\nTIP, 1, 1.\n", True,
+             "ramp")):
         static = "*STATIC\n0.5, 1.\n" if want == "stops" else "*STATIC, DIRECT\n0.25, 1.\n"
         got = {}
         for name, step in (("alone", ""), ("after", f"*STEP\n*BUCKLE\n1\n{buckle}*END STEP\n")):
@@ -25079,6 +25083,61 @@ def check_buckle_later_steps(ccx, env, tmp, shared):
               f"{'warned' if says else 'not warned'}{', reduced physics' if flag in conv.reduced_physics else ''}")
         failures += 0 if ok else 1
     bug_seen("buckle_state", seen)
+    return failures
+
+
+@check("lost_iterations", "*STATIC steps without NLGEOM after a *FREQUENCY or *BUCKLE step: ccx solves them linearly, "
+       "without looking for contact and with a foam's initial stiffness, up to a step under NLGEOM: warned",
+       bug="lost_iterations")
+def check_lost_iterations(ccx, env, tmp, shared):
+    # frequencys.f and buckles.f set iperturb(1) = 0; the reference is the deck without that step.  The tip of a
+    # column 10 long is pushed towards a block 0.05 away, or the column is pulled
+    flag = "*STATIC step without NLGEOM after a *{} step (ccx solves it linearly, {})"
+    def model(typ, mat="*ELASTIC\n1.e6, 0.3\n"):
+        text = buckle_plane_deck(typ).split("*STEP\n")[0].replace("*ELASTIC\n1.e6, 0.\n", mat + "*DENSITY\n1.e-3\n")
+        return text + "*NSET, NSET=TIP\n403\n"
+    block = ("*NODE\n9001, 0.55, 8.\n9002, 1.55, 8.\n9003, 1.55, 11.\n9004, 0.55, 11.\n*ELEMENT, TYPE=CPE4, ELSET=BLK\n"
+             "9001, 9001, 9002, 9003, 9004\n*SOLID SECTION, ELSET=BLK, MATERIAL=M\n0.3\n*BOUNDARY\n9001, 1, 2\n9002, 1, 2\n"
+             "9003, 1, 2\n9004, 1, 2\n*SURFACE, NAME=SS\n34, S2\n36, S2\n38, S2\n40, S2\n*SURFACE, NAME=MM\nBLK, S4\n"
+             "*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.e7\n"
+             "*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nSS, MM\n")
+    push, pull = "*CLOAD\nTIP, 1, {}\n", "*DLOAD\n39, P3, -500.\n40, P3, -500.\n"
+    contact, foam = "without looking for contact", "with the initial stiffness of a *HYPERFOAM material"
+    def step(proc, cards, par=""):
+        return f"*STEP{par}\n*{proc}\n{cards}*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
+    static, freq, buckle = "STATIC\n0.25, 1.", step("FREQUENCY\n1", ""), step("BUCKLE\n1", push.format(0.2))
+    seen, failures = None, 0
+    # deck, step(s) before, the step, its flag, off by more than (None: right)
+    for what, text, before, par, cards, why, far in (
+            ("contact_after_buckle", model("CPE8R") + block, buckle, "", push.format(1.), ("BUCKLE", contact), 0.5),
+            ("contact_after_frequency", model("CPE8") + block, freq, "", push.format(1.), ("FREQUENCY", contact), 0.5),
+            ("the_same_under_nlgeom", model("CPE8") + block, freq, ", NLGEOM", push.format(1.), None, None),
+            ("after_a_step_under_nlgeom", model("CPE8") + block, freq + step(static, push.format(0.01), ", NLGEOM"), "",
+             push.format(1.), None, None),
+            ("foam_after_frequency", model("CPE8", "*HYPERFOAM, N=1\n4.e5, 8., 0.3\n"), freq, "", pull,
+             ("FREQUENCY", foam), 0.5),
+            ("elastic_after_frequency", model("CPE8"), freq, "", push.format(1.), None, None)):
+        got = {}
+        for name, first in (("alone", ""), ("after", before)):
+            inp = os.path.join(tmp, f"lost_{what}_{name}.inp")
+            with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text + first + step(static, cards, par))
+            rep, conv = convert(inp, inp[:-4] + "_ccx.inp")
+            d, status, out = run_ccx(ccx, env, inp[:-4] + "_ccx.inp")
+            u = dat_displacement_history(os.path.join(d, "job.dat"), 403) if status == "solved" else []
+            got[name] = (status, u[-1] if u else None)
+            shutil.rmtree(d, ignore_errors=True)
+        a, b = got["alone"][1], got["after"][1]
+        off = max(abs(x - y) for x, y in zip(a, b)) / max(map(abs, a)) if a and b else None
+        flags = [r for r in conv.reduced_physics if "without NLGEOM after a *" in r]
+        ok = off is not None and flags == ([flag.format(*why)] if why else []) and \
+            ("ccx stops iterating at such a step" in rep.text()) == bool(why) and (off > far if far else off < 5e-3)
+        if far and off is not None:
+            seen = True if off > far else False if off < 1e-2 and seen is None else seen
+        print(f"{'PASS' if ok else 'FAIL'}  lost_iterations: {what}, {got['after'][0]}, off by "
+              f"{'-' if off is None else format(off, '.2g')}, {'warned, reduced physics' if flags else 'not warned'}")
+        failures += 0 if ok else 1
+    bug_seen("lost_iterations", seen)
     return failures
 
 
