@@ -22,6 +22,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   factors or none, and asks for a much tighter accuracy than CalculiX's default, which could skip
   a factor or give one a few per cent off (issue 78). The buckling step takes longer for it, most
   of all where the load does not buckle the model: then factors of 0 come out.
+* **Buckling factors of 2-D models are no longer twice too high.** For six kinds of plane and
+  axisymmetric elements (among them `CPS4`, `CPE4`, `CPS8R` and `CAX8R`) CalculiX's `*BUCKLE`
+  gives exactly twice the right factor and says nothing. The converter now writes that step's
+  loads twice as large, which gives the right factors. Where a model mixes these with other
+  elements it warns and marks the results as reduced physics.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -57,6 +62,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   eigenvalue (`LANCZOS`) is warned, reduced physics; so is a missing number of factors, on which
   ccx stops; a real count (`4.`) becomes an integer. The `--run` digest warns of factors of 0. New
   check `buckle_data_line`.
+* **`*BUCKLE` on 2-D elements.** ccx integrates the brick it expands a `CPE4`, `CPS4`, `CAX4`,
+  `CPE8R`, `CPS8R` or `CAX8R` into over half the thickness and mirrors the result; in a
+  `*BUCKLE` step it leaves out the mirrored half of the stress stiffness of the step's load
+  (`e_c3d.f`), so its factors are exactly twice too high (a column: 513.14; the same column in bricks:
+  256.57; on 2.23 and 2.24, with or without a preload). The step's `*CLOAD`, `*DLOAD` and `*DSLOAD`
+  values and prescribed displacements are now written twice as large, with a note. In a model
+  with other elements that take stresses, or under a user subroutine's load, the step is
+  warned instead, reduced physics. New check `buckle_plane_elements`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages

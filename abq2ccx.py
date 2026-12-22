@@ -55816,6 +55816,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._explicit_coupled_steps(blocks)     # likewise (--approximate)
         blocks = self._base_motion_scale(blocks)      # before anything reads load amplitudes
         blocks = self._sp_amplitudes(blocks)          # before anything reads load amplitudes
+        blocks = self._double_plane_buckle_loads(blocks)     # after it: the values at time 0
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
@@ -57237,6 +57238,73 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                  f"document what it does." +
                                  (" Take the amplitude off a load that should act at its full value."
                                   if zeroed else ""), once=True)
+        return [swap.get(id(b), b) for b in blocks] if swap else blocks
+
+    def _double_plane_buckle_loads(self, blocks: List[Block]) -> List[Block]:
+        """The loads of a *BUCKLE step on 2-D elements of HALF_MASS_2D_TYPES, twice their value:
+        ccx uses half those elements' stress stiffness for the step's load there.  It integrates
+        the brick it expands them into over one half of the thickness and mirrors that onto the
+        other: the stiffness (the preload's stresses in it) always, the matrix that holds the mass,
+        or in *BUCKLE the stress stiffness of the step's load, only for a mass (e_c3d.f: ``if
+        (mass.eq.1)``).  So a factor is exactly twice that of the bricks themselves (probed on 2.23
+        and 2.24, CPE8R against C3D20R and CPE4 against C3D8 with u3 = 0: 513.137 for 256.569, 770.259
+        for 385.130; with CLOAD or P loads, a thickness of 0.3 and a preload the same factor 2, also on
+        CPS4, CPS8R, CAX4 and CAX8R), and twice the load cures it exactly.  CPE8 / CPS8 / CAX8,
+        CPE4R / CPS4R / CAX4R and the triangles are right.
+
+        Not done, but warned as reduced physics, where other elements that take stresses are in the
+        model (theirs would count twice) or a load has no value to scale (a user subroutine's)."""
+        types = {b.uparam("TYPE") for b in blocks if b.keyword == "ELEMENT"} - {""}
+        half = sorted(t for t in types if ccx_type(t) in HALF_MASS_2D_TYPES)
+        if not half:
+            return blocks
+        mixed = sorted(t for t in types.difference(half, RIGID_ELEMENTS) if
+                       not t.startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "HEATCAP")))
+        fields = {"BOUNDARY": 3, "CLOAD": 2, "DLOAD": 2, "DSLOAD": 2}
+        swap: Dict[int, Block] = {}
+        done, left = [], []
+        for s, group in enumerate(step_groups(blocks)[1], 1):
+            if not any(b.keyword == "BUCKLE" for b in group):
+                continue
+            cards = [b for b in group[1:] if b.keyword in fields and any(
+                desc for _, desc in _load_entries(b, user_loads=True))]
+            new = {}
+            try:
+                for b in cards:
+                    data, j = [], fields[b.keyword]
+                    for rec in merged_data_records(b):
+                        rec = list(rec)
+                        if _is_user_load(b, rec):
+                            raise ValueError
+                        if len(rec) > j and rec[j].strip():
+                            rec[j] = short_real(2.0 * pf(rec[j]), 12)
+                        data.append(", ".join(rec))
+                    new[id(b)] = Block(b.keyword, b.params, data).placed(b)
+            except ValueError:
+                left.append(str(s))
+                continue
+            if mixed and cards:
+                left.append(str(s))
+            elif new:
+                done.append(str(s))
+                swap.update(new)
+        kinds = "/".join(half)
+        if done:
+            self.report.note(f"*BUCKLE (step {', '.join(done)}) on {kinds} elements: the step's loads are "
+                             f"written twice as large, which gives Abaqus' factors. ccx uses half these "
+                             f"elements' stress stiffness there, so its factors would be exactly "
+                             f"twice too high (probed: 513.137 for the 256.569 of the same bricks). The "
+                             f"static displacements and stresses it writes before the modes are "
+                             f"those of the doubled load.", once=True)
+        if left:
+            self.report.warn(f"*BUCKLE (step {', '.join(left)}) on {kinds} elements: ccx's factors are "
+                             f"wrong, twice too high where only these buckle; use CPE8, CPS8 or CAX8. It uses half "
+                             f"the stress stiffness of {kinds} there (probed: exactly twice the "
+                             f"factor where the model has no others)"
+                             + (f", but all of that of {', '.join(mixed)}, so no load scale cures it."
+                                if mixed else ", and the converter cannot double a user subroutine's load.")
+                             , once=True)
+            self._reduces(f"element {kinds} in a *BUCKLE step (ccx uses half their stress stiffness)")
         return [swap.get(id(b), b) for b in blocks] if swap else blocks
 
     def _reserve_names(self) -> None:

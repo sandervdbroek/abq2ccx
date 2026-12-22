@@ -36991,3 +36991,51 @@ if __name__ == "__main__":
     if failed:
         print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
+
+
+def test_buckle_plane_elements_get_twice_the_load():
+    # ccx's *BUCKLE has half the stress stiffness of CPE4 / CPS4 / CAX4 / CPE8R / CPS8R / CAX8R for the
+    # step's load (e_c3d.f mirrors it onto the other half only for a mass): exactly twice the factor
+    # (probed on 2.23 and 2.24: CPE8R 513.137, the same C3D20R 256.569), so twice the load cures it.
+    # The preload's is right
+    def deck(typ, *more):
+        axi = typ.startswith("CAX")
+        return ("*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n5, 3., 0.\n6, 3., 1.\n"
+                f"*Element, type={typ}, elset=EALL\n1, 1, 2, 3, 4\n" + "".join(more) + "*Material, name=M\n"
+                "*Elastic\n1000., 0.\n*Solid Section, elset=EALL, material=M\n" + ("" if axi else "0.5\n") +
+                "*Boundary\n1, 1, 2\n2, 2, 2\n")
+    loads = "*Cload\n3, 2, -1.5\n4, 2, -1.\n*Dload\nEALL, P3, 4.\n*Dload\nEALL, GRAV, 9.81, 0., -1.\n"
+    flag = "element {} in a *BUCKLE step (ccx uses half their stress stiffness)"
+
+    def step(text):
+        return text.split("*BUCKLE\n")[1]
+    for typ in ("CPE4", "CPS4", "CAX4", "CPS4I"):
+        body, conv, rep = convert_str(deck(typ) + _deck_step("Static", loads) + _deck_step("Buckle\n1", loads))
+        for card in ("3, 2, -1.5\n", "4, 2, -1.\n", "EALL, P3, 4.\n", "EALL, GRAV, 9.81,"):
+            assert card in body.split("*BUCKLE\n")[0], (typ, card)
+        for card in ("3, 2, -3.\n", "4, 2, -2.\n", "EALL, P3, 8.\n", "EALL, GRAV, 19.62,"):
+            assert card in step(body), (typ, card, step(body))
+        assert flag.format(typ) not in conv.reduced_physics
+        assert f"*BUCKLE (step 2) on {typ} elements: the step's loads are written twice as large" in rep.text()
+    # those ccx has right, and a deck without a *BUCKLE step
+    for text in (deck("CPS4R") + _deck_step("Buckle\n1", loads), deck("CPS4") + _deck_step("Static", loads)):
+        body, _, rep = convert_str(text)
+        assert "3, 2, -1.5\n" in body and "twice as large" not in rep.text()
+    # an amplitude's value at time 0 first, then twice it; a prescribed displacement too
+    amp = "*Amplitude, name=A\n0., 0.5, 1., 1.\n"
+    body, _, _ = convert_str(amp + deck("CPS4") + _deck_step("Buckle\n1", "*Cload, amplitude=A\n3, 2, -1.5\n"))
+    assert "3, 2, -1.5\n" in step(body)
+    body, _, _ = convert_str(deck("CPS4") + _deck_step("Buckle\n1", "*Boundary\n3, 2, 2, -0.01\n4, 2, 2, -0.01\n"))
+    assert "3, 2, 2, -0.02\n" in step(body)
+    # beside others that take stresses, or under a user subroutine's load: warned, reduced physics
+    tri = "*Element, type=CPS3, elset=EALL\n2, 2, 5, 3\n3, 5, 6, 3\n"
+    body, conv, rep = convert_str(deck("CPS4", tri) + _deck_step("Buckle\n1", loads))
+    assert "3, 2, -1.5\n" in step(body) and flag.format("CPS4") in conv.reduced_physics
+    assert "*BUCKLE (step 1) on CPS4 elements: ccx's factors are wrong, twice too high where only these " \
+        "buckle; use CPE8, CPS8 or CAX8." in rep.text() and "all of that of CPS3" in rep.text()
+    _, conv, rep = convert_str(deck("CPS4") + _deck_step("Buckle\n1", "*Dload\nEALL, P3NU, 4.\n"))
+    assert flag.format("CPS4") in conv.reduced_physics and "cannot double a user subroutine's load" in rep.text()
+    # springs, masses and rigid elements take none
+    body, conv, _ = convert_str(deck("CPS4", "*Element, type=MASS, elset=HEAVY\n9, 3\n*Mass, elset=HEAVY\n1.\n") +
+                                _deck_step("Buckle\n1", loads))
+    assert "3, 2, -3.\n" in step(body) and not [r for r in conv.reduced_physics if "half their stress" in r]

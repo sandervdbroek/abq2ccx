@@ -10107,6 +10107,8 @@ CCX_BUGS = {
     "dashpot_current_line": "a DASHPOTA damps along its current line in a small-strain step",
     "quadratic_2d_body": "body loads on distorted quadratic 2-D elements are integrated at "
                          "2 x 2 points",
+    "plane_buckle": "*BUCKLE uses half the stress stiffness of CPE4 / CPS4 / CAX4 / CPE8R / CPS8R / "
+                    "CAX8R elements",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -24586,6 +24588,93 @@ def check_buckle_data_line(ccx, env, tmp, shared):
           f"first four {off:.1e} from those of '4'; ccx's default vectors: all 0); 1, 2 and 3 factors "
           f"of a pillar of 18 equations under a rigid plate of 256 nodes within {far:.1e}")
     return 0 if ok else 1
+
+
+def buckle_plane_deck(typ, preload=0.0, column=True):
+    """A column (length 10, width 0.5, thickness 0.3, E 1e6, nu 0) of 20 x 2 elements ``typ`` clamped at
+    one end, pressed at the other by 1 per unit thickness, after a *STATIC step with ``preload``; not
+    ``column``: a tube (radius 20, wall 0.2, length 6, nu 0.3) of 30 elements CAX* (4 x 120 CAX4, which lock)
+    under axial pressure, 1/100 of the classical load.  BRICK8R / BRICK4: the column of C3D20R /
+    C3D8 with u3 = 0, one layer, the elements ccx expands CPE8R / CPE4 into."""
+    brick, quad = typ.startswith("BRICK"), "8" in typ
+    nx, ny, s = (2, 20, 1 + quad) if column else (1, 30, 2) if quad else (4, 120, 1)
+    w, h, x0 = (0.5, 10.0, 0.0) if column else (0.2, 6.0, 19.9)
+    num = lambda i, j, k=0: 1 + i + 10 * j + 1000 * k
+    els, used = [], set()
+    for j in range(ny):
+        for i in range(nx):
+            q = [(s * i, s * j), (s * i + s, s * j), (s * i + s, s * j + s), (s * i, s * j + s)]
+            mid = [((a[0] + b[0]) // 2, (a[1] + b[1]) // 2) for a, b in zip(q, q[1:] + q[:1])] if quad else []
+            one = [(*p, 0) for p in q + mid] if not brick else \
+                [(*p, 0) for p in q] + [(*p, 2) for p in q] + ([(*p, 0) for p in mid] + [(*p, 2) for p in mid] +
+                                                                [(*p, 1) for p in q] if quad else [])
+            used.update(one)
+            els.append([num(*p) for p in one])
+    top, base = [p for p in sorted(used) if p[1] == s * ny], [p for p in sorted(used) if p[1] == 0]
+    lines = ["*NODE"] + [f"{num(*p)}, {x0 + w * p[0] / s / nx:.10g}, {h * p[1] / s / ny:.10g}, {0.15 * p[2]:g}"
+                         for p in sorted(used)]
+    lines += [f"*ELEMENT, TYPE={ {'BRICK8R': 'C3D20R', 'BRICK4': 'C3D8'}.get(typ, typ)}, ELSET=EALL"]
+    for n, c in enumerate(els, 1):
+        c = [str(x) for x in [n] + c]
+        lines += [", ".join(c[:12]) + ("," if len(c) > 12 else "")] + ([", ".join(c[12:])] if len(c) > 12 else [])
+    lines += ["*MATERIAL, NAME=M", "*ELASTIC", "1.e6, 0." if column else "1.e6, 0.3",
+              "*SOLID SECTION, ELSET=EALL, MATERIAL=M"] + (["0.3"] if column and not brick else []) + ["*BOUNDARY"]
+    lines += [f"{num(*p)}, 1, 2" for p in base] + ([] if column else [f"{num(*p)}, 1, 1" for p in top]) + \
+        ([f"{num(*p)}, 3, 3" for p in sorted(used)] if brick else [])
+    # (a pressure on the end elements: their face opposite 1-2; C3D face 5 is the side 3-4)
+    p = 1 / 0.5 if column else 1.0e6 * 0.2 / 20.0 / math.sqrt(3 * 0.91) / 100
+    ends = range(len(els) - nx + 1, len(els) + 1)
+    load = lambda f: ["*DLOAD"] + [f"{n}, {'P5' if brick else 'P3'}, {f * p:.10g}" for n in ends]
+    if preload:
+        lines += ["*STEP", "*STATIC"] + load(preload) + ["*END STEP"]
+    return "\n".join(lines + ["*STEP", "*BUCKLE", "2"] + load(1.0) + ["*END STEP"]) + "\n"
+
+
+@check("buckle_plane_elements", "columns and tubes of the 2-D elements for which ccx's *BUCKLE gives twice the "
+       "factor (CPE4, CPS4, CAX4, CPE8R, CPS8R, CAX8R), also with a preload, against the same bricks "
+       "and the elements ccx has right", bug="plane_buckle")
+def check_buckle_plane_elements(ccx, env, tmp, shared):
+    # e_c3d.f integrates the brick it expands them into over half the thickness and mirrors the stress
+    # stiffness of a *BUCKLE step's load onto the other half only for a mass: the converter doubles
+    # the load.  Plane strain and, with nu = 0, plane stress are the bricks with u3 = 0
+    def factors(dat):
+        return dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T")
+
+    def own(text, tag):                                 # (the deck is ccx input as it is)
+        inp = os.path.join(tmp, tag + "_own.inp")
+        with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace("*BUCKLE\n2\n", "*BUCKLE\n2, 1.E-10\n"))
+        d, status, _ = run_ccx(ccx, env, inp)
+        got = factors(os.path.join(d, "job.dat")) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        return got
+    failures, twice = 0, []
+    for typ, ref, preload, tol in (
+            ("CPE8R", "BRICK8R", 0, 1e-5), ("CPS8R", "BRICK8R", 0, 1e-5), ("CPE4", "BRICK4", 0, 1e-5),
+            ("CPS4", "BRICK4", 0, 1e-5), ("CPE8R", "CPE8", 100, 2e-4), ("CPE4", "BRICK4", 100, 1e-5),
+            ("CAX8R", "CAX8", 0, 0.01), ("CAX4", "CAX8", 0, 0.04)):
+        deck = buckle_plane_deck(typ, preload, not typ.startswith("CAX"))
+        tag = f"buckle_plane_{typ.lower()}" + ("_preload" if preload else "")
+        got = shared["review_run"](deck, tag, factors)
+        want = own(buckle_plane_deck(ref, preload, not typ.startswith("CAX")), tag + "_ref")
+        raw = own(deck, tag)
+        if preload:                                     # (ccx carries a preload only with PERTURBATION)
+            want, raw = (own(buckle_plane_deck(t, preload).replace("*STEP\n*BUCKLE", "*STEP, PERTURBATION\n*BUCKLE"),
+                             tag + s) for t, s in ((ref, "_ref"), (typ, "")))
+        ok = bool(got and want and raw)
+        if ok:
+            err = abs(ccx_ratio(got[0], want[0]) - 1)
+            twice.append(ccx_ratio(raw[0], want[0]))
+            ok = err < tol
+            print(f"{'PASS' if ok else 'FAIL'}  {tag}: factor {got[0]:.6g}, {err:.1e} off that of {ref} "
+                  f"({want[0]:.6g}); ccx's own {raw[0]:.6g}, {twice[-1]:.6g} times it")
+        else:
+            print(f"FAIL  {tag}: no results to compare")
+        failures += 0 if ok else 1
+    exact = twice[:4]                                   # (the same discrete model)
+    bug_seen("plane_buckle", None if len(exact) < 4 else True if all(abs(x - 2) < 1e-4 for x in exact) else
+             False if all(abs(x - 1) < 1e-4 for x in exact) else None)
+    return failures
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")
