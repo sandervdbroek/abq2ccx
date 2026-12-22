@@ -36808,22 +36808,26 @@ def test_buckle_data_line_holds_only_what_ccx_reads():
     # and 2.24).  BUCKLE_BAR has 120 equations
     for data in ("2, , 24, 120", "2, 50., 8, 30", "2., , 8", "2, , , 30", "2"):
         got, reduced, _ = _buckle_data(BUCKLE_BAR, data)
-        assert got == "2, 1.E-10, 20, 100" and not reduced, (data, got, reduced)
-    for data, want in (("1", "1, 1.E-10, 20, 100"), ("4, , 40", "4, 1.E-10, 20, 100"), ("5, , 13", "5, 1.E-10, , 100"),
-                       ("20, , 28", "20, 1.E-10, , 100")):
+        assert got == "2, 1.E-10, 20, 60" and not reduced, (data, got, reduced)
+    for data, want in (("1", "1, 1.E-10, 20, 60"), ("4, , 40", "4, 1.E-10, 20, 60"), ("5, , 13", "5, 1.E-10, , 60"),
+                       ("20, , 28", "20, 1.E-10, , 30")):
         assert _buckle_data(BUCKLE_BAR, data)[0] == want, data
     _, _, text = _buckle_data(BUCKLE_BAR, "2, 50., 8, 30")
     assert "*BUCKLE, EIGENSOLVER=SUBSPACE: maximum eigenvalue of interest, number of vectors, maximum " \
            "number of iterations dropped" in text and "ccx has no maximum factor" in text
-    assert "an accuracy of 1.E-10 written for ccx's eigensolver" in text and "with 20 Lanczos vectors" in text
+    assert "an accuracy of 1.E-10 written, as ccx's default of 0.01 can give wrong factors." in text and \
+        "Lanczos vectors written: 20 (for speed)." in text
+    # and what comes where the load does not buckle the model: zeros and a longer run
+    assert "(one that pulls on it), ccx gives factors of 0 and the step takes several times as long, up to the " \
+        "limit of 60 iterations: reverse the load." in text
     _, _, text = _buckle_data(BUCKLE_BAR, "2, , 8")
     assert "SUBSPACE: number of vectors dropped" in text and "no maximum factor" not in text
     got, reduced, text = _buckle_data(BUCKLE_BAR, "2, 0., 100., 7, 40", ", eigensolver=Lanczos")
-    assert got == "2, 1.E-10, 20, 100" and not reduced and "LANCZOS: minimum eigenvalue of interest, maximum " \
+    assert got == "2, 1.E-10, 20, 60" and not reduced and "LANCZOS: minimum eigenvalue of interest, maximum " \
         "eigenvalue of interest, block size, maximum number of block Lanczos steps dropped" in text
     # a positive minimum: Abaqus counts from it, ccx gives the factors nearest 1
     got, reduced, text = _buckle_data(BUCKLE_BAR, "2, 5.", ", eigensolver=Lanczos")
-    assert got == "2, 1.E-10, 20, 100" and \
+    assert got == "2, 1.E-10, 20, 60" and \
         reduced == ["*BUCKLE minimum eigenvalue (ccx lists the factors nearest 1)"]
     assert "*BUCKLE with a minimum eigenvalue of interest" in text
     # nothing after the count: no note
@@ -36841,8 +36845,9 @@ def test_buckle_vectors_fit_the_equations():
     for n, want in (("1", "1, 1.E-10, 17"), ("4", "4, 1.E-10, 14"), ("17", "17, 1.E-10, 1"), ("18", "18, 1.E-10")):
         got, _, text = _buckle_data(BUCKLE_CUBE, n)
         assert got == want, (n, got)
-        assert ("factors asked of a model with 18 equations: ccx writes factors of 0 there, without stopping (probed). "
-                "Ask for fewer than 18." in text) == (n == "18"), n
+        assert ("factors asked of a model with 18 equations: ccx gives factors of 0; ask for fewer than 18." in text) \
+            == (n == "18"), n
+        assert ("(all the model has equations for)." in text) == (n != "18"), n
     # each step's own BCs count: another perturbation step's do not hold here
     held = _deck_step("Frequency\n1", "*Boundary\n5, 1, 3\n6, 1, 3\n7, 1, 3\n")
     assert _buckle_data(BUCKLE_CUBE + held, "3")[0] == "3, 1.E-10, 15"
@@ -36858,19 +36863,47 @@ def test_buckle_vectors_fit_the_equations():
         assert _buckle_data(BUCKLE_CUBE + tie, data)[0] == want, data
         assert _buckle_data(BUCKLE_CUBE + "*Embedded Element\nEALL\n", data)[0] == want, data
         assert _buckle_data(shell, data)[0] == want, data
-    # a bar long enough: 400 nodes of which a tenth may be independent
+    # Abaqus' count kept is not named as dropped
+    text = _buckle_data(shell, "4, , 8, 30")[2]
+    assert "SUBSPACE: maximum number of iterations dropped" in text and "Lanczos vectors written: 8 (the deck's own number)." in text
+    assert "SUBSPACE: number of vectors, maximum number of iterations dropped" in _buckle_data(shell, "4, , 40, 30")[2]
+    # C3D8I: ccx solves for its incompatible modes too (a model of 18 + 9 equations), so no exact count
+    assert _buckle_data(BUCKLE_CUBE.replace("C3D8", "C3D8I", 1), "4")[0] == "4, 1.E-10"
+    # a bar long enough beside it: 500 nodes that no constraint reaches
     many = "".join(f"{100 + k}, 0., 0., {k}.\n" for k in range(500))
     rods = "*Element, type=T3D2, elset=RODS\n" + "".join(f"{100 + k}, {100 + k}, {101 + k}\n" for k in range(499))
     big = BUCKLE_CUBE.replace("*Material, name=M", "*Node\n" + many + rods + "*Solid Section, elset=RODS, material=M\n1.\n"
                               "*Material, name=M", 1)
-    for data, want in (("4, , 8", "4, 1.E-10, 20, 100"), ("10, , 18", "10, 1.E-10, , 100")):
+    for data, want in (("4, , 8", "4, 1.E-10, 20, 60"), ("10, , 18", "10, 1.E-10, , 30")):
         assert _buckle_data(big, data)[0] == want, data
         assert _buckle_data(big + tie, data)[0] == want, data
-    assert _buckle_data(big + tie, "20, , 28")[0] == "20, 1.E-10, 28"
+    # the nodes a constraint names, by number, set or surface, do not count: a rigid plate of 256
+    # nodes on the cube (18 equations) got 20 vectors, and right factors became 0 with exit 0
+    grid = "*Node, nset=PLATE\n" + "".join(f"{1000 + i + 16 * j}, {i - 7}., {j - 7}., 1.\n" for j in range(16) for i in range(16))
+    cells = "".join(f"{1000 + i + 16 * j}, {1000 + i + 16 * j}, {1001 + i + 16 * j}, {1017 + i + 16 * j}, "
+                    f"{1016 + i + 16 * j}\n" for j in range(15) for i in range(15))
+    ref = "*Node\n5000, 0.5, 0.5, 1.\n"
+    plate = grid + "*Element, type=R3D4, elset=PLATE\n" + cells + ref + \
+        "*Rigid Body, ref node=5000, elset=PLATE, tie nset=TOP\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+    skin = grid + "*Element, type=S4, elset=PLATE\n" + cells + "*Shell Section, elset=PLATE, material=M\n0.1\n"
+    pull = "*Cload\n5000, 3, -1.\n"
+    for data in ("1", "2", "3"):
+        assert _buckle_data(BUCKLE_CUBE + plate, data, load=pull)[0] == f"{data}, 1.E-10", data
+    assert _buckle_data(BUCKLE_CUBE + skin, "1")[0] == "1, 1.E-10, 20, 60"
+    for card in ("*Rigid Body, ref node=5000, elset=PLATE\n", "*Rigid Body, ref node=5000, tie nset=PLATE\n",
+                 "*Mpc\nBEAM, PLATE, 5000\n", "*Equation\n2\nPLATE, 3, 1., 5000, 3, -1.\n",
+                 "*Surface, name=SKIN\nPLATE, SPOS\n*Coupling, constraint name=C, ref node=5000, surface=SKIN\n*Kinematic\n",
+                 "*Embedded Element, host elset=EALL\nPLATE\n",
+                 "*Surface, name=SKIN\nPLATE, SPOS\n*Surface, name=CUBE\nEALL, S2\n*Tie, name=T\nSKIN, CUBE\n"):
+        assert _buckle_data(BUCKLE_CUBE + skin + ref + card, "1")[0] == "1, 1.E-10", card
     # and the --run digest warns of factors of 0
     text = A.buckle_factor_warning([0.0, 0.0])
     assert text.startswith("every factor is 0: ccx did not find any (ARPACK") and "A load that pulls on the model" in text
     assert A.buckle_factor_warning([18.80057, 0.0]).startswith("1 of 2 factors are 0: ccx did not find those")
+    # ... which do not hide that lower ones than those found can be missing
+    text = A.buckle_factor_warning([0.885, 2.38, 0.0])
+    assert text.startswith("1 of 3 factors are 0") and "And a factor lies below 1 (0.885): a load above" in text
+    assert "And every other factor lies within 5 % of 1:" in A.buckle_factor_warning([0.99, 1.01, 0.0])
 
 
 def test_buckle_follower_loads_flagged():
@@ -36896,7 +36929,7 @@ def test_buckle_follower_loads_flagged():
                        ("*Cload, follower\n7, 3, -1.\n", "concentrated follower forces")):
         got, text = run(_deck_step("Buckle\n2", card))
         assert got == flag and f"({kind}: step 1, own)" in text, card
-        assert ("Under a centrifugal load they are too high" in text) == kind.startswith("centrif"), card
+        assert ("Under a centrifugal load the factors are too high" in text) == kind.startswith("centrif"), card
         # the NLGEOM check only where the converted deck keeps the load on the surface there (a
         # hydrostatic pressure, a traction, a beam's P1 is commented out under NLGEOM)
         assert ("in an NLGEOM *STATIC step with a small imperfection" in text) == (kind == "pressures"), card

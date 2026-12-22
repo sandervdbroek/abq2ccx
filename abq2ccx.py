@@ -45572,9 +45572,8 @@ class _Loads:
         tok = recs[0][0].strip() if recs and recs[0] else ""
         if not tok:
             if b.keyword == "BUCKLE":
-                self.report.warn("*BUCKLE without the number of factors: ccx stops on it, and Abaqus' "
-                                 "documentation names no default. Give the number on the data line.",
-                                 once=True)
+                self.report.warn("*BUCKLE without the number of factors: ccx stops on it. Give the number "
+                                 "on the data line; Abaqus' documentation names no default.", once=True)
             return
         try:
             v = float(tok)
@@ -45796,16 +45795,18 @@ class _Loads:
         4 times the default's processor time; only a factor that repeats several times far above 1
         still came out too few times (48077 twice of four).
         The vectors, at least 20 (beside the factors) where ccx's default of 4 per factor is less:
-        1 factor with 5 vectors took over 100 restarts, with 20 under 30.  And an iteration limit
-        of 100 restarts for ccx's 1000: a load that pulls on the model has few positive factors or
-        none, the next ones are negative and crowd at the far end, and ARPACK never gets there; ccx
-        then writes 0 for those (with the default accuracy wrong ones), with exit 0
-        (buckle_factor_warning).
+        1 factor with 5 vectors took over 100 iterations, with 20 under 10.  The limit, 60
+        iterations with 20 vectors down to 30 with 40 and more, for ccx's 1000: every model that its
+        load compresses needed 10 at most (26 models and a cylinder of 100,000 equations, 1 to
+        50 factors).  A load that pulls on the model has few positive factors or none; the next ones
+        are negative and crowd at the far end, and ARPACK never gets there: ccx then writes 0 for
+        those (with the default accuracy wrong numbers), with exit 0 (buckle_factor_warning), after all
+        the iterations.  Positive factors under such a load took up to 60.
         More vectors than equations make ccx write factors of 0 with exit 0 too (info=-3; probed):
         both are given only where the model is known to have the equations (_buckle_equations),
-        and a small model of solids gets what it has (exact: the whole space).  In a small model
-        of anything else Abaqus' own count, where below ccx's, stays (as the default may be too
-        many there).
+        and a small model of solids gets as many vectors as it has room for.  In a small model of
+        anything else Abaqus' own count, where below ccx's, stays (as the default may be too many
+        there).
 
         A positive minimum eigenvalue (Abaqus: the number asked for above it) is warned, reduced
         physics.  A count written as a real ('4.', which ccx stops on; probed) is written as an
@@ -45822,48 +45823,54 @@ class _Loads:
                 count = str(int(float(count)))
         except (ValueError, OverflowError):     # (not a number, or not finite)
             pass
-        if named:
-            top = "maximum eigenvalue of interest"
-            self.report.note(f"*BUCKLE, EIGENSOLVER={kind}: {', '.join(named)} dropped. After the "
-                             f"number of factors ccx reads an accuracy, a number of Lanczos vectors "
-                             f"and an iteration limit for its own eigensolver (ARPACK): other numbers "
-                             f"than Abaqus' (probed: read as those, they gave wrong factors or none)."
-                             + (" ccx has no maximum factor: it lists the number asked for, those above "
-                                "Abaqus' maximum too." if top in named else ""), once=True)
         try:
             low = pf(named.get("minimum eigenvalue of interest", "0"))
         except ValueError:
             low = 0.0
         if low > 0.0:
-            self.report.warn("*BUCKLE with a minimum eigenvalue of interest: Abaqus extracts the number "
-                             "of eigenvalues asked for above it, ccx the factors nearest 1, so fewer of "
-                             "them, or none, come out. Ask for more, or scale the step's load so that "
-                             "the factor sought lies just above 1.", once=True)
+            self.report.warn("*BUCKLE with a minimum eigenvalue of interest: ccx gives the factors nearest "
+                             "1 instead, so few of those above it come out, or none. Abaqus extracts "
+                             "the number of eigenvalues asked for above it. Ask for more, or scale the "
+                             "step's load so that the factor sought lies just above 1.", once=True)
             self._reduces("*BUCKLE minimum eigenvalue (ccx lists the factors nearest 1)")
-        if not _INT_TOKEN(count) or int(count) < 1:             # (_check_mode_count)
-            return [count] + data[1:] if count != data[0].strip() else data
-        n = int(count)
+        n = int(count) if _INT_TOKEN(count) else 0              # (0: _check_mode_count warned)
         room, exact = self._buckle_equations.get(self.emit.no, (0, False))
         want, vectors, limit = max(4 * n, 20), "", ""
-        if exact and n + want > room:
+        if n < 1:
+            pass
+        elif exact and n + want > room:
             if room > n:
                 vectors = str(room - n)
             else:
                 self.report.warn(f"*BUCKLE: {n} factors asked of a model with {room} equations: ccx "
-                                 f"writes factors of 0 there, without stopping (probed). Ask for fewer "
-                                 f"than {room}.", once=True)
+                                 f"gives factors of 0; ask for fewer than {room}. It does not stop "
+                                 f"there (probed).", once=True)
         elif room >= n + want:
-            vectors, limit = "20" if want > 4 * n else "", "100"
+            vectors, limit = "20" if want > 4 * n else "", str(max(30, 1200 // want))
         elif kind == "SUBSPACE":
             m = named.get("number of vectors", "")
             vectors = m if _INT_TOKEN(m) and n <= int(m) < 4 * n else ""
-        self.report.note("*BUCKLE: an accuracy of 1.E-10 written for ccx's eigensolver: its default of "
-                         "0.01 can give wrong factors and miss close ones where they lie far above 1 "
-                         "(probed: 75.2 for 73.6)"
-                         + (", with 20 Lanczos vectors" if vectors and limit else
-                            f", with {vectors} Lanczos vectors" if vectors else "")
-                         + (" and a limit of 100 iterations: a model the load pulls on has few positive "
-                            "factors or none, and the others come out as 0" if limit else "") + ".", once=True)
+        gone = [k for k in named if k != "number of vectors" or vectors != named[k]]
+        if gone:
+            self.report.note(f"*BUCKLE, EIGENSOLVER={kind}: {', '.join(gone)} dropped, as ccx reads other "
+                             f"numbers there. After the number of factors it reads an accuracy, a number "
+                             f"of Lanczos vectors and an iteration limit for its own eigensolver "
+                             f"(ARPACK); read as those, Abaqus' gave wrong factors or none (probed)."
+                             + (" ccx has no maximum factor: it lists the number asked for, those above "
+                                "Abaqus' maximum too." if "maximum eigenvalue of interest" in gone else ""),
+                             once=True)
+        if n < 1:
+            return [count] + data[1:] if count != data[0].strip() else data
+        self.report.note("*BUCKLE: an accuracy of 1.E-10 written, as ccx's default of 0.01 can give wrong "
+                         "factors. It can also miss close ones, where they lie far above 1 (probed: 75.2 "
+                         "for 73.6)."
+                         + (f" Lanczos vectors written: {vectors} "
+                            + ("(for speed)." if limit else "(all the model has equations for)." if exact
+                               else "(the deck's own number).") if vectors else "")
+                         + " Where the load does not buckle the model (one that pulls on it), ccx gives "
+                           "factors of 0 and the step takes several times as long"
+                         + (f", up to the limit of {limit} iterations" if limit else "")
+                         + ": reverse the load.", once=True)
         line = f"{n}, 1.E-10, {vectors}, {limit}".rstrip(", ")
         return [line] + data[1:] if line != data[0].strip() else data
 
@@ -57269,8 +57276,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 for _, desc in _load_entries(b, user_loads=True))
 
     def _plan_buckle_steps(self, blocks: List[Block]) -> None:
-        """Warn of the load stiffness ccx's *BUCKLE leaves out, and count the equations of a
-        solid model for its data line (_buckle_equations, handle_buckle).
+        """Warn of the load stiffness ccx's *BUCKLE leaves out, and count each *BUCKLE step's
+        equations for its data line (_buckle_equations: _count_equations, _buckle_line).
 
         Abaqus' *BUCKLE includes the load stiffness of follower loads (FOLLOWER_LOADS): the
         step's own scaled with the factor, the preload's in the base state, whatever its NLGEOM;
@@ -57324,16 +57331,16 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                         turns = bool(on - lines)
         if found:
             self.report.warn(f"*BUCKLE with follower loads ("
-                             f"{'; '.join(f'{k}: ' + ', '.join(v) for k, v in found.items())}): Abaqus "
-                             f"includes their load stiffness (the load turns with the surface as it "
-                             f"buckles), ccx's *BUCKLE only the stress stiffness, as if the loads "
-                             f"kept their direction, and no ccx form adds it. Its factors can be far "
-                             f"off."
+                             f"{'; '.join(f'{k}: ' + ', '.join(v) for k, v in found.items())}): ccx "
+                             f"leaves out their load stiffness, so its factors can be far off. Abaqus "
+                             f"includes it (the load turns with the surface as it buckles); ccx's "
+                             f"*BUCKLE has the stress stiffness only, as if the loads kept their "
+                             f"direction, and no ccx form adds it."
                              + (" A closed ring under external pressure buckles at 4 EI/R^3 in ccx for "
                                 "3 EI/R^3, a third too high and so unsafe (probed)."
                                 if "pressures" in found else "")
-                             + (" Under a centrifugal load they are too high: its load stiffness only "
-                                "softens." if "centrifugal loads" in found else "")
+                             + (" Under a centrifugal load the factors are too high: its load stiffness "
+                                "only softens." if "centrifugal loads" in found else "")
                              + (" To check a P pressure, load the model past the factor in an NLGEOM "
                                 "*STATIC step with a small imperfection, where ccx's pressure turns "
                                 "with the surface: the deflection grows fast near the buckling load "
@@ -57341,24 +57348,48 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                 "from the start has no such load." if turns else ""), once=True)
             self._reduces("load stiffness of follower loads left out of a *BUCKLE step (ccx has the "
                           "stress stiffness only)")
-        # the equations.  Exact in a model of solids without constraints between DOFs: three per
-        # node less those the BCs in force in the step hold (one in a *TRANSFORM's axes as well).
-        # Else a number the model has at least: one per node none of whose translations is held,
-        # a tenth of that where constraints make DOFs dependent (or elements are removed)
-        nodes = {n for _t, c in self.geom.elements.values() for n in c}
-        tied = any(b.keyword in self._DEPENDENT_CARDS or b.keyword == "CONTACT PAIR" and b.has("TIED")
-                   for b in blocks)
-        solid = not tied and all(ccx_type(t).startswith("C3D") for t in types)
+        for step, count in self._count_equations(blocks):
+            if step.proc == "BUCKLE":
+                self._buckle_equations[step.no] = count
+
+    def _count_equations(self, blocks: List[Block]) -> List[Tuple["Step", Tuple[int, bool]]]:
+        """Each step's (number of equations ccx solves, whether that is exact).
+
+        Exact in a model of solids without constraints between DOFs: three per node less those the
+        BCs in force in the step hold (one in a *TRANSFORM's axes as well); not with C3D8I, whose
+        incompatible modes ccx solves for too.  Else a number the model has at least: one per node
+        of a continuum, shell, membrane, beam or truss element of which no translation is held and
+        which no constraint reaches.  The nodes that one of _DEPENDENT_CARDS or a tied contact pair
+        names (by number, set or surface; both sides of a tie), those of any other element (rigid
+        elements, connectors, springs) and those the converter made are left out: ccx makes a rigid
+        body's or a coupling's nodes dependent (probed: a pillar of 18 equations under a rigid
+        plate of 256 nodes)."""
+        whole = ("C3D", "S3", "S4", "S6", "S8", "B", "T2D", "T3D", "M3D", "CPS", "CPE", "CAX")
+        kinds = {t: ccx_type(t) for t in {t for t, _c in self.geom.elements.values()}}
+        plain = {t for t, c in kinds.items() if t.upper() not in RIGID_ELEMENTS and c.startswith(whole)}
+        nodes: set = set()
+        reached: set = set()
+        for e, (typ, conn) in self.geom.elements.items():
+            (nodes if typ in plain and e in self._deck_ids[1] else reached).update(conn)
+        cards = [b for b in blocks if b.keyword in self._DEPENDENT_CARDS or
+                 b.keyword == "CONTACT PAIR" and b.has("TIED")]
+        solid = not cards and not reached and all(c.startswith("C3D") and c != "C3D8I" for c in kinds.values())
+        named = {v.strip().upper() for b in cards for k, v in b.params.items() if v and k != "HOST ELSET"}
+        named |= {v.strip().upper() for b in cards for ln in b.data for v in ln.split(",")}
+        for tok in named - {""}:
+            reached.update(self._resolve_nodes(tok))
+            reached.update(self._surface_member_nodes(tok))
+            for e in self._resolve_elements(tok):
+                reached.update(self.geom.elements[e][1] if e in self.geom.elements else ())
+        loose = (nodes & self._deck_ids[0]) - reached
 
         def held(b: Block) -> List[Tuple[object, object]]:
             return [((n, d), True) for ns, ds, _moves in self._boundary_records(b) for n in ns
                     if n in nodes for d in ds if d <= 3]
-        for step, state in zip(self.steps.steps, self.steps.states(
-                held, skip=self.steps.lc2, blocks=blocks)):
-            if step.proc == "BUCKLE" and nodes:
-                free = len(nodes) - len({n for n, _d in state})
-                self._buckle_equations[step.no] = (3 * len(nodes) - len(state), True) if solid else \
-                    (free // 10 if tied else free, False)
+        return [(step, (3 * len(nodes) - len(state), True) if solid else
+                 (len(loose - {n for n, _d in state}), False))
+                for step, state in zip(self.steps.steps, self.steps.states(
+                    held, skip=self.steps.lc2, blocks=blocks))]
 
     def _load_gone(self, b: Block, own: "Step", step: "Step") -> bool:
         """Whether load card ``b`` of step ``own`` loads nothing at the end of ``step``: its amplitude
@@ -60185,22 +60216,25 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
     factors of 0, which ccx writes for those ARPACK did not converge (_buckle_line)."""
     low = min((x for x in factors if x > 0), default=None)
     lost = sum(x == 0 for x in factors)
-    if lost:
-        return (f"{'every factor is' if lost == len(factors) else f'{lost} of {len(factors)} factors are'} "
-                f"0: ccx did not find {'any' if lost == len(factors) else 'those'} (ARPACK's info code is "
-                f"in its output) and does not stop. A load that pulls on the model has few positive "
-                f"factors or none: reverse it. Else ask for fewer factors (ccx's Lanczos vectors, 4 per factor "
-                f"beside the factors, must not outnumber the equations), or raise the iteration limit, "
-                f"the last number on the *BUCKLE data line.")
-    if len(factors) > 1 and all(abs(x - 1) <= 0.05 for x in factors):
-        why = "every factor lies within 5 % of 1"
+    found = [x for x in factors if x != 0]
+    why = ""
+    if len(found) > 1 and all(abs(x - 1) <= 0.05 for x in found):
+        why = f"every {'other ' if lost else ''}factor lies within 5 % of 1"
     elif low is not None and low < 1:
         why = f"a factor lies below 1 ({low:.4g})"
-    else:
-        return None
-    return (f"{why}: a load above a buckling load or a free rigid-body mode. ccx 2.23 returns "
-            f"the factors nearest 1, not the lowest, so lower ones can be missing: check that the "
-            f"BCs hold the model, and scale the step's load below the lowest buckling load.")
+    if why:
+        why += (": a load above a buckling load or a free rigid-body mode. ccx 2.23 returns "
+                "the factors nearest 1, not the lowest, so lower ones can be missing: check that the "
+                "BCs hold the model, and scale the step's load below the lowest buckling load.")
+    if not lost:
+        return why or None
+    none = lost == len(factors)
+    return (f"{'every factor is' if none else f'{lost} of {len(factors)} factors are'} "
+            f"0: ccx did not find {'any' if none else 'those'} (ARPACK's info code is "
+            f"in its output) and does not stop. A load that pulls on the model has few positive "
+            f"factors or none: reverse it. Else ask for fewer factors (ccx's Lanczos vectors, 4 per factor "
+            f"beside the factors, must not outnumber the equations), or raise the iteration limit, "
+            f"the last number on the *BUCKLE data line." + (f" And {why}" if why else ""))
 
 
 def ccx_results_digest(job: str, instances: Sequence[dict] = (),
