@@ -455,7 +455,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `buckle_plane_elements`: columns and tubes of the 2-D elements for which ccx's \*BUCKLE gives twice the factor (CPE4, CPS4, CAX4, CPE8R, CPS8R, CAX8R), also with a preload, written by --approximate, loaded through a connector, or beside removed or rigid elements, against the same bricks and the elements ccx has right (measures `plane_buckle`)
 - `buckle_heated_preload`: a \*BUCKLE step after a preload that also heats a column free to expand: ccx adds the thermal strain to the buckling load's stresses, so the converter warns, reduced physics; not where the expansion is 0 (measures `heated_buckle`)
 - `buckle_later_steps`: \*STATIC steps after a \*BUCKLE step whose load is doubled (CPE8R): its loads do not carry on, but an NLGEOM step starts from its displacements, so it stops where they are large and ramps a prescribed displacement and a new support from there: warned (measures `buckle_state`)
-- `lost_iterations`: \*STATIC steps without NLGEOM after a \*FREQUENCY or \*BUCKLE step: ccx solves them linearly, without looking for contact and with a foam's initial stiffness, up to a step under NLGEOM: warned (measures `lost_iterations`)
+- `lost_iterations`: \*STATIC steps without NLGEOM after a \*FREQUENCY or \*BUCKLE step: ccx solves them linearly, without looking for contact and with a foam's initial stiffness, or crashes with a deformation plasticity material (in \*BUCKLE too), up to a step under NLGEOM: warned (measures `lost_iterations`)
 - `other_decks`: other decks: confirm they are accepted and solve
 
 <!-- end of the generated checks -->

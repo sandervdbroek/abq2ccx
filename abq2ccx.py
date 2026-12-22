@@ -58351,9 +58351,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
           from a block moves 0.097 where they were apart, 0.00001 where they touched, for 0.050; a
           TIED pair is right;
         * *HYPERELASTIC and *HYPERFOAM keep their initial stiffness (pulled 0.0138 for 0.0044);
-        * with a *USER MATERIAL (CIARLET_EL, COMPRESSION_ONLY) or a *MOHR COULOMB ccx segfaults at
-          the start (as with *PLASTIC and *CREEP: _yield_segfaults); not if no element uses it;
-        * NLGEOM on the step gives what the deck gives without the *FREQUENCY or *BUCKLE step.
+        * with a *DEFORMATION PLASTICITY, *MOHR COULOMB or *USER MATERIAL (CIARLET_EL,
+          COMPRESSION_ONLY, the example behind --abaqus-umat) material ccx segfaults at the start
+          (as with *PLASTIC and *CREEP: _yield_segfaults), with any output; not if no element uses
+          it.  With the first two it segfaults in a *BUCKLE step already;
+        * NLGEOM on the step gives what the deck gives without the *FREQUENCY step; after a *BUCKLE
+          step it starts from that load's displacements (_warn_steps_after_buckle): right after a
+          small load, 'too many cutbacks' after a large one.
 
         In a perturbation step without a general one before it the first two are Abaqus' own."""
         used = {mat.upper() for c in deck.model if c.keyword.endswith("SECTION")
@@ -58363,18 +58367,18 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             lost["contact"] = ("does not look for the contact, which stays as it is at the step's start (probed, a tip "
                                "pushed against a block that stops it at 0.050: 0.097 where they were apart, 0.00001 "
                                "where they touched)", "without looking for contact")
-        name = ""
+        in_buckle = ("DEFORMATION PLASTICITY", "MOHR COULOMB")          # (ccx crashes in a *BUCKLE step too)
+        name = crash = ""                           # (crash: the card of a material ccx crashes with)
         for c in deck.model:
             if c.keyword == "MATERIAL":
                 name = c.uparam("NAME")
             elif name in used and c.keyword in ("HYPERELASTIC", "HYPERFOAM"):
                 lost[c.keyword] = (f"keeps the initial stiffness of the *{c.keyword} material (probed: a foam column "
                                    f"pulled 0.0138 long for 0.0044)", f"with the initial stiffness of a *{c.keyword} material")
-            elif name in used and (c.keyword == "MOHR COULOMB" or
+            elif name in used and (c.keyword in ("DEFORMATION PLASTICITY", "MOHR COULOMB") or
                                    c.keyword == "USER MATERIAL" and c.uparam("TYPE") != "THERMAL"):
-                lost[c.keyword] = (f"crashes at the step's start with the *{c.keyword} material (probed)",
-                                   f"and crashes with a *{c.keyword} material")
-        if not lost:
+                crash = crash if crash in in_buckle else c.keyword
+        if not (lost or crash):
             return
         given = self.steps.steps if len(self.steps.steps) == len(deck.steps) else None
         eigen: List[Tuple[str, int]] = []           # the *FREQUENCY and *BUCKLE steps since ccx last iterated
@@ -58386,33 +58390,52 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             nl = st.head.has("NLGEOM") and st.head.uparam("NLGEOM") != "NO"
             if st.number in self.emit.yield_segv:
                 break                               # (ccx crashes here: warned)
+            if proc == "BUCKLE" and crash in in_buckle:
+                self.report.warn(f"*BUCKLE (step {st.number}) in a model with a *{crash} material: ccx crashes in this "
+                                 f"step, with any output, and runs no later one (probed on 2.23 and 2.24). With an "
+                                 f"elastic material it runs: *ELASTIC "
+                                 f"{'without the *MOHR COULOMB cards' if crash == 'MOHR COULOMB' else 'in its place'}.", once=True)
+                self._reduces(f"*BUCKLE step with a *{crash} material (ccx crashes in it)")
+                break
             if proc in ("FREQUENCY", "BUCKLE"):
                 eigen.append((proc, st.number))
             elif nl or proc in CCX_NONLINEAR_AFTER_PROCS:
                 eigen = []
             elif eigen and proc in ("STATIC", "VISCO"):
-                what = tuple(x for x in lost if not pert or general or x in ("USER MATERIAL", "MOHR COULOMB"))
-                if what:
-                    found.setdefault((proc, tuple(eigen), what, pert), []).append(st.number)
+                if crash:
+                    found[proc, tuple(eigen), (), pert] = [st.number]
+                    break                           # (no later step runs)
+                if not pert or general:
+                    found.setdefault((proc, tuple(eigen), tuple(lost), pert), []).append(st.number)
             general = general or not pert and (proc in ("STATIC", "VISCO") or proc in CCX_NONLINEAR_AFTER_PROCS)
         for (proc, before, what, pert), numbers in found.items():
             many, more = len(numbers) > 1, len(before) > 1
             both = " and *".join(sorted({p for p, _ in before}, reverse=True))
             eig = f"*{both} step{'s' * more}"
+            buckle = any(p == "BUCKLE" for p, _ in before)
+            if what:
+                text = (f"ccx stops iterating at such a step and solves {'these steps' if many else 'this one'} "
+                        f"linearly, in one go. So it {'; it '.join(lost[x][0] for x in what)}. ")
+            else:
+                text = (f"ccx crashes at the start of this step with the *{crash} material"
+                        f"{', in a build that has the subroutine' * (crash == 'USER MATERIAL')} (probed): it stopped "
+                        f"iterating at the {eig}, and this material needs iterations. ")
+            own = (f"un the {eig}{' (and the steps that use the modes)' * ('FREQUENCY' in both)} in a deck of "
+                   f"{'their' if more else 'its'} own, after the same steps as here, and leave "
+                   f"{'them' if more or 'FREQUENCY' in both else 'it'} out of this one.")
+            nl_on = (f"NLGEOM on the {'first of these steps' if many else 'step'} brings the iterations back"
+                     f"{', for the later ones too' * many}")
             self.report.warn(
                 f"*{proc} (step{'s' * many} {_listed([str(n) for n in numbers], 6)}, no NLGEOM) after the {eig} "
-                f"{_listed([str(n) for _, n in before], 6)}: ccx stops iterating at such a step and solves "
-                f"{'these steps' if many else 'this one'} linearly, in one go. So it "
-                f"{'; it '.join(lost[x][0] for x in what)}. " +
-                ("" if pert else f"NLGEOM on the {'first of these steps' if many else 'step'} brings the iterations back"
-                                 f"{', for the later ones too' * many} (probed: right again; geometrically nonlinear "
-                                 f"then). Or: ") +
-                f"{'Run' if pert else 'run'} the {eig}{' (and the steps that use the modes)' * ('FREQUENCY' in both)} in "
-                f"a deck of {'their' if more else 'its'} own, after the same steps as here, and leave "
-                f"{'them' if more or 'FREQUENCY' in both else 'it'} out of this one.", once=True)
-            for x in what:
-                self._reduces(f"*{proc} step without NLGEOM after a *{before[-1][0]} step (ccx solves it linearly, "
-                              f"{lost[x][1]})")
+                f"{_listed([str(n) for _, n in before], 6)}: {text}" +
+                (f"R{own}" if pert else
+                 f"R{own} {nl_on}{' too' * (not many)}. It is geometrically nonlinear then, and ccx starts it from "
+                 f"the displacements of the buckling load: it ends right after a small load, and can stop after a large one (probed)."
+                 if buckle else
+                 f"{nl_on} (probed: right again; geometrically nonlinear then). Or: r{own}"), once=True)
+            for x in what or (crash,):
+                self._reduces(f"*{proc} step without NLGEOM after a *{before[-1][0]} step (ccx " +
+                              (f"solves it linearly, {lost[x][1]})" if what else f"crashes in it with a *{x} material)"))
 
     def _warn_buckle_heated_base(self, deck: EmittedDeck) -> None:
         """Warn of a *BUCKLE step whose base state is heated: ccx (2.23 and 2.24, every element

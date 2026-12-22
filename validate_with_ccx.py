@@ -25087,12 +25087,13 @@ def check_buckle_later_steps(ccx, env, tmp, shared):
 
 
 @check("lost_iterations", "*STATIC steps without NLGEOM after a *FREQUENCY or *BUCKLE step: ccx solves them linearly, "
-       "without looking for contact and with a foam's initial stiffness, up to a step under NLGEOM: warned",
+       "without looking for contact and with a foam's initial stiffness, or crashes with a deformation "
+       "plasticity material (in *BUCKLE too), up to a step under NLGEOM: warned",
        bug="lost_iterations")
 def check_lost_iterations(ccx, env, tmp, shared):
     # frequencys.f and buckles.f set iperturb(1) = 0; the reference is the deck without that step.  The tip of a
     # column 10 long is pushed towards a block 0.05 away, or the column is pulled
-    flag = "*STATIC step without NLGEOM after a *{} step (ccx solves it linearly, {})"
+    flag = "*STATIC step without NLGEOM after a *{} step (ccx {})"
     def model(typ, mat="*ELASTIC\n1.e6, 0.3\n"):
         text = buckle_plane_deck(typ).split("*STEP\n")[0].replace("*ELASTIC\n1.e6, 0.\n", mat + "*DENSITY\n1.e-3\n")
         return text + "*NSET, NSET=TIP\n403\n"
@@ -25102,12 +25103,13 @@ def check_lost_iterations(ccx, env, tmp, shared):
              "*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.e7\n"
              "*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE\nSS, MM\n")
     push, pull = "*CLOAD\nTIP, 1, {}\n", "*DLOAD\n39, P3, -500.\n40, P3, -500.\n"
-    contact, foam = "without looking for contact", "with the initial stiffness of a *HYPERFOAM material"
+    contact, foam = ("solves it linearly, " + x for x in ("without looking for contact", "with the initial stiffness of a *HYPERFOAM material"))
+    law, crash = "*DEFORMATION PLASTICITY\n1.e6, 0.3, 2000., 5., 0.5\n", "crashes in it with a *DEFORMATION PLASTICITY material"
     def step(proc, cards, par=""):
         return f"*STEP{par}\n*{proc}\n{cards}*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
     static, freq, buckle = "STATIC\n0.25, 1.", step("FREQUENCY\n1", ""), step("BUCKLE\n1", push.format(0.2))
     seen, failures = None, 0
-    # deck, step(s) before, the step, its flag, off by more than (None: right)
+    # deck, step(s) before, the step, its flag, off by more than (None: right; "crash")
     for what, text, before, par, cards, why, far in (
             ("contact_after_buckle", model("CPE8R") + block, buckle, "", push.format(1.), ("BUCKLE", contact), 0.5),
             ("contact_after_frequency", model("CPE8") + block, freq, "", push.format(1.), ("FREQUENCY", contact), 0.5),
@@ -25116,6 +25118,9 @@ def check_lost_iterations(ccx, env, tmp, shared):
              push.format(1.), None, None),
             ("foam_after_frequency", model("CPE8", "*HYPERFOAM, N=1\n4.e5, 8., 0.3\n"), freq, "", pull,
              ("FREQUENCY", foam), 0.5),
+            ("deformation_plasticity_after_frequency", model("CPE8", law), freq, "", pull, ("FREQUENCY", crash), "crash"),
+            ("the_same_law_under_nlgeom", model("CPE8", law), freq, ", NLGEOM", pull, None, None),
+            ("deformation_plasticity_in_buckle", model("CPE8", law), buckle, "", pull, (), "crash"),
             ("elastic_after_frequency", model("CPE8"), freq, "", push.format(1.), None, None)):
         got = {}
         for name, first in (("alone", ""), ("after", before)):
@@ -25129,10 +25134,13 @@ def check_lost_iterations(ccx, env, tmp, shared):
             shutil.rmtree(d, ignore_errors=True)
         a, b = got["alone"][1], got["after"][1]
         off = max(abs(x - y) for x, y in zip(a, b)) / max(map(abs, a)) if a and b else None
-        flags = [r for r in conv.reduced_physics if "without NLGEOM after a *" in r]
-        ok = off is not None and flags == ([flag.format(*why)] if why else []) and \
-            ("ccx stops iterating at such a step" in rep.text()) == bool(why) and (off > far if far else off < 5e-3)
-        if far and off is not None:
+        flags = [r for r in conv.reduced_physics if "without NLGEOM after a *" in r or r.startswith("*BUCKLE step with")]
+        ok = flags == ([flag.format(*why)] if why else [] if why is None else
+                       ["*BUCKLE step with a *DEFORMATION PLASTICITY material (ccx crashes in it)"]) and \
+            ("ccx stops iterating at such a step" in rep.text()) == (bool(why) and far != "crash") and (
+                got["alone"][0] == "solved" and got["after"][0] == "failed" if far == "crash" else
+                off is not None and (off > far if far else off < 5e-3))
+        if far and far != "crash" and off is not None:
             seen = True if off > far else False if off < 1e-2 and seen is None else seen
         print(f"{'PASS' if ok else 'FAIL'}  lost_iterations: {what}, {got['after'][0]}, off by "
               f"{'-' if off is None else format(off, '.2g')}, {'warned, reduced physics' if flags else 'not warned'}")

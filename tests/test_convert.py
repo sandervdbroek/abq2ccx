@@ -37631,24 +37631,39 @@ def test_static_steps_without_iterations_after_an_eigenvalue_step_warned():
     freq, buckle, pert = _deck_step("Frequency\n1"), _deck_step("Buckle\n1", push), _deck_step("Static", push, ", perturbation")
     dyn, heat = _deck_step("Dynamic\n0.1, 1.", push), _deck_step("Heat Transfer, steady state", "*Boundary\n1, 11, 11, 0.\n")
     law = {"contact": "without looking for contact", "foam": "with the initial stiffness of a *HYPERFOAM material",
-           "rubber": "with the initial stiffness of a *HYPERELASTIC material", "user": "and crashes with a *USER MATERIAL material",
-           "soil": "and crashes with a *MOHR COULOMB material"}
+           "rubber": "with the initial stiffness of a *HYPERELASTIC material"}
+    crash = {"user": "USER MATERIAL", "soil": "MOHR COULOMB", "total": "DEFORMATION PLASTICITY"}
     decks = {"contact": text + _FACING, "foam": text.replace(elastic, "*Hyperfoam, n=1\n4.e5, 8., 0.3\n"),
              "rubber": text.replace(elastic, "*Hyperelastic, neo hooke\n1.6e5, 1.e-6\n"),
              "user": text.replace(elastic, "*User Material, constants=2\n1.e6, 0.3\n"),
+             "total": text.replace(elastic, "*Deformation Plasticity\n1.e6, 0.3, 2000., 5., 0.5\n"),
              "soil": text.replace(elastic, elastic + "*Mohr Coulomb\n30., 30.\n*Mohr Coulomb Hardening\n500., 0.\n")}
 
     def run(deck, steps):
         _, conv, rep = convert_str(deck + "".join(steps))
-        return ([m for _, m in rep.entries if "ccx stops iterating at such a step" in m],
+        return ([m for _, m in rep.entries if "ccx stops iterating at such a step" in m or "it stopped iterating at the " in m],
                 [r for r in conv.reduced_physics if "without NLGEOM after a *" in r])
     for name, deck in decks.items():
         warned, flags = run(deck, [static, freq, static])
         assert len(warned) == 1 and warned[0].startswith("*STATIC (step 3, no NLGEOM) after the *FREQUENCY step 2: "), (name, warned)
         assert "NLGEOM on the step brings the iterations back" in warned[0] and \
             "run the *FREQUENCY step (and the steps that use the modes) in a deck of its own, after the same steps as here" in warned[0]
-        assert flags == [f"*STATIC step without NLGEOM after a *FREQUENCY step (ccx solves it linearly, {law[name]})"], (name, flags)
+        does = f"solves it linearly, {law[name]}" if name in law else f"crashes in it with a *{crash[name]} material"
+        assert flags == [f"*STATIC step without NLGEOM after a *FREQUENCY step (ccx {does})"], (name, flags)
+        assert ("ccx crashes at the start of this step" in warned[0]) == (name in crash) and \
+            ("in a build that has the subroutine" in warned[0]) == (name == "user") and ("in one go. So it" in warned[0]) == (name in law)
         assert run(deck, [freq, nl]) == ([], []), name
+        # after a *BUCKLE step the separate deck comes first: NLGEOM starts from the load's displacements
+        warned, flags = run(deck, [static, buckle, static, static])
+        if name in ("soil", "total"):           # (ccx crashes in the *BUCKLE step already)
+            _, conv, rep = convert_str(deck + static + buckle)
+            assert f"*BUCKLE (step 2) in a model with a *{crash[name]} material: ccx crashes in this step" in rep.text()
+            assert (warned, flags) == ([], []) and f"*BUCKLE step with a *{crash[name]} material (ccx crashes in it)" in conv.reduced_physics
+            continue
+        steps = "steps 3 and 4" if name in law else "step 3"        # (nothing runs after a crash)
+        assert len(warned) == len(flags) == 1 and warned[0].startswith(f"*STATIC ({steps}, no NLGEOM) after the *BUCKLE step 2: "), (name, warned)
+        assert warned[0].index("Run the *BUCKLE step in a deck of its own") < warned[0].index("NLGEOM on the ") and \
+            "it ends right after a small load, and can stop after a large one" in warned[0] and "right again" not in warned[0]
     deck = decks["contact"]
     warned, flags = run(deck, [buckle, _deck_step("Visco, cetol=1.E-3", push)])
     assert warned[0].startswith("*VISCO (step 2, no NLGEOM) after the *BUCKLE step 1: ") and flags == [

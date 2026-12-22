@@ -43,11 +43,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   low there after heating and too high after cooling.
 * **Steps after a buckling or frequency step are now warned of where CalculiX gets them wrong.**
   After such a step CalculiX stops iterating: a static step without `NLGEOM` runs straight through
-  a contact, or with the initial stiffness of a rubber or foam. A step with `NLGEOM` after a
-  buckling step does iterate, but starts from the displacements the buckling load caused, which
-  can make it stop or end off where they are large, sooner in the 2-D models whose buckling load
-  is now written twice as large. The warnings name the steps and say what helps: `NLGEOM` on the
-  step in the first case, and in both a deck of its own for the buckling or frequency step.
+  a contact, or with the initial stiffness of a rubber or foam, or crashes with some materials. A
+  step with `NLGEOM` after a buckling step does iterate, but starts from the displacements the
+  buckling load caused, which can make it stop or end off where they are large, sooner in the 2-D
+  models whose buckling load is now written twice as large. The warnings name the steps and say
+  what helps: a deck of its own for the buckling or frequency step, or, after a frequency step,
+  `NLGEOM` on the static step.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -177,10 +178,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   (`frequencys.f`, `buckles.f`), then solves it linearly. It is right to the last digit with
   elastic materials and no contact. A tip pushed against a block that stops it at 0.050 ends at
   0.097; a `*HYPERELASTIC` or `*HYPERFOAM` material keeps its initial stiffness (0.0138 for
-  0.0044); with a `*USER MATERIAL` or `*MOHR COULOMB` ccx crashes. Now warned, reduced physics, up
-  to the next step that brings the iterations back (`NLGEOM`, `*DYNAMIC`, heat transfer or
-  (un)coupled); with `NLGEOM` on the step the results are right again. No converted card changes.
-  New checks `buckle_later_steps` and `lost_iterations`.
+  0.0044); with a `*DEFORMATION PLASTICITY`, `*MOHR COULOMB` or `*USER MATERIAL` ccx crashes, with
+  the first two in a `*BUCKLE` step already. Now warned, reduced physics, up to the next step that
+  brings the iterations back (`NLGEOM`, `*DYNAMIC`, heat transfer or (un)coupled); with `NLGEOM`
+  on the step the results are right again after a `*FREQUENCY` step, but after a `*BUCKLE` step
+  only where its load is small, as above. No converted card changes. New checks
+  `buckle_later_steps` and `lost_iterations`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
