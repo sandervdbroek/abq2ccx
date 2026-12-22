@@ -25069,10 +25069,19 @@ def check_plane_spring_nodes(ccx, env, tmp, shared):
             "*CONNECTOR ELASTICITY, COMPONENT=1", "100."], ground, "CPS4"),
         ("point mass", springa + mass, ground, "CPS4"),
         ("DASHPOTA", two("DASHPOTA", "DASHPOT", "", "1."), [], "CPS4"),
-        ("GAPUNI", two("GAPUNI", "GAP", "0.1, 0., 1., 0."), [], "CPS4")]
+        ("GAPUNI", two("GAPUNI", "GAP", "0.1, 0., 1., 0."), [], "CPS4"),
+        # with a helper node of the converter's that follows the element's first node out of the plane
+        ("SPRINGA and DASHPOT1", springa + ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "51, 90", "*DASHPOT, ELSET=D", "2",
+                                            "5."], ground, "CPS4"),
+        ("SPRING2 and DASHPOT2, loose end first", [
+            x.replace("50, 3, 90", "50, 90, 3") for x in two("SPRING2", "SPRING", "2, 2", "100.") + [
+                "*ELEMENT, TYPE=DASHPOT2, ELSET=D", "51, 90, 3", "*DASHPOT, ELSET=D", "2, 2", "5."]], ground, "CPS4"),
+        ("SPRING2 on a TRANSFORM, loose end first", [
+            "*NSET, NSET=T90", "90", "*TRANSFORM, NSET=T90", "1., 1., 0., -1., 1., 0.",
+            "*ELEMENT, TYPE=SPRING2, ELSET=S", "50, 90, 3", "*SPRING, ELSET=S", "1, 2", "100."], ground, "CAX4")]
     worst, failed = ("", 0.0), 0
     for name, line, ref, kind in cases:
-        tag = "plane_springs_" + name.replace(" ", "_")
+        tag = "plane_springs_" + name.replace(" ", "_").replace(",", "")
         pull = "3, 1, 1.\n3, 2, 1.E-3\n" if name == "GAPUNI" else "3, 1, 1.\n"
         got = [shared["review_run"](plane_springs_deck(x, kind, far=far).replace("3, 1, 1.\n", force), tag + end,
                                     dat_displacements)
@@ -25143,7 +25152,8 @@ def buckle_spring_deck(kind, k, strut=False):
 
 
 @check("buckle_springs", "a clamped column braced at its top by a spring: ccx's *BUCKLE counts the spring twice "
-       "(flagged), half the stiffness gives the closed form, also on CPE8R with its loads doubled; "
+       "(flagged), half the stiffness gives the closed form, also on CPE8R with its loads doubled; a "
+       "NONLINEAR one counts with its slope at zero after a preload, half the slope there is right; "
        "beside a pin-ended SPRINGA strut the factor is far too high (flagged)", bug="spring_buckle")
 def check_buckle_springs(ccx, env, tmp, shared):
     ei, length = 1.0e6 * 0.5 ** 4 / 12, 10.0
@@ -25164,31 +25174,42 @@ def check_buckle_springs(ccx, env, tmp, shared):
             "*MATERIAL", "*NODE\n9001, 1.25, 10.\n*ELEMENT, TYPE=SPRINGA, ELSET=SP\n901, 403, 9001\n"
             f"*SPRING, ELSET=SP\n\n{k}\n*BOUNDARY\n9001, 1, 2\n*MATERIAL")
 
-    def factor(tag, *deck):
-        text = buckle_spring_deck(*deck) if len(deck) > 1 else plane(*deck)
+    def preloaded(k, table=False):          # (the top pushed sideways in a step before)
+        text = buckle_spring_deck("SPRING1", k)
+        top = re.search(r"^901, (\d+)", text, re.M).group(1)
+        push = f"*STEP, NLGEOM\n*STATIC\n*CLOAD\n{top}, 1, 1.5\n*END STEP\n"
+        return text.replace("*SPRING, ELSET=SP", "*SPRING, ELSET=SP" + ", NONLINEAR" * table).replace(
+            "*STEP\n", push + "*STEP\n")
+
+    def factor(tag, text):
         got = shared["review_run"](text, "buckle_springs_" + tag, lambda dat: dat_eigen_table(
             dat, "B U C K L I N G   F A C T O R   O U T P U T"))
         _, conv = convert(os.path.join(tmp, f"buckle_springs_{tag}_src.inp"),
                           os.path.join(tmp, "buckle_springs_again.inp"))
         flagged = [r for r in conv.reduced_physics if r.startswith("springs counted twice in a *BUCKLE step")]
         return got[0] if got and len(flagged) == 1 else math.nan
-    full = {kind: factor(kind, kind, 20.0) for kind in ("SPRING1", "SPRING2", "SPRINGA")}
-    half = {kind: factor(kind + "_half", kind, 10.0) for kind in full}
+    full = {kind: factor(kind, buckle_spring_deck(kind, 20.0)) for kind in ("SPRING1", "SPRING2", "SPRINGA")}
+    half = {kind: factor(kind + "_half", buckle_spring_deck(kind, 10.0)) for kind in full}
     twice = max(abs(x / closed(40.0) - 1) for x in full.values())
     right = max(abs(x / closed(20.0) - 1) for x in half.values())
     # (the strut under P is a spring of -P / L at the column's top: tan z = 2 z, z = 1.165561)
-    prop, truth = factor("strut", "SPRINGA", 1.0e4, True), ei * 1.165561 ** 2 / length ** 2
+    prop, truth = factor("strut", buckle_spring_deck("SPRINGA", 1.0e4, True)), ei * 1.165561 ** 2 / length ** 2
+    # a table of slope 20 up to 0.02 and 5.5 beyond, at 0.057 after the preload
+    soft = factor("table", preloaded("-16.79, -3.\n-0.4, -0.02\n0., 0.\n0.4, 0.02\n16.79, 3.", True))
+    soft_half = factor("table_half", preloaded(2.75))
+    soft_err = max(abs(soft / closed(40.0) - 1), abs(soft_half / closed(5.5) - 1))
     # the plane column: EI 3125, a load of 0.3
-    flat, flat_half = factor("plane", 20.0) * 0.3, factor("plane_half", 10.0) * 0.3
+    flat, flat_half = factor("plane", plane(20.0)) * 0.3, factor("plane_half", plane(10.0)) * 0.3
     flat_err = max(abs(flat / closed(40.0, 3125.0) - 1), abs(flat_half / closed(20.0, 3125.0) - 1))
-    ok = twice < 5e-3 and right < 5e-3 and 1.75 < prop / truth < 1.85 and flat_err < 5e-3
+    ok = twice < 5e-3 and right < 5e-3 and 1.75 < prop / truth < 1.85 and flat_err < 5e-3 and soft_err < 5e-3
     bug_seen("spring_buckle", True if twice < 5e-3 else
              False if max(abs(x / closed(20.0) - 1) for x in full.values()) < 5e-3 else None)
     print(f"{'PASS' if ok else 'FAIL'}  buckle_springs (a column braced by a spring of 20, flagged): ccx "
           f"{full['SPRING1']:.5g}, {full['SPRING2']:.5g}, {full['SPRINGA']:.5g}, the closed form of a spring of 40 "
           f"({closed(40.0):.5g}), not of 20 ({closed(20.0):.5g}); with 10 written {half['SPRING1']:.5g}, within "
           f"{right:.1e} of that; a CPE8R column with its loads doubled {flat:.5g} and {flat_half:.5g} for "
-          f"{closed(20.0, 3125.0):.5g}; propping a pin-ended SPRINGA strut under the same load {prop:.5g} "
+          f"{closed(20.0, 3125.0):.5g}; a table softened to 5.5 by a preload {soft:.5g}, a linear spring of 2.75 "
+          f"{soft_half:.5g} for {closed(5.5):.5g}; propping a pin-ended SPRINGA strut under the same load {prop:.5g} "
           f"for {truth:.4g} (tan z = 2 z)")
     return 0 if ok else 1
 
