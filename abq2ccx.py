@@ -472,6 +472,20 @@ def ccx_type(typ: str) -> str:
     return ccx_element_type(typ, Report())
 
 
+@functools.lru_cache(maxsize=None)
+def ccx_face_rule(nodes: int, points: int) -> Tuple[Tuple[float, List[Tuple[float, float]]], ...]:
+    """ccx's ``points`` integration points on an element face of ``nodes`` nodes (gauss2d1 to
+    gauss2d5): (weight, the shape functions' d/dxi, d/deta there)."""
+    a, b = 3.0 ** -0.5, 0.6 ** 0.5
+    if nodes in (3, 6):
+        at = {1: [(1 / 3, 1 / 3, 0.5)], 3: [(x, y, 1 / 6) for x, y in ((1 / 6, 1 / 6), (2 / 3, 1 / 6), (1 / 6, 2 / 3))]}
+    else:
+        nine = ((-b, 5 / 9), (0.0, 8 / 9), (b, 5 / 9))
+        at = {1: [(0.0, 0.0, 4.0)], 4: [(x, y, 1.0) for y in (-a, a) for x in (-a, a)],
+              9: [(x, y, v * w) for y, v in nine for x, w in nine]}
+    return tuple((w, Converter._shell_shape_derivs(nodes, x, y)) for x, y, w in at[points])
+
+
 SHELL_TYPES = {t for t in ELEMENT_NNODES if (t[0] == "S" and not t.startswith("SPRING")) or t.startswith("DS")}
 BEAM_TYPES = {t for t in ELEMENT_NNODES if t[0] == "B" or t.startswith(("T2D", "T3D", "PIPE"))}
 # beams in space, whose element line may end with one more node, the n1 direction from their
@@ -8494,6 +8508,10 @@ class EmitState:
         self.dl_fresh: set = set()                  # (card, key) given in the current step
         self.dl_wiped = False                       # a ccx *DLOAD, OP=NEW in the current step
         self.dl_taken: Dict[tuple, tuple] = {}      # face -> the amplitude of the step's lines on it
+        # what the *DLOAD lines load that ccx still has an entry for (it keeps ended ones, with 0, and
+        # drops all at a *BUCKLE or steady-state dynamics step), and the dl_state such a dynamics step ended with
+        self.dl_lines: set = set()
+        self.ssd_loads: Dict[str, "OrderedDict[tuple, List[Tuple[str, tuple, tuple, Optional[tuple]]]]"] = {}
         # the deck's *CLOAD lines as emitted, per source (node or node set as written, DOF,
         # load case) -> [(line, card parameters, the (node, DOF, load case) it loads, the line
         # in a later step: _load_later)], so a later step's line on the same node DOFs does not
@@ -8624,6 +8642,10 @@ class EmitState:
         ``sp_adds``: the step's (the field)."""
         step = self.step
         self.sp_adds, self.period = sp_adds, step.period
+        if self.prev is not None and self.prev.proc == "STEADY STATE DYNAMICS":
+            self.ssd_loads = self.dl_state
+        if step.proc in ("BUCKLE", "STEADY STATE DYNAMICS"):
+            self.dl_lines = set()
         self.nodal_fresh, self.nodal_reset, self.cload_new = set(), set(), False
         self.dl_fresh, self.dl_wiped, self.dl_taken = set(), False, {}
         self.cl_fresh, self.cl_taken = set(), {}
@@ -41497,6 +41519,9 @@ class _Loads:
                 ["** " + x for x in rest] if rest else []) + ["*END STEP"]
         self.emit.begin_step(self.emit.no in self._restore_from, self.emit.no in self._modal_held,
                              self.emit.no in self._sp_add)
+        if proc == "FREQUENCY" and "PERTURBATION" in params:
+            self._warn_pressure_stiffness("MATRIX GENERATE" if id(cur.procedure) in self._matrix_steps
+                                          else "FREQUENCY", bool(cur.nlgeom))
         for b in inner:
             if b.keyword == "END STEP" or b.keyword in GEOM_KW:
                 continue
@@ -43860,6 +43885,7 @@ class _Loads:
                     cards += [f"*SURFACE, NAME={surf}, TYPE=ELEMENT", f"{target}, S2"]
                     self._sheet_surfaces.add(surf)
                 plan.append((target, surf, 0.5 - o, 0.5 + o))
+                self._sheet_groups[target.upper()], self._sheet_groups[surf.upper()] = (eids, "1"), (eids, "2")
             self._sheet_split[key] = plan
         if cards:
             self._sheet_cards = ["** abq2ccx: top faces (S2) of shells / membranes that carry a pressure: "
@@ -45861,6 +45887,7 @@ class _Loads:
             except ValueError:
                 zero = False
             faces = self._dl_faces(what)
+            self.emit.dl_lines.add(what)
             if any(self.emit.dl_taken.get(x, amp) != amp for x in faces):
                 if not body:
                     out.append(None)
@@ -45977,6 +46004,430 @@ class _Loads:
             got = frozenset((e, label, case) for e in eids) if eids else frozenset({(name, label, case)})
         self.emit.dl_memo[what] = got
         return got
+
+    def _is_sheet(self, e: int) -> bool:
+        """Whether ccx expands element ``e`` from its mid-surface: a shell or a membrane."""
+        typ = ccx_type(self.geom.elements[e][0])
+        return e not in self._qmem and (typ in SHEET_SHELLS or typ.startswith("M3D"))
+
+    def _plan_sheet_facts(self, blocks: List[Block]) -> None:
+        """Keep the cards that _sheet_facts reads (it is needed late, and seldom)."""
+        kws = ("SHELL SECTION", "SHELL GENERAL SECTION", "MEMBRANE SECTION", "NODAL THICKNESS", "NORMAL")
+        self._sheet_blocks = [b for b in blocks if b.keyword in kws]
+        self._sheet_known: Optional[tuple] = None
+        self._sheet_dirs: Dict[int, Dict[int, Tuple[Vec, float]]] = {}
+        self._stiff_points: Dict[Tuple[int, str], Optional[Tuple[float, bool, bool]]] = {}
+        self._stiff_sums: Dict[tuple, Tuple[Dict[tuple, Optional[float]], bool, bool]] = {}
+        self._zero_faces: Dict[tuple, set] = {}
+
+    def _sheet_facts(self) -> tuple:
+        """(node -> its shells and membranes, ascending; element -> its thickness at each node, a
+        node's None where unknown, and its OFFSET as a fraction; (element, node) -> the normal the
+        deck gives), as ccx gets them."""
+        if self._sheet_known is None:
+            at: Dict[int, List[int]] = {}
+            for e in sorted(self.geom.elements):
+                if self._is_sheet(e):
+                    for n in self.geom.elements[e][1]:
+                        at.setdefault(n, []).append(e)
+            shells = self._shell_thicknesses(self._sheet_blocks)
+            nodal: Dict[int, float] = {}
+            for b in self._sheet_blocks:
+                if b.keyword == "NODAL THICKNESS":
+                    between = [ln.split(",") for ln in self._midside_records(b, "field", note=False)]
+                    for r in merged_data_records(b) + between:
+                        try:
+                            nodal.update((n, pf(r[1])) for n in self._resolve_nodes(r[0].strip()))
+                        except (ValueError, IndexError):
+                            pass
+            size: Dict[int, Tuple[List[Optional[float]], float]] = {
+                e: ([t] * len(self.geom.elements[e][1]), off) for e, (t, off) in shells.items()}
+            for b in self._sheet_blocks:
+                if b.has("NODAL THICKNESS") and b.keyword != "MEMBRANE SECTION":
+                    for e in self.geom.elset((b.param("ELSET") or "").strip()):
+                        if e in self.geom.elements and self._is_sheet(e):
+                            size[e] = ([nodal.get(n) for n in self.geom.elements[e][1]],
+                                       offset_fraction(b.param("OFFSET")) or 0.0)
+            mem = {e for es in at.values() for e in es if ccx_type(self.geom.elements[e][0]).startswith("M3D")}
+            if mem:
+                size.update((e, (ts, 0.0)) for e, ts in self._membrane_thicknesses(self._sheet_blocks, mem)[0].items())
+            given: Dict[Tuple[int, int], Vec] = {}
+            for b in self._sheet_blocks:
+                if b.keyword == "NORMAL" and not b.has("TYPE"):
+                    for e, n, comp in self._normal_lines(b):
+                        try:
+                            given[e, n] = vunit(tuple(pf(x) if x.strip() else 0.0 for x in (comp + ["", "", ""])[:3]))
+                        except (ValueError, ZeroDivisionError):
+                            pass
+            self._sheet_known = at, size, given
+        return self._sheet_known
+
+    def _ccx_directors(self, n: int) -> Dict[int, Tuple[Vec, float]]:
+        """Shell or membrane at node ``n`` -> (the unit normal ccx 2.23 / 2.24 expands it along
+        there, its thickness there); one without either is left out.  gen3dnor: the mean of the
+        normals of the shells that go with the lowest-numbered one (within 20 degrees, 0.5 of a
+        given normal; the same thickness and OFFSET), then of the next ones; a membrane has its
+        own, and so has an element with a given normal (*NORMAL, *NODE fields 5-7).  The numbers
+        compared with are ccx's own, whatever the model's length unit."""
+        got = self._sheet_dirs.get(n)
+        if got is not None:
+            return got
+        at, size, given = self._sheet_facts()
+        own: Dict[int, Tuple[Vec, float, float, bool]] = {}     # element -> normal, thickness, offset, membrane
+        for e in at.get(n, ()):
+            conn = self.geom.elements[e][1]
+            i = conn.index(n)
+            if e not in size or size[e][0][i] is None:
+                continue
+            v = given.get((e, n))
+            if v is None:
+                nc = len(conn)
+                p, q, r = (self.geom.nodes[conn[k % nc]] for k in (i, i + 1, i - 1))
+                v = vcross(vsub(q, p), vsub(r, p)) if nc in (3, 4) else self._shell_node_normal(e, n)
+                if v is None or vnorm(v) == 0.0:
+                    continue
+                v = vunit(v)
+                deck = self._node_normals.get(n)
+                if deck is not None:                            # (_node_normal_cards)
+                    v = given[e, n] = vscale(vunit(deck), -1.0) if vdot(deck, v) < math.cos(math.radians(160.0)) \
+                        else vunit(deck)
+            own[e] = v, size[e][0][i], size[e][1], ccx_type(self.geom.elements[e][0]).startswith("M3D")
+        got, left = {}, list(own)
+        while left:
+            ref = next((e for e in left if (e, n) in given), left[0])
+            fixed, (v, t, off, mem) = (ref, n) in given, own[ref]
+            group = [e for e in left if e == ref or not (mem or own[e][3]) and
+                     vdot(own[e][0], v) > (0.999962 if fixed else 0.939693) and
+                     abs(own[e][1] - t) < 1e-10 and abs(own[e][2] - off) < 1e-10]
+            if not fixed and any(own[e][0] != v for e in group):
+                v = vunit(tuple(sum(own[e][0][k] for e in group) for k in range(3)))
+            got.update((e, (v, own[e][1])) for e in group)
+            left = [e for e in left if e not in got]
+        self._sheet_dirs[n] = got
+        return got
+
+    def _ccx_face(self, e: int, face: str) -> Optional[Tuple[List[Vec], int, bool]]:
+        """Face ``face`` (1..6) of element ``e`` as ccx has it: the coordinates of its nodes
+        (corners first), a shell's, membrane's, plane or axisymmetric element's those ccx expands
+        it into (gen3dfrom2d), the number of its integration points (e_c3d.f), and whether a
+        shell's or membrane's other face is this one moved; None where the converter does not
+        know it."""
+        typ, conn = self.geom.elements[e]
+        cc, moved = ccx_type(typ), False
+        if e in self._qmem:
+            cc, conn = self._qmem[e]
+            ids = FACE_NODES["WEDGE" if len(conn) == 15 else "HEX"].get(int(face), ())
+            xyz = [self.geom.nodes[conn[k - 1]] for k in ids if k <= len(conn)]
+            wedge = len(conn) == 15
+        elif self._is_sheet(e):
+            if face not in ("1", "2") or len(conn) not in (3, 4, 6, 8):
+                return None
+            size = self._sheet_facts()[1].get(e)
+            dirs = [self._ccx_directors(n).get(e) for n in conn]
+            if size is None or None in dirs:
+                return None
+            side = -0.5 - size[1] if face == "1" else 0.5 - size[1]
+            xyz = [vadd(self.geom.nodes[n], vscale(v, side * t)) for n, (v, t) in zip(conn, dirs)]
+            wedge, (v0, t0) = len(conn) in (3, 6), dirs[0]
+            moved = all(abs(t / t0 - 1.0) + abs(v[0] - v0[0]) + abs(v[1] - v0[1]) + abs(v[2] - v0[2]) < 1e-14
+                        for v, t in dirs) if t0 else False
+        else:
+            got, why = self._load_faces([e], face, shell_reference=False)
+            if why:
+                return None
+            nodes, kind, scale, axi = got[0][:4]
+            xyz = [self.geom.nodes[n] for n in nodes]
+            wedge = len(conn) in ((3, 6) if kind == "line" else (6, 15))
+            if kind == "line":          # (axisymmetric: a segment of 2 degrees)
+                c, s = (math.cos(math.radians(1.0)), math.sin(math.radians(1.0))) if axi else (1.0, 0.5 * scale)
+
+                def out(p: Vec, side: int) -> Vec:
+                    return ((p[0] * c, p[1], side * p[0] * s) if side else (p[0], p[1], 0.0)) if axi else \
+                        (p[0], p[1], side * s)
+                a, b = xyz[:2]
+                xyz = [out(a, -1), out(b, -1), out(b, 1), out(a, 1)] + \
+                    ([out(xyz[2], -1), out(b, 0), out(xyz[2], 1), out(a, 0)] if len(xyz) == 3 else [])
+        if len(xyz) not in (3, 4, 6, 8):
+            return None
+        quad, reduced = len(xyz) > 4, "R" in cc
+        if len(xyz) in (3, 6):
+            return xyz, 3 if quad else 1, moved
+        return xyz, (4 if quad else 1) if wedge else (4 if reduced else 9) if quad else 1 if reduced else 4, moved
+
+    def _load_stiffness_points(self, e: int, face: str) -> Optional[Tuple[float, bool, bool]]:
+        """How ccx 2.23 and 2.24 take the load stiffness of a pressure on face ``face`` of element
+        ``e``: (the share of the face, by the weight of its integration points, on which they
+        count it once — twice on the rest —, whether they can divide by zero, or by rounding noise,
+        at one of them, whether their rounding errors decide between once and twice), or None where
+        the converter does not know the face.  Their shape functions (shape4q.f, shape8q.f,
+        shape3tri.f, shape6tri.f, iflag=3) take the derivatives along two global axes from the
+        largest component of the area vector and the one along the third from the second largest, 0
+        where that is below 1e-10, in whatever unit: a face square to an axis is right, any other
+        gets the whole term once more, unless it is that small (edges under about 20 micrometres in
+        metres).  On large faces far from the origin the rounding error of a component that should
+        be 0 passes 1e-10, and a square face counts twice too (probed: C3D8, C3D10, C3D20, S4, S6,
+        S8R with edges of 1000 at 8000 from the origin; not faces of one integration point, whose
+        sums are exact).  They look for the largest component with "z larger than both others, else
+        y larger than both, else x": where y and z are equal and larger than x, they divide by the
+        x component, which is 0 on a face that contains the x direction, of any size (probed: exit
+        255 without a message on C3D8R, C3D20 and others, wrong numbers on C3D8).  Whether y and z
+        are equal to the last digit depends on ccx's build (fused multiply-add or not)."""
+        key = (e, face)
+        if key in self._stiff_points:
+            return self._stiff_points[key]
+        got = self._ccx_face(e, face)
+        res: Optional[Tuple[float, bool, bool]] = None
+        if got is not None:
+            xyz, points, moved = got
+            far = [max(map(abs, c)) for c in zip(*xyz)]
+            size = max(far)
+            # the largest rounding error of d/dxi, d/deta of a constant coordinate 1 (measured with
+            # and without fused multiply-add)
+            slack = 7e-16 if len(xyz) in (6, 8) else 1e-16 if points > 1 else 0.0
+            if len(xyz) == 4 and all(abs(a - b + c - d) <= 1e-14 * size for a, b, c, d in zip(*xyz)):
+                points = 1                              # (a parallelogram: one area vector)
+            once = total = 0.0
+            zero = noisy = False
+            for w, ds in ccx_face_rule(len(xyz), points):
+                (x1, x2), (y1, y2), (z1, z2) = (
+                    (sum(d[0] * v for d, v in zip(ds, c)), sum(d[1] * v for d, v in zip(ds, c))) for c in zip(*xyz))
+                ax, ay, az = abs(y1 * z2 - z1 * y2), abs(z1 * x2 - x1 * z2), abs(x1 * y2 - y1 * x2)
+                gx, gy, gz = abs(x1) + abs(x2), abs(y1) + abs(y2), abs(z1) + abs(z2)
+                total += w
+                noise = 1e-15 * (size * (gx + gy + gz) + ay)
+                zero = zero or (abs(ay - az) <= noise and ax <= max(noise, 1e-11 * ay))
+                second, rounding = sorted((ax, ay, az))[1], 0.0
+                if slack * size * (gx + gy + gz) >= 1e-10:      # (seldom: then for the two smaller ones)
+                    rounding = slack * max(sorted(zip((ax, ay, az), (
+                        far[1] * gz + far[2] * gy, far[2] * gx + far[0] * gz, far[0] * gy + far[1] * gx)))[k][1]
+                        for k in (0, 1))
+                if second < 1e-10 or second <= rounding:
+                    once += w
+                    noisy = noisy or rounding >= 1e-10
+            res = once / total, zero, noisy
+            if moved:
+                self._stiff_points[e, "1"] = self._stiff_points[e, "2"] = res
+        self._stiff_points[key] = res
+        return res
+
+    def _removed_elements(self) -> set:
+        """The elements that *MODEL CHANGE cards up to the current step have taken out (ccx skips
+        them, and their loads)."""
+        out: set = set()
+        for st in self.steps.steps[:self.emit.no]:
+            for c in st.cards:
+                if c.keyword == "MODEL CHANGE" and c.uparam("TYPE") in ("", "ELEMENT"):
+                    named = {x for rec in merged_data_records(c) for tok in rec if tok.strip()
+                             for x in self._resolve_elements(tok.strip())}
+                    out = out | named if c.has("REMOVE") else out - named
+        return out
+
+    def _pressed_faces(self, what: tuple) -> List[tuple]:
+        """The (element, face 1..6) a pressure line loads in ccx (``what``: _dl_faces; a shell's or
+        membrane's face 1 is the bottom one), none for another load; (None, "") where the
+        converter cannot list its set."""
+        if not re.fullmatch(r"P[1-6]?", what[1].strip().upper()):
+            return []
+        got = self._sheet_groups.get(what[0].strip().upper())
+        if got is not None:
+            return [(e, got[1]) for e in got[0]]
+        return [(x[0], x[1][1:2] or "1") if x[0] in self.geom.elements else (None, "")
+                for x in self._dl_faces(what)]
+
+    def _pressures(self, state: Dict[str, "OrderedDict[tuple, list]"], gone: set
+                   ) -> Tuple[Dict[tuple, Optional[float]], bool, bool]:
+        """The pressures of ``state`` (EmitState.dl_state) in force after its step: (element, face
+        1..6) -> the value (None: not known), without those of elements ``gone``, the real and
+        imaginary parts of a harmonic one added (ccx's *FREQUENCY takes both: probed);
+        whether some are on a set the converter cannot list; whether an amplitude ends at another
+        value than the line's."""
+        entries = tuple((x[0], x[2], x[3]) for st in state.values() for es in st.values() for x in es)
+        key = (entries, frozenset(gone))
+        if key in self._stiff_sums:                 # (the same loads in the next *FREQUENCY step)
+            return self._stiff_sums[key]
+        out: Dict[tuple, Optional[float]] = {}
+        unknown = scaled = False
+        for line, what, later in entries:
+            faces = self._pressed_faces(what)
+            if not faces:
+                continue
+            value: Optional[float] = None
+            try:
+                if later is not None:
+                    value = pf(later[0].split(",")[2])
+                    scaled = scaled or value != pf(line.split(",")[2])
+            except (ValueError, IndexError):
+                pass
+            for k in faces:
+                if k[0] is None:
+                    unknown = True
+                elif k[0] not in gone:
+                    old = out.get(k, 0.0)
+                    out[k] = None if value is None or old is None else old + value
+        self._stiff_sums[key] = {k: v for k, v in out.items() if v is None or v != 0.0}, unknown, scaled
+        return self._stiff_sums[key]
+
+    def _warn_pressure_stiffness(self, card: str, nlgeom: bool) -> None:
+        """A *FREQUENCY step (``card``; or a *MATRIX GENERATE one) about an NLGEOM base state with
+        pressures: Abaqus and ccx both include their load stiffness (Abaqus 2017, "Natural
+        frequency extraction"), but ccx 2.23 and 2.24 add it twice on every face that is not square
+        to a global axis, and divide by zero on some (_load_stiffness_points).  Probed on both
+        versions, on solids, shells, plane and axisymmetric elements: a model turned 30 or 0.001
+        degrees changes its frequencies; a ring at half its buckling pressure 0.383 of the unloaded
+        square of the frequency, 0.500 with half the pressure given in the *FREQUENCY step (the
+        load stiffness alone), the closed form 0.495.  After a *STEADY STATE DYNAMICS step ccx
+        holds that step's pressures alone, until the *FREQUENCY step gives the base state's
+        (probed).  Only the faces ccx divides by zero on are named after a *BUCKLE or *MODAL
+        DYNAMIC step, whose state and loads ccx takes instead (_perturbation_after_buckle warns),
+        and after general steps without NLGEOM where the deck's PERTURBATION is kept (warned there);
+        pressures written as nodal forces are warned under NLGEOM already.  ccx's *BUCKLE leaves
+        the term out (_plan_buckle_steps), and its NLGEOM steps never use it (they converge to the
+        right state)."""
+        before = next((s.proc for s in reversed(self.steps.steps[:self.emit.no - 1])
+                       if s.proc != "FREQUENCY"), None)
+        gone = self._removed_elements()
+        ssd = before == "STEADY STATE DYNAMICS"
+        right, unknown, scaled = self._pressures(self.emit.dl_state, gone)
+        held = self._pressures(self.emit.ssd_loads, gone)[0] if ssd else right
+        first = "first change the coordinates as the warning on faces at 45 degrees says, then " \
+            if self._warn_pressure_zero_division(card, before, gone) else ""
+        if before in ("BUCKLE", "MODAL DYNAMIC") or not nlgeom:
+            return
+
+        def near(a: Optional[float], b: Optional[float]) -> bool:
+            return a is not None and b is not None and abs(a - b) <= 1e-9 * abs(b)
+        other = ssd and (held.keys() != right.keys() or not all(near(held[k], v) for k, v in right.items()))
+        faces: Dict[Tuple[int, str], float] = {}        # (a shell's two faces as one: "") -> the share counted once
+        noisy: set = set()
+        for e, face in right:
+            share = self._load_stiffness_points(e, face)
+            if share is None:
+                unknown = True
+                continue
+            f = (e, "" if self._is_sheet(e) else face)
+            faces[f] = min(share[0], faces.get(f, 1.0))
+            if share[2]:
+                noisy.add(f)
+        if noisy:
+            self._warn_pressure_rounding(card, noisy)
+        twice = sorted(f for f, share in faces.items() if share < 1.0)
+        part = [share for share in faces.values() if 0.0 < share < 1.0]
+        off = len(twice)
+        if not (off or unknown or other):
+            return
+        some = 0 < off < len(faces)
+        where = f"{off} of the {len(faces)} loaded faces (e.g. of element {twice[0][0]})" if some else \
+            f"all {off} loaded faces" if off > 1 else "the loaded face"
+        if unknown:
+            where = "every loaded face that is not flat and square to a global axis"
+        wrong = "the stiffness matrix is" if card != "FREQUENCY" else "the frequencies are"
+        if not off and not other:
+            wrong = wrong.replace(" is", " may be").replace(" are", " may be")
+        kept = "after an NLGEOM step (the load turns with the surface as the model vibrates)"
+        end = " (times the last value of their amplitude)" if scaled else ""
+        more = []
+        # how much of the numbers of the ccx deck's lines puts the load stiffness right
+        much, also = "half the numbers", ""
+        if part:
+            nine = "9/14 of the numbers" if all(abs(x - 4 / 9) < 1e-6 for x in part) else \
+                "between half and all of the numbers"
+            if len(part) == off:
+                much = nine
+                more.append(f"It is not half, as ccx makes {'these faces' if off > 1 else 'this face'} curved, square "
+                            f"to an axis at some of the integration points only")
+            else:
+                also = f" ({nine} on the {len(part)} of them that ccx makes curved, square to an axis at some of the " \
+                       f"integration points only)"
+        # ccx holds the lines of a steady-state dynamics step, its imaginary ones too
+        renew = other or ssd
+        sheets = bool(self._sheet_split) and any(not f[1] for f in faces)
+        if sheets:
+            more.append("The ccx deck gives the pressure of a shell or membrane on two lines, one for the elements and "
+                        "one for a surface ABQ2CCX_TOP_..., each with a part of it: " +
+                        ("give both again" if renew else "change the number on both alike" if part else
+                         "halve the number on both"))
+        if some or unknown:
+            more.append("Where a line of the ccx deck also loads faces that are square to an axis, name the elements "
+                        "of the others by number or in a new *ELSET" +
+                        (", and those of a shell's second line in a new *SURFACE, TYPE=ELEMENT of their S2 faces, "
+                         "before the first *STEP" if sheets else ""))
+        what = f"counts its load stiffness twice on {where}. Abaqus includes it once {kept}; ccx 2.23 and 2.24 " \
+               f"double it on every face that is not flat and square to a global axis (probed: a ring at half " \
+               f"its buckling pressure, frequency 12 % too low)"
+        if other:
+            what = f"leaves out its load stiffness here. Abaqus includes it {kept}, but the *STEADY STATE DYNAMICS " \
+                   "step before this one drops the loads in ccx" if not held else \
+                   "takes the load stiffness of the *STEADY STATE DYNAMICS step's pressures here. Abaqus takes " \
+                   "that of the pressures of the NLGEOM step before it" + ("" if right else ", which has none")
+        if not renew:
+            cure = f"load those faces again on a *DLOAD card in this step of the ccx deck, with {much} that " \
+                   f"the ccx deck's own lines give them{also}{end}"
+        elif right or unknown:
+            cure = "give the NLGEOM step's pressures again on a *DLOAD, OP=NEW card in this step of the ccx deck, " \
+                   f"with the numbers of the ccx deck's own lines for them{end}" + (
+                       f", but {much} on {where}{also}" + (
+                           ": ccx counts the load stiffness twice on a face that is not flat and square to a global "
+                           "axis" if other else "") if off or unknown else "")
+        else:
+            cure = "write a bare *DLOAD, OP=NEW card in this step of the ccx deck"
+        self.report.warn(f"*{card} under a pressure: {wrong} off, as ccx {what}. To put it right, {first}{cure}. " +
+                         "".join(x + ". " for x in more) + "That changes the load stiffness alone, also in the "
+                         "*FREQUENCY steps right after this one.", once=True)
+        self._reduces(f"load stiffness of a pressure in a *{card} step after a *STEADY STATE DYNAMICS step (ccx holds "
+                      f"that step's loads, not the base state's)" if other else
+                      f"load stiffness of a pressure in a *{card} step (ccx counts it twice on faces "
+                      f"not square to a global axis)")
+
+    def _warn_pressure_rounding(self, card: str, faces: set) -> None:
+        """Warn of ``faces`` ((element, face)) that are square to a global axis, but so large or so
+        far from the origin that ccx's rounding errors decide whether it counts the load stiffness
+        of their pressure twice (_load_stiffness_points; probed on 2.23 and 2.24: right with edges
+        of 1, twice with edges of 1000, or anything between where the integration points differ)."""
+        wrong = "the stiffness matrix" if card != "FREQUENCY" else "the frequencies"
+        many = len(faces) > 1
+        self.report.warn(
+            f"*{card} under a pressure: {wrong} may be off, as ccx may count its load stiffness twice on {len(faces)} "
+            f"loaded face{'s' if many else ''} (e.g. of element {min(faces)[0]}) that {'are' if many else 'is'} square "
+            f"to a global axis too. ccx 2.23 and 2.24 take a component of the area vector as 0 below a fixed 1e-10, "
+            f"and on faces this large, or this far from the origin, its rounding error is larger. No *DLOAD card is "
+            f"sure to cure that: write the model in a larger length unit (m for mm, with all other numbers to match).",
+            once=True)
+        self._reduces(f"load stiffness of a pressure in a *{card} step on faces with large coordinates (ccx's rounding "
+                      f"errors decide whether it counts it twice)")
+
+    def _warn_pressure_zero_division(self, card: str, before: Optional[str], gone: set) -> bool:
+        """Warn of the faces with a pressure line in ccx on which it divides by zero in a *FREQUENCY
+        step (_warn_pressure_stiffness, _load_stiffness_points); whether there are any.  ccx keeps
+        a line that has ended (OP=NEW, a value of 0) with the value 0, and 0 / 0 stops it as well;
+        it drops the lines of the steps before a *BUCKLE or *STEADY STATE DYNAMICS step
+        (``before``: the last step that is no *FREQUENCY one), not that step's own (all probed).
+        Stretching the model by a millionth along y makes the two components differ (probed: the
+        frequencies of the same model along another axis, to 6 digits)."""
+        lines = set(self.emit.dl_lines)
+        if before not in ("BUCKLE", "STEADY STATE DYNAMICS"):
+            lines.update(x[2] for st in self.emit.dl_state.values() for entries in st.values() for x in entries)
+        key = (frozenset(lines), frozenset(gone))
+        hit = self._zero_faces.get(key)
+        if hit is None:
+            hit = self._zero_faces[key] = set()
+            for e, face in {x for what in lines for x in self._pressed_faces(what)}:
+                got = None if e is None or e in gone else self._load_stiffness_points(e, face)
+                if got is not None and got[1]:
+                    hit.add((e, "" if self._is_sheet(e) else face))
+        if not hit:
+            return False
+        wrong = "a wrong stiffness matrix" if card != "FREQUENCY" else "wrong frequencies"
+        self.report.warn(
+            f"*{card} under a pressure: ccx may stop in this step without a message, or give {wrong}. "
+            f"{len(hit)} face{'s' if len(hit) > 1 else ''} with a pressure (e.g. of element {min(hit)[0]}) "
+            f"contain{'' if len(hit) > 1 else 's'} the direction of the global x axis at 45 degrees between y and z, "
+            f"and there ccx 2.23 and 2.24 may divide by zero, or by rounding noise, in the load stiffness, also where "
+            f"the pressure has ended (the last digits of the coordinates and ccx's build decide). No *DLOAD card "
+            f"in the step cures that: multiply the y coordinates of all nodes in the ccx deck by 1.000001, or turn the "
+            f"model so that no such face is left.", once=True)
+        self._reduces(f"*{card} step with a pressure on faces at 45 degrees between the global y and z axes (ccx "
+                      f"may divide by zero there: it stops, or its results are wrong)")
+        return True
 
     @staticmethod
     def _loads_again(left: List[Tuple[object, frozenset, Optional[tuple]]], taken: Dict[tuple, tuple],
@@ -48588,6 +49039,7 @@ class _Loads:
         # DOFs the deck's own *CLOADs act on
         self._beam_n1, self._deck_cloads = {}, {}
         self._has_normal = any(b.keyword == "NORMAL" for b in blocks)
+        self._plan_sheet_facts(blocks)
         # Abaqus models are 2-D or 3-D throughout: 2-D beams make every beam planar
         self._planar_beams = any(t.upper().startswith(("B21", "B22", "B23", "PIPE21", "PIPE22"))
                                  for t in self._elem_types)
@@ -56172,6 +56624,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._sheet_split: Dict[str, List[Tuple[str, str, float, float]]] = {}
         self._sheet_cards: List[str] = []
         self._sheet_surfaces: set = set()          # their names
+        self._sheet_groups: Dict[str, Tuple[List[int], str]] = {}  # their sets, surfaces -> elements, face
         # *DLOAD BX / BY / BZ on shells (_plan_shell_body_forces): load token -> its plan, and
         # the names of the shell sets that carry such a load as GRAV
         self._shell_body: Dict[str, dict] = {}

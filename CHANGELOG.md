@@ -41,6 +41,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   warns and marks the results as reduced physics. It now also warns, for every kind of element,
   of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
   low there after heating and too high after cooling.
+* **Frequencies under pressure are flagged where CalculiX gets them wrong.** When a pressurised
+  structure vibrates, the pressure turns with its surface, and CalculiX counts that effect
+  twice on every surface that does not lie square to a global axis. On some surfaces at 45
+  degrees it even stops without a message. The converter now warns, marks the results as
+  reduced physics, and says how to put it right in the converted deck.
 * **Steps after a buckling or frequency step are now warned of where CalculiX gets them wrong.**
   After such a step CalculiX stops iterating: a static step without `NLGEOM` runs straight through
   a contact, or with the initial stiffness of a rubber or foam, or crashes with some materials. A
@@ -168,6 +173,33 @@ entries. The GitHub release notes use the same section. A version with many chan
   degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
   temperatures differ from the initial ones, or may (a step that solves for them), and a material
   in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
+* **`*FREQUENCY` under the pressure of an `NLGEOM` step warned, reduced physics, on faces off
+  the global axes.** Abaqus includes the pressure's load stiffness there, and so does ccx, but
+  ccx 2.23 and 2.24 add it exactly twice on every face that is not flat and square to a global
+  axis. Probed on solids, shells, plane and axisymmetric elements: turning a model by 30 or
+  0.001 degrees changes its frequencies, and a ring at half its buckling pressure has 0.383 of
+  the unloaded square of the frequency (closed form 0.495). The warning gives the number of
+  such faces; a model whose loaded faces are all square to an axis gets none. For shells and
+  membranes it looks at the faces of the solids ccx expands them into, which a neighbour, a
+  given normal or a varying thickness can tilt. The way round it: load those faces again on a
+  `*DLOAD` card in the ccx deck's `*FREQUENCY` step, with half the numbers of the ccx deck's own
+  lines (both lines of a shell's pressure), which changes the load stiffness alone (the ring:
+  0.500).
+  - **Faces at 45 degrees between y and z that contain the x direction** (one in the middle of a
+    quarter pipe along x, say): ccx can divide by zero there, in a model of any size. It stops
+    without a message (exit 255: `C3D8R`, `C3D20` and others) or gives wrong frequencies (`C3D8`),
+    also where the pressure has ended, and half the pressure is no cure. Warned separately; the y
+    coordinates times 1.000001 are the cure.
+  - **Large models:** ccx takes a component of a face's area vector as zero below a fixed 1e-10.
+    With faces of a few hundred to a thousand length units, some thousands from the origin (a
+    building in mm), its rounding error is larger, and it can count the term twice on square faces
+    too. Warned as that; a larger length unit is the cure. Faces with one integration point
+    (`C3D8R`, `C3D4`, `S4R`, ...) are not affected.
+  - **After a `*STEADY STATE DYNAMICS` step** ccx holds that step's pressures alone, so the next
+    `*FREQUENCY` step has their load stiffness, or none. Warned where they are not those of the
+    `NLGEOM` step; the way round it needs `*DLOAD, OP=NEW`.
+  - Elements that `*MODEL CHANGE` has removed do not count. `*MATRIX GENERATE` steps are warned
+    too. No card changes. New check `frequency_pressure_stiffness`.
 * **Steps after a `*BUCKLE` or `*FREQUENCY` step.** At the end of a `*BUCKLE` step ccx holds the
   displacements of the step's load alone (`arpackbu.c`), so the step after a doubled load starts
   from twice as far: exactly what the load itself, given twice as large, leaves behind. The loads,

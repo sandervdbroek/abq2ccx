@@ -24743,12 +24743,13 @@ def check_legacy_coupling_beside_coupling(ccx, env, tmp, shared):
     return 1
 
 
-def buckle_ring_deck(line="2", p=1.0, imperfection=0.0, statics=(), arch=False, t=0.02, n=12):
+def buckle_ring_deck(line="2", p=1.0, imperfection=0.0, statics=(), arch=False, t=0.02, n=12, modes=False):
     """A quarter ring of ``n`` C3D20R, mean radius 1, thickness ``t``, width 0.1 held in z (E 1e6,
     nu 0), symmetry at its ends (``arch``: clamped at one, free at the other), under the external
     pressure ``p`` in a *BUCKLE step with the data line ``line``; with ``statics`` (pressures)
     instead that many NLGEOM *STATIC steps, each printing the radial displacement of node set TOP
-    at one end.  ``imperfection``: the radius 1 + it x cos 2 theta."""
+    at one end; with ``modes`` a *FREQUENCY step, the pressure in an NLGEOM *STATIC step, another
+    *FREQUENCY step.  ``imperfection``: the radius 1 + it x cos 2 theta."""
     ids, xyz = {}, []
 
     def node(i, j, k):                  # half steps: along the arc, through the thickness, in z
@@ -24772,6 +24773,10 @@ def buckle_ring_deck(line="2", p=1.0, imperfection=0.0, statics=(), arch=False, 
         ["*SURFACE, NAME=OUTER", "EALL, S4", "*MATERIAL, NAME=M", "*ELASTIC", "1.e6, 0.",
          "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*BOUNDARY", "NALL, 3, 3"] + \
         (["TOP, 1, 3"] if arch else ["TOP, 2, 2", "SIDE, 1, 1"])
+    if modes:
+        i, f = lines.index("*ELASTIC"), ["*STEP", "*FREQUENCY", line, "*END STEP"]
+        return "\n".join(lines[:i] + ["*DENSITY", "1."] + lines[i:] + f + ["*STEP, NLGEOM", "*STATIC", "1., 1.",
+                         "*DSLOAD", f"OUTER, P, {p:.12g}", "*END STEP"] + f) + "\n"
     if not statics:
         return "\n".join(lines + ["*STEP", "*BUCKLE", line, "*DSLOAD", f"OUTER, P, {p:.12g}", "*END STEP"]) + "\n"
     for q in statics:
@@ -25033,6 +25038,131 @@ def check_buckle_heated_preload(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     ratio = ccx_ratio(got["heated"][0], got["cold"][0]) if got["heated"] and got["cold"] else math.nan
     bug_seen("heated_buckle", True if ratio < 0.9 else False if abs(ratio - 1) < 0.02 else None)
+    return failures
+
+
+def pressed_plate_deck(turn):
+    """A plate of 4 x 2 S4 (4 x 2, 0.4 thick; E 1000, nu 0.3), pinned at both ends, turned ``turn`` degrees about
+    global y, under a pressure of 0.5 in an NLGEOM *STATIC step, then a *FREQUENCY step."""
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    nodes = [f"{5 * j + i + 1}, {c * i:.12g}, {j}, {-s * i:.12g}" for j in range(3) for i in range(5)]
+    els = [f"{4 * j + i + 1}, {5 * j + i + 1}, {5 * j + i + 2}, {5 * j + i + 7}, {5 * j + i + 6}"
+           for j in range(2) for i in range(4)]
+    return "\n".join(["*NODE"] + nodes + ["*ELEMENT, TYPE=S4, ELSET=E"] + els + [
+        "*SHELL SECTION, ELSET=E, MATERIAL=M", "0.4", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*DENSITY", "1.",
+        "*BOUNDARY"] + [f"{5 * j + i}, 1, 3" for j in range(3) for i in (1, 5)] + [
+        "*STEP, NLGEOM", "*STATIC", "0.25, 1.", "*DLOAD", "E, P, 0.5", "*END STEP",
+        "*STEP", "*FREQUENCY", "2", "*END STEP"]) + "\n"
+
+
+def pressed_pipe_deck(along):
+    """A quarter pipe of 5 x 2 C3D8R (radii 10 and 11, 6 long; E 1000, nu 0.3) along the global axis ``along`` ("x" or
+    "y"), symmetry at its two ends of the arc and one end of its length, under an internal pressure of 4 in an NLGEOM
+    *STATIC step, then a *FREQUENCY step.  Along x, two loaded faces lie at 45 degrees between y and z."""
+    put = (lambda a, b, c: (c, a, b)) if along == "x" else (lambda a, b, c: (b, c, a))
+    da, db, dc = (put(1, 2, 3).index(k) + 1 for k in (1, 2, 3))
+    nodes, els, bcs = [], [], []
+
+    def node(i, j, k):
+        return 12 * k + 2 * i + j + 1
+    for k in range(3):
+        for i in range(6):
+            for j in range(2):
+                t, r = math.pi / 2 * i / 5, 10.0 + j
+                x = put(round(r * math.cos(t), 6), round(r * math.sin(t), 6), 3.0 * k)
+                nodes.append(f"{node(i, j, k)}, " + ", ".join(f"{v:.6f}" for v in x))
+                bcs += [f"{node(i, j, k)}, {d}, {d}" for d, hit in ((db, i == 0), (da, i == 5), (dc, k == 0)) if hit]
+    for k in range(2):
+        for i in range(5):
+            quad = [(i, 0), (i, 1), (i + 1, 1), (i + 1, 0)]
+            els.append(f"{5 * k + i + 1}, " + ", ".join(str(node(*q, k + m)) for m in (0, 1) for q in quad))
+    return "\n".join(["*NODE"] + nodes + ["*ELEMENT, TYPE=C3D8R, ELSET=E"] + els + [
+        "*SOLID SECTION, ELSET=E, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*DENSITY", "1.",
+        "*BOUNDARY"] + bcs + ["*STEP, NLGEOM", "*STATIC", "0.25, 1.", "*DLOAD", "E, P6, 4.", "*END STEP",
+                              "*STEP", "*FREQUENCY", "2", "*END STEP"]) + "\n"
+
+
+@check("frequency_pressure_stiffness", "*FREQUENCY about an NLGEOM state under pressure, where ccx counts the "
+       "pressure's load stiffness twice: a ring at half its buckling pressure (against the closed form) and a turned "
+       "shell plate (against the straight one, not flagged) come out right with the ccx deck's pressures halved in that "
+       "step, and a quarter pipe with faces at 45 degrees between y and z, on which ccx may stop, after a stretch by "
+       "a millionth too")
+def check_frequency_pressure_stiffness(ccx, env, tmp, shared):
+    # Abaqus' and ccx's frequencies about an NLGEOM base state include the load stiffness of its pressures;
+    # ccx 2.23 and 2.24 add it twice on faces off the global axes.  Inextensional ring, mode 2: the square of
+    # the frequency falls as 1 - p / (3 EI/R^3), and the load stiffness is a quarter of the pressure's effect
+    # (a load that keeps its direction: 1 - p / (4 EI/R^3)), so twice it is 1 - p / (2.4 EI/R^3)
+    def solve(text, name, half=False, stretch=None):
+        """The squares of the frequencies of the last *FREQUENCY step over those of the first (or
+        as they are, with one such step), the converter, ccx's status: the deck ``text``, with
+        ``half`` the *DLOAD lines of the converted deck given again there, halved, and with
+        ``stretch`` the y coordinates times it."""
+        src, inp = os.path.join(tmp, name + "_src.inp"), os.path.join(tmp, name + ".inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        _, conv = convert(src, inp)
+        with open(inp, encoding="utf-8") as fh:
+            body = fh.read()
+        if half:
+            head, last = body.rsplit("*FREQUENCY\n2\n", 1)
+            loads = [ln.split(",") for ln in re.search(r"^\*DLOAD\n((?:[^*\n].*\n)+)", head, re.M).group(1).splitlines()]
+            body = f"{head}*FREQUENCY\n2\n*DLOAD\n" + \
+                "".join(f"{a},{b}, {float(c) / 2:.12g}\n" for a, b, c in loads) + last
+        if stretch:
+            top, rest = body.split("*ELEMENT", 1)
+            rows = [ln.split(",") for ln in top[top.index("*NODE\n") + 6:].splitlines() if not ln.startswith("*")]
+            body = "*NODE\n" + "".join(f"{n},{x}, {float(y) * stretch:.12g},{z}\n" for n, x, y, z in rows) + \
+                "*ELEMENT" + rest
+        with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+        d, status, _ = run_ccx(ccx, env, inp)
+        f = [[row[1] for row in t if len(row) == 5] for t in
+             dat_tables(os.path.join(d, "job.dat"), "E I G E N V A L U E   O U T P U T")] if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        return (f[-1][0] / (f[0][0] if len(f) > 1 else 1.0) if f and f[-1] else None), conv, status
+    double, zero = "load stiffness of a pressure in a *FREQUENCY step (ccx", "*FREQUENCY step with a pressure on faces at 45"
+
+    def flags(conv):
+        return tuple(sum(x.startswith(y) for x in conv.reduced_physics) for y in (double, zero))
+
+    def shown(v, status):
+        return f"no result ({status})" if v is None else f"{v:.6g}"
+    failures = 0
+    ei, p = 1.0e6 * 0.02 ** 3 / 12 / 1.01, 1.0          # (per width, the pressure on the outer face)
+    ring = buckle_ring_deck(modes=True, p=p)
+    twice, conv, status = solve(ring, "freq_ring")
+    once, _, status2 = solve(ring, "freq_ring", half=True)
+    want2, want = 1 - p / (2.4 * ei), 1 - p / (3 * ei)
+    ok = twice is not None and once is not None and abs(twice - want2) < 0.015 and abs(once - want) < 0.015 and \
+        flags(conv) == (1, 0)
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  frequency_pressure_stiffness (a ring at half its buckling pressure, square of "
+          f"the frequency over the unloaded one's): ccx {shown(twice, status)}, the load stiffness counted twice "
+          f"{want2:.4f} ({'flagged' if flags(conv)[0] else 'NOT flagged'}); with half the pressure in the *FREQUENCY step "
+          f"{shown(once, status2)}, closed form {want:.4f}")
+    # a shell's pressure is two lines in the ccx deck, both halved; where the plate is square to an axis ccx is right
+    plain, conv0, status = solve(pressed_plate_deck(0), "freq_plate0")
+    turned, conv, status2 = solve(pressed_plate_deck(30), "freq_plate30")
+    cured, _, status3 = solve(pressed_plate_deck(30), "freq_plate30", half=True)
+    ok = None not in (plain, turned, cured) and abs(turned / plain - 1) > 1e-3 and abs(cured / plain - 1) < 1e-5 and \
+        flags(conv0) == (0, 0) and flags(conv) == (1, 0)
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  frequency_pressure_stiffness (an S4 plate, square of the frequency): square to an "
+          f"axis {shown(plain, status)} ({'flagged' if flags(conv0)[0] else 'not flagged'}); turned 30 degrees "
+          f"{shown(turned, status2)} ({'flagged' if flags(conv)[0] else 'NOT flagged'}), with both pressure lines "
+          f"halved in the *FREQUENCY step {shown(cured, status3)}")
+    # the area vector's y and z components equal, x 0: ccx divides by zero, or by rounding noise, unless its build
+    # rounds the two apart (so the result along x is shown, not tested)
+    right, conv0, status = solve(pressed_pipe_deck("y"), "freq_pipe_y", half=True)
+    wrong, conv, status2 = solve(pressed_pipe_deck("x"), "freq_pipe_x", half=True)
+    cured, _, status3 = solve(pressed_pipe_deck("x"), "freq_pipe_x", half=True, stretch=1.000001)
+    ok = None not in (right, cured) and abs(cured / right - 1) < 1e-5 and \
+        flags(conv0) == (1, 0) and flags(conv) == (1, 1)
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  frequency_pressure_stiffness (a quarter pipe of C3D8R, the pressure halved in the "
+          f"*FREQUENCY step, square of the frequency): along y {shown(right, status)}; along x, with faces at 45 degrees "
+          f"between y and z ({'flagged' if flags(conv)[1] else 'NOT flagged'}), {shown(wrong, status2)}; its y "
+          f"coordinates times 1.000001 {shown(cured, status3)}")
     return failures
 
 
