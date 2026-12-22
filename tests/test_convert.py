@@ -37422,6 +37422,34 @@ def test_buckle_plane_elements_get_twice_the_load():
         assert not [r for r in conv.reduced_physics if "half their stress" in r]
 
 
+def test_buckle_plane_elements_without_stress_on_neither_side():
+    # a rigid platen of CPE4 on a column ccx has right gives its right factor (probed: 82.6697 with CPE8, as
+    # with a platen of CPE4R): nothing doubled, nothing warned; by an element set or its nodes
+    platen = ("*Node\n7, 1., 2.\n8, 2., 2.\n*Element, type={}, elset=PL\n9, 4, 3, 8, 7\n"
+              "*Solid Section, elset=PL, material=M\n0.5\n*Nset, nset=PLN, elset=PL\n")
+    loads = "*Dload\nEALL, P3, 4.\n"
+    for body_card in ("*Rigid Body, elset=PL, ref node=7\n", "*Rigid Body, tie nset=PLN, ref node=7\n"):
+        for typ, rigid, doubled in (("CPE4R", "CPE4", False), ("CPE4", "CPE4R", True), ("CPE4", "CPE4", True)):
+            body, conv, rep = convert_str(_plane_square(typ, platen.format(rigid)) + body_card + _deck_step("Buckle\n1", loads))
+            step = body.split("*BUCKLE\n")[1]
+            assert ("EALL, P3, 8.\n" in step) == doubled and ("EALL, P3, 4.\n" in step) != doubled, (typ, rigid, step)
+            assert ("twice as large" in rep.text()) == doubled and "half their stress" not in str(conv.reduced_physics)
+    # nor do elements an earlier step removed (probed with CPE3 beside CPE8R: 79.7674, CPE8 79.8442); given
+    # back they do, and so do those removed only after the *BUCKLE step
+    other = "*Element, type={}, elset=OFF\n2, 2, 5, 3{}\n"
+    gone = _deck_step("Static", "*Model Change, type=ELEMENT, remove\nOFF\n")
+    back = _deck_step("Static", "*Model Change, type=ELEMENT, add=with strain\n2\n")
+    buckle = _deck_step("Buckle\n1", loads)
+    for steps, doubled in (([gone, buckle], True), ([gone, back, buckle], False), ([buckle, gone], False)):
+        body, conv, rep = convert_str(_plane_square("CPS4", other.format("CPS3", ""), "*Elset, elset=EALL\n2\n") + "".join(steps))
+        assert ("EALL, P3, 8.\n" in body.split("*BUCKLE\n")[1]) == doubled, steps
+        assert (_HALF_BUCKLE.format("CPS4") in conv.reduced_physics) != doubled
+        assert ("it counts all of that of CPS3." in rep.text()) != doubled
+    body, conv, rep = convert_str(_plane_square("CPS4R", other.format("CPS4", ", 6").replace("2, 2, 5, 3, 6", "2, 2, 5, 6, 3"),
+                                                "*Elset, elset=EALL\n2\n") + gone + buckle)
+    assert "EALL, P3, 4.\n" in body.split("*BUCKLE\n")[1] and "half their stress" not in str(conv.reduced_physics)
+
+
 def test_buckle_plane_elements_by_the_types_written():
     # the element ccx runs counts, not the deck's: --approximate writes a CPS4R wide against its thickness as
     # CPS4 (probed: 38.095 for 19.048 with the load as in the deck), a nearly incompressible CPE4R as CPE8R
@@ -37503,8 +37531,25 @@ def test_buckle_after_a_preload_with_temperatures_warned():
         assert not run([buckle, hot], typ=typ) and not run([_deck_step("Static", push), buckle], typ=typ)
         assert not run([hot, _deck_step("Static", heat.format("0.")), buckle], typ=typ)
         assert not run([hot, _deck_step("Frequency\n1")], typ=typ)
-    # another perturbation step's temperatures are not the base state's
-    assert not run([_deck_step("Static", push), _deck_step("Static", heat.format("3."), ", perturbation"), buckle])
+    # a static perturbation step's heat stays in ccx, which runs it as a general step (probed: 4.264 for 64.84
+    # on CPE8), until a general step gives the base state's temperatures again (64.84)
+    heating = _deck_step("Static", heat.format("3."), ", perturbation")
+    assert run([_deck_step("Static", push), heating, buckle])
+    assert not run([_deck_step("Static", push), heating, _deck_step("Static", push), buckle])
+    # an expansion of 0, or of a material nothing uses, does nothing (probed: 64.84 with and without the heat)
+    for expansion in ("*Expansion\n0.\n", "*Expansion\n0., 0.\n0., 100.\n", "*Expansion, type=ORTHO\n0., 0., 0., 20.\n",
+                      "*Material, name=UNUSED\n*Elastic\n1000., 0.\n*Expansion\n1.E-5\n"):
+        assert not run([hot, buckle], expansion=expansion), expansion
+    for expansion in ("*Expansion\n0., 0.\n1.E-5, 100.\n", "*Expansion, type=ORTHO\n0., 0., 1.E-5\n"):
+        assert run([hot, buckle], expansion=expansion), expansion
+    # temperatures the step solves for are not known to change: another reason, another flag
+    heatable = "*Expansion\n1.E-5\n*Conductivity\n1.\n*Specific Heat\n1.\n*Density\n1.\n"
+    text = _plane_square("CPS4").replace("type=CPS4", "type=CPS4T").replace("*Solid Section", heatable + "*Solid Section")
+    _, conv, rep = convert_str(text + _deck_step("Coupled Temperature-Displacement, steady state", push) + buckle)
+    assert flag not in conv.reduced_physics and "*BUCKLE after a preload with temperatures unknown here (where they " \
+        "change, ccx adds their thermal strain to the load)" in conv.reduced_physics
+    assert "after a step whose temperatures the converter does not know (the step solves for them, or a file gives " \
+        "them): where they are not the initial ones, ccx's factors are wrong" in rep.text()
 
 
 if __name__ == "__main__":

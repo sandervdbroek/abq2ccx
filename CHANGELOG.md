@@ -141,12 +141,15 @@ entries. The GitHub release notes use the same section. A version with many chan
   `CPS4`) and loads that become others (`*CONNECTOR LOAD`, `*CONNECTOR MOTION`) are in. In a model
   with other elements that take stresses, or where one of the step's loads has no number to
   double (a submodel's values, `*BOUNDARY, FIXED`), nothing is doubled and the step is warned
-  instead, reduced physics. New check `buckle_plane_elements`.
+  instead, reduced physics. Elements without stress of their own do not count: masses, springs, a
+  rigid body's, and those that `*MODEL CHANGE` removed in an earlier step. New check
+  `buckle_plane_elements`.
 * **`*BUCKLE` after a preload that changes the temperatures.** ccx solves the buckling load case with the base state's
   temperatures as a load (`arpackbu.c`), so it adds their thermal strain to the stresses the
   factor scales, on every element type: on a column free to expand 3.15 for 121 after heating by 3
-  degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the temperatures differ from the
-  initial ones and a material has an `*EXPANSION`. New check `buckle_heated_preload`.
+  degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
+  temperatures differ from the initial ones, or may (a step that solves for them), and a material
+  in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
