@@ -19442,6 +19442,7 @@ def test_analytical_segments_exact_or_approximate():
         body, conv, _ = convert_str(tie)
     assert "\nBOT_NODES, RT" in body and "** TOP, TOOL" in body and "*TIE" in conv.reduced_physics
     body, conv, _ = convert_str(tie)            # (as equations: every node beyond the tolerance)
+    assert "ties no slave node: the nearest lies 1. from the master" in " ".join(convert_str(tie)[2].text().split())
     assert "BOT / RT: 0 slave node(s) tied by *EQUATIONs" in body and "** TOP, TOOL" in body and "*TIE" in conv.reduced_physics
     body, _, rep = convert_str(curved, approximate=True)
     msg = [m for _, m in rep.entries if m.startswith("[APPROX] Analytical rigid surface TOOL")]
@@ -35943,6 +35944,13 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
         n[tag] = sum(len(p["slaves"]) for p in conv._tie_eq.values())
         assert ("*TIE" in "\n".join(_live(body))) == (tag != "web"), tag
     assert n == {"web": 4, "offset": 0, "truss": 0}, n
+
+
+def test_tie_of_a_shell_on_the_master_s_own_nodes_ties_nothing():
+    # (no slave node left: the line is left out as before, no empty equations)
+    body, conv, _ = convert_str(_skin(face="").replace("*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n",
+                                "*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 15, 16, 17, 18\n"))
+    assert not conv._tie_eq and "every slave node of SKIN is a node of TOP" in body
 
 
 def test_reaction_warning_counts_only_master_nodes_a_slave_is_tied_to():

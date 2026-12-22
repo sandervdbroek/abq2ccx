@@ -39958,7 +39958,8 @@ class _Constraints:
         the closed form; ccx's tie of both sides to one face: 0); a slave node within the shell
         (nearer its reference surface than a quarter thickness) has no side: None.  A slave of
         conventional shells or membranes (_thin_tie_nodes), alone or sharing nodes with solids,
-        on solid faces, in a mechanical Abaqus/Standard deck, its nodes no knots: rows on DOFs 1-3 (Abaqus ties no rotation to a solid master;
+        on solid faces, in a mechanical Abaqus/Standard deck, its nodes no knots: rows on DOFs
+        1-3 (Abaqus ties no rotation to a solid master;
         probed on 2.23 and 2.24, an S4 skin on a C3D8 cantilever: the merged mesh to the printed
         digits, static to NLGEOM with a 30 degree turn), distances from the shell's side ("measured
         from the actual top or bottom side", Mesh tie constraints; not with NO THICKNESS or a
@@ -40003,11 +40004,11 @@ class _Constraints:
         flat: Dict[int, float] = {}                 # a slave on conventional shells: node -> how near is on the face
         reach = 0.0                                 # (and how far a shell's side reaches)
         mnodes = {n for fn, _c, _n, _d in facets for n in fn}
-        # (a master node is not tied: any element)
-        if not all(solid.get(n, False) for n in nodes if n not in mnodes):
-            got = self._thin_tie_nodes(sd, [n for n in nodes if n not in mnodes])
+        if not all(solid.get(n, False) for n in nodes):
+            keep = [n for n in nodes if n not in mnodes]    # (a master node is not tied: any element)
+            got = self._thin_tie_nodes(sd, keep) if keep else None
             if got is None or half or not on_solid or self._mpc_thermal or self._explicit_deck or \
-                    any(n in self._knots for n in nodes if not solid.get(n, False)):
+                    any(n in self._knots for n in keep if not solid.get(n, False)):
                 return None                         # (_tie_slave_form: its forms and warnings)
             flat = got
             if flat and not node_based and not b.has("NO THICKNESS"):
@@ -40228,6 +40229,7 @@ class _Constraints:
                 ccx_type(t).startswith(PLANE_ELEM_PREFIXES)
         types: Dict[str, str] = {}
         edges: List[List[int]] = []
+        done: set = set()
         for token, face in md[1]:
             for e in self._resolve_elements(token):
                 if e not in els or not plane(e):
@@ -40235,7 +40237,8 @@ class _Constraints:
                 fn, corners = self._facet(e, face, types)
                 if corners != 2 or any(n not in xyz for n in fn):
                     return None
-                if fn not in edges:
+                if tuple(fn) not in done:
+                    done.add(tuple(fn))
                     edges.append(fn)
         if not edges or self._explicit_deck or not sd[0].startswith("NODE") and \
                 not all(plane(e) for e in self._surface_elements(slave)):
@@ -40266,14 +40269,12 @@ class _Constraints:
         ties: Dict[int, Dict[int, float]] = {}
         moved: Dict[int, Vec] = {}
         rows: List[List[Tuple[int, int, float]]] = []
-        nearest = math.inf
         for n in keep:
             i = near[n][1]
             if i is None:
                 continue
             d, fn, N = min(((dN[0], edges[j], dN[1]) for j in sorted({j for m in edges[i] for j in at[m]})
                             for dN in [edge_nearest([xyz[m] for m in edges[j]], xyz[n])]), key=lambda x: x[0])
-            nearest = min(nearest, d)
             if d > tol:
                 continue
             ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
@@ -40286,9 +40287,13 @@ class _Constraints:
                 if adjust:
                     moved[n] = q
             rows += [[(n, k, 1.0)] + [(m, k, -w) for m, w in ties[n].items()] for k in (1, 2)]
+        nearest = None
+        if not ties:                                # (how far the line's nodes are: its warning)
+            at_mid = nearest_point_index([vscale(vadd(xyz[fn[0]], xyz[fn[1]]), 0.5) for fn in edges])
+            nearest = min(edge_nearest([xyz[m] for m in edges[at_mid(xyz[n])]], xyz[n])[0] for n in keep)
         for n, q in moved.items():
             xyz[n] = q
-        return {"hung": set(), "by_body": 0, "nearest": None if ties or nearest == math.inf else nearest,
+        return {"hung": set(), "by_body": 0, "nearest": nearest,
                 "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows,
                 "tied": len(ties), "free": len(keep) - len(ties), "tol": tol, "moved": len(moved),
                 "shared": len(nodes) - len(keep), "s2s": False, "s2s_nodes": 0, "fell": 0, "missed": 0,
@@ -50774,11 +50779,13 @@ class _Output:
         if why or not facets or any(len(fc[0]) not in (3, 4, 6, 8) for fc in facets):
             return nodes
         xyz, given = self.geom.nodes, (b.param("POSITION TOLERANCE") or "").strip()
+        kept = getattr(self, "_pooled_tolloc", None)
         reach = max(self._membrane_tie_tolerance(given or None, slave, master, b, False,
                                                  node_based=self._is_node_surface(slave)),
                     self._pooled_tie_tolloc()) + max(
             [self._shell_sec[e][0] + abs(self._shell_sec[e][1] or 0.0) * self._shell_sec[e][0]
              for f in (slave, master) for e in self._surface_elements(f) if e in self._shell_sec] or [0.0])
+        self._pooled_tolloc = kept                  # (the card's: of the nodes as they lie then)
         near_of = self._facet_finder(facets, reach + max([sum(abs(d) for d in fc[3]) for fc in facets] or [0.0]))
         out: set = set()
         for n in self._surface_member_nodes(slave):
