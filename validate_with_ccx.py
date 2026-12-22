@@ -10114,6 +10114,7 @@ CCX_BUGS = {
                     "CAX8R elements",
     "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
                      "stresses",
+    "buckle_state": "the step after a *BUCKLE step starts from the displacements of the buckling load",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -25029,6 +25030,55 @@ def check_buckle_heated_preload(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     ratio = ccx_ratio(got["heated"][0], got["cold"][0]) if got["heated"] and got["cold"] else math.nan
     bug_seen("heated_buckle", True if ratio < 0.9 else False if abs(ratio - 1) < 0.02 else None)
+    return failures
+
+
+@check("buckle_later_steps", "*STATIC steps after a *BUCKLE step whose load is doubled (CPE8R): its loads do not "
+       "carry on, but an NLGEOM step starts from its displacements, so it stops where they are "
+       "large and ramps a prescribed displacement from there: warned", bug="buckle_state")
+def check_buckle_later_steps(ccx, env, tmp, shared):
+    # arpackbu.c leaves the load case's displacements in vold; the reference is the deck without the
+    # *BUCKLE step
+    flag = "*STATIC step under NLGEOM after a *BUCKLE step (ccx starts it from that step's displacements)"
+    model = buckle_plane_deck("CPE8R").split("*STEP\n")[0].replace("1.e6, 0.\n", "1.e6, 0.3\n")
+    model += "*NSET, NSET=TIP\n403\n*AMPLITUDE, NAME=UP\n0., 0., 1., 1.\n"
+    preload = "*STEP, NLGEOM\n*STATIC\n0.5, 1.\n*CLOAD\nTIP, 2, -20.\nTIP, 1, 0.1\n*END STEP\n"
+    force, push = "*CLOAD\nTIP, 2, -30.\nTIP, 1, 0.5\n", "*BOUNDARY{}\nTIP, 2, 2, -0.002\n"
+    end = lambda f: "*DLOAD\n39, P3, {0}\n40, P3, {0}\n".format(f)
+    seen, failures = None, 0
+    for what, pre, buckle, nl, cards, warned, want in (
+            ("linear", "", "*CLOAD\nTIP, 1, 8.\n", "", force, False, "same"),
+            ("the_same_pressure_again", "", end(20.), "", end(6.), False, "same"),
+            ("bent_little", preload, "*CLOAD\nTIP, 1, 1.\n", ", NLGEOM", force, True, "end"),
+            ("bent_far", preload, "*CLOAD\nTIP, 1, 14.\n", ", NLGEOM", "", True, "stops"),
+            ("pushed", "", "*CLOAD\nTIP, 2, -60.\n", ", NLGEOM", push.format(""), True, "ramp"),
+            ("pushed_by_an_amplitude", "", "*CLOAD\nTIP, 2, -60.\n", ", NLGEOM", push.format(", AMPLITUDE=UP"),
+             True, "same")):
+        static = "*STATIC\n0.5, 1.\n" if want == "stops" else "*STATIC, DIRECT\n0.25, 1.\n"
+        got = {}
+        for name, step in (("alone", ""), ("after", f"*STEP\n*BUCKLE\n1\n{buckle}*END STEP\n")):
+            inp = os.path.join(tmp, f"later_{what}_{name}.inp")
+            with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(model + pre + step + f"*STEP{nl}\n{static}{cards}*NODE PRINT, NSET=TIP\nU\n*END STEP\n")
+            rep, conv = convert(inp, inp[:-4] + "_ccx.inp")
+            d, status, out = run_ccx(ccx, env, inp[:-4] + "_ccx.inp")
+            u = dat_displacement_history(os.path.join(d, "job.dat"), 403) if status == "solved" else []
+            got[name] = ("stops" if "too many cutbacks" in out else status, u)
+            shutil.rmtree(d, ignore_errors=True)
+        far = [max(abs(x - y) for x, y in zip(a, b)) / max(abs(y) for y in b)
+               for a, b in zip(got["after"][1], got["alone"][1])]
+        says = "starts its iterations from the displacements of that step's load (twice as large" in rep.text()
+        ok = got["alone"][0] == "solved" and says == warned and (flag in conv.reduced_physics) == (want == "ramp") and (
+            got["after"][0] == "stops" if want == "stops" else
+            len(far) == len(got["alone"][1]) > 0 and far[-1] < 3e-3 and
+            (want == "end" or (far[0] > 1 if want == "ramp" else max(far) < 1e-5)))
+        if want == "ramp" and far:
+            seen = True if far[0] > 1 else False if max(far) < 1e-3 else None
+        print(f"{'PASS' if ok else 'FAIL'}  buckle_later_steps: {what}, after a *BUCKLE step "
+              f"{got['after'][0]}, off by {', '.join(f'{x:.2g}' for x in far) or '-'} in its increments, "
+              f"{'warned' if says else 'not warned'}{', reduced physics' if flag in conv.reduced_physics else ''}")
+        failures += 0 if ok else 1
+    bug_seen("buckle_state", seen)
     return failures
 
 

@@ -37552,6 +37552,53 @@ def test_buckle_after_a_preload_with_temperatures_warned():
         "them): where they are not the initial ones, ccx's factors are wrong" in rep.text()
 
 
+def test_steps_after_a_buckle_step_start_from_its_load():
+    # ccx keeps the displacements of a *BUCKLE step's load, twice as large where the load is doubled, and starts
+    # an NLGEOM static step from them (probed on 2.23 and 2.24: a CPE8R cantilever stops with 'too many cutbacks'
+    # after the doubled load, not after the load itself; the loads do not carry on).  Prescribed displacements
+    # ramp from there (-0.0062 for -0.0005 in the first increment), not on a DOF held before or with an amplitude
+    flag = "*{} step under NLGEOM after a *BUCKLE step (ccx starts it from that step's displacements)"
+    push, move = "*Cload\n3, 2, -1.5\n", "*Boundary{}\n4, 2, 2, -0.01\n"
+    amp = "*Amplitude, name=UP\n0., 0., 1., 1.\n"
+    buckle, nl = _deck_step("Buckle\n1", push), ", nlgeom"
+    static, moved = _deck_step("Static", push, nl), _deck_step("Static", move.format(""), nl)
+
+    def run(steps, typ="CPS4", model="", proc="STATIC"):
+        body, conv, rep = convert_str(_plane_square(typ) + model + "".join(steps))
+        warned = [m for lvl, m in rep.entries if "ccx starts its iterations from the displacements of that step's load" in m]
+        assert len(warned) <= 1 and all(m.startswith(f"*{proc} (step {len(steps)}) after the *BUCKLE step ") for m in warned)
+        assert ("(twice as large here, as the load is written doubled for CPS4)" in "".join(warned)) == (
+            bool(warned) and typ == "CPS4")
+        off = [r for r in conv.reduced_physics if "starts it from that step's displacements" in r and "NLGEOM" in r]
+        assert off == ([flag.format(proc)] if off else []) and bool(off) == ("increments before the last are wrong" in "".join(warned))
+        return bool(warned), bool(off)
+    for typ in ("CPS4", "CPS4R"):
+        for steps, want in (([buckle, static], (True, False)), ([static, buckle, static], (True, False)),
+                            ([buckle, _deck_step("Frequency\n1"), static], (True, False)),
+                            ([buckle, moved], (True, True)), ([static, buckle, moved], (True, True)),
+                            # held before the *BUCKLE step, or by its own card in a first one
+                            ([moved, buckle, moved], (True, False)),
+                            ([_deck_step("Buckle\n1", move.format("")), moved], (True, False)),
+                            ([static, _deck_step("Buckle\n1", move.format("")), moved], (True, True)),
+                            # nothing iterates, or not from there
+                            ([static, buckle], (False, False)), ([buckle, _deck_step("Static", push)], (False, False)),
+                            ([buckle, _deck_step("Static", push), moved], (False, False)), ([static, moved], (False, False))):
+            assert run(steps, typ) == want, (typ, steps)
+        assert run([buckle, _deck_step("Static", move.format(", amplitude=UP"), nl)], typ, amp) == (True, False)
+    assert run([buckle, _deck_step("Visco, cetol=1.E-3", push, nl)], proc="VISCO") == (True, False)
+    # the steps warned of on their own are farther off after a doubled load
+    for typ, twice in (("CPS4", True), ("CPS4R", False)):
+        for proc in ("Dynamic\n0.1, 1.", "Frequency\n1", "Buckle\n1"):
+            _, conv, rep = convert_str(_plane_square(typ).replace("*Solid", "*Density\n1.\n*Solid") + static + buckle + _deck_step(proc))
+            name = proc.split("\n")[0].upper()
+            assert (f"*{name} (step 3) after the *BUCKLE step 2: the displacements ccx starts it from are twice those"
+                    in rep.text()) == twice, (typ, proc)
+            assert [r for r in conv.reduced_physics if r.startswith(f"*{name} step after a *BUCKLE")], (typ, proc)
+    # the deck with the *BUCKLE step last says nothing of it
+    _, _, rep = convert_str(_plane_square("CPS4") + static + buckle)
+    assert "after the *BUCKLE step" not in rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

@@ -41,6 +41,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   warns and marks the results as reduced physics. It now also warns, for every kind of element,
   of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
   low there after heating and too high after cooling.
+* **A nonlinear step after a buckling step is now warned of.** CalculiX starts such a step from
+  the displacements the buckling load caused, not from the state before the buckling step. That
+  does no harm while they are small; where they are large, CalculiX can stop or end a few per cent
+  off, sooner in the 2-D models whose buckling load is now written twice as large. The warning
+  names both steps and says what helps: put the buckling step last, or in a deck of its own.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -150,6 +155,20 @@ entries. The GitHub release notes use the same section. A version with many chan
   degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
   temperatures differ from the initial ones, or may (a step that solves for them), and a material
   in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
+* **`NLGEOM` static steps after a `*BUCKLE` step.** At the end of a `*BUCKLE` step ccx holds the
+  displacements of the step's load alone (`arpackbu.c`), so the step after a doubled load starts
+  from twice as far: exactly what the load itself, given twice as large, leaves behind. The loads,
+  boundary values and temperatures do not carry on. Measured on ccx 2.23 and 2.24 with a `CPE8R`
+  cantilever, with and without a preload: a `*STATIC` step without `NLGEOM` is right to the last
+  digit; one with `NLGEOM` ends within 0.2 % where the buckling load moved the tip by up to a
+  tenth of the length; from a fifth on it can end up to 6 % off or stop with 'too many cutbacks'.
+  A displacement prescribed on a node that was free ramps from there as well, so every increment
+  but the last is wrong (-0.0062 for -0.0005 in the first of four), unless it has an `*AMPLITUDE`.
+  Such steps (`*STATIC` and `*VISCO`, every element type) are now warned of; with such a
+  displacement, or in a model with contact, also reduced physics. For `*DYNAMIC` and perturbation
+  `*FREQUENCY` and `*BUCKLE` steps after a `*BUCKLE` step, which were warned of before, a note
+  says that a doubled load puts them farther off. No converted card changes. New check
+  `buckle_later_steps`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
