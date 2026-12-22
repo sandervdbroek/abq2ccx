@@ -244,7 +244,9 @@ TRANSLATED = {
         "`NORMALIZATION=DISPLACEMENT` noted (ccx mass-normalizes). "
         "The step's `*CLOAD` / `*DLOAD` / `*DSLOAD` are commented out: Abaqus ignores them. On "
         "`CPE8R` / `CPS8R` / `CAX8R` / `CPE6` / `CPS6` / `CAX6` warned: ccx 2.23 integrates their "
-        "mass at 2 x 2 / 3 points, Abaqus fully (frequencies up to a few % high on coarse meshes).",
+        "mass at 2 x 2 / 3 points, Abaqus fully (frequencies up to a few % high on coarse meshes). "
+        "A static step without `NLGEOM` after it in a model with contact or a nonlinear material warned, "
+        "reduced physics: ccx solves it linearly.",
     "*MATRIX GENERATE / *MATRIX OUTPUT": "→ `*FREQUENCY, SOLVER=MATRIXSTORAGE` as the last step, "
         "for the whole model: ccx writes the stiffness and mass to `<job>.sti` / `<job>.mas` and "
         "each row's node.direction to `<job>.dof` (its own format, the free DOFs only), then "
@@ -259,7 +261,11 @@ TRANSLATED = {
         "twice as large: ccx uses half their stress stiffness there (factors twice too high); beside "
         "other elements, or with a load that has no number to double, warned, reduced physics. After a "
         "preload that also changes the temperatures warned, reduced physics: ccx adds its thermal "
-        "strain to the buckling load. A `*BUCKLE` step, or the step after a `*STEP, PERTURBATION` "
+        "strain to the buckling load. Springs in the step warned, reduced physics: ccx counts their "
+        "stiffness twice. An `NLGEOM` static step after it is warned: ccx starts its "
+        "iterations from the displacements of the buckling load; so is one without `NLGEOM` in a model "
+        "with contact or a nonlinear material, which ccx solves linearly then. With a `*DEFORMATION "
+        "PLASTICITY` or `*MOHR COULOMB` material warned, reduced physics: ccx crashes. A `*BUCKLE` step, or the step after a `*STEP, PERTURBATION` "
         "one, that would hold no body load once an earlier step held one gets a zero `GRAV` line "
         "(ccx 2.23 aborts after such a step). Its `*TEMPERATURE`, which ccx refuses there, is "
         "commented out: Abaqus scales the change with the factor (thermal buckling), reduced physics. "

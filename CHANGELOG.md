@@ -46,6 +46,24 @@ entries. The GitHub release notes use the same section. A version with many chan
   twice on every surface that does not lie square to a global axis. On some surfaces at 45
   degrees it even stops without a message. The converter now warns, marks the results as
   reduced physics, and says how to put it right in the converted deck.
+* **Steps after a buckling or frequency step are now warned of where CalculiX gets them wrong.**
+  After such a step CalculiX stops iterating: a static step without `NLGEOM` runs straight through
+  a contact, or with the initial stiffness of a rubber or foam, or crashes with some materials. A
+  step with `NLGEOM` after a buckling step does iterate, but starts from the displacements the
+  buckling load caused, which can make it stop or end off where they are large, sooner in the 2-D
+  models whose buckling load is now written twice as large. The warnings name the steps and say
+  what helps: a deck of its own for the buckling or frequency step, or, after a frequency step,
+  `NLGEOM` on the static step.
+* **Springs in a buckling step are flagged.** CalculiX counts the stiffness of every spring twice
+  when it computes buckling factors, so a structure that springs brace seems stronger than it is
+  (a braced column: 435 for 287). A two-node spring that itself carries load gives factors that
+  also change with the size of the load. The converter now warns, marks the results as reduced
+  physics, and says when half the stiffness gives the right factors, what to write for a nonlinear
+  spring and how to check the rest.
+* **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
+  only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
+  CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
+  coupling or an equation moves such a node, it warns before the run and names what to hold.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -182,6 +200,65 @@ entries. The GitHub release notes use the same section. A version with many chan
     `NLGEOM` step; the way round it needs `*DLOAD, OP=NEW`.
   - Elements that `*MODEL CHANGE` has removed do not count. `*MATRIX GENERATE` steps are warned
     too. No card changes. New check `frequency_pressure_stiffness`.
+* **Steps after a `*BUCKLE` or `*FREQUENCY` step.** At the end of a `*BUCKLE` step ccx holds the
+  displacements of the step's load alone (`arpackbu.c`), so the step after a doubled load starts
+  from twice as far: exactly what the load itself, given twice as large, leaves behind. The loads,
+  boundary values and temperatures do not carry on. Measured on ccx 2.23 and 2.24 on cantilevers,
+  against the same deck without the `*BUCKLE` step: a `*STATIC` step with `NLGEOM` ends within 0.2
+  % where the buckling load moved the tip by up to a tenth of the length; from a fifth on it can
+  stop with 'too many cutbacks' or end off (5.9 % in a step of one increment that holds a
+  preload), and so it can after a small buckling load under a strong pressure that turns with the
+  surface. A boundary condition of a node that was free ramps from there as well, a new support
+  too, so every increment but the last is wrong (-0.0062 for -0.0005, and 0.570 for 0.0054, in the
+  first of four), unless it has an `*AMPLITUDE`. Such steps (`*STATIC`, `*VISCO` and (un)coupled
+  temperature-displacement, every element type) are now warned of; with such a boundary condition,
+  or in a model with contact, also reduced physics. A coupled step without `NLGEOM` is warned of
+  only for these two. For `*DYNAMIC` and perturbation `*FREQUENCY` and `*BUCKLE` steps after a
+  `*BUCKLE` step, which were warned of before, a note says that a doubled load puts them farther
+  off. A `*STATIC` or `*VISCO` step without `NLGEOM` has another problem, after a `*FREQUENCY`
+  step too: ccx iterates it for a contact pair or a nonlinear material only until such a step
+  (`frequencys.f`, `buckles.f`), then solves it linearly. It is right to the last digit with
+  elastic materials and no contact. A tip pushed against a block that stops it at 0.050 ends at
+  0.097; a `*HYPERELASTIC` or `*HYPERFOAM` material keeps its initial stiffness (0.0138 for
+  0.0044); with a `*DEFORMATION PLASTICITY`, `*MOHR COULOMB` or `*USER MATERIAL` ccx crashes, with
+  the first two in a `*BUCKLE` step already. Now warned, reduced physics, up to the next step that
+  brings the iterations back (`NLGEOM`, `*DYNAMIC`, heat transfer or (un)coupled); with `NLGEOM`
+  on the step the results are right again after a `*FREQUENCY` step, but after a `*BUCKLE` step
+  only where its load is small, as above. No converted card changes. New checks
+  `buckle_later_steps` and `lost_iterations`.
+* **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
+  time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
+  of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, also
+  after a preload step and also those written for connectors with elasticity
+  (probed on ccx 2.23 and 2.24, a clamped column with a spring of 20 across its top: 434.6, the closed
+  form of a spring of 40, 435.4; of 20: 286.8). With half the stiffness written for linear springs the
+  factor is right (286.5) where they carry little of the load. Of a `NONLINEAR` spring ccx takes the
+  slope of the table at zero twice, of a `SPRINGA` the slope at zero plus the slope at its preload, where
+  Abaqus takes the slope at its preload: once a step has loaded it, no factor on the table is right (a
+  table that softens: 434.4 as written and 286.4 with half the forces, for 172.8), but a linear spring
+  of half the slope at its preload is (172.6). The loads now written twice as large on 2-D elements
+  do not change any of this (a `CPE8R` column: 365.0 for 232.3, 231.9 with half the stiffness). A
+  `SPRINGA` that carries load is wrong either way:
+  the stiffness of its force enters once, unscaled, so a column that props a pin-ended strut buckles at
+  127 for 70.8, and the factor times the load falls from 128 to 79 as the load grows to 60. The
+  factors come out too high, which is unsafe. Neither fault has an exact form in ccx, so no card
+  changes; the warning gives the half stiffness and, for a loaded `SPRINGA`, an `NLGEOM` `*STATIC`
+  step on a slightly imperfect model (70.7). Springs without stiffness, those between held nodes, and
+  those a `*MODEL CHANGE` removed in the step or before it are not warned of. New check `buckle_springs`.
+* **Plane and axisymmetric models: nodes that only springs, dashpots, gaps, connectors or point masses
+  use are held out of the plane** where a spring, dashpot, gap or connector is on them. Held by the
+  deck in DOFs 1 and 2 (or on in-plane springs), such a node was free in DOF 3 without stiffness: ccx
+  exited with 255 and no message, or gave a point mass a 0 Hz mode. The constraint is model data, repeated
+  after a `*BOUNDARY, OP=NEW` that would release it, and acts on whichever local axis lies along z
+  under a `*TRANSFORM` (none: warned). It does not depend on the order of an element's nodes, also for
+  `DASHPOT1`, `DASHPOT2` and springs on a `*TRANSFORM`, for which the converter writes a node of its own. A
+  `*TIE` slave on such a spring, silently wrong before where the far end was loose (displacements of
+  4e13), is right now. Left as they are: 3-D models, and a spring that leaves the plane or acts in DOF 3.
+  ccx still stops where a constraint moves the node or a force pushes it out of the plane: on a
+  `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling or, in
+  axisymmetric models, a `*DISTRIBUTING` one, and an `*EQUATION` in DOF 3. The converter now warns of
+  these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed).
+  New check `plane_spring_nodes`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
