@@ -118,7 +118,7 @@ CalculiX accepts these as-is (keywords of the ccx 2.22 manual and the 2.23 relea
 
 | Keyword | Note |
 | --- | --- |
-| `*USER ELEMENT` | *USER ELEMENT: an Abaqus user element (its UEL / VUEL subroutine) has no ccx counterpart: ccx 2.23 reads a type starting with U1 as its own beam element U1 and any other as a substructure, and stops on both; the card and its elements are kept as written. |
+| `*USER ELEMENT` | *USER ELEMENT: an Abaqus user element (its UEL / VUEL subroutine) has no ccx counterpart, so ccx stops. ccx 2.23 reads a type starting with U1 as its own beam element U1 and any other as a substructure, and stops on both; the card and its elements are kept as written. |
 
 ## Same name, different meaning (warned)
 
