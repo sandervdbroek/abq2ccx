@@ -10114,6 +10114,7 @@ CCX_BUGS = {
                     "CAX8R elements",
     "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
                      "stresses",
+    "spring_buckle": "*BUCKLE counts the stiffness of SPRING1 / SPRING2 / SPRINGA elements twice",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -25143,7 +25144,7 @@ def buckle_spring_deck(kind, k, strut=False):
 
 @check("buckle_springs", "a clamped column braced at its top by a spring: ccx's *BUCKLE counts the spring twice "
        "(flagged), half the stiffness gives the closed form, also on CPE8R with its loads doubled; "
-       "beside a pin-ended SPRINGA strut the factor is far too high (flagged)")
+       "beside a pin-ended SPRINGA strut the factor is far too high (flagged)", bug="spring_buckle")
 def check_buckle_springs(ccx, env, tmp, shared):
     ei, length = 1.0e6 * 0.5 ** 4 / 12, 10.0
 
@@ -25181,6 +25182,8 @@ def check_buckle_springs(ccx, env, tmp, shared):
     flat, flat_half = factor("plane", 20.0) * 0.3, factor("plane_half", 10.0) * 0.3
     flat_err = max(abs(flat / closed(40.0, 3125.0) - 1), abs(flat_half / closed(20.0, 3125.0) - 1))
     ok = twice < 5e-3 and right < 5e-3 and 1.75 < prop / truth < 1.85 and flat_err < 5e-3
+    bug_seen("spring_buckle", True if twice < 5e-3 else
+             False if max(abs(x / closed(20.0) - 1) for x in full.values()) < 5e-3 else None)
     print(f"{'PASS' if ok else 'FAIL'}  buckle_springs (a column braced by a spring of 20, flagged): ccx "
           f"{full['SPRING1']:.5g}, {full['SPRING2']:.5g}, {full['SPRINGA']:.5g}, the closed form of a spring of 40 "
           f"({closed(40.0):.5g}), not of 20 ({closed(20.0):.5g}); with 10 written {half['SPRING1']:.5g}, within "
