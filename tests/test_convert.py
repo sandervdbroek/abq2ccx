@@ -37552,6 +37552,91 @@ def test_buckle_after_a_preload_with_temperatures_warned():
         "them): where they are not the initial ones, ccx's factors are wrong" in rep.text()
 
 
+def test_frequency_pressure_load_stiffness_flagged():
+    # about an NLGEOM base state Abaqus' *FREQUENCY includes the load stiffness of its pressures; ccx 2.23
+    # and 2.24 add it twice on every face not square to a global axis (probed against a ccx with that put
+    # right: the frequencies of these decks differ exactly where the converter warns)
+    flag = "load stiffness of a pressure in a *FREQUENCY step (ccx counts it twice on faces not square to a " \
+           "global axis)"
+    tail = "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1.\n"
+    sheet = "*Shell Section, elset=E, material=M\n0.05\n" + tail.split("\n", 1)[1]
+    freq = _deck_step("Frequency\n2")
+
+    def deck(typ, xyz, conns, held, turn=0.0, axis=2, end=tail):
+        """The model with its nodes turned ``turn`` degrees about global axis ``axis``."""
+        c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+        i, j = [k for k in range(3) if k != axis]
+        out = ["*Node"]
+        for n, x in enumerate(xyz, 1):
+            x = (list(x) + [0.0])[:3]
+            x[i], x[j] = c * x[i] - s * x[j], s * x[i] + c * x[j]
+            out.append(f"{n}, " + ", ".join("%.12g" % v for v in x))
+        out += [f"*Element, type={typ}, elset=E"] + [f"{e}, " + ", ".join(map(str, k)) for e, k in enumerate(conns, 1)]
+        return "\n".join(out) + "\n" + end + "*Boundary\n" + "".join(f"{n}, 1, {held[1]}\n" for n in held[0])
+    ring = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)]
+    cube = [(x, y, z) for z in (0., 1.) for x, y in ring]
+
+    def hex8(*a):
+        return deck("C3D8", cube, [range(1, 9)], ((1, 2, 3, 4), 3), *a)
+
+    def flat(*a):
+        return deck("S4", ring, [range(1, 5)], ((1, 4), 6), *a, end=sheet)
+
+    def beside(x, z):                   # a flat shell, pressed, and its neighbour from x = 1 to (x, z)
+        return deck("S4", ring + [(x, 0., z), (x, 1., z)], [(1, 2, 3, 4), (2, 5, 6, 3)], ((1, 4), 6), end=sheet)
+
+    def axi(typ, foot=2.0):
+        c = [(1., 0.), (foot, 0.), (2., 1.), (1., 1.)]
+        if typ[3] == "8":
+            c += [((p[0] + q[0]) / 2, (p[1] + q[1]) / 2) for p, q in zip(c, c[1:] + c[:1])]
+        return deck(typ, c, [range(1, len(c) + 1)], ((1, 4), 2))
+
+    def static(load, head=", nlgeom", card="*Dload"):
+        return _deck_step("Static", f"{card}\n{load}\n", head)
+    p4, p, p2, p3 = (static(f"{t}, 2.") for t in ("E, P4", "E, P", "E, P2", "E, P3"))
+    for text, off in (
+            (hex8(), 0), (hex8(90.), 0), (hex8(30., 0), 0), (hex8(30.), 1), (hex8(0.001), 1),
+            (flat(), 0), (flat(30.), 0), (flat(30., 0), 1)):
+        text += p if "S4" in text else p4
+        _, conv, rep = convert_str(text + freq)
+        assert (flag in conv.reduced_physics) == bool(off), text
+        assert ("*FREQUENCY under a pressure: the frequencies are off, as ccx counts its load stiffness twice on "
+                "the loaded face. " in rep.text()) == bool(off), text
+    # a smooth neighbour tilts the nodes ccx expands a flat shell from, one round a corner does not
+    for z, off in ((0., 0), (0.17, 1)):
+        assert (flag in convert_str(beside(2., z) + static("1, P, 2.") + freq)[1].reduced_physics) == bool(off), z
+    assert flag not in convert_str(beside(1., 1.) + static("1, P, 2.") + freq)[1].reduced_physics
+    # axisymmetric and plane elements: a cylinder is flat in ccx's CAX4, curved in its CAX8R
+    for text, off in ((axi("CAX4") + p2, 0), (axi("CAX4", 2.3) + p2, 1), (axi("CAX8R") + p2, 1),
+                      (axi("CAX8R") + p3, 0), (axi("CPS4") + p2, 0), (axi("CPS4", 2.3) + p2, 1)):
+        assert (flag in convert_str(text + freq)[1].reduced_physics) == bool(off), text
+    # a CAX8 edge parallel to the axis: at 5 of its 9 integration points only
+    for text, off in ((axi("CAX8") + p2, 1), (axi("CAX8", 2.3) + p2, 0), (axi("CAX8R") + p2, 0)):
+        assert ("(9/14 of it on a CAX8 edge parallel to the axis" in " ".join(convert_str(text + freq)[2].text().split())) == bool(off)
+    # only a pressure in force in the base state, and only where ccx gets PERTURBATION for NLGEOM's sake
+    amp = "*Amplitude, name=A\n0., 0., 0.5, 1., 1., 0.\n"
+    for steps in (static("E, P4, 2.", ""), static("7, 1, 1.", card="*Cload"), p4 + static("", card="*Dload, op=NEW"),
+                  amp + static("E, P4, 2.", card="*Dload, amplitude=A")):
+        assert flag not in convert_str(hex8(30.) + steps + freq)[1].reduced_physics, steps
+    assert flag in convert_str(hex8(30.) + p4 + static("7, 1, 1.", card="*Cload") + freq)[1].reduced_physics
+    # ccx has another state and other loads after a *BUCKLE step (warned as that), and no pressure at all after a
+    # *STEADY STATE DYNAMICS step (probed: 1.2952 for 1.3051 on a cantilever, right with the pressure given again)
+    buckle, ssd = _deck_step("Buckle\n1", "*Dload\nE, P4, 1.\n"), _deck_step("Steady State Dynamics\n0.1, 1., 3")
+    assert flag not in convert_str(hex8(30.) + p4 + buckle + freq)[1].reduced_physics
+    assert flag in convert_str(hex8(30.) + p4 + freq + buckle)[1].reduced_physics
+    left = "load stiffness of a pressure left out of a *FREQUENCY step (a *STEADY STATE DYNAMICS step before it drops " \
+           "the loads in ccx)"
+    for turn in (0., 30.):
+        _, conv, rep = convert_str(hex8(turn) + p4 + freq + ssd + freq)
+        assert left in conv.reduced_physics and (flag in conv.reduced_physics) == bool(turn)
+        assert ("deck, but half of it where a face is not flat" in rep.text()) == bool(turn)
+    # a traction written as a pressure; a *MATRIX GENERATE step
+    trac = "*Surface, name=S\nE, S4\n" + static("S, TRVEC, 2., %.12g, 0.5, 0." % math.cos(math.pi / 6), card="*Dsload")
+    assert flag in convert_str(hex8(30.) + trac + freq)[1].reduced_physics
+    _, conv, _ = convert_str(hex8(30.) + p4 + _deck_step("Matrix Generate, stiffness, mass"))
+    assert flag.replace("*FREQUENCY", "*MATRIX GENERATE") in conv.reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

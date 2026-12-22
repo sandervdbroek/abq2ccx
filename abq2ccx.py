@@ -41493,6 +41493,9 @@ class _Loads:
                 ["** " + x for x in rest] if rest else []) + ["*END STEP"]
         self.emit.begin_step(self.emit.no in self._restore_from, self.emit.no in self._modal_held,
                              self.emit.no in self._sp_add)
+        if proc == "FREQUENCY" and "PERTURBATION" in params and cur.nlgeom:
+            self._warn_pressure_stiffness("MATRIX GENERATE" if id(cur.procedure) in self._matrix_steps
+                                          else "FREQUENCY")
         for b in inner:
             if b.keyword == "END STEP" or b.keyword in GEOM_KW:
                 continue
@@ -45973,6 +45976,109 @@ class _Loads:
             got = frozenset((e, label, case) for e in eids) if eids else frozenset({(name, label, case)})
         self.emit.dl_memo[what] = got
         return got
+
+    def _is_sheet(self, e: int) -> bool:
+        """Whether ccx expands element ``e`` from its mid-surface: a shell or a membrane."""
+        typ = ccx_type(self.geom.elements[e][0])
+        return typ in SHEET_SHELLS or typ.startswith("M3D")
+
+    def _face_on_axis(self, e: int, face: str, at: Dict[int, List[int]]) -> Optional[bool]:
+        """Whether face ``face`` (1..6; "": a shell's or membrane's) of element ``e`` is flat and
+        square to a global axis as ccx 2.23 / 2.24 expands it, at every integration point, by the
+        test of its shape functions (shape4q.f, shape8q.f, shape3tri.f, shape6tri.f: a component
+        of the area vector below 1e-10 counts as zero); None where the converter does not know the
+        face.  An axisymmetric edge of 3 nodes parallel to the axis is not: ccx makes it a curved
+        face.  Nor is a shell's where a smooth neighbour (``at``: the elements at its nodes) or a
+        *NORMAL tilts its nodes' normals, as ccx puts the face half the thickness along them."""
+        got, why = self._load_faces([e], face, shell_reference=True)
+        if why:
+            return None
+        nodes, kind, _, axi = got[0][:4]
+        xyz = [self.geom.nodes[n] for n in nodes]
+        span = [max(x[i] for x in xyz) - min(x[i] for x in xyz) for i in range(2 if kind == "line" else 3)]
+        size = max(span) / (1.0 if len(nodes) in (3, 6) and kind == "area" else 4.0)
+        flat = [i for i, d in enumerate(span) if d * size < 1e-10]
+        if not flat or (axi and flat == [0] and len(nodes) == 3):
+            return False
+        if not face:
+            for n in nodes:
+                own = self._shell_node_normal(e, n)
+                others = [self._node_normals[n]] if n in self._node_normals else [
+                    self._shell_node_normal(x, n) for x in at.get(n, ()) if x != e and self._is_sheet(x)]
+                # (ccx takes the mean of normals up to 20 degrees apart: _ccx_knot)
+                if own is None or any(v is None or 1e-9 < vnorm(vcross(own, v)) < 0.35 for v in others):
+                    return False
+        return True
+
+    def _warn_pressure_stiffness(self, card: str) -> None:
+        """A *FREQUENCY step (``card``; or a *MATRIX GENERATE one) about an NLGEOM base state with
+        pressures: Abaqus and ccx both include their load stiffness (Abaqus 2017, "Natural
+        frequency extraction"), but ccx 2.23 and 2.24 add it twice on every face that is not square
+        to a global axis (_face_on_axis): their shape functions give each global derivative along
+        the face as if the third coordinate depended on the other two, so two of the three products
+        in the load stiffness (e_c3d.f) are each the whole of it.  Probed on both versions, on
+        solids, shells, plane and axisymmetric elements: a model turned 30 or 0.001 degrees changes
+        its frequencies; a ring at half its buckling pressure 0.383 of the unloaded square of the
+        frequency, 0.500 with half the pressure given in the *FREQUENCY step (the load stiffness
+        alone), the closed form 0.495.  After a *STEADY STATE DYNAMICS step, which drops the
+        *DLOADs, ccx has none of it (probed: 1.2952 for 1.3051 on a CPE4 and a C3D8 cantilever),
+        until they are given again.  Nothing is said after a *BUCKLE or *MODAL DYNAMIC step, whose
+        state and loads ccx takes instead (_perturbation_after_buckle warns), nor of pressures
+        written as nodal forces, which are warned under NLGEOM already.  ccx's *BUCKLE leaves the
+        term out (_plan_buckle_steps), and its NLGEOM steps never use it (they converge to the
+        right state)."""
+        before = next((s.proc for s in reversed(self.steps.steps[:self.emit.no - 1])
+                       if s.proc != "FREQUENCY"), None)
+        if before in ("BUCKLE", "MODAL DYNAMIC"):
+            return
+        pressed: set = set()                # (element, face; "": a shell's or membrane's)
+        unknown = False
+        for state in self.emit.dl_state.values():
+            for _line, _kept, what, later in (x for entries in state.values() for x in entries):
+                if not re.fullmatch(r"P[1-6]?", what[1].strip().upper()):
+                    continue
+                try:            # (an amplitude that ends at 0 leaves no pressure in force)
+                    if later is not None and pf(later[0].split(",")[2]) == 0.0:
+                        continue
+                except (ValueError, IndexError):
+                    pass
+                for e, label, *_ in self._dl_faces(what):
+                    if e not in self.geom.elements:
+                        unknown = True          # (a set the converter cannot list)
+                        continue
+                    pressed.add((e, "" if self._is_sheet(e) else label[1:2]))
+        sheets = {n for e, face in pressed if not face for n in self.geom.elements[e][1]}
+        at = self._elements_at(sheets) if sheets else {}
+        off = sum(not self._face_on_axis(e, face, at) for e, face in pressed)
+        dropped = before == "STEADY STATE DYNAMICS" and bool(pressed or unknown)
+        if not (off or unknown or dropped):
+            return
+        # (a CAX8 edge parallel to the axis: 5 of the 9 integration points of ccx's face are off the axes)
+        edges = [self._load_faces([e], face, shell_reference=True)[0] for e, face in pressed
+                 if ccx_type(self.geom.elements[e][0]) == "CAX8"]
+        ninths = any(got and len({round(self.geom.nodes[n][0], 9) for n in got[0][0]}) == 1 for got in edges)
+        wrong = "the stiffness matrix is" if card != "FREQUENCY" else "the frequencies are"
+        where = "the loaded faces that are not square to an axis" if not off else \
+            f"{off} of the {len(pressed)} loaded faces" if off < len(pressed) else \
+            f"all {off} loaded faces" if off > 1 else "the loaded face"
+        kept = "after an NLGEOM step (the load turns with the surface as the model vibrates)"
+        self.report.warn(
+            f"*{card} under a pressure: {wrong} off, as ccx " +
+            (f"leaves out its load stiffness here. Abaqus includes it {kept}, but the *STEADY STATE DYNAMICS step "
+             f"before this one drops the loads in ccx. To put it right, give the pressure again on a *DLOAD card in "
+             f"this step of the ccx deck" +
+             (f", but half of it where a face is not flat and square to a global axis (here {where}), as ccx counts "
+              f"it twice there" if off or unknown else "") if dropped else
+             f"counts its load stiffness twice on {where}. Abaqus includes it once {kept}; ccx 2.23 and 2.24 double "
+             f"it on every face that is not flat and square to a global axis (probed: a ring at half its buckling "
+             f"pressure, frequency 12 % too low). To put it right, give half the pressure on those faces on a *DLOAD "
+             f"card in this step of the ccx deck") +
+            (" (9/14 of it on a CAX8 edge parallel to the axis, which ccx counts 14/9 times)" if ninths else "") +
+            ". That changes the load stiffness alone, and stays in force in the steps after.", once=True)
+        self._reduces(f"load stiffness of a pressure left out of a *{card} step (a *STEADY STATE DYNAMICS step "
+                      f"before it drops the loads in ccx)" if dropped else
+                      f"load stiffness of a pressure in a *{card} step (ccx counts it twice on faces "
+                      f"not square to a global axis)")
 
     @staticmethod
     def _loads_again(left: List[Tuple[object, frozenset, Optional[tuple]]], taken: Dict[tuple, tuple],

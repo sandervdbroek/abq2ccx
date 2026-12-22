@@ -41,6 +41,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   warns and marks the results as reduced physics. It now also warns, for every kind of element,
   of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
   low there after heating and too high after cooling.
+* **Frequencies under pressure are flagged where CalculiX gets them wrong.** When a pressurised
+  structure vibrates, the pressure turns with its surface, and CalculiX counts that effect
+  twice on every surface that does not lie square to a global axis. The converter now warns,
+  marks the results as reduced physics, and says how to put it right in the converted deck.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -150,6 +154,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the
   temperatures differ from the initial ones, or may (a step that solves for them), and a material
   in use has an `*EXPANSION` other than 0. New check `buckle_heated_preload`.
+* **`*FREQUENCY` under the pressure of an `NLGEOM` step warned, reduced physics, on faces off
+  the global axes.** Abaqus includes the pressure's load stiffness there, and so does ccx, but
+  ccx 2.23 and 2.24 add it exactly twice on every face that is not flat and square to a global
+  axis. Probed on solids, shells, plane and axisymmetric elements: turning a model by 30 or
+  0.001 degrees changes its frequencies, and a ring at half its buckling pressure has 0.383 of
+  the unloaded square of the frequency (closed form 0.495). The warning gives the number of
+  such faces; a model whose loaded faces are all square to an axis gets none. It names the way
+  round it: half the pressure on those faces, on a `*DLOAD` card in the ccx deck's
+  `*FREQUENCY` step, changes the load stiffness alone (the ring: 0.500). A `*FREQUENCY` step
+  after a `*STEADY STATE DYNAMICS` step, where ccx has dropped the pressure and so leaves the
+  term out, is warned on any face. `*MATRIX GENERATE` steps are warned too. No card changes. New
+  check `frequency_pressure_stiffness`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
