@@ -13,7 +13,48 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **More ties are decided by the converter, and boundary conditions on tied nodes no longer
+  loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
+  shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
+  on nodes with a local coordinate system. A boundary condition on a slave node used to drop the
+  tie there; now both hold. A solid part tied to the nodes of a rigid body or a kinematic coupling
+  now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
+  and followed a turning body only linearly when it was the master. The warning that printed
+  reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
+
 ### Details
+
+* **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
+  the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
+  * *Rigid bodies and couplings.* On a tie of solids (a `*TIE` or a tied `*CONTACT PAIR`), the
+    nodes tied to nodes of one `*RIGID BODY` or kinematic coupling of all three translations alone
+    join that body, moved onto the master unless `ADJUST=NO`. ccx makes no tie equation for a
+    slave node that a body moves (the loaded part floated, 1e13 times the displacements, or
+    ccx stopped), and ties to a turning master linearly (2e-2 to 2e-1 off in `NLGEOM`). A node with
+    a `*BOUNDARY`, `*TRANSFORM` or `*EQUATION` of its own, or of two bodies, cannot join: the tie stays
+    a `*TIE`, now warned and flagged as reduced physics where slave nodes stay untied. New check
+    `tie_rigid_members`.
+  * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
+    degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
+    (up to 0.4 off); it is exact now. New check `tie_transformed_nodes`.
+  * *Membranes, shared nodes, plane and axisymmetric elements.* A slave surface of membranes on
+    solid faces, one of solid faces whose nodes shells or membranes share (or of both), and `CPS`,
+    `CPE` and `CAX` elements tied to each other are equations, in Abaqus/Standard decks without a
+    temperature step. With a boundary condition on slave nodes ccx's tie was 0.01 to 12 times the
+    displacements off; the equations equal the merged mesh (plane stress: 2e-2, as ccx's merged
+    nodes share the expanded thickness). Without one the answers are as before, but for slave
+    nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
+    before, flagged; 5e-4 at most now), and for solid faces that share nodes with a shell, which
+    get the surface-to-surface weights of every solid tie: with slave faces 2.7 times as large as
+    the master's, 0.08 instead of 0.47 off a fine mesh when pulled apart; elsewhere up to 0.02
+    farther than before. Membranes and plane elements keep ccx's node-to-surface weights. New check
+    `tie_held_slaves`; `tie_2d_faces` now asks for the merged answer to 1e-9 in axisymmetric
+    models too.
+  * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
+    counts only the master nodes a slave node is tied to, not the whole surface.
+  * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
+    `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
+    generalized plane strain elements.
 
 ## 1.8.1 (November 2026)
 
