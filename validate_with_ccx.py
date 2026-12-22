@@ -14468,6 +14468,86 @@ def check_tie_transformed_nodes(ccx, env, tmp, shared):
     return failures
 
 
+def tie_unlike_deck(kind, ns, nm, merged=False):
+    """Two unit cubes of C3D8I, the upper (ns x ns x ns, the slave) on the lower one (nm x nm x nm), whose
+    base is held; ``merged``: one mesh through both, no tie.  ``kind``: "S4 web" / "M3D4 skin" (a sheet on
+    the upper cube's nodes, on its y = 0 side / its tied face) or "*TRANSFORM" (oblique, on its tied
+    nodes).  Step 1 pulls the top (z), step 2 shears it (x), by a uniform traction's nodal loads.
+    Returns the deck and node -> coordinates."""
+    xyz, els, at = {}, {}, {}
+    for name, n, z0 in (("A", nm, 0.0), ("B", ns, 1.0)):
+        below = at
+        at = {}
+        for k, j, i in itertools.product(range(n + 1), repeat=3):
+            if merged and name == "B" and k == 0:
+                at[i, j, k] = below[i, j, n]
+                continue
+            at[i, j, k] = len(xyz) + 1
+            xyz[len(xyz) + 1] = (i / n, j / n, z0 + k / n)
+        els[name] = [((i, j, k), [at[i + a, j + b, k + c] for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))])
+                     for k, j, i in itertools.product(range(n), repeat=3)]
+    n, grid = ns, list(itertools.product(range(ns), repeat=2))
+    out, eid, ends = ["*HEADING", f"{kind}, {ns} on {nm}", "*NODE"] + [
+        f"{i}, {x:.12g}, {y:.12g}, {z:.12g}" for i, (x, y, z) in xyz.items()], 0, {"A": [], "B": []}
+    for name, side in (("A", nm - 1), ("B", 0)):
+        out.append(f"*ELEMENT, TYPE=C3D8I, ELSET={name}")
+        for ijk, c in els[name]:
+            eid += 1
+            out.append(f"{eid}, " + ", ".join(map(str, c)))
+            if ijk[2] == side:
+                ends[name].append(eid)
+    if "TRANSFORM" not in kind:
+        quads = [[at[i, 0, k], at[i + 1, 0, k], at[i + 1, 0, k + 1], at[i, 0, k + 1]] if "web" in kind else
+                 [at[i, k, 0], at[i + 1, k, 0], at[i + 1, k + 1, 0], at[i, k + 1, 0]] for i, k in grid]
+        out += [f"*ELEMENT, TYPE={kind.split()[0]}, ELSET=SHEET"]
+        out += [f"{eid + i}, " + ", ".join(map(str, q)) for i, q in enumerate(quads, 1)]
+        out += ["*MATERIAL, NAME=MS", "*ELASTIC", "20000., 0.3",
+                f"*{'SHELL' if kind[0] == 'S' else 'MEMBRANE'} SECTION, ELSET=SHEET, MATERIAL=MS", "0.05"]
+    elif not merged:
+        out += ["*NSET, NSET=TIED"] + [str(at[i, j, 0]) for i, j in itertools.product(range(n + 1), repeat=2)]
+        out += ["*TRANSFORM, NSET=TIED", "0.6, 0.64, 0.48, -0.8, 0.48, 0.36"]
+    out += ["*NSET, NSET=ALLN"] + [str(i) for i in xyz] + ["*NSET, NSET=BASE"] + [str(i) for i, p in xyz.items() if p[2] == 0.0]
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SOLID SECTION, ELSET=A, MATERIAL=M",
+            "*SOLID SECTION, ELSET=B, MATERIAL=M"]
+    if not merged:
+        out += ["*SURFACE, NAME=MASTER"] + [f"{e}, S2" for e in ends["A"]] + ["*SURFACE, NAME=SLAVE"]
+        out += [f"{e}, S1" for e in ends["B"]] + ["*TIE, NAME=T, POSITION TOLERANCE=0.01", "SLAVE, MASTER"]
+    out += ["*BOUNDARY", "BASE, 1, 3"]
+    share = [(0.5 if i in (0, n) else 1.0) / n for i in range(n + 1)]
+    for d in (3, 1):
+        out += ["*STEP", "*STATIC", "*CLOAD, OP=NEW"]
+        out += [f"{at[i, j, n]}, {d}, {10 * share[i] * share[j]:.12g}" for i, j in itertools.product(range(n + 1), repeat=2)]
+        out += ["*NODE PRINT, NSET=ALLN, GLOBAL=YES", "U", "*END STEP"]
+    return "\n".join(out) + "\n", xyz
+
+
+@check("tie_unlike_shared_nodes", "ties across unlike meshes whose slave nodes a shell or membrane shares or that have a "
+       "*TRANSFORM: node-to-surface weights, vs a fine merged mesh (a regression guard: ccx's *TIE has them too)")
+def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
+    # these two kinds of tie keep the node-to-surface weights of ccx's own *TIE, which carried them
+    # before they were equations.  Slave 3 x 3 on master 4 x 4 against a merged mesh of 12, in shear:
+    # nearer than the merged mesh of 4, where surface-to-surface weights are farther (pulled apart it is
+    # the other way round: docs/compatibility.md has the refinement series).  ccx's own *TIE passes:
+    # all three results guard the choice of weights (with surface-to-surface ones they fail)
+    review_run = shared["review_run"]
+    failures = 0
+    for i, kind in enumerate(("S4 web", "M3D4 skin", "*TRANSFORM")):
+        got = []
+        for tag, ns, nm, merged in (("tied", 3, 4, False), ("coarse", 4, 4, True), ("fine", 12, 12, True)):
+            text, xyz = tie_unlike_deck(kind, ns, nm, merged)
+            blocks = review_run(text, f"tie_unlike_{i}_{tag}", dat_node_blocks)
+            got.append([{tuple(round(c, 6) for c in xyz[n]): u for n, u in b.items() if n in xyz} for b in blocks or []])
+        fine = got.pop()
+        errs = [[max(math.dist(b[p][:3], f[p][:3]) for p in b if p in f) / max(math.hypot(*u[:3]) for u in f.values())
+                 for b, f in zip(bs, fine)] for bs in got] if all(len(g) == 2 for g in got + [fine]) else [[math.inf] * 2] * 2
+        ok = errs[0][1] < 0.8 * errs[1][1] < math.inf
+        print(f"{'PASS' if ok else 'FAIL'}  tie_unlike_shared_nodes ({kind}{' on the slave nodes' if i == 2 else ' sharing the slave nodes'}, "
+              f"3 x 3 on 4 x 4): off a merged mesh of 12 in shear {errs[0][1]:.2e} (a merged mesh of 4: {errs[1][1]:.2e}), "
+              f"pulled {errs[0][0]:.2e} ({errs[1][0]:.2e})")
+        failures += 0 if ok else 1
+    return failures
+
+
 def tie_web_deck(typ, merged, held):
     """tie_gap_blocks without the gap, with two ``typ`` (S4, M3D4) on the upper block's y = 0 side:
     they share its nodes down to the tied face; ``held``: a BC on two tied nodes of the web in step

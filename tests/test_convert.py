@@ -35827,9 +35827,11 @@ def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
     # its local axes: a turned slave node's rows are written along them, a turned master node goes
     # through its untransformed twin where one equation would hold several of its local DOFs (the
     # plain deck's displacements to the printed digits on 2.23 and 2.24, validate_with_ccx.py
-    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off)
+    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off), with
+    # node-to-surface weights
     plain = overhang_tie(0.0, allfaces=False)
-    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(plain)[0])}
+    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(
+        plain.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"))[0])}
     ax = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
     body, conv, rep = convert_str(plain.replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
                                                 "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n"))
@@ -36122,12 +36124,12 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
     (plan,) = conv.summary().tie_equations
     assert plan["slaves"] == (1, 2, 4, 5) and "*TIE" not in "\n".join(_live(body)) and not conv.reduced_physics
     assert "a slave on membranes" in rep.text() or "matching nodes" in rep.text()
-    # weights as ccx's own tie's on unlike meshes (node to surface; a solid slave: surface to surface)
+    # weights as ccx's own tie's on unlike meshes (node to surface; a solid slave alone: surface to surface)
     off = LM4_SKIN.replace("2, 1., 0., 0.\n", "2, 0.6, 0., 0.\n").replace("5, 1., 1., 0.\n", "5, 0.6, 1., 0.\n")
     _, conv, rep = convert_str(off + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
     row = next(rw for rw in conv.summary().tie_equations[0]["rows"] if rw[0][:2] == (2, 1))
     assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "a slave on membranes" in rep.text()
-    # solid faces whose nodes a shell shares: the solid's rule; a web of an unread section, or a
+    # solid faces whose nodes a shell shares; a web of an unread section, or a
     # truss on such a node: as before
     web = _tie_two_blocks() + "{}*Step\n*Static\n*End Step\n"
     n = {}
@@ -36853,6 +36855,42 @@ def test_tie_surface_to_surface_weights():
            deck.replace("*STATIC\n", "*DYNAMIC, EXPLICIT\n, 1e-5\n").replace("*ELASTIC\n1000., 0.3\n", "*ELASTIC\n1000., 0.3\n*DENSITY\n1e-3\n"))
     for d in n2s:
         assert rows_ok(d), d[-200:]
+
+
+def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
+    # solid slave faces that share nodes with a shell or membrane, and ties with a tied node that
+    # has a *TRANSFORM, keep the node-to-surface weights of ccx's own *TIE, which carried them
+    # before (validate_with_ccx.py tie_unlike_shared_nodes: nearer the fine mesh in shear and
+    # frequency on the usual meshes); a shell, membrane or *TRANSFORM on nodes that are not tied
+    # changes nothing: the surface-to-surface weights of every solid tie
+    deck = _skewed_tie(0.0)
+    xyz = _node_xyz(convert_str(deck)[0])
+    at = {tuple(round(c, 6) for c in q): n for n, q in xyz.items() if n > 50}       # (the plate's nodes)
+    low = {tuple(round(c, 6) for c in q): n for n, q in xyz.items() if n <= 50}
+    s2s = _mortar_rows(deck)
+    n2s = _mortar_rows(deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"))
+    assert set(s2s) == set(n2s) and any(set(s2s[n]) != set(n2s[n]) for n in s2s)
+
+    def sheet(typ, quads, card="SHELL"):
+        return f"*ELEMENT, TYPE={typ}, ELSET=SHEET\n" + "".join(
+            f"{900 + i}, " + ", ".join(map(str, q)) + "\n" for i, q in enumerate(quads)) + \
+            f"*{card} SECTION, ELSET=SHEET, MATERIAL=M\n0.05\n"
+    side = [[at[a, 0.0, 0.0], at[b, 0.0, 0.0], at[b, 0.0, 0.5], at[a, 0.0, 0.5]] for a, b in ((0.4, 0.8), (0.8, 1.2))]
+    face = [[at[0.4, 0.4, z], at[0.8, 0.4, z], at[0.8, 0.8, z], at[0.4, 0.8, z]] for z in (0.0, 0.5)]
+    tr = "*NSET, NSET=TR\n%d\n*TRANSFORM, NSET=TR\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n"
+    shared, turned = "solid faces sharing nodes with shells or membranes", "a tied node with a *TRANSFORM"
+    for extra, why in ((sheet("S4", side), shared), (sheet("M3D4", side, "MEMBRANE"), shared), (sheet("S4", face[:1]), shared),
+                       (sheet("S4", face[1:]), ""), (tr % at[0.8, 0.8, 0.5], ""), (tr % low[0.0, 0.0, -1.0], "")):
+        body, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", extra + "*TIE, NAME=T\n"))
+        rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == 1}
+        assert rows == (n2s if why else s2s) and not conv.reduced_physics, extra
+        assert conv.summary().tie_equations[0]["averaged"] == (not why)
+        assert not why or f"node-to-surface rule: {why})" in " ".join(rep.text().split()), extra
+    # (a turned slave or master node: rows in local DOFs, so the weights by the note and the number of nodes)
+    for n in (at[0.8, 0.8, 0.0], low[1.0, 1.0, 0.0]):
+        _, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", tr % n + "*TIE, NAME=T\n"))
+        assert f"node-to-surface rule: {turned})" in " ".join(rep.text().split())
+        assert not conv.summary().tie_equations[0]["averaged"] and not conv.reduced_physics
 
 
 def rows_ok(deck):

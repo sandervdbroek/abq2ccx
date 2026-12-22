@@ -56,12 +56,15 @@ entries. The GitHub release notes use the same section. A version with many chan
     displacements off; the equations equal the merged mesh (plane stress: 2e-2, as ccx's merged
     nodes share the expanded thickness). Without one the answers are as before, but for slave
     nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
-    before, flagged; 5e-4 at most now), and for solid faces that share nodes with a shell, which
-    get the surface-to-surface weights of every solid tie: with slave faces 2.7 times as large as
-    the master's, 0.08 instead of 0.47 off a fine mesh when pulled apart; elsewhere up to 0.02
-    farther than before. Membranes and plane elements keep ccx's node-to-surface weights. New check
-    `tie_held_slaves`; `tie_2d_faces` now asks for the merged answer to 1e-9 in axisymmetric
-    models too.
+    before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
+    the merged answer to 1e-9 in axisymmetric models too.
+  * *Weights.* The ties of the last two points (a tied node with a `*TRANSFORM`; membranes, solid
+    faces that share nodes with a shell or membrane, plane elements) keep the node-to-surface
+    weights of ccx's own tie, so on unlike meshes too their answers without a boundary condition
+    stay as they were. On those with a `*TRANSFORM` or shared nodes the surface-to-surface weights
+    of the other solid ties were measured, on meshes of 3 on 4 to 12 on 16 elements: up to 2.2
+    times farther from a fine mesh in shear on the coarser ones, nearer when pulled apart. New
+    check `tie_unlike_shared_nodes`.
   * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
     counts only the master nodes a slave node is tied to, not the whole surface.
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under

@@ -40054,7 +40054,7 @@ class _Constraints:
     def _tie_equation_plan(self, slave: str, master: str, b: Block, pair: bool,
                            dofs: Tuple[int, ...], solid: Dict[int, bool],
                            rigid: Optional[set] = None, joined: Optional[set] = None,
-                           dry: bool = False) -> Optional[dict]:
+                           dry: bool = False, nodal: str = "") -> Optional[dict]:
         """The *EQUATIONs of tie line ``slave, master`` of card ``b`` (_plan_tie_equations), or
         None where the line stays ccx's *TIE: elements other than those named below, a tied node
         with a *TRANSFORM whose axes are undefined there, or in a tie of shells or on a rigid
@@ -40088,7 +40088,8 @@ class _Constraints:
         from the actual top or bottom side", Mesh tie constraints; not with NO THICKNESS or a
         node-based slave); a node within the tolerance but off the face (Abaqus' rigid offset),
         or one off it with ADJUST=NO: None (_shell_tie_slave warns).  ``dry``: nothing moved, for
-        _plan_rigid_tie_members.  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
+        _plan_rigid_tie_members; ``nodal``: node-to-surface weights, and why (the line once more,
+        after a tied node with a *TRANSFORM was met).  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
             return None
@@ -40181,13 +40182,26 @@ class _Constraints:
         form = (b.param("TYPE") or "").replace(" ", "").upper()
         # (membranes: node to surface, as ccx's tie; probed, an M3D4 skin's surface-to-surface rows are
         # farther from the fine mesh than those with the skin finer, or twice as coarse, as the solid)
-        skin = not node_based and any(e in self._qmem or self.geom.elements[e][0].upper().startswith("M3D")
-                                      for e in self._surface_elements(slave) if e in self.geom.elements)
-        s2s = not half and not skin and not node_based and not self._explicit_deck and \
+        if not nodal and not node_based:
+            if any(e in self._qmem or self.geom.elements[e][0].upper().startswith("M3D")
+                   for e in self._surface_elements(slave) if e in self.geom.elements):
+                nodal = "a slave on membranes"
+            # So do solid faces that share nodes with shells or membranes, and ties with a tied
+            # node with a *TRANSFORM (below), which were ccx's *TIE before they were equations.
+            # Probed (2.23 and 2.24): two C3D8I cubes, an S4 / M3D4 web or skin or a *TRANSFORM on the
+            # slave's nodes, 3 on 4 to 12 on 16 and 2 : 3 both ways, against a merged mesh of 24.
+            # Surface-to-surface weights converge as a merged mesh does and are nearer when
+            # pulled (56 of 60 cases, up to 14 times), but farther in shear while the finer side has
+            # at most 8 elements (66 of 80, up to 2.2 times; 22 of 40 beyond) and in the first
+            # frequency (57 of 60)
+            elif any(n not in mnodes and not solid.get(n, False) and
+                     any(ccx_type(self.geom.elements[e][0]).startswith("C3D") for e in ne.get(n, ())) for n in nodes):
+                nodal = "solid faces sharing nodes with shells or membranes"
+        s2s = not half and not nodal and not node_based and not self._explicit_deck and \
             all(len(fc[0]) in (3, 4) for fc in faces) \
             and (form == "SURFACETOSURFACE" if pair else form != "NODETOSURFACE")
         why_n2s = ("a shell master (its rigid offsets)" if half else "a node-based slave" if node_based else
-                   "a slave on membranes" if skin else
+                   nodal if nodal else
                    "an Abaqus/Explicit deck (its default)" if self._explicit_deck else
                    "quadratic faces" if not all(len(fc[0]) in (3, 4) for fc in faces) else
                    "a tied contact pair (its default)" if pair and form != "SURFACETOSURFACE" else
@@ -40268,6 +40282,9 @@ class _Constraints:
             if turned and (half or flat or rigid and any(m in rigid for m in [n] + [m for m, _ in ws]) or
                            any(isinstance(self._mpc_frame(m), str) for m in turned)):
                 return None                         # (not probed, or axes undefined: ccx's tie)
+            if turned and s2s:
+                return self._tie_equation_plan(slave, master, b, pair, dofs, solid, rigid, joined, dry,
+                                               "a tied node with a *TRANSFORM")
             if half:                                # u = sum N (u_i + theta_i x d), at knots
                 mid = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))
                 if vdot(vsub(p, mid), off) < 0.25 * vdot(off, off):
