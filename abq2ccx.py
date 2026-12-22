@@ -21386,9 +21386,11 @@ class _Mesh:
     def _find_planar_elements(self) -> None:
         """Record the deck's planar beams/trusses (B21, T2D2, ...) and the element types that
         keep the model from being planar — before the beam-section upgrades retype elements
-        (a B21 with a circular section becomes a B32R with a midside node)."""
+        (a B21 with a circular section becomes a B32R with a midside node).  Also whether the
+        whole model is plane or axisymmetric (``self._flat_model``: _hold_plane_springs)."""
         self._planar_elems = {}
         others: set = set()
+        flat = bool(self._rigid_planar_refs)    # (R2D2 / RAX2 bodies: skins by now)
         skins = set(self.geom.elsets.get(RIGID_SET, []))   # rigid elements' skins (_plan_rigid)
         kinds: Dict[str, Tuple[Optional[str], bool]] = {}   # type -> (planar type, a companion)
         for eid, (typ, _conn) in self.geom.elements.items():
@@ -21401,7 +21403,9 @@ class _Mesh:
                 self._planar_elems[eid] = base
             elif not companion and eid not in self._slabs:
                 others.add(typ.upper())             # (a C3D8I slab is a CPS4I / CPE4I)
+            flat = flat or bool(base) or not typ.upper().startswith(EDGELESS_TYPES)
         self._planar_others = sorted(others)
+        self._flat_model = flat and all(t.startswith(AXISYMMETRIC_PREFIXES + ("DCOUP2D",)) for t in others)
 
     def _plan_planar_constraint(self, blocks: List[Block]) -> None:
         """Keep a planar model's 2-D beams and trusses in their plane.  ccx runs them as 3-D
@@ -52184,6 +52188,195 @@ class _PostPasses:
                          f"the spring changes nothing (validate_with_ccx.py tied_point_mass).", once=True)
         return deck.edited()
 
+    def _hold_plane_springs(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
+        """DOF 3 held on the nodes of a plane or axisymmetric model that only springs, dashpots,
+        gaps and point masses use, where no BC holds it.
+
+        ccx gives every node of a two-node element DOFs 1-3.  It keeps the nodes of plane and
+        axisymmetric elements in their plane, but not such a node: held in DOFs 1 and 2 as in a
+        2-D Abaqus deck, or on in-plane springs, it has no stiffness in DOF 3, and ccx exits 255
+        without a message in any procedure ('matrix found to be singular' in spooles.out; probed:
+        SPRINGA, SPRING2, DASHPOTA and GAPUNI to a held node, on CPS4, CPE4, CAX4, B21 and T2D2).
+        With a point mass on it *FREQUENCY solves, with a 0 Hz mode out of the plane.  Abaqus has
+        no motion out of the plane there: it does not activate DOF 3 between two-dimensional
+        parts, and elsewhere nothing stiffens or loads it (2017 "Spring element library").
+
+        Under a *TRANSFORM the DOF along z is held, whichever it is (none: warned).  A node that a
+        helper node of the converter follows is held too (_line_element: the helper of a DASHPOT1/2,
+        or of a SPRING1/2 under a *TRANSFORM, has the DOFs of the element's first node across the
+        element's line).  Left alone: nodes on which another *EQUATION names that DOF, a constraint
+        of ccx's own eliminates it or a load or spring acts along it (warned where ccx has nothing
+        to hold them, _warn_plane_springs), and the ends of a line element or gap that leaves the
+        plane.  In model data, and after each *BOUNDARY, OP=NEW that leaves it free, as
+        _hold_knot_drilling."""
+        if not self._flat_model or not self._mechanical:
+            return deck
+        lines = ("SPRING", "DASHPOT", "GAP")
+        nodes = {n for t, conn in self.geom.elements.values() if t.upper().startswith(lines) for n in conn}
+        if not nodes:
+            return deck
+        for e, (t, conn) in self.geom.elements.items():
+            if not t.upper().startswith(EDGELESS_TYPES):
+                nodes.difference_update(conn)
+            elif t.upper() in ("SPRINGA", "DASHPOTA", "GAPUNI") and len(conn) == 2 and \
+                    all(n in self.geom.nodes for n in conn):
+                v = vsub(self.geom.nodes[conn[1]], self.geom.nodes[conn[0]])
+                if abs(v[2]) > 1e-6 * vnorm(v):
+                    nodes.difference_update(conn)
+        for b in blocks if nodes else ():
+            out = False                         # (the card's elements act along DOF 3)
+            if b.keyword == "SPRING" and self._elset_types(b) & {"SPRING1", "SPRING2"} and b.data:
+                name = (b.param("ORIENTATION") or "").strip()
+                ax = self._conn_axes(name) if name else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+                ds = [int(x) for x in b.data[0].split(",") if x.strip().isdigit()] if dof_line(b.data[0]) else [3]
+                out = ax is None or any(abs(ax[d - 1][2]) > 1e-9 for d in ds if 1 <= d <= 3)
+            elif b.keyword == "GAP":
+                try:
+                    out = any(pf(r[3]) != 0.0 for r in map(trimmed_fields, (x.split(",") for x in b.data))
+                              if len(r) > 3 and r[3])
+                except ValueError:
+                    out = True
+            if out:
+                for e in self.geom.elset((b.param("ELSET") or "").strip()):
+                    nodes.difference_update(self.geom.elements[e][1] if e in self.geom.elements else ())
+        nodes &= set(self.geom.nodes)
+        off = dict.fromkeys(nodes, 3)           # node -> its DOF out of the plane
+        for n in nodes & set(self._transformed):
+            ax = self._mpc_frame(n)
+            off[n] = next((k for k in (1, 2, 3) if abs(ax[k - 1][2]) > 1 - 1e-9), 0) \
+                if ax and not isinstance(ax, str) else 0
+        skew = {n for n in nodes if not off[n]}
+        if skew:                                # (one held in all three DOFs needs nothing)
+            bcs = self._bc_dofs_by_node(blocks)
+            left = sorted(n for n in skew if not {1, 2, 3} <= bcs.get(n, set()))
+            if left:
+                self.report.warn(f"{len(left)} node(s) of springs, dashpots or gaps in a plane model (e.g. "
+                                 f"node {left[0]}) under a *TRANSFORM with no axis along z: nothing holds "
+                                 f"them in the plane, and ccx stops there without a message (exit 255). "
+                                 f"Turn the axes or hold DOFs 1-3.", once=True)
+        nodes -= skew
+        if not nodes:
+            return deck
+        sets = self._mesh_sets.read(deck)
+        loaded: set = set()
+        for c in deck.cards:
+            for rec in c.records() if c.keyword == "CLOAD" else ():
+                try:                            # (a load of zero does nothing)
+                    if len(rec) > 2 and pf(rec[2] or "0") == 0.0:
+                        continue
+                except ValueError:
+                    pass
+                if rec and rec[0]:
+                    lo, hi = bc_dof_range(rec[:2]) or (1, 3)
+                    loaded.update(n for n in sets.members("NSET", rec[0]) or [] if n in nodes and lo <= off[n] <= hi)
+        eqs = [terms for _ci, terms in self._emitted_equations(deck)]
+        moved = {n for terms in eqs for n, d, _c in terms if d == off.get(n) and   # (ccx eliminates the first term)
+                 (n == terms[0][0] or terms[0][0] in self._deck_ids[0])}
+        self._warn_plane_springs(deck, nodes & self._deck_ids[0], off, loaded, moved, eqs)
+        nodes -= loaded | moved | {n for n, d in self._ccx_eliminated if d == off.get(n)}
+        if not nodes:
+            return deck
+        held, by_step = self._held_dofs(deck)
+        model = {n for n in nodes if (n, off[n]) in held}
+        states = [{n for n in nodes if (n, off[n]) in s} for s in by_step]
+        hold = sorted(n for n in nodes if any(n not in s for s in states or [model]))
+        if not hold:
+            return deck
+        first = [f"{n}, {off[n]}, {off[n]}" for n in hold if n not in model]
+        if first:
+            at = next((c.line for c in deck.cards if c.keyword == "STEP"), len(deck.lines))
+            deck.insert_at(at, ["** abq2ccx: plane model: nodes only springs, dashpots, gaps or point masses "
+                                "use, held in the plane", "*BOUNDARY"] + first)
+        for st, s in zip(deck.steps, states):
+            card = st.acting("BOUNDARY")            # (OP=NEW removes the model data's BCs too)
+            again = [f"{n}, {off[n]}, {off[n]}" for n in hold if n not in s]
+            if card is not None and again:
+                deck.insert_after(card, ["** abq2ccx: the plane model's spring nodes held in the plane again",
+                                         "*BOUNDARY"] + again)
+        self.report.note(f"Plane model: {len(hold)} node(s) that only springs, dashpots, gaps or point masses "
+                         f"use (e.g. node {hold[0]}) held in the plane (DOF 3). ccx leaves them free there, "
+                         f"without stiffness, and stops without a message (exit 255; probed) or finds a 0 Hz "
+                         f"mode; in Abaqus nothing moves them out of the plane "
+                         f"(validate_with_ccx.py plane_spring_nodes).", once=True)
+        return deck.edited()
+
+    def _held_dofs(self, deck: EmittedDeck) -> Tuple[set, List[set]]:
+        """The (node, DOF) pairs that the *BOUNDARY cards of the deck as written hold: those of
+        the model data, and those in force in each step (OP=NEW removes the model data's too)."""
+        sets = self._mesh_sets.read(deck)
+
+        def pairs(c: EmittedCard) -> set:
+            out: set = set()
+            for rec in c.records():
+                if rec and rec[0]:
+                    lo, hi = bc_dof_range(rec) or (1, 3)
+                    out.update((n, d) for n in sets.members("NSET", rec[0]) or [] for d in range(lo, hi + 1))
+            return out
+        state = set().union(*(pairs(c) for c in deck.model if c.keyword == "BOUNDARY"))
+        model, states = set(state), []
+        for st in deck.steps:
+            for c in st.cards:
+                if c.keyword == "BOUNDARY":
+                    state = pairs(c) | (set() if c is st.acting("BOUNDARY") else state)
+            states.append(set(state))
+        return model, states
+
+    def _warn_plane_springs(self, deck: EmittedDeck, nodes: set, off: Dict[int, int], loaded: set,
+                            moved: set, eqs: List[List[Tuple[int, int, str]]]) -> None:
+        """The nodes of springs, dashpots, gaps and point masses in a plane model that
+        _hold_plane_springs leaves alone and that ccx cannot hold in the plane either: it stops
+        there without a message.  Warned, with the DOFs to hold in the Abaqus deck.
+
+        Without such an element on the constraint ccx leaves the DOFs below out of its equations;
+        with one it solves for them.  Probed on CPS4 and CAX4 (a spring to a held node), exit 255:
+        a node of a *RIGID BODY (an *MPC BEAM too), unless DOF 3 of the reference node and DOFs 1
+        and 2 of the ROT NODE are held; the reference node of a *KINEMATIC coupling, unless its
+        DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, a distributing coupling of an
+        axisymmetric model, the deck's own) unless those that share a free DOF 3 are as many as
+        those DOFs.  Not on a *TIE.  Holding DOFs 3 to 5 of the reference node, or DOF 3 of a node
+        of the equation, solves each."""
+        if not nodes:
+            return
+        held, by_step = self._held_dofs(deck)
+        held = set.intersection(*by_step) if by_step else held
+        found: Dict[Tuple[str, str], List[int]] = {}    # (what is wrong, the cure) -> nodes
+        push = "a *CLOAD acts on it out of the plane", "hold its DOF 3"
+        found[push] = [n for n in sorted(loaded & nodes) if (n, off[n]) not in held]
+        sets = self._mesh_sets.read(deck)
+        for c, after in zip(deck.model, deck.model[1:]):
+            ref = c.uparam("REF NODE")
+            if c.keyword not in ("RIGID BODY", "COUPLING") or not ref.isdigit():
+                continue
+            r, rot = int(ref), c.uparam("ROT NODE")
+            if c.keyword == "COUPLING":
+                on, turn = {r} if after.keyword == "KINEMATIC" else set(), {(r, 4), (r, 5)}
+                case = "it is the reference node of a *KINEMATIC coupling", "hold its DOFs 3 to 5"
+            else:
+                on = {r} | set(sets.members("NSET", c.uparam("NSET")) or [])
+                turn = {(r, 3)} | ({(int(rot), 1), (int(rot), 2)} if rot.isdigit() else set())
+                case = ("it lies on a *RIGID BODY or *MPC BEAM",
+                        "hold DOFs 3 to 5 of the body's reference node (of the *MPC BEAM's second node)")
+            if turn - held:
+                found.setdefault(case, []).extend(sorted(on & nodes))
+        # (each equation's DOFs out of the plane, a helper node's any: a coupling's rotations)
+        flat = [{(n, d) for n, d, _c in terms if d == off.get(n, 3) or n not in self._deck_ids[0]}
+                for terms in eqs] if moved & nodes else []
+        for n in sorted(moved & nodes):
+            linked, free = [x for x in flat if (n, off[n]) in x], set()
+            while len(free) != len(set().union(*linked) - held):
+                free = set().union(*linked) - held
+                linked = [x for x in flat if x & free or x in linked]
+            if len(free) > len(linked):
+                found.setdefault(("an equation moves it in DOF 3 (*EQUATION, *MPC PIN or TIE, a distributing coupling)",
+                                  "hold its DOF 3 (DOFs 3 to 5 of a coupling's reference node)"), []).append(n)
+        for (what, cure), ns in found.items():
+            if ns:
+                more = f" and {len(set(ns)) - 1} more" if len(set(ns)) > 1 else ""
+                self.report.warn(f"Plane model: node {ns[0]}{more} of springs, dashpots, gaps or point masses: "
+                                 f"{what}, and nothing holds it in the plane in ccx, which can stop there without "
+                                 f"a message (exit 255; probed) or find modes of 0 Hz. In the Abaqus deck {cure}: "
+                                 f"nothing moves there in Abaqus, and ccx then solves (probed).", once=True)
+
     def _hold_knot_drilling(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """The drilling rotation of a converter knot beam's knot on a smooth shell node — one
         that ccx 2.23 would make no knot by itself (one group of shells, _ccx_knot's test),
@@ -54161,6 +54354,7 @@ class _PostPasses:
                              f"CalculiX will stop with '*ERROR in cascade ... dependent side of a "
                              f"MPC and a SPC'. Remove the BC or the constraint on that DOF.",
                              once=True)
+        self._ccx_eliminated = set(busy) | taken_too
         eqs = self._emitted_equations(deck)
         if not eqs:
             return deck
@@ -55599,6 +55793,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *BOUNDARY lines that keep them in their plane (_plan_planar_constraint)
         self._planar_elems: Dict[int, str] = {}
         self._planar_others: List[str] = []
+        self._flat_model = False                    # every element is plane or axisymmetric
+        self._doubled_buckle: List[int] = []        # *BUCKLE steps with their loads written twice as large
+        self._ccx_eliminated: set = set()           # (node, DOF) of ccx's own constraints (_settle_dependents)
         self._planar_bc: List[str] = []
         self._b32r_rows: set = set()                # B32R elements whose .dat rows outnumber their points
         self._planar_twist: List[int] = []         # ... the nodes among them with DOFs 4-5 fixed
@@ -56904,6 +57101,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._no_analysis_segfaults(deck)
         self._audit_loads(blocks, deck)
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
+        deck = self._hold_plane_springs(blocks, deck)   # likewise
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_modal_knot_mpcs(blocks, deck)
         self._warn_dynamic_knot_amplitude(blocks, deck)
@@ -56922,6 +57120,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
+        self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
@@ -58115,16 +58314,25 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 free.update(e for e, el in self.geom.elements.items() if body.issuperset(el[1]))
         ids = {t: es - free for t, es in ids.items()}
         res: Dict[int, Tuple[List[str], List[str]]] = {}
+        for n, out in self._removed_before(deck).items():
+            live = {t for t, es in ids.items() if not es <= out}
+            if n in steps and live & HALF_MASS_2D_TYPES:
+                res[n] = (sorted(live & HALF_MASS_2D_TYPES), sorted(live - HALF_MASS_2D_TYPES))
+        return res
+
+    def _removed_before(self, deck: EmittedDeck, through: bool = False) -> Dict[int, set]:
+        """Step -> the elements a *MODEL CHANGE took out in an earlier one (ccx skips them;
+        ``through``: or in the step itself)."""
+        res: Dict[int, set] = {}
         out: set = set()
         for st in deck.steps:
-            if st.number in steps:
-                live = {t for t, es in ids.items() if not es <= out}
-                if live & HALF_MASS_2D_TYPES:
-                    res[st.number] = (sorted(live & HALF_MASS_2D_TYPES), sorted(live - HALF_MASS_2D_TYPES))
+            res[st.number] = out
             for c in st.cards:
                 if c.keyword == "MODEL CHANGE" and c.uparam("TYPE") == "ELEMENT":
                     named = {e for rec in c.records() for x in rec if x for e in self._resolve_elements(x)}
                     out = out | named if c.has("REMOVE") else out - named
+            if through:
+                res[st.number] = out
         return res
 
     @staticmethod
@@ -58234,6 +58442,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 for i, ln in new.items():
                     deck.swap(i, [ln])
         if done:
+            self._doubled_buckle = list(done)
             kinds = "/".join(sorted({t for half in done.values() for t in half}))
             self.report.note(f"*BUCKLE (step {', '.join(map(str, done))}) on {kinds} elements: the "
                              f"step's loads are written twice as large, so the displacements, stresses and reaction "
@@ -58606,6 +58815,100 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         for step, count in self._count_equations(blocks):
             if step.proc == "BUCKLE":
                 self._buckle_equations[step.no] = count
+
+    def _warn_buckle_springs(self, deck: EmittedDeck) -> None:
+        """Springs in a *BUCKLE step: ccx counts their stiffness twice there, and a SPRINGA's force
+        in another way than Abaqus.  Warned, reduced physics.
+
+        arpackbu.c assembles the stiffness for the load case and adds the *BUCKLE matrices to it
+        (mafillsmmain: 'for buckling the matrices have to be added'); e_c3d.f leaves the elastic part
+        of a solid out of the second pass, but not a spring's (springstiff_n2f.f, either time), so the
+        factors are those of springs twice as stiff.  Probed on 2.23 and 2.24, a clamped C3D20R
+        column held at its top by a spring: 434.63 for 286.48 (closed form 286.84, 435.38 for 2 k),
+        SPRING1, SPRING2 and SPRINGA alike, also after a preload step, linear or NLGEOM; the load
+        case's displacements are right.  Half the stiffness gives 286.48.  Twice the load
+        (_double_plane_buckle_loads) cures the elements' stress stiffness, not this.
+
+        A NONLINEAR table (Abaqus: its slope at the base state) has no such cure after a preload.
+        One pass of a SPRINGA takes the slope at the base state, the other that at zero.  For a
+        SPRING1 or SPRING2 both take that at zero: springstiff_n2f.f looks the slope up at a
+        displacement it never sets for them (0, or the stretch of a SPRINGA assembled before).
+        Probed on that column, its spring softened from 20 to 5.5 by a sideways preload: 434.4
+        (SPRINGA 328.2), with the table's forces halved 286.4 (230.1), closed form 172.8; a linear
+        spring of 2.75 gives 172.6.  Without a preload halved forces are right (286.48).
+
+        In Abaqus the size of the step's load does not matter: K0 is the base state's, and the stress
+        stiffness of the load is scaled with the factor (2017 "Eigenvalue buckling prediction").  ccx
+        takes the second pass of a SPRINGA along the line and with the force of the load case and
+        scales neither, so the factor times the load moves with the load (a CPE8 column: 110.2 for a
+        small one, 134.2 for a large one), and a SPRINGA that carries the load does not weaken the
+        model as a strut does: a column that props a pin-ended one, 127.5 for 70.7 (closed form 70.8).
+        No form for that: a T3D2 of the same stiffness is right in some decks and gives spurious
+        factors in others (0.99 for 40.7 after a preload step; probed).
+
+        Read from the deck as written (the springs of connectors too), without those of no
+        stiffness, those a *MODEL CHANGE took out by then and those between held DOFs only."""
+        steps = [st.number for st in deck.steps if st.proc is not None and st.proc.keyword == "BUCKLE"]
+        axes = (1, 2) if self._flat_model else (1, 2, 3)
+        types: Dict[int, str] = {}
+        ends: Dict[int, set] = {}               # element -> its nodes' (node, DOF)
+        for c in deck.cards if steps else ():
+            if c.keyword == "ELEMENT" and c.uparam("TYPE") in ("SPRING1", "SPRING2", "SPRINGA"):
+                for rec in c.records():
+                    if rec and rec[0]:
+                        types[int(rec[0])] = c.uparam("TYPE")
+                        ends[int(rec[0])] = {(int(n), d) for n in rec[1:] if n.isdigit() for d in axes}
+        stiff: set = set()
+        curved: set = set()                     # (with a NONLINEAR table)
+        for c in deck.model if types else ():
+            if c.keyword == "SPRING":
+                rows = c.data[1:] if len(c.data) > 1 and dof_line(c.data[0]) else c.data
+                try:                            # (none: nothing to count)
+                    if not any(pf(x) for ln in rows for x in ln.split(",")[:1] if x.strip()):
+                        continue
+                except ValueError:
+                    pass
+                own = [e for e in self.geom.elset(c.uparam("ELSET")) if e in types]
+                stiff.update(own)
+                curved.update(own if c.has("NONLINEAR") else ())
+        if not stiff:
+            return
+        removed = self._removed_before(deck, through=True)
+        held = {st.number: s for st, s in zip(deck.steps, self._held_dofs(deck)[1])}
+        live = {n: {e for e in stiff - removed[n] if ends[e] - held[n]} for n in steps}
+        live = {n: es for n, es in live.items() if es}
+        if not live:
+            return
+        found = sorted(set().union(*live.values()))
+        ours = sum(1 for e in found if e not in self._deck_ids[1])
+        # a SPRINGA between two nodes of the deck turns with them; one to a node the converter keeps
+        # on its line (_line_element, a connector's helper) does not
+        axial = [e for e in found if types[e] == "SPRINGA" and e in self.geom.elements and
+                 all(n in self._deck_ids[0] for n in self.geom.elements[e][1])]
+        what = f"{len(found)} spring element(s)" + (f", {ours} of them the converter's own" if ours else "")
+        twice = [n for n in self._doubled_buckle if n in live]
+        self.report.warn(f"*BUCKLE with {what} (step {', '.join(map(str, live))}): ccx counts their "
+                         f"stiffness twice, so its factors can be far too high. That is unsafe where the "
+                         f"springs brace the model (probed: a column braced at its top, 435 for 287)."
+                         + (f" Where {'the linear ones' if curved.intersection(found) else 'they'} carry little of "
+                            f"the load, halve their stiffness in a copy of the deck for the *BUCKLE step: its "
+                            f"factors are then right (probed)." if set(found) - curved else "")
+                         + (f" Of a *SPRING, NONLINEAR (e.g. element {min(curved.intersection(found))}) ccx takes "
+                            f"the slope at zero twice (of a SPRINGA the slope at zero plus the slope at its "
+                            f"preload), Abaqus the slope at its preload: once an earlier step has loaded it, no "
+                            f"factor on its table cures it. Give it a linear spring of half the slope at its "
+                            f"preload in a copy of the deck for the *BUCKLE step (probed on a table that softens: "
+                            f"173 for 173; as written 434, with half the forces 286)."
+                            if curved.intersection(found) else "")
+                         + (f" The loads written twice as large (step {', '.join(map(str, twice))}, see the "
+                            f"note) cure the 2-D elements only, not the springs." if twice else "")
+                         + (f" A SPRINGA between two nodes of the deck (e.g. element {axial[0]}) that carries "
+                            f"load is wrong either way. Abaqus scales the stiffness of its force with the "
+                            f"factor, ccx does not, and its share changes with the size of the step's load "
+                            f"(probed: a column that props a pin-ended strut, 127 for 71). Check such a model in "
+                            f"an NLGEOM *STATIC step with a small imperfection, where ccx's springs are right: "
+                            f"the deflection grows fast near the buckling load." if axial else ""), once=True)
+        self._reduces("springs counted twice in a *BUCKLE step (factors too high)")
 
     def _count_equations(self, blocks: List[Block]) -> List[Tuple["Step", Tuple[int, bool]]]:
         """Each step's (number of equations ccx solves, whether that is exact).

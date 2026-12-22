@@ -10114,6 +10114,7 @@ CCX_BUGS = {
                     "CAX8R elements",
     "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
                      "stresses",
+    "spring_buckle": "*BUCKLE counts the stiffness of SPRING1 / SPRING2 / SPRINGA elements twice",
     "buckle_state": "the step after a *BUCKLE step starts from the displacements of the buckling load",
     "lost_iterations": "a *STATIC step without NLGEOM after a *FREQUENCY or *BUCKLE step is solved linearly in "
                        "a model with contact or a hyperelastic material",
@@ -25147,6 +25148,187 @@ def check_lost_iterations(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     bug_seen("lost_iterations", seen)
     return failures
+
+
+def plane_springs_deck(line, elements="CPS4", steps=None, far="90, 1, 2"):
+    """Two CPS4 / CPE4 / CAX4 elements or B21 beams held at the left and pulled at node 3, with the
+    element cards ``line`` (node 90 lies 2 above node 3), node 90 held by the *BOUNDARY line
+    ``far``; ``steps``: the steps' cards for the static one."""
+    if elements == "B21":
+        mesh = ["*ELEMENT, TYPE=B21, ELSET=E", "1, 1, 2", "2, 2, 3", "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT",
+                "0.1, 0.1", "0., 0., -1."]
+    else:
+        mesh = [f"*ELEMENT, TYPE={elements}, ELSET=E", "1, 1, 2, 3, 4", "2, 2, 5, 6, 3",
+                "*SOLID SECTION, ELSET=E, MATERIAL=M", "1."]
+    pull = ["*STEP", "*STATIC", "1., 1.", "*CLOAD", "3, 1, 1.", "*NODE PRINT, NSET=NP", "U", "*END STEP"]
+    return "\n".join(["*NODE", "1, 5., 0.", "2, 6., 0.", "3, 6., 1.", "4, 5., 1.", "5, 7., 0.", "6, 7., 1.",
+                      "90, 6., 3.", "*NSET, NSET=NP", "3"] + mesh +
+                     ["*MATERIAL, NAME=M", "*ELASTIC", "1.E4, 0.3"] + line +
+                     ["*BOUNDARY", "1, 1, 2", "1, 6, 6" if elements == "B21" else "4, 1, 2"] + ([far] if far else []) +
+                     (steps or pull)) + "\n"
+
+
+@check("plane_spring_nodes", "nodes of plane and axisymmetric models that only springs, dashpots, gaps, connectors "
+       "or point masses use, held in DOFs 1 and 2 or on in-plane springs: they are held in the plane")
+def check_plane_spring_nodes(ccx, env, tmp, shared):
+    # ccx leaves such a node free in DOF 3 without stiffness and exits 255 with no message.  The spring to the
+    # held node acts as a SPRING1 of node 3 on DOF 2; a static step ignores a dashpot; an open gap pulls with ccx's
+    # default 1e-3 (gaps.f)
+    def two(kind, card, *data):
+        return [f"*ELEMENT, TYPE={kind}, ELSET=S", "50, 3, 90", f"*{card}, ELSET=S", *data]
+    ground = ["*ELEMENT, TYPE=SPRING1, ELSET=S", "50, 3", "*SPRING, ELSET=S", "2", "100."]
+    springa = two("SPRINGA", "SPRING", "", "100.")
+    mass = ["*ELEMENT, TYPE=MASS, ELSET=MS", "60, 90", "*MASS, ELSET=MS", "0.5"]
+    cases = [("SPRINGA " + t, springa, ground, t) for t in ("CPS4", "CPE4", "CAX4", "B21")] + [
+        ("SPRING2", two("SPRING2", "SPRING", "2, 2", "100."), ground, "CPS4"),
+        ("connector", two("CONN2D2", "CONNECTOR SECTION", "AXIAL,")[:2] + [
+            "*CONNECTOR SECTION, ELSET=S, BEHAVIOR=B", "AXIAL,", "*CONNECTOR BEHAVIOR, NAME=B",
+            "*CONNECTOR ELASTICITY, COMPONENT=1", "100."], ground, "CPS4"),
+        ("point mass", springa + mass, ground, "CPS4"),
+        ("DASHPOTA", two("DASHPOTA", "DASHPOT", "", "1."), [], "CPS4"),
+        ("GAPUNI", two("GAPUNI", "GAP", "0.1, 0., 1., 0."), [], "CPS4"),
+        # with a helper node of the converter's that follows the element's first node out of the plane
+        ("SPRINGA and DASHPOT1", springa + ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "51, 90", "*DASHPOT, ELSET=D", "2",
+                                            "5."], ground, "CPS4"),
+        ("SPRING2 and DASHPOT2, loose end first", [
+            x.replace("50, 3, 90", "50, 90, 3") for x in two("SPRING2", "SPRING", "2, 2", "100.") + [
+                "*ELEMENT, TYPE=DASHPOT2, ELSET=D", "51, 90, 3", "*DASHPOT, ELSET=D", "2, 2", "5."]], ground, "CPS4"),
+        ("SPRING2 on a TRANSFORM, loose end first", [
+            "*NSET, NSET=T90", "90", "*TRANSFORM, NSET=T90", "1., 1., 0., -1., 1., 0.",
+            "*ELEMENT, TYPE=SPRING2, ELSET=S", "50, 90, 3", "*SPRING, ELSET=S", "1, 2", "100."], ground, "CAX4")]
+    worst, failed = ("", 0.0), 0
+    for name, line, ref, kind in cases:
+        tag = "plane_springs_" + name.replace(" ", "_").replace(",", "")
+        pull = "3, 1, 1.\n3, 2, 1.E-3\n" if name == "GAPUNI" else "3, 1, 1.\n"
+        got = [shared["review_run"](plane_springs_deck(x, kind, far=far).replace("3, 1, 1.\n", force), tag + end,
+                                    dat_displacements)
+               for x, end, far, force in ((line, "", "90, 1, 2", "3, 1, 1.\n"), (ref, "_ref", None, pull))]
+        if not all(got):
+            failed += 1
+            continue
+        err = max(abs(a - b) for a, b in zip(got[0][3], got[1][3])) / max(abs(x) for x in got[1][3])
+        worst = max(worst, (name, err), key=lambda t: t[1])
+    # a second step whose OP=NEW removes the model data's BCs, ours too, against node 90 held in 1 to 3 by the deck
+    step2 = ["*STEP", "*STATIC", "1., 1.", "*BOUNDARY, OP=NEW", "1, 1, 2", "4, 1, 2", "5, 2, 2", "90, 1, 2",
+             "*CLOAD", "3, 1, 1.", "*NODE PRINT, NSET=NP", "U", "*END STEP"]
+    step1 = ["*STEP", "*STATIC", "1., 1.", "*CLOAD", "3, 1, 2.", "*END STEP"]
+    again = [shared["review_run"](plane_springs_deck(
+        springa, steps=step1 + [far if x == "90, 1, 2" else x for x in step2], far=far), "plane_springs_op_new" + end,
+        dat_displacements) for end, far in (("", "90, 1, 2"), ("_ref", "90, 1, 3"))]
+    # a point mass on two in-plane springs: sqrt(k / m) / 2 pi, and no mode at 0 Hz
+    stand = mass + [x for d, k in ((1, 50.0), (2, 100.0)) for x in (
+        f"*ELEMENT, TYPE=SPRING1, ELSET=K{d}", f"{70 + d}, 90", f"*SPRING, ELSET=K{d}", str(d), str(k))]
+    deck = plane_springs_deck(stand, far=None, steps=["*STEP", "*FREQUENCY", "2", "*END STEP"])
+    f = shared["review_run"](deck.replace("1.E4, 0.3", "1.E4, 0.3\n*DENSITY\n1.E-3"), "plane_springs_mass",
+                             lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T"))
+    if failed or not all(again) or not f:
+        print(f"FAIL  plane_spring_nodes: {failed} of {len(cases)} static decks do not solve")
+        return 1
+    new = max(abs(a - b) for a, b in zip(again[0][3], again[1][3])) / max(abs(x) for x in again[1][3])
+    modes = max(abs(ccx_ratio(x, math.sqrt(k / 0.5) / 2 / math.pi) - 1) for x, k in zip(f, (50.0, 100.0)))
+    ok = worst[1] < 1e-5 and new < 1e-5 and len(f) >= 2 and modes < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  plane_spring_nodes ({len(cases)} plane and axisymmetric models with a node on "
+          f"springs, dashpots, gaps, a connector or a point mass alone): displacements within {worst[1]:.1e} of the "
+          f"same spring to ground ({worst[0] or 'all'}), after *BOUNDARY, OP=NEW {new:.1e} of a node the deck holds; a "
+          f"point mass on in-plane springs {f[0]:.5g} and {f[1]:.5g} Hz, within {modes:.1e} of the "
+          f"closed form, no 0 Hz mode")
+    return 0 if ok else 1
+
+
+def buckle_spring_deck(kind, k, strut=False):
+    """A clamped C3D20R column along y (0.5 x 0.5 x 10, E 1e6, nu 0), held in z, under a load of 1 on its top,
+    with a spring of type ``kind`` and stiffness ``k`` from the top to ground across it; ``strut``: beside a
+    pin-ended SPRINGA of the same length that carries a load of 1 too, its top tied to the column's in x."""
+    ids, xyz, ne = {}, [], 8
+
+    def node(i, j, m):                      # half elements: across, along, in z
+        if (i, j, m) not in ids:
+            ids[i, j, m] = len(xyz) + 1
+            xyz.append(f"{ids[i, j, m]}, {(i - 1) / 4:g}, {5 * j / ne:g}, {(m - 1) / 4:g}")
+        return ids[i, j, m]
+    corners = ((0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0), (0, 0, 2), (2, 0, 2), (2, 2, 2), (0, 2, 2))
+    mids = ((1, 0, 0), (2, 1, 0), (1, 2, 0), (0, 1, 0), (1, 0, 2), (2, 1, 2), (1, 2, 2), (0, 1, 2),
+            (0, 0, 1), (2, 0, 1), (2, 2, 1), (0, 2, 1))
+    elems = []
+    for e in range(ne):
+        c = [str(node(i, j + 2 * e, m)) for i, j, m in corners + mids]
+        elems += [f"{e + 1}, " + ", ".join(c[:10]) + ",", ", ".join(c[10:])]
+    top = {(i, m): n for (i, j, m), n in ids.items() if j == 2 * ne}
+    x = 3.0 if strut else 1.25
+    out = ["*NODE"] + xyz + [f"9001, {x}, 10., 0."] + (["9002, 3., 0., 0."] if strut else [])
+    ends = "9002, 9001" if strut else f"{top[2, 1]}, 9001" if kind != "SPRING1" else str(top[2, 1])
+    out += ["*ELEMENT, TYPE=C3D20R, ELSET=COL"] + elems + [
+        f"*ELEMENT, TYPE={kind}, ELSET=SP", f"901, {ends}", "*SPRING, ELSET=SP",
+        {"SPRING1": "1", "SPRING2": "1, 1", "SPRINGA": ""}[kind], f"{k}", "*MATERIAL, NAME=M", "*ELASTIC", "1.E6, 0.",
+        "*SOLID SECTION, ELSET=COL, MATERIAL=M"]
+    out += ["*EQUATION", "2", f"9001, 1, 1., {top[2, 1]}, 1, -1."] if strut else []
+    out += ["*BOUNDARY"] + [f"{n}, {3 if j else 1}, 3" for (_i, j, _m), n in ids.items()] + (
+        ["9002, 1, 3", "9001, 3, 3"] if strut else ["9001, 1, 3"])
+    out += ["*STEP", "*BUCKLE", "1", "*CLOAD"] + [f"{n}, 2, {-1 / 3 if 1 in at else 1 / 12}" for at, n in top.items()]
+    return "\n".join(out + (["9001, 2, -1."] if strut else []) + ["*END STEP"]) + "\n"
+
+
+@check("buckle_springs", "a clamped column braced at its top by a spring: ccx's *BUCKLE counts the spring twice "
+       "(flagged), half the stiffness gives the closed form, also on CPE8R with its loads doubled; a "
+       "NONLINEAR one counts with its slope at zero after a preload, half the slope there is right; "
+       "beside a pin-ended SPRINGA strut the factor is far too high (flagged)", bug="spring_buckle")
+def check_buckle_springs(ccx, env, tmp, shared):
+    ei, length = 1.0e6 * 0.5 ** 4 / 12, 10.0
+
+    def closed(k, ei=ei):                   # tan z / z = 1 - z^2 EI / (k L^3), the load EI z^2 / L^2
+        def g(z):
+            return math.sin(z) / z - (1 - z * z * ei / (k * length ** 3)) * math.cos(z)
+        lo = next(z for z in (math.pi / 2 + 1e-3 * i for i in range(1, 5000))
+                  if g(z) * g(z + 1e-3) < 0)
+        hi = lo + 1e-3
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if g(lo) * g(mid) <= 0 else (mid, hi)
+        return ei * (lo / length) ** 2
+
+    def plane(k):                           # (its far node held in 1 and 2 only)
+        return buckle_plane_deck("CPE8R").replace(
+            "*MATERIAL", "*NODE\n9001, 1.25, 10.\n*ELEMENT, TYPE=SPRINGA, ELSET=SP\n901, 403, 9001\n"
+            f"*SPRING, ELSET=SP\n\n{k}\n*BOUNDARY\n9001, 1, 2\n*MATERIAL")
+
+    def preloaded(k, table=False):          # (the top pushed sideways in a step before)
+        text = buckle_spring_deck("SPRING1", k)
+        top = re.search(r"^901, (\d+)", text, re.M).group(1)
+        push = f"*STEP, NLGEOM\n*STATIC\n*CLOAD\n{top}, 1, 1.5\n*END STEP\n"
+        return text.replace("*SPRING, ELSET=SP", "*SPRING, ELSET=SP" + ", NONLINEAR" * table).replace(
+            "*STEP\n", push + "*STEP\n")
+
+    def factor(tag, text):
+        got = shared["review_run"](text, "buckle_springs_" + tag, lambda dat: dat_eigen_table(
+            dat, "B U C K L I N G   F A C T O R   O U T P U T"))
+        _, conv = convert(os.path.join(tmp, f"buckle_springs_{tag}_src.inp"),
+                          os.path.join(tmp, "buckle_springs_again.inp"))
+        flagged = [r for r in conv.reduced_physics if r.startswith("springs counted twice in a *BUCKLE step")]
+        return got[0] if got and len(flagged) == 1 else math.nan
+    full = {kind: factor(kind, buckle_spring_deck(kind, 20.0)) for kind in ("SPRING1", "SPRING2", "SPRINGA")}
+    half = {kind: factor(kind + "_half", buckle_spring_deck(kind, 10.0)) for kind in full}
+    twice = max(abs(x / closed(40.0) - 1) for x in full.values())
+    right = max(abs(x / closed(20.0) - 1) for x in half.values())
+    # (the strut under P is a spring of -P / L at the column's top: tan z = 2 z, z = 1.165561)
+    prop, truth = factor("strut", buckle_spring_deck("SPRINGA", 1.0e4, True)), ei * 1.165561 ** 2 / length ** 2
+    # a table of slope 20 up to 0.02 and 5.5 beyond, at 0.057 after the preload
+    soft = factor("table", preloaded("-16.79, -3.\n-0.4, -0.02\n0., 0.\n0.4, 0.02\n16.79, 3.", True))
+    soft_half = factor("table_half", preloaded(2.75))
+    soft_err = max(abs(soft / closed(40.0) - 1), abs(soft_half / closed(5.5) - 1))
+    # the plane column: EI 3125, a load of 0.3
+    flat, flat_half = factor("plane", plane(20.0)) * 0.3, factor("plane_half", plane(10.0)) * 0.3
+    flat_err = max(abs(flat / closed(40.0, 3125.0) - 1), abs(flat_half / closed(20.0, 3125.0) - 1))
+    ok = twice < 5e-3 and right < 5e-3 and 1.75 < prop / truth < 1.85 and flat_err < 5e-3 and soft_err < 5e-3
+    bug_seen("spring_buckle", True if twice < 5e-3 else
+             False if max(abs(x / closed(20.0) - 1) for x in full.values()) < 5e-3 else None)
+    print(f"{'PASS' if ok else 'FAIL'}  buckle_springs (a column braced by a spring of 20, flagged): ccx "
+          f"{full['SPRING1']:.5g}, {full['SPRING2']:.5g}, {full['SPRINGA']:.5g}, the closed form of a spring of 40 "
+          f"({closed(40.0):.5g}), not of 20 ({closed(20.0):.5g}); with 10 written {half['SPRING1']:.5g}, within "
+          f"{right:.1e} of that; a CPE8R column with its loads doubled {flat:.5g} and {flat_half:.5g} for "
+          f"{closed(20.0, 3125.0):.5g}; a table softened to 5.5 by a preload {soft:.5g}, a linear spring of 2.75 "
+          f"{soft_half:.5g} for {closed(5.5):.5g}; propping a pin-ended SPRINGA strut under the same load {prop:.5g} "
+          f"for {truth:.4g} (tan z = 2 z)")
+    return 0 if ok else 1
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")
