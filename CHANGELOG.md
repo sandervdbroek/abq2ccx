@@ -13,7 +13,35 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Buckling under pressure is flagged, and buckling steps ask CalculiX only what it reads.**
+  Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
+  does not, and no CalculiX input adds the effect: the factors can come out too high or too low
+  (a closed ring under external pressure: a third too high). The converter now warns and marks
+  the results as reduced physics, and says how to check the load with a nonlinear step. It also
+  no longer passes on Abaqus' solver settings from the `*BUCKLE` line, with which CalculiX could
+  give wrong factors or none (issue 78).
+
 ### Details
+
+* **`*BUCKLE` with follower loads warned, reduced physics** (issue 78). Abaqus includes the load
+  stiffness of pressures (P, HP, pipe pressures), follower tractions and edge loads, `*CLOAD,
+  FOLLOWER` and centrifugal and rotary loads in an eigenvalue buckling step, those of the step
+  and of its preload, whatever the preload's NLGEOM; ccx has the stress stiffness only. Probed
+  on ccx 2.23 and 2.24: a ring under external pressure buckles at 3.92 EI/R³, as under the same
+  nodal forces (closed form 4), and at 3.00 with the load stiffness added to ccx's own matrices
+  (closed form 3); a quarter arch clamped at one end at 4.91 and 16.8; so ccx's factor is not on
+  the safe side in general. Under a centrifugal load it is always too high. No ccx form adds
+  the term, so no card changes. The warning points to an NLGEOM `*STATIC` step on a slightly
+  imperfect model, where ccx's pressure follows the surface (the ring: 2.99). `*CLOAD, FOLLOWER`
+  in a `*BUCKLE` step is no longer noted as without effect. New check `buckle_load_stiffness`.
+* **`*BUCKLE` data line: the number of factors alone.** Abaqus' number of vectors and iteration
+  limit went on into the fields where ccx reads its Lanczos vectors and iterations: Abaqus'
+  default of 8 vectors for 4 factors gave a 4th factor of 835 for 711, and a limit ccx reaches
+  factors of 0 with exit code 0. They are dropped with a note, as the maximum eigenvalue was
+  (ccx has none); a positive minimum eigenvalue (`LANCZOS`) is warned, reduced physics; a real
+  count (`4.`) becomes an integer. A model of solids too small for ccx's default number of
+  vectors, where it wrote factors of 0, gets as many as it has equations for, and the `--run`
+  digest warns of factors of 0. New check `buckle_data_line`.
 
 ## 1.8.1 (November 2026)
 

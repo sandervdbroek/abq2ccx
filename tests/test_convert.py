@@ -6122,7 +6122,7 @@ def test_eigen_data_line_layouts():
     body, _, _ = convert_str(HEX + "*Step\n*Frequency, eigensolver=subspace\n4, 20000.\n*End Step\n")
     assert "*FREQUENCY\n4, , 22500.\n" in body + "\n"   # (Abaqus' maximum, raised by 12.5 %: ccx's upper bound)
     body, _, _ = convert_str(HEX + "*Step\n*Buckle, eigensolver=lanczos\n5, 0., 100., 7\n*End Step\n")
-    assert "*BUCKLE\n5\n" in body + "\n"
+    assert "*BUCKLE\n5, , 19\n" in body + "\n"       # (24 equations: test_buckle_vectors_fit_the_equations)
     body, _, _ = convert_str(HEX + "*Step\n*Frequency\n, 0., 60.\n*End Step\n")
     assert "*FREQUENCY\n8, 0., 60." in body                       # count capped by the mesh size
 
@@ -36695,6 +36695,99 @@ def test_face_nearest_applies_its_last_newton_step():
         r = [x[k] - p[k] for k in range(3)]
         g = max(abs(sum(r[k] * xa[k] for k in range(3))), abs(sum(r[k] * xb[k] for k in range(3))))
         assert g < 1e-10 * h * h, g
+
+
+def test_buckle_data_line_holds_only_what_ccx_reads():
+    # GitHub issue 78: Abaqus' *BUCKLE fields after the count (SUBSPACE: maximum eigenvalue, vectors,
+    # iterations; LANCZOS: minimum, maximum, block size, steps) are none of ccx's (accuracy, Lanczos
+    # vectors, iterations).  Passed on, 8 vectors (Abaqus' default for 4) gave a 4th factor of 835 for
+    # 711, an iteration limit ccx reaches factors of 0 with exit 0 (probed on 2.23 and 2.24)
+    load = "*Cload\n7, 3, -1.\n"
+
+    def line(data, head=""):
+        body, conv, rep = convert_str(BUCKLE_CUBE + _deck_step("Buckle" + head + "\n" + data, load))
+        return body.split("*BUCKLE\n")[1].split("\n")[0], conv.reduced_physics, rep.text()
+    for data in ("2, , 24, 120", "2, 50., 8, 30", "2., , 8", "2, , , 30"):
+        got, reduced, _ = line(data)
+        assert got == "2" and not reduced, (data, got, reduced)
+    _, _, text = line("2, 50., 8, 30")
+    assert "*BUCKLE, EIGENSOLVER=SUBSPACE: maximum eigenvalue of interest, number of vectors, maximum " \
+           "number of iterations dropped" in text and "ccx has no maximum factor" in text
+    _, _, text = line("2, , 8")
+    assert "SUBSPACE: number of vectors dropped" in text and "no maximum factor" not in text
+    got, reduced, text = line("2, 0., 100., 7, 40", ", eigensolver=Lanczos")
+    assert got == "2" and not reduced and "LANCZOS: minimum eigenvalue of interest, maximum eigenvalue " \
+        "of interest, block size, maximum number of block Lanczos steps dropped" in text
+    # a positive minimum: Abaqus counts from it, ccx gives the factors nearest 1
+    got, reduced, text = line("2, 5.", ", eigensolver=Lanczos")
+    assert got == "2" and reduced == ["*BUCKLE minimum eigenvalue (ccx lists the factors nearest 1)"]
+    assert "*BUCKLE with a minimum eigenvalue of interest" in text
+    # nothing after the count: no note
+    got, _, text = line("2")
+    assert got == "2" and "dropped. After the number of factors" not in text
+
+
+def test_buckle_vectors_fit_the_equations():
+    # ccx takes 4 Lanczos vectors per factor beside the factors; more than the model has equations
+    # (here 24 - 6 held = 18) and it writes factors of 0 and exits 0 (info=-3; probed)
+    load = "*Cload\n7, 3, -1.\n"
+    for n, want in (("3", "3"), ("4", "4, , 14"), ("17", "17, , 1"), ("18", "18")):
+        body, _, rep = convert_str(BUCKLE_CUBE + _deck_step("Buckle\n" + n, load))
+        assert body.split("*BUCKLE\n")[1].split("\n")[0] == want, (n, want)
+        assert ("factors asked of a model with 18 equations" in rep.text()) == (n != "3"), n
+    assert "ccx writes factors of 0 there, without stopping (probed). Ask for fewer than 18." in rep.text()
+    # each step's own BCs count: another perturbation step's do not hold here
+    held = _deck_step("Frequency\n1", "*Boundary\n5, 1, 3\n6, 1, 3\n7, 1, 3\n")
+    body, _, _ = convert_str(BUCKLE_CUBE + held + _deck_step("Buckle\n3", load))
+    assert "*BUCKLE\n3\n" in body
+    body, _, _ = convert_str(BUCKLE_CUBE + _deck_step("Buckle\n2", "*Boundary\n5, 1, 3\n6, 1, 3\n8, 1, 3\n" + load))
+    assert "*BUCKLE\n2, , 7\n" in body               # (18 - 9 = 9 equations)
+    # with a constraint between DOFs, or elements ccx expands, the count is not known: ccx's default
+    body, _, _ = convert_str(BUCKLE_CUBE + "*Equation\n2\n7, 1, 1., 6, 1, -1.\n" + _deck_step("Buckle\n4", load))
+    assert "*BUCKLE\n4\n" in body
+    # and the --run digest warns of factors of 0
+    assert A.buckle_factor_warning([0.0, 0.0]).startswith("every factor is 0: ccx did not find any (ARPACK")
+    assert A.buckle_factor_warning([18.80057, 0.0]).startswith("1 of 2 factors are 0: ccx did not find those")
+
+
+def test_buckle_follower_loads_flagged():
+    # GitHub issue 78: Abaqus' *BUCKLE includes the load stiffness of follower loads, the step's own and
+    # the preload's; ccx's only the stress stiffness (probed: a ring under pressure 3.92 EI/R^3, 3.00
+    # with it; an arch clamped at one end 4.91, 16.8 with it)
+    flag = ["load stiffness of follower loads left out of a *BUCKLE step (ccx has the stress stiffness only)"]
+    deck = BUCKLE_CUBE + "*Surface, name=S\nEALL, S2\n"
+    dead = "*Cload\n7, 3, -1.\n"
+    press = "*Dsload\nS, P, 1.\n"
+
+    def run(*steps):
+        _, conv, rep = convert_str(deck + "".join(steps))
+        assert ("*BUCKLE with follower loads (" in rep.text()) == (flag[0] in conv.reduced_physics)
+        return [r for r in conv.reduced_physics if r in flag], rep.text()
+    got, text = run(_deck_step("Buckle\n2", press))
+    assert got == flag and "*BUCKLE with follower loads (pressures: step 1, own)" in text
+    assert "either way: a closed ring" in text and "NLGEOM *STATIC step with a small imperfection" in text
+    for card, kind in (("*Dload\nEALL, P2, 1.\n", "pressures"), ("*Dsload\nS, TRVEC, 1., 0., 0., 1.\n", "surface tractions"),
+                       ("*Dsload, follower=NO\nS, TRSHR, 1., 1., 0., 0.\n", "surface tractions"),
+                       ("*Dload\nEALL, CENTRIF, 1., 0., 0., 0., 0., 0., 1.\n", "centrifugal / rotary loads"),
+                       ("*Cload, follower\n7, 3, -1.\n", "concentrated follower forces")):
+        got, text = run(_deck_step("Buckle\n2", card))
+        assert got == flag and f"({kind}: step 1, own)" in text, card
+        assert ("whose load stiffness only softens" in text) == kind.startswith("centrif"), card
+        assert ("To check a pressure" in text) == (kind == "pressures"), card
+    # loads that keep their direction, and zero ones
+    for card in (dead, "*Dload\nEALL, GRAV, 1., 0., 0., -1.\n", "*Dload\nEALL, BZ, -1.\n",
+                 "*Dsload, follower=NO\nS, TRVEC, 1., 0., 0., 1.\n", "*Cload, follower=NO\n7, 3, -1.\n",
+                 dead + "*Dsload\nS, P, 0.\n"):
+        assert run(_deck_step("Buckle\n2", card))[0] == [], card
+    # the preload's, whatever its NLGEOM, unless a general step takes it off; no other procedure's
+    for head in ("", ", nlgeom"):
+        got, text = run(_deck_step("Static", press, head), _deck_step("Buckle\n2", dead))
+        assert got == flag and "(pressures: step 2, the preload's)" in text
+    assert run(_deck_step("Static", press), _deck_step("Static", "*Dsload, op=NEW\n"), _deck_step("Buckle\n2", dead))[0] == []
+    assert run(_deck_step("Buckle\n2", dead), _deck_step("Static", press))[0] == []
+    # another perturbation step's load is no part of the base state
+    assert run(_deck_step("Static", dead), _deck_step("Static", press, ", perturbation"), _deck_step("Buckle\n2", dead))[0] == []
+    assert run(_deck_step("Static", press))[0] == []
 
 
 if __name__ == "__main__":
