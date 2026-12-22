@@ -27157,6 +27157,13 @@ def test_transformed_bcs_through_helper_nodes_where_op_new_would_loosen_equation
     assert "*BOUNDARY\n9, 2, 2, 0.01\n" in _step(body, 1) and "7, 2, 2" not in body
     assert "*EQUATION\n2\n7, 2, 1., 9, 2, -1.\n*STEP" in body and not conv.reduced_physics
     assert "(node 7 (*EQUATION terms)): written on a helper node" in rep.text()
+    # the held node's own DOFs the first terms of equations in all three (no tie in the deck): the
+    # same form, not left as written and flagged (validated: 8.9e-2 off the merged mesh -> 7e-15)
+    own = "*Equation\n" + "".join(f"2\n7, {d}, 1., 6, {d}, -1.\n" for d in (1, 2, 3))
+    body, conv, _ = convert_str(FIXED_TR_HEX + own + s1 + s2)
+    assert "*BOUNDARY\n9, 2, 2, 0.01\n" in _step(body, 1) and "7, 2, 2" not in body
+    assert "2\n7, 1, 1., 6, 1, -1.\n" in body and "*EQUATION\n2\n7, 2, 1., 9, 2, -1.\n" in body
+    assert not conv.reduced_physics
     # no later OP=NEW, or a BC along a local axis that shares no global component with the
     # equation's: as written
     flat = FIXED_TR_HEX.replace("1., 1., 0.5, -1., 1., 1.", "1., 1., 0., -1., 1., 0.")
@@ -35928,12 +35935,89 @@ def test_tie_on_a_rigid_body_kept_where_a_node_cannot_join():
                 "*Kinematic Coupling, ref node=100\nBBOT, 1, 2\n"):
         lines, conv, text = _rigid_tie(con)
         assert "*TIE, NAME=T1" in "\n".join(lines), con
-        assert "*TIE T1: slave nodes of a rigid constraint left untied" in conv.reduced_physics, con
+        loose = " in DOFs 1 and 2" if "1, 2" in con and "Coupling" in con else ""   # (what is loose is said)
+        assert f"*TIE T1: slave nodes of a rigid constraint left untied{loose}" in conv.reduced_physics, con
+        assert ("(it does in DOF 3)" in text) == bool(loose), text
         assert "follow a *RIGID BODY or kinematic coupling: ccx makes no tie equation" in text, text
     # a BC the reference node's own BCs impose (a symmetry plane) goes with the node: exact
     lines, conv, _ = _rigid_tie(rb + "*Nset, nset=SYM\n5, 8, 21, 24, 25, 28, 100\n*Boundary\nSYM, XSYMM\n",
                                 moves=[("100, 0.5, 0.5, 3.", "100, 0., 0.5, 3.")])
     assert not any(ln.startswith("*TIE") for ln in lines) and not conv.reduced_physics
+
+
+def _punch(lo, hi, n=2, con="", more=()):
+    """A rigid C3D8 punch (x lo[0]-hi[0], y lo[1]-hi[1]; ``more`` such ranges: others of the same body)
+    tied as the slave on a block of n x n x 1 C3D8; ``con``: model cards.  Converted."""
+    nodes, blk, pun, k = [], [], [], 0
+    for z in (0.0, 1.0):
+        nodes += [(i / n, j / n, z) for j in range(n + 1) for i in range(n + 1)]
+    q = (n + 1) ** 2
+    for j in range(n):
+        for i in range(n):
+            a = 1 + i + j * (n + 1)
+            c = [a, a + 1, a + n + 2, a + n + 1]
+            blk.append(c + [x + q for x in c])
+    for lo_, hi_ in [(lo, hi), *more]:
+        a = len(nodes)
+        nodes += [(x, y, z) for z in (1.0, 1.5) for x, y in ((lo_[0], lo_[1]), (hi_[0], lo_[1]), (hi_[0], hi_[1]),
+                                                             (lo_[0], hi_[1]))]
+        pun.append([a + i for i in range(1, 9)])
+    text = "*Node\n" + "".join(f"{i}, {x}, {y}, {z}\n" for i, (x, y, z) in enumerate(nodes, 1)) + "900, 0.5, 0.5, 2.\n"
+    for name, els in (("BLK", blk), ("PUN", pun)):
+        text += f"*Element, type=C3D8, elset={name}\n"
+        for c in els:
+            k += 1
+            text += f"{k}, " + ", ".join(map(str, c)) + "\n"
+    body, conv, rep = convert_str(
+        text + "*Solid Section, elset=BLK, material=M\n*Solid Section, elset=PUN, material=M\n*Material, name=M\n"
+        "*Elastic\n1000., 0.3\n*Surface, name=TOP\nBLK, S2\n*Surface, name=FACE\nPUN, S1\n*Nset, nset=BASE, generate\n"
+        f"1, {q}, 1\n*Rigid Body, ref node=900, elset=PUN\n*Tie, name=T1, position tolerance=0.01\nFACE, TOP\n"
+        f"*Boundary\nBASE, 1, 3\n{con}*Step\n*Static\n*Cload\n900, 3, -1.\n*End Step\n")
+    return body, conv, " ".join(rep.text().split())
+
+
+def test_rigid_punch_tied_at_too_few_master_nodes_is_flagged():
+    # a rigid slave face over one master node, or over nodes in a line: they join the body, which
+    # stays free to turn about them (|u| 1e13 in ccx): warned and flagged, unless the deck holds
+    # that rotation; a body tied at two places, or over three nodes off a line, is held
+    flag = "*TIE T1: a rigid body tied at too few master nodes, free to turn about them"
+    q = ((0.25, 0.25), (0.75, 0.75))
+    for args, says in (((*q,), "about any axis through it"),
+                       ((*q, 2, "*Boundary\n900, 4, 5\n"), "about their line, (0., 0., 1.)"),
+                       ((*q, 2, "*Boundary\n900, 4, 6\n"), ""),
+                       (((0.25, 0.25), (0.75, 1.0)), "about their line, (0., 1., 0.)"),
+                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 4\n"), "about their line, (0., 1., 0.)"),
+                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 5\n"), ""),
+                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
+                       (((0.25, 0.25), (0.75, 0.75), 3), ""),
+                       (((0.125, 0.125), (0.375, 0.375), 4, "", [((0.625, 0.125), (0.875, 0.375)),
+                                                               ((0.625, 0.625), (0.875, 0.875))]), "")):
+        body, conv, text = _punch(*args)
+        assert "*TIE" not in "\n".join(_live(body)), args
+        assert (flag in conv.reduced_physics) == bool(says) == ("too few to hold" in text), (args, text)
+        assert says in text and "tied by the rigid constraint both sides belong to" not in text, (args, text)
+    # an element on the reference node may hold it: warned, not flagged
+    _, conv, text = _punch(*q, con="*Element, type=SPRING1, elset=SP\n99, 900\n*Spring, elset=SP\n4\n5.\n")
+    assert not conv.reduced_physics and "only the other constraints on its reference node" in text
+    # over no master node: ccx's *TIE stays, flagged as loose
+    _, conv, _ = _punch(*q, n=1)
+    assert conv.reduced_physics == ["*TIE T1: slave nodes of a rigid constraint left untied"]
+
+
+def test_plane_tie_on_a_rigid_slave_edge_warns():
+    # ccx stops on a plane-element tie whose slave nodes a *RIGID BODY moves ('*ERROR in cascade',
+    # 2.23 and 2.24): said, and listed as reduced physics; with the surfaces swapped no word
+    deck = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n11, 0., 1.\n12, 1., 1.\n13, 1., 2.\n14, 0., 2.\n"
+            "90, 0.5, 2.\n*Element, type=CPS4, elset=LOW\n1, 1, 2, 3, 4\n*Element, type=CPS4, elset=UP\n2, 11, 12, 13, 14\n"
+            "*Solid Section, elset=LOW, material=M\n1.\n*Solid Section, elset=UP, material=M\n1.\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Surface, name=SL\nUP, S1\n*Surface, name=MA\nLOW, S3\n"
+            "*Rigid Body, ref node=90, elset=UP\n*Tie, name=T1\n%s\n*Boundary\n1, 1, 2\n2, 1, 2\n"
+            "*Step\n*Static\n*Cload\n90, 1, 1.\n*End Step\n")
+    _, conv, rep = convert_str(deck % "SL, MA")
+    assert "on plane or axisymmetric elements follow a *RIGID BODY" in " ".join(rep.text().split())
+    assert "*TIE T1: slave nodes of a rigid constraint on plane elements (ccx stops)" in conv.reduced_physics
+    _, conv, rep = convert_str(deck % "MA, SL")
+    assert "on plane or axisymmetric elements follow" not in " ".join(rep.text().split())
 
 
 def _tie_two_blocks():

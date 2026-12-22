@@ -335,7 +335,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `tie_s2s_weights`: ties across unlike meshes with surface-to-surface weights: patch tests, a strip, a curved interface
 - `tie_equation_procedures`: two blocks tied by the converter's equations vs merged: frequency, buckling, implicit and explicit dynamics, heat transfer, coupled
 - `tie_rigid_members`: ties on nodes a \*RIGID BODY or kinematic coupling moves: the tied nodes join it, as merged
-- `tie_transformed_nodes`: ties whose slave or master nodes have a \*TRANSFORM, also with BCs of their own, vs merged
+- `tie_transformed_nodes`: ties whose slave or master nodes have a \*TRANSFORM, vs merged (with BCs on the slave nodes: wrong as ccx's \*TIE; without, or on the master: regression guards)
 - `tie_held_slaves`: BCs on the slave nodes of a tied membrane skin, of a solid that shares them with a shell or membrane, and of plane / axisymmetric parts, vs merged
 - `tie_node_matching`: ties whose slave nodes all sit on master nodes: an S3 skin on C3D8 faces, C3D4 and C3D6 on C3D8, the nodal identities vs merged
 - `tie_shell_skin_equations`: a shell skin tied to a solid face by equations vs merged: static, a BC on slave DOFs, frequency, NLGEOM with a 30 degree rigid turn

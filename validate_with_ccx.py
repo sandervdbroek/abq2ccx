@@ -14438,12 +14438,16 @@ def tie_turned_deck(side, held, merged=False):
             "*CLOAD, OP=NEW\nTOP, 2, 1.\n" + out)
 
 
-@check("tie_transformed_nodes", "ties whose slave or master nodes have a *TRANSFORM, also with BCs of their own, vs merged")
+@check("tie_transformed_nodes", "ties whose slave or master nodes have a *TRANSFORM, vs merged (with BCs on the slave nodes: "
+       "wrong as ccx's *TIE; without, or on the master: regression guards)")
 def check_tie_transformed_nodes(ccx, env, tmp, shared):
     # the tie equates global displacements; its rows are written in the DOFs ccx reads on such nodes
     # (local ones, or an untransformed twin's).  A BC on a turned slave node's local DOFs: ccx's own
     # tie dropped the tie there (3.2e-1 off, 1.0e-1 after its release); a BC on a turned master
-    # node goes to a helper node, so that a later *BOUNDARY, OP=NEW does not loosen the tie
+    # node goes to a helper node, so that a later *BOUNDARY, OP=NEW does not loosen the tie.
+    # Only "the slave turned, two nodes held" fails with ccx's own *TIE; the three results without
+    # a BC, and "the master" / "both sides" with one (it sits on master nodes there), pass with it
+    # too: they guard the rows in local DOFs
     review_run = shared["review_run"]
     failures = 0
 

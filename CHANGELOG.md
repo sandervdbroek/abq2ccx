@@ -35,8 +35,12 @@ entries. The GitHub release notes use the same section. A version with many chan
     slave node that a body moves (the loaded part floated, 1e13 times the displacements, or
     ccx stopped), and ties to a turning master linearly (2e-2 to 2e-1 off in `NLGEOM`). A node with
     a `*BOUNDARY`, `*TRANSFORM` or `*EQUATION` of its own, or of two bodies, cannot join: the tie stays
-    a `*TIE`, now warned and flagged as reduced physics where slave nodes stay untied. New check
-    `tie_rigid_members`.
+    a `*TIE`, now warned and flagged as reduced physics where slave nodes stay untied (with the
+    degrees of freedom that stay loose, where a coupling takes only some). A rigid slave face over one
+    master node, or over nodes in a line, is held there only and can turn about them (1e13 times the
+    displacements): warned and flagged, unless the deck holds that rotation. Plane and axisymmetric
+    elements of a rigid body as the slave, on which ccx stops with `*ERROR in cascade`, are warned of
+    and flagged too. New check `tie_rigid_members`.
   * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
     degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
     (up to 0.4 off); it is exact now. New check `tie_transformed_nodes`.
@@ -58,6 +62,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
     `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
     generalized plane strain elements.
+
+* **Boundary conditions on a transformed node that the deck's own `*EQUATION`s eliminate in all
+  three directions, released by a later `*BOUNDARY, OP=NEW`** (no tie needed). Such conditions go
+  to a helper node, so that their release does not loosen the equations (as since 1.8.0 for a node
+  with a direction to spare); this case was left as written and flagged. Two blocks joined by
+  equations, one node held and then released: 8.9e-2 off the merged mesh before, 7e-15 now, on ccx
+  2.23 and 2.24.
 
 * **`*RIGID BODY, ELSET=` on a set written as a range.** ccx keeps an `*ELSET, GENERATE` range as
   first, last, -increment, and its reader of `*RIGID BODY` takes each of the three as an element, so
