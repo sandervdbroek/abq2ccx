@@ -168,13 +168,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   lines (both lines of a shell's pressure), which changes the load stiffness alone (the ring:
   0.500).
   - **Faces at 45 degrees between y and z that contain the x direction** (one in the middle of a
-    quarter pipe along x, say): ccx divides by zero there. It stops without a message (exit 255:
-    `C3D8R`, `C3D20` and others) or gives wrong frequencies (`C3D8`), also where the pressure has
-    ended, and half the pressure is no cure. Warned separately; the y coordinates times 1.000001
-    are the cure.
+    quarter pipe along x, say): ccx can divide by zero there, in a model of any size. It stops
+    without a message (exit 255: `C3D8R`, `C3D20` and others) or gives wrong frequencies (`C3D8`),
+    also where the pressure has ended, and half the pressure is no cure. Warned separately; the y
+    coordinates times 1.000001 are the cure.
+  - **Large models:** ccx takes a component of a face's area vector as zero below a fixed 1e-10.
+    With faces of a few hundred to a thousand length units, some thousands from the origin (a
+    building in mm), its rounding error is larger, and it can count the term twice on square faces
+    too. Warned as that; a larger length unit is the cure. Faces with one integration point
+    (`C3D8R`, `C3D4`, `S4R`, ...) are not affected.
   - **After a `*STEADY STATE DYNAMICS` step** ccx holds that step's pressures alone, so the next
     `*FREQUENCY` step has their load stiffness, or none. Warned where they are not those of the
-    `NLGEOM` step.
+    `NLGEOM` step; the way round it needs `*DLOAD, OP=NEW`.
   - Elements that `*MODEL CHANGE` has removed do not count. `*MATRIX GENERATE` steps are warned
     too. No card changes. New check `frequency_pressure_stiffness`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over

@@ -37612,8 +37612,8 @@ def test_frequency_pressure_load_stiffness_flagged():
         assert (flag in convert_str(text + freq)[1].reduced_physics) == bool(off), text
     # a CAX8 edge parallel to the axis: at 5 of its 9 integration points only
     for text, off in ((axi("CAX8") + p2, 1), (axi("CAX8", 2.3) + p2, 0), (axi("CAX8R") + p2, 0)):
-        assert ("1 of these faces is curved in ccx, and square to an axis at some of its integration points only: give "
-                "9/14 of the number there" in convert_str(text + freq)[2].text()) == bool(off)
+        assert ("with 9/14 of the numbers that the ccx deck's own lines give them. It is not half, as ccx makes this face "
+                "curved, " in convert_str(text + freq)[2].text()) == bool(off)
     # only a pressure in force in the base state, and only where ccx gets PERTURBATION for NLGEOM's sake
     amp = "*Amplitude, name=A\n0., 0., 0.5, 1., 1., 0.\n"
     for steps in (static("E, P4, 2.", ""), static("7, 1, 1.", card="*Cload"), p4 + static("", card="*Dload, op=NEW"),
@@ -37640,6 +37640,10 @@ def test_frequency_pressure_load_stiffness_flagged():
             (p4, "", 30., (1, 1), "own lines for them, but half the numbers on the loaded face: "),
             (p4, "*Dload\nE, P4, 2.\n", 0., (0, 0), ""), (p4, "*Dload\nE, P4, 2.\n", 30., (1, 0), "twice on the loaded face"),
             (static(p15), "*Dload\nE, P4, 0.75\n*Dload, load case=2\nE, P4, 0.75\n", 0., (0, 0), ""),
+            # (ccx's imaginary line stays until a *DLOAD, OP=NEW: probed)
+            (static(p15), "*Dload\nE, P4, 0.75\n*Dload, load case=2\nE, P4, 0.75\n", 30., (1, 0),
+             "*DLOAD, OP=NEW card in this step of the ccx deck, with the numbers of the ccx deck's own lines for them, "
+             "but half the numbers on the loaded face. "),
             (p4, "*Dload\nE, P4, 0.1\n", 0., (0, 1), "takes the load stiffness of the *STEADY STATE DYNAMICS step's"),
             (p4, "*Dload\nE, P2, 2.\n", 0., (0, 1), "with the numbers of the ccx deck's own lines for them. That"),
             (none, "*Dload\nE, P4, 2.\n", 0., (0, 1), "write a bare *DLOAD, OP=NEW card"), (none, "", 30., (0, 0), "")):
@@ -37688,6 +37692,9 @@ def test_frequency_pressure_load_stiffness_on_shells():
             (deck(plain + "*Normal\n1, 2, 0.1, 0., 1.\n", tilt=0.), of2 % (1, 1))):
         rep = convert_str(text + freq)[2].text()
         assert ("*FREQUENCY under a pressure" in rep) == bool(says) and says in rep, (text, says)
+        # half of a line that loads right faces too would be wrong on those (probed)
+        assert ("name the elements of the others by number or in a new *ELSET, and those of a shell's second line in a "
+                "new *SURFACE, TYPE=ELEMENT of their S2 faces, before the first *STEP. " in rep) == ("twice on 1 of" in rep)
     # the ccx deck splits a shell's pressure over two lines: half of the deck's number would be the line already there
     for load in ("*Dload\nE, P, 2.\n", "*Surface, name=S\nE, SPOS\n*Dsload\nS, P, 2.\n"):
         text = deck(plain, load="").replace("*Boundary", load.partition("*Ds")[0] + "*Boundary", 1) if "Surf" in load else ""
@@ -37696,30 +37703,35 @@ def test_frequency_pressure_load_stiffness_on_shells():
             "the number on both. " in convert_str(text + freq)[2].text()
 
 
+def _pressed_cube(axis=0, turn=45.0, stretch=1.0, typ="C3D8", size=1.0, at=0.0, elastic="1000., 0.3"):
+    """A cube with edges of ``size`` turned ``turn`` degrees about global axis ``axis``, its corner 1 at ``at`` edges
+    along each axis (or its face 1 as a shell), held at one edge of it; load face P1."""
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    i, j = [k for k in range(3) if k != axis]
+    out = ["*Node"]
+    for n, x in enumerate([(x, y, z) for z in (0., 1.) for x, y in ((0., 0.), (1., 0.), (1., 1.), (0., 1.))], 1):
+        x = list(x)
+        x[i], x[j] = c * x[i] - s * x[j], s * x[i] + c * x[j]
+        x[1] *= stretch
+        out.append(f"{n}, " + ", ".join(f"{(round(v, 8) + at) * size:.15g}" for v in x))
+    shell = typ[0] == "S"
+    return "\n".join(out + [f"*Element, type={typ}, elset=E", "1, 1, 2, 3, 4" + ("" if shell else ", 5, 6, 7, 8"),
+                            f"*Shell Section, elset=E, material=M\n{0.1 * size:.15g}" if shell else
+                            "*Solid Section, elset=E, material=M",
+                            f"*Material, name=M\n*Elastic\n{elastic}\n*Density\n1.\n*Boundary"] +
+                     [f"{n}, 1, 3" for n in (1, 2, 5, 6)[:2 if shell else 4]]) + "\n"
+
+
 def test_frequency_pressure_on_faces_at_45_degrees_warned():
     # ccx 2.23 and 2.24 divide by the x component of a face's area vector where the y and z ones are equal and
     # larger (shape4q.f and its like): it stops (exit 255), or gives wrong frequencies, also after the pressure has
     # ended; y coordinates times 1.000001 cure it (all probed on a quarter pipe of 5 elements round)
-    flag = "*FREQUENCY step with a pressure on faces at 45 degrees between the global y and z axes (ccx divides by " \
+    flag = "*FREQUENCY step with a pressure on faces at 45 degrees between the global y and z axes (ccx may divide by " \
            "zero there: it stops, or its results are wrong)"
     says = "*FREQUENCY under a pressure: ccx may stop in this step without a message, or give wrong frequencies. "
     freq = _deck_step("Frequency\n2")
 
-    def deck(axis, turn=45.0, stretch=1.0, typ="C3D8"):
-        """A cube turned ``turn`` degrees about global axis ``axis``, or its face 1 as a shell."""
-        c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
-        i, j = [k for k in range(3) if k != axis]
-        out = ["*Node"]
-        for n, x in enumerate([(x, y, z) for z in (0., 1.) for x, y in ((0., 0.), (1., 0.), (1., 1.), (0., 1.))], 1):
-            x = list(x)
-            x[i], x[j] = c * x[i] - s * x[j], s * x[i] + c * x[j]
-            x[1] *= stretch
-            out.append(f"{n}, " + ", ".join("%.8f" % v for v in x))
-        shell = typ[0] == "S"
-        return "\n".join(out + [f"*Element, type={typ}, elset=E", "1, 1, 2, 3, 4" + ("" if shell else ", 5, 6, 7, 8"),
-                                "*Shell Section, elset=E, material=M\n0.1" if shell else "*Solid Section, elset=E, material=M",
-                                "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1.\n*Boundary"] +
-                         [f"{n}, 1, 3" for n in (1, 2, 5, 6)[:2 if shell else 4]]) + "\n"
+    deck = _pressed_cube
     load = _deck_step("Static", "*Dload\nE, P1, 2.\n", ", nlgeom")
     other = _deck_step("Static", "*Cload\n7, 1, 1.\n", ", nlgeom")
     for text, hit in (
@@ -37730,9 +37742,44 @@ def test_frequency_pressure_on_faces_at_45_degrees_warned():
             (deck(0) + load + _deck_step("Buckle\n1", "*Dload\nE, P1, 1.\n"), 1)):
         _, conv, rep = convert_str(text + freq)
         assert (flag in conv.reduced_physics, says in rep.text()) == (bool(hit),) * 2, text
+    # the deck's own PERTURBATION, kept after a step without NLGEOM for the temperatures: ccx has the term there too
+    # (probed), Abaqus has not, so only the division by zero is said
+    warm = deck(0, elastic="1000., 0.3, 0.\n900., 0.3, 100.") + "*Nset, nset=ALL, generate\n1, 8\n" \
+        "*Initial Conditions, type=TEMPERATURE\nALL, 0.\n" + _deck_step(
+            "Static", "*Temperature\nALL, 1.\n*Dload\nE, P1, 2.\n")
+    pert = freq.replace("*Step", "*Step, perturbation", 1)
+    for text, hit in ((warm, 1), (warm.replace("*Dload\nE, P1, 2.\n", ""), 0)):
+        _, conv, rep = convert_str(text + pert)
+        assert (flag in conv.reduced_physics, says in rep.text()) == (bool(hit),) * 2 and "twice" not in rep.text()
     # half the pressure is no cure before that one
     assert "To put it right, first change the coordinates as the warning on faces at 45 degrees says, then load those " \
         "faces again" in convert_str(deck(0) + load + freq)[2].text()
+
+
+def test_frequency_pressure_on_tiny_and_huge_faces():
+    # ccx takes a component of a face's area vector as 0 below a fixed 1e-10, in whatever unit: a small turned face
+    # counts once, a large square one is at the mercy of its rounding error, and the division by zero at 45 degrees
+    # comes at any size (all probed on 2.23 and 2.24, edges of 1e-6 to 1e6)
+    freq = _deck_step("Frequency\n2")
+    load = _deck_step("Static", "*Dload\nE, P1, 2.\n", ", nlgeom")
+    twice = "load stiffness of a pressure in a *FREQUENCY step (ccx counts it twice on faces not square to a global axis)"
+    zero = "*FREQUENCY step with a pressure on faces at 45 degrees between the global y and z axes (ccx may divide by " \
+           "zero there: it stops, or its results are wrong)"
+    noise = "load stiffness of a pressure in a *FREQUENCY step on faces with large coordinates (ccx's rounding errors " \
+            "decide whether it counts it twice)"
+    for size, at, turn, typ, want in (
+            (1e-6, 0, 45., "C3D8", {zero}), (1e-6, 0, 30., "C3D8", set()), (1e-6, 0, 0., "C3D8", set()),
+            (1e-6, 0, 45., "S4", {zero}), (1e-3, 0, 45., "C3D8", {zero, twice}), (1e-3, 0, 30., "C3D8", {twice}),
+            (1e3, 0, 45., "C3D8", {zero, twice}), (1e3, 0, 30., "C3D8", {twice}), (1e3, 0, 0., "C3D8", set()),
+            (1e6, 0, 45., "C3D8", {zero, twice}), (1e6, 0, 30., "C3D8", {twice}),
+            (1e3, 8, 0., "C3D8", {noise}), (1e6, 8, 0., "C3D8", {noise}), (1e6, 8, 0., "S4", {noise}),
+            (1e3, 8, 30., "C3D8", {twice}), (1e2, 8, 0., "C3D8", set()), (1., 8, 0., "C3D8", set()),
+            (1e6, 8, 0., "C3D8R", set()), (1e6, 8, 0., "S4R", set())):      # (one integration point: exact sums)
+        text = _pressed_cube(turn=turn, typ=typ, size=size, at=at) + (load.replace("P1", "P") if typ[0] == "S" else load)
+        _, conv, rep = convert_str(text + freq)
+        assert {x for x in conv.reduced_physics if "a pressure" in x} == want, (size, at, turn, typ)
+        assert ("ccx may count its load stiffness twice on 1 loaded face (e.g. of element 1) that is square to a global "
+                "axis too. " in rep.text()) == (noise in want)
 
 
 if __name__ == "__main__":

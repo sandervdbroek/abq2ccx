@@ -25081,8 +25081,8 @@ def pressed_pipe_deck(along):
 @check("frequency_pressure_stiffness", "*FREQUENCY about an NLGEOM state under pressure, where ccx counts the "
        "pressure's load stiffness twice: a ring at half its buckling pressure (against the closed form) and a turned "
        "shell plate (against the straight one, not flagged) come out right with the ccx deck's pressures halved in that "
-       "step, and a quarter pipe with faces at 45 degrees between y and z, on which ccx stops, after a stretch by a "
-       "millionth too")
+       "step, and a quarter pipe with faces at 45 degrees between y and z, on which ccx may stop, after a stretch by "
+       "a millionth too")
 def check_frequency_pressure_stiffness(ccx, env, tmp, shared):
     # Abaqus' and ccx's frequencies about an NLGEOM base state include the load stiffness of its pressures;
     # ccx 2.23 and 2.24 add it twice on faces off the global axes.  Inextensional ring, mode 2: the square of
@@ -25147,12 +25147,13 @@ def check_frequency_pressure_stiffness(ccx, env, tmp, shared):
           f"axis {shown(plain, status)} ({'flagged' if flags(conv0)[0] else 'not flagged'}); turned 30 degrees "
           f"{shown(turned, status2)} ({'flagged' if flags(conv)[0] else 'NOT flagged'}), with both pressure lines "
           f"halved in the *FREQUENCY step {shown(cured, status3)}")
-    # the area vector's y and z components equal, x 0: ccx divides by zero
+    # the area vector's y and z components equal, x 0: ccx divides by zero, or by rounding noise, unless its build
+    # rounds the two apart (so the result along x is shown, not tested)
     right, conv0, status = solve(pressed_pipe_deck("y"), "freq_pipe_y", half=True)
     wrong, conv, status2 = solve(pressed_pipe_deck("x"), "freq_pipe_x", half=True)
     cured, _, status3 = solve(pressed_pipe_deck("x"), "freq_pipe_x", half=True, stretch=1.000001)
-    ok = None not in (right, cured) and (wrong is None or not abs(wrong / right - 1) < 1e-3) and \
-        abs(cured / right - 1) < 1e-5 and flags(conv0) == (1, 0) and flags(conv) == (1, 1)
+    ok = None not in (right, cured) and abs(cured / right - 1) < 1e-5 and \
+        flags(conv0) == (1, 0) and flags(conv) == (1, 1)
     failures += not ok
     print(f"{'PASS' if ok else 'FAIL'}  frequency_pressure_stiffness (a quarter pipe of C3D8R, the pressure halved in the "
           f"*FREQUENCY step, square of the frequency): along y {shown(right, status)}; along x, with faces at 45 degrees "
