@@ -250,8 +250,11 @@ TRANSLATED = {
         "each row's node.direction to `<job>.dof` (its own format, the free DOFs only), then "
         "stops; `*MATRIX OUTPUT` commented out. No damping or load matrix (reduced physics); "
         "otherwise commented out with `*NO ANALYSIS`.",
-    "*BUCKLE": "`EIGENSOLVER` dropped; Abaqus range/size fields blanked where ccx reads "
-        "accuracy/vectors/iterations. A `*BUCKLE` step, or the step after a `*STEP, PERTURBATION` "
+    "*BUCKLE": "`EIGENSOLVER` dropped. Of the data line only the number of factors goes to ccx, "
+        "which reads an accuracy, Lanczos vectors and an iteration limit in Abaqus' other fields: "
+        "the converter writes an accuracy of 1.E-10, and vectors and a limit where the model has the "
+        "equations for them. Follower loads (pressures, tractions, centrifugal loads, "
+        "`*CLOAD, FOLLOWER`) warned, reduced physics: ccx leaves out their load stiffness. A `*BUCKLE` step, or the step after a `*STEP, PERTURBATION` "
         "one, that would hold no body load once an earlier step held one gets a zero `GRAV` line "
         "(ccx 2.23 aborts after such a step). Its `*TEMPERATURE`, which ccx refuses there, is "
         "commented out: Abaqus scales the change with the factor (thermal buckling), reduced physics. "

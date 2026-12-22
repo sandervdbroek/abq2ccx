@@ -24,6 +24,15 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Rigid bodies given by an element set no longer crash CalculiX at random.** With element numbers
   that form a regular series, CalculiX could read memory that was not its own and stop as the job
   started, most often on Windows. The converter now writes such a set in a form it reads correctly.
+* **Buckling under pressure is flagged, and CalculiX is asked for accurate buckling factors.**
+  Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
+  does not, and no CalculiX input adds the effect, so the factors can be far off (a closed ring
+  under external pressure: a third too high). The converter now warns and marks the results as
+  reduced physics, and says how to check a pressure with a nonlinear step. It also no longer
+  passes on Abaqus' solver settings from the `*BUCKLE` line, with which CalculiX could give wrong
+  factors or none, and asks for a much tighter accuracy than CalculiX's default, which could skip
+  a factor or give one a few per cent off (issue 78). The buckling step takes longer for it, most
+  of all where the load does not buckle the model: then factors of 0 come out.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -86,7 +95,33 @@ entries. The GitHub release notes use the same section. A version with many chan
   numbers as a range; the sets a `*RIGID BODY` names are now listed member by member. With that memory
   guarded, ccx crashed on every deck with the range and on none with the list. Node sets and all other
   cards read ranges correctly and are unchanged.
-
+* **`*BUCKLE` with follower loads warned, reduced physics** (issue 78). Abaqus includes the load
+  stiffness of pressures (P, HP, pipe pressures), follower tractions and edge loads, `*CLOAD,
+  FOLLOWER` and centrifugal loads in an eigenvalue buckling step, those of the step and of its
+  preload, whatever the preload's NLGEOM; ccx has the stress stiffness only. Probed on ccx 2.23
+  and 2.24: a ring under external pressure buckles at 3.96 EI/R³, as under the same nodal forces
+  (closed form 4), and at 3.03 with the load stiffness added to ccx's own matrices (closed form
+  3). Under a centrifugal load ccx's factor is always too high. No ccx form adds the term, so no
+  card changes. For a P pressure on solids, shells or membranes the warning points to an NLGEOM
+  `*STATIC` step on a slightly imperfect model, where ccx's pressure follows the surface (the
+  ring: 2.99). A `*CLOAD, FOLLOWER` that such a step buckles under is no longer noted as without
+  effect. New check `buckle_load_stiffness`.
+* **`*BUCKLE` data line: ccx's own accuracy, vectors and iterations.** Abaqus' number of vectors
+  and iteration limit went on into the fields where ccx reads its Lanczos vectors and
+  iterations: Abaqus' default of 8 vectors for 4 factors gave a 4th factor of 835 for 711, and a
+  limit ccx reaches factors of 0 with exit code 0. They are dropped with a note, as the maximum
+  eigenvalue was (ccx has none). The converter now writes an accuracy of 1.E-10, where ccx's
+  default of 0.01 gave some models wrong factors and missed close or repeated ones (a clamped
+  arch: 75.2 for 73.6; a compressed cylinder of 100,000 equations: 7 of the 10 lowest), and in a
+  model with equations enough at least 20 vectors and a limit of 60 iterations (30 from 10
+  factors on). The step takes up to four times as long (that cylinder: 67 s of processor time for
+  18 s). Under a load that does not buckle the model, as one that pulls on it, ccx runs up to that
+  limit (5 to 30 times as long) and writes 0 for the factors it does not find, where the default
+  gave wrong numbers; the note says so. A model of solids too small for ccx's default number of
+  vectors, where it wrote factors of 0, gets as many as it has equations for. A positive minimum
+  eigenvalue (`LANCZOS`) is warned, reduced physics; so is a missing number of factors, on which
+  ccx stops; a real count (`4.`) becomes an integer. The `--run` digest warns of factors of 0. New
+  check `buckle_data_line`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
