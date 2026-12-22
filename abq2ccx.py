@@ -58224,9 +58224,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         (arpackbu.c calls results() for the load's displacements with t0 and t1old), so the
         thermal strain without the displacements it causes, -E alpha dT / (1 - 2 nu) in all
         directions, is added to the stresses the factor scales: 3.15 for 121 on a CPE8 column
-        free to expand by 3 degrees, 88 at 0.03 degrees, 193 at -0.03 and 0 at -3, the same on C3D20,
-        S8R and B31; right without *EXPANSION, after a step that takes the temperatures back to the initial ones,
-        and in a *BUCKLE step without PERTURBATION, which starts from the initial state."""
+        free to expand by 3 degrees, 88 at 0.03 degrees, 193 at -0.03 and 0 at -3, the same on
+        C3D20, S8R and B31.  Right without *EXPANSION, after a step that takes the temperatures
+        back to the initial ones, and in a *BUCKLE step without PERTURBATION, which starts from
+        the initial state."""
         if not self._expansion:
             return
         hot = []
