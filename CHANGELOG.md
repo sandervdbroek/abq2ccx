@@ -41,9 +41,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     ccx stopped), and ties to a turning master linearly (2e-2 to 2e-1 off in `NLGEOM`). A node with
     a `*BOUNDARY`, `*TRANSFORM` or `*EQUATION` of its own, or of two bodies, cannot join: the tie stays
     a `*TIE`, now warned and flagged as reduced physics where slave nodes stay untied (with the
-    degrees of freedom that stay loose, where a coupling takes only some). A rigid slave face over one
-    master node, or over nodes in a line, is held there only and can turn about them (1e13 times the
-    displacements): warned and flagged, unless the deck holds that rotation. Plane and axisymmetric
+    degrees of freedom that stay loose, where a coupling takes only some). A rigid face, on
+    either side of the tie, that meets one node of the other surface, or nodes in a line, can turn
+    about them (displacements of 1e12, without a word from ccx): warned, and flagged where nothing
+    else is found on the body that may stop it, such as springs or contact. Plane and axisymmetric
     elements of a rigid body as the slave, on which ccx stops with `*ERROR in cascade`, are warned of
     and flagged too. New check `tie_rigid_members`.
   * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local

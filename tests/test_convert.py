@@ -35835,7 +35835,8 @@ def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
     ax = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
     body, conv, rep = convert_str(plain.replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
                                                 "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n"))
-    assert not any(ln.startswith("*TIE") for ln in body.splitlines()) and _tie_notes(rep) and not conv._twins
+    assert not any(ln.startswith("*TIE") for ln in body.splitlines()) and _tie_notes(rep) and \
+        not conv.summary().twin_nodes
     got = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(body)}
     assert set(got) == set(want) and {k: v for k, v in got.items() if k[0] != 60} == \
         {k: v for k, v in want.items() if k[0] != 60}
@@ -35847,8 +35848,8 @@ def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
     lines, conv, text = _rigid_tie("*Transform, nset=ATOP\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n", moves=[
         (_TWO_BLOCK_REFS, "")])
     rows = _eq_rows("\n".join(lines))
-    assert sorted(conv._twins) == [5, 6, 7, 8] and len(rows) == 24 and not conv.reduced_physics
-    twin = conv._twins
+    twin = conv.summary().twin_nodes
+    assert sorted(twin) == [5, 6, 7, 8] and len(rows) == 24 and not conv.reduced_physics
     assert [(21, d, 1.0) for d in (1, 2, 3)] == [rw[0] for rw in rows if rw[0][0] == 21]
     assert all(rw[1:] == [(twin[5], rw[0][1], -1.0)] for rw in rows if rw[0][0] == 21)
 
@@ -36036,9 +36037,10 @@ def test_tie_on_a_rigid_body_kept_where_a_node_cannot_join():
     assert not any(ln.startswith("*TIE") for ln in lines) and not conv.reduced_physics
 
 
-def _punch(lo, hi, n=2, con="", more=()):
+def _punch(lo, hi, n=2, con="", more=(), tie="FACE, TOP", rigid="*Rigid Body, ref node=900, elset=PUN\n"):
     """A rigid C3D8 punch (x lo[0]-hi[0], y lo[1]-hi[1]; ``more`` such ranges: others of the same body)
-    tied as the slave on a block of n x n x 1 C3D8; ``con``: model cards.  Converted."""
+    tied as the slave on a block of n x n x 1 C3D8; ``con``: model cards; ``tie``, ``rigid``: the
+    tie's line and the constraint card.  Converted."""
     nodes, blk, pun, k = [], [], [], 0
     for z in (0.0, 1.0):
         nodes += [(i / n, j / n, z) for j in range(n + 1) for i in range(n + 1)]
@@ -36062,37 +36064,76 @@ def _punch(lo, hi, n=2, con="", more=()):
     body, conv, rep = convert_str(
         text + "*Solid Section, elset=BLK, material=M\n*Solid Section, elset=PUN, material=M\n*Material, name=M\n"
         "*Elastic\n1000., 0.3\n*Surface, name=TOP\nBLK, S2\n*Surface, name=FACE\nPUN, S1\n*Nset, nset=BASE, generate\n"
-        f"1, {q}, 1\n*Rigid Body, ref node=900, elset=PUN\n*Tie, name=T1, position tolerance=0.01\nFACE, TOP\n"
+        f"1, {q}, 1\n{rigid}*Tie, name=T1, position tolerance=0.01\n{tie}\n"
         f"*Boundary\nBASE, 1, 3\n{con}*Step\n*Static\n*Cload\n900, 3, -1.\n*End Step\n")
     return body, conv, " ".join(rep.text().split())
 
 
 def test_rigid_punch_tied_at_too_few_master_nodes_is_flagged():
-    # a rigid slave face over one master node, or over nodes in a line: they join the body, which
-    # stays free to turn about them (|u| 1e13 in ccx): warned and flagged, unless the deck holds
-    # that rotation; a body tied at two places, or over three nodes off a line, is held
-    flag = "*TIE T1: a rigid body tied at too few master nodes, free to turn about them"
+    # a rigid face over one node of the other surface, or over nodes in a line: they join the body,
+    # which stays free to turn about them (|u| 1e13 in ccx; p13 of the probes, 2.23 and 2.24):
+    # warned and flagged, unless the deck holds that rotation; a body tied at two places, or over
+    # three nodes off a line, is held.  The same with the rigid face as the master
+    flag = "*TIE T1: a rigid body tied at too few nodes to stop its rotation"
     q = ((0.25, 0.25), (0.75, 0.75))
     for args, says in (((*q,), "about any axis through it"),
-                       ((*q, 2, "*Boundary\n900, 4, 5\n"), "about their line, (0., 0., 1.)"),
+                       ((*q, 2, "*Boundary\n900, 4, 5\n"), "about the axis (0., 0., 1.) through it"),
                        ((*q, 2, "*Boundary\n900, 4, 6\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0)), "about their line, (0., 1., 0.)"),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 4\n"), "about their line, (0., 1., 0.)"),
+                       (((0.25, 0.25), (0.75, 1.0)), "about the axis (0., 1., 0.) through them"),
+                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 4\n"), "about the axis (0., 1., 0.) through them"),
+                       # (local DOF 4 is the turn about y)
+                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=RT\n900\n*Transform, nset=RT\n0., 1., 0., -1., 0., 0.\n"
+                         "*Boundary\n900, 4\n"), ""),
                        (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 5\n"), ""),
                        (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
                        (((0.25, 0.25), (0.75, 0.75), 3), ""),
                        (((0.125, 0.125), (0.375, 0.375), 4, "", [((0.625, 0.125), (0.875, 0.375)),
                                                                ((0.625, 0.625), (0.875, 0.875))]), "")):
-        body, conv, text = _punch(*args)
-        assert "*TIE" not in "\n".join(_live(body)), args
-        assert (flag in conv.reduced_physics) == bool(says) == ("too few to hold" in text), (args, text)
-        assert says in text and "tied by the rigid constraint both sides belong to" not in text, (args, text)
-    # an element on the reference node may hold it: warned, not flagged
-    _, conv, text = _punch(*q, con="*Element, type=SPRING1, elset=SP\n99, 900\n*Spring, elset=SP\n4\n5.\n")
-    assert not conv.reduced_physics and "may turn about the 1 master node(s) that hold it. Only the elements" in text
-    # over no master node: ccx's *TIE stays, flagged as loose
-    _, conv, _ = _punch(*q, n=1)
+        for tie in ("FACE, TOP", "TOP, FACE"):
+            body, conv, text = _punch(*args, tie=tie)
+            assert "*TIE" not in "\n".join(_live(body)), args
+            assert (flag in conv.reduced_physics) == bool(says) == ("Nothing else was found on it" in text), (args, text)
+            assert says in text and (tie == "TOP, FACE" or "tied by the rigid constraint both sides belong to" not in
+                                     text), (args, text)
+    # over no master node: ccx's *TIE stays, flagged as loose; swapped, no node would be tied
+    _, conv, text = _punch(*q, n=1)
     assert conv.reduced_physics == ["*TIE T1: slave nodes of a rigid constraint left untied"]
+    assert "Refine TOP until enough of its nodes lie on FACE" in text and "Make the other surface the slave" not in text
+    assert "swapping the surfaces does not help: no node(s) of TOP lie within the tolerance of FACE" in text
+
+
+def test_rigid_punch_that_something_else_may_hold_is_not_flagged():
+    # springs, contact or another constraint on the body: how far they hold it is not known, so a
+    # warning to check it and no reduced physics (springs on three body nodes 2.4e-2, a second foot
+    # in contact 0.18 in ccx); solids that hang on the body hold it where their BCs do
+    q = ((0.25, 0.25), (0.75, 0.75))
+    check = "Check that something else does: contact, springs, other elements or constraints on it may."
+    spring = "*Element, type=SPRING1, elset=SP\n99, %d\n*Spring, elset=SP\n%d\n5.\n"
+    foot = "*Surface, name=UP\nPUN, S2\n*Surface, name=BOT\nBLK, S1\n"
+    post = ("*Node\n701, 0.25, 0.25, 3.\n702, 0.75, 0.25, 3.\n703, 0.75, 0.75, 3.\n704, 0.25, 0.75, 3.\n"
+            "*Element, type=C3D8, elset=POST\n98, 23, 24, 25, 26, 701, 702, 703, 704\n"
+            "*Solid Section, elset=POST, material=M\n")
+    for con, says in ((spring % (900, 4), check), (spring % (23, 1), check),
+                      (foot + "*Surface Interaction, name=CI\n*Contact Pair, interaction=CI, type=SURFACE TO SURFACE\nUP, BOT\n", check),
+                      ("*Coupling, constraint name=K, ref node=900, surface=BOT\n*Kinematic\n" + foot, check),
+                      (post, "Nothing else was found on it"), (post + "*Boundary\n701, 1, 3\n702, 1, 3\n703, 1, 3\n", "")):
+        _, conv, text = _punch(*q, con=con)
+        assert ("cannot stop the *RIGID BODY of reference node 900 from turning" in text) == bool(says) and says in text, (con, text)
+        assert any("too few nodes" in x for x in conv.reduced_physics) == (says not in ("", check)), (con, conv.reduced_physics)
+
+
+def test_coupled_part_tied_at_too_few_master_nodes_says_it_can_turn():
+    # the part a kinematic coupling carries, tied over one master node: it can spin about it (7e11),
+    # which the warning on faces beyond the joined nodes did not say; over four nodes it cannot
+    q = ((0.25, 0.25), (0.75, 0.75))
+    kin = "*Coupling, constraint name=K, ref node=900, surface=FACE\n*Kinematic\n"
+    turn = "1 tied node(s) cannot stop the kinematic coupling of reference node 900 from turning about any axis"
+    beyond = "*TIE T1: slave nodes moved by a rigid constraint, tied to it at the joined master nodes only"
+    for n, con, spins in ((2, "", True), (3, "", False), (2, "*Boundary\n23, 1, 3\n24, 1, 3\n25, 1, 3\n", False)):
+        _, conv, text = _punch(*q, n=n, con=con, rigid=kin)
+        assert (turn in text) == ("*TIE T1: a rigid coupling tied at too few nodes to stop its rotation" in
+                                  conv.reduced_physics) == spins and beyond in conv.reduced_physics, (n, con, text)
+        assert ("Refine the master there" if spins else "Swap the tie's surfaces") in text
 
 
 def test_plane_tie_on_a_rigid_slave_edge_warns():

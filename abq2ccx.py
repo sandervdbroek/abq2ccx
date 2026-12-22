@@ -39700,7 +39700,11 @@ class _Constraints:
         The line stays as it was (_tie_elim: warned, reduced physics) where a node to join has a
         *TRANSFORM, elements other than solids, another constraint (*EQUATION, *MPC, a second
         body, coupling or tie, an embedded element) or a *BOUNDARY the body's reference node
-        does not impose (_bc_implied), and where two bodies are tied to each other."""
+        does not impose (_bc_implied), and where two bodies are tied to each other.
+
+        A body joined at one node, or at nodes in a line, can turn about them (_free_body_axes;
+        probed on 2.23 and 2.24, either side rigid: |u| 7e11 to 3e12): warned, and reduced
+        physics where nothing else on it that may hold it is found."""
         self._tie_joined, self._tie_partly = {}, {}
         lines = self._tie_lines(blocks)
         if not lines or not self._mechanical:
@@ -39743,7 +39747,12 @@ class _Constraints:
         slaves = [set(self._surface_member_nodes(f[0])) | (set(self._surface_member_nodes(f[1])) if
                   b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE") else set()) for b, _p, f in lines]
         inserts: List[Tuple[Block, Block]] = []
-        few: List[Tuple[int, str, List[str], int, int]] = []    # rigid slave faces on part of the master
+        # (body, line, its rigid side, its other side, whether the rigid side is the slave, that side's
+        # nodes on faces beyond the joined nodes, how many of them ``loose``)
+        said: List[Tuple[int, str, str, str, bool, int, int]] = []
+        tied: Dict[int, set] = {}               # body -> the nodes that joined it
+        left_at: Dict[int, set] = {}            # line -> nodes of its ties that no body carries
+        deck_ref = {x: n for n, x in self._free_refs.items()}       # (stand-in -> the deck's reference node)
         for at, (b, pair, f) in enumerate(lines):
             if b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE") or (not pair and (b.param("TIED NSET") or "").strip()):
                 continue
@@ -39792,9 +39801,11 @@ class _Constraints:
                 elif left:
                     partly[c] = (len(left), len(got_m))
                 done.update(ns)
+            beyond = {m for n, ws in plan["ties"].items() if n not in done for m in (n, *ws)}
             if not clear or not join:
                 if clear and done:
                     self._tie_joined[self._tie_eq_key(b, f)] = done
+                    left_at[at] = beyond
                 continue
             busy = other.union(*(ns for k, ns in enumerate(slaves) if k != at))
             if any(not solid.get(n) or n in self._transformed or n in busy for n in join) or any(
@@ -39802,6 +39813,7 @@ class _Constraints:
                     for c in set(join.values())):
                 continue
             self._tie_joined[self._tie_eq_key(b, f)] = done
+            left_at[at] = beyond
             if partly or loose:
                 self._tie_partly[self._tie_eq_key(b, f)] = (
                     sum(k for k, _m in partly.values()) + sum(loose.values()),
@@ -39817,86 +39829,148 @@ class _Constraints:
                 swaps = c in swap
                 self.report.note(
                     f"{label}: {len(ns)} node(s) of {f[1] if swaps else f[0]} join the {what} of reference node "
-                    f"{body['ref']}, whose motion is the tie. " + (
+                    f"{deck_ref.get(body['ref'], body['ref'])}, whose motion is the tie. " + (
                         f"The slave nodes on {f[0]} are the body's, so the nodes of {f[1]} within the position "
                         f"tolerance of them move with it" if swaps else
                         f"The master nodes on {f[1]} are the body's, so the nodes of {f[0]} tied to them move with it") +
                     (", as Abaqus/Standard swaps master and slave there" if swaps and body["kind"] == "rb" else "") +
                     ". ccx's own tie makes no equation on a slave node that a rigid constraint moves, and "
                     "follows the finite rotation of rigid master nodes only linearly.")
-                if c in loose:
-                    self.report.warn(
-                        f"{label}: master faces of {f[1]} follow the {what} of reference node {body['ref']} at the "
-                        f"nodes that joined it only. {loose[c]} slave node(s) of {f[0]} that it moves are tied to "
-                        f"faces reaching beyond those nodes. Swap the tie's surfaces, or couple the master's "
-                        f"nodes: Abaqus/Standard takes no such model (a tie's slave nodes should not be in another "
-                        f"constraint; it stops on a slave surface that is partly rigid).", once=True)
-                    self._reduces(f"{label}: slave nodes moved by a rigid constraint, tied to it at the "
-                                  f"joined master nodes only")
-            few += [(c, label, f, k, m) for c, (k, m) in partly.items()]
-        for c, label, f, left_n, joined_n in few:       # (after every line: a body tied at several places)
-            axes, sure = self._free_body_axes(blocks, bodies[c], {n for n, k in owner.items() if k == c}, other, {
-                m for b2, _p, f2 in lines if f2 != f for m in self._surface_member_nodes(f2[1])})
-            if axes:
-                about = "any axis through it" if len(axes) > 1 else \
-                    f"their line, ({', '.join(short_real(x, 3) for x in axes[0])})"
+                tied.setdefault(c, set()).update(ns)
+                said.append((c, label, *((f[0], f[1]) if swaps else (f[1], f[0])), swaps,
+                             loose.get(c, partly.get(c, (0,))[0]), loose.get(c, 0)))
+        # the nodes of a tie left as written, or of its slave nodes no body carries, hold a body on them
+        held_at = {m for at, (_b, _p, f) in enumerate(lines)
+                   for m in left_at.get(at, () if at in left_at else self._surface_member_nodes(f[1]))}
+        turns = {c: self._free_body_axes(blocks, bodies, c, {n for n, k in owner.items() if k == c}, tied[c],
+                                         other, held_at) for c in sorted(tied)}
+        for c, label, rigid, soft, swaps, left_n, loose_n in said:  # (after every line: several may tie a body)
+            body, (axes, sure), k = bodies[c], turns[c], len(tied[c])
+            what = ("*RIGID BODY" if body["kind"] == "rb" else "kinematic coupling") + \
+                f" of reference node {deck_ref.get(body['ref'], body['ref'])}"
+            if loose_n:
                 self.report.warn(
-                    f"{label}: the *RIGID BODY of reference node {bodies[c]['ref']} " +
-                    ("is free to turn about" if sure else "may turn about") + f" the {joined_n} master node(s) that "
-                    f"hold it. " + (
-                        "Nothing else in the deck holds that rotation, so ccx gives huge displacements, or stops."
-                        if sure else "Only the elements or constraints on its reference node or members can hold that "
-                        "rotation.") + f" Refine {f[1]} under the body, or hold the reference node's rotations. "
-                    f"Only {joined_n} node(s) of {f[1]} lie within the position tolerance of the rigid face {f[0]}, "
-                    f"too few to hold it about {about}; {left_n} slave node(s) lie on master faces between them. "
-                    f"Abaqus/Standard swaps the surfaces of such a tie, so it ties the master's nodes to the "
-                    "rigid face too; its surface-to-surface ties also take the nodes of a face of which 'a "
-                    "significant portion' is covered (no number is documented: not modelled).", once=True)
-                if sure:
-                    self._reduces(f"{label}: a rigid body tied at too few master nodes, free to turn about them")
+                    f"{label}: master faces of {soft} follow the {what} at the "
+                    f"nodes that joined it only. {loose_n} slave node(s) of {rigid} that it moves are tied to "
+                    f"faces reaching beyond those nodes. " + (
+                        "Refine the master there, or couple its nodes" if axes else
+                        "Swap the tie's surfaces, or couple the master's nodes") +
+                    ": Abaqus/Standard takes no such model (a tie's slave nodes should not be in another "
+                    "constraint; it stops on a slave surface that is partly rigid).", once=True)
+                self._reduces(f"{label}: slave nodes moved by a rigid constraint, tied to it at the "
+                              f"joined master nodes only")
+            if not axes:
+                continue
+            about = "any axis" if len(axes) == 3 else " or ".join(
+                f"the axis ({', '.join(short_real(x, 3) for x in a)})" for a in axes)
+            self.report.warn(
+                f"{label}: {k} tied node(s) cannot stop the {what} from turning about {about} through "
+                f"{'it' if k == 1 else 'them'}. " + (
+                    "Nothing else was found on it that would: a static step that turns it then gives huge "
+                    "displacements, or ccx stops. " if sure else
+                    "Check that something else does: contact, springs, other elements or constraints on it may. ") +
+                f"Refine {soft} under it, or hold the reference node's rotations. Only {k} node(s) lie "
+                f"within the position tolerance of its rigid faces ({rigid} here)" +
+                (f"; {left_n} slave node(s) lie on master faces between them" if left_n else "") + ". " + (
+                    "Abaqus/Standard swaps the surfaces of such a tie, so it ties the master's nodes to the "
+                    "rigid face too; its" if swaps and body["kind"] == "rb" else
+                    "Abaqus' node-to-surface tie takes no more nodes; its" if not swaps else "Abaqus'") +
+                " surface-to-surface ties also take the nodes of a face of which 'a "
+                "significant portion' is covered (no number is documented: not modelled).", once=True)
+            if sure:
+                self._reduces(f"{label}: a rigid {'body' if body['kind'] == 'rb' else 'coupling'} tied at too few "
+                              "nodes to stop its rotation")
         for before, card in inserts:
             blocks.insert(next(i for i, x in enumerate(blocks) if x is before), card)
 
-    def _free_body_axes(self, blocks: List[Block], body: dict, members: set, other: set,
-                        masters: set) -> Tuple[List[Vec], bool]:
-        """The axes about which a *RIGID BODY (``body`` of _plan_rigid_tie_members, its nodes
-        ``members``, the joined ones included) can still turn: a basis, [] where its rotation is
-        held; and whether that is sure (not where an element or an ``other`` constraint on its
-        reference node, or a shell, beam or spring on a member, may hold it).  Its rotation is
-        held by the points where it meets deformable elements, another constraint or another
-        tie's master surface (``masters``) — three off a line hold all of it, points in a line
-        all but the turn about the line, one point none — and by the BCs in force in every step
-        on its reference node, ROT NODE and members."""
+    def _free_body_axes(self, blocks: List[Block], bodies: List[dict], c: int, members: set, tied: set,
+                        other: set, held_at: set) -> Tuple[List[Vec], bool]:
+        """The axes about which body ``c`` of _plan_rigid_tie_members' ``bodies`` can still turn
+        when its ``tied`` nodes hold it in place: a basis, [] where its rotation is held; and
+        whether nothing else was found on it that may hold it.  ``members``: its nodes, the tied
+        ones included.  Three points off a line hold every rotation, points in a line all but the
+        turn about it, one point none.  The points are the tied nodes and, on the body or the
+        solids that hang on it, those with elements other than solids, with an ``other``
+        constraint or on another tie (``held_at``); the BCs in force in every step on those nodes
+        and on its reference and ROT NODE count along their directions.  Contact, springs to
+        ground, another body and the like may hold it by an amount not known here (_body_touched):
+        not sure."""
         xyz, els, ne = self.geom.nodes, self.geom.elements, self._node_elems()
+        body, p0 = bodies[c], xyz[min(tied)]
         ref, rot = body["ref"], body["rot"]
-        inside = members | {ref}
-        pts = [n for n in members if n in xyz and (n in other or n in masters or any(
-            m not in inside for e in ne.get(n, ()) for m in els[e][1]))]
-        if not pts:
-            return [], False
-        p0 = xyz[pts[0]]
-        states, _cards = self._bc_states(blocks, members | {ref} | ({rot} if rot is not None else set()),
-                                         all_dofs=True)
-        held = set(states[0]).intersection(*states[1:]) if states else set()
         rows: List[Vec] = []                    # (turn t moves point p by t x (p - p0): rows r . t = 0)
-        for n in pts:
-            d = vsub(xyz[n], p0)
-            if vnorm(d) > 0.0:
-                rows += [vcross(d, e) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
-        size = max((vnorm(x) for x in rows), default=0.0) or 1.0
-        for n, d in held:
-            k = d - 4 if n == ref else d - 1 if n == rot else None
-            if k is not None and 0 <= k <= 2:
-                rows.append(tuple(size if j == k else 0.0 for j in range(3)))
-            elif n in xyz and 1 <= d <= 3:      # (a held translation of a member or the reference node)
-                rows.append(vcross(vsub(xyz[n], p0), tuple(1.0 if j == d - 1 else 0.0 for j in range(3))))
+
+        def hold(nodes: Iterable[int]) -> None:
+            for n in nodes:
+                d = vsub(xyz[n], p0)
+                rows.extend(vcross(d, e) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))
+        hold(sorted(tied))
+        if not null_space(rows, 1e-6):
+            return [], False
         # (_plan_free_ref_nodes gave a reference node on elements a stand-in: the node it stood for)
-        points = {ref, rot} | {x for x, n in self._free_refs.items() if n == ref}
-        sure = not points & other and all(
-            ccx_type(els[e][0]).startswith(("C3D", "T3D", "MASS", "ROTARYI")) or
-            (len(els[e][1]) > 1 and inside >= set(els[e][1]))       # (not a spring to ground)
-            for n in points | set(pts) for e in ne.get(n, ()))
-        return null_space(rows, 1e-6), sure
+        points = {n for n in (ref, rot) if n is not None} | {x for x, n in self._free_refs.items() if n == ref}
+        part, ends, sure = (members - tied) | points, set(), True
+        todo = list(part)
+        while todo:                             # (the solids that hang on the body turn with it)
+            n = todo.pop()
+            for e in ne.get(n, ()):
+                typ, conn = ccx_type(els[e][0]), els[e][1]
+                if typ.startswith("C3D"):
+                    more = {m for m in conn if m not in part and m not in tied}
+                    part |= more
+                    todo += more
+                elif len(conn) < 2 or not members | points >= set(conn):
+                    sure = sure and typ.startswith(("T3D", "MASS", "ROTARYI"))
+                    if len(conn) > 1 and n not in points:
+                        ends.add(n)
+        hold(sorted(n for n in ends | (part - points) & (other | held_at) if n in xyz))
+        states, _cards = self._bc_states(blocks, part, all_dofs=True)
+        held = set(states[0]).intersection(*states[1:]) if states else set()
+        size = max((vnorm(x) for x in rows), default=0.0) or 1.0
+        for n, d in sorted(held):
+            axes = self._local_axes(n) if n in self._transformed else \
+                ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+            k = d - 4 if n == ref else d - 1 if n == rot else None
+            if isinstance(axes, str):
+                sure = False
+            elif k is not None and 0 <= k <= 2:
+                rows.append(vscale(axes[k], size))
+            elif n in xyz and 1 <= d <= 3:      # (a held translation of the body)
+                rows.append(vcross(vsub(xyz[n], p0), axes[d - 1]))
+        free = null_space(rows, 1e-6)
+        return free, bool(free) and sure and not points & other and not self._body_touched(blocks, bodies, c, part)
+
+    def _body_touched(self, blocks: List[Block], bodies: List[dict], c: int, part: set) -> bool:
+        """Whether a card other than ties, BCs and elements may hold nodes ``part`` of body ``c``
+        (_free_body_axes): contact (any general contact), another rigid body or coupling, a
+        distributing or shell-to-solid coupling, a pre-tension cut, a submodel's driven nodes, a
+        foundation, a cyclic symmetry tie."""
+        def on(nodes: Iterable[int]) -> bool:
+            return not part.isdisjoint(nodes)
+        own = bodies[c]["block"]
+        for b in blocks:
+            if b is own:
+                continue
+            names: List[str] = [b.param("SURFACE") or "", b.param("REF NODE") or ""]     # surfaces, nodes, node sets
+            if b.keyword in GENERAL_CONTACT_CARDS:
+                return True
+            if b.keyword == "RIGID BODY":
+                if on(n for ns in self._rigid_body_members(b) for n in ns):
+                    return True
+            elif (b.keyword == "CONTACT PAIR" and not b.has("TIED")) or b.keyword == "SHELL TO SOLID COUPLING" or \
+                    (b.keyword == "TIE" and (b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"))):
+                names += [t for rec in merged_data_records(b) for t in rec[:2]]
+            elif b.keyword in ("KINEMATIC COUPLING", "DISTRIBUTING COUPLING", "SUBMODEL"):
+                names += [rec[0] for rec in merged_data_records(b) if rec]
+            elif b.keyword == "FOUNDATION":
+                if on(n for rec in merged_data_records(b) if rec for e in self._resolve_elements(rec[0])
+                      if e in self.geom.elements for n in self.geom.elements[e][1]):
+                    return True
+            elif b.keyword not in ("COUPLING", "PRE-TENSION SECTION"):
+                continue
+            if any(on(self._surface_member_nodes(t.strip()) or self._resolve_nodes(t.strip())) for t in names if t.strip()):
+                return True
+        return False
 
     def _solid_only(self) -> Dict[int, bool]:
         """Node -> whether its elements are all solids (ccx's C3D)."""
@@ -51039,6 +51113,19 @@ class _Output:
         def on(n: int, prefixes: Union[str, Tuple[str, ...]]) -> bool:
             es = ne.get(n, ())
             return bool(es) and all(ccx_type(self.geom.elements[e][0]).startswith(prefixes) for e in es)
+
+        def remedy(swapped: List[int], plane: bool = False) -> str:
+            """What ties the parts: the surfaces swapped, where the master's nodes that this ties
+            (``swapped``) hold every rotation; a slave face inside one master face has none"""
+            ps = [self.geom.nodes[m] for m in swapped]
+            if (len(set(ps)) > 1 if plane else ps and not null_space(
+                    [vcross(vsub(p, ps[0]), e) for p in ps for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))],
+                    1e-6)):
+                return "Make the other surface the slave, or add its nodes to the rigid body or coupling"
+            return (f"Refine {master} until enough of its nodes lie on {slave}, or add the nodes of its faces there to the "
+                    "rigid body or coupling" + ("" if self._is_node_surface(slave) else
+                                                f" (swapping the surfaces does not help: {len(ps) or 'no'} node(s) of "
+                                                f"{master} lie within the tolerance of {slave})"))
         ours = [n for n in dedup(self._surface_member_nodes(slave)) if n in elim and n not in own and
                 n in self.geom.nodes and (only is None or n in only)]
         nodes = [n for n in ours if on(n, "C3D")]
@@ -51055,7 +51142,7 @@ class _Output:
                     f"{label}: ccx leaves {len(hit)} slave node(s) of {slave} untied" +
                     (f" in {names(took)}" if rest else "") + ", so the parts can come loose. " +
                     (f"In {names(rest)} the tie holds. " if rest else "") +
-                    "Make the other surface the slave, or add its nodes to the rigid body or coupling: node(s) "
+                    remedy(self._ccx_tied_nodes([m for m in sorted(own) if on(m, "C3D")], slave, tol)) + ": node(s) "
                     f"{hit[0]}{', ...' if len(hit) > 1 else ''} follow a *RIGID BODY or kinematic coupling, and "
                     "ccx makes no tie equation on a DOF another constraint eliminates. Abaqus/Standard swaps "
                     "master and slave where the whole slave surface lies on a rigid body, and does not allow "
@@ -51066,8 +51153,10 @@ class _Output:
             hit = self._edge_tied_nodes(flat, slave, master, tol)
             if hit:
                 self.report.warn(
-                    f"{label}: ccx stops on this tie of plane or axisymmetric elements ('*ERROR in cascade'). Make "
-                    f"the other surface the slave, or add its nodes to the rigid body or coupling: {len(hit)} "
+                    f"{label}: ccx stops on this tie of plane or axisymmetric elements ('*ERROR in cascade'). " +
+                    remedy([] if self._is_node_surface(slave) else
+                           self._edge_tied_nodes([m for m in sorted(own) if on(m, PLANE_ELEM_PREFIXES)], master, slave, tol),
+                           True) + f": {len(hit)} "
                     f"node(s) of its slave surface {slave} (node {hit[0]}{', ...' if len(hit) > 1 else ''}) follow a "
                     "*RIGID BODY or kinematic coupling, which eliminates the DOFs the tie would eliminate again. "
                     "Abaqus/Standard swaps master and slave where the whole slave surface lies on a rigid body, "
