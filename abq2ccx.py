@@ -11927,11 +11927,12 @@ class _Mesh:
                           "several ties (ccx searches their master faces together)")
         return ""
 
-    def _pooled_tie_tolloc(self) -> float:
+    def _pooled_tie_tolloc(self, store: bool = True) -> float:
         """ccx's tolloc over the deck's pooled ties (_plan_tie_masters' masters): 2.5 % of the
         mean distance of a master triangle's centre from its edge opposite vertex 1
         (gentiedmpc.f); a master ccx expands (element sides) taken as the triangles of its
-        corners.  0 where none is known."""
+        corners.  0 where none is known.  Not ``store``: not kept for the cards (a planner asks,
+        before the nodes lie where the cards have them)."""
         if getattr(self, "_pooled_tolloc", None) is None:
             total, count = 0.0, 0
             for master in getattr(self, "_pooled_masters", []):
@@ -11947,7 +11948,10 @@ class _Mesh:
                     _planes, edges, cents = frames
                     total += sum(abs(vdot(edges[j][0][0], cents[j]) + edges[j][0][1]) for j in range(len(tris)))
                     count += len(tris)
-            self._pooled_tolloc = 0.025 * total / count if count else 0.0
+            tolloc = 0.025 * total / count if count else 0.0
+            if not store:
+                return tolloc
+            self._pooled_tolloc = tolloc
         return self._pooled_tolloc
 
     # ccx's master faces (triangucont.f, gentiedmpc.f): the face's nodes by face number (hexahedra,
@@ -50779,13 +50783,11 @@ class _Output:
         if why or not facets or any(len(fc[0]) not in (3, 4, 6, 8) for fc in facets):
             return nodes
         xyz, given = self.geom.nodes, (b.param("POSITION TOLERANCE") or "").strip()
-        kept = getattr(self, "_pooled_tolloc", None)
         reach = max(self._membrane_tie_tolerance(given or None, slave, master, b, False,
                                                  node_based=self._is_node_surface(slave)),
-                    self._pooled_tie_tolloc()) + max(
+                    self._pooled_tie_tolloc(store=False)) + max(
             [self._shell_sec[e][0] + abs(self._shell_sec[e][1] or 0.0) * self._shell_sec[e][0]
              for f in (slave, master) for e in self._surface_elements(f) if e in self._shell_sec] or [0.0])
-        self._pooled_tolloc = kept                  # (the card's: of the nodes as they lie then)
         near_of = self._facet_finder(facets, reach + max([sum(abs(d) for d in fc[3]) for fc in facets] or [0.0]))
         out: set = set()
         for n in self._surface_member_nodes(slave):
