@@ -10110,6 +10110,10 @@ CCX_BUGS = {
     "dashpot_current_line": "a DASHPOTA damps along its current line in a small-strain step",
     "quadratic_2d_body": "body loads on distorted quadratic 2-D elements are integrated at "
                          "2 x 2 points",
+    "plane_buckle": "*BUCKLE uses half the stress stiffness of CPE4 / CPS4 / CAX4 / CPE8R / CPS8R / "
+                    "CAX8R elements",
+    "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
+                     "stresses",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -24852,6 +24856,180 @@ def check_buckle_data_line(ccx, env, tmp, shared):
           f"first four {off:.1e} from those of '4'; ccx's default vectors: all 0); 1, 2 and 3 factors "
           f"of a pillar of 18 equations under a rigid plate of 256 nodes within {far:.1e}")
     return 0 if ok else 1
+
+
+def buckle_plane_deck(typ, preload=0.0, column=True):
+    """A column (length 10, width 0.5, thickness 0.3, E 1e6, nu 0) of 20 x 2 elements ``typ`` clamped at
+    one end, pressed at the other by 1 per unit thickness, after a *STATIC step with ``preload``; not
+    ``column``: a tube (radius 20, wall 0.2, length 6, nu 0.3) of 30 elements CAX* (4 x 120 CAX4, which lock)
+    under axial pressure, 1/100 of the classical load.  BRICK8R / BRICK4: the column of C3D20R /
+    C3D8 with u3 = 0, one layer, the elements ccx expands CPE8R / CPE4 into."""
+    brick, quad = typ.startswith("BRICK"), "8" in typ
+    nx, ny, s = (2, 20, 1 + quad) if column else (1, 30, 2) if quad else (4, 120, 1)
+    w, h, x0 = (0.5, 10.0, 0.0) if column else (0.2, 6.0, 19.9)
+    num = lambda i, j, k=0: 1 + i + 10 * j + 1000 * k
+    els, used = [], set()
+    for j in range(ny):
+        for i in range(nx):
+            q = [(s * i, s * j), (s * i + s, s * j), (s * i + s, s * j + s), (s * i, s * j + s)]
+            mid = [((a[0] + b[0]) // 2, (a[1] + b[1]) // 2) for a, b in zip(q, q[1:] + q[:1])] if quad else []
+            one = [(*p, 0) for p in q + mid] if not brick else \
+                [(*p, 0) for p in q] + [(*p, 2) for p in q] + ([(*p, 0) for p in mid] + [(*p, 2) for p in mid] +
+                                                                [(*p, 1) for p in q] if quad else [])
+            used.update(one)
+            els.append([num(*p) for p in one])
+    top, base = [p for p in sorted(used) if p[1] == s * ny], [p for p in sorted(used) if p[1] == 0]
+    lines = ["*NODE"] + [f"{num(*p)}, {x0 + w * p[0] / s / nx:.10g}, {h * p[1] / s / ny:.10g}, {0.15 * p[2]:g}"
+                         for p in sorted(used)]
+    lines += [f"*ELEMENT, TYPE={ {'BRICK8R': 'C3D20R', 'BRICK4': 'C3D8'}.get(typ, typ)}, ELSET=EALL"]
+    for n, c in enumerate(els, 1):
+        c = [str(x) for x in [n] + c]
+        lines += [", ".join(c[:12]) + ("," if len(c) > 12 else "")] + ([", ".join(c[12:])] if len(c) > 12 else [])
+    lines += ["*MATERIAL, NAME=M", "*ELASTIC", "1.e6, 0." if column else "1.e6, 0.3",
+              "*SOLID SECTION, ELSET=EALL, MATERIAL=M"] + (["0.3"] if column and not brick else []) + ["*BOUNDARY"]
+    lines += [f"{num(*p)}, 1, 2" for p in base] + ([] if column else [f"{num(*p)}, 1, 1" for p in top]) + \
+        ([f"{num(*p)}, 3, 3" for p in sorted(used)] if brick else [])
+    # (a pressure on the end elements: their face opposite 1-2; C3D face 5 is the side 3-4)
+    p = 1 / 0.5 if column else 1.0e6 * 0.2 / 20.0 / math.sqrt(3 * 0.91) / 100
+    ends = range(len(els) - nx + 1, len(els) + 1)
+    load = lambda f: ["*DLOAD"] + [f"{n}, {'P5' if brick else 'P3'}, {f * p:.10g}" for n in ends]
+    if preload:
+        lines += ["*STEP", "*STATIC"] + load(preload) + ["*END STEP"]
+    return "\n".join(lines + ["*STEP", "*BUCKLE", "2"] + load(1.0) + ["*END STEP"]) + "\n"
+
+
+@check("buckle_plane_elements", "columns and tubes of the 2-D elements for which ccx's *BUCKLE gives twice the "
+       "factor (CPE4, CPS4, CAX4, CPE8R, CPS8R, CAX8R), also with a preload, written by --approximate, "
+       "loaded through a connector, or beside removed or rigid elements, against the same bricks and the "
+       "elements ccx has right", bug="plane_buckle")
+def check_buckle_plane_elements(ccx, env, tmp, shared):
+    # e_c3d.f integrates the brick it expands them into over half the thickness and mirrors the stress
+    # stiffness of a *BUCKLE step's load onto the other half only for a mass: the converter doubles
+    # the load.  Plane strain and, with nu = 0, plane stress are the bricks with u3 = 0
+    def factors(dat):
+        return dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T")
+
+    def own(text, tag):                                 # (the deck is ccx input as it is)
+        inp = os.path.join(tmp, tag + "_own.inp")
+        with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace("*BUCKLE\n2\n", "*BUCKLE\n2, 1.E-10\n"))
+        d, status, _ = run_ccx(ccx, env, inp)
+        got = factors(os.path.join(d, "job.dat")) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        return got
+    failures, twice = 0, []
+    for typ, ref, preload, tol in (
+            ("CPE8R", "BRICK8R", 0, 1e-5), ("CPS8R", "BRICK8R", 0, 1e-5), ("CPE4", "BRICK4", 0, 1e-5),
+            ("CPS4", "BRICK4", 0, 1e-5), ("CPE8R", "CPE8", 100, 2e-4), ("CPE4", "BRICK4", 100, 1e-5),
+            ("CAX8R", "CAX8", 0, 0.01), ("CAX4", "CAX8", 0, 0.04)):
+        deck = buckle_plane_deck(typ, preload, not typ.startswith("CAX"))
+        tag = f"buckle_plane_{typ.lower()}" + ("_preload" if preload else "")
+        got = shared["review_run"](deck, tag, factors)
+        want = own(buckle_plane_deck(ref, preload, not typ.startswith("CAX")), tag + "_ref")
+        raw = own(deck, tag)
+        if preload:                                     # (ccx carries a preload only with PERTURBATION)
+            want, raw = (own(buckle_plane_deck(t, preload).replace("*STEP\n*BUCKLE", "*STEP, PERTURBATION\n*BUCKLE"),
+                             tag + s) for t, s in ((ref, "_ref"), (typ, "")))
+        ok = bool(got and want and raw)
+        if ok:
+            err = abs(ccx_ratio(got[0], want[0]) - 1)
+            twice.append(ccx_ratio(raw[0], want[0]))
+            ok = err < tol
+            print(f"{'PASS' if ok else 'FAIL'}  {tag}: factor {got[0]:.6g}, {err:.1e} off that of {ref} "
+                  f"({want[0]:.6g}); ccx's own {raw[0]:.6g}, {twice[-1]:.6g} times it")
+        else:
+            print(f"FAIL  {tag}: no results to compare")
+        failures += 0 if ok else 1
+    # --approximate writes these as CPS4 / CPE4 (elements wide against their thickness) and, nearly
+    # incompressible, as CPE8R; the factor of a column of nu 0 does not depend on the thickness
+    thin = lambda typ: buckle_plane_deck(typ).replace("\n0.3\n*BOUNDARY", "\n0.05\n*BOUNDARY")
+    stiff = lambda typ: thin(typ).replace("1.e6, 0.\n", "1.e6, 0.49\n")
+    # a connector pushes the middle of the free end by a force, a displacement, a force beside the pressure
+    pressed = "*DLOAD\n39, P3, 2\n40, P3, 2\n"
+
+    def pushed(typ, cards):
+        text = buckle_plane_deck(typ)
+        assert text.count(pressed) == 1
+        return text.replace(pressed, cards).replace("*MATERIAL", "*NODE\n9001, 0.25, 10.\n*ELEMENT, TYPE=CONN2D2, "
+                                                    "ELSET=CN\n901, 9001, 403\n*CONNECTOR SECTION, ELSET=CN\nCARTESIAN,\n"
+                                                    "*BOUNDARY\n9001, 1, 2\n*MATERIAL")
+    force, motion = "*CONNECTOR LOAD\nCN, 2, -0.3\n", "*CONNECTOR MOTION\nCN, 2, -1.e-5\n"
+    for tag, deck, ref, approximate, tol in (
+            ("cps4r_approximate", thin("CPS4R"), own(buckle_plane_deck("BRICK4"), "buckle_plane_ref"), True, 1e-5),
+            ("cpe4r_approximate", thin("CPE4R"), own(buckle_plane_deck("BRICK4"), "buckle_plane_ref"), True, 1e-5),
+            ("cpe4r_049_approximate", stiff("CPE4R"), own(stiff("CPE8"), "buckle_plane_ref"), True, 0.02),
+            ("connector_load", pushed("CPE8R", force), pushed("CPE8", force), False, 0.01),
+            ("connector_motion", pushed("CPE8R", motion), pushed("CPE8", motion), False, 0.01),
+            ("connector_and_pressure", pushed("CPE8R", force + pressed), pushed("CPE8", force + pressed), False, 0.01)):
+        tag = "buckle_plane_" + tag
+        got = shared["review_run"](deck, tag, factors, approximate=approximate)
+        want = shared["review_run"](ref, tag + "_cpe8", factors) if isinstance(ref, str) else ref
+        err = abs(ccx_ratio(got[0], want[0]) - 1) if got and want else math.inf
+        print(f"{'PASS' if err < tol else 'FAIL'}  {tag}: factor {got[0] if got else math.nan:.6g}, {err:.1e} off "
+              f"{want[0] if want else math.nan:.6g} of the element ccx has right")
+        failures += 0 if err < tol else 1
+    # elements without stress count on neither side: CPE4R beside a CPE8R column, removed in the first step
+    # (doubled), and a rigid CPE4 platen on a CPE8 column (right as it is: the same with a CPE4R one)
+    def beside(typ, other, rigid):
+        cap = "*NODE\n901, 0., 11.\n902, 0.5, 11.\n" \
+            f"*ELEMENT, TYPE={other}, ELSET=CAP\n901, 401, 405, 902, 901\n*SOLID SECTION, ELSET=CAP, MATERIAL=M\n0.3\n"
+        text = buckle_plane_deck(typ).replace("*SOLID SECTION, ELSET=EALL", cap + "*SOLID SECTION, ELSET=EALL")
+        return text.replace(pressed, "*CLOAD\n901, 2, -0.3\n").replace(
+            "*BOUNDARY\n", "*RIGID BODY, ELSET=CAP, REF NODE=901\n*BOUNDARY\n") if rigid else text.replace(
+            "*STEP\n", "*STEP\n*STATIC\n*MODEL CHANGE, TYPE=ELEMENT, REMOVE\nCAP\n*END STEP\n*STEP\n")
+    for tag, deck, ref in (("beside_removed", beside("CPE8R", "CPE4R", False), beside("CPE8", "CPE4R", False)),
+                           ("rigid_platen", beside("CPE8", "CPE4", True), beside("CPE8", "CPE4R", True))):
+        tag = "buckle_plane_" + tag
+        got, want = (shared["review_run"](t, tag + s, factors) for t, s in ((deck, ""), (ref, "_ref")))
+        inp = os.path.join(tmp, tag)
+        _, conv = convert(inp + "_src.inp", inp + "_again.inp")
+        flagged = [r for r in conv.reduced_physics if "half their stress" in r]
+        err = abs(ccx_ratio(got[0], want[0]) - 1) if got and want else math.inf
+        ok = err < 0.01 and not flagged
+        print(f"{'PASS' if ok else 'FAIL'}  {tag}: factor {got[0] if got else math.nan:.6g}, {err:.1e} off "
+              f"{want[0] if want else math.nan:.6g}, {'flagged' if flagged else 'not flagged'}")
+        failures += 0 if ok else 1
+    exact = twice[:4]                                   # (the same discrete model)
+    bug_seen("plane_buckle", None if len(exact) < 4 else True if all(abs(x - 2) < 1e-4 for x in exact) else
+             False if all(abs(x - 1) < 1e-4 for x in exact) else None)
+    return failures
+
+
+@check("buckle_heated_preload", "a *BUCKLE step after a preload that also heats a column free to expand: ccx adds the "
+       "thermal strain to the buckling load's stresses, so the converter warns, reduced physics; not "
+       "where the expansion is 0",
+       bug="heated_buckle")
+def check_buckle_heated_preload(ccx, env, tmp, shared):
+    # arpackbu.c solves the step's load case with t0 and t1old for the load's displacements alone.  No
+    # ccx form is right, so the factor itself is only measured
+    flag = "*BUCKLE after a preload that changes the temperatures (ccx adds its thermal strain to the load)"
+    got, failures = {}, 0
+    heat = "*TEMPERATURE\nNALL, 3.\n"
+    for what, card, alpha, warned in (
+            ("cold", "", "1.E-5", False), ("heated", heat, "1.E-5", True), ("no_expansion", heat, "0.", False),
+            ("heated_in_a_perturbation_step", "", "1.E-5", True)):
+        text = buckle_plane_deck("CPE8", 100).replace("*NODE\n", "*NODE, NSET=NALL\n").replace(
+            "*SOLID SECTION", f"*EXPANSION\n{alpha}\n*SOLID SECTION").replace(
+            "*STEP\n*STATIC\n", "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, 0.\n*STEP\n*STATIC\n" + card)
+        if what.startswith("heated_in"):
+            text = text.replace("*STEP\n*BUCKLE", f"*STEP, PERTURBATION\n*STATIC\n{heat}*END STEP\n*STEP\n*BUCKLE")
+        inp = os.path.join(tmp, f"buckle_{what}.inp")
+        with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        _, conv = convert(inp, inp[:-4] + "_ccx.inp")
+        d, status, _ = run_ccx(ccx, env, inp[:-4] + "_ccx.inp")
+        got[what] = dat_eigen_table(os.path.join(d, "job.dat"), "B U C K L I N G   F A C T O R   O U T P U T") \
+            if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        ok = bool(got[what]) and (flag in conv.reduced_physics) == warned and (
+            what == "cold" or bool(got["cold"]) and
+            (abs(ccx_ratio(got[what][0], got["cold"][0]) - 1) > 0.02) == warned)
+        print(f"{'PASS' if ok else 'FAIL'}  buckle_heated_preload: {what}, factor {(got[what] or [math.nan])[0]:.6g}, "
+              f"{'warned, reduced physics' if flag in conv.reduced_physics else 'not warned'}")
+        failures += 0 if ok else 1
+    ratio = ccx_ratio(got["heated"][0], got["cold"][0]) if got["heated"] and got["cold"] else math.nan
+    bug_seen("heated_buckle", True if ratio < 0.9 else False if abs(ratio - 1) < 0.02 else None)
+    return failures
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")
