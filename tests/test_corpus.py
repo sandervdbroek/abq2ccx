@@ -47,6 +47,7 @@ import json
 import ntpath
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -82,11 +83,13 @@ def corpus_solve_gate(test):
     """Under pytest, ``test`` (which runs ccx on corpus decks: long, up to about 7 GB for one
     deck) runs only with ABQ2CCX_CORPUS_SOLVE=1, so that "pytest tests/" does not start it
     by accident.  A plain call and "python tests/test_corpus.py" run it whatever the
-    variable says (but another value than corpus_solve_asked takes is an error there too,
-    where pytest is installed)."""
+    variable says.  The condition is a string, which pytest evaluates in this module as it
+    comes to the test: importing the module (tools/corpus_census.py) or running its other
+    tests does not read the variable, and a value corpus_solve_asked does not take is an
+    error of the tests that run ccx alone."""
     if pytest is None:
         return test
-    return pytest.mark.skipif(not corpus_solve_asked(),
+    return pytest.mark.skipif("not corpus_solve_asked()",
                               reason="set ABQ2CCX_CORPUS_SOLVE=1 to run ccx on the corpus "
                                      "decks")(test)
 
@@ -1069,11 +1072,40 @@ def test_corpus_solve_tests_need_asking_under_pytest():
     (docs/testing.md offered that command)."""
     if pytest is None:
         return
-    asked = corpus_solve_asked()
-    for test in (test_corpus_solves, test_corpus_references,
-                 test_hood_hinge_keeps_one_mechanism_mode):
-        marks = [m for m in getattr(test, "pytestmark", []) if m.name == "skipif"]
-        assert [m.args[0] for m in marks] == [not asked], (test.__name__, marks)
+    saved = os.environ.pop("ABQ2CCX_CORPUS_SOLVE", None)
+    try:
+        for value, skipped in ((None, True), ("0", True), ("1", False)):
+            if value is not None:
+                os.environ["ABQ2CCX_CORPUS_SOLVE"] = value
+            for test in (test_corpus_solves, test_corpus_references,
+                         test_hood_hinge_keeps_one_mechanism_mode):
+                marks = [m for m in getattr(test, "pytestmark", []) if m.name == "skipif"]
+                # (a string: pytest evaluates it with the test's own globals)
+                assert [eval(m.args[0], test.__globals__) for m in marks] == [skipped], \
+                    (test.__name__, value, marks)
+    finally:
+        os.environ.pop("ABQ2CCX_CORPUS_SOLVE", None)
+        if saved is not None:
+            os.environ["ABQ2CCX_CORPUS_SOLVE"] = saved
+
+
+def test_only_the_corpus_solve_tests_read_their_variable():
+    """tools/corpus_census.py, which imports this module, and "python tests/test_corpus.py"
+    stopped on a mistyped ABQ2CCX_CORPUS_SOLVE they do not use."""
+    env = {**os.environ, "ABQ2CCX_CORPUS_SOLVE": "yes"}
+    census = os.path.join(ROOT, "tools", "corpus_census.py")
+    for args in (["-c", "import sys; sys.path.insert(0, sys.argv[1]); import test_corpus",
+                  os.path.join(ROOT, "tests")], [census, "--help"]):
+        done = subprocess.run([sys.executable, *args], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, (args, done.stderr[-800:])
+    if pytest is None:
+        return
+    run = subprocess.run([sys.executable, "-m", "pytest", os.path.abspath(__file__), "-q", "-p", "no:cacheprovider",
+                          "-k", "test_hood_hinge_keeps_one_mechanism_mode or "
+                                "test_corpus_solve_variable_takes_1_0_or_nothing"],
+                         env=env, capture_output=True, text=True)
+    assert run.returncode == 1 and "1 passed" in run.stdout and "1 error" in run.stdout and \
+        "ABQ2CCX_CORPUS_SOLVE='yes': set it to 1" in run.stdout, run.stdout[-1500:]
 
 
 def test_corpus_solve_variable_takes_1_0_or_nothing():
