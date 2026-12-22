@@ -15965,6 +15965,9 @@ def test_no_planner_reads_a_fact_only_a_later_planner_writes():
     # (_rotation_users calls _coupling_groups without live=True, the only branch reading them)
     known |= {("_plan_pretension_cuts", a) for a in ("_kin_dyn", "_kin_eq_refs", "_kin_twist_eq",
                                                       "_linear_rigid", "_plane_only")}
+    # (likewise; and _tie_equation_plan returns its dry run before it reads the last two)
+    known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_eq_refs", "_kin_twist_eq",
+                                                       "_held_moves", "_tie_elim")}
     assert len(order) > 100 and not found - known, sorted(found - known)
 
 
@@ -35746,16 +35749,91 @@ def test_tie_equations_tie_by_distance_alone():
     assert _tie_notes(convert_str(wide)[2]) == [("*TIE T", 49, 0, 0.6)]
 
 
-def test_tie_on_a_rigid_body_stays_ccx_tie():
-    # a tie slave or master on a *RIGID BODY: rows on its nodes hang on ccx's nonlinear rigid
-    # MPCs, and a later *BOUNDARY, OP=NEW on another of its nodes stopped ccx ('*ERROR in
-    # cascade', a corpus deck in its third step); ccx's own tie skips such a slave DOF: the line
-    # keeps ccx's *TIE, as before
-    rb = "*Node\n100, 0.5, 0.5, 3.\n*Rigid Body, ref node=100, elset=B\n"
-    for line in ("SB, SA", "SA, SB"):
-        tie = f"*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\n{line}\n"
-        body, _, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie + rb, held="ABOT", load="BTOP"))
-        assert any(ln.startswith("*TIE, NAME=T1") for ln in body.splitlines()) and not _tie_notes(rep), line
+_TWO_BLOCK_FACES = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n"
+_TWO_BLOCK_REFS = "*Node\n100, 0.5, 0.5, 3.\n101, 0.5, 0.5, -1.\n"
+
+
+def _rigid_tie(con, line="SB, SA", card="*Tie, name=T1\n", moves=()):
+    """The two blocks tied (``line``) with the rigid constraint ``con``, converted; ``moves``: text edits."""
+    deck = TWO_BLOCKS_DECK.format(con=_TWO_BLOCK_FACES + card + line + "\n" + _TWO_BLOCK_REFS + con,
+                                  held="ABOT", load="BTOP")
+    for old, repl in moves:
+        assert old in deck, old
+        deck = deck.replace(old, repl, 1)
+    body, conv, rep = convert_str(deck)
+    return body.splitlines(), conv, " ".join(rep.text().split())
+
+
+def _set_members(lines, head):
+    """The numbers on the data lines of the card that starts with ``head``."""
+    i = next(k for k, ln in enumerate(lines) if ln.startswith(head)) + 1
+    out = []
+    while i < len(lines) and not lines[i].startswith("*"):
+        out += [int(x) for x in lines[i].split(",") if x.strip()]
+        i += 1
+    return sorted(out)
+
+
+def test_tie_on_a_rigid_body_joins_its_nodes_to_the_body():
+    # ccx's own tie makes no equation on a slave node a rigid body moves ('is not active': the
+    # block came loose, |u| 1e13, no word) and follows a rigid master's finite rotation only
+    # linearly (2-22 % off at 0.36 rad); equations of such slave nodes can stop ccx's cascade
+    # under a later *BOUNDARY, OP=NEW: the other block's nodes join the body, whose motion is the
+    # tie (Abaqus/Standard swaps master and slave on a rigid slave surface)
+    rb = "*Rigid Body, ref node=100, elset=B\n"
+    pair = "*Surface Interaction, name=I\n*Contact Pair, interaction=I, tied\n"
+    for line, card in (("SB, SA", "*Tie, name=T1\n"), ("SA, SB", "*Tie, name=T1\n"), ("SB, SA", pair)):
+        lines, conv, text = _rigid_tie(rb, line, card)
+        assert not any(ln.startswith(("*TIE", "*EQUATION", "*CONTACT PAIR")) for ln in lines), (line, card)
+        body = next(ln for ln in lines if ln.startswith("*RIGID BODY"))
+        name = re.search(r"NSET=(\w+)", body).group(1)
+        assert _set_members(lines, f"*NSET, NSET={name}") == [5, 6, 7, 8] + list(range(21, 29))
+        assert not conv.reduced_physics and "a node tied to a rigid face moves with the body" in text, text
+    # across a gap ADJUST moves the joining nodes onto the rigid face (the swapped slave side)
+    up = [(f"{n},{x},{y},1\n", f"{n},{x},{y},1.05\n") for n, x, y in ((21, 0, 0), (22, 1, 0), (23, 1, 1), (24, 0, 1))]
+    lines, _, _ = _rigid_tie(rb, card="*Tie, name=T1, position tolerance=0.2\n", moves=up)
+    xyz = _node_xyz("\n".join(lines))
+    assert all(abs(xyz[n][2] - 1.05) < 1e-12 for n in (5, 6, 7, 8, 21, 22, 23, 24)), xyz
+
+
+def test_tie_on_coupled_nodes_joins_the_coupling():
+    # likewise on a kinematic coupling: its surface becomes a node surface with the tied nodes
+    # (an influence radius would leave them out), a *KINEMATIC COUPLING card gets their lines;
+    # half of a face coupled: the nodes tied to that half join, the others keep their equations
+    cpl = ("*Surface, type=node, name=CPL\nBBOT\n*Coupling, constraint name=C, ref node=100, surface=CPL, "
+           "influence radius=5.\n*Kinematic\n")
+    lines, conv, _ = _rigid_tie(cpl)
+    card = next(ln for ln in lines if ln.startswith("*COUPLING"))
+    assert "SURFACE=ABQ2CCX_REF100_TIED" in card and "INFLUENCE" not in card, card
+    assert _set_members(lines, "*SURFACE, NAME=ABQ2CCX_REF100_TIED") == [5, 6, 7, 8, 21, 22, 23, 24]
+    assert not any(ln.startswith(("*TIE", "*EQUATION")) for ln in lines) and not conv.reduced_physics
+    for nodes, line in (("5, 6", "SB, SA"), ("21, 22", "SA, SB")):
+        lines, conv, _ = _rigid_tie(f"*Nset, nset=H\n{nodes}\n*Kinematic Coupling, ref node=100\nH, 1, 6\n", line)
+        rows = _eq_rows("\n".join(lines))
+        slaves = {rw[0][0] for rw in rows}
+        assert slaves == ({23, 24} if line == "SB, SA" else {7, 8}) and len(rows) == 6, rows
+        got = "\n".join(lines).split("*SURFACE, TYPE=NODE, NAME=ABQ2CCX_KC1_1\n")[1].split("\n*")[0].split("\n")
+        assert got == (["H", "21", "22"] if line == "SB, SA" else ["H", "5", "6"]), got
+
+
+def test_tie_on_a_rigid_body_kept_where_a_node_cannot_join():
+    # two bodies tied to each other, a node to join under a *TRANSFORM, an *EQUATION or a
+    # *BOUNDARY the reference node does not impose, a coupling of two translations: the line
+    # keeps ccx's *TIE as before, warned and listed as reduced physics (ccx skips such slave nodes)
+    rb = "*Rigid Body, ref node=100, elset=B\n"
+    for con in (rb + "*Rigid Body, ref node=101, elset=A\n",
+                rb + "*Transform, nset=ATOP\n0., 1., 0., -1., 0., 0.\n",
+                rb + "*Equation\n2\n5, 1, 1., 1, 1, -1.\n",
+                rb + "*Boundary\n5, 1\n",
+                "*Kinematic Coupling, ref node=100\nBBOT, 1, 2\n"):
+        lines, conv, text = _rigid_tie(con)
+        assert "*TIE, NAME=T1" in "\n".join(lines), con
+        assert "*TIE T1: slave nodes of a rigid constraint left untied" in conv.reduced_physics, con
+        assert "follow a *RIGID BODY or kinematic coupling: ccx makes no tie equation" in text, text
+    # a BC the reference node's own BCs impose (a symmetry plane) goes with the node: exact
+    lines, conv, _ = _rigid_tie(rb + "*Nset, nset=SYM\n5, 8, 21, 24, 25, 28, 100\n*Boundary\nSYM, XSYMM\n",
+                                moves=[("100, 0.5, 0.5, 3.", "100, 0., 0.5, 3.")])
+    assert not any(ln.startswith("*TIE") for ln in lines) and not conv.reduced_physics
 
 
 def test_tie_equations_overconstrained_by_inconsistent_bcs_warned():

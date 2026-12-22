@@ -14334,6 +14334,90 @@ def check_tie_equation_procedures(ccx, env, tmp, shared):
     return failures
 
 
+def rigid_tie_deck(case, step, merged):
+    """Two C3D8 blocks (10 x 10 x 20, 2 x 2 x 4 each), the upper one on the lower one's top face:
+    tied by a *TIE, or with ``merged`` on its nodes. ``case``: the upper block a *RIGID BODY, its
+    bottom the slave (rb_slave); the lower block's upper half one, its top the master (rb_master);
+    a kinematic coupling on the slave or master face (kin_slave, kin_master), or on its x <= 5
+    half (kin_half_slave, kin_half_master)."""
+    X, E, at = {}, {}, {}
+
+    def block(z0):
+        side = z0 > 0.0
+        for i, j, k in itertools.product(range(2), range(2), range(4)):
+            conn = []
+            for c in (0, 1):
+                for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                    q = (5.0 * (i + a), 5.0 * (j + b), z0 + 5.0 * (k + c))
+                    key = (side and not (merged and q[2] == 20.0), q)
+                    if key not in at:
+                        at[key] = len(at) + 1
+                        X[at[key]] = q
+                    conn.append(at[key])
+            E[len(E) + 1] = conn
+    block(0.0)
+    block(20.0)
+    ref = 1000
+    X[ref] = (5.0, 5.0, 40.0 if case == "rb_slave" else 20.0)
+    top = [e for e in E if e <= 16 and max(X[n][2] for n in E[e]) == 20.0]
+    bot = [e for e in E if e > 16 and min(X[n][2] for n in E[e]) == 20.0]
+    side = sorted({n for e in (bot if case.endswith("slave") else top) for n in E[e] if X[n][2] == 20.0 and
+                   ("half" not in case or X[n][0] <= 5.0)})
+    grp = lambda name, ns: f"*NSET, NSET={name}\n" + "".join(f"{n}\n" for n in ns)
+    load = "TOPB, 2, 0.5\n" if case != "rb_slave" else ""
+    steps = {"static": f"*STEP\n*STATIC\n*CLOAD\nREF, 1, 10.\nREF, 3, -20.\nREF, 5, 100.\nREF, 6, 50.\n{load}",
+             "NLGEOM": "*STEP, NLGEOM=YES\n*STATIC\n0.25, 1.\n*BOUNDARY\nREF, 1, 1, 2.\nREF, 5, 5, 0.3\n"
+                       "REF, 6, 6, 0.2\n" + ("*CLOAD\n" + load if load else ""),
+             "frequency": "*STEP\n*FREQUENCY\n6\n"}
+    upper = [e for e in E if e <= 16 and min(X[n][2] for n in E[e]) >= 10.0]
+    body = ("*RIGID BODY, ELSET=B, REF NODE=REF\n" if case == "rb_slave" else
+            "*ELSET, ELSET=AUP\n" + "".join(f"{e}\n" for e in upper) + "*RIGID BODY, ELSET=AUP, REF NODE=REF\n"
+            if case == "rb_master" else
+            "*SURFACE, NAME=CPL, TYPE=NODE\n" + "".join(f"{n}\n" for n in side) +
+            "*COUPLING, CONSTRAINT NAME=C, REF NODE=REF, SURFACE=CPL\n*KINEMATIC\n")
+    return ("*HEADING\na tie on nodes of a rigid constraint\n*NODE\n" +
+            "".join(f"{n}, {x}, {y}, {z}\n" for n, (x, y, z) in X.items()) +
+            "".join(f"*ELEMENT, TYPE=C3D8, ELSET={'A' if e <= 16 else 'B'}\n{e}, " + ", ".join(map(str, c)) + "\n"
+                    for e, c in E.items()) +
+            grp("BASE", [n for n, q in X.items() if q[2] == 0.0]) +
+            grp("TOPB", [n for n, q in X.items() if q[2] == 40.0 and n != ref]) + grp("REF", [ref]) +
+            "*SURFACE, NAME=MASTER\n" + "".join(f"{e}, S2\n" for e in top) +
+            "*SURFACE, NAME=SLAVE\n" + "".join(f"{e}, S1\n" for e in bot) +
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-6\n*SOLID SECTION, ELSET=A, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=B, MATERIAL=M\n" + body + ("" if merged else "*TIE, NAME=T\nSLAVE, MASTER\n") +
+            "*BOUNDARY\nBASE, 1, 3\n" + steps[step] + "*NODE PRINT, NSET=TOPB\nU\n*END STEP\n")
+
+
+@check("tie_rigid_members", "ties on nodes a *RIGID BODY or kinematic coupling moves: the tied nodes join it, as merged")
+def check_tie_rigid_members(ccx, env, tmp, shared):
+    # ccx's own tie makes no equation on a slave node that a rigid constraint eliminates ('is not
+    # active'): a rigid block tied as the slave floated (|u| 1e13, no word); on a rigid master it
+    # follows a finite rotation only linearly (2-22 % off at 0.36 rad). The tied nodes join the
+    # rigid constraint instead: the merged mesh to the printed digits on 2.23 and 2.24
+    review_run = shared["review_run"]
+    failures = 0
+    for case in ("rb_slave", "rb_master", "kin_slave", "kin_master", "kin_half_slave", "kin_half_master"):
+        errs = []
+        for step in ("static", "NLGEOM", "frequency"):
+            read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" else \
+                dat_displacements
+            a, b = (review_run(rigid_tie_deck(case, step, merged), f"tie_rigid_{case}_{step}{'_merged' if merged else ''}",
+                               read) for merged in (False, True))
+            if not a or not b:
+                errs.append(math.inf)
+            elif step == "frequency":
+                errs.append(eigen_apart(a, b))
+            else:                               # (the printed nodes in the same order, numbered alike or not)
+                va, vb = [a[n] for n in sorted(a)], [b[n] for n in sorted(b)]
+                errs.append(max(abs(p - q) for x, y in zip(va, vb) for p, q in zip(x, y)) /
+                            max(abs(q) for y in vb for q in y) if len(va) == len(vb) else math.inf)
+        ok = max(errs) < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  tie_rigid_members ({case}): tied vs merged, static / NLGEOM / frequency "
+              f"{' / '.join('%.1e' % e for e in errs)}")
+        failures += 0 if ok else 1
+    return failures
+
+
 def tie_skin_deck(merged, step, tri=False):
     """An S4 skin (0.5 thick) on the top face of a C3D8 cantilever (20 x 4 x 2, 8 x 2 x 2): with
     ``merged`` the skin on the block's own nodes, else on nodes of its own tied by a *TIE (slave
