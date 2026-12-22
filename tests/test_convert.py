@@ -8087,10 +8087,10 @@ def test_print_frequency_under_preselected_output_noted():
             "0.1, 1.\n*Cload\n7, 3, 1.\n*Node Print, nset=TOP, frequency=100\nU\n{}*End Step\n")
     body, _, rep = convert_str(deck.format(""))
     assert "FREQUENCY=100" not in body and "*NODE PRINT, NSET=TOP\nU\n" in body
-    assert "requests at FREQUENCY=1 / 100 -> FREQUENCY=1, which writes each" in rep.text()
+    assert "here FREQUENCY=1. It writes each of the requests at FREQUENCY=1 / 100 at least" in rep.text()
     body, _, rep = convert_str(deck.format("*Node File, nset=TOP, frequency=100\nU\n"))
-    assert "requests at FREQUENCY=1 / 100 -> FREQUENCY=1, which writes each" in rep.text()
-    assert "follow the .frd requests'" in rep.text()
+    assert "here FREQUENCY=1. It writes each of the requests at FREQUENCY=1 / 100 at least" in rep.text()
+    assert "one frequency, here the .frd requests'. The .dat (print / history) requests follow it" in rep.text()
     body, _, rep = convert_str(deck.format("*Output, field, frequency=100\n*Node Output\nU\n"))
     assert "*NODE PRINT, NSET=TOP, FREQUENCY=100\nU\n*NODE FILE\nU\n" in body
     assert "at one frequency" not in rep.text()
@@ -8105,14 +8105,14 @@ def test_print_frequency_in_a_dynamic_step_beside_its_default_field_output():
     body, _, rep = convert_str(deck.format("*Node Print, nset=TOP, frequency=1\nU\n"
                                            "*Node Print, nset=TOP, frequency=3\nRF\n"))
     assert "*NODE PRINT, NSET=TOP\nU\n*NODE PRINT, NSET=TOP\nRF\n*NODE FILE\nU, V, RF\n" in _step(body, 1)
-    assert "requests at FREQUENCY=1 / 3 / 10 -> FREQUENCY=1" in rep.text()
+    assert "here FREQUENCY=1. It writes each of the requests at FREQUENCY=1 / 3 / 10 at" in rep.text()
     body, _, rep = convert_str(deck.format("*Node Print, nset=TOP, frequency=5\nU\n"))
     assert "*NODE PRINT, NSET=TOP, FREQUENCY=5\nU\n" in _step(body, 1)
     # a .frd frequency the deck names still serves both (a sparse field output stays sparse)
     body, _, rep = convert_str(deck.format("*Output, field, frequency=10\n*Node Output\nU\n"
                                            "*Node Print, nset=TOP, frequency=1\nU\n"))
     assert "*NODE FILE, FREQUENCY=10\nU\n" in _step(body, 1)
-    assert "the .dat (print / history) requests follow the .frd requests'" in rep.text()
+    assert "one frequency, here the .frd requests'. The .dat (print / history) requests follow it" in rep.text()
 
 
 def test_output_intervals_to_time_points_or_frequency():
@@ -12422,8 +12422,8 @@ def test_static_perturbation_values_change_the_base_state():
         assert "\n*DLOAD\n1, P2, 1.5\nEALL, GRAV, 10.81, 0., 0., -1.\nEALL, GRAV, 2., 1., 0., 0.\n" in last
         assert "\n*BOUNDARY\n7, 1, 1, 0.03\n7, 2, 2, 0.02\n" in last
         assert "N56" not in last                     # (no base line given again under it)
-        assert f"Static perturbation step {2 + bool(between)}: Abaqus reads a load, BC or temperature " \
-            "value" in rep.text()
+        assert f"Static perturbation step {2 + bool(between)}: ccx's results there are the base state plus " \
+            "the perturbation" in rep.text() and "Abaqus reads a load, BC or temperature value" in rep.text()
         assert conv.reduced_physics == ["*STEP, PERTURBATION static step after a general step"]
     # OP=NEW on a load card removes nothing there (the base state's loads stay, no perturbation
     # step's carry over), so it goes; on *BOUNDARY it releases the base state's BCs and stays
@@ -16394,7 +16394,7 @@ def test_member_bcs_on_linear_rigid_constraints():
     # rotations about the other axes, which here holds the body more than the one BC does
     rb = TOP9 + "*Rigid Body, ref node=RP, tie nset=TOPN\n"
     body, conv, rep = convert_str(rb + step)
-    assert "5,3,3" in _bc_lines(body) and "ccx keeps the BC as written: the body's linear" in rep.text()
+    assert "5,3,3" in _bc_lines(body) and "ccx keeps the BC as written, unlike Abaqus. The body's linear" in rep.text()
     assert "ccx stops:" not in rep.text()
     assert conv.reduced_physics == ["*BOUNDARY on *RIGID BODY nodes kept as written"]
     # ... the whole face held: the same constraint, moved (DOF 3 and the rotations about x, y)
@@ -16591,8 +16591,8 @@ def test_shell_beam_rotations_in_steps_ccx_runs_nonlinear_warned():
             (plastic + "*Boundary\n5, 5, 5, 0.01\n", "*Step\n*Static\n", "", None)):
         body, conv, rep = convert_str(strip.format(mat) + step + loads + "*End Step\n")
         assert other_reduced(conv) == [FINITE_ROT], (mat, step, loads)
-        assert "ccx runs that step through its nonlinear solver and turns these rotation constraints" \
-               " with the finite rotation" in rep.text() and (why or "") in rep.text()
+        assert "ccx turns them with the finite rotation, where Abaqus keeps rotations linear" in rep.text() \
+            and "ccx runs that step through its nonlinear solver" in rep.text() and (why or "") in rep.text()
     # not: held rotations, an elastic *STATIC step, NLGEOM, a card in the NLGEOM step only,
     # a straight beam line (no knot) under forces
     for mat, step, loads in ((plastic, "*Step\n*Static\n", "*Boundary\n5, 4, 6\n6, 5, 5, 0.\n"),
@@ -18749,15 +18749,15 @@ def test_coupled_inertia_load_jump_warned():
         body, conv, rep = convert_str(COUPLED_HEX + f"{step}\n*COUPLED TEMPERATURE-DISPLACEMENT\n"
                                                     f"0.1, 1.\n{loads}*END STEP\n")
         assert conv.summary().mass_scale == 1e30, (step, loads)
-        assert ("(step 1): a mechanical load without AMPLITUDE" in rep.text() and
-                "jumps at the start of the step" in rep.text()) == warned, (step, loads)
+        assert ("(step 1): ccx 2.23 overshoots a load or BC that jumps at the start of the step" in rep.text() and
+                "The jump is a mechanical load without AMPLITUDE" in rep.text()) == warned, (step, loads)
     # only the steps where it jumps are named
     body, _, rep = convert_str(COUPLED_HEX + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                              "*CLOAD, AMPLITUDE=A\n8, 3, 1.\n*END STEP\n" + COUPLED_STEP +
                                "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n*CLOAD\n8, 3, 2.\n"
                                "*END STEP\n")
     assert "(step 1, 2, 3): Abaqus/Standard neglects inertia" in rep.text()
-    assert "(step 3): a mechanical load without AMPLITUDE" in rep.text()
+    assert "(step 3): ccx 2.23 overshoots a load or BC that jumps" in rep.text()
     # a BC that a later *BOUNDARY, OP=NEW releases drops its reaction at the step start: a jump
     # too; not where OP=NEW gives every mechanical BC again, nor for a temperature BC
     held = COUPLED_HEX + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n*BOUNDARY\nTOP, 3, 3\n" \
@@ -18766,8 +18766,8 @@ def test_coupled_inertia_load_jump_warned():
                           ("BOT, 1, 3\nTOP, 3, 3\n8, 11, 11, 50.\n", False)):
         body, _, rep = convert_str(held + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                           f"*BOUNDARY, OP=NEW\n{again}*END STEP\n")
-        assert ("(step 2): a mechanical load without AMPLITUDE" in rep.text()) == warned, again
-        assert "(step 1): a mechanical load" not in rep.text(), again
+        assert ("(step 2): ccx 2.23 overshoots a load or BC that jumps" in rep.text()) == warned, again
+        assert "(step 1): ccx 2.23 overshoots" not in rep.text(), again
     # a DOF the node does not have bears no load: DOF 3 of a plane-strain node
     plane = ("*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*ELEMENT, TYPE=CPE4T, ELSET=EALL\n"
              "1, 1, 2, 3, 4\n*NSET, NSET=BOT\n1, 2\n*NSET, NSET=ALLN\n1, 2, 3, 4\n*MATERIAL, NAME=M\n"
@@ -18778,7 +18778,7 @@ def test_coupled_inertia_load_jump_warned():
         body, conv, rep = convert_str(plane + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                               f"*BOUNDARY, OP=NEW\n{again}*END STEP\n")
         assert conv.summary().mass_scale == 1e30, again
-        assert ("(step 1): a mechanical load without AMPLITUDE" in rep.text()) == warned, again
+        assert ("(step 1): ccx 2.23 overshoots a load or BC that jumps" in rep.text()) == warned, again
     # ... and a point mass leaves the model 2-D: DOF 3 of its node bears nothing either
     body, conv, rep = convert_str(plane.replace("*NSET, NSET=BOT", "*ELEMENT, TYPE=MASS, ELSET=PM\n9, 4\n"
                                                                    "*NSET, NSET=BOT") +
@@ -18799,7 +18799,7 @@ def test_coupled_inertia_release_after_a_perturbation_step():
         body, conv, rep = convert_str(COUPLED_HEX + "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT\n0.1, 1.\n"
                                       f"*BOUNDARY\n{held}*END STEP\n" + pert.format(card) + last)
         assert conv.summary().mass_scale == 1e30, held
-        assert ("(step 3): a mechanical load without AMPLITUDE" in rep.text()) == warned, held
+        assert ("(step 3): ccx 2.23 overshoots a load or BC that jumps" in rep.text()) == warned, held
 
 
 def test_coupled_inertia_dependencies_rows():
@@ -18818,7 +18818,7 @@ def test_coupled_inertia_example():
     assert _card(body, "*DENSITY") == ["1.5625e-31"] and _card(body, "*SPECIFIC HEAT") == ["1e+30"]
     assert _card(body, "*MASS, ELSET=WEIGHTS") == ["2.5e-31"]
     assert "BARS, GRAV, 1e+30, 0., 0., -1.\nWEIGHTS, GRAV, 1e+30, 0., 0., -1.\n" in _step(body, 1)
-    assert "(step 2): a mechanical load without AMPLITUDE" in rep.text()
+    assert "(step 2): ccx 2.23 overshoots a load or BC that jumps" in rep.text()
     assert not dangling_refs(reparse(body))
 
 
@@ -19130,7 +19130,7 @@ def test_explicit_coupled_step_approximate():
     # intervals; explicit time integration and the heat of plastic work flagged as lost
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"))
     assert "*NO ANALYSIS" in body and "\n*COUPLED" not in body
-    assert "--approximate writes it as ccx's implicit coupled step" in rep.text()
+    assert "--approximate writes ccx's implicit coupled step instead" in rep.text()
     assert "*DYNAMIC TEMPERATURE-DISPLACEMENT step (no ccx counterpart)" in conv.reduced_physics
     assert not conv.source_unloaded         # (Abaqus' reading: the initial velocity loads the step)
     body, conv, rep = convert_str(TD_CUBE + _td_step(", ELEMENT BY ELEMENT"), approximate=True)
@@ -21945,7 +21945,8 @@ def test_hyperelastic_d1_below_ccx_threshold_flagged():
     # 0.1^i / mu0: a neo-Hooke steel in Pa (D1 1.1e-11) runs at a Poisson's ratio of 0.475
     _, conv, rep = convert_str(HYPER_BAR.format(card="*Hyperelastic, neo hooke\n4.04e10, 1.1428571e-11\n"))
     assert other_reduced(conv) == [HYPER_FLAG]
-    assert ("*HYPERELASTIC of material RUBBER: D1 = 1.14286e-11, a bulk modulus 2 / D1 = 1.75e+11 (a "
+    assert ("*HYPERELASTIC of material RUBBER: ccx 2.23 gives it a Poisson's ratio of 0.475, not the "
+            "deck's: D1 = 1.14286e-11, a bulk modulus 2 / D1 = 1.75e+11 (a "
             "Poisson's ratio of 0.3); ccx's is 9.23 times that") in rep.text()
     assert "Rescale the deck's units (e.g. to MPa and mm)" in rep.text()
     _, conv, rep = convert_str(HYPER_BAR.format(card="*Hyperelastic, neo hooke\n0.4, 0.\n"))
@@ -29506,12 +29507,13 @@ def test_general_contact_flush_faces_warned():
         top = 8 * len(origins) - 3
         _, conv, rep = convert_str(_cubes(origins, tail.format(top=top)), approximate=True)
         assert (flag in conv.reduced_physics) == flagged, origins
-        assert ("lie on an edge where their master's faces end" in rep.text()) == flagged
+        assert ("on an edge where their master's faces end" in rep.text()) == flagged
     _, conv, rep = convert_str(_cubes([(0, 0, 0), (0, 0, 1)], tail.format(top=13)), approximate=True)
-    assert "*CONTACT (--approximate): 4 slave node(s) of the generated pairs (node 5, ...)" in rep.text()
+    assert "*CONTACT (--approximate): ccx 2.23's node-to-surface contact can miss 4 slave node(s) of the " \
+        "generated pairs (node 5, ...)" in rep.text()
     # without --approximate there are no pairs, and nothing to warn of
     _, conv, rep = convert_str(_cubes([(0, 0, 0), (0, 0, 1)], tail.format(top=13)))
-    assert flag not in conv.reduced_physics and "lie on an edge" not in rep.text()
+    assert flag not in conv.reduced_physics and "on an edge where" not in rep.text()
 
 
 def test_s8r_strips_in_linear_and_buckle_steps_flagged():
@@ -29571,8 +29573,8 @@ def test_s8r_strips_written_as_s8_under_approximate():
     assert "*ELEMENT, TYPE=S8\n" in body and "S8R" not in "".join(_live(body))
     assert flag not in conv.reduced_physics and \
         "--approximate: S8R strips one element wide written as S8" in conv.reduced_physics
-    assert "[APPROX] S8R strips one element wide written as S8: 2 S8R element(s) (e.g. element 1) have two " \
-        "opposite edges" in rep.text()
+    assert "[APPROX] S8R strips one element wide written as S8: 2 S8R element(s) (e.g. element 1), S8 " \
+        "being stiffer" in rep.text() and "They have two opposite edges" in rep.text()
     # as written: warned, naming the cure
     _, conv, rep = convert_str(strip(1))
     assert flag in conv.reduced_physics and "Rerun with --approximate to write them as S8" in rep.text()
@@ -35072,19 +35074,69 @@ def test_frequent_messages_open_with_a_short_sentence():
     umat = STEEL.replace("*Elastic\n210000., 0.3\n", "*User Material, constants=2\n210000., 0.3\n")
     assert umat != STEEL
     nset = "*Nset, nset=N1\n1\n"
+    state = "*Initial Conditions, type=solution\nEALL, 0., 1.\n"
+    turned = STEEL.replace("material=M", "material=M, orientation=O") + "*Orientation, name=O\n1., 1., 0., -1., 1., 0.\n"
+    uel = ("*User Element, nodes=2, type=U1, properties=1, coordinates=3\n1, 2, 3\n*Element, type=U1, elset=UE\n"
+           "9, 1, 2\n*Uel Property, elset=UE\n1.\n")
+    prints = "*Step\n*Static\n*Node Print, nset=N1, frequency={}\nU\n*Node File, frequency=2\nU\n*End Step\n"
+    timed = ("*Step\n*Static\n0.1, 1.\n*Output, field, time interval=0.5\n*Node Output\nU\n"
+             "*Output, field, frequency=2\n*Element Output\nS\n*End Step\n")
+    apart = ("*Step\n*Static\n0.1, 1.\n*Output, field, frequency=10\n*Node Output\nU\n"
+             "*Output, history, frequency=1\n*Node Output, nset=N1\nU\n*End Step\n")
     seen = {}
     for deck in (HEX + STEEL + nset + static, HEX + STEEL + nset + explicit, HEX + umat + static, HEX + umat + explicit,
-                 "*Part, name=P\n" + HEX + "*End Part\n" + STEEL + static):
+                 "*Part, name=P\n" + HEX + "*End Part\n" + STEEL + static,
+                 HEX + umat.replace("*Density", "*Depvar\n2\n*Density") + state + static, HEX + turned + static,
+                 HEX + STEEL + uel + static, HEX + STEEL + nset + prints.format(3), HEX + STEEL + timed,
+                 HEX + STEEL + nset + apart,
+                 "*Part, name=P\n" + HEX + "*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n"
+                 "*End Instance\n*End Assembly\n" + static):
         for _level, _places, text in convert_str(deck)[2].groups():
             seen[text] = A.first_sentence(text)
     for start in ("*OUTPUT cards dropped: ", "Output variable ELSE: ", "*OUTPUT, HISTORY, VARIABLE=PRESELECT -> ",
                   "Output variable LE -> E ", "*USER MATERIAL kept: ", "*OUTPUT, FIELD, VARIABLE=PRESELECT in ",
                   "Per-component output identifiers ", "*OUTPUT, HISTORY of a set ", "Explicit *STEP: INC=",
                   "*AMPLITUDE DEFINITION=SMOOTH STEP ", "Output variable ELKE: ", "*USER MATERIAL in an Abaqus/Explicit ",
-                  "*PART P without any *INSTANCE", "*BULK VISCOSITY commented out", "*MONITOR commented out"):
+                  "*PART P without any *INSTANCE", "*BULK VISCOSITY commented out", "*MONITOR commented out",
+                  "*USER ELEMENT: ", "Element C3D8 of a user material: ", "*INITIAL CONDITIONS TYPE=SOLUTION ",
+                  "Element tensors (S, E, ...) ", "Model uses *PART/*INSTANCE/*ASSEMBLY: ",
+                  "ccx writes all output of a step at one frequency, here FREQUENCY=",
+                  "ccx writes all output of a step at one frequency, here the .frd requests'",
+                  "ccx writes all output of a step at one frequency, here that of the requests every "):
         found = [(text, short) for text, short in seen.items() if text.startswith(start)]
         assert found, (start, sorted(seen))
         assert all(short != text and len(short) <= 110 for text, short in found), found
+
+
+def test_first_sentences_keep_the_consequence_or_the_remedy():
+    """--brief ends a message before a sentence that starts with "ccx" or an option, so what
+    ccx does with the deck, or what helps, is in the first sentence."""
+    step = "*Step\n*Static\n*Cload\n8, 3, 1.\n*End Step\n"
+    explicit = "*Step\n*Dynamic, explicit\n, 1.e-4\n*Cload\n8, 3, 1.\n*End Step\n"
+    kin = ("*Node\n100, 0.5, 0.5, 2.\n*Nset, nset=TOPN\n5, 6, 7, 8\n*Surface, type=node, name=TOPS\nTOPN\n"
+           "*Coupling, constraint name=C1, ref node=100, surface=TOPS\n*Kinematic\n1, 3\n")
+    shell = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=S4R, elset=EALL\n1, 1, 2, 3, 4\n"
+             "*Material, name=M\n*Elastic, type=LAMINA\n1e5, 1e4, 0.3, 5e3, 5e3, 4e3\n"
+             "*Shell Section, elset=EALL, material=M\n0.1\n*Step\n*Static\n*Cload\n3, 3, 1.\n*End Step\n")
+    aniso = STEEL.replace("*Density", "*Expansion, type=ANISO\n1e-5, 1e-5, 1e-5, 1e-6, 0., 0.\n*Density")
+    heat = ("*Initial Conditions, type=temperature\nNALL, 0.\n*Step, nlgeom\n*Static\n*Temperature\nNALL, 10.\n"
+            "*End Step\n")
+    cases = (
+        (HEX + "*Solid Section, elset=EALL, material=GONE\n" + step, "A section (ELSET=EALL)", ("so ccx stops",)),
+        (TD_CUBE + _td_step(), "*DYNAMIC TEMPERATURE-DISPLACEMENT", ("ccx stops", "--approximate")),
+        (HEX.replace("C3D8", "C3D8I") + STEEL + explicit, "Explicit dynamics on C3D8I",
+         ("6.4 times too small", "--ccx-version 2.24")),
+        (HEX + STEEL + kin + step.replace("*Cload", "*Boundary\n5, 3, 3, 0.1\n*Cload"), "Possible overconstraint",
+         ("ccx stops",)),
+        (shell, "*ELASTIC TYPE=LAMINA", ("DO enter the stiffness", "verify")),
+        (HYPER_BAR.format(card="*Hyperelastic, neo hooke\n0.4, 0.\n"), "*HYPERELASTIC of material",
+         ("Poisson's ratio of 0.475",)),
+        (HEX + aniso + "*Nset, nset=NALL, generate\n1, 8\n" + heat, "Material M: *EXPANSION, TYPE=ANISO",
+         ("ccx 2.23 stops",)))
+    for deck, start, wanted in cases:
+        found = [A.first_sentence(text) for _level, _places, text in
+                 convert_str(deck, ccx_version="2.23")[2].groups() if text.startswith(start)]
+        assert found and all(w in short for short in found for w in wanted), (start, found)
 
 
 T192_CORNER_SPRING = """*NODE
