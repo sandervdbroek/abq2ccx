@@ -13,7 +13,23 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **`--brief` is now brief.** Many of the messages converted decks print most were one long
+  sentence each, so `--brief` could not shorten them. The twenty most frequent ones now open
+  with a short sentence that says what was done, with the detail after it. The full report says
+  the same as before, and no converted card changes.
+
 ### Details
+
+* **Report and test tooling.** The first sentence of the twenty most frequent long messages (over
+  the 1052 corpus decks) is now 60 to 105 characters long in its usual form; `--brief` also ends
+  a sentence before one that starts with `ccx` or with an option. Over the corpus it now prints
+  37 % fewer characters of messages. `ABQ2CCX_CORPUS_SOLVE` is read only by the tests that run
+  ccx on the corpus: a mistyped value no longer stops `tools/corpus_census.py` or the other
+  corpus tests.
+  The CI legs with ccx 2.24 pin conda-forge's build number, as those with 2.23 do, so the cached
+  environment is always the build named. `Converter.summary()` gives ten more plans as plain data
+  (section axes, free reference nodes, distributing couplings, connector helper nodes, ...), and
+  the unit tests read those instead of private attributes.
 
 ## 1.8.1 (November 2026)
 

@@ -105,7 +105,8 @@ jobs:
       fail-fast: false
       matrix:
         # the "ccx 2.23" names of Linux and Windows are required checks of main: keep them.
-        # calculix: the conda-forge spec after "calculix="
+        # calculix: the conda-forge spec after "calculix=", the build number pinned ("*_2": the
+        # hash before it differs by platform)
         include:
           - name: Linux
             os: ubuntu-24.04
@@ -127,14 +128,14 @@ jobs:
             python: "3.x"
             ccx: bin/ccx
             ccx_version: "2.24"
-            calculix: "2.24"
+            calculix: "2.24=*_0"
             optional: true
           - name: Windows
             os: windows-latest
             python: "3.13"
             ccx: Library/bin/ccx.exe
             ccx_version: "2.24"
-            calculix: "2.24"
+            calculix: "2.24=*_0"
             optional: true
           # arm64, the platform the checks are written on
           - name: macOS
@@ -152,12 +153,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       # conda-forge's calculix 2.23 build 2 is the ccx the converter is validated on (on
-      # Windows built by MinGW GCC against the UCRT); 2.24 is conda-forge's newest build of it.
+      # Windows built by MinGW GCC against the UCRT); of 2.24 conda-forge has only build 0 so far.
       # OpenBLAS on both, where Windows would default to MKL.  The environment is cached per leg
       # under a key that holds the leg's calculix spec, its build pin included (the action adds
-      # the architecture, the create-args and micromamba's own hash).  A newer conda-forge build
-      # under an unchanged spec is picked up only when the cache goes (after a week unused, or a
-      # new micromamba): to take one at once, pin it in the spec
+      # the architecture, the create-args and micromamba's own hash), so a leg runs the build its
+      # spec names, cached or not.  A rebuilt package has another build number: to take it, raise
+      # the pin, which also gives the leg a new cache
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         id: calculix
         with:

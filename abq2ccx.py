@@ -66,8 +66,8 @@ import traceback
 import unicodedata
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import (Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple,
-                    TypeVar, Union)
+from typing import (Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
+                    Tuple, TypeVar, Union)
 
 __version__ = "1.8.2.dev0"
 
@@ -274,9 +274,9 @@ CCX_ELEMENTS = {
 # converter's own U1 beams are not the deck's elements (_plan_u1_beams, U1_CARD).
 USER_ELEMENT_TYPE = re.compile(r"V?U\d+")
 USER_ELEMENT_MSG = ("*USER ELEMENT: an Abaqus user element (its UEL / VUEL subroutine) has no ccx "
-                    "counterpart: ccx 2.23 reads a type starting with U1 as its own beam element U1 "
-                    "and any other as a substructure, and stops on both; the card and its elements "
-                    "are kept as written.")
+                    "counterpart, so ccx stops. ccx 2.23 reads a type starting with U1 as its own "
+                    "beam element U1 and any other as a substructure, and stops on both; the card "
+                    "and its elements are kept as written.")
 # Element families with no geometric CalculiX equivalent at all.
 UNSUPPORTED_ELEM_PREFIXES = ("COH", "GK", "GKPS", "GKAX", "CONN", "ROTARYI")
 
@@ -1225,12 +1225,14 @@ def places_text(places: List[str], show: int = 3) -> str:
 
 
 _NOT_SENTENCE_END = ("e.g", "i.e", "etc", "vs", "cf", "approx", "no", "resp", "incl")
+_SENTENCE_START = re.compile(r"""[*("']|ccx\b|--[a-z]""")   # ... besides a capital or a digit
 
 
 def first_sentence(text: str) -> str:
     """``text`` up to the end of its first sentence: a '.' outside brackets and quotes that a
-    blank and a capital, a digit, a '*' or an opening bracket follow (not one that ends 'e.g.'
-    and the like); the whole text where there is none."""
+    blank and a capital, a digit, a '*', an opening bracket or quote, 'ccx' or an option
+    (--name) follow (not one that ends 'e.g.' and the like); the whole text where there is
+    none."""
     depth, quote = 0, False
     for i, ch in enumerate(text):
         if ch in "([{":
@@ -1242,7 +1244,8 @@ def first_sentence(text: str) -> str:
         elif ch == "'" and quote and (i + 1 == len(text) or not text[i + 1].isalnum()):
             quote = False
         elif ch == "." and not depth and not quote and text[i + 1:i + 2] == " " and \
-                (text[i + 2:i + 3].isupper() or text[i + 2:i + 3].isdigit() or text[i + 2:i + 3] in "*(\"'") \
+                (text[i + 2:i + 3].isupper() or text[i + 2:i + 3].isdigit() or
+                 _SENTENCE_START.match(text, i + 2)) \
                 and not text[:i].lower().endswith(_NOT_SENTENCE_END):
             return text[:i + 1]
     return text
@@ -5751,8 +5754,9 @@ ABQ_MAP_VARS = {"LE": "E", "PE": "PEEQ", "PEMAG": "PEEQ", "CEEQ": "PEEQ", "EE": 
                 "NE11": "E", "NT11": "NT", "UT": "U", "UR": "U", "RT": "RF", "RM": "RF",
                 "SENER": "ENER", "SVOL": "EVOL"}
 # What a remap above does NOT preserve (shown in the conversion note).
-ABQ_MAP_CAVEATS = {"LE": "ccx E is the Lagrangian (Green-Lagrange) strain under NLGEOM, not "
-                         "the logarithmic strain",
+# (what the report says in brackets after "Output variable X -> Y"; a second sentence goes after them)
+ABQ_MAP_CAVEATS = {"LE": "not the logarithmic strain under NLGEOM. There ccx E is the Lagrangian "
+                         "(Green-Lagrange) strain",
                    "PE": "the scalar equivalent plastic strain, not the plastic strain tensor",
                    "PEMAG": "the equivalent plastic strain, not the plastic strain magnitude",
                    "CEEQ": "ccx keeps a single equivalent inelastic strain",
@@ -5771,14 +5775,14 @@ ABQ_MAP_CAVEATS = {"LE": "ccx E is the Lagrangian (Green-Lagrange) strain under 
 # (printoutelem.f reads the nodes' coordinates only; probed: 1.0 for a unit cube stretched 50 %
 # under NLGEOM).  The values of an axisymmetric element are those of ccx's 2-degree sector.
 EL_PRINT_CAVEATS = {
-    "ELSE": "ccx's ELSE is the stress work sigma : d(mechanical strain) summed over the increments: "
-            "the elastic strain energy of an elastic material (Abaqus' ELSE / ALLSE), with plasticity "
-            "or creep plus the dissipated energy (ALLSE + ALLPD + ALLCD: Abaqus' ALLIE without the "
-            "artificial strain energy ALLAE of hourglass control and drill stiffness, which ccx's "
-            "leaves out)",
-    "ELKE": "ccx's ELKE integrates rho v^2 / 2 with the velocity interpolated over each element; "
-            "Abaqus sums its lumped nodal masses (the same for a rigid motion, close for a smooth "
-            "velocity field)",
+    "ELSE": "ccx's ELSE is the stress work, dissipated energy included. It sums sigma : "
+            "d(mechanical strain) over the increments: the elastic strain energy of an elastic "
+            "material (Abaqus' ELSE / ALLSE), with plasticity or creep plus the dissipated energy "
+            "(ALLSE + ALLPD + ALLCD: Abaqus' ALLIE without the artificial strain energy ALLAE of "
+            "hourglass control and drill stiffness, which ccx's leaves out)",
+    "ELKE": "ccx's ELKE is integrated differently from Abaqus' kinetic energy. It integrates "
+            "rho v^2 / 2 with the velocity interpolated over each element; Abaqus sums its lumped "
+            "nodal masses (the same for a rigid motion, close for a smooth velocity field)",
     "EVOL": "ccx's EVOL is the undeformed element volume, Abaqus' EVOL and SVOL the current one: "
             "the same without NLGEOM"}
 # ccx identifiers that are valid only on *EL PRINT / *NODE PRINT (.dat), not *EL FILE.
@@ -17843,7 +17847,7 @@ class _Mesh:
                        if sec.get(e, (None, ""))[1] in user and (plane_locks(typ) or brick_locks(typ))})
         if umat and self._steps_can_yield(blocks):
             self.report.note(f"Element {' / '.join(umat)} of a user material: ccx 2.23 lacks Abaqus' "
-                             f"selectively reduced volume terms on these elements, so they lock "
+                             f"selectively reduced volume terms, so it can lock. These elements lock "
                              f"where the UMAT's deformation keeps the volume (plastic flow, creep, a "
                              f"nearly incompressible material), which the converter cannot tell; "
                              f"there, mesh with C3D8I / CPE8R / CAX8R (what --approximate writes for "
@@ -24381,7 +24385,7 @@ class _Materials:
             why = "*USER MATERIAL, TYPE=THERMAL (ccx's umatht is empty in a stock ccx)"
         elif self._umat_explicit:
             (self.report.warn if self._abaqus_umat else self.report.note)(
-                "*USER MATERIAL in an Abaqus/Explicit deck is a VUMAT, which ccx cannot call: ccx "
+                "*USER MATERIAL in an Abaqus/Explicit deck is a VUMAT, which ccx cannot call. It "
                 "has no VUMAT interface (its user materials, explicit steps included, go through "
                 "its UMAT interfaces), so ccx stops with 'no user material subroutine'"
                 + (" and --abaqus-umat leaves these materials alone" if self._abaqus_umat else "")
@@ -24390,10 +24394,10 @@ class _Materials:
         elif self._abaqus_umat:
             why = "*USER MATERIAL (only a ccx rebuilt with the deck's UMAT runs it)"
         else:
-            self.report.note("*USER MATERIAL kept: the Abaqus UMAT does not run in a stock ccx, which "
-                             "stops with 'no user material subroutine'. --abaqus-umat writes it for "
-                             "ccx's Abaqus-UMAT interface, for a ccx rebuilt with the deck's UMAT "
-                             "(see the user guide).", once=True)
+            self.report.note("*USER MATERIAL kept: a stock ccx cannot run the Abaqus UMAT and stops. "
+                             "Its error is 'no user material subroutine'. --abaqus-umat writes it "
+                             "for ccx's Abaqus-UMAT interface, for a ccx rebuilt with the deck's "
+                             "UMAT (see the user guide).", once=True)
             why = "*USER MATERIAL (the Abaqus subroutine does not run in ccx)"
         self._reduces(why)
         return [emit_keyword("USER MATERIAL", params)] + data
@@ -40660,9 +40664,9 @@ class _Loads:
                 inc = 0
             if inc < 10000000:
                 params["INC"] = "10000000"
-                self.report.note("Explicit *STEP: INC=10000000 set (Abaqus/Explicit has no "
-                                 "increment limit and ignores INC=; ccx stops at 100 increments "
-                                 "by default).", once=True)
+                self.report.note("Explicit *STEP: INC=10000000 set, as Abaqus/Explicit has no "
+                                 "increment limit. Abaqus/Explicit ignores INC=; ccx stops at 100 "
+                                 "increments by default.", once=True)
             if "NLGEOM" not in params and cur.nlgeom_written:
                 params["NLGEOM"] = None
                 self.report.note("Explicit *STEP: NLGEOM added (Abaqus/Explicit includes geometric "
@@ -45879,9 +45883,9 @@ class _Loads:
         if definition == "SMOOTH STEP":
             sampled = self._smooth_step_to_tabular(b)
             if sampled is not None:
-                self.report.note("*AMPLITUDE DEFINITION=SMOOTH STEP sampled into tabular points, "
-                                 "100 per interval (ccx has no smooth step): the table follows the "
-                                 "quintic ramp to 7.2e-5 of each step's change.", once=True)
+                self.report.note("*AMPLITUDE DEFINITION=SMOOTH STEP sampled into tabular points (ccx "
+                                 "has no smooth step). With 100 points per interval the table "
+                                 "follows the quintic ramp to 7.2e-5 of each step's change.", once=True)
                 return [emit_keyword("AMPLITUDE", keep)] + pairs_text(sampled, 1)
             self.report.warn("*AMPLITUDE DEFINITION=SMOOTH STEP could not be parsed; emitted as "
                              "TABULAR (linear between points) — verify.", once=True)
@@ -46543,8 +46547,8 @@ class _Loads:
             self._reduces(f"*INITIAL CONDITIONS, TYPE={typ} in {whose} axes, not turned")
         if expanded:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ} expanded to ccx's per-integration-"
-                             f"point format (uniform value per element; 2D elements use the "
-                             f"internally-expanded 3D point counts).", once=True)
+                             f"point format. The value is uniform per element; 2D elements use the "
+                             f"internally-expanded 3D point counts.", once=True)
         if skipped:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ}: {skipped} element(s) have no "
                              f"integration-point mapping (shells/beams/unknown types); set those "
@@ -48922,7 +48926,7 @@ class _Output:
             mcomp = re.fullmatch(r"(SDV)(\d+)", vu) or re.fullmatch(r"([A-Z]+?)(\d{1,2})", vu)
             if vu not in known_bases and mcomp and mcomp.group(1) in known_bases:
                 report.note("Per-component output identifiers (e.g. S11, EE12) collapsed to "
-                            "their base quantity (ccx writes whole tensors).", once=True)
+                            "their base quantity. ccx writes whole tensors.", once=True)
                 vu = mcomp.group(1)
             if vu == "A":
                 st = next((x for x in self.steps.steps if any(c is b for c in x.cards)), None)
@@ -48991,8 +48995,9 @@ class _Output:
                 vu = "DUCT"
             mapped = ABQ_MAP_VARS.get(vu, vu)
             if mapped != vu:
-                why = ABQ_MAP_CAVEATS.get(vu, "CalculiX naming")
-                report.note(f"Output variable {vu} -> {mapped} ({why}).", once=True)
+                why, dot, more = ABQ_MAP_CAVEATS.get(vu, "CalculiX naming").partition(". ")
+                report.note(f"Output variable {vu} -> {mapped} ({why}).{dot and ' '}{more}{dot[:1]}",
+                            once=True)
             if mapped in EL_PRINT_CAVEATS and cc in ("EL FILE", "EL PRINT"):
                 report.note(f"Output variable {mapped}: {EL_PRINT_CAVEATS[mapped]}.", once=True)
                 if self._out_contact.get("axi"):
@@ -49555,7 +49560,8 @@ class _Output:
         names = " and ".join(
             {"ELSE": "ELSE (Abaqus' ALLIE; ALLSE for elastic materials)",
              "ELKE": "ELKE (ALLKE)"}[lab] for lab in labels)
-        clauses = [f"{what} -> *EL PRINT, ELSET={elset}, TOTALS=ONLY: {names}"]
+        clauses = [f"{what} -> the elements' total {' and '.join(labels)} in the .dat. The card: "
+                   f"*EL PRINT, ELSET={elset}, TOTALS=ONLY: {names}"]
         if "ELKE" not in labels and not (wanted and "ALLKE" not in wanted):
             clauses.append("ALLKE is zero outside a dynamic step")
         if rest:
@@ -50104,12 +50110,12 @@ class _Output:
         r["twins"] = [self._twin_request(b, cc, dedup(twin), ctl, default)] if twin else []
         if cc == "EL FILE" and labels and set(labels) & {"S", "E", "ME", "THE"} and \
                 self._out_axes and "SECTION FORCES" not in params:
-            r["notes"].append("Element tensors (S, E, ...) in the .frd: ccx writes their components "
-                              "in global axes, Abaqus in the material orientation's (or a shell's "
-                              "local) axes, so compare invariants or transform them. ccx's *EL "
-                              "FILE, GLOBAL=NO gives local components, right only where one "
-                              "orientation holds for every element at a node and the model does "
-                              "not rotate.")
+            r["notes"].append("Element tensors (S, E, ...) in the .frd are in global axes, Abaqus' in "
+                              "local ones. Abaqus gives their components in the material "
+                              "orientation's (or a shell's local) axes, so compare invariants or "
+                              "transform them. ccx's *EL FILE, GLOBAL=NO gives local components, "
+                              "right only where one orientation holds for every element at a node "
+                              "and the model does not rotate.")
         rot, why = self._rot_node_request(b, cc, params, ctl, default)
         if rot is not None:
             r["twins"].append(rot)
@@ -50132,11 +50138,11 @@ class _Output:
                                      f"is not defined (or empty) in the converted deck; dropped.")
             else:
                 r["notes"].append(
-                    "*OUTPUT, HISTORY: *NODE OUTPUT, NSET= -> *NODE PRINT and *ELEMENT OUTPUT, "
-                    "ELSET= -> *EL PRINT (.dat, every output increment, like Abaqus history "
-                    "output): a ccx .frd keeps one node set per variable, so a history set "
-                    "would replace the step's field output, and it has no values at beam or "
-                    "shell nodes or at reference points.")
+                    "*OUTPUT, HISTORY of a set goes to the .dat (*NODE PRINT / *EL PRINT). "
+                    "*NODE OUTPUT, NSET= -> *NODE PRINT and *ELEMENT OUTPUT, ELSET= -> *EL PRINT, "
+                    "every output increment, like Abaqus history output: a ccx .frd keeps one "
+                    "node set per variable, so a history set would replace the step's field "
+                    "output, and it has no values at beam or shell nodes or at reference points.")
         return r
 
     def _rf_print_set(self, nset: str) -> Tuple[Optional[str], List[str], List[str]]:
@@ -50596,7 +50602,7 @@ class _Output:
                 f"earlier step's output frequency and variables.")
         else:
             reqs[0]["notes"].append(
-                f"*OUTPUT, FIELD, VARIABLE={var} in {proc} step -> {cards}: Abaqus' "
+                f"*OUTPUT, FIELD, VARIABLE={var} in {proc} step -> {cards}. That is Abaqus' "
                 f"{'preselected' if var == 'PRESELECT' else 'applicable'} field output in ccx "
                 f"labels{lost}.")
         return reqs
@@ -54516,6 +54522,24 @@ class ConversionSummary(NamedTuple):
     rotation_forms: Dict[int, str]
     twin_nodes: Dict[int, int]       # *TRANSFORM node -> its twin without one, for equations
     midside_nodes: Dict[int, Tuple[int, int, int]]  # upgraded element -> (end, end, new midside)
+    # beam node with a *TRANSFORM along its section -> the section's axes (n1, n2, beam axis)
+    section_axes: Dict[int, Tuple[Vec, Vec, Vec]]
+    # REF NODE that is a node of its own rigid body -> the free node written as REF NODE for it
+    free_reference_nodes: Dict[int, int]
+    untransformed_nodes: Tuple[int, ...]            # nodes taken out of their *TRANSFORM
+    node_normals: Dict[int, Vec]     # node -> the shell normal its *NODE line gives
+    known_orientations: Tuple[str, ...]             # *ORIENTATIONs whose axes are known (upper case)
+    # beam node -> the copy its trusses end at, and shell node -> (hub node, copy) of its trusses
+    truss_copies: Dict[int, int]
+    truss_hubs: Dict[int, Tuple[int, int]]
+    # (connector element, component) -> the helper node its *CONNECTOR MOTION / LOAD acts on
+    connector_helpers: Dict[Tuple[int, int], int]
+    # each distributing *COUPLING, in the deck's order: its reference node ("ref"), the node its
+    # rotation is on ("carrier": "own", "rot" or "kin"), the rotations it ties ("rots") and their
+    # axes (None: the global or the node's own), the DOFs held besides ("holds") and why it stays
+    # ccx's card ("why"; None where it is written as equations)
+    distributing_couplings: List[Dict[str, Any]]
+    mass_scaling_increments: Dict[int, float]  # explicit step -> ccx's minimum increment (--approximate)
     mass_scale: Optional[float]      # what the deck's masses are divided by, or None
     added_nodes: Tuple[int, ...]     # nodes of the model that the deck does not define
     added_elements: Tuple[int, ...]  # ... and elements
@@ -55423,11 +55447,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         if kw == "OUTPUT":
             for msg in self._out_notes.get(id(b), []):
                 self.report.note(msg, once=True)
-            self.report.note("*OUTPUT cards dropped (ccx's own *OUTPUT takes only FREQUENCY): a "
+            self.report.note("*OUTPUT cards dropped: their requests go to ccx's own output cards. A "
                              "FIELD request goes to the .frd (*NODE FILE / *EL FILE), a HISTORY "
                              "request for a set to the .dat (*NODE PRINT / *EL PRINT), and its "
                              "FREQUENCY / NUMBER INTERVAL / TIME INTERVAL / TIME POINTS onto the "
-                             "step's first output card.", once=True)
+                             "step's first output card (ccx's own *OUTPUT takes only FREQUENCY).",
+                             once=True)
             return self._anchored_output(b)        # a preselected request's cards
         if id(b) in self._lc_marks:                     # _split_load_cases
             return [f"** abq2ccx: {self._lc_marks[id(b)]}"]
@@ -55476,12 +55501,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 return [f"** abq2ccx: unknown keyword *{kw}: commented out"] + \
                     ["** " + x for x in [emit_keyword(kw, b.params)] + list(b.data)]
             if kw in OUTPUT_ONLY_KEYWORDS:
-                return self._commented(b, f"*{kw}: an output / diagnostics request ccx has no "
-                                          f"counterpart for; commented out — the solution is the "
-                                          f"same.", reduces=False)
+                return self._commented(b, f"*{kw} commented out: the solution is the same. It is an "
+                                          f"output / diagnostics request ccx has no counterpart for.",
+                                       reduces=False)
             if kw in NUMERICAL_KEYWORDS:
-                return self._commented(b, f"*{kw}: {NUMERICAL_KEYWORDS[kw]}; commented out — it does "
-                                          f"not change the model ccx solves.", reduces=False)
+                return self._commented(b, f"*{kw} commented out: it does not change the model ccx "
+                                          f"solves. It gives {NUMERICAL_KEYWORDS[kw]}.", reduces=False)
             guidance = SPECIAL_UNSUPPORTED.get(kw)
             msg = (f"*{kw}: {guidance}" if guidance
                    else f"*{kw} has no CalculiX equivalent; commented out, so ccx solves the model "
@@ -57182,7 +57207,18 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             knot_beams=dict(self._knots), rotation_nodes=dict(self._rb_rot),
             made_rotation_nodes=dict(self._rb_rot_synth),
             rotation_forms=dict(self._rot_mode), twin_nodes=dict(self._twins),
-            midside_nodes=dict(self._midside), mass_scale=self._mass_scale,
+            midside_nodes=dict(self._midside), section_axes=dict(self._sect_axes),
+            free_reference_nodes=dict(self._free_refs),
+            untransformed_nodes=tuple(sorted(self._untr)), node_normals=dict(self._node_normals),
+            known_orientations=tuple(sorted(self._orient_axes)),
+            truss_copies=dict(self._truss_copies), truss_hubs=dict(self._truss_hubs),
+            connector_helpers=dict(self._conn_act),
+            distributing_couplings=[
+                {"ref": p["ref"], "carrier": p.get("carrier"), "rots": list(p.get("rots") or ()),
+                 "axes": None if p.get("axes") is None else [tuple(a) for a in p["axes"]],
+                 "holds": p.get("holds", 0), "why": p.get("why")}
+                for p in self._dist_plans.values()],
+            mass_scaling_increments=dict(self._sms_target), mass_scale=self._mass_scale,
             added_nodes=tuple(sorted(set(self.geom.nodes) - nodes)) if nodes else (),
             added_elements=tuple(sorted(set(self.geom.elements) - elements)) if nodes else (),
             reduced_physics=list(self.reduced_physics))
@@ -58493,9 +58529,9 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
     deck -> emit per-part global data -> emit assembly-level nodes/elements -> emit each
     instance's geometry (id-offset + transform) -> translate assembly-level sets/surfaces/
     constraints -> resolve leftover instance-qualified references."""
-    report.note("Model uses *PART/*INSTANCE/*ASSEMBLY: flattened to one mesh, each instance moved "
-                "into place with its own labels and names (the instance map below lists them); the "
-                "same model (" + DOCS_ROWS["assembly"] + ").", once=True)
+    report.note("Model uses *PART/*INSTANCE/*ASSEMBLY: flattened to one mesh, the same model. Each "
+                "instance is moved into place with its own labels and names (the instance map below "
+                "lists them; " + DOCS_ROWS["assembly"] + ").", once=True)
     namer = make_namer(report)
     parts, instances, assembly_blocks, pre, post = _partition_assembly(blocks)
     used = {inst["part"] for inst in instances}
@@ -58510,10 +58546,10 @@ def flatten_assembly(blocks: List[Block], report: Report, options) -> List[Block
             report.note(f"*PART {shown}: no *INSTANCE names it, so its mesh, sets, sections and "
                         f"constraints are not in the model; left out.", once=True, at=card)
         else:
-            report.warn(f"*PART {shown} without any *INSTANCE (Abaqus needs *ASSEMBLY and *INSTANCE "
-                        f"wherever *PART is used, and a part enters the model only as an instance): "
-                        f"its mesh, sets, sections and constraints are left out, so the ccx deck has "
-                        f"none of them.", once=True, at=card)
+            report.warn(f"*PART {shown} without any *INSTANCE: its mesh, sets, sections and "
+                        f"constraints are left out. Abaqus needs *ASSEMBLY and *INSTANCE wherever "
+                        f"*PART is used, and a part enters the model only as an instance, so the ccx "
+                        f"deck has none of them.", once=True, at=card)
 
     out: List[Block] = list(pre)
     out.extend(_emit_part_global_data(parts))
