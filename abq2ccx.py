@@ -2714,6 +2714,12 @@ def bc_dof_range(g: Sequence[str]) -> Optional[Tuple[int, int]]:
     return min(int(g[1]), int(last)), max(int(g[1]), int(last))
 
 
+def dof_span(g: Sequence[str]) -> range:
+    """The DOFs of such a line (bc_dof_range); none where that is None."""
+    lo, hi = bc_dof_range(g) or (1, 0)
+    return range(lo, hi + 1)
+
+
 def coupling_dof_range(g: Sequence[str]) -> Tuple[int, int]:
     """(first, last) DOF of the DOF fields ``g`` of a *KINEMATIC / *DISTRIBUTING data line, or
     of a *KINEMATIC COUPLING line after its member, by position: a blank or missing first DOF
@@ -9259,6 +9265,22 @@ class BaseStateRestore:
         for kw in self.contrib:
             self.contrib[kw] = [e for e in self.contrib[kw]
                                 if any(self.owner[kw].get(k) == e[0].step for k in e[2])]
+
+    def heated(self, s: int) -> bool:
+        """Whether the base state of perturbation step ``s`` has other temperatures than the
+        initial ones (or some the converter does not know); on an instance that has not run."""
+        self._index()
+        initial = self.base_temperatures(1)[0]
+        for k in range(s):
+            if k not in self.pert:
+                self._advance(k)
+        if not self.lines["TEMPERATURE"] and not any(
+                self.procs.get(k) in TEMPERATURE_DOF_PROCS for k in range(1, s) if k not in self.pert):
+            return False
+        got, rest = self.base_temperatures(s)
+        return rest is None or any(
+            v is None or any(x != y for x, y in self.padded(v, initial.get(n) or ()))
+            for n, v in got.items())
 
     # -- a static perturbation step after another step ---------------------------------------
     def base_temperatures(self, s: int) -> Tuple[Dict[int, Optional[Tuple[float, ...]]],
@@ -56630,7 +56652,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._explicit_coupled_steps(blocks)     # likewise (--approximate)
         blocks = self._base_motion_scale(blocks)      # before anything reads load amplitudes
         blocks = self._sp_amplitudes(blocks)          # before anything reads load amplitudes
-        blocks = self._double_plane_buckle_loads(blocks)     # after it: the values at time 0
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
@@ -56892,6 +56913,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
+        self._warn_buckle_heated_base(deck)     # (the temperatures as written)
+        deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
         deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
@@ -58056,72 +58079,173 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                   if zeroed else ""), once=True)
         return [swap.get(id(b), b) for b in blocks] if swap else blocks
 
-    def _double_plane_buckle_loads(self, blocks: List[Block]) -> List[Block]:
-        """The loads of a *BUCKLE step on 2-D elements of HALF_MASS_2D_TYPES, twice their value:
-        ccx uses half those elements' stress stiffness for the step's load there.  It integrates
-        the brick it expands them into over one half of the thickness and mirrors that onto the
-        other: the stiffness (the preload's stresses in it) always, the matrix that holds the mass,
-        or in *BUCKLE the stress stiffness of the step's load, only for a mass (e_c3d.f: ``if
-        (mass.eq.1)``).  So a factor is exactly twice that of the bricks themselves (probed on 2.23
-        and 2.24, CPE8R against C3D20R and CPE4 against C3D8 with u3 = 0: 513.137 for 256.569, 770.259
-        for 385.130; with CLOAD or P loads, a thickness of 0.3 and a preload the same factor 2, also on
-        CPS4, CPS8R, CAX4 and CAX8R), and twice the load cures it exactly.  CPE8 / CPS8 / CAX8,
-        CPE4R / CPS4R / CAX4R and the triangles are right.
+    # the elements ccx has that take no stress stiffness of their own
+    _STRESS_FREE = ("MASS", "SPRING", "DASHPOT", "GAPUNI")
 
-        Not done, but warned as reduced physics, where other elements that take stresses are in the
-        model (theirs would count twice) or a load has no value to scale (a user subroutine's)."""
-        types = {b.uparam("TYPE") for b in blocks if b.keyword == "ELEMENT"} - {""}
-        half = sorted(t for t in types if ccx_type(t) in HALF_MASS_2D_TYPES)
-        if not half:
-            return blocks
-        mixed = sorted(t for t in types.difference(half, RIGID_ELEMENTS) if
-                       not t.startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "HEATCAP")))
-        fields = {"BOUNDARY": 3, "CLOAD": 2, "DLOAD": 2, "DSLOAD": 2}
-        swap: Dict[int, Block] = {}
-        done, left = [], []
-        for s, group in enumerate(step_groups(blocks)[1], 1):
-            if not any(b.keyword == "BUCKLE" for b in group):
-                continue
-            cards = [b for b in group[1:] if b.keyword in fields and any(
-                desc for _, desc in _load_entries(b, user_loads=True))]
-            new = {}
+    def _half_stressed_types(self, deck: EmittedDeck) -> Tuple[List[str], List[str]]:
+        """The element types written of which ccx's *BUCKLE counts half the stress stiffness
+        (HALF_MASS_2D_TYPES), and the others that take stresses: not the converter's force-free
+        knot beams and rigid skins, nor a rigid body's elements."""
+        cards = [c for c in deck.cards if c.keyword == "ELEMENT"]
+        half = sorted({c.uparam("TYPE") for c in cards} & HALF_MASS_2D_TYPES)
+        others = [c for c in cards if c.uparam("TYPE") not in half and
+                  not c.uparam("TYPE").startswith(self._STRESS_FREE)] if half else []
+        free: set = set()
+        for name in [KNOT_SET, RIGID_SET] + [c.uparam("ELSET") for c in deck.model
+                                             if c.keyword == "RIGID BODY"] if others else []:
+            free.update(self.geom.elset(name) if name else ())
+        return half, sorted({c.uparam("TYPE") for c in others if any(
+            int(rec[0]) not in free for rec in c.records() if rec and rec[0])})
+
+    @staticmethod
+    def _held_buckle_values(deck: EmittedDeck) -> Dict[int, str]:
+        """*BUCKLE step -> the boundary value in force there without a number of its own on the
+        step's cards, which ccx takes as part of the buckling load: one the model data holds
+        (probed: 147.774 for 73.9575 on CPE8R with the step's own cards doubled), or one a
+        *BOUNDARY, FIXED of the step does.  By the targets as written."""
+        def loads(v: str) -> bool:
             try:
-                for b in cards:
-                    data, j = [], fields[b.keyword]
-                    for rec in merged_data_records(b):
-                        rec = list(rec)
-                        if _is_user_load(b, rec):
-                            raise ValueError
-                        if len(rec) > j and rec[j].strip():
-                            rec[j] = short_real(2.0 * pf(rec[j]), 12)
-                        data.append(", ".join(rec))
-                    new[id(b)] = Block(b.keyword, b.params, data).placed(b)
+                return bool(v) and pf(v) != 0.0
             except ValueError:
-                left.append(str(s))
-                continue
-            if mixed and cards:
-                left.append(str(s))
-            elif new:
-                done.append(str(s))
-                swap.update(new)
+                return True
+        res: Dict[int, str] = {}
+        state: Dict[Tuple[str, int], bool] = {}     # (TARGET, DOF) -> whether its value is not 0
+        for st in [None] + deck.steps:
+            before = dict(state)
+            if st is not None and st.acting("BOUNDARY") is not None:
+                state.clear()
+            own: Dict[Tuple[str, int], bool] = {}
+            fixed = False
+            for c in deck.model if st is None else st.cards:
+                for rec in c.records() if c.keyword == "BOUNDARY" else ():
+                    f = trimmed_fields(rec)
+                    for d in dof_span(f):
+                        k = (f[0].upper(), d)
+                        if c.has("FIXED"):
+                            own[k] = before.get(k, True)
+                            fixed = fixed or own[k]
+                        else:
+                            own[k] = loads(f[3] if len(f) > 3 else "")
+            if st is not None and st.proc is not None and st.proc.keyword == "BUCKLE":
+                if fixed:
+                    res[st.number] = "a *BOUNDARY, FIXED holds a displacement, which loads it too"
+                elif any(v and k not in own for k, v in state.items()):
+                    res[st.number] = "a nonzero boundary value from before the step loads it too"
+            state.update(own)
+        return res
+
+    def _double_plane_buckle_loads(self, deck: EmittedDeck) -> EmittedDeck:
+        """The loads and prescribed displacements of a *BUCKLE step on 2-D elements of
+        HALF_MASS_2D_TYPES, twice their value: ccx uses half those elements' stress stiffness for
+        the step's load there.  It integrates the brick it expands them into over one half of the
+        thickness and mirrors that onto the other: the stiffness (the preload's stresses in it)
+        always, the matrix that holds the mass, or in *BUCKLE the stress stiffness of the step's
+        load, only for a mass (e_c3d.f: ``if(mass.eq.1)``).  So a factor is exactly twice that of the
+        bricks themselves (probed on 2.23 and 2.24, CPE8R against C3D20R and CPE4 against C3D8 with
+        u3 = 0: 513.137 for 256.569, 770.259 for 385.130; with CLOAD or P loads, a thickness of 0.3
+        and a preload the same factor 2, also on CPS4, CPS8R, CAX4 and CAX8R), and twice the load
+        cures it exactly.  CPE8 / CPS8 / CAX8, CPE4R / CPS4R / CAX4R and the triangles are right.
+
+        Read from the deck as written, after every pass that retypes elements (--approximate
+        writes CPS4R as CPS4) or writes loads (a *CONNECTOR LOAD becomes a *CLOAD, a *CONNECTOR
+        MOTION a *BOUNDARY): a ccx *BUCKLE step is loaded by its own cards (buckles.f drops the
+        earlier loads) and the nonzero boundary values in force (_held_buckle_values).  All of a
+        step's values are doubled or none: not done, but warned as reduced physics, where other
+        elements that take stresses are in the model (theirs would count twice) or one of the
+        step's loads has no value here to double (a user subroutine's, a submodel's)."""
+        steps = [st for st in deck.steps if st.proc is not None and st.proc.keyword == "BUCKLE"]
+        half, mixed = self._half_stressed_types(deck) if steps else ([], [])
+        if not half:
+            return deck
+        held = self._held_buckle_values(deck)
         kinds = "/".join(half)
+        done: List[str] = []
+        left: "OrderedDict[str, List[str]]" = OrderedDict()     # step -> why not
+        for st in steps:
+            new: Dict[int, str] = {}            # line -> the line with its value doubled
+            at: List[EmittedCard] = []
+            why = [held[st.number]] if st.number in held else []
+            for c in st.cards:
+                if c.keyword in ("TEMPERATURE", "BASE MOTION", "CONNECTOR LOAD", "CONNECTOR MOTION"):
+                    why.append(f"the converter cannot double a *{c.keyword}")
+                if c.keyword not in ("CLOAD", "DLOAD", "DSLOAD", "BOUNDARY"):
+                    continue
+                j, before = LOAD_CARD_FIELD[c.keyword], len(new)
+                for i, ln in zip(c.rows, c.data):
+                    rec = [x.strip() for x in ln.split(",")]
+                    if _is_user_load(c, rec):
+                        why.append("a user subroutine gives one of its loads")
+                    elif c.has("SUBMODEL"):
+                        why.append("it is loaded by values read from a global model's results")
+                    elif len(rec) > 1 and rec[1].upper() == "NEWTON":
+                        why.append("a NEWTON load has no value to double")
+                    elif len(rec) > j and rec[j]:
+                        try:
+                            x = pf(rec[j])
+                        except ValueError:
+                            why.append(f"the load value '{rec[j]}' is not a number")
+                            continue
+                        if x != 0.0:
+                            rec[j] = short_real(2.0 * x, 12)
+                            new[i] = ", ".join(rec)
+                if len(new) > before:
+                    at.append(c)
+            if mixed and new:
+                why.append(f"it counts all of that of {', '.join(mixed)}")
+            if why:
+                left[str(st.number)] = why
+            elif new:
+                done.append(str(st.number))
+                for c in at:
+                    deck.insert_before(c, [f"** abq2ccx: values x 2: ccx's *BUCKLE counts half the "
+                                           f"stress stiffness of {kinds}"])
+                for i, ln in new.items():
+                    deck.swap(i, [ln])
         if done:
             self.report.note(f"*BUCKLE (step {', '.join(done)}) on {kinds} elements: the step's loads are "
-                             f"written twice as large, which gives Abaqus' factors. ccx uses half these "
-                             f"elements' stress stiffness there, so its factors would be exactly "
-                             f"twice too high (probed: 513.137 for the 256.569 of the same bricks). The "
-                             f"static displacements and stresses it writes before the modes are "
-                             f"those of the doubled load.", once=True)
+                             f"written twice as large, so the displacements, stresses and reaction "
+                             f"forces ccx writes before the modes are doubled too. ccx counts half these "
+                             f"elements' stress stiffness there, which alone makes its factors exactly "
+                             f"twice too high (probed: 513.137 for the 256.569 of the same bricks); twice "
+                             f"the load takes that back.", once=True)
         if left:
             self.report.warn(f"*BUCKLE (step {', '.join(left)}) on {kinds} elements: ccx's factors are "
-                             f"wrong, twice too high where only these buckle; use CPE8, CPS8 or CAX8. It uses half "
-                             f"the stress stiffness of {kinds} there (probed: exactly twice the "
-                             f"factor where the model has no others)"
-                             + (f", but all of that of {', '.join(mixed)}, so no load scale cures it."
-                                if mixed else ", and the converter cannot double a user subroutine's load.")
-                             , once=True)
+                             f"wrong, twice too high where only these buckle; use CPE8, CPS8 or CAX8. "
+                             f"ccx counts half the stress stiffness of {kinds} there (probed: exactly "
+                             f"twice the factor where the model has no others). Twice the load cures "
+                             f"that, but not in this deck: "
+                             f"{'; '.join(dedup([w for why in left.values() for w in why]))}.", once=True)
             self._reduces(f"element {kinds} in a *BUCKLE step (ccx uses half their stress stiffness)")
-        return [swap.get(id(b), b) for b in blocks] if swap else blocks
+        return deck.edited()
+
+    def _warn_buckle_heated_base(self, deck: EmittedDeck) -> None:
+        """Warn of a *BUCKLE step whose base state is heated: ccx (2.23 and 2.24, every element
+        type) solves the step's load case with the base state's temperatures as a load
+        (arpackbu.c calls results() for the load's displacements with t0 and t1old), so the
+        thermal strain without the displacements it causes, -E alpha dT / (1 - 2 nu) in all
+        directions, is added to the stresses the factor scales: 3.15 for 121 on a CPE8 column
+        free to expand by 3 degrees, 88 at 0.03 degrees, 193 at -0.03 and 0 at -3, the same on C3D20,
+        S8R and B31; right without *EXPANSION, after a step that takes the temperatures back to the initial ones,
+        and in a *BUCKLE step without PERTURBATION, which starts from the initial state."""
+        if not self._expansion:
+            return
+        hot = []
+        for st in deck.steps:
+            if st.proc is None or st.proc.keyword != "BUCKLE" or not st.perturbation:
+                continue
+            base = BaseStateRestore(self, deck, self._mesh_sets)
+            if base.heated(st.number):
+                hot.append(str(st.number))
+        if not hot:
+            return
+        self.report.warn(f"*BUCKLE (step {', '.join(hot)}) after a general step that changes the "
+                         f"temperatures: ccx's factors are wrong, too low after heating, too high or 0 "
+                         f"after cooling. It adds the base state's thermal strain to the buckling "
+                         f"load's stresses, on every element type (probed on a column free to expand: "
+                         f"3.15 for 121 heated by 3 degrees, 193 cooled by 0.03). If the temperatures "
+                         f"cause no stress, leave the *EXPANSION out; else no ccx form is right.", once=True)
+        self._reduces("*BUCKLE after a preload that changes the temperatures (ccx adds its thermal "
+                      "strain to the load)")
 
     def _reserve_names(self) -> None:
         """Every set, surface and orientation name of the deck, which _fresh_name then avoids."""

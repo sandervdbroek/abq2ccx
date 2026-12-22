@@ -36,8 +36,11 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Buckling factors of 2-D models are no longer twice too high.** For six kinds of plane and
   axisymmetric elements (among them `CPS4`, `CPE4`, `CPS8R` and `CAX8R`) CalculiX's `*BUCKLE`
   gives exactly twice the right factor and says nothing. The converter now writes that step's
-  loads twice as large, which gives the right factors. Where a model mixes these with other
-  elements it warns and marks the results as reduced physics.
+  loads twice as large, which gives the right factors; the static results CalculiX prints before
+  the buckling modes are doubled with them. Where a model mixes these with other elements it
+  warns and marks the results as reduced physics. It now also warns, for every kind of element,
+  of a buckling step after a preload that changes the temperatures: CalculiX's factors are too
+  low there after heating and too high after cooling.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -132,9 +135,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*BUCKLE` step it leaves out the mirrored half of the stress stiffness of the step's load
   (`e_c3d.f`), so its factors are exactly twice too high (a column: 513.14; the same column in bricks:
   256.57; on 2.23 and 2.24, with or without a preload). The step's `*CLOAD`, `*DLOAD` and `*DSLOAD`
-  values and prescribed displacements are now written twice as large, with a note. In a model
-  with other elements that take stresses, or under a user subroutine's load, the step is
-  warned instead, reduced physics. New check `buckle_plane_elements`.
+  values and prescribed displacements are now written twice as large, with a note and a comment
+  at each card; the displacements, stresses and reaction forces before the modes are doubled
+  too. This goes by the deck as written, so elements that `--approximate` retypes (`CPS4R` to
+  `CPS4`) and loads that become others (`*CONNECTOR LOAD`, `*CONNECTOR MOTION`) are in. In a model
+  with other elements that take stresses, or where one of the step's loads has no number to
+  double (a submodel's values, `*BOUNDARY, FIXED`), nothing is doubled and the step is warned
+  instead, reduced physics. New check `buckle_plane_elements`.
+* **`*BUCKLE` after a preload that changes the temperatures.** ccx solves the buckling load case with the base state's
+  temperatures as a load (`arpackbu.c`), so it adds their thermal strain to the stresses the
+  factor scales, on every element type: on a column free to expand 3.15 for 121 after heating by 3
+  degrees, 193 after cooling by 0.03 (2.23 and 2.24). Now warned, reduced physics, where the temperatures differ from the
+  initial ones and a material has an `*EXPANSION`. New check `buckle_heated_preload`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages

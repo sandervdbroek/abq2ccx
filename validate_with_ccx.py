@@ -10112,6 +10112,8 @@ CCX_BUGS = {
                          "2 x 2 points",
     "plane_buckle": "*BUCKLE uses half the stress stiffness of CPE4 / CPS4 / CAX4 / CPE8R / CPS8R / "
                     "CAX8R elements",
+    "heated_buckle": "*BUCKLE adds the thermal strain of a heated base state to the buckling load's "
+                     "stresses",
     "umat_dfgrd": "a UMAT's DFGRD1 is global where its stresses turn with the material",
     "reduced_dynamic": "a *DYNAMIC step from a stressed state loses the equilibrium on "
                        "reduced-integration elements",
@@ -24897,8 +24899,9 @@ def buckle_plane_deck(typ, preload=0.0, column=True):
 
 
 @check("buckle_plane_elements", "columns and tubes of the 2-D elements for which ccx's *BUCKLE gives twice the "
-       "factor (CPE4, CPS4, CAX4, CPE8R, CPS8R, CAX8R), also with a preload, against the same bricks "
-       "and the elements ccx has right", bug="plane_buckle")
+       "factor (CPE4, CPS4, CAX4, CPE8R, CPS8R, CAX8R), also with a preload, written by --approximate, "
+       "or loaded through a connector, against the same bricks and the elements ccx has right",
+       bug="plane_buckle")
 def check_buckle_plane_elements(ccx, env, tmp, shared):
     # e_c3d.f integrates the brick it expands them into over half the thickness and mirrors the stress
     # stiffness of a *BUCKLE step's load onto the other half only for a mass: the converter doubles
@@ -24937,9 +24940,66 @@ def check_buckle_plane_elements(ccx, env, tmp, shared):
         else:
             print(f"FAIL  {tag}: no results to compare")
         failures += 0 if ok else 1
+    # --approximate writes these as CPS4 / CPE4 (elements wide against their thickness) and, nearly
+    # incompressible, as CPE8R; the factor of a column of nu 0 does not depend on the thickness
+    thin = lambda typ: buckle_plane_deck(typ).replace("\n0.3\n*BOUNDARY", "\n0.05\n*BOUNDARY")
+    stiff = lambda typ: thin(typ).replace("1.e6, 0.\n", "1.e6, 0.49\n")
+    # a connector pushes the middle of the free end by a force, a displacement, a force beside the pressure
+    pressed = "*DLOAD\n39, P3, 2\n40, P3, 2\n"
+
+    def pushed(typ, cards):
+        text = buckle_plane_deck(typ)
+        assert text.count(pressed) == 1
+        return text.replace(pressed, cards).replace("*MATERIAL", "*NODE\n9001, 0.25, 10.\n*ELEMENT, TYPE=CONN2D2, "
+                                                    "ELSET=CN\n901, 9001, 403\n*CONNECTOR SECTION, ELSET=CN\nCARTESIAN,\n"
+                                                    "*BOUNDARY\n9001, 1, 2\n*MATERIAL")
+    force, motion = "*CONNECTOR LOAD\nCN, 2, -0.3\n", "*CONNECTOR MOTION\nCN, 2, -1.e-5\n"
+    for tag, deck, ref, approximate, tol in (
+            ("cps4r_approximate", thin("CPS4R"), own(buckle_plane_deck("BRICK4"), "buckle_plane_ref"), True, 1e-5),
+            ("cpe4r_approximate", thin("CPE4R"), own(buckle_plane_deck("BRICK4"), "buckle_plane_ref"), True, 1e-5),
+            ("cpe4r_049_approximate", stiff("CPE4R"), own(stiff("CPE8"), "buckle_plane_ref"), True, 0.02),
+            ("connector_load", pushed("CPE8R", force), pushed("CPE8", force), False, 0.01),
+            ("connector_motion", pushed("CPE8R", motion), pushed("CPE8", motion), False, 0.01),
+            ("connector_and_pressure", pushed("CPE8R", force + pressed), pushed("CPE8", force + pressed), False, 0.01)):
+        tag = "buckle_plane_" + tag
+        got = shared["review_run"](deck, tag, factors, approximate=approximate)
+        want = shared["review_run"](ref, tag + "_cpe8", factors) if isinstance(ref, str) else ref
+        err = abs(ccx_ratio(got[0], want[0]) - 1) if got and want else math.inf
+        print(f"{'PASS' if err < tol else 'FAIL'}  {tag}: factor {got[0] if got else math.nan:.6g}, {err:.1e} off "
+              f"{want[0] if want else math.nan:.6g} of the element ccx has right")
+        failures += 0 if err < tol else 1
     exact = twice[:4]                                   # (the same discrete model)
     bug_seen("plane_buckle", None if len(exact) < 4 else True if all(abs(x - 2) < 1e-4 for x in exact) else
              False if all(abs(x - 1) < 1e-4 for x in exact) else None)
+    return failures
+
+
+@check("buckle_heated_preload", "a *BUCKLE step after a preload that also heats a column free to expand: ccx adds the "
+       "thermal strain to the buckling load's stresses, so the converter warns, reduced physics",
+       bug="heated_buckle")
+def check_buckle_heated_preload(ccx, env, tmp, shared):
+    # arpackbu.c solves the step's load case with t0 and t1old for the load's displacements alone.  No
+    # ccx form is right, so the factor itself is only measured
+    flag = "*BUCKLE after a preload that changes the temperatures (ccx adds its thermal strain to the load)"
+    got, failures = {}, 0
+    for what, card in (("cold", ""), ("heated", "*TEMPERATURE\nNALL, 3.\n")):
+        text = buckle_plane_deck("CPE8", 100).replace("*NODE\n", "*NODE, NSET=NALL\n").replace(
+            "*SOLID SECTION", "*EXPANSION\n1.E-5\n*SOLID SECTION").replace(
+            "*STEP\n*STATIC\n", "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, 0.\n*STEP\n*STATIC\n" + card)
+        inp = os.path.join(tmp, f"buckle_{what}.inp")
+        with open(inp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        _, conv = convert(inp, inp[:-4] + "_ccx.inp")
+        d, status, _ = run_ccx(ccx, env, inp[:-4] + "_ccx.inp")
+        got[what] = dat_eigen_table(os.path.join(d, "job.dat"), "B U C K L I N G   F A C T O R   O U T P U T") \
+            if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        ok = bool(got[what]) and (flag in conv.reduced_physics) == bool(card)
+        print(f"{'PASS' if ok else 'FAIL'}  buckle_heated_preload: {what}, factor {(got[what] or [math.nan])[0]:.6g}, "
+              f"{'warned, reduced physics' if flag in conv.reduced_physics else 'not warned'}")
+        failures += 0 if ok else 1
+    ratio = ccx_ratio(got["heated"][0], got["cold"][0]) if got["heated"] and got["cold"] else math.nan
+    bug_seen("heated_buckle", True if ratio < 0.9 else False if abs(ratio - 1) < 0.02 else None)
     return failures
 
 
