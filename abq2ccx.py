@@ -10422,6 +10422,35 @@ class _Mesh:
             if record is not None:
                 record.record(out[-1 - len(lines)], list(ids))
 
+    @staticmethod
+    def _list_rigid_elsets(out: List[str], mesh: int) -> int:
+        """Lists the members of the element sets that the written *RIGID BODY cards of ``out``
+        name, where _emit_set wrote a GENERATE range (``out`` changed in place, its first ``mesh``
+        lines the mesh's; returns their new number).  ccx keeps a range as first, last,
+        -increment, and rigidbodys.f takes each entry as an element: it reads ipkon(-increment),
+        memory before the array, and with what it finds there the element's nodes.  A run goes on
+        or crashes as the job starts, by what lies there (2.23 and 2.24: a crash each time with
+        that memory guarded, none with the set listed; conda-forge's Windows builds crashed in
+        CI).  A node set's range does no harm: its entries are only compared."""
+        names = set()
+        for ln in itertools.islice(out, mesh, None):
+            if ln.startswith("*RIGID BODY"):
+                kw, params = parse_keyword_line(ln)
+                names.add(Block(kw, params).uparam("ELSET"))
+        names.discard("")
+        if not names:
+            return mesh
+        for i in range(mesh - 2, -1, -1):
+            if out[i].startswith("*ELSET") and out[i].endswith(", GENERATE"):
+                kw, params = parse_keyword_line(out[i])
+                if Block(kw, params).uparam("ELSET") in names:
+                    a, b, inc = (int(x) for x in out[i + 1].split(","))
+                    lines = [out[i][:-len(", GENERATE")]] + \
+                        reflow([str(e) for e in range(a, b + 1, inc)], MAX_ENTRIES_PER_LINE)
+                    out[i:i + 2] = lines
+                    mesh += len(lines) - 2
+        return mesh
+
     def _range_gaps(self, kind: str, raw: List[int], ids: List[int],
                     ranges: List[range]) -> Tuple[int, int]:
         """The labels of a set's GENERATE ``ranges`` that name nothing: those among its
@@ -56418,6 +56447,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             out += ["** abq2ccx: zero springs to held nodes on distributing-coupling reference "
                     "nodes with MASS elements alone (ccx stops on them otherwise)"] + self._mass_hold_cards
         out.extend(self.emit_other(blocks))
+        mesh = self._list_rigid_elsets(out, mesh)
         self._warn_two_point_kept()
         self._warn_two_by_two_kept()
         if self._late_elsets:                   # (_late_elset: before the first *STEP and the copies)

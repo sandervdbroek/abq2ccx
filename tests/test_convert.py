@@ -35853,6 +35853,27 @@ def _set_members(lines, head):
     return sorted(out)
 
 
+def test_element_set_of_a_rigid_body_is_listed_not_a_range():
+    # ccx reads each entry of the set as an element, a GENERATE range's -increment too (memory
+    # before its arrays: a random crash); other sets stay ranges, and so do the body's node sets
+    hexa = "*Node\n" + "".join(f"{n + 4 * k}, {x}, {y}, {k}\n" for k in range(41) for n, (x, y) in
+                               enumerate(((0, 0), (1, 0), (1, 1), (0, 1)), 1)) + "*Element, type=C3D8, elset=A\n" + \
+        "".join(f"{e}, " + ", ".join(str(4 * (e - 1) + c) for c in range(1, 9)) + "\n" for e in range(1, 41))
+    deck = hexa + ("*Node\n900, 0., 0., 50.\n*Elset, elset=Up, generate\n21, 40, 1\n*Elset, elset=Odd, generate\n"
+                   "1, 9, 2\n*Nset, nset=NN, generate\n1, 16, 1\n*Solid Section, elset=A, material=M\n*Material, name=M\n"
+                   "*Elastic\n1000., 0.3\n%s*Boundary\n41, 1, 3\n42, 1, 3\n*Step\n*Static\n*Cload\n900, 1, 1.\n*End Step\n")
+    body, _, _ = convert_str(deck % "*Rigid Body, ref node=900, elset=Up\n")
+    lines = body.splitlines()
+    at = lines.index("*ELSET, ELSET=UP")
+    assert [int(x) for ln in lines[at + 1:at + 3] for x in ln.split(",")] == list(range(21, 41))
+    assert lines[at + 3].startswith("*") and "*ELSET, ELSET=UP, GENERATE" not in body
+    assert "*ELSET, ELSET=A, GENERATE\n1, 40, 1\n" in body and "*ELSET, ELSET=ODD, GENERATE\n1, 9, 2\n" in body
+    body, _, _ = convert_str(deck % "*Rigid Body, ref node=900, elset=Odd\n")
+    assert "*ELSET, ELSET=ODD\n1, 3, 5, 7, 9\n" in body and "*ELSET, ELSET=UP, GENERATE\n21, 40, 1\n" in body
+    body, _, _ = convert_str(deck % "*Rigid Body, ref node=900, tie nset=NN\n")
+    assert "*NSET, NSET=NN, GENERATE\n1, 16, 1\n" in body and "*ELSET, ELSET=UP, GENERATE\n21, 40, 1\n" in body
+
+
 def test_tie_on_a_rigid_body_joins_its_nodes_to_the_body():
     # ccx's own tie makes no equation on a slave node a rigid body moves ('is not active': the
     # block came loose, |u| 1e13, no word) and follows a rigid master's finite rotation only

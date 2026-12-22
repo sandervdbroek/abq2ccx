@@ -21,6 +21,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
   and followed a turning body only linearly when it was the master. The warning that printed
   reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
+* **Rigid bodies given by an element set no longer crash CalculiX at random.** With element numbers
+  that form a regular series, CalculiX could read memory that was not its own and stop as the job
+  started, most often on Windows. The converter now writes such a set in a form it reads correctly.
 
 ### Details
 
@@ -55,6 +58,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
     `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
     generalized plane strain elements.
+
+* **`*RIGID BODY, ELSET=` on a set written as a range.** ccx keeps an `*ELSET, GENERATE` range as
+  first, last, -increment, and its reader of `*RIGID BODY` takes each of the three as an element, so
+  it reads memory before its arrays (`rigidbodys.f`, 2.23 and 2.24): the run goes on, or crashes as the
+  job starts without a message, by what lies there. The converter writes any set of regularly spaced
+  numbers as a range; the sets a `*RIGID BODY` names are now listed member by member. With that memory
+  guarded, ccx crashed on every deck with the range and on none with the list. Node sets and all other
+  cards read ranges correctly and are unchanged.
 
 ## 1.8.1 (November 2026)
 
