@@ -1344,7 +1344,7 @@ KEYWORD_ALIASES = {"AMP": "AMPLITUDE"}
 # The multi-word parameter names the converter reads.  Abaqus (like ccx) ignores blanks in
 # parameter names, so parse_keyword_line maps ``REFNODE=`` / ``POSITIONTOLERANCE=`` to these.
 MULTIWORD_PARAMS = (
-    "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR",
+    "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR", "ALL NODES",
     "ANALYTICAL SURFACE", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
     "CONSTRAINT NAME", "CONTACT ELEMENTS", "CONVERSION CRITERION", "CYCLIC SYMMETRY",
     "DAMPING PROJECTION", "DIRECT USER CONTROL", "DISTORTION CONTROL", "DRILL STIFFNESS",
@@ -16139,8 +16139,11 @@ class _Mesh:
         """Whether ccx gets *CONTACT PAIR card ``b`` as face-to-face contact: TYPE=SURFACE TO
         SURFACE, unless _plan_table_pairs or _plan_contact_pairs (a node-based slave) writes it
         node-to-surface; or _plan_clearances writes it so."""
-        return id(b) in self._s2s_pairs or \
-            id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
+        return id(b) in self._s2s_pairs or self._own_f2f(b)
+
+    def _own_f2f(self, b: Block) -> bool:
+        """_ccx_f2f before _plan_clearances: by the card's own TYPE."""
+        return id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
             b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE"
 
     def _is_node_surface(self, name: str) -> bool:
@@ -16455,7 +16458,7 @@ class _Mesh:
         if not self._approx:
             return
         pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
-                 any(x.strip() for x in b.data) and self._ccx_f2f(b)]
+                 any(x.strip() for x in b.data) and self._own_f2f(b)]
         hit = sorted({b.uparam("INTERACTION") for b in pairs} & self._f2f_lossy_laws(blocks))
         if not hit or any(id(b) in self._self_approx for b in pairs):
             return
@@ -16588,7 +16591,7 @@ class _Mesh:
             else:
                 if c.has("CPSET") or c.has("TABULAR") or c.has("BOLT") or c.data:
                     self._clearances[id(c)] = out
-        if not lost or self._ccx_f2f(pairs[-1]):
+        if not lost or self._own_f2f(pairs[-1]):
             return
         surfs = sorted({x for _b, s, m in lines for x in (s, m)})
         quad = [n for n in surfs if any(self._QUADRATIC_FACES.fullmatch(ccx_type(self.geom.elements[e][0]))

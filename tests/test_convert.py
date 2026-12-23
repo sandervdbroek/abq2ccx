@@ -20643,7 +20643,7 @@ def test_json_has_the_instances_and_the_run():
     seen = {}
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
         seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds,
                     target=target)
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved",
@@ -20688,7 +20688,7 @@ def test_batch_triage_json_lines_and_summary_csv():
     summary = os.path.join(d, "new", "summary.csv")             # (its folder made)
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved", "log": "x.ccx.log",
                 "results": [{"step": 1, "procedure": "STATIC", "time": 1.0},
                             {"step": 2, "procedure": "FREQUENCY", "frequencies": [1.5, 2.5]}]}
@@ -28537,7 +28537,7 @@ def test_imperfection_two_pass_run():
     runs = []
 
     def fake_run(out_path, override, quiet, digest=True, instances=(), model=None, expanded=None,
-                 timeout=None, holds=None, target=None, needs=()):
+                 timeout=None, holds=None, target=None, needs=(), loaded=None):
         runs.append(os.path.basename(out_path))
         if out_path.endswith("_imperfection.inp"):
             text = open(out_path, encoding="utf-8").read()
@@ -31630,7 +31630,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
         assert code == 1 and "abq2ccx: converted 1/3 deck(s); 2 failed\n" in err, err
 
         def fail(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
@@ -38381,7 +38381,8 @@ def test_elgen_keeps_the_beam_direction_node_without_all_nodes():
     # (Abaqus 2026, reference case elgen_orientation_node: 0.00843, 0.0153 where they are)
     nodes = "100, 0., 5., 0.\n101, 1., 0., 5.\n"
     one = BEAM_N1.format(nodes=nodes, o1=", 100", o2=", 100", n1="").replace("\n2, 2, 3, 100", "")
-    for param, want in (("", {1: 100, 2: 100}), (", all nodes", {1: 100, 2: 101}), (", ALL NODES, ", {1: 100, 2: 101})):
+    for param, want in (("", {1: 100, 2: 100}), (", all nodes", {1: 100, 2: 101}), (", ALL NODES, ", {1: 100, 2: 101}),
+                        (", AllNodes", {1: 100, 2: 101})):
         _, conv, rep = convert_str(one.replace("*Material", f"*Elgen{param}, elset=EB\n1, 2, 1, 1\n*Material", 1))
         assert conv.geom.elements[2][1] == [2, 3] and conv.geom.onodes == want, param
         assert conv._beam_n1[2] == ((-1.0, 5.0, 0.0) if not param else (0.0, 0.0, 5.0)), param
