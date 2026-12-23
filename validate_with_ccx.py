@@ -25794,6 +25794,34 @@ def check_abaqus_clearance(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
+       "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
+def check_abaqus_elgen_direction(ccx, env, tmp, shared):
+    # tolerance: 2.5 % against Abaqus (three B31 of either program bend within 2 % of beam theory, 27 F / 3 E I =
+    # 0.00844; about the wrong axis 0.0153); the generated elements equal the written ones to the printed digits
+    def deck(first, gen):
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "3, 2., 0., 0.", "4, 3., 0., 0.", "100, 0., 10., 0.",
+            "101, 1., 0., 10.", "102, 2., 0., 10.", "*ELEMENT, TYPE=B31, ELSET=EALL", *first, *gen, "*NSET, NSET=TIP", "4",
+            "*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT", ".2, .4", "*MATERIAL, NAME=M", "*ELASTIC",
+            "1000000., 0.", "*BOUNDARY", "1, 1, 6", "*STEP", "*STATIC", "*CLOAD", "4, 3, 1.", "*NODE PRINT, NSET=TIP",
+            "U", "*END STEP", ""])
+    row, line = ["1, 1, 2, 100"], "1, 3, 1, 1"
+    runs = {"elgen": (row, ["*ELGEN, ELSET=EALL", line]), "all_nodes": (row, ["*ELGEN, ELSET=EALL, ALL NODES", line]),
+            "written": (row + ["2, 2, 3, 100", "3, 3, 4, 100"], []), "raised": (row + ["2, 2, 3, 101", "3, 3, 4, 102"], [])}
+    u = {}
+    for tag, (first, gen) in runs.items():
+        got = shared["review_run"](deck(first, gen), f"elgen_{tag}", dat_displacements)
+        if not got:
+            return 1
+        u[tag] = got[4][2]
+    ok = u["elgen"] == u["written"] and u["all_nodes"] == u["raised"] and abs(u["elgen"] / 0.00842922794 - 1) < 0.025
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_elgen_direction (a B31 cantilever of 0.2 x 0.4 by *ELGEN, one direction node): "
+          f"{u['elgen']:.5g}, Abaqus 2026 0.0084292, reference case elgen_orientation_node; as written out "
+          f"{u['written']:.5g}; with ALL NODES, which turns two sections, {u['all_nodes']:.5g}, as written {u['raised']:.5g}")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -89,6 +89,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
   the pairs of such a deck as surface to surface. Where that is not possible it leaves the card out and says
   so.
+* **Beams generated with `*ELGEN` keep their section's direction.** An extra node on a beam's element
+  line says which way its section points. The converter also raised that node's number from element to
+  element, as Abaqus does only with `ALL NODES`, so generated beams could bend about the wrong axis, or lose
+  the direction with a warning.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -97,6 +101,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **`*ELGEN` raises a beam's direction node with `ALL NODES` only.** Measured on Abaqus 2026: a cantilever of
+  three `B31`, 0.2 x 0.4, whose master element names one direction node, 0.00843; the conversion gave 0.0153
+  where the raised node numbers existed and now gives 0.00828, as with the elements written out. `*ELCOPY` still
+  shifts that node, as documented. New check `abaqus_elgen_direction`.
 * **`*CLEARANCE` on node-to-surface pairs.** Measured on Abaqus 2026: two blocks that touch, `VALUE=0.01`,
   pushed 0.03 together, 100; ccx gave 148.5, the force without the card, and now gives 99.0 on 2.23 and
   2.24 (1 % is ccx's contact stiffness). All pairs of the deck become `TYPE=SURFACE TO SURFACE`, as ccx

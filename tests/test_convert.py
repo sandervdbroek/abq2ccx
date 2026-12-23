@@ -27445,7 +27445,7 @@ def test_beam_element_line_extra_node_gives_n1():
     body, conv, _ = convert_str(BEAM_N1.format(nodes="100, 0., 5., 5.\n", o1=", 100", o2=", 100",
                                                n1=""))
     assert "ABQ2CCX_N1" not in body and "0.1, 0.3\n0, 0.707106781, 0.707106781\n" in body
-    # *ELGEN generates the node too; an undefined one is warned and the section's n1 kept
+    # an undefined one is warned and the section's n1 kept; an *ELGEN of the master alone adds none
     body, conv, rep = convert_str(BEAM_N1.format(nodes=nodes, o1=", 100", o2=", 999", n1="")
                                   .replace("*Material", "*Elgen, elset=EB\n1, 1, 1, 10\n*Material"))
     assert conv.geom.onodes == {1: 100, 2: 999} and conv._beam_n1[2] == (0.0, 0.0, -1.0)
@@ -38359,6 +38359,23 @@ def test_clearance_on_a_node_to_surface_pair_makes_the_pairs_face_to_face():
         assert conv.reduced_physics == ["*CLEARANCE, TABULAR with several values (ccx takes one per pair)"]
     body, _, conv, _ = run("*Clearance, slave=T, master=S, tabular\nTN, 0.01, 0., 1., 1.\n")
     assert want in body and conv.reduced_physics == ["contact directions of *CLEARANCE"]
+
+
+def test_elgen_keeps_the_beam_direction_node_without_all_nodes():
+    # Abaqus 2017 *ELGEN, ALL NODES: "to increment ... nodes used to define the direction of the first
+    # cross-section axis for beams in space. By default, these node numbers will not be incremented"
+    # (Abaqus 2026, reference case elgen_orientation_node: 0.00843, 0.0153 where they are)
+    nodes = "100, 0., 5., 0.\n101, 1., 0., 5.\n"
+    one = BEAM_N1.format(nodes=nodes, o1=", 100", o2=", 100", n1="").replace("\n2, 2, 3, 100", "")
+    for param, want in (("", {1: 100, 2: 100}), (", all nodes", {1: 100, 2: 101}), (", ALL NODES, ", {1: 100, 2: 101})):
+        _, conv, rep = convert_str(one.replace("*Material", f"*Elgen{param}, elset=EB\n1, 2, 1, 1\n*Material", 1))
+        assert conv.geom.elements[2][1] == [2, 3] and conv.geom.onodes == want, param
+        assert conv._beam_n1[2] == ((-1.0, 5.0, 0.0) if not param else (0.0, 0.0, 5.0)), param
+        assert "not defined" not in rep.text()
+    # *ELCOPY shifts "each of the node numbers of the existing elements", that node too
+    _, conv, _ = convert_str(one.replace("*Material", "*Elcopy, old set=EB, element shift=1, shift nodes=1, new set=EB\n"
+                                                      "*Material", 1))
+    assert conv.geom.onodes == {1: 100, 2: 101}
 
 
 if __name__ == "__main__":

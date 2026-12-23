@@ -5158,8 +5158,12 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
     """``*ELGEN`` -> generate elements from a master element: a row, rows of it and layers of
     rows (Abaqus 2017 Keywords *ELGEN).  Fields by position: the master, then per direction
     the number of elements (rows, layers) including the master one, the node-number increment
-    and the element-number increment; a blank one is 1, as Abaqus defaults them."""
+    and the element-number increment; a blank one is 1, as Abaqus defaults them.  A beam's
+    additional node, which gives its n1 direction, stays the master's without ALL NODES ("By
+    default, these node numbers will not be incremented"; measured on Abaqus 2026, reference
+    case elgen_orientation_node: 0.00843, 0.0153 with the numbers raised)."""
     elset = block.param("ELSET")
+    all_nodes = block.has("ALL NODES")
     created: List[int] = []
     for rec in merged_data_records(block):
         if not rec:
@@ -5175,7 +5179,7 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
             report.warn(f"*ELGEN master element {master} not defined; skipped.")
             continue
         typ, conn = geom.elements[master]
-        onode = geom.onodes.get(master)             # (a beam's n1 node is generated too)
+        onode = geom.onodes.get(master)             # (a beam's n1 node)
         # nested loops over the three generation directions
         ranges = [range(t[0]) for t in triples]
         for k in ranges[2]:
@@ -5189,7 +5193,7 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
                         new_conn = [c + noff for c in conn]
                     geom.add_element(eid, typ, new_conn)
                     if onode is not None:
-                        geom.onodes[eid] = onode + noff
+                        geom.onodes[eid] = onode + (noff if all_nodes else 0)
                     created.append(eid)
     if elset:
         geom.add_to_elset(elset, created)

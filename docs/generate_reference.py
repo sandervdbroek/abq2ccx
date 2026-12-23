@@ -41,7 +41,8 @@ TRANSLATED = {
         "(CalculiX has no mesh-generation cards); an `*NFILL` set holds its bounding nodes too, as in "
         "Abaqus. `*NMAP` maps the coordinates (`RECTANGULAR`, `CYLINDRICAL`, `SPHERICAL`, `ROTATION`, "
         "`TRANSLATION`, `SCALE`; `*NODE` normals turn with the local axes); `DIAMOND`, `TOROIDAL`, "
-        "`BLENDED` are not converted (reduced physics).",
+        "`BLENDED` are not converted (reduced physics). As in Abaqus, `*ELGEN` raises the node that gives a "
+        "beam's direction with `ALL NODES` only, `*ELCOPY` always.",
     "*IMPERFECTION": "before the first step its node shifts (data lines, or the modes of the job `FILE=` "
         "names, which `--run` computes first) are added to the `*NODE` coordinates; otherwise "
         "commented out with why.",
