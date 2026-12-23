@@ -25970,18 +25970,25 @@ def check_abaqus_static_dashpot(ccx, env, tmp, shared):
                           "1e-6", *dash, "*NSET, NSET=TIP", "2", "*BOUNDARY", "1, 1, 3", "9, 1, 3", "2, 2, 3",
                           "*STEP, INC=200", f"*{proc}, DIRECT", "0.01, 1.", "*CLOAD", "2, 1, 1.",
                           "*NODE PRINT, NSET=TIP, FREQUENCY=100", "U", "*END STEP", ""])
-    u = {}
-    for tag, args in {"static": ("STATIC",), "dynamic": ("DYNAMIC, APPLICATION=QUASI-STATIC",),
-                      "connector": ("DYNAMIC, APPLICATION=QUASI-STATIC", "CONN")}.items():
-        got = shared["review_run"](deck(*args), f"static_dashpot_{tag}", dat_displacements)
+    # each static deck is warned of, with the stand-in, and flagged as reduced physics; the stand-in is not
+    u, unsaid = {}, []
+    for tag, args in {"static": ("STATIC",), "static connector": ("STATIC", "CONN"), "dynamic": (
+            "DYNAMIC, APPLICATION=QUASI-STATIC",), "connector": ("DYNAMIC, APPLICATION=QUASI-STATIC", "CONN")}.items():
+        said = A.convert_text(deck(*args), ccx_version=TARGET)
+        text = " ".join(said.report.text().split())
+        signs = ("dashpots in quasi-static steps (ccx has them in dynamic steps only)" in said.reduced_physics,
+                 "do nothing in quasi-static step(s) 1" in text and "*DYNAMIC, APPLICATION=QUASI-STATIC with a *DENSITY" in text)
+        if signs != (args[0] == "STATIC",) * 2:
+            unsaid.append(tag)
+        got = shared["review_run"](deck(*args), f"static_dashpot_{tag.replace(' ', '_')}", dat_displacements)
         if not got:
             return 1
         u[tag] = got[2][0]
     want, exact = 3.69711e-4, math.exp(-1) / 1000
-    ok = all(abs(u[k] / exact - 1) < 1e-4 and abs(u[k] / want - 1) < 6e-3 for k in ("dynamic", "connector"))
+    ok = not unsaid and all(abs(u[k] / exact - 1) < 1e-4 and abs(u[k] / want - 1) < 6e-3 for k in ("dynamic", "connector"))
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_static_dashpot (a rod of stiffness 1000 with a dashpot of 1000 under a load ramped "
           f"to 1): Abaqus 2026 3.697e-4, reference case dashpot_static; ccx's *STATIC {u['static']:.4g}, without the "
-          f"dashpot's force (flagged); a quasi-static *DYNAMIC step of a density of 1e-6 {u['dynamic']:.5g}, with a "
+          f"dashpot's force ({'not warned of and flagged as it should be: ' + ', '.join(unsaid) if unsaid else 'warned of, flagged'}); a quasi-static *DYNAMIC step of a density of 1e-6 {u['dynamic']:.5g}, with a "
           f"connector's damping {u['connector']:.5g} (exact {exact:.5g})")
     return 0 if ok else 1
 
