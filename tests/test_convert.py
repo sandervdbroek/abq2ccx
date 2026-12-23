@@ -38571,7 +38571,7 @@ def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
     assert "turns freely" not in text
     # tied by an edge: whether it turns depends on the master behind the edge
     text = _offset_strips(joint="T", form="edge")[2]
-    assert "whether this joint holds the rotation depends on the master" in text
+    assert "whether this joint holds the rotation depends on the master" in text and "1.2 to 3 times that of a strip held at both ends" in text
     # tied by the face: ccx's tie skips a knot's expanded nodes, so a held tied node gets none
     knots, conv, text = _offset_strips(form="face", bc="CLAMP, 1, 6\n21, 2, 2")
     assert not knots and "the joint comes loose" in text and mid.format("tied nodes of ") in conv.reduced_physics

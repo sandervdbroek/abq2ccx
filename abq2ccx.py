@@ -11858,7 +11858,7 @@ class _Mesh:
                              f"thinner one) one side finds no face, and the joint turns freely: displacements "
                              f"without bound under a load that turns it, a mode near 0 Hz. An edge that meets the "
                              f"master's face in its own plane is wrong either way (a butt joint: a quarter to half of "
-                             f"a cantilever's deflection, up to 2.6 times a strip's that is pinned at its end; edges "
+                             f"a cantilever's deflection, 1.2 to 3 times that of a strip held at both ends; edges "
                              f"on edges of one section are exact). {cure}", once=True)
         self._reduces(f"*TIE on conventional shells: {why}")
 
