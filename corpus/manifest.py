@@ -19,11 +19,11 @@ references). Each entry carries one of three expectations:
   least one STEP and writes no NaN/Inf to the .dat print blocks or the .frd - under
   the deck's own loads: no step the deck loads may lose all its loads in the
   conversion (abq2ccx's load audit, ``Converter.unloaded_steps``).
-  Three flags keep such a deck out of the headline count of faithful solves (181):
+  Three flags keep such a deck out of the headline count of faithful solves (180):
   - ``source_unloaded=True`` (14): the source deck applies no load, prescribed
     displacement or initial velocity in any step (and has no eigenvalue step), so it
     solves to a zero response;
-  - ``reduced_physics='<what>'`` (58, 8 of them also source_unloaded, 1 also solver_differs): the conversion
+  - ``reduced_physics='<what>'`` (59, 8 of them also source_unloaded, 1 also solver_differs): the conversion
     drops or replaces part of the Abaqus model - a constitutive behaviour (concrete
     damaged plasticity, user hardening, Chaboche back-stresses, field-dependent
     elasticity), an element formulation (hybrid, modified or thin-shell elements run as
@@ -842,6 +842,7 @@ CORPUS = [
          url='https://raw.githubusercontent.com/marcello-gori/udemy-abaqus-cae-structural-analysis/main/2.%20Introduction%20to%20Abaqus%20CAE/6.%203D%20Element/Solid_Model.inp',
          sha256='07b070cb1418a056ef02212932219b6e5e00fc2fa22e1a4a1cfc5be1b570e8ce'),
     dict(name='marcello_gori_with_prestress', expect_solve=True, license='MIT',
+         reduced_physics='its *FREQUENCY step follows a pressure step: ccx counts the load stiffness of that pressure twice on the faces that are not square to a global axis',
          exercises='C3D8 — parts/instances/assembly; *Frequency',
          url='https://raw.githubusercontent.com/marcello-gori/udemy-abaqus-cae-structural-analysis/main/8.%20Modal%20Analysis/5.%20Pre-Stress%20Modal%20Analysis%20on%20Plane%20Wing/with_prestress.inp',
          sha256='41cb5f9b0ae2c4334b60cb7ab615159e22ad83c23dd3b1f937defd07fb7ce497'),
