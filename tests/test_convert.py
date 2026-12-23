@@ -39215,7 +39215,7 @@ def test_reactions_and_stresses_beside_abaqus():
     assert ring_rf == {"RP": -4320.0, "CORNER": -540.0, "BOT": -12.0, "TOP": 12.0}      # (BOT, TOP: the .frd's)
 
 
-def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra="", nodal=False, out=False, typ="S4"):
+def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra="", nodal=False, out=False, typ="S4", **opts):
     # two S4 strips along x with an OFFSET, A (1, 2) from its CLAMP and B (3, 4) to its TIP, B on A's end: lapped by an
     # element ("gap": a thickness off), end to end or as a T; the knots, the converter and its report
     x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "gap": ([1.0, 2.0, 3.0], [0.1] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
@@ -39228,7 +39228,7 @@ def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="St
         f"*Nset, nset=SN\n21, 31{', 22, 32' if joint in ('lap', 'gap') else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
         f"*Shell Section, elset=B, material=M, offset=SPOS{', nodal thickness' if nodal else ''}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
         f"*Surface, name=SS{slave}\n*Surface, name=MS\nA, SPOS\n" + (tie or "*Tie, name=T1, adjust=NO\nSS, MS\n")
-        + f"*Boundary\n{bc}\n" + _deck_step(step, load, head))
+        + f"*Boundary\n{bc}\n" + _deck_step(step, load, head), **opts)
     if out:
         return body
     return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
@@ -39431,6 +39431,24 @@ def test_drilling_rotation_held_where_shells_numbered_both_ways_meet():
             "*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n11, 1, 3\n2, 1, 3\n12, 1, 3\n" + _deck_step("Static", "*Dload\nA, P, 1.\n", ", nlgeom"))
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.05") and not held("1.")
+
+
+def test_drilling_rotation_held_beside_springs_and_masses():
+    # ccx's springs and masses act on no rotation: a strip with a *MASS or a SPRING1 on its held nodes stopped
+    # under NLGEOM and yielding.  What acts on the turn itself is an equation, and leaves it free
+    both = "CLAMP, 1, 3\nTIP, 2, 3"
+    ends = "*Node\n91, 9., 0., 0.\n92, 9., 1., 0.\n*Boundary\n91, 1, 6\n92, 1, 6\n"
+    spring = "*Element, type=SPRING1, elset=S\n51, 23\n52, 33\n*Spring, elset=S\n{}\n9.\n"
+    conn = ends + "*Element, type=CONN3D2, elset=S\n51, 23, 91\n52, 33, 92\n*Connector Section, elset=S{}\n"
+    axial = "*Connector Behavior, name=B\n*Connector Elasticity, component=1\n9.\n"
+    for extra, want in (("", True), (spring.format(1), True), (spring.format(4), True), (spring.format(6), False),
+                        ("*Element, type=MASS, elset=S\n51, 23\n52, 33\n*Mass, elset=S\n1.\n", True),
+                        (ends + "*Element, type=SPRINGA, elset=S\n51, 23, 91\n52, 33, 92\n*Spring, elset=S\n\n9.\n", True),
+                        (conn.format(", behavior=B") + "AXIAL,\n" + axial, True), (conn.format("") + "ALIGN,\n", False)):
+        for head in (", nlgeom", ""):
+            body = _offset_strips("** apart\n", both, head=head, extra=extra, joint="gap", out=True, approximate=True)
+            hold = body.split("the drilling rotation of knot beams' knots", 1)[1].split("*STEP")[0].splitlines()
+            assert ("23, 6, 6" in hold, "33, 6, 6" in hold) == (want, want), (extra, head)
 
 
 def test_offset_note_says_what_a_snap_through_and_s4r_do():

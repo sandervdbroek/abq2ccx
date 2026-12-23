@@ -55249,7 +55249,10 @@ class _PostPasses:
         only for shells in one plane of several sections (probed: a pinned S8R strip of two
         thicknesses, pinned where they meet too, stopped, or ran for another knot modulus) or
         of opposite normals (a strip half of whose elements are numbered the other way round),
-        with no other element but solids (no rotations: _plan_offset_solid_knots), where no
+        with no other element but solids (no rotations: _plan_offset_solid_knots), springs,
+        dashpots, gaps and masses (ccx's act on translations only; what the deck's do on
+        rotations, and its connectors, are equations by now, and count as such: a strip with a
+        *MASS or a SPRING1 on its held nodes stopped under NLGEOM and yielding), where no
         *EQUATION holds a part of its turn about the normal (none names its rotations, or
         each that does holds a direction normal to it: a coupling of some rotations about
         axes in the shell's plane) — in the steps where no *BOUNDARY holds a part of that
@@ -55363,7 +55366,8 @@ class _PostPasses:
             types = {e: ccx_type(self.geom.elements[e][0]) for e in at.get(n, ()) if e not in beams}
             own = [e for e, t in types.items() if t in SHEET_SHELLS]
             kinds = {sections.get(e) for e in own}
-            if not own or any(t not in SHEET_SHELLS and not t.startswith("C3D") for t in types.values()) or None in kinds:
+            if not own or None in kinds or any(t not in SHEET_SHELLS and not t.startswith(("C3D", *EDGELESS_TYPES))
+                                               for t in types.values()):
                 continue
             normals = [self._shell_node_normal(e, n) for e in own]
             if any(v is None for v in normals):

@@ -26521,16 +26521,23 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
             [*middle[2:], "*SHELL SECTION, ELSET=E1, MATERIAL=M, OFFSET=SPOS", "0.1", "*SHELL SECTION, ELSET=E2, MATERIAL=M, OFFSET=SNEG", "0.1"]))
     middle = ["*NSET, NSET=NMEET", "11, 1011, 2011", "*ELSET, ELSET=E1, GENERATE", "1, 10, 1", "21, 30, 1", "*ELSET, ELSET=E2, GENERATE",
               "11, 20, 1", "31, 40, 1"]
+    roll, tenfold = ["LEFT, 1, 3", "RIGHT, 2, 3"], ["*DLOAD", "EALL, P, 0.1"]
+    mass, spring = (["*ELEMENT, TYPE=" + t, "8801, 21", "8802, 1021", "8803, 2021", *card] for t, card in (
+        ("MASS, ELSET=SP", ["*MASS, ELSET=SP", "0.001"]), ("SPRING1, ELSET=SP", ["*SPRING, ELSET=SP", "1", "2000."])))
     quarter = lambda deck: deck.replace("*NSET, NSET=MID\n1011,", "*NSET, NSET=MID\n1006,").replace("1000000., 0.", "1000000., 0.3")
     more, bmore = ["*DLOAD", "EALL, P, 0.015"], ["*DSLOAD", "TOP, P, -0.015"]
     first = {k: run("bricks " + k, bc, brick, line, nl, then=[*static, *cards], typ="C3D8I") for k, bc, line, nl, cards in (
         ("more", pins, (), ", NLGEOM", bmore), ("released", pins, (), "", slide))}
+    sprung = run("bricks on a spring", roll, brick, soft + spring, "", typ="C3D8I")[0]
     met = run("numbered one way", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, -0.3"], middle, edit=quarter)
     runs += [("more load in step 2", run("more load in step 2", pins, press, then=[*static, *more])[0], first["more"][0], 1e-3),
              ("released in step 2, contact", run("released in step 2, contact", pins, push + press, face, "", then=[*static, *roller])[0],
               first["released"][0], 1e-3),
              ("beside a beam on turned axes", run("beside a beam on turned axes", pins + ["9101, 1, 6"], press, frame)[0], pinned[0], 1e-4),
              ("nodal thickness", run("nodal thickness", pins, press, edit=nodal)[0], pinned[0], 1e-4),
+             ("a mass on the support", run("a mass on the support", roll, tenfold, mass)[0], run("on a roller", roll, tenfold)[0], 1e-4),
+             ("a spring on the support", run("a spring on the support", roll, press, soft + spring, "")[0],
+              sprung, 2e-3),
              ("numbered both ways", run("numbered both ways", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, 0.3"],
                                        middle, edit=lambda d: quarter(mixed(d)))[0],
               met[0], 1e-4)]
@@ -26556,7 +26563,8 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
           f"contact {by['beside contact']:.5g} ({want['linear'][0]:.5g}); yielding {by['yielding']:.5g} ({want['yielding'][0]:.5g}); pulled by "
           f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged; "
           f"a second step: more load {by['more load in step 2']:.5g} ({first['more'][0]:.5g}), a support released beside contact "
-          f"{by['released in step 2, contact']:.5g} ({first['released'][0]:.5g}); {len(aside)} kinds of steps flagged"
+          f"{by['released in step 2, contact']:.5g} ({first['released'][0]:.5g}); a spring on the support "
+          f"{by['a spring on the support']:.5g} ({sprung:.5g}); {len(aside)} kinds of steps flagged"
           + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
