@@ -25779,7 +25779,7 @@ def abaqus_clearance_deck(card="*CLEARANCE, MASTER=SM, SLAVE=SS, VALUE=0.01", ga
 
 @check("abaqus_clearance", "*CLEARANCE on a contact pair without TYPE, which ccx applies in face-to-face contact only: "
        "the two pressed blocks of reference case contact_clearance against Abaqus 2026's 100; gaps, an overclosure, uneven "
-       "and quadratic meshes, NLGEOM and closing again against the closed form")
+       "and quadratic meshes, NLGEOM and closing again against the closed form; sheared with friction")
 def check_abaqus_clearance(ccx, env, tmp, shared):
     # hard contact: E A / 2 (push - value).  ccx's contact is a spring of 50 E per area, in series with the blocks:
     # 1 / 1.01 of it, hence the tolerance of 1.2 % against Abaqus and 2e-3 against the closed form with that spring
@@ -25809,11 +25809,34 @@ def check_abaqus_clearance(ccx, env, tmp, shared):
         worst = max(worst, (name, err), key=lambda t: t[1])
         if not err < 2e-3:
             bad.append(f"{name} {got} for {want}")
+    # pressed, then sheared until it slips, friction 0.3: Coulomb's law at each contact point, but ccx turns the
+    # contact directions with the deformed faces in steps without NLGEOM too (and under SMALL SLIDING): the
+    # totals along the global axes are at tan(atan 0.3 - tilt), 0.287 for a shear of 0.05, 0.2987 for a tenth
+    slips = []
+    for part in (1.0, 0.1):
+        deck = abaqus_clearance_deck(card=card(0.01 * part), steps=(-0.03 * part, -0.03 * part))
+        for a, b in (("NLO, 1, 2", "LOE, 1, 2"), ("NUP, 1, 2", "UPE, 1, 2"), ("NAME=INT\n1.", "NAME=INT\n1.\n*FRICTION\n0.3")):
+            deck = deck.replace(a, b)
+        head, last = deck.rsplit("*NODE PRINT", 1)
+        deck = f"{head}UPE, 1, 1, {0.05 * part}\n*NODE PRINT, NSET=NLO, FREQUENCY=999\nU\n*NODE PRINT{last}"
+        got = shared["review_run"](deck, f"clear_slip_{part}", lambda dat: (dat_totals(dat)[-1], dat_displacements(dat)))
+        if not got or not got[0][2]:
+            bad.append(f"friction: {got}")
+            continue
+        force, u = got
+        slope = (u[2502][2] + u[2552][2] - u[2501][2] - u[2551][2]) / 2
+        slips.append(abs(force[0] / force[2]))
+        if abs(slips[-1] - math.tan(math.atan(0.3) - abs(slope))) > 5e-4:
+            bad.append(f"friction: shear / normal force {slips[-1]:.5f}, faces tilted by {slope:.5f}")
+    if len(slips) == 2 and not abs(slips[1] - 0.3) < 2e-3:
+        bad.append(f"friction, small shear: {slips[1]:.5f} for 0.3")
     ok = not bad and abs(first / 100.0 - 1) < 0.012
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_clearance (two blocks that touch, VALUE=0.01, pushed 0.03): "
           f"{first if first is None else format(first, '.5g')}, Abaqus 2026 100, reference case contact_clearance (148.5 where "
           f"ccx ignores the card); {len(runs) - len(bad)} of {len(runs)} forms on the closed form with ccx's contact "
-          f"stiffness, at most {worst[1]:.1e} off ({worst[0]})" + (f"; {'; '.join(bad)}" if bad else ""))
+          f"stiffness, at most {worst[1]:.1e} off ({worst[0]}); slipping with friction 0.3, shear / normal force "
+          f"{' and '.join(format(s, '.4f') for s in slips)} at a shear of 0.05 and 0.005: 0.3 on the tilted faces"
+          + (f"; {'; '.join(bad)}" if bad else ""))
     return 0 if ok else 1
 
 

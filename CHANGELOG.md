@@ -157,8 +157,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   takes one type for all. A value of zero on faces that touch changes nothing. The card is left out, with a
   warning and reduced physics, where a slave surface is node-based, a pressure-overclosure curve needs
   node-to-surface contact, general contact or an explicit step is present, or, for ccx 2.23, the faces have
-  midside nodes. `CPSET` (ccx stopped) and `TABULAR` (ccx took 0 without a message) are read. New check
-  `abaqus_clearance`.
+  midside nodes. `CPSET` (ccx stopped) and `TABULAR` (ccx took 0 without a message) are read. Friction holds at every
+  contact point; its sum along the global axes can be a few percent below µN after a large shear, because ccx turns the
+  contact directions with the deformed faces without `NLGEOM` too (0.287 for 0.3 at a shear of 5 % of the height, 0.2987
+  at 0.5 %); the documentation says so. New check `abaqus_clearance`.
 * **Knot beams on supported, loaded and connected nodes of shells with an `OFFSET`.** Measured on Abaqus
   2026: a pinned `S4` strip under a pressure, `OFFSET=SPOS`, deflects 0.0062139; ccx gave 0.015565 and now
   gives 0.0062134, on 2.23 and 2.24. A force-free knot beam on the node makes ccx take the node itself, with
