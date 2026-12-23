@@ -56564,6 +56564,7 @@ class _PostPasses:
         # — ccx picks around it or carries it over — but no *EQUATION can eliminate them)
         busy: Dict[Tuple[int, int], str] = {}
         taken_too: set = set()
+        turners: set = set()        # the DOFs its rigid constraints' members follow (_warn_explicit_mpcs)
         for ci, card in enumerate(cards):
             kw, params = card.keyword, card.params
             if kw in ("STEP", "END STEP"):
@@ -56609,6 +56610,7 @@ class _PostPasses:
             elif kw == "RIGID BODY":
                 ref = (params.get("REF NODE") or "").strip()
                 rot = (params.get("ROT NODE") or "").strip()
+                turners.update((int(x), d) for x in (ref, rot) if isint(x) for d in (1, 2, 3))
                 members = nodes_of((params.get("NSET") or "").strip()) if params.get("NSET") else \
                     [n for e in self.geom.elset((params.get("ELSET") or "").strip())
                      if e in self.geom.elements for n in self.geom.elements[e][1]]
@@ -56631,6 +56633,7 @@ class _PostPasses:
                     taken_too.update((int(ref), d) for d in dofs)
                     continue
                 taken_too.update((int(ref), d) for d in (4, 5, 6))    # the coupling rotation
+                turners.update((int(ref), d) for d in range(1, 7))
                 ori = (params.get("ORIENTATION") or "").strip()
                 elim = self._ccx_coupled_translations(
                     (self._conn_axes(ori) or "unknown") if ori else None, dofs)
@@ -56663,6 +56666,7 @@ class _PostPasses:
         self._ccx_eliminated = set(busy) | taken_too
         eqs = self._emitted_equations(deck)
         if not eqs:
+            self._warn_explicit_mpcs([], set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
             return deck
         # the local axes of the transformed nodes (ccx reads any TYPE but C as rectangular)
         taxes: Dict[int, Tuple[Vec, Vec, Vec]] = {}
@@ -57053,7 +57057,33 @@ class _PostPasses:
                              f"equation's other DOFs at values it satisfies (or at zero but one, "
                              f"which is held at zero instead), so the equation holds it there, and "
                              f"the steps that free them keep the equation — as in Abaqus.")
+        self._warn_explicit_mpcs(final, set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
         return self._with_equations(deck, eqs, final, swap)
+
+    def _warn_explicit_mpcs(self, eqs: Sequence[Optional[List[Tuple[int, int, str]]]], members: set, turners: set,
+                            tied: set) -> None:
+        """Warn (reduced physics) of rigid constraints that ccx's explicit solver stops on: a
+        *RIGID BODY's or kinematic coupling's MPCs are nonlinear, and nonlingeo.c stops an
+        explicit step where such an MPC and another one hold each other's eliminated DOFs
+        (cascade.c, icascade 2).  ``eqs``: the deck's *EQUATIONs, eliminated DOF first; ``members``
+        and ``turners``: the DOFs the rigid MPCs eliminate and those they follow; ``tied``: the
+        nodes whose BCs ccx turns into MPCs (a *TRANSFORM)."""
+        if not self._explicit_deck or not turners:
+            return
+        hit = [k for k in sorted(turners) if k in members or k[0] in tied and k[1] <= 3]
+        for eq in eqs:
+            if eq:
+                hit += [eq[0][:2]] if eq[0][:2] in turners else []
+                hit += [t[:2] for t in eq[1:] if t[:2] in members][:1]
+        if not hit:
+            return
+        (n, d) = hit[0]
+        self.report.warn(f"Explicit dynamic step in a model whose rigid constraints (*RIGID BODY, kinematic "
+                         f"coupling) depend on each other or on *EQUATIONs (e.g. at node {n} DOF {d}): ccx's "
+                         f"explicit solver stops on that ('*ERROR in nonlingeo: linear and nonlinear MPC's "
+                         f"depend on each other'), only its implicit steps can run it. Put all nodes that "
+                         f"move as one body in one *RIGID BODY.", once=True)
+        self._reduces("rigid constraints that depend on each other in an explicit deck (ccx stops)")
 
     # the term updates _settle_dependents spends on substituting equations into each other before
     # it leaves the rest as they stand, warned (about 10 million a second)
