@@ -377,6 +377,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   A row of five `C3D8` on two masters that meet under one of them, the slave face's displacement beside
   the joint: 2.17e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
 
+* **A shell or beam held by its tied edge or end alone is named.** A tie to solids carries translations
+  only (by its manual Abaqus ties rotations where both surfaces have them; not measured for an edge), so a
+  shell's edge or a beam's end tied to a solid is a hinge. Where nothing else holds the shell or beam, it
+  turns about it: ccx ends without an error and with displacements of 1e5. Now a warning with the steps
+  and, in a static step, the reduced-physics flag. The note on a tied edge of shells with a section
+  `OFFSET` no longer says "Exact".
+
 * **Shells tied half their thickness off a solid face.** Abaqus 2026 ties the shell's side: its rows are
   u + theta x d = sum w_i u_i with the averaged weights, the shell's rotation being held by nothing
   else (the root of a tied strip moves by 0.05 times its rotation, to all digits). The converter writes

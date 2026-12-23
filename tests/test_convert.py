@@ -24063,7 +24063,8 @@ def test_tie_of_shells_on_solid_faces_ties_their_nodes():
         # a node surface of shell nodes: those on the master; a master node stays out (ccx loops)
         nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
         body, conv, _ = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
-        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"] and not conv.reduced_physics
+        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"]
+        assert [x[:34] for x in conv.reduced_physics] == ["a shell or beam held only by its t"]     # (nodes on one line)
         body, conv, _ = convert_str(_skin(n2="15"))
         assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
         assert not conv.reduced_physics
@@ -35917,6 +35918,45 @@ def test_quadratic_masters_are_extended_by_their_corner_functions():
     assert len(rows) == 12
     for rw in rows:
         assert abs(sum(c * (1 + 2 * at[n][0] - at[n][1]) for n, _d, c in rw)) < 1e-9 and max(abs(c) for _n, _d, c in rw) < 7, rw
+
+
+def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
+    # a solid master ties no rotations: a shell's edge or a beam's end tied to it is a hinge, in Abaqus by its manual
+    # too, and the converted model turns about it where nothing else holds it (ccx: no error, displacements of 1e5)
+    def deck(section="*Shell Section, elset=S, material=M\n0.1", held="", step="*Static", extra="", beam=False, tie="*Tie, name=T\nTS, TM"):
+        strip = "".join(f"{10 * j + i + 1}, {0.5 * i}, {0.5 * j}, 0.\n" for j in range(3) for i in range(4))
+        quads = "".join(f"{10 * j + i + 1}, {10 * j + i + 1}, {10 * j + i + 2}, {10 * j + i + 12}, {10 * j + i + 11}\n"
+                        for j in range(2) for i in range(3))
+        if beam:
+            strip, quads = "".join(f"{11 + i}, {0.5 * i}, 0.5, 0.\n" for i in range(4)), "".join(f"{i}, {10 + i}, {11 + i}\n" for i in (1, 2, 3))
+        return ("*Node\n" + strip + "101, -1., 0., -.5\n102, 0., 0., -.5\n103, 0., 1., -.5\n104, -1., 1., -.5\n105, -1., 0., .5\n"
+                "106, 0., 0., .5\n107, 0., 1., .5\n108, -1., 1., .5\n*Nset, nset=BK\n101, 104, 105, 108\n"
+                f"*Element, type={'B31' if beam else 'S4'}, elset=S\n" + quads + "*Element, type=C3D8, elset=B\n"
+                "31, 101, 102, 103, 104, 105, 106, 107, 108\n" + section + "\n*Solid Section, elset=B, material=M\n*Material, name=M\n"
+                "*Elastic\n1000., 0.3\n*Density\n1.\n*Surface, name=TM\nB, S4\n" +
+                ("*Surface, name=TS, type=node\n11\n" if beam else "*Elset, elset=EL\n1, 11\n*Surface, name=TS\nEL, E4\n") + tie +
+                "\n" + extra + "*Boundary\nBK, 1, 3\n" + held + f"*Step\n{step}\n*End Step\n")
+
+    def said(text):
+        _body, conv, rep = convert_str(text)
+        words = " ".join(rep.text().split())
+        return ("one line of the solid master TM" in words or "one point of the solid master TM" in words,
+                any("tie to a solid along one line" in x for x in conv.reduced_physics), words)
+    free = said(deck())
+    assert free[:2] == (True, True) and "(node 1 and 11 more)" in free[2] and "not measured for an edge" in free[2]
+    offset = said(deck("*Shell Section, elset=S, material=M, offset=0.5\n0.1"))
+    assert offset[:2] == (True, True)
+    note = offset[2][offset[2].index("slave surface TS on conventional shells"):]
+    assert "an edge so tied is a hinge" in note and "Exact." not in note[:note.index("hinge")]
+    assert said(deck("*Beam Section, elset=S, material=M, section=RECT\n0.1, 0.1\n0., 1., 0.", beam=True))[:2] == (True, True)
+    assert said(deck(held="14, 2\n"))[:2] == (True, True)                       # (held along the line only)
+    assert said(deck(step="*Frequency\n3"))[:2] == (True, False)                # (a motion at 0 Hz)
+    assert said(deck(held="4, 3\n") + "*Step\n*Static\n*Boundary, op=NEW\nBK, 1, 3\n*End Step\n")[:2] == (True, True)
+    for text in (deck(held="4, 3\n"), deck(held="1, 5\n"),                       # held at the tip, against turning
+                 deck(extra="*Element, type=SPRING1, elset=SP\n41, 14\n*Spring, elset=SP\n3\n1.\n"),
+                 deck(extra="*Equation\n2\n4, 3, 1., 106, 3, -1.\n"),           # held by the block
+                 deck().replace("EL, E4", "S, SNEG")):                            # an area
+        assert said(text)[:2] == (False, False), text
 
 
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
