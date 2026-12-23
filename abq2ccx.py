@@ -6957,6 +6957,33 @@ def clip_convex(subject: Sequence[Tuple[float, float]], clip: Sequence[Tuple[flo
     return out
 
 
+def clip_outside(P: Sequence[Tuple[float, float]], clip: Sequence[Tuple[float, float]]
+                 ) -> List[List[Tuple[float, float]]]:
+    """Convex polygon ``P`` without convex polygon ``clip`` (both counterclockwise): convex pieces."""
+    out, rest = [], list(P)
+    for i in range(len(clip)):
+        a, b = clip[i], clip[(i + 1) % len(clip)]
+        piece = clip_half(rest, b, a)
+        if len(piece) > 2:
+            out.append(piece)
+        rest = clip_half(rest, a, b)
+        if len(rest) < 3:
+            break
+    return out
+
+
+def polygon_distance(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> float:
+    """The distance of 2-D point ``x`` from convex polygon ``P`` (counterclockwise; 0 inside)."""
+    best, inside = math.inf, True
+    for i in range(len(P)):
+        (x0, y0), (x1, y1) = P[i], P[(i + 1) % len(P)]
+        dx, dy, rx, ry = x1 - x0, y1 - y0, x[0] - x0, x[1] - y0
+        inside = inside and dx * ry - dy * rx >= 0.0
+        t = min(1.0, max(0.0, (rx * dx + ry * dy) / ((dx * dx + dy * dy) or 1.0)))
+        best = min(best, math.hypot(rx - t * dx, ry - t * dy))
+    return 0.0 if inside else best
+
+
 def polygon_area(P: Sequence[Tuple[float, float]]) -> float:
     """The signed area of 2-D polygon ``P`` (positive counterclockwise)."""
     return 0.5 * sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
@@ -22564,7 +22591,8 @@ class _Rigid:
         that faces the master (its half thickness and OFFSET) unless NO THICKNESS, and
         ADJUST (the default) moves a tied node that is farther than that to just touch the
         master.  Not modelled here: the surface-to-surface addendum that also ties the nodes of
-        slave faces lying mostly within the tolerance.  A TIED contact pair ties the nodes
+        slave faces lying mostly within the tolerance (_averaged_weights has it for ties of
+        deformable faces).  A TIED contact pair ties the nodes
         ccx's *TIE would, as the converter writes such a pair on deformable surfaces as one:
         within ADJUST (a distance) or ccx's default 2.5 % of the master faces' edges, moved
         onto the master."""
@@ -40136,7 +40164,7 @@ class _Constraints:
                     "rigid face too; its" if swaps and body["kind"] == "rb" else
                     "Abaqus' node-to-surface tie takes no more nodes; its" if not swaps else "Abaqus'") +
                 " surface-to-surface ties also take the nodes of a face of which 'a "
-                "significant portion' is covered (no number is documented: not modelled).", once=True)
+                "significant portion' is covered (more than half is the converter's reading).", once=True)
             if sure:
                 self._reduces(f"{label}: a rigid {'body' if body['kind'] == 'rb' else 'coupling'} tied at too few "
                               "nodes to stop its rotation")
@@ -40530,8 +40558,8 @@ class _Constraints:
                         why_n2s = "shell edges" if corners == 2 else "faces of other shapes"
                     sfaces.append((fs, corners))
         s2s = bool(sfaces) and not why_n2s
-        mortar, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, [])
-        fell = off_master = 0
+        mortar, bound, wide, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, set(), set(), [])
+        fell = off_master = over = 0
         coarse = None                               # (slave facets this many times the master's)
         # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
         # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
@@ -40561,23 +40589,29 @@ class _Constraints:
             at = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3)) if fit else None
             by_body = joined is not None and n in joined
             if best is None or best[0] > tol and n not in flat and not half:
-                continue                            # (a shell's side reaches farther than a solid face)
-            d, i, a, c = best
-            fn, off = faces[i][0], faces[i][4]
-            if not half:
-                dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
-                if dm <= meps:
-                    match[n] = m0
-            N = _shape("area", len(fn), a, c)[0]
-            near = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
-            s = sum(w for _, w in near)
-            if at is not None:
-                # (the row's point: within a quarter of the tolerance of the master)
-                near_pt = tuple(sum(w / s * (xyz[m][k] + off[k]) for m, w in near) for k in range(3))
-                if math.dist(at, near_pt) > 0.25 * tol or math.dist(at, p) > rad:
-                    fit, off_master = None, off_master + 1
-            fell += s2s and not fit
-            fit = fit or [(m, w / s, off) for m, w in near]
+                # (a shell's side reaches farther than a solid face; a node beyond the tolerance, on a slave
+                # face that Abaqus ties whole, unless a curved master carries it off)
+                if n not in bound or at is None or math.dist(at, p) > (flat[n] if n in flat else 2.0 * tol):
+                    continue
+                d, over = math.dist(at, p), over + 1
+            else:
+                d, i, a, c = best
+                fn, off = faces[i][0], faces[i][4]
+                if not half:
+                    dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
+                    if dm <= meps:
+                        match[n] = m0
+                N = _shape("area", len(fn), a, c)[0]
+                near = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
+                s = sum(w for _, w in near)
+                if at is not None:
+                    # (the row's point: within a quarter of the tolerance of the master, or where a face
+                    # reaches beyond the master, of the node)
+                    near_pt = tuple(sum(w / s * (xyz[m][k] + off[k]) for m, w in near) for k in range(3))
+                    if math.dist(at, near_pt) > 0.25 * tol and (n not in wide or d <= 0.25 * tol) or math.dist(at, p) > rad:
+                        fit, off_master = None, off_master + 1
+                fell += s2s and not fit
+                fit = fit or [(m, w / s, off) for m, w in near]
             if n in flat and d > flat[n] and (reach or not adjust):
                 return None                         # (off the face: its rotation moves the tie)
             if rigid and n in rigid and not by_body:
@@ -40659,7 +40693,7 @@ class _Constraints:
         return {"hung": hung, "by_body": len(by), "nearest": nearest, "slaves": set(rest),
                 "masters": {m for ws in rest.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
-                "fell": fell, "why_n2s": why_n2s, "off_master": off_master,
+                "fell": fell, "over": over, "why_n2s": why_n2s, "off_master": off_master,
                 "coarse": coarse, "shell": bool(flat), "apart": "",
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
@@ -40731,9 +40765,9 @@ class _Constraints:
         sedges = [] if why_n2s else [self._facet(e, face, types)[0] for token, face in sd[1]
                                      for e in self._resolve_elements(token)]
         s2s = bool(sedges) and all(len(e) in (2, 3) for e in sedges)
-        fits = self._averaged_edge_weights(sedges, edges, tol, any(
-            els[e][0].upper().startswith("CAX") for e in self._surface_elements(master))) if s2s else {}
-        fell = off_master = 0
+        fits, bound, wide = self._averaged_edge_weights(sedges, edges, tol, any(
+            els[e][0].upper().startswith("CAX") for e in self._surface_elements(master))) if s2s else ({}, set(), set())
+        fell = off_master = over = 0
         ties: Dict[int, Dict[int, float]] = {}
         moved: Dict[int, Vec] = {}
         rows: List[List[Tuple[int, int, float]]] = []
@@ -40746,15 +40780,20 @@ class _Constraints:
                 d, fn, N = min(((dN[0], edges[j], dN[1]) for j in sorted({j for m in edges[i] for j in at_node[m]})
                                 for dN in [edge_nearest([xyz[m] for m in edges[j]], xyz[n])]), key=lambda x: x[0])
             if d > tol:
-                continue
-            ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
-            s = sum(w for _, w in ws)
-            ties[n] = {m: w / s for m, w in ws}
-            near_pt = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
-            if at is not None and (math.dist(at, near_pt) > 0.25 * tol or math.dist(at, xyz[n]) > tol):
-                fit, off_master = {}, off_master + 1
-            fell += s2s and not fit
-            ties[n] = fit or ties[n]
+                if n not in bound or at is None or math.dist(at, xyz[n]) > 2.0 * tol:
+                    continue
+                d, over = math.dist(at, xyz[n]), over + 1    # (on a slave edge that Abaqus ties whole)
+                ties[n] = fit
+            else:
+                ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
+                s = sum(w for _, w in ws)
+                ties[n] = {m: w / s for m, w in ws}
+                near_pt = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
+                if at is not None and (math.dist(at, near_pt) > 0.25 * tol and (n not in wide or d <= 0.25 * tol) or
+                                       math.dist(at, xyz[n]) > tol):
+                    fit, off_master = {}, off_master + 1
+                fell += s2s and not fit
+                ties[n] = fit or ties[n]
             q = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
             if math.dist(q, xyz[n]) > 1e-9 * tol:
                 if not adjust and self._nl_any:
@@ -40772,7 +40811,7 @@ class _Constraints:
                 "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows,
                 "tied": len(ties), "free": len(keep) - len(ties), "tol": tol, "moved": len(moved),
                 "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0, "fell": fell,
-                "off_master": off_master, "why_n2s": why_n2s, "apart": (
+                "over": over, "off_master": off_master, "why_n2s": why_n2s, "apart": (
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
@@ -40828,8 +40867,13 @@ class _Constraints:
                 out[n] = 1e-3 * min(sec[e][0] for e in sheets)
         return out
 
+    # (_averaged_weights) the least share of a slave face within the position tolerance of the master
+    # that ties all its nodes: the manual's "significant portion", of which it gives no number.
+    # Measured on Abaqus 2026: a face covered over 0.7 of its length is tied (tie_overhang)
+    TIE_FACE_SHARE = 0.5
+
     def _averaged_weights(self, sfaces: List[Tuple[List[int], int]], faces: list, grid: dict, cell: float,
-                          reach: float) -> Tuple[Dict[int, List[Tuple[int, float, Vec]]], List[List[int]]]:
+                          reach: float) -> Tuple[Dict[int, List[Tuple[int, float, Vec]]], set, set, List[List[int]]]:
         """The weights of Abaqus' surface-to-surface tie for the slave nodes of the slave faces ``sfaces``
         ((nodes, corners): 3, 4, 6 or 8 nodes) on the master ``faces`` (_tie_equation_plan's, found
         through ``grid``, within ``reach``): on each slave face the master's displacement is fitted by
@@ -40850,14 +40894,21 @@ class _Constraints:
         coordinates, face_natural_any); both sides of the least squares use the SAME points, so the
         fit is exact for the slave face's own functions whatever its shape.
 
-        A slave face that reaches beyond the master takes no part.
+        A slave face that reaches beyond the master: where more than TIE_FACE_SHARE of it lies within
+        ``reach`` of master faces less than 30 degrees off, Abaqus ties every node of it ("over a
+        significant portion", Mesh tie constraints) and extends the nearest master face's functions
+        over the rest (tie_overhang: a node 0.3 of a face beyond the edge follows the master's slope to
+        1.3, its neighbour gets 0.148; here 1.3 and 0.153).  A face covered less takes no part.
 
-        -> ({node: [(master node, weight, the master face's offset)]}; the slave faces that took part).  A node
+        -> ({node: [(master node, weight, the master face's offset)]}; the nodes of the faces so tied;
+        those of them on faces that reach beyond the master; the slave faces that took part).  A node
         without such a face, or with one that lies on the master twice or is degenerate, gets no
         weights here: its node-to-surface row stays."""
         xyz = self.geom.nodes
         parts: Dict[int, List[Tuple[float, float, Dict[Tuple[int, Vec], float]]]] = {}
+        bound: set = set()
         bad: set = set()
+        wide: set = set()
         used: List[List[int]] = []
 
         def corners_of(fn: Sequence[int]) -> int:
@@ -40889,7 +40940,7 @@ class _Constraints:
             lo = [min(q[k] for q in P) - reach for k in range(3)]
             hi = [max(q[k] for q in P) + reach for k in range(3)]
             nats = face_natural_any(S)
-            on: List[tuple] = []                    # (master face, its coordinates' map)
+            on: List[tuple] = []                    # (master face, its polygon, its coordinates' map, heights)
             pts: List[Tuple[Tuple[float, float], float, int]] = []    # (point, weight, index in on)
             seen: set = set()
             for key in itertools.product(*[range(math.floor(lo[k] / cell), math.floor(hi[k] / cell) + 1) for k in range(3)]):
@@ -40909,13 +40960,38 @@ class _Constraints:
                         continue
                     rule = _TRI_RULE6 if k_s == 8 or len(fm) == 8 else _TRI_RULE4
                     pts += [(x, w, len(on)) for x, w in polygon_points(clip, rule)]
-                    on.append((j, face_natural_any(Q)))
+                    on.append((j, poly, face_natural_any(Q), [vdot(vsub(q, c), ns) for q in pm]))
+            if not on:
+                continue
             covered = sum(w for _x, w, _j in pts)
             if covered > (1.0 + 1e-9) * area:
                 bad.update(sf)                      # (on the master twice)
-            if abs(covered - area) > 1e-9 * area:
                 continue
-            at = [(face_shape(len(faces[on[o][0]][0]), *on[o][1](x)), x, w, o) for x, w, o in pts]
+            at = [(face_shape(len(faces[on[o][0]][0]), *on[o][2](x)), x, w, o) for x, w, o in pts]
+            steep = any(vdot(mn[o[0]], ns) > -math.cos(math.radians(30.0)) for o in on)
+            if max(abs(h) for o in on for h in o[3]) <= reach * (1.0 + 1e-9):
+                share = covered / area
+            else:
+                share = sum(w for N, _x, w, o in at if abs(sum(map(operator.mul, N, on[o][3])) *
+                                                           vdot(mn[on[o][0]], ns)) <= reach * (1.0 + 1e-9)) / area
+            tied = share > self.TIE_FACE_SHARE + 1e-9 and not steep
+            if covered < (1.0 - 1e-9) * area:
+                if not tied:
+                    continue
+                wide.update(sf)
+                rest = [S[:kc]]                     # (beyond the master: its nearest face, extended)
+                for _j, poly, _nat, _h in on:
+                    rest = [q for r in rest for q in clip_outside(r, poly) if polygon_area(q) > 1e-12 * area]
+                for q in rest:
+                    mids = [((q[i][0] + q[(i + 1) % len(q)][0]) / 2, (q[i][1] + q[(i + 1) % len(q)][1]) / 2)
+                            for i in range(len(q))]
+                    m = (sum(x[0] for x in q) / len(q), sum(x[1] for x in q) / len(q))
+                    for i in range(len(q)):         # (small pieces: the nearest face changes along them)
+                        for x, w in polygon_points([m, mids[i - 1], q[i], mids[i]], _TRI_RULE6):
+                            o = min(range(len(on)), key=lambda i: (polygon_distance(on[i][1], x), i))
+                            at.append((face_shape(len(faces[on[o][0]][0]), *on[o][2](x)), x, w, o))
+            if tied:
+                bound.update(sf)
             M = [[0.0] * k_s for _ in range(k_s)]
             D = [0.0] * k_s
             R = [[[0.0] * len(faces[o[0]][0]) for _ in range(k_s)] for o in on]
@@ -40942,18 +41018,21 @@ class _Constraints:
                         fit[m, off] = fit.get((m, off), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
                 parts.setdefault(n, []).append((D[i], area, fit))
         out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
-        return out, used
+        return out, bound - bad, wide, used
 
     def _averaged_edge_weights(self, sedges: List[List[int]], edges: List[List[int]], reach: float, axi: bool
-                               ) -> Dict[int, List[Tuple[int, float]]]:
+                               ) -> Tuple[Dict[int, List[Tuple[int, float]]], set, set]:
         """_averaged_weights for the slave edges ``sedges`` (2 nodes, or 3 with the midside node last) of
         plane or, ``axi``, axisymmetric elements on the master ``edges``: the fit along each slave edge
         (tie_rows_plane, CPE4: Abaqus' rows to 5.2e-4), weighed by the radius on axisymmetric ones
-        (an equal pressure stays equal; by analogy: not measured)."""
+        (an equal pressure stays equal; by analogy: not measured).
+        -> (weights, the nodes of the edges so tied, those on edges that reach beyond the master)."""
         xyz = self.geom.nodes
         near = self._edge_finder(edges, reach)
         parts: Dict[int, List[Tuple[float, float, Dict[tuple, float]]]] = {}
+        bound: set = set()
         bad: set = set()
+        wide: set = set()
 
         def natural(q: List[float]) -> Callable[[float], float]:    # position along the edge -> its coordinate
             a, b = q[0], q[1]
@@ -40980,29 +41059,47 @@ class _Constraints:
                 bad.update(se)
                 continue
             e = vscale(vsub(B, A), 1.0 / size)
-            on: List[tuple] = []                    # (master edge, its coordinates' map)
+            up = (-e[1], e[0], 0.0)
+            on: List[tuple] = []                    # (master edge, its ends, its coordinates' map, heights)
             spans: List[Tuple[float, float, int]] = []
             for j in near(se):
                 q = [vdot(vsub(xyz[m], A), e) for m in edges[j]]
+                h = [vdot(vsub(xyz[m], A), up) for m in edges[j]]
                 lo, hi = max(min(q[:2]), 0.0), min(max(q[:2]), size)
                 if hi - lo > 1e-12 * size:
                     spans.append((lo, hi, len(on)))
-                    on.append((j, natural(q)))
+                    on.append((j, min(q[:2]), max(q[:2]), natural(q), h, abs(q[1] - q[0]) / math.dist(xyz[edges[j][0]], xyz[edges[j][1]])))
+            if not on:
+                continue
+            spans.sort()
             covered = sum(hi - lo for lo, hi, _o in spans)
             if covered > (1.0 + 1e-9) * size:
                 bad.update(se)                      # (on the master twice)
-            if abs(covered - size) > 1e-9 * size:
                 continue
 
             def points(lo: float, hi: float) -> List[Tuple[float, float]]:
                 return [((lo + hi) / 2 + g * (hi - lo) / 2, w * (hi - lo) / 2) for g, w in _GAUSS4_LINE]
             at = [(x, w, o) for lo, hi, o in spans for x, w in points(lo, hi)]
+            share = sum(w for x, w, o in at if on[o][5] * abs(sum(map(operator.mul, _shape(
+                "line", len(on[o][4]), on[o][3](x))[0], on[o][4]))) <= reach * (1.0 + 1e-9)) / size
+            tied = share > self.TIE_FACE_SHARE + 1e-9 and all(o[5] >= math.cos(math.radians(30.0)) for o in on)
+            if covered < (1.0 - 1e-9) * size:
+                if not tied:
+                    continue
+                wide.update(se)
+                cuts = [0.0] + [x for lo, hi, _o in spans for x in (lo, hi)] + [size]
+                for lo, hi in zip(cuts[::2], cuts[1::2]):       # (beyond the master: its nearest edge, extended)
+                    for a, b in ((lo, (lo + hi) / 2), ((lo + hi) / 2, hi)) if hi - lo > 1e-12 * size else ():
+                        o = min(range(len(on)), key=lambda i: max(on[i][1] - (a + b) / 2, (a + b) / 2 - on[i][2]))
+                        at += [(x, w, o) for x, w in points(a, b)]
+            if tied:
+                bound.update(se)
             own = natural([vdot(vsub(xyz[m], A), e) for m in se])
             M = [[0.0] * k_s for _ in range(k_s)]
             D = [0.0] * k_s
             R = [[[0.0] * len(edges[o[0]]) for _ in range(k_s)] for o in on]
             for x, w, o in at:
-                ph, N = _shape("line", k_s, own(x))[0], _shape("line", len(edges[on[o][0]]), on[o][1](x))[0]
+                ph, N = _shape("line", k_s, own(x))[0], _shape("line", len(on[o][4]), on[o][3](x))[0]
                 if axi:
                     w *= max(A[0] + e[0] * x, 0.0)
                 for i in range(k_s):
@@ -41022,7 +41119,7 @@ class _Constraints:
                         fit[m,] = fit.get((m,), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
                 parts.setdefault(n, []).append((D[i], sum(D), fit))
         out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
-        return out
+        return out, bound - bad, wide
 
     def _edge_finder(self, edges: List[List[int]], reach: float) -> Callable[[List[int]], List[int]]:
         """edge (its nodes) -> the indices of ``edges`` whose boxes come within ``reach`` of its box."""
@@ -41084,9 +41181,11 @@ class _Constraints:
                 f"within the position tolerance of their nearest master point" +
                 (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
                  f"master averaged over each node's slave faces, as measured on Abaqus 2026)" +
+                 (f", {plan['over']} of them beyond the master's edge or the tolerance, on slave faces of "
+                  f"which more than half lies within it (Abaqus: 'a significant portion'; measured at 0.7)" if plan["over"] else "") +
                  (f", {plan['fell']} node to surface (u = sum N_i u_i at its nearest point: {plan['off_master']} whose "
                   f"averaged point lies farther than a quarter of the position tolerance from the master, a slave "
-                  f"coarser than its curved master; the others on slave faces that reach beyond the master)"
+                  f"coarser than its curved master; the others on slave faces less than half on the master)"
                   if plan["fell"] else "")
                  if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
                  f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +

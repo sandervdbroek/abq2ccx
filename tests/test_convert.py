@@ -37066,6 +37066,25 @@ def test_tie_patch_of_every_face_pair_carries_a_linear_field():
         assert abs(sum(load.values()) - 1.0) < 1e-9
 
 
+def test_tie_faces_beyond_the_masters_edge_are_tied_whole():
+    # reference case tie_overhang (Abaqus 2026): slave nodes at 0.3, 1.3, 2.3 on a master that ends at 2, its nodes at 1, 0,
+    # 1: 0.575061, 0.148351, 1.3; the last node was left free.  A face with half of it or less on the master: as before
+    import validate_with_ccx as V
+    for typ, k in (("C3D8", 3), ("CPE4", 2)):
+        body, conv, rep = convert_str(V.abaqus_tie_overhang_deck(typ))
+        rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == k}
+        got = [sum(w * abs((m - 1) % 3 - 1) for m, w in rows[n].items()) for n in (101, 102, 103)]
+        assert max(abs(a - b) for a, b in zip(got, (0.575061, 0.148351, 1.3))) < 5e-3, (typ, got)
+        assert _node_xyz(body)[103][0] == 2.3 and not conv.reduced_physics        # (not moved onto the edge)
+        text = " ".join(rep.text().split())
+        assert f"{2 if typ == 'C3D8' else 1} of them beyond the master's edge" in text, text
+    for shift, tied in ((0.45, 6), (0.5, 4), (0.6, 4)):
+        assert _tie_notes(convert_str(V.abaqus_tie_overhang_deck(shift=shift))[2])[0][1:3] == (tied, 6 - tied), shift
+    # node to surface: each node by its own distance
+    _, _, rep = convert_str(V.abaqus_tie_overhang_deck(tie=", TYPE=NODE TO SURFACE"))
+    assert _tie_notes(rep)[0][1:3] == (4, 2)
+
+
 def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
     # slave faces that share nodes with a shell or membrane, and nodes with a *TRANSFORM, have the
     # surface-to-surface weights of the plain tie: Abaqus' manual makes no exception, and its measured ones

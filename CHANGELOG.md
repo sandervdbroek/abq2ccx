@@ -85,6 +85,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
   to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
   the same nodes change too: Abaqus averages there, and a merged mesh is the less exact of the two.
+* **A tied surface that reaches a little beyond its master stays tied to its edge.** Abaqus ties all
+  nodes of a slave face of which a good part lies on the master, also those beyond the master's edge,
+  which then follow the slope of the master's last element. The converter left them free, so the
+  joint opened there. It now does as Abaqus 2026 did in a test run: a face more than half on the
+  master is tied whole. Abaqus gives no number for the least part; half is the converter's choice.
 
 ### Details
 
@@ -342,6 +347,15 @@ entries. The GitHub release notes use the same section. A version with many chan
   a uniform pull there, up to 3 % off). New check `abaqus_tie_rows`; `tie_unlike_shared_nodes`,
   `tie_node_matching`, `tie_2d_faces` and `tie_slave_trimmed` now compare with Abaqus' rule or its
   numbers instead of a merged mesh.
+
+* **Slave faces beyond the master's edge** (`*TIE`, surface to surface; solid, membrane and plane faces).
+  Where more than half of a slave face lies within the position tolerance of master faces less than
+  30 degrees off, all its nodes are tied, and beyond the edge the fit takes the nearest master face,
+  extended; `ADJUST` moves such a node onto that face's plane instead of leaving it. Abaqus 2026, a
+  slave moved 0.3 of a face past the edge: 0.5751, 0.1484 and 1.3 at its nodes; before 0.5740, 0.3 and a
+  free node, now 0.5740, 0.1530 and 1.3, on ccx 2.23 and 2.24. 60 variations (element types, corners, gaps,
+  tilts) reproduce a linear field to 1e-11 with no weight over 2.6. Faces half on the master or less
+  are as before. New check `abaqus_tie_overhang`.
 
 ## 1.8.1 (November 2026)
 

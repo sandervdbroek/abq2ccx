@@ -14715,6 +14715,58 @@ def check_abaqus_tie_rows(ccx, env, tmp, shared):
     return failures
 
 
+def abaqus_tie_overhang_deck(typ="C3D8", shift=0.3, tie=""):
+    """The model of the reference pack's case ``tie_overhang``: two faces of a slave on two of a master, moved by
+    ``shift`` along x past its edge; the master's top at u = 1, 0, 1 along the normal (x = 0, 1, 2)."""
+    flat, out = typ != "C3D8", ["*NODE, NSET=NALL"]
+    nid = lambda s, i, k, j: 1 + i + 3 * k + 6 * j + 100 * s
+    for s, k, j, i in itertools.product((0, 1), (0, 1), (0,) if flat else (0, 1), (0, 1, 2)):
+        x = [i + shift * s] + ([] if flat else [j]) + [s + k]
+        out.append(f"{nid(s, i, k, j)}, " + ", ".join(f"{c:g}" for c in x))
+    for s, name in ((0, "MAST"), (1, "SLAV")):
+        out.append(f"*ELEMENT, TYPE={typ}, ELSET={name}")
+        for i in (0, 1):
+            c = [nid(s, i, 0, 0), nid(s, i + 1, 0, 0), nid(s, i + 1, 1, 0), nid(s, i, 1, 0)] if flat else \
+                [nid(s, a, k, j) for k in (0, 1) for a, j in ((i, 0), (i + 1, 0), (i + 1, 1), (i, 1))]
+            out.append(", ".join(map(str, [1 + i + 10 * s] + c)))
+    up, low = (2, "1.") if flat else (3, None), [nid(0, i, k, j) for i in range(3) for k in (0, 1) for j in ((0,) if flat else (0, 1))]
+    out += ["*SURFACE, NAME=SM", "MAST, " + ("S3" if flat else "S2"), "*SURFACE, NAME=SS", "SLAV, S1", "*MATERIAL, NAME=M",
+            "*ELASTIC", "1000., 0."]
+    for name in ("MAST", "SLAV"):
+        out += [f"*SOLID SECTION, ELSET={name}, MATERIAL=M"] + (["1."] if flat else [])
+    out += ["*TIE, NAME=T1" + tie, "SS, SM", "*STEP", "*STATIC", "1., 1.", "*BOUNDARY"] + \
+        [f"{n}, 1, {up[0] - 1}" for n in low] + [f"{n}, {up[0]}, {up[0]}, {abs((n - 1) % 3 - 1)}." for n in low]
+    return "\n".join(out + ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]) + "\n"
+
+
+@check("abaqus_tie_overhang", "a slave face that reaches beyond the master's edge is tied whole, the master's face extended: "
+       "Abaqus 2026's displacements of reference case tie_overhang, also on CPE4 edges; less than half on it: not")
+def check_abaqus_tie_overhang(ccx, env, tmp, shared):
+    # the slave nodes at x = 0.3, 1.3, 2.3 on a master that ends at 2: Abaqus gives them 0.575061, 0.148351, 1.3 (the
+    # last by the slope of the master's last face; free before, 1.27 off).  5e-3: Abaqus' own integration of the cut
+    # faces (the least squares fit integrated exactly: 0.1527 for the second).  Abaqus' manual ties a face of which "a
+    # significant portion" lies within the tolerance, without a number: 0.7 ran, the converter takes more than half
+    failures = 0
+    want = {101: 0.575061, 102: 0.148351, 103: 1.3}
+    for typ in ("C3D8", "CPE4"):
+        k = 1 if typ == "CPE4" else 2
+        got = shared["review_run"](abaqus_tie_overhang_deck(typ), f"abaqus_tie_overhang_{typ}", dat_displacements) or {}
+        err = max(abs(got.get(n, [math.inf] * 3)[k] - w) for n, w in want.items())
+        ok = err < 5e-3
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang ({typ}, 0.3 of a face beyond the edge"
+              f"{', reference case tie_overhang' if k == 2 else ', by analogy'}): the slave nodes at most {err:.1e} off Abaqus "
+              f"2026's 0.5751, 0.1484, 1.3 (before: 1.27)")
+        failures += 0 if ok else 1
+    src, inp = os.path.join(tmp, "abaqus_tie_overhang_less_src.inp"), os.path.join(tmp, "abaqus_tie_overhang_less.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(abaqus_tie_overhang_deck(shift=0.6))
+    rep, _conv = convert(src, inp)
+    text = " ".join(rep.text().split())
+    ok = "4 slave node(s) tied" in text and "2 farther than the position tolerance" in text
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang (0.6 of a face beyond the edge): its two outer nodes left free")
+    return failures + (0 if ok else 1)
+
+
 @check("tie_unlike_shared_nodes", "a tie across unlike meshes whose slave nodes a shell or membrane shares or that have a "
        "*TRANSFORM has the plain tie's weights: Abaqus 2026's of reference case tie_rows_3on2")
 def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
