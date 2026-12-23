@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import gc
 import io
+import itertools
 import math
 import os
 import random
@@ -38941,6 +38942,391 @@ def test_springs_in_a_buckle_step_beside_doubled_loads():
     gone = _deck_step("Static", "*Model Change, type=ELEMENT, remove\nS\n")
     text = run("CPE4", steps=_deck_step("Buckle\n2", load) + gone + _deck_step("Buckle\n2", load))[3]
     assert said.format(1) in text and "(step 1, 3) on CPE4 elements" in text
+
+
+def _ccx_constraints(body):
+    """The linear constraints ccx makes of a converted deck, as rows {(node, DOF): coefficient} in
+    global axes: *EQUATIONs, *RIGID BODY (the members follow the REF NODE and the ROT NODE's DOFs
+    1-3) and *COUPLING / *KINEMATIC (they follow the reference node's DOFs 1-6)."""
+    geom, tr, lines = reparse(body), _emitted_transforms(body), _live(body)
+    at = lambda n: [float(x) for x in geom.nodes[n]]
+    axes = {n: _transform_axes(typ, d[:3], d[3:], at(n)) for n, (typ, d) in tr.items()}
+    rows = []
+    for eq in _equation_terms(body):
+        row = {}
+        for n, d, c in eq:
+            for g, e in enumerate(axes[n][d - 1]) if n in axes and d <= 3 else ((d - 1, 1.0),):
+                row[n, g + 1] = row.get((n, g + 1), 0.0) + c * e
+        rows.append(row)
+
+    def follows(members, ref, rot, dofs):       # rot: the DOFs that carry the rotation
+        for n in members:
+            if n != ref:
+                r = [a - b for a, b in zip(at(n), at(ref))]
+                for d in dofs:
+                    j, k = d % 3, (d + 1) % 3
+                    rows.append({(n, d): 1.0, (ref, d): -1.0, rot[j]: -r[k], rot[k]: r[j]})
+
+    def nodes(name):
+        return [int(name)] if name.isdigit() else sorted(geom.nset(name))
+
+    for i, ln in enumerate(lines):
+        key = dict(p.strip().split("=") for p in ln.split(",")[1:] if "=" in p)
+        if ln.startswith("*RIGID BODY"):
+            ref, q = int(key["REF NODE"]), int(key["ROT NODE"])
+            follows(nodes(key["NSET"]), ref, [(q, 1), (q, 2), (q, 3)], (1, 2, 3))
+        elif ln.startswith("*COUPLING"):
+            assert lines[i + 1] == "*KINEMATIC" and "ORIENTATION" not in key, ln
+            at_s = next(k for k, l in enumerate(lines) if l.startswith("*SURFACE") and f"NAME={key['SURFACE']}" in l)
+            members = [n for l in itertools.takewhile(lambda l: l[0] != "*", lines[at_s + 1:])
+                       for n in nodes(l.split(",")[0].strip())]
+            ref = int(key["REF NODE"])
+            for l in itertools.takewhile(lambda l: l[0] != "*", lines[i + 2:]):
+                f = [int(x) for x in l.split(",") if x.strip()]
+                follows(members, ref, [(ref, 4), (ref, 5), (ref, 6)],
+                        [d for d in range(f[0], (f[1] if len(f) > 1 else f[0]) + 1) if d <= 3])
+        assert not ln.startswith("*MPC"), ln
+    return rows
+
+
+def _constraints_on(rows, members):
+    """The constraints ``rows`` put on the DOFs of ``members`` alone, every other DOF eliminated:
+    independent rows {DOF: coefficient}."""
+    cols = sorted({q for r in rows for q in r}, key=lambda q: (q[0] in members, q))
+    others = sum(1 for q in cols if q[0] not in members)
+    m = [[r.get(q, 0.0) for q in cols] for r in rows]
+    m = [[c / max(map(abs, r)) for c in r] for r in m]
+    out = []
+    for own, span in ((False, range(others)), (True, range(others, len(cols)))):
+        while m and span:
+            c, i, j = max((abs(r[k]), i, k) for i, r in enumerate(m) for k in span)
+            if c < 1e-7:
+                break
+            piv = m.pop(i)
+            m = [[a - r[j] / piv[j] * b for a, b in zip(r, piv)] if r[j] else r for r in m]
+            if own:
+                out.append({q: c for q, c in zip(cols, piv) if abs(c) > 1e-10})
+    return out
+
+
+def _same_constraints(body, want, members):
+    """Whether a converted deck holds the DOFs of ``members`` by the constraints ``want`` and no
+    others: as many independent ones, and no more with both together."""
+    got, ref = _constraints_on(_ccx_constraints(body), members), _constraints_on(want, members)
+    ranks = len(got), len(ref), len(_constraints_on(got + ref, members))
+    return len(set(ranks)) == 1, ranks
+
+
+# two unit cubes that face each other; coupling faces 5-8 (z = 1) and 9-12 (z = 2), reference nodes 100, 101
+LINK_XYZ = {100: (0.4, 0.7, 1.3), 101: (0.9, 0.3, 1.7), 102: (0.1, 0.2, 1.5)}
+LINK_FACES = {100: (5, 6, 7, 8), 101: (9, 10, 11, 12)}
+LINK_AXES = ((0.6, 0.0, 0.8), (0.0, 1.0, 0.0), (-0.8, 0.0, 0.6))        # of the connectors
+UNIT3 = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+
+
+def _linked_deck(kinds, link, extra="", step="*Static", one=False, dofs=("1, 6", "1, 6")):
+    """The two cubes with a coupling (D distributing, K kinematic) or rigid body (R) on each face,
+    on reference nodes 100 and 101 (``one``: both on 100), and the ``link`` cards."""
+    two = "\n".join(f"{n}, {x}, {y}, {z}" for n, (x, y, z) in LINK_XYZ.items())
+    text = f"*NODE\n{two}\n*NSET, NSET=F100\n5, 6, 7, 8\n*NSET, NSET=F101\n9, 10, 11, 12\n"
+    for n, kind, d in zip(LINK_FACES, kinds, dofs):
+        ref = 100 if one else n
+        text += (f"*RIGID BODY, REF NODE={ref}, PIN NSET=F{n}\n" if kind == "R" else
+                 f"*SURFACE, TYPE=NODE, NAME=S{n}\nF{n},\n*COUPLING, CONSTRAINT NAME=C{n}, REF NODE={ref}, "
+                 f"SURFACE=S{n}\n" + ("*DISTRIBUTING\n" if kind == "D" else f"*KINEMATIC\n{d}\n"))
+    return _cubes(((0., 0., 0.), (0.3, 0.2, 2.)), text + link + extra +
+                  f"*STEP\n{step}\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*CLOAD\n16, 1, 1.\n*END STEP\n")
+
+
+def _cubes_xyz():
+    return {8 * k + i + 1: tuple(a + b for a, b in zip(o, c))
+            for k, o in enumerate(((0., 0., 0.), (0.3, 0.2, 2.)))
+            for i, c in enumerate(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+                                   (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)))}
+
+
+def _follow_rows(ref, x0, members, rot=False, dirs=UNIT3):
+    """Rows by which nodes {node: point} follow node ``ref`` at ``x0`` as one rigid body, along
+    ``dirs``; ``rot``: their rotations (DOFs 4-6) too."""
+    out = []
+    for n, x in members.items():
+        r = [a - b for a, b in zip(x, x0)]
+        for e in dirs:
+            m = _cross(r, e)                    # e . (theta x r) = theta . (r x e)
+            out.append({**{(n, d + 1): e[d] for d in range(3)}, **{(ref, d + 1): -e[d] for d in range(3)},
+                        **{(ref, d + 4): -m[d] for d in range(3)}})
+        if rot:
+            out += [{(n, d): 1.0, (ref, d): -1.0} for d in (4, 5, 6)]
+    return out
+
+
+def _distributing_rows(ref, x0, members):
+    """A distributing coupling with equal weights: the reference node moves with the members'
+    mean translation and mean rotation (Abaqus Theory 3.9.8): 6 rows, the rotation on DOFs 4-6."""
+    n = len(members)
+    c = [sum(x[d] for x in members.values()) / n for d in range(3)]
+    arm = {m: [a - b for a, b in zip(x, c)] for m, x in members.items()}
+    r0, rows = [a - b for a, b in zip(x0, c)], []
+    for e in UNIT3:
+        m = _cross(r0, e)
+        rows.append({**{(q, d + 1): e[d] / n for q in members for d in range(3)},
+                     **{(ref, d + 1): -e[d] for d in range(3)}, **{(ref, d + 4): m[d] for d in range(3)}})
+        # e . sum r x u = e . sum (r . r - r r) theta
+        row = {(ref, d + 4): -sum(sum(x * x for x in r) * e[d] - sum(a * b for a, b in zip(r, e)) * r[d]
+                                  for r in arm.values()) for d in range(3)}
+        for q, r in arm.items():
+            k = _cross(e, r)
+            row.update({(q, d + 1): k[d] for d in range(3)})
+        rows.append(row)
+    return rows
+
+
+def _face_rows(kind, face, ref, dirs=UNIT3):
+    xyz = _cubes_xyz()
+    members = {n: xyz[n] for n in LINK_FACES[face]}
+    return (_distributing_rows(ref, LINK_XYZ[ref], members) if kind == "D" else
+            _follow_rows(ref, LINK_XYZ[ref], members, dirs=dirs))
+
+
+def _reference_links():
+    """{name: (cards, the rows they stand for)} of what can join reference nodes 100 and 101."""
+    a, b, g = (LINK_XYZ[n] for n in (100, 101, 102))
+    same = lambda p, q, dofs: [{(p, d): 1.0, (q, d): -1.0} for d in dofs]
+    turn = lambda dirs: [{**{(101, d + 4): e[d] for d in range(3)}, **{(100, d + 4): -e[d] for d in range(3)}}
+                         for e in dirs]
+    rigid, pin = _follow_rows(100, a, {101: b}, rot=True), _follow_rows(100, a, {101: b})
+    third = _follow_rows(102, g, {100: a, 101: b}, rot=True)
+    axis = _unit([q - p for p, q in zip(a, b)])
+    conn = lambda typ: ("*ELEMENT, TYPE=CONN3D2, ELSET=LINK\n900, 100, 101\n*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, "
+                        f"0., 1., 0.\n*CONNECTOR SECTION, ELSET=LINK\n{typ},\nORI,\n")
+    equation = lambda dofs: "".join(f"*EQUATION\n2\n101, {d}, 1., 100, {d}, -1.\n" for d in dofs)
+    tie = "*NSET, NSET=RT\n{}\n*RIGID BODY, REF NODE={}, {} NSET=RT\n"
+    return {
+        "MPC BEAM": ("*MPC\nBEAM, 101, 100\n", rigid), "MPC BEAM, turned round": ("*MPC\nBEAM, 100, 101\n", rigid),
+        "MPC BEAM to a third node": ("*MPC\nBEAM, 100, 102\nBEAM, 101, 102\n", third),
+        "MPC TIE": ("*MPC\nTIE, 101, 100\n", same(101, 100, range(1, 7))),
+        "MPC TIE to a third node": ("*MPC\nTIE, 100, 102\nTIE, 101, 102\n",
+                                    same(100, 102, range(1, 7)) + same(101, 102, range(1, 7))),
+        "MPC PIN": ("*MPC\nPIN, 101, 100\n", same(101, 100, (1, 2, 3))),
+        "MPC LINK": ("*MPC\nLINK, 101, 100\n", [{**{(101, d + 1): axis[d] for d in range(3)},
+                                               **{(100, d + 1): -axis[d] for d in range(3)}}]),
+        "RIGID BODY, TIE NSET": (tie.format("101,", 100, "TIE"), rigid),
+        "RIGID BODY, PIN NSET": (tie.format("101,", 100, "PIN"), pin),
+        "RIGID BODY of a third node": (tie.format("100, 101", 102, "TIE"), third),
+        "BEAM": (conn("BEAM"), rigid), "WELD": (conn("WELD"), rigid), "JOIN": (conn("JOIN"), pin),
+        "HINGE": (conn("HINGE"), pin + turn(LINK_AXES[1:])),
+        "EQUATION": (equation(range(1, 7)), same(101, 100, range(1, 7))),
+        "EQUATION on 1-5": (equation(range(1, 6)), same(101, 100, range(1, 6))),
+        "a kinematic coupling": ("*SURFACE, TYPE=NODE, NAME=SK\n101,\n*COUPLING, CONSTRAINT NAME=CK, REF NODE=100, "
+                                 "SURFACE=SK\n*KINEMATIC\n", rigid),
+    }
+
+
+def test_linked_reference_nodes_turn_together():
+    # two couplings or rigid bodies whose reference nodes are joined: each reference node got a
+    # ROT NODE of its own and nothing tied the two rotations, so a link that Abaqus lets pass
+    # moments (*MPC BEAM or TIE, a rigid body, a BEAM, WELD or HINGE connector, *EQUATIONs on DOFs
+    # 4-6, another coupling) turned freely in ccx, with exit code 0 and no warning.  What the
+    # converted deck makes ccx hold on the coupled nodes is compared with the constraints
+    # written out here, for each link and each pair (validate_with_ccx.py linked_couplings)
+    members = set(LINK_FACES[100] + LINK_FACES[101])
+    bad = []
+    for name, (cards, rows) in _reference_links().items():
+        for kinds in ("DD", "KD", "DK", "KK", "RR", "RD"):
+            body, conv, rep = convert_str(_linked_deck(kinds, cards))
+            want = _face_rows(kinds[0], 100, 100) + _face_rows(kinds[1], 101, 101) + rows
+            ok, ranks = _same_constraints(body, want, members)
+            if not ok or conv.reduced_physics:
+                bad.append((name, kinds, ranks, conv.reduced_physics))
+    assert not bad, bad
+
+
+def test_linked_reference_nodes_with_a_transform():
+    # the same with the reference nodes in axes of their own (*TRANSFORM), for which ccx picks
+    # the global DOF it eliminates itself: a HINGE between them lost a row ('zero coefficient on the
+    # dependent side'), a TIE or a rigid body gave a mechanism
+    members = set(LINK_FACES[100] + LINK_FACES[101])
+    a, b = (-0.36, 0.48, 0.8), (0.8, 0.6, 0.)
+    bad = []
+    links = _reference_links()
+    for name in ("MPC BEAM", "MPC TIE", "RIGID BODY, TIE NSET", "WELD", "HINGE", "JOIN"):
+        for turned in ("100,", "101,", "100, 101"):
+            axes = f"*NSET, NSET=NT\n{turned}\n*TRANSFORM, NSET=NT\n" + ", ".join(map(str, a + b)) + "\n"
+            for kinds in ("DD", "KD", "KK", "RR"):
+                body, conv, rep = convert_str(_linked_deck(kinds, links[name][0], axes))
+                want = _face_rows(kinds[0], 100, 100) + _face_rows(kinds[1], 101, 101) + links[name][1]
+                ok, ranks = _same_constraints(body, want, members)
+                if not ok or conv.reduced_physics:
+                    bad.append((name, turned, kinds, ranks, conv.reduced_physics))
+    assert not bad, bad
+
+
+def test_kinematic_couplings_of_different_dofs_on_one_reference_node():
+    # two kinematic couplings of different translations on one reference node, or on linked ones:
+    # ccx keeps a rotation per coupling, so they turned apart (48 to 190 % off, flagged as reduced
+    # physics on one node and silent on linked ones)
+    members = set(LINK_FACES[100] + LINK_FACES[101])
+    beam = _reference_links()["MPC BEAM"]
+    for dofs in (("1, 1", "2, 3"), ("1, 3", "3, 3"), ("1, 2", "1, 6")):
+        pick = [[UNIT3[d - 1] for d in range(int(s[0]), min(int(s[-1]), 3) + 1)] for s in dofs]
+        for one in (True, False):
+            body, conv, rep = convert_str(_linked_deck("KK", "" if one else beam[0], one=one, dofs=dofs))
+            want = _face_rows("K", 100, 100, pick[0])
+            if one:
+                xyz = _cubes_xyz()
+                want += _follow_rows(100, LINK_XYZ[100], {n: xyz[n] for n in LINK_FACES[101]}, dirs=pick[1])
+            else:
+                want += _face_rows("K", 101, 101, pick[1]) + beam[1]
+            assert _same_constraints(body, want, members) == (True, (len(pick[0] + pick[1]) * 4 - 6,) * 3), (dofs, one)
+            assert not conv.reduced_physics, (dofs, one)
+
+
+def _ccx_cascade(eqs, sweeps=60):
+    """ccx's cascade.c on *EQUATIONs [(node, DOF, coefficient), ...], the first term eliminated: each
+    sweep puts, into each equation, the equation of the first other term that one eliminates, as
+    that stands, and drops coefficients below 1e-10.  (sweeps it took or None, the smallest
+    coefficient left on an eliminated DOF, the most terms of an equation)"""
+    rows = [{(n, d): c for n, d, c in eq} for eq in eqs]
+    own = [eq[0][:2] for eq in eqs]
+    of = {q: i for i, q in enumerate(own)}
+    assert len(of) == len(eqs)
+    least, most = 1.0, 0
+    for sweep in range(sweeps):
+        busy = False
+        for i, r in enumerate(rows):
+            q = next((q for q in r if q in of and q != own[i]), None)
+            if q is None:
+                continue
+            busy = True
+            c, by = r.pop(q), rows[of[q]]
+            for k, v in by.items():
+                if k != q:
+                    r[k] = r.get(k, 0.0) - c * v / by[q]
+            rows[i] = r = {k: v for k, v in r.items() if abs(v) >= 1e-10}
+            least, most = min(least, abs(r.get(own[i], 0.0))), max(most, len(r))
+            if own[i] not in r:         # 'zero coefficient on the dependent side'
+                return None, 0.0, most
+        if not busy:
+            return sweep, least, most
+    return None, least, most
+
+
+def _facing_plates(n, link, one=False):
+    """Two plates of n x n elements that face each other, a distributing coupling on each, their
+    reference nodes 9001 and 9002 (``one``: 9001 for both)."""
+    m = n + 1
+    node = lambda b, k, j, i: 10000 * b + 1000 * k * 5 + m * j + i + 1
+    text = "*NODE\n9001, 5., 5., 4.\n9002, 5., 5., 5.\n"
+    text += "".join(f"{node(b, k, j, i)}, {10. * i / n!r}, {10. * j / n!r}, {6. * b + 1.5 * k}\n"
+                    for b in (0, 1) for k in (0, 1) for j in range(m) for i in range(m))
+    for b in (0, 1):
+        text += f"*ELEMENT, TYPE=C3D8, ELSET=E{b}\n" + "".join(
+            f"{10000 * b + n * j + i + 1}, " + ", ".join(str(node(b, k, j + p, i + q)) for k in (0, 1)
+                                                         for p, q in ((0, 0), (0, 1), (1, 1), (1, 0))) + "\n"
+            for j in range(n) for i in range(n))
+        text += (f"*SOLID SECTION, ELSET=E{b}, MATERIAL=M\n*SURFACE, NAME=S{b}\nE{b}, S{2 - b}\n*COUPLING, "
+                 f"CONSTRAINT NAME=C{b}, REF NODE={9001 if one or not b else 9002}, SURFACE=S{b}\n*DISTRIBUTING\n")
+    return (text + link + "*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n*STEP\n*STATIC\n*CLOAD\n"
+            f"{node(1, 1, 0, 0)}, 3, 10.\n*END STEP\n"), [node(b, 1 - b, j, i) for b in (0, 1) for j in range(m) for i in range(m)]
+
+
+def test_large_couplings_on_shared_or_linked_reference_nodes():
+    # two distributing couplings on one reference node (or on joined ones), 121 nodes a surface:
+    # the equations held each other's eliminated DOFs (the converter's own reduction stopped after 500
+    # terms and wrote what it had), ccx's substitution multiplied weights of 1 / nodes until
+    # nothing was left of the coefficient on the eliminated DOF, and it went on without end or
+    # solved another model.  Now its substitution ends, on coefficients of the size written,
+    # and each equation stays short: nodes that stand for groups of the surface's nodes carry
+    # the sums (validate_with_ccx.py large_shared_coupling)
+    for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
+        deck, surface = _facing_plates(10, link, one)
+        body, conv, rep = convert_str(deck)
+        eqs = _equation_terms(body)
+        ends, least, most = _ccx_cascade(eqs)
+        assert ends is not None and least > 1e-3 and most < 100, (one, ends, least, most)
+        assert max(map(len, eqs)) < 60 and not conv.reduced_physics and "[WARN" not in rep.text()
+    # the same constraints as the two couplings' own: on 25 nodes a surface, written out here
+    for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
+        deck, surface = _facing_plates(4, link, one)
+        body, conv, rep = convert_str(deck)
+        assert _ccx_cascade(_equation_terms(body))[0] is not None
+        assert len(_constraints_on(_ccx_constraints(body), set(surface))) == 6
+
+
+def test_large_surface_constraints_through_group_nodes():
+    # the group nodes of a large surface change no constraint: the reference node's motion is
+    # still the weighted mean motion of all its nodes
+    deck, surface = _facing_plates(10, "", True)
+    body, conv, rep = convert_str(deck)
+    xyz = {n: tuple(map(float, conv.geom.nodes[n])) for n in surface}
+    plans = conv.summary().distributing_couplings
+    assert len(plans) == 2
+    # any rigid motion of both surfaces passes, and one surface turned against the other does not
+    rows = _ccx_constraints(body)
+    want = _constraints_on(rows, set(surface))
+    assert len(want) == 6
+    turn, move = (0.3, -0.2, 0.5), (1., 2., -3.)
+    rigid = {n: [a + b for a, b in zip(move, _cross(turn, x))] for n, x in xyz.items()}
+    off = lambda u: max(abs(sum(c * u[n][d - 1] for (n, d), c in r.items())) / max(map(abs, r.values())) for r in want)
+    assert off(rigid) < 1e-6
+    half = {n: v if n < 9000 else [0., 0., 0.] for n, v in rigid.items()}
+    assert off(half) > 1e-3
+
+
+def test_equations_too_large_to_check_are_flagged():
+    # the check of the equations against each other works within a number of term updates; a model
+    # beyond it (none known) is written as it stands, with a warning and as reduced physics
+    old = A.Converter.EQUATION_WORK
+    try:
+        A.Converter.EQUATION_WORK = 100
+        body, conv, rep = convert_str(_facing_plates(4, "", True)[0])
+    finally:
+        A.Converter.EQUATION_WORK = old
+    assert "equations too large to check for dependence on each other" in conv.reduced_physics
+    assert "[WARN" in rep.text()
+
+
+def test_explicit_step_with_dependent_rigid_constraints_is_flagged():
+    # ccx's explicit solver stops where a rigid constraint and another one hold each other's DOFs
+    # ('*ERROR in nonlingeo: linear and nonlinear MPC's depend on each other'); nothing said so
+    step = "*Dynamic, explicit\n, 1e-5"
+    flag = "rigid constraints that depend on each other in an explicit deck (ccx stops)"
+    for kinds in ("KK", "RR"):
+        for link in ("MPC BEAM", "EQUATION"):
+            body, conv, rep = convert_str(_linked_deck(kinds, _reference_links()[link][0], step=step))
+            assert flag in conv.reduced_physics and "depend on each other" in rep.text(), (kinds, link)
+        body, conv, rep = convert_str(_linked_deck(kinds, "", step=step))
+        assert flag not in conv.reduced_physics, kinds
+        body, conv, rep = convert_str(_linked_deck(kinds, _reference_links()["MPC BEAM"][0]))
+        assert flag not in conv.reduced_physics, kinds
+
+
+def test_cascade_ends_follows_ccx():
+    # two equations in a circle whose coefficients shrink to nothing do not end, others do
+    q = [(1, 1), (2, 1), (3, 1)]
+    assert A.cascade_ends([[(q[0], 1.0), (q[1], 0.5)], [(q[1], 1.0), (q[0], 0.5)]])
+    assert not A.cascade_ends([[(q[0], 1.0), (q[1], 1.0)], [(q[1], 1.0), (q[0], 1.0)]])
+    small = [[(q[0], 1.0), (q[1], 1.0 - 1e-6)], [(q[1], 1.0), (q[0], 1.0)]]
+    assert not A.cascade_ends(small)
+    assert A.cascade_ends([[(q[0], 1.0), (q[1], 1.0)], [(q[1], 1.0), (q[2], 1.0)]])
+
+
+def test_strong_groups_split_near_and_solve_for():
+    assert sorted(map(sorted, A.strong_groups({1: [2], 2: [3], 3: [1], 4: [1], 5: [6], 6: [5], 7: [7]}))) == \
+        [[1, 2, 3], [5, 6]]
+    xyz = [(float(i % 10), float(i // 10), 0.) for i in range(50)]
+    groups = A.split_near(list(range(50)), xyz, 8)
+    assert sorted(i for g in groups for i in g) == list(range(50)) and max(map(len, groups)) <= 8
+    assert all(max(xyz[i][k] for i in g) - min(xyz[i][k] for i in g) <= 5 for g in groups for k in (0, 1))
+    # rows reduced to unit columns span the same space, and no column taken twice
+    rng = random.Random(1)
+    rows = [[rng.uniform(-1, 1) for _ in range(12)] for _ in range(3)]
+    new = [list(r) for r in rows]
+    cols = A.solve_for(new, [i // 4 for i in range(12)], [i != 5 for i in range(12)], 0.1, 2.0, 8.0)
+    assert len(set(cols)) == 3 and 5 not in cols
+    assert all(abs(new[i][c] - (i == j)) < 1e-12 for i in range(3) for j, c in enumerate(cols))
+    assert len(A.row_basis(rows + new)[1]) == 3
+    assert max(abs(v) for r in new for v in r) <= 8.0
 
 
 if __name__ == "__main__":
