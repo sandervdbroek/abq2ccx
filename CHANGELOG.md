@@ -129,7 +129,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     4-6 or a further coupling join two reference nodes, equations now tie these rotations (for a
     `HINGE`, two of the three). They were left free of each other, silently, for 11 to 13 of 23 ways
     of joining two nodes. `PIN`, `LINK`, `JOIN` and `PIN NSET` still leave them free, as in Abaqus.
-    New check `linked_couplings` (76 pairs).
+    A `*BOUNDARY` on the rotation of a reference node that an `*MPC` line (its first node) or a kinematic
+    coupling eliminates is left out with a warning, as Abaqus/Standard ignores it (by analogy with the
+    translations measured there, and as beam and shell nodes already had it). New check
+    `linked_couplings` (76 pairs).
   * *Large surfaces.* The equations of two couplings on one reference node hold each other's
     eliminated degrees of freedom. ccx substitutes them one term at a time, without rescaling, and
     compares what is left with an absolute 1e-10: with weights of 1 / nodes that fails from about 100
@@ -139,7 +142,8 @@ entries. The GitHub release notes use the same section. A version with many chan
     something other than a load uses gets nodes that stand for groups of the surface's nodes, 8 at
     a time: the constraint is the same, but ccx no longer couples every node with every other one
     (441 nodes a surface: 1.1 s for 12 s; 1,681: 4 s, where the full form took more than 10 minutes and
-    8 GB; 5,041: 10 s and 740 MB). New check `large_shared_coupling`.
+    8 GB; 5,041: 10 s and 740 MB). Plane couplings keep the full form (301 nodes an edge: 4 s; 501:
+    22 s). New check `large_shared_coupling`.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single

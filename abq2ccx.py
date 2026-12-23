@@ -36035,12 +36035,12 @@ class _Constraints:
         """The reference nodes of kinematic couplings that a constraint ties in rotation to
         another such node, or to one whose rotation a *BOUNDARY holds (_rotation_links, an
         *EQUATION's rotation terms, a connector), or that have a *TRANSFORM and are tied to a
-        node some other constraint or a moment turns: ``_kin_linked``.  ccx's coupling eliminates its reference node's DOFs 4-6 itself, so
-        an equation can hold them as further terms only and never tie two of them ('*ERROR in
-        cascade: ... two different MPC's'), and in equations ccx does not turn DOFs 4-6 by the
-        *TRANSFORM; _plan_kinematic_rot_nodes writes such couplings with a ROT NODE instead,
-        whose DOFs 1-3 are free to be tied.  Also those of couplings of different translations
-        on one node."""
+        node some other constraint or a moment turns: ``_kin_linked``.  ccx's coupling eliminates
+        its reference node's DOFs 4-6 itself, so an equation can hold them as further terms only
+        and never tie two of them ('*ERROR in cascade: ... two different MPC's'), and in equations
+        ccx does not turn DOFs 4-6 by the *TRANSFORM; _plan_kinematic_rot_nodes writes such
+        couplings with a ROT NODE instead, whose DOFs 1-3 are free to be tied.  Also those of
+        couplings of different translations on one node."""
         own = set(self._shell_nodes) | set(self._beam_nodes)        # (knots: their BCs move, _rotation_ties)
         kin = self._kinematic_refs(blocks) - own
         self._kin_linked = set()
