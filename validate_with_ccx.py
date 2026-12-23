@@ -25834,6 +25834,128 @@ def check_abaqus_elgen_direction(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def offset_joint_deck(joint, load="", twin=False, step="Static", sides=False):
+    """Two S4 strips 1 wide and 0.1 thick (E 1e7, nu 0), A (OFFSET=SPOS) along x from its clamped end to x = 5, B lapped
+    on its last four elements (OFFSET=SNEG: face on face), on its end (butt) or upright on it at x = 4 (T; both
+    OFFSET=SPOS), joined by a *TIE of B's nodes, face or edge (the second word of ``joint``), or as ``twin`` by *MPC,
+    BEAM node by node."""
+    form, kind = joint.split()[1], joint.split()[0]
+    n = 14 if kind == "lap" else 10
+    at = {"lap": lambda i: (3 + i / 2, 0.0), "butt": lambda i: (5 + i / 2, 0.0), "T": lambda i: (4.0, i / 2)}[kind]
+    deck = ["*NODE"] + [f"{100 * j + i + 1}, {i / 2}, {j / 2}, 0." for j in range(3) for i in range(11)]
+    deck += [f"{1000 + 100 * j + i + 1}, {at(i)[0]}, {j / 2}, {at(i)[1]}" for j in range(3) for i in range(n + 1)]
+    for name, o, m in (("A", 0, 10), ("B", 1000, n)):
+        deck.append(f"*ELEMENT, TYPE=S4, ELSET={name}")
+        deck += [", ".join(map(str, [o + 100 * j + i + 1] + [o + 100 * b + a + 1 for a, b in (
+            (i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))])) for j in range(2) for i in range(m)]
+        deck += [f"*SHELL SECTION, ELSET={name}, MATERIAL=M, OFFSET={'SNEG' if o and kind == 'lap' else 'SPOS'}", "0.1"]
+    lapped = range(5) if kind == "lap" else range(1)
+    slave = [1000 + 100 * j + i + 1 for i in lapped for j in range(3)]
+    if twin:
+        shift = {"lap": 6, "butt": 10, "T": 8}[kind]
+        deck += ["*MPC"] + [f"BEAM, {s}, {s - 1000 + shift}" for s in slave]
+    else:
+        deck += {"nodes": ["*SURFACE, NAME=SS, TYPE=NODE"] + [f"{s}, 1." for s in slave],
+                 "face": ["*SURFACE, NAME=SS"] + [f"{1000 + 100 * j + i + 1}, SNEG" for j in range(2) for i in range(4)],
+                 "edge": ["*SURFACE, NAME=SS", "1001, E4", "1101, E4"]}[form]
+        deck += ["*SURFACE, NAME=MS"] + (["10, E2", "110, E2"] if joint == "butt edge" else ["A, SPOS"])
+        deck += ["*TIE, NAME=T1, ADJUST=NO, POSITION TOLERANCE=0.12", "SS, MS"]
+    tip = [1000 + 100 * j + n + 1 for j in range(3)]
+    deck += ["*NSET, NSET=TIP", f"{tip[1]}", "*MATERIAL, NAME=M", "*ELASTIC", "10000000., 0.", "*DENSITY", "0.001",
+             "*BOUNDARY", "1, 1, 6", "101, 1, 6", "201, 1, 6"]
+    if sides:
+        held = [o + 200 * j + i + 1 for o, m in ((0, 10), (1000, n)) for j in range(2) for i in range(m + 1) if o or i]
+        deck += [f"{x}, 2, 2" for x in held if not (twin and x in slave)]
+    dof = {"along": 3 if kind == "T" else 1, "across": 1 if kind == "T" else 3}.get(load)
+    return "\n".join(deck + ["*STEP"] + (["*FREQUENCY", "1"] if step == "Frequency" else [
+        "*STATIC", "*CLOAD", f"{tip[0]}, {dof}, 0.25", f"{tip[1]}, {dof}, 0.5", f"{tip[2]}, {dof}, 0.25",
+        "*NODE PRINT, NSET=TIP", "U"]) + ["*END STEP", ""])
+
+
+@check("offset_shell_ties", "shells with a section OFFSET tied to each other: lap, T and butt joints with the load along and "
+       "across the shells, sides held and in a *FREQUENCY step, against the strips joined node by node by *MPC, BEAM; a "
+       "joint that is a hinge in ccx is warned of and flagged")
+def check_offset_shell_ties(ccx, env, tmp, shared):
+    # tolerances: what ccx's tie leaves of the joint (it ties no rotations, and the two faces of an edge)
+    runs = [("lap nodes", "along", 3e-3, {}), ("lap nodes", "across", 1.2e-2, {}), ("lap face", "along", 3e-3, {}),
+            ("lap face", "along", 3e-3, {"sides": True}), ("T edge", "along", 1e-3, {}), ("T edge", "across", 2e-2, {}),
+            ("butt edge", "along", 1e-3, {}), ("butt edge", "across", 1e-3, {}), ("butt edge", "along", 1e-3, {"sides": True}),
+            ("lap nodes", "", 5e-3, {"step": "Frequency"}), ("lap face", "", 5e-3, {"step": "Frequency", "sides": True}),
+            ("T edge", "", 5e-3, {"step": "Frequency"})]
+    bad, worst = [], ("", 0.0)
+    for joint, load, tol, how in runs:
+        def read(dat, col=0 if joint[0] == "T" else 2):
+            if how.get("step"):
+                return dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")
+            return [u[col] for u in dat_displacements(dat).values()]
+        name = " ".join([joint, load or "*FREQUENCY"] + (["with its sides held"] if how.get("sides") else []))
+        tag = "offset_tie_" + re.sub(r"\W+", "_", name)
+        got, want = (shared["review_run"](offset_joint_deck(joint, load, twin, **how), tag + "_twin" * twin, read)
+                     for twin in (False, True))
+        err = abs(ccx_ratio(got[0], want[0]) - 1) if got and want else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name}: {got and got[0]} for {want and want[0]}")
+    # one row of nodes: ccx's tie is a hinge; the pull no longer turns it (1.8e6 with the hinge at the midsurface)
+    hinge = offset_joint_deck("butt nodes", "along")
+    said = A.convert_text(hinge, ccx_version=TARGET)
+    flagged = "this joint turns freely in ccx" in " ".join(said.report.text().split()) and \
+        any("turns freely" in r for r in said.reduced_physics)
+    got = shared["review_run"](hinge, "offset_tie_hinge", lambda dat: [abs(u[2]) for u in dat_displacements(dat).values()])
+    if not (flagged and got and got[0] < 3e-3):
+        bad.append(f"butt nodes: {got}, " + ("flagged" if flagged else "not flagged"))
+    print(f"{'FAIL' if bad else 'PASS'}  offset_shell_ties (strips with an OFFSET tied by nodes, faces and edges against "
+          f"*MPC, BEAM): {len(runs) - len(bad)} of {len(runs)} within their tolerance, at most {worst[1]:.2f} of it off "
+          f"({worst[0]}); one row of nodes, a hinge in ccx: flagged" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+@check("offset_knots_nlgeom", "supports and loads of shells with a section OFFSET in an NLGEOM step: a strip clamped at one end "
+       "and pinned at the other against bricks, and beside a clamped strip, whose mean rotations spoil ccx's knots; "
+       "beside a rigid body on shell nodes, a turned support or an equation the midsurface, flagged")
+def check_offset_knots_nlgeom(ccx, env, tmp, shared):
+    # an S4 strip is its own expansion in bricks (1e-3); the rest is one deck's strip against another's
+    def beside(tail=()):                    # a second strip, on plain nodes
+        return ["*NODE"] + [f"{8001 + 100 * j + i}, {i / 2}, {5 + j}, 0." for j in range(2) for i in range(3)] + [
+            "9000, 2., 5.5, 0.", "*ELEMENT, TYPE=S4, ELSET=EB", "8001, 8001, 8002, 8102, 8101", "8002, 8002, 8003, 8103, 8102",
+            "*SHELL SECTION, ELSET=EB, MATERIAL=M", "0.1", "*BOUNDARY", "8001, 1, 6", "8101, 1, 6", *tail]
+    rigid = ["*NSET, NSET=NB", "8003, 8103", "*RIGID BODY, REF NODE=9000, PIN NSET=NB"]
+    press, pull = ["0.1, 1.", "*DLOAD", "EALL, P, 0.01"], ["0.1, 1.", "*CLOAD", "RIGHT, 1, 1."]
+    pins, clamp = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
+    turned = ["*TRANSFORM, NSET=RIGHT", "0.8, 0.6, 0., -0.6, 0.8, 0."]
+    equation = [t for n in (21, 1021, 2021) for t in ("*EQUATION", "2", f"{n}, 1, 1., 9000, 1, -1.")]
+    mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
+
+    def run(name, bc, load, flag=False, **how):
+        deck = abaqus_offset_strip(bc, load, nl=", NLGEOM", **how)
+        got = shared["review_run"](deck, "offset_nl_" + re.sub(r"\W+", "_", name), mid)
+        flags = [r for r in A.convert_text(deck, ccx_version=TARGET).reduced_physics if "with an OFFSET (ccx takes them at the midsurface)" in r]
+        if bool(flags) != flag:
+            bad.append(f"{name} {'not ' if flag else ''}flagged")
+        return got or [math.nan] * 2
+    bad: list = []
+    whole = [f"{100000 * k + 1000 * j + 1}, 1, 3" for k in range(2) for j in range(3)] + ["RIGHT, 1, 3"]
+    bricks = run("bricks", whole, ["0.1, 1.", "*DSLOAD", "TOP, P, -0.01"], typ="C3D8I")
+    pinned, flat = run("pinned", pins, press), run("pinned, no offset", pins, press, offset="0.")
+    pulled = run("pulled", clamp, pull)
+    runs = [("clamped and pinned", run("clamped and pinned", clamp + pins[1:], press)[0], bricks[0], 1e-3),
+            ("beside a clamped strip", run("beside a clamped strip", pins, press, line=beside())[0], pinned[0], 1e-4),
+            ("pulled beside a rigid body", run("pulled beside a rigid body", clamp, pull, line=beside(rigid))[1], pulled[1], 1e-4),
+            ("beside a rigid body", run("beside a rigid body", pins, press, True, line=beside(rigid))[0], flat[0], 1e-4),
+            ("turned support", run("turned support", pins, press, True, line=turned)[0], flat[0], 1e-4),
+            ("pulled by equations", run("pulled by equations", clamp, ["0.1, 1.", "*CLOAD", "9000, 1, 3."], True,
+                                        line=["*NODE", "9000, 12., 0., 0.", *equation, "*BOUNDARY", "9000, 2, 3"])[1], None, 1e-9)]
+    for name, got, want, tol in runs:
+        err = abs(got) if want is None else abs(ccx_ratio(got, want) - 1)
+        if not err < tol:
+            bad.append(f"{name} {got} for {want}")
+    print(f"{'FAIL' if bad else 'PASS'}  offset_knots_nlgeom (a strip with OFFSET=SPOS, NLGEOM): clamped and pinned "
+          f"{runs[0][1]:.5g}, bricks {bricks[0]:.5g}; pinned {pinned[0]:.5g}, the same beside a clamped strip "
+          f"{runs[1][1]:.5g}; beside a rigid body on shell nodes or with a turned support as without an offset, "
+          f"{flat[0]:.5g}, flagged" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
 @check("abaqus_static_dashpot", "a dashpot in a *STATIC step, where ccx has none (flagged): reference case dashpot_static against "
        "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density")
 def check_abaqus_static_dashpot(ccx, env, tmp, shared):

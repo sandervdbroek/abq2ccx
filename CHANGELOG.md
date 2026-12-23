@@ -83,7 +83,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   shell acts there, so it also bends the shell. CalculiX took them at the middle: a strip pinned at
   both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
   makes them act at the nodes, also for springs, equations, couplings, point masses and surface
-  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again.
+  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. With large
+  displacements, contact or plasticity this is not always possible, and where two shells are tied the joint may
+  turn freely in CalculiX: the report says so and what helps.
 * **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
   pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
@@ -164,6 +166,21 @@ entries. The GitHub release notes use the same section. A version with many chan
   at the midsurface (along the normal, or with the rotation held) get none. Where knot beams stop ccx (a
   deck with an explicit step or `U1` beams), and for `EDNOR` edge loads, the converter warns and reports reduced
   physics. New check `abaqus_shell_offset`.
+* **Such knot beams in steps ccx iterates** (`NLGEOM`, contact, plasticity). ccx takes a held node off the
+  midsurface wrongly where its nonlinear constraints and others depend on each other, wherever those are in the model:
+  it stops ("too many cutbacks") or gives a wrong answer without a message. Its mean rotations, which hold the
+  rotations of plain shell and beam nodes, are such constraints: in these decks the clamped nodes get knot beams too
+  (a strip clamped at one end and pinned at the other: 0.005102, as with `C3D8I` bricks). Beside a tie, a rigid
+  body, a coupling or an equation on shell nodes, or with a support along the axes of a `*TRANSFORM`, no form is
+  right: the held nodes stay at the midsurface, warned, reduced physics. An offset shell tied to a solid, right in
+  a linear step, is wrong in such a step (9.7e-4 for 1.73e-3, or ccx stops): now warned, reduced physics. New
+  check `offset_knots_nlgeom`.
+* **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in one row
+  or nearer the master's face than the midsurface does, so that the joint and the load act in one surface: strips lapped and pulled -7.815e-4,
+  joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). Nodes tied by a face or an edge get none, since ccx's tie
+  leaves such nodes out (a supported one is warned of, reduced physics). A row of nodes tied to a shell is a
+  hinge in ccx, which ties no rotations: a load that turns it gives displacements without bound. The report now
+  says so in plain words, as it says when a tied edge holds the rotation. New check `offset_shell_ties`.
 * **`*SPRING` and `*DASHPOT` in axisymmetric models divided by 180.** ccx divides `*CLOAD` and `*MASS`
   by 180 where the model has `CAX` elements, not these two cards. Measured on Abaqus 2026: a
   `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and

@@ -38531,6 +38531,88 @@ def test_reactions_and_stresses_beside_abaqus():
     assert ring_rf == {"RP": -4320.0, "CORNER": -540.0, "BOT": -12.0, "TOP": 12.0}      # (BOT, TOP: the .frd's)
 
 
+def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra=""):
+    # two S4 strips along x with an OFFSET, A (1, 2) from its CLAMP and B (3, 4) to its TIP, B on A's end: lapped by an
+    # element, end to end or as a T; the knots, the converter and its report
+    x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
+    nodes = "".join(f"{i + 1}, {i}., 0., 0.\n{i + 11}, {i}., 1., 0.\n" for i in range(3))
+    nodes += "".join(f"{i + 21}, {x[i]}, 0., {z[i]}\n{i + 31}, {x[i]}, 1., {z[i]}\n" for i in range(3))
+    slave = {"nodes": ", type=NODE\nSN", "face": "\n3, SNEG", "edge": "\n3, E4"}[form]
+    body, conv, rep = convert_str(
+        f"*Node\n{nodes}90, 9., 0., 0.\n*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n2, 2, 3, 13, 12\n"
+        "*Element, type=S4, elset=B\n3, 21, 22, 32, 31\n4, 22, 23, 33, 32\n*Nset, nset=CLAMP\n1, 11\n*Nset, nset=TIP\n23, 33\n"
+        f"*Nset, nset=SN\n21, 31{', 22, 32' if joint == 'lap' else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
+        f"*Shell Section, elset=B, material=M, offset=SPOS\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
+        f"*Surface, name=SS{slave}\n*Surface, name=MS\nA, SPOS\n" + (tie or "*Tie, name=T1, adjust=NO\nSS, MS\n")
+        + f"*Boundary\n{bc}\n" + _deck_step(step, load, head))
+    return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
+
+
+def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
+    pull, mid = "*Cload\nTIP, 1, 1.\n", "supports, loads or connections on {}shells with an OFFSET (ccx takes them at the midsurface)"
+    # tied as nodes, the reference surfaces together: the slave nodes are knots too, so that the joint
+    # and the load act in one surface (else the pull turns the joint: 1.8e6 for 3e-3)
+    knots, conv, text = _offset_strips(load=pull)
+    assert knots == [21, 22, 23, 31, 32, 33] and "this joint turns freely" not in text
+    assert mid.format("") not in conv.reduced_physics
+    # one row of nodes: a hinge in ccx whatever the converter writes; said plainly, reduced physics
+    for joint in ("butt", "T"):
+        knots, conv, text = _offset_strips(load=pull if joint == "butt" else "*Cload\nTIP, 3, 1.\n", joint=joint)
+        assert knots == [21, 23, 31, 33] and "*TIE T1: this joint turns freely in ccx. The slave nodes (SS) lie in one row" in text
+        assert any("a joint of shells that turns freely" in r for r in conv.reduced_physics), joint
+    # with NO ROTATION Abaqus' tie is that hinge
+    text = _offset_strips(joint="butt", tie="*Tie, name=T1, adjust=NO, no rotation\nSS, MS\n")[2]
+    assert "turns freely" not in text
+    # tied by an edge: whether it turns depends on the master behind the edge
+    assert "whether this joint holds the rotation depends on the master" in _offset_strips(joint="T", form="edge")[2]
+    # tied by the face: ccx's tie skips a knot's expanded nodes, so a held tied node gets none
+    knots, conv, text = _offset_strips(form="face", bc="CLAMP, 1, 6\n21, 2, 2")
+    assert not knots and "the joint comes loose" in text and mid.format("tied nodes of ") in conv.reduced_physics
+    assert _offset_strips(form="face", load=pull)[0] == [23, 33]
+
+
+def test_offset_knots_in_steps_ccx_iterates():
+    # a knot off the midsurface that a BC holds comes out wrong where ccx takes its MPCs apart in each
+    # iteration (nonlinear MPCs that depend on others): 'too many cutbacks', or a wrong answer
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    pins, both = "TIP, 1, 3", "CLAMP, 1, 6\nTIP, 1, 3"
+
+    def run(bc=both, load="*Dload\nB, P, 1.\n", extra="", head=", nlgeom", tie="** the strips apart\n", **how):
+        knots, conv, text = _offset_strips(tie, bc, load, head=head, extra=extra, **how)
+        return knots, mid in conv.reduced_physics, text
+    # the mean rotations that hold a plain clamped node are such MPCs, wherever it is: knots there too
+    knots, flagged, text = run()
+    assert knots == [1, 11, 23, 33] and not flagged and "ccx's own form of these conditions (mean rotations)" in text
+    assert run(head="")[0] == [23, 33] and run(extra="*Plastic\n1e3, 0.\n")[0] == [1, 11, 23, 33]
+    # ... only beside a knot that a BC holds
+    assert run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n")[0] == [23, 33]
+    # a rigid body or coupling on shell nodes anywhere: no knots on held nodes (the midsurface), flagged; a load's stay
+    for body in ("*Rigid Body, ref node=90, pin nset=SN\n", "*MPC\nBEAM, 21, 90\nBEAM, 31, 90\n",
+                 "*Surface, name=S9, type=NODE\nSN\n*Coupling, constraint name=C, ref node=90, surface=S9\n*Kinematic\n"):
+        knots, flagged, text = run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body)
+        assert flagged and not {1, 3, 11, 13} & set(knots), (body, knots)
+        assert "a rigid body or a coupling ties shell nodes" in text
+        assert {3, 13} <= set(run("CLAMP, 1, 6", "*Cload\n3, 1, 1.\n13, 1, 1.\n", body)[0]), body
+        assert {1, 3, 11, 13} <= set(run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body, head="")[0]), body
+    # nodes whose displacement an equation or a *TRANSFORM's BC eliminates: none on their shells; written
+    # with the other node first, the knot stays
+    for extra, want in (("*Equation\n2\n23, 1, 1., 90, 1, -1.\n", False), ("*Equation\n2\n90, 1, 1., 23, 1, -1.\n", True),
+                        ("*MPC\nPIN, 23, 90\n", False)):
+        knots, flagged, _ = run("CLAMP, 1, 6", extra=extra)
+        assert (23 in knots, flagged) == (want, not want), extra
+        assert 23 in run("CLAMP, 1, 6", extra=extra, head="")[0], extra
+    knots, flagged, _ = run(pins + "\n21, 1, 3\n31, 1, 3\nCLAMP, 1, 6", extra="*Transform, nset=TIP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n")
+    assert not knots and flagged
+    # tied as nodes: the joint's shells stay as they were, all of them
+    knots, flagged, _ = run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", tie="")
+    assert not knots and flagged
+    # an offset skin tied to a solid at its reference surface: ccx's tie eliminates the knots' displacements
+    said = "tied shells with an OFFSET in a step ccx iterates (wrong, or it stops)"
+    for step, want in ((S4_SKIN_STEP.replace("*Step", "*Step, nlgeom"), True), (S4_SKIN_STEP, False)):
+        _, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SPOS", step=step))
+        assert (said in conv.reduced_physics) == want == ("takes the arm from there" in " ".join(rep.text().split()))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
