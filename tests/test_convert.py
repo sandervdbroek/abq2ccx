@@ -36072,6 +36072,23 @@ def test_messages_claim_a_measurement_only_where_a_case_ran():
         assert what in words and seen in words and "*MPC BEAM" not in words, words
 
 
+def test_quadratic_face_functions():
+    # face_shape writes the 8-node functions out (no derivatives), and the way back from a point to a curved face's
+    # coordinates stops at the first step below 1e-8, whose error is its square
+    for n, face in ((8, ((0., 0.), (1., .1), (1.2, .9), (-.1, 1.), (.5, -.04), (1.15, .5), (.55, 1.05), (.01, .5))),
+                    (8, ((0., 0.), (1., 0.), (1., 1.), (0., 1.), (.5, 1e-7), (1., .5), (.5, 1.), (0., .5))),
+                    (6, ((0., 0.), (1., 0.), (0., 1.), (.5, -.03), (.52, .52), (.02, .5)))):
+        back = A.face_natural_any(face)
+        for a, b in ((.1, .2), (.7, .15), (.3, .3), (.0, .9), (1 / 3, 1 / 7)):
+            assert A.face_shape(n, a, b) == A._shape("area", n, a, b)[0]
+            N = A.face_shape(n, a, b)
+            assert math.dist(back(tuple(sum(w * p[k] for w, p in zip(N, face)) for k in (0, 1))), (a, b)) < 1e-12, (n, a, b)
+    m = [[4., 1., 0.], [1., 3., -1.], [2., 0., 5.]]
+    cols = A.small_solves(m, [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+    assert all(abs(sum(m[i][k] * cols[j][k] for k in range(3)) - (i == j)) < 1e-14 for i in range(3) for j in range(3))
+    assert A.small_solve(m, [0., 1., 0.]) == cols[1] and A.small_solves([[1., 2.], [2., 4.]], [[1., 0.]]) is None
+
+
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
     """A row of slave bricks (``flat``: CPE4), its nodes at ``slave`` along x, on two master blocks with nodes of their own;
     ``ties``: the *TIE cards on surfaces SA, SB (the masters) and SS (the slaves; ``split``: SS and ST, from that brick on)"""

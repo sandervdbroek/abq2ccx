@@ -6674,11 +6674,11 @@ def embed_weights(kind: str, n: int, xi: Sequence[float]) -> List[float]:
     return _solid_shape(n, *xi) if len(xi) == 3 else _shape("area", n, xi[0], xi[1])[0]
 
 
-def small_solve(m: Sequence[Sequence[float]], rhs: Sequence[float]) -> Optional[List[float]]:
-    """x with m x = rhs for a small dense matrix ``m`` (Gaussian elimination, partial
-    pivoting), or None where m is singular."""
-    k = len(rhs)
-    a = [list(map(float, m[i])) + [float(rhs[i])] for i in range(k)]
+def small_solves(m: Sequence[Sequence[float]], rhs: Sequence[Sequence[float]]) -> Optional[List[List[float]]]:
+    """The x with m x = b for each b of ``rhs`` and a small dense matrix ``m`` (Gaussian elimination,
+    partial pivoting), or None where m is singular."""
+    k = len(m)
+    a = [[*map(float, m[i]), *(float(b[i]) for b in rhs)] for i in range(k)]
     scale = max([abs(x) for r in a for x in r[:k]] or [0.0])
     for c in range(k):
         p = max(range(c, k), key=lambda r: abs(a[r][c]))
@@ -6689,10 +6689,19 @@ def small_solve(m: Sequence[Sequence[float]], rhs: Sequence[float]) -> Optional[
             f = a[r][c] / a[c][c]
             if f:
                 a[r] = [x - f * y for x, y in zip(a[r], a[c])]
-    x = [0.0] * k
-    for c in range(k - 1, -1, -1):
-        x[c] = (a[c][k] - sum(a[c][j] * x[j] for j in range(c + 1, k))) / a[c][c]
-    return x
+    out = []
+    for q in range(k, k + len(rhs)):
+        x = [0.0] * k
+        for c in range(k - 1, -1, -1):
+            x[c] = (a[c][q] - sum(a[c][j] * x[j] for j in range(c + 1, k))) / a[c][c]
+        out.append(x)
+    return out
+
+
+def small_solve(m: Sequence[Sequence[float]], rhs: Sequence[float]) -> Optional[List[float]]:
+    """small_solves with one right-hand side."""
+    x = small_solves(m, [rhs])
+    return x[0] if x is not None else None
 
 
 def _embed_map(kind: str, n: int, cols: Sequence[Sequence[float]], xi: Sequence[float]
@@ -7117,6 +7126,10 @@ def face_natural_2d(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) ->
 
 def face_shape(n: int, a: float, b: float) -> List[float]:
     """_shape "area" of a face of ``n`` nodes, without the derivatives."""
+    if n == 8:
+        p, q, r, s, aa, bb = 1 + a, 1 - a, 1 + b, 1 - b, 1 - a * a, 1 - b * b
+        return [q * s * (-a - b - 1) / 4, p * s * (a - b - 1) / 4, p * r * (a + b - 1) / 4, q * r * (b - a - 1) / 4,
+                aa * s / 2, p * bb / 2, aa * r / 2, q * bb / 2]
     return linear_face_shape(n, a, b) if n < 5 else _shape("area", n, a, b)[0]
 
 
@@ -7145,7 +7158,7 @@ def face_natural_any(P: Sequence[Tuple[float, float]]) -> Callable[[Tuple[float,
                 return a0, b0
             sa, sb = (j12 * fy - j22 * fx) / det, (j21 * fx - j11 * fy) / det
             a, b = a + sa, b + sb
-            if abs(sa) + abs(sb) < 1e-13:
+            if abs(sa) + abs(sb) < 1e-8:            # (each step's error is the square of the last: 1e-16 left)
                 return a, b
         return a0, b0
     return natural
@@ -41187,8 +41200,8 @@ class _Constraints:
                         Mi[k] += t * ph[k]
                     for k, v in enumerate(N):
                         r[k] += t * v
-            inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
-            if any(col is None for col in inv):
+            inv = small_solves(M, [[1.0 if r == k else 0.0 for r in range(k_s)] for k in range(k_s)])
+            if inv is None:
                 bad.update(sf)
                 continue
             used.append(sf)
@@ -41304,8 +41317,8 @@ class _Constraints:
                         M[i][k] += ph[i] * ph[k] * w
                     for k, v in enumerate(N):
                         R[o][i][k] += ph[i] * w * v
-            inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
-            if any(col is None for col in inv):
+            inv = small_solves(M, [[1.0 if r == k else 0.0 for r in range(k_s)] for k in range(k_s)])
+            if inv is None:
                 bad.update(se)
                 continue
             for i, n in enumerate(se):
