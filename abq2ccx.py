@@ -38465,7 +38465,7 @@ class _Constraints:
             self._knots.setdefault(n, nid)
             elems.append(eid)
         self.geom.add_to_elset(KNOT_SET, elems)
-        if self._knot_balance:              # (the set that carries the first beams' section: _knot_section)
+        if self.geom.elset(f"{KNOT_SET}_A"):    # (second beams are there: this set has the section, _knot_section)
             self.geom.add_to_elset(f"{KNOT_SET}_A", elems)
 
     def _knot_section(self) -> List[str]:
