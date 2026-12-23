@@ -25822,6 +25822,36 @@ def check_abaqus_elgen_direction(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("abaqus_static_dashpot", "a dashpot in a *STATIC step, where ccx has none (flagged): reference case dashpot_static against "
+       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density")
+def check_abaqus_static_dashpot(ccx, env, tmp, shared):
+    # tolerance 0.6 % against Abaqus, whose backward difference in 100 increments is 0.5 % above the exact
+    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that
+    def deck(proc, line="DASHPOT1"):
+        dash = ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "2, 2", "*DASHPOT, ELSET=D", "1", "1000."] if line == "DASHPOT1" else [
+            "*ELEMENT, TYPE=CONN3D2, ELSET=D", "2, 2, 9", "*CONNECTOR SECTION, ELSET=D, BEHAVIOR=B", "AXIAL,",
+            "*CONNECTOR BEHAVIOR, NAME=B", "*CONNECTOR DAMPING, COMPONENT=1", "1000."]
+        return "\n".join(["*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "9, 2., 0., 0.", "*ELEMENT, TYPE=T3D2, ELSET=E", "1, 1, 2",
+                          "*SOLID SECTION, ELSET=E, MATERIAL=M", "1.", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.", "*DENSITY",
+                          "1e-6", *dash, "*NSET, NSET=TIP", "2", "*BOUNDARY", "1, 1, 3", "9, 1, 3", "2, 2, 3",
+                          "*STEP, INC=200", f"*{proc}, DIRECT", "0.01, 1.", "*CLOAD", "2, 1, 1.",
+                          "*NODE PRINT, NSET=TIP, FREQUENCY=100", "U", "*END STEP", ""])
+    u = {}
+    for tag, args in {"static": ("STATIC",), "dynamic": ("DYNAMIC, APPLICATION=QUASI-STATIC",),
+                      "connector": ("DYNAMIC, APPLICATION=QUASI-STATIC", "CONN")}.items():
+        got = shared["review_run"](deck(*args), f"static_dashpot_{tag}", dat_displacements)
+        if not got:
+            return 1
+        u[tag] = got[2][0]
+    want, exact = 3.69711e-4, math.exp(-1) / 1000
+    ok = all(abs(u[k] / exact - 1) < 1e-4 and abs(u[k] / want - 1) < 6e-3 for k in ("dynamic", "connector"))
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_static_dashpot (a rod of stiffness 1000 with a dashpot of 1000 under a load ramped "
+          f"to 1): Abaqus 2026 3.697e-4, reference case dashpot_static; ccx's *STATIC {u['static']:.4g}, without the "
+          f"dashpot's force (flagged); a quasi-static *DYNAMIC step of a density of 1e-6 {u['dynamic']:.5g}, with a "
+          f"connector's damping {u['connector']:.5g} (exact {exact:.5g})")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

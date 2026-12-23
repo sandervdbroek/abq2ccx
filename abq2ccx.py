@@ -14098,8 +14098,18 @@ class _Mesh:
         return Block(b.keyword, OrderedDict((k, v) for k, v in b.params.items() if k != "NONLINEAR"), out)
 
     def _warn_dashpot_steps(self, blocks: List[Block]) -> None:
-        """DASHPOTA elements in *DYNAMIC steps where ccx 2.23 does not damp as Abaqus does
-        (probed): an explicit step ignores them entirely (a mass on a dashpot to ground under a
+        """DASHPOTA elements (the converter's too: DASHPOT1 / DASHPOT2, connector damping) in steps
+        where ccx does not damp as Abaqus does.  In quasi-static steps (*STATIC, *VISCO, *GEOSTATIC)
+        Abaqus' dashpots act with the velocity displacement increment / time increment ("can be
+        used in any stress analysis procedure", 2017 'Dashpots'); ccx assembles them in its dynamic
+        procedure only (nonlingeo.c, nmethod 4: *DYNAMIC, a transient coupled step) and says
+        nothing.  Measured on Abaqus 2026 (reference case dashpot_static, a rod of stiffness 1000 with
+        a dashpot of 1000 under a load ramped to 1): 3.697e-4; ccx 1e-3, as without it.  *DYNAMIC with
+        a density of 1e-6 gives 3.679e-4, the exact solution (Abaqus' has the error of its
+        backward difference), on loads that ramp; a load that jumps throws the massless model off
+        (-2.8e-3 for 6.3e-4), and gravity, frequencies and other steps need the real density: named in
+        the warning, not written.  A Riks step has no time, a perturbation step no increment.
+        In *DYNAMIC steps (probed): an explicit step ignores them entirely (a mass on a dashpot to ground under a
         constant force moved 2.0, undamped, where the implicit step gives the damped 0.19); a
         small-strain implicit step damps along the current line of the two nodes, where Abaqus
         projects the velocities onto the reference axis without NLGEOM (Abaqus 2017
@@ -14113,6 +14123,17 @@ class _Mesh:
         ends = {e: tuple(conn) for e, (typ, conn) in self.geom.elements.items()
                 if typ.upper() == "DASHPOTA" and len(conn) == 2}
         dyn = [st for st in self.steps if st.proc == "DYNAMIC"]
+        slow = [st for st in self.steps if (st.proc in ("STATIC", "VISCO") or st.motion_proc == "GEOSTATIC") and
+                not st.perturbation and not (st.procedure is not None and st.procedure.has("RIKS"))]
+        if ends and slow:
+            self.report.warn(f"{len(ends)} dashpot(s) (DASHPOTA element {min(ends)}{', ...' if len(ends) > 1 else ''}) "
+                             f"do nothing in quasi-static step(s) {', '.join(str(st.no) for st in slow)}: Abaqus' "
+                             f"dashpots act there too, with the velocity displacement increment / time increment, "
+                             f"ccx's in dynamic steps only (a rod with a dashpot under a ramped load: 3.7e-4, ccx "
+                             f"1e-3, measured on Abaqus 2026). Where their force matters, write the step as "
+                             f"*DYNAMIC, APPLICATION=QUASI-STATIC with a *DENSITY so small that inertia plays no "
+                             f"part (3.68e-4 there). Its loads must ramp: ccx overshoots one that jumps.", once=True)
+            self._reduces("dashpots in quasi-static steps (ccx has them in dynamic steps only)")
         if not ends or not dyn:
             return
         expl = [st.no for st in dyn if st.explicit]

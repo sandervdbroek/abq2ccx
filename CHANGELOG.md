@@ -93,6 +93,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   line says which way its section points. The converter also raised that node's number from element to
   element, as Abaqus does only with `ALL NODES`, so generated beams could bend about the wrong axis, or lose
   the direction with a warning.
+* **Dashpots in static steps are reported.** In Abaqus a dashpot also slows down a static step, for which it
+  is often used. CalculiX ignores dashpots there without a message, so an unstable model may behave
+  differently and a slowly loaded one move too far. The converter now warns and names a way to get them:
+  a slow dynamic step with hardly any mass.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -101,6 +105,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Dashpots and connector damping in `*STATIC`, `*VISCO` and `*GEOSTATIC` steps: warned, reduced physics.**
+  Measured on Abaqus 2026: a rod of stiffness 1000 with a `DASHPOT1` of 1000 under a load ramped to 1 moves
+  3.697e-4 (velocity = displacement increment / time increment); ccx gives 1e-3, as without the dashpot.
+  `*DYNAMIC, APPLICATION=QUASI-STATIC` with a density of 1e-6 gives 3.679e-4 on 2.23 and 2.24. The converter
+  does not write it by itself: a load that jumps goes wrong there, and gravity and frequency steps need the
+  real density. The documentation said ccx's dashpots act as Abaqus' do. New check `abaqus_static_dashpot`.
 * **`*ELGEN` raises a beam's direction node with `ALL NODES` only.** Measured on Abaqus 2026: a cantilever of
   three `B31`, 0.2 x 0.4, whose master element names one direction node, 0.00843; the conversion gave 0.0153
   where the raised node numbers existed and now gives 0.00828, as with the elements written out. `*ELCOPY` still

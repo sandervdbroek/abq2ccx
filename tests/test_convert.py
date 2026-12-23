@@ -6728,7 +6728,7 @@ def test_rotated_instance_turns_gaps_dashpots_and_constraint_axes():
     g = conv.geom.elements[3][1][1]                                          # (the ground node)
     assert f"*EQUATION\n2\n{g}, 2, 0.866025403784, {g}, 1, -0.5\n" in body      # u_g . R e2 = 0
     assert "connectors without an orientation of node a have the part's axes" in rep.text()
-    assert conv.reduced_physics == []
+    assert conv.reduced_physics == [STATIC_DASHPOTS]
     # a release the rotation keeps (about z: rotations 4, 5 stay 4, 5) and an unturned hinge
     body, conv, _ = convert_str(_instanced(ROT_PART2, "0., 0., 0., 0., 0., 1., 90.", tail=nl))
     assert "SURFACE=I_TOP\n*DISTRIBUTING\n1, 5\n" in body and "ABQ2CCX_AXES" not in \
@@ -14318,7 +14318,7 @@ def test_connector_damping_rigid_and_axial_components():
     assert len(dash) == 1 and dash[0][0] == h and g.nodes[dash[0][1]][0] < g.nodes[h][0]
     assert [conn for typ, conn in g.elements.values() if typ == "SPRINGA"] == dash
     assert all(f"{dash[0][1]}, {d}, {d}" in body for d in (1, 2, 3))
-    assert re.search(r"\*DASHPOT, ELSET=\S+\n4\.\n", body) and not rep.reduced
+    assert re.search(r"\*DASHPOT, ELSET=\S+\n4\.\n", body) and conv.reduced_physics == [STATIC_DASHPOTS]
     dyn = BUSH.format(typ="Cartesian", beh=beh).replace("*Static\n", "*Dynamic\n0.01, 1.\n")
     body, conv, rep = convert_str(dyn.replace("*Boundary\n", "*Element, type=MASS, elset=M\n20, 2\n*Mass, elset=M\n1.\n*Boundary\n"))
     assert "across their line" not in rep.text()                    # (its line cannot turn)
@@ -14525,7 +14525,7 @@ def test_jointc_springs_and_dashpots_on_beam_nodes():
     assert {(n, d) for n, d, _ in eqs[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
     assert "** abq2ccx: *SPRING option of the *JOINT above: written" in body
     assert "JOINTC" not in "".join(l for l in _live(body) if l.startswith("*ELEMENT"))
-    assert not rep.reduced, rep.text()
+    assert conv.reduced_physics == [STATIC_DASHPOTS], rep.text()
     body, conv, rep = convert_str(JOINTC_BEAMS.format(sec=GEN_SEC))
     assert conv._u1 and not conv.summary().knot_beams and len(_all_equations(body)) == 3
     assert {(n, d) for n, d, _ in _all_equations(body)[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
@@ -29255,7 +29255,7 @@ def test_dashpot_force_where_a_step_starts_with_the_end_moving():
     body, conv, _ = convert_str(DRAGGED_MASS.format("1., 0.") + amps + step.format("Static", bc.format("RAMP")) +
                                 step.format("Dynamic", bc.format("MORE")))
     assert _card_at(_step(body, 2), "*AMPLITUDE, NAME=ABQ2CCX_DASH1") == ["0, 0.5, 2, 0.5"]
-    assert not conv.reduced_physics
+    assert conv.reduced_physics == [STATIC_DASHPOTS]               # (Abaqus' damps in step 1 too)
     body, conv, _ = convert_str(DRAGGED_MASS.format("1., 0.") + amps + step.format("Dynamic", bc.format("RAMP")) +
                                 step.format("Static", "") + step.format("Dynamic", bc.format("MORE")))
     assert "ABQ2CCX_DASH" not in _step(body, 3) and why in conv.reduced_physics
@@ -38045,7 +38045,8 @@ def test_plane_model_nodes_of_springs_alone_held_in_the_plane():
         body, conv, rep = convert_str(deck(*args, **kw))
         lines = [ln for part in re.findall(r"held in the plane(?: again)?\n\*BOUNDARY\n((?:\d.*\n)+)", body)
                  for ln in part.splitlines()]
-        assert (note in rep.text()) == bool(lines) and not conv.reduced_physics
+        assert (note in rep.text()) == bool(lines)
+        assert all(r == STATIC_DASHPOTS and "*DASHPOT" in body for r in conv.reduced_physics)
         return lines
     for types in ("CPS4", "CPE4", "CAX4", "B21"):
         assert held(types) == ["90, 3, 3"], types
@@ -38376,6 +38377,36 @@ def test_elgen_keeps_the_beam_direction_node_without_all_nodes():
     _, conv, _ = convert_str(one.replace("*Material", "*Elcopy, old set=EB, element shift=1, shift nodes=1, new set=EB\n"
                                                       "*Material", 1))
     assert conv.geom.onodes == {1: 100, 2: 101}
+
+
+# what ccx leaves out in the *STATIC steps of the decks with dashpots or connector damping (_warn_dashpot_steps)
+STATIC_DASHPOTS = "dashpots in quasi-static steps (ccx has them in dynamic steps only)"
+
+
+def test_dashpots_in_quasi_static_steps_warned():
+    # Abaqus' dashpots act in *STATIC (velocity = displacement increment / time increment), ccx's in
+    # dynamic steps only (Abaqus 2026, reference case dashpot_static: 3.697e-4, ccx 1e-3)
+    forms = {"DASHPOT1": "*Element, type=DASHPOT1, elset=D\n5, 2\n*Dashpot, elset=D\n1\n9.\n",
+             "DASHPOTA": "*Element, type=DASHPOTA, elset=D\n5, 2, 3\n*Dashpot, elset=D\n\n9.\n",
+             "connector": "*Element, type=CONN3D2, elset=D\n5, 2, 3\n*Connector Section, elset=D, behavior=B\nAXIAL,\n"
+                          "*Connector Behavior, name=B\n*Connector Damping, component=1\n9.\n",
+             "SPRINGA": "*Element, type=SPRINGA, elset=D\n5, 2, 3\n*Spring, elset=D\n\n9.\n"}
+
+    def run(form, *steps):
+        _, conv, rep = convert_str(
+            "*Node, nset=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n"
+            "*Solid Section, elset=E, material=M\n1.\n*Material, name=M\n*Elastic\n1e3, 0.\n*Density\n1e-6\n"
+            f"{forms[form]}*Boundary\n1, 1, 3\n3, 1, 3\n2, 2, 3\n" +
+            "".join(_deck_step(s, "*Cload\n2, 1, 1.\n") for s in steps))
+        return STATIC_DASHPOTS in conv.reduced_physics, " ".join(rep.text().split())
+    for form in ("DASHPOT1", "DASHPOTA", "connector"):
+        hit, text = run(form, "Static")
+        assert hit and "do nothing in quasi-static step(s) 1:" in text and "APPLICATION=QUASI-STATIC" in text, form
+    hit, text = run("DASHPOTA", "Dynamic\n0.01, 1.", "Static", "Visco, cetol=1e-3\n0.01, 1.", "Static, Riks", "Frequency\n1")
+    assert hit and "do nothing in quasi-static step(s) 2, 3:" in text
+    for steps in (("Dynamic, application=QUASI-STATIC\n0.01, 1.",), ("Dynamic\n0.01, 1.", "Frequency\n1")):
+        assert not run("DASHPOTA", *steps)[0], steps
+    assert not run("SPRINGA", "Static")[0]
 
 
 if __name__ == "__main__":
