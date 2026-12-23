@@ -38230,6 +38230,42 @@ def test_springs_in_a_buckle_step_beside_doubled_loads():
     assert said.format(1) in text and "(step 1, 3) on CPE4 elements" in text
 
 
+def test_springs_of_an_axisymmetric_model_are_the_rings():
+    # ccx models 1/180 of the ring and divides *CLOAD and *MASS by 180, not *SPRING and *DASHPOT
+    # (Abaqus 2026, reference case axi_spring: 0.01; ccx with the card as it is 5.6e-5)
+    def run(typ, line):
+        body, _, rep = convert_str(
+            "*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n90, 1., -1.\n"
+            f"*Element, type={typ}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.3\n{line}*Boundary\n90, 1, 2\n"
+            + _deck_step("Static", "*Cload\n1, 2, 1.\n"))
+        said = "Axisymmetric model: the values of its *" in " ".join(rep.text().split())
+        return body, said
+    el = "*Element, type={0}, elset=S\n50, 1{1}\n"
+    springs = [
+        (el.format("SPRING1", "") + "*Spring, elset=S\n2\n90.\n", "*SPRING, ELSET=S\n2\n0.5\n"),
+        (el.format("SPRING2", ", 90") + "*Spring, elset=S\n2, 2\n90., , 20.\n180., , 40.\n",
+         "*SPRING, ELSET=S\n2, 2\n0.5, , 20.\n1., , 40.\n"),
+        (el.format("SPRINGA", ", 90") + "*Spring, elset=S\n\n90.\n", "*SPRING, ELSET=S\n0.5\n"),
+        # of a NONLINEAR table the forces, not the displacements
+        (el.format("SPRINGA", ", 90") + "*Spring, elset=S, NONLINEAR\n\n-90., -1.\n0., 0.\n360., 1.\n",
+         "NONLINEAR\n-0.5, -1.\n0., 0.\n2., 1.\n"),
+        (el.format("DASHPOTA", ", 90") + "*Dashpot, elset=S\n\n90.\n", "*DASHPOT, ELSET=S\n0.5\n"),
+        (el.format("DASHPOT1", "") + "*Dashpot, elset=S\n2\n90.\n", "*DASHPOT, ELSET=S\n0.5\n"),
+        # the converter's own, of a connector
+        (el.format("CONN2D2", ", 90") + "*Connector Section, elset=S, behavior=B\nAXIAL,\n*Connector Behavior, "
+         "name=B\n*Connector Elasticity, component=1\n90.\n", "*SPRING, ELSET=ABQ2CCX_CONN_SPRINGA_1\n0.5\n")]
+    for line, want in springs:
+        body, said = run("CAX4", line)
+        assert want in body and said, line
+        body, said = run("CPS4", line)              # a plane model's are its own
+        assert want not in body and not said, line
+    # ccx scales a point mass itself; a zero spring stays one
+    body, said = run("CAX4R", el.format("MASS", "") + "*Mass, elset=S\n90.\n")
+    assert "*MASS, ELSET=S\n90.\n" in body and not said
+    assert not run("CAX4", springs[0][0].replace("90.", "0."))[1]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

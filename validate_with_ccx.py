@@ -25581,6 +25581,65 @@ def check_buckle_springs(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def abaqus_axi_deck(line, step="Static", typ="CAX4", rho=1.0, nl=""):
+    """A stiff ring (r 1 to 2, 1 high, nu 0) held in its two lower nodes by the springs or dashpots of ``line``;
+    1 on each of them along the axis."""
+    card = {"Static": ["*STATIC", "1., 1."], "Frequency": ["*FREQUENCY", "1"],
+            "Dynamic": ["*DYNAMIC, DIRECT", "0.01, 1."]}[step]
+    return "\n".join([
+        "*NODE, NSET=NALL", "1, 1., 0.", "2, 2., 0.", "3, 1., 1.", "4, 2., 1.", "*NODE, NSET=GR", "11, 1., -1.",
+        "12, 2., -1.", f"*ELEMENT, TYPE={typ}, ELSET=EALL", "1, 1, 2, 4, 3", *line, "*MATERIAL, NAME=M", "*ELASTIC",
+        "100000000., 0.", "*DENSITY", f"{rho}", "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*NSET, NSET=LOW", "1, 2",
+        "*AMPLITUDE, NAME=ON", "0., 1., 9., 1.", "*BOUNDARY", "GR, 1, 2", *(["LOW, 1, 1"] if step != "Static" else []),
+        f"*STEP, INC=200{nl}", *card, *([] if step == "Frequency" else [
+            "*CLOAD" + (", AMPLITUDE=ON" if step == "Dynamic" else ""), "LOW, 2, 1.",
+            "*NODE PRINT, NSET=LOW, FREQUENCY=100", "U"]), "*END STEP", ""])
+
+
+@check("abaqus_axi_spring", "springs and dashpots of an axisymmetric model carry the whole ring's stiffness and damping: "
+       "the ring on two springs of reference case axi_spring against Abaqus 2026's 0.01, the other spring, table, "
+       "connector and dashpot forms, a *FREQUENCY and *DYNAMIC steps against the closed form")
+def check_abaqus_axi_spring(ccx, env, tmp, shared):
+    # the tolerances are the printed digits of ccx, and 2e-3 for the time integration of the dynamic steps; the
+    # ring is a CAX4R there, whose mass ccx has right in *DYNAMIC (a CAX4's is half)
+    def two(kind, card, *data):
+        one = kind in ("SPRING1", "DASHPOT1")
+        return [f"*ELEMENT, TYPE={kind}, ELSET=S", "2, 1" + ("" if one else ", 11"), "3, 2" + ("" if one else ", 12"),
+                f"*{card}, ELSET=S" + (", NONLINEAR" if len(data) > 2 else ""), *data]
+    spring1 = two("SPRING1", "SPRING", "2", "100.")
+    table = ["-2., -0.04", "0., 0.", "0.5, 0.01", "4., 0.06"]       # (a load of 1: 0.01 + 0.5 / 70)
+    mass, bend = 3 * math.pi, 0.01 + 0.5 / 70
+    w = math.sqrt(200 / mass)
+    slow = 0.1 * (1 - mass / 20 * (1 - math.exp(-20 / mass)))       # (20 of damping, 2 of load)
+    conn = ["*ELEMENT, TYPE=CONN2D2, ELSET=S", "2, 1, 11", "3, 2, 12", "*CONNECTOR SECTION, ELSET=S, BEHAVIOR=B",
+            "AXIAL,", "*CONNECTOR BEHAVIOR, NAME=B", "*CONNECTOR ELASTICITY, COMPONENT=1", "100."]
+    runs = [("SPRING1", spring1, "Static", "", 0.00999999998, 1e-5),            # (Abaqus' number)
+            ("SPRING2", two("SPRING2", "SPRING", "2, 2", "100."), "Static", "", 0.01, 1e-5),
+            ("SPRINGA", two("SPRINGA", "SPRING", "", "100."), "Static", ", NLGEOM", 0.01, 1e-5),
+            ("SPRING1 table", two("SPRING1", "SPRING", "2", *table), "Static", ", NLGEOM", bend, 1e-3),
+            ("SPRINGA table", two("SPRINGA", "SPRING", "", *table), "Static", ", NLGEOM", bend, 1e-3),
+            ("connector", conn, "Static", "", 0.01, 1e-5),
+            ("SPRING1 in *DYNAMIC", spring1, "Dynamic", "", 0.01 * (1 - math.cos(w)), 2e-3),
+            ("DASHPOT1", two("DASHPOT1", "DASHPOT", "2", "10."), "Dynamic", "", slow, 2e-3),
+            ("DASHPOT2", two("DASHPOT2", "DASHPOT", "2, 2", "10."), "Dynamic", "", slow, 2e-3),
+            ("DASHPOTA", two("DASHPOTA", "DASHPOT", "", "10."), "Dynamic", "", slow, 2e-3),
+            ("SPRING1 in *FREQUENCY", spring1, "Frequency", "", w / 2 / math.pi, 1e-3)]
+    bad, worst = [], ("", 0.0)
+    for name, line, step, nl, want, tol in runs:
+        read = (lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")) if step == "Frequency" else \
+            (lambda dat: [u[1] for _, u in sorted(dat_displacements(dat).items())])
+        got = shared["review_run"](abaqus_axi_deck(line, step, "CAX4" if step == "Static" else "CAX4R", nl=nl),
+                                   "axi_" + re.sub(r"\W+", "_", name), read)
+        err = abs(ccx_ratio(got[0], want) - 1) if got else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name} {got[0] if got else None} for {want:.6g}")
+    print(f"{'FAIL' if bad else 'PASS'}  abaqus_axi_spring (a ring on two springs of 100 under a ring load of 2: Abaqus "
+          f"2026 0.01, reference case axi_spring): {len(runs) - len(bad)} of {len(runs)} spring, connector and dashpot "
+          f"forms right, at most {worst[1]:.2f} of their tolerance off ({worst[0]})" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -72,6 +72,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
   CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
   coupling or an equation moves such a node, it warns before the run and names what to hold.
+* **Springs and dashpots in axisymmetric models have their right stiffness.** In Abaqus the
+  stiffness of a spring in such a model is that of the whole ring. CalculiX models a slice of two
+  degrees and scales loads and masses to it, but not springs and dashpots, so they were 180 times
+  too stiff, without a message. The converter now scales them. This was found by running the same
+  small decks in Abaqus 2026 and in CalculiX. Results of earlier conversions of axisymmetric
+  models with springs, dashpots or connectors are worth checking again.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -80,6 +86,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **`*SPRING` and `*DASHPOT` in axisymmetric models divided by 180.** ccx divides `*CLOAD` and `*MASS`
+  by 180 where the model has `CAX` elements, not these two cards. Measured on Abaqus 2026: a
+  `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and
+  2.24. The stiffness, the coefficient or the forces of a `NONLINEAR` table are scaled, for
+  `SPRING1`, `SPRING2`, `SPRINGA`, `DASHPOT1`, `DASHPOT2`, `DASHPOTA`, connectors and joints alike; static,
+  frequency and dynamic steps match the closed forms. New check `abaqus_axi_spring`.
 * **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
   the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
   * *Rigid bodies and couplings.* On a tie of solids (a `*TIE` or a tied `*CONTACT PAIR`), the

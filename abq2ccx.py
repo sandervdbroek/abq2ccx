@@ -57705,6 +57705,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)
+        deck = self._ring_springs(deck)         # after every pass that writes springs or dashpots
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
@@ -59399,6 +59400,47 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         for step, count in self._count_equations(blocks):
             if step.proc == "BUCKLE":
                 self._buckle_equations[step.no] = count
+
+    # ccx models an axisymmetric structure as a sector of 2 degrees, 1/180 of the ring (elements.f)
+    AXI_SECTORS = 180.0
+
+    def _ring_springs(self, deck: EmittedDeck) -> EmittedDeck:
+        """The springs and dashpots of an axisymmetric model as ccx's sector carries them.
+
+        ccx models 2 degrees of the ring, and where the deck has a CAX element it divides the values
+        of *CLOAD (cloads.f) and *MASS (masss.f) by 180, so that they are those of the whole ring as
+        in Abaqus.  Those of *SPRING and *DASHPOT it takes as they are (springs.f, dashpots.f), 180
+        times too much.  In Abaqus they are the ring's too, which its manual does not say: measured on
+        Abaqus 2026 (reference case axi_spring: two SPRING1 of 100 under a ring load of 1 each move
+        0.01; ccx with the card as it is 5.6e-5).  So the first value of each data line (the
+        stiffness, the coefficient, or the force of a NONLINEAR table) is written over 180, also of
+        the springs and dashpots the converter made of connectors.  Exact on ccx 2.23 and 2.24 in
+        *STATIC, *FREQUENCY and *DYNAMIC steps (probed).  *GAP needs nothing: its stiffness is a
+        penalty."""
+        if not self._flat_model or not any(c.keyword == "ELEMENT" and c.uparam("TYPE").startswith("CAX")
+                                           for c in deck.cards):
+            return deck
+        done: Dict[str, int] = {}
+        for c in deck.cards:
+            if c.keyword not in ("SPRING", "DASHPOT"):
+                continue
+            first = 1 if c.keyword == "SPRING" and len(c.data) > 1 and dof_line(c.data[0]) else 0
+            for i, ln in list(zip(c.rows, c.data))[first:]:
+                f = ln.split(",")
+                try:
+                    value = pf(f[0])
+                except ValueError:              # (blank, or no number: as it is)
+                    continue
+                if value:
+                    deck.swap(i, [",".join([dotted_number(short_real(value / self.AXI_SECTORS, 12))] + f[1:])])
+                    done[c.keyword] = done.get(c.keyword, 0) + 1
+        if done:
+            self.report.note(f"Axisymmetric model: the values of its {' and '.join('*' + k for k in sorted(done))} "
+                             f"cards divided by 180. In Abaqus they are those of the whole ring (measured on "
+                             f"Abaqus 2026), as concentrated loads and point masses are; ccx models 2 degrees of "
+                             f"the ring and scales loads and masses to it, but not springs and dashpots "
+                             f"(validate_with_ccx.py abaqus_axi_spring).", once=True)
+        return deck.edited()
 
     def _warn_buckle_springs(self, deck: EmittedDeck) -> None:
         """Springs in a *BUCKLE step: ccx counts their stiffness twice there, and a SPRINGA's force
