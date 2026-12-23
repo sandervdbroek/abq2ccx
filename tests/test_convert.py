@@ -35986,6 +35986,13 @@ def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
     assert said(portal.replace("*Step\n", held + "*Step\n"))[:2] == (False, False)
     got = said(portal)                          # (the far block free: it and the strip turn)
     assert got[1] and "from turning about them" in got[2], got[2]
+    # many such parts: four in full, the others counted
+    fins = "".join(f"*Node\n{n}1, 0., 0., {z}\n{n}2, 0., 1., {z}\n{n}3, 2., 1., {z}\n{n}4, 2., 0., {z}\n*Element, type=S4, elset=FINS\n"
+                   f"{n}, {n}1, {n}2, {n}3, {n}4\n*Surface, name=F{n}\n{n}, E1\n*Tie, name=T{n}\nF{n}, TM\n"
+                   for n, z in zip(range(900, 907), (-.4, -.3, -.2, -.1, .1, .2, .3)))
+    got = said(deck(extra=fins + "*Shell Section, elset=FINS, material=M\n0.1\n*Boundary\n4, 1, 3\n14, 1, 3\n"))
+    assert got[1] and got[2].count("is tied to the solid master") == 4, got[2]
+    assert "3 more parts of the model turn in the same way" in got[2] and "*TIE T904 (F904), e.g. node 904" in got[2], got[2]
 
 
 def _blocks_on_a_plane(plane, first="5, 3"):

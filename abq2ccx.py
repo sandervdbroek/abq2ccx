@@ -52745,13 +52745,16 @@ class _Output:
                 parts[find(n)].append(n)
         place = {root: i for i, root in enumerate(parts)}
         turning, six = set(self._rb_rot.values()), range(6)
-        free_to: Dict[int, Tuple[Callable[[int, int], Optional[List[float]]], List[List[float]], float]] = {}
+        free_to: Dict[int, Tuple[Callable[[int, int], Optional[List[float]]], List[List[float]], Vec, float]] = {}
+        fixed, own_eqs = {find(n) for n in ground}, {}
+        for terms in eqs:
+            own_eqs.setdefault(find(terms[0][0]), []).append(terms)
         for root, ns in parts.items():
             c = tuple(sum(xyz[n][k] for n in ns) / len(ns) for k in range(3))
             size = max(math.dist(xyz[n], c) for n in ns) or 1.0
             row = functools.partial(self._motion_row, turning, c, size, six)
             base: List[List[float]] = []
-            if root in {find(n) for n in ground}:
+            if root in fixed:
                 base = [[float(j == k) for j in six] for k in six]
             else:
                 line = self._on_a_line(ns)
@@ -52759,8 +52762,8 @@ class _Output:
                     self._widen(base, [0.0, 0.0, 0.0, *vsub(xyz[line[1]], xyz[line[0]])])
                 elif line is not None:
                     base = [[float(j == k) for j in six] for k in (3, 4, 5)]
-                self._hold_by_equations(base, [t for t in eqs if find(t[0][0]) == root], row, six)
-            free_to[root] = (row, base, size)
+                self._hold_by_equations(base, own_eqs.get(root, []), row, six)
+            free_to[root] = (row, base, c, size)
 
         def between(a: int, m: int, x: Sequence[float], y: Sequence[float]) -> Dict[int, float]:
             """The row ``x`` of part ``a``'s motion less ``y`` of ``m``'s"""
@@ -52773,12 +52776,11 @@ class _Output:
             for n in ends:
                 for d in (1, 2, 3):
                     v = tuple(float(k == d - 1) for k in range(3))
-                    x, y = ([*v, *vcross(vscale(vsub(xyz[n], tuple(sum(xyz[q][k] for q in parts[p]) / len(parts[p]) for k in range(3))),
-                                                    1.0 / free_to[p][2]), v)] for p in (a, m))
+                    x, y = ([*v, *vcross(vscale(vsub(xyz[n], free_to[p][2]), 1.0 / free_to[p][3]), v)] for p in (a, m))
                     tied.append(between(a, m, x, y))
             axes = [vunit(vsub(xyz[ends[1]], xyz[ends[0]]))] if len(ends) == 2 else [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
-            turns.append([between(a, m, [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[a][2])],
-                                  [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[m][2])]) for e in axes])
+            turns.append([between(a, m, [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[a][3])],
+                                  [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[m][3])]) for e in axes])
         found: Dict[int, Tuple[List[int], List[int], bool]] = {}     # part -> (its joints, steps, one without inertia)
         for i, now in enumerate(self._written_bcs(deck)[1]):
             proc = deck.steps[i].proc.keyword if i < len(deck.steps) and deck.steps[i].proc is not None else "STATIC"
@@ -52788,7 +52790,7 @@ class _Output:
             by_part: Dict[int, List[Tuple[int, int]]] = {}
             for k in now:
                 by_part.setdefault(find(k[0]), []).append(k)
-            for root, (row, base, _size) in free_to.items():
+            for root, (row, base, _c, _size) in free_to.items():
                 rs = [list(q) for q in base]
                 self._hold_by_bcs(rs, by_part.get(root, ()), row, six)
                 for q in rs:
@@ -52799,7 +52801,11 @@ class _Output:
                 if any(held.free(x) for x in ways):
                     js, steps, static = found.get(joints[j][4], ([], [], False))
                     found[joints[j][4]] = (js + [j] * (j not in js), steps + [i + 1] * (i + 1 not in steps), static or proc in self._NO_INERTIA)
-        for root, (js, steps, static) in found.items():
+        if any(static for _js, _steps, static in found.values()):
+            self._reduces("a shell or beam held only by its tie to a solid along one line: free to turn about it")
+        told = list(found.items())
+        rest = [joints[js[0]] for _root, (js, _steps, _static) in (told[4:] if len(told) > 5 else ())]
+        for root, (js, steps, static) in told[:len(told) - len(rest)]:
             part, own = parts[root], [joints[j] for j in js]
             name, f, _ns, ends = own[0][:4]
             ns = dedup([n for j in own for n in j[2]])
@@ -52819,8 +52825,9 @@ class _Output:
                 " If the joint is meant to be clamped, Abaqus' *SHELL TO SOLID COUPLING does that (not converted); in both "
                 "solvers a strip of the shell's area tied to the solid holds the rotation (measured on Abaqus 2026, reference "
                 "case tie_shell_rotation).")
-            if static:
-                self._reduces("a shell or beam held only by its tie to a solid along one line: free to turn about it")
+        if rest:
+            self.report.warn(f"{len(rest)} more parts of the model turn in the same way about a line or point at which they are tied to a "
+                             f"solid: {'; '.join(f'{j[0]} ({j[1][0]}), e.g. node {j[3][0]}' for j in rest[:6])}{'; ...' if len(rest) > 6 else ''}.")
 
     @staticmethod
     def _first_of_redundant(eqs: Sequence[Sequence[Tuple[int, int, str]]], held: set) -> set:
