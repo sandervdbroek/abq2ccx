@@ -278,8 +278,12 @@ so the converter does it in three places, each exact:
   reference node's own BCs impose anyway (the same value, no rotation about the other axes
   while the BC is in force, `bc_steps()`) and takes them off the card; a `*RIGID BODY`'s
   other member BCs move to its reference node where Abaqus/Standard puts them
-  (`_plan_rigid_body_move()`), and the rest is warned (`_warn_coupled_clashes()`) or, with
-  `--approximate`, dropped where Abaqus drops it. `handle_boundary()` applies the plan.
+  (`_plan_rigid_body_move()`), those of kinematic couplings and `*MPC BEAM` are dropped, as
+  Abaqus/Standard ignores them, and the rest is warned (`_warn_coupled_clashes()`).
+  `handle_boundary()` applies the plan.
+* `_plan_inactive_bcs()` lists the DOFs an `*EQUATION`, an `*MPC` or a tie with several master
+  nodes eliminates in Abaqus/Standard; `_drop_inactive_bcs()` takes the `*BOUNDARY` conditions
+  off them in the finished output, before `_settle_dependents()`.
 * `_settle_dependents()` runs on the finished output: it collects the BCs per step and the
   DOFs ccx eliminates itself, assigns each `*EQUATION` a free DOF by bipartite matching
   (original first term preferred), then accepts the equations in deck order reducing each

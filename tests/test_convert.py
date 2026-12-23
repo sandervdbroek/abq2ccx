@@ -246,24 +246,30 @@ def test_overconstraint_equation_reordered():
     # ccx eliminates an equation's FIRST term and stops when that DOF also has a BC, or is
     # the first term of another equation; listing the same equation with a free DOF first
     # is accepted.  A duplicate holds whenever the original does, so it is dropped.
+    # (Abaqus/Standard ignores the BC there: test_conditions_on_eliminated_dofs_are_dropped;
+    # an Abaqus/Explicit deck keeps it)
     deck = ("*NODE\n1, 0.,0.,0.\n2, 1.,0.,0.\n3, 2.,0.,0.\n"
             "*EQUATION\n2\n1, 1, 1.0, 2, 1, -1.0\n")
-    body, _, rep = convert_str(deck + "*BOUNDARY\n1, 1, 1\n")
-    assert _equations(body) == ["2,1,-1.0,1,1,1.0"] and "reordered" in rep.text()
+    body, _, rep = convert_str(deck + "*BOUNDARY\n1, 1, 1\n*STEP\n*DYNAMIC, EXPLICIT\n, 1.\n*END STEP\n")
+    assert _equations(body) == ["2,1,-1.0,1,1,1.0"] and "reordered" in rep.text() and _bc_lines(body) == ["1,1,1"]
     assert "Possible overconstraint" not in rep.text()
     body, _, _ = convert_str(deck + "*EQUATION\n2\n1, 1, 1.0, 3, 1, -1.0\n")
     assert _equations(body) == ["1,1,1.0,2,1,-1.0", "3,1,-1.0,1,1,1.0"]
-    body, _, rep = convert_str(deck + "*EQUATION\n2\n1, 1, 1.0, 2, 1, -1.0\n*BOUNDARY\n1, 1, 1\n")
-    assert _equations(body) == ["2,1,-1.0,1,1,1.0"] and body.count("*EQUATION") == 1
+    body, _, rep = convert_str(deck + "*EQUATION\n2\n1, 1, 1.0, 2, 1, -1.0\n*BOUNDARY\n2, 1, 1\n")
+    assert _equations(body) == ["1,1,1.0,2,1,-1.0"] and body.count("*EQUATION") == 1
     assert "redundant" in rep.text()
     # a loop of ties: the closing equation follows from the others — ccx would take it, but
     # finds a zero coefficient on its dependent side and silently holds the loop at zero
     loop = "".join(f"*EQUATION\n2\n{a},1,1.,{b},1,-1.\n" for a, b in ((1, 2), (2, 3), (3, 1)))
     body, _, rep = convert_str("*NODE\n1,0,0,0\n2,1,0,0\n3,2,0,0\n" + loop)
     assert _equations(body) == ["1,1,1.,2,1,-1.", "2,1,1.,3,1,-1."] and "redundant" in rep.text()
-    # every DOF under a BC, one of them nonzero: a real overconstraint, kept and flagged
-    body, _, rep = convert_str(deck + "*BOUNDARY\n1, 1, 1\n2, 1, 1, 0.5\n")
+    # every DOF under a BC, one of them nonzero: a real overconstraint, kept and flagged where the
+    # deck eliminates none; the first term's goes in Abaqus/Standard
+    both = deck + "*BOUNDARY\n1, 1, 1\n2, 1, 1, 0.5\n"
+    body, _, rep = convert_str(both + "*STEP\n*DYNAMIC, EXPLICIT\n, 1.\n*END STEP\n")
     assert _equations(body) == ["1,1,1.0,2,1,-1.0"] and "Possible overconstraint" in rep.text()
+    body, _, rep = convert_str(both)
+    assert _bc_lines(body) == ["2,1,1,0.5"] and "Possible overconstraint" not in rep.text()
     # a rigid-body member's translation is eliminated by ccx itself: never made dependent
     rb = (HEX + "*Node\n100, 0.5, 0.5, 2.\n9, 3., 0., 0.\n*Nset, nset=TOP\n5,6,7,8\n"
           "*Rigid Body, ref node=100, tie nset=TOP\n*Equation\n2\n5, 1, 1., 9, 1, -1.\n")
@@ -1017,8 +1023,9 @@ def test_rotation_tie_on_a_member_bc_makes_the_body_dependent():
     # moves to the ROT NODE, as Abaqus moves it (the tie keeps the member dependent); where it
     # stays on the members (BCs that differ: warned), the ROT NODE's DOF becomes the first
     # tie's dependent term (the BC then holds the body's rotation) and the second tie is
-    # dropped.  A *KINEMATIC reference node's DOFs 4-6 are eliminated by ccx itself, so that
-    # tie is dropped (the BC governs it)
+    # dropped.  A kinematic coupling eliminates the member's rotation in Abaqus, which ignores the
+    # BC there: the BC goes and the tie stays; an Abaqus/Explicit deck eliminates none, and a
+    # *KINEMATIC reference node's DOFs 4-6 are eliminated by ccx itself, so there the tie goes
     rb = S4 + "*Rigid Body, ref node=REF, tie nset=R\n*Boundary\n5, 4, 4\n"
     body, conv, _ = convert_str(rb)
     rot = conv.summary().rotation_nodes[100]
@@ -1030,8 +1037,8 @@ def test_rotation_tie_on_a_member_bc_makes_the_body_dependent():
     deck = (S4 + "*Surface, type=node, name=RS\nR\n*Coupling, constraint name=C, ref node=100, "
             "surface=RS\n*Kinematic\n*Boundary\n5, 4, 4\n")
     body, _, rep = convert_str(deck)
-    assert not any(e.startswith("5,4,") or e.endswith(",5,4,1.") for e in _equations(body))
-    assert "the BC governs it" in rep.text()
+    assert "5,4,1.,100,4,-1." in _equations(body) and not _bc_lines(body)
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 4): a kinematic coupling" in rep.text()
 
 
 @contextlib.contextmanager
@@ -5264,13 +5271,13 @@ def test_rigid_coupling_on_shell_nodes_gets_knot_beams():
     assert "*KINEMATIC\n1, 3\n*EQUATION" in body
     assert _equations(body) == [f"{n},{k},1.,100,{k},-1." for n in (5, 6) for k in (4, 5, 6)]
     assert "gen3dmpc" in rep.text() and "knot beam" in rep.text()
-    # a DOF list without rotations ties none; a rotation under a *BOUNDARY keeps the BC (ccx
-    # cannot have both), warned unless the reference node's own BC imposes it
+    # a DOF list without rotations ties none; a *BOUNDARY on a tied rotation goes, as in Abaqus,
+    # unless the reference node's own BC imposes it (then it governs the rotation instead)
     body, _, _ = convert_str(deck + "2, 2\n")
     assert "B31" in body and not _equations(body)
     body, _, rep = convert_str(deck + "*Boundary\n5, 4, 4\n")
-    assert "5,4,1.,100,4,-1." not in _equations(body) and "5,5,1.,100,5,-1." in _equations(body)
-    assert "keeps the BC and is not tied" in rep.text() and "--approximate" in rep.text()
+    assert {"5,4,1.,100,4,-1.", "5,5,1.,100,5,-1."} <= set(_equations(body)) and not _bc_lines(body)
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 4)" in rep.text()
     body, _, rep = convert_str(deck + "*Boundary\n5, 4, 4\n100, 4, 4\n")
     assert "5,4,1.,100,4,-1." not in _equations(body) and "Possible overconstraint" not in rep.text()
     assert "5, 4, 4" in body                                  # the BC governs it (exact)
@@ -5490,22 +5497,23 @@ def test_coupled_member_bc_implied_by_reference_dropped():
     assert "overconstraint" not in rep.text()
     # the same through a kinematic coupling whose reference may only slide in x-y and turn
     # about z: the members' z is imposed (NLGEOM too: a rotation about z leaves z alone), their
-    # x and y are not — those BCs stay, warned
+    # x and y are not — those BCs go too, as Abaqus ignores them (warned)
     kin = (HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6,7,8\n*Surface, type=node, name=ST\n"
            "TOP\n*Coupling, constraint name=C, ref node=100, surface=ST\n*Kinematic\n")
     body, _, rep = convert_str(kin + "*Boundary\n100, 3, 5\nTOP, 1, 3\n")
-    assert _bc_lines(body) == ["100,3,5", "TOP,1,2"]
-    assert "node 5 DOF 1 follows reference node 100 through a kinematic coupling" in rep.text()
-    assert "(8 such DOF(s) on 4 node(s))" in rep.text() and "Exact." in rep.text()
+    assert _bc_lines(body) == ["100,3,5"]
+    assert "*BOUNDARY dropped on 8 DOF(s) of 4 node(s) (e.g. node 5 DOF 1)" in rep.text()
+    assert "Exact." in rep.text()
     # not imposed: a rotation about another axis is free, the values differ, or the reference's
     # rotation is only held from the second step on (the body may have turned in the first)
     for bcs in ("100, 1, 2\n100, 4, 4\nTOP, 1, 1\n",         # rotations about y and z free
                 "100, 1, 6\nTOP, 1, 1, 0.1\n"):               # u1 = 0 vs 0.1
         body, _, rep = convert_str(kin + "*Boundary\n" + bcs)
-        assert "TOP,1,1" in "".join(_bc_lines(body)) and "Possible overconstraint" in rep.text()
+        assert "TOP,1,1" not in "".join(_bc_lines(body)) and "*BOUNDARY dropped on 4 DOF(s)" in rep.text()
+        assert "Exact." not in rep.text() and "ccx stops" not in rep.text()
     body, _, rep = convert_str(kin + "*Boundary\nTOP, 1, 1\n100, 1, 3\n*Step\n*Static\n*End Step\n"
                                "*Step\n*Static\n*Boundary\n100, 4, 6\n*End Step\n")
-    assert "TOP,1,1" in _bc_lines(body) and "Possible overconstraint" in rep.text()
+    assert "TOP,1,1" not in _bc_lines(body) and "*BOUNDARY dropped on 4 DOF(s)" in rep.text()
     body, _, rep = convert_str(kin + "*Boundary\nTOP, 1, 1\n100, 1, 6\n*Step\n*Static\n*End Step\n"
                                "*Step\n*Static\n*Boundary, op=NEW\n100, 1, 6\n*End Step\n")
     assert "TOP,1,1" not in _bc_lines(body) and "overconstraint" not in rep.text()
@@ -5515,22 +5523,25 @@ def test_coupled_member_bc_implied_by_reference_dropped():
     assert "TOP,1,1" not in _bc_lines(body) and "Exact." in rep.text()
     body, _, rep = convert_str(kin + "*Boundary\nTOP, 1, 1\n*Step\n*Static\n*Boundary, type=velocity\n"
                                "100, 1, 1, 0.5\n100, 4, 6\n*End Step\n")
-    assert "TOP,1,1" in _bc_lines(body) and "Possible overconstraint" in rep.text()
+    assert "TOP,1,1" not in _bc_lines(body) and "*BOUNDARY dropped on 4 DOF(s)" in rep.text()
 
 
 def test_coupled_member_bc_conflicts_and_approximate():
     # a member BC the reference node's BCs do not impose stops ccx; Abaqus/Standard ignores it
-    # (a kinematic coupling eliminates the coupled DOFs at its nodes), so --approximate drops
-    # it there; on a *RIGID BODY, Abaqus moves identical member BCs to the reference node
+    # (a kinematic coupling eliminates the coupled DOFs at its nodes; measured on Abaqus 2026): it
+    # goes, in an Abaqus/Explicit deck only with --approximate; on a *RIGID BODY, Abaqus moves identical member BCs to the reference node
     # (test_rigid_body_member_bc_moved_to_reference), and BCs that differ between the body's
     # nodes stop Abaqus too: those stay a warning, --approximate or not
     kin = (HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6,7,8\n*Surface, type=node, name=ST\n"
            "TOP\n*Coupling, constraint name=C, ref node=100, surface=ST\n*Kinematic\n"
            "*Boundary\nTOP, ENCASTRE\n")
-    body, _, rep = convert_str(kin)
+    explicit = "*Step\n*Dynamic, explicit\n, 1.\n*End Step\n"
+    for deck, approximate in ((kin, False), (kin, True), (kin + explicit, True)):
+        body, conv, rep = convert_str(deck, approximate=approximate)
+        assert _bc_lines(body) == [] and "*BOUNDARY dropped on 12 DOF(s) of 4 node(s)" in rep.text()
+        assert not any("BOUNDARY" in r for r in conv.reduced_physics), conv.reduced_physics
+    body, _, rep = convert_str(kin + explicit)
     assert _bc_lines(body) == ["TOP,1,3"] and "rerun with --approximate" in rep.text()
-    body, _, rep = convert_str(kin, approximate=True)
-    assert _bc_lines(body) == [] and "[APPROX] *BOUNDARY taken off 12 DOF(s) of 4 node(s)" in rep.text()
     rb = kin.replace("*Surface, type=node, name=ST\nTOP\n*Coupling, constraint name=C, ref node=100, "
                      "surface=ST\n*Kinematic\n", "*Rigid Body, ref node=100, tie nset=TOP\n"
                      "*Nset, nset=HALF\n5, 6\n").replace("TOP, ENCASTRE", "TOP, 1, 1\nHALF, 1, 1, 0.1")
@@ -12722,32 +12733,33 @@ def test_base_state_after_a_first_perturbation_step_beams_and_couplings():
     assert "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n1, 1, 6\n" in body and list(conv.summary().knot_beams) == [1]
     assert "OP=NEW in step(s) 3 removes boundary conditions" in rep.text()
     # a reference-node BC of the perturbation step does not impose step 3's member BC, nor
-    # does its hold on the rotations make step 3 start unturned (_bc_states, _coupled_steps)
+    # does its hold on the rotations make step 3 start unturned (_bc_states, _coupled_steps): the
+    # member BC goes as one Abaqus ignores, not as one the reference node's own impose
     kin = (HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6,7,8\n*Surface, type=node, name=ST\n"
            "TOP\n*Coupling, constraint name=C, ref node=100, surface=ST\n*Kinematic\n*Boundary\n{}\n"
            "*Step\n*Static\n*End Step\n*Step\n*Frequency\n2\n*Boundary\n{}\n*End Step\n"
            "*Step\n*Static\n*Boundary\n{}TOP, 1, 1\n*End Step\n")
     body, _, rep = convert_str(kin.format("100, 4, 6", "100, 1, 1", ""))
-    assert _bc_lines(body) == ["100,4,6", "100,1,1", "100,4,6", "TOP,1,1"]
-    assert "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n100, 4, 6\n*BOUNDARY\nTOP, 1, 1\n" in body
-    assert "Possible overconstraint" in rep.text()
+    assert _bc_lines(body) == ["100,4,6", "100,1,1", "100,4,6"]
+    assert "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n100, 4, 6\n" in body
+    assert "*BOUNDARY dropped on 4 DOF(s) of 4 node(s)" in rep.text()
     body, _, rep = convert_str(kin.format("100, 1, 3", "100, 4, 6", "100, 4, 6\n"))
-    assert _bc_lines(body)[-1] == "TOP,1,1" and "Possible overconstraint" in rep.text()
+    assert "TOP,1,1" not in _bc_lines(body) and "*BOUNDARY dropped on 4 DOF(s) of 4 node(s)" in rep.text()
 
 
 def test_bcs_of_a_perturbation_step_do_not_hold_in_later_steps():
     # the BC-state walkers read a linear perturbation step's BCs as Abaqus does, for that step
     # only (bc_steps' restore): _restore_base_states frees them in the next general step.  An
     # *EQUATION on DOFs that only a *FREQUENCY step holds is not "redundant in every step":
-    # it ties them in step 2 (the frequency step's BC on its dependent DOF goes: next test)
+    # it ties them in step 2 (the frequency step's BC on its dependent DOF goes, as in Abaqus)
     deck = (HEX + "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1e-3\n*Solid Section, "
             "elset=EALL, material=M\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Equation\n2\n"
             "7, 2, 1., 6, 2, -1.\n*Step\n*Frequency\n3\n*Boundary\n7, 2, 2\n6, 2, 2\n*End Step\n"
             "*Step\n*Static\n*Cload\n7, 2, 10.\n*End Step\n")
     body, _, rep = convert_str(deck)
     assert _equations(body) == ["7,2,1.,6,2,-1."] and "redundant" not in rep.text()
-    assert "*FREQUENCY\n3\n*BOUNDARY\n** abq2ccx: no BC on node 7 DOF 2 here: the *EQUATION " \
-           "holds it (its other DOFs are held)\n6, 2, 2\n" in body
+    assert "*FREQUENCY\n3\n*BOUNDARY\n** abq2ccx: no condition on node 7 DOF 2: a constraint eliminates " \
+           "it (Abaqus ignores the condition too)\n6, 2, 2\n" in body
     # a JOIN connector off a beam node whose rotations only the frequency step holds: its rows
     # keep the node's rotation (theta_a x d), on a knot
     conn = (HEX + "*Node\n20, 3.,0.,0.\n21, 2.,0.,0.\n*Element, type=B31, elset=B\n2, 20, 21\n"
@@ -12760,9 +12772,26 @@ def test_bcs_of_a_perturbation_step_do_not_hold_in_later_steps():
     assert conv._conn_knots == [21] and "\n2, 2, 1, 21, 2, -1, 21, 6, 1\n" in body
 
 
+@contextlib.contextmanager
+def _conditions_kept():
+    """Conditions on eliminated DOFs kept, as those of a tie slave with one master node and of an
+    Abaqus/Explicit deck are (_plan_inactive_bcs): _settle_dependents finds the equations' terms."""
+    orig = A.Converter._drop_inactive_bcs
+    A.Converter._drop_inactive_bcs = lambda self, deck: deck
+    try:
+        yield
+    finally:
+        A.Converter._drop_inactive_bcs = orig
+
+
 def test_equation_held_by_bcs_in_some_steps():
-    # every DOF of the *EQUATION has a BC in some step: ccx stops on a BC on its dependent DOF
-    # ('*ERROR in cascade'), Abaqus solves it.  Where every step that holds a DOF holds the
+    with _conditions_kept():
+        _check_equation_held_by_bcs_in_some_steps()
+
+
+def _check_equation_held_by_bcs_in_some_steps():
+    # every DOF of an equation has a BC in some step: ccx stops on a BC on its dependent DOF
+    # ('*ERROR in cascade').  Where every step that holds a DOF holds the
     # others at zero too, that DOF's BCs go and the equation holds it there (probed on 2.23:
     # the frequencies and the tied static step as Abaqus has them)
     head = (HEX + "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1e-3\n*Solid Section, "
@@ -15864,6 +15893,8 @@ def test_attribute_owners():
                          "mass's (_Mesh) and the explicit mass scaling's (_mass_scaled_material)",
         "_rf_lost": "the nodes a helper node's spring force reaches through an equation, which no "
                     "RF print can add up: the springs' (_Mesh) and the connectors' (_Constraints)",
+        "_ignored": "the *BOUNDARY conditions dropped as Abaqus drops them, by constraint, which one warning "
+                    "lists: the couplings' (_Constraints) and the other constraints' (_Output)",
     }
     import ast
     with open(A.__file__, encoding="utf-8") as fh:
@@ -15965,11 +15996,11 @@ def test_no_planner_reads_a_fact_only_a_later_planner_writes():
              ("_plan_ply_split", "_dists"),               # (only a distribution named INF / NAN)
              ("_plan_transformed_rotations", "_untr")}    # (_plan_transformed_corners re-pieces them)
     # (_rotation_users calls _coupling_groups without live=True, the only branch reading them)
-    known |= {("_plan_pretension_cuts", a) for a in ("_kin_dyn", "_kin_eq_refs", "_kin_twist_eq",
-                                                      "_linear_rigid", "_plane_only")}
+    known |= {("_plan_pretension_cuts", a) for a in ("_kin_dyn", "_kin_twist_eq", "_linear_rigid",
+                                                      "_plane_only")}
     # (likewise; and _tie_equation_plan returns its dry run before it reads the last two)
-    known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_eq_refs", "_kin_twist_eq",
-                                                       "_held_moves", "_tie_elim")}
+    known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_twist_eq", "_held_moves",
+                                                       "_tie_elim")}
     assert len(order) > 100 and not found - known, sorted(found - known)
 
 
@@ -16232,29 +16263,29 @@ def test_kinematic_coupling_member_bcs_along_its_orientation():
             # local 1 = global y: a BC on y the reference node's imposes, on x unrelated
             (90, "10, 2, 2, 0.02\n10, 1, 1, 0.005\n", stat, None),
             (90, "10, 2, 2, 0.02\n10, 1, 1, 0.005\n", dyn, None),
-            # turned 60 degrees: the coupling holds neither x nor y; ccx eliminates y, so a BC
-            # on y stopped it: the coupling's linear equations instead (_oriented_stops)
+            # turned 60 degrees: the coupling holds neither x nor y; ccx and Abaqus eliminate y, the
+            # larger component (measured on Abaqus 2026 at 30 degrees: x), so a BC on y goes and
+            # one on x holds beside the coupling
             (60, "10, 1, 1, 0.01\n", stat, "ccx holds both"),
-            (60, "10, 2, 2, 0.02\n", stat, "ccx holds both"),
-            (30, "10, 1, 1, 0.01\n", dyn, "ccx holds both")):
+            (60, "10, 2, 2, 0.02\n", stat, None),
+            (30, "10, 1, 1, 0.01\n", dyn, None),
+            (30, "10, 1, 1, 0.01\n", stat, None),
+            (30, "10, 2, 2, 0.01\n", stat, "ccx holds both")):
         deck = _radius_block((1., 1., 1.5), _ori_z(deg) + cpl.format(d="1, 1"), step.format(bc=bc))
         body, conv, rep = convert_str(deck)
         bcs = _bc_lines(body)
+        text = rep.text()
         if deg == 90:
             assert "10,2,2,0.02" not in bcs and "10,1,1,0.005" in bcs, bcs
         else:
-            assert bc.strip().replace(" ", "") in bcs, bcs
-        text = rep.text()
+            assert (bc.strip().replace(" ", "") in bcs) == bool(warn), bcs
+            assert ("*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 10 DOF" in text) != bool(warn)
         assert ("partly cover" in text) == bool(warn) and (not warn or warn in text)
         assert "Abaqus/Standard eliminates the constrained DOFs" not in text and \
             "eliminates, per coupled axis" not in text      # (the warning that ccx stops)
-        stop = deg == 60 and bc.startswith("10, 2")
-        assert ("*KINEMATIC" in "\n".join(_live(body))) == (step == stat and not stop)
-        if stop:
-            assert len(_equation_terms(body)) == 9 and conv._kin_eq_refs == {100} and \
-                not conv.reduced_physics and "10,2,2,0.02" in bcs
+        assert ("*KINEMATIC" in "\n".join(_live(body))) == (step == stat) and not conv.reduced_physics
         approx, _, _ = convert_str(deck, approximate=True)
-        assert _bc_lines(approx) == bcs           # (Abaqus' handling of these is not known)
+        assert _bc_lines(approx) == bcs
     # local 1 and 2 turned about z: the coupling holds x and y, as without the orientation
     body, _, rep = convert_str(_radius_block((1., 1., 1.5), _ori_z(30) + cpl.format(d="1, 2"),
                                              stat.format(bc="10, 1, 1, 0.01\n")))
@@ -16381,18 +16412,20 @@ def test_member_bcs_on_linear_rigid_constraints():
     # as linear *EQUATIONs (a *DYNAMIC step, no NLGEOM) ccx keeps a BC on a member DOF:
     # _settle_dependents reorders the equation and ccx solves with node 5 held (probed; it
     # warned "ccx stops").  A kinematic coupling or *MPC BEAM eliminates that DOF in Abaqus,
-    # which then does not apply the BC: dropped (validate_with_ccx.py
-    # kinematic_dynamic_member_bc), exact, no --approximate
+    # which then does not apply the BC: dropped (validate_with_ccx.py kinematic_dynamic_member_bc),
+    # in a static deck too, which keeps ccx's *KINEMATIC (it stopped on the BC)
     step = TOP9_DYN.format("5, 3, 3\n")
     for card in (TOP9_KIN, "*MPC\nBEAM, TOPN, 9\n", "*Kinematic Coupling, ref node=RP\nTOPN, 1, 3\n"):
         body, conv, rep = convert_str(TOP9 + card + step)
         assert "5,3,3" not in _bc_lines(body) and len(_equation_terms(body)) == 12, card
-        assert ("*BOUNDARY taken off 1 DOF(s) of 1 node(s) that a kinematic coupling or *MPC BEAM, "
-                "written as linear *EQUATIONs here") in rep.text()
-        assert "[APPROX]" not in rep.text() and "ccx stops:" not in rep.text() and not conv.reduced_physics
-    # a static deck keeps ccx's *KINEMATIC, which stops on it: warned (--approximate drops it)
-    body, conv, rep = convert_str(TOP9 + TOP9_KIN + step.replace("*Dynamic\n0.01, 1.", "*Static"))
-    assert "5,3,3" in _bc_lines(body) and "ccx stops: '*ERROR in cascade" in rep.text()
+        static, _, said = convert_str(TOP9 + card + step.replace("*Dynamic\n0.01, 1.", "*Static"))
+        assert "5,3,3" not in _bc_lines(static) and ("*KINEMATIC" in static or "*RIGID BODY" in static)
+        for text in (rep.text(), said.text()):
+            what = "an *MPC BEAM (its first node)" if card.startswith("*MPC") else "a kinematic coupling"
+            assert f"*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 3): {what} eliminates them, " \
+                "and Abaqus/Standard ignores a condition there" in text, text
+            assert "[APPROX]" not in text and "ccx stops" not in text
+        assert not conv.reduced_physics
     # a *RIGID BODY: Abaqus moves identical member BCs to the reference node with zero
     # rotations about the other axes, which here holds the body more than the one BC does
     rb = TOP9 + "*Rigid Body, ref node=RP, tie nset=TOPN\n"
@@ -16507,17 +16540,18 @@ def test_rigid_constraints_ccx_turns_in_a_linear_dynamic_step_are_reduced():
 
 
 def test_rotation_bcs_against_rigid_rotation_ties_are_reduced():
-    # a *BOUNDARY on a shell rotation a rigid constraint ties, kept: the body follows the
-    # first node's BC (the tie turned round), or the coupling leaves the rotation untied —
-    # unlike in Abaqus, so reduced physics (a translation stops ccx, which shows)
+    # a *BOUNDARY on a shell rotation a *RIGID BODY ties, kept: the body follows the first node's
+    # BC (the tie turned round), unlike in Abaqus, so reduced physics (a translation stops ccx,
+    # which shows); a kinematic coupling's goes, as Abaqus ignores it
     step = "*Step\n*Static\n*Boundary\n1, 1, 6\n4, 1, 6\n{}*Cload\nREF, 3, 1.\n*End Step\n"
     coupling = "*Surface, type=node, name=RS\nR\n*Coupling, constraint name=C, ref node=100, surface=RS\n*Kinematic\n"
-    for card, bc, effect in (("*Rigid Body, ref node=REF, tie nset=R\n", "5, 4, 4, 0.1\n6, 4, 4, 0.2\n",
-                              "the body then follows that rotation"),
-                             (coupling, "5, 4, 4, 0.1\n", "keeps the BC and is not tied")):
-        body, conv, rep = convert_str(S4 + card + step.format(bc))
-        assert "Possible overconstraint" in rep.text() and effect in rep.text()
-        assert conv.reduced_physics == ["*BOUNDARY on rotations a rigid constraint ties kept as written"]
+    body, conv, rep = convert_str(S4 + "*Rigid Body, ref node=REF, tie nset=R\n" +
+                                  step.format("5, 4, 4, 0.1\n6, 4, 4, 0.2\n"))
+    assert "Possible overconstraint" in rep.text() and "the body then follows that rotation" in rep.text()
+    assert conv.reduced_physics == ["*BOUNDARY on rotations a rigid constraint ties kept as written"]
+    body, conv, rep = convert_str(S4 + coupling + step.format("5, 4, 4, 0.1\n"))
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 4)" in rep.text()
+    assert "5,4,4,0.1" not in _bc_lines(body) and "5,4,1.,100,4,-1." in _equations(body) and not conv.reduced_physics
     # one node's BC moves to the reference node, as Abaqus does: no clash
     body, conv, rep = convert_str(S4 + "*Rigid Body, ref node=REF, tie nset=R\n" + step.format("5, 4, 4, 0.1\n"))
     assert "Possible overconstraint" not in rep.text() and not conv.reduced_physics
@@ -24032,7 +24066,8 @@ def test_tie_of_shells_on_solid_faces_ties_their_nodes():
         # a node surface of shell nodes: those on the master; a master node stays out (ccx loops)
         nodes = _skin(face="").replace("*Surface, name=SKIN\nEND\n", "*Surface, name=SKIN, type=NODE\nNS\n")
         body, conv, _ = convert_str(nodes.replace("*Elset, elset=END", "*Nset, nset=NS\n1, 2, 3\n*Elset, elset=END"))
-        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"] and not conv.reduced_physics
+        assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3"]
+        assert [x[:34] for x in conv.reduced_physics] == ["a shell or beam held only by its t"]     # (nodes on one line)
         body, conv, _ = convert_str(_skin(n2="15"))
         assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
         assert not conv.reduced_physics
@@ -27160,10 +27195,15 @@ def test_transformed_bcs_through_helper_nodes_where_op_new_would_loosen_equation
     assert "*BOUNDARY\n9, 2, 2, 0.01\n" in _step(body, 1) and "7, 2, 2" not in body
     assert "*EQUATION\n2\n7, 2, 1., 9, 2, -1.\n*STEP" in body and not conv.reduced_physics
     assert "(node 7 (*EQUATION terms)): written on a helper node" in rep.text()
-    # the held node's own DOFs the first terms of equations in all three (no tie in the deck): the
-    # same form, not left as written and flagged (validated: 8.9e-2 off the merged mesh -> 7e-15)
+    # the held node's own DOFs the first terms of equations in all three (no tie in the deck):
+    # Abaqus ignores the BC; where it stays (_conditions_kept) the same form, not left as
+    # written and flagged (validated: 8.9e-2 off the merged mesh -> 7e-15)
     own = "*Equation\n" + "".join(f"2\n7, {d}, 1., 6, {d}, -1.\n" for d in (1, 2, 3))
-    body, conv, _ = convert_str(FIXED_TR_HEX + own + s1 + s2)
+    body, conv, rep = convert_str(FIXED_TR_HEX + own + s1 + s2)
+    assert "7,2,2,0.01" not in _bc_lines(body) and "helper" not in body and not conv.reduced_physics
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 7 DOF 2): an *EQUATION" in rep.text()
+    with _conditions_kept():
+        body, conv, _ = convert_str(FIXED_TR_HEX + own + s1 + s2)
     assert "*BOUNDARY\n9, 2, 2, 0.01\n" in _step(body, 1) and "7, 2, 2" not in body
     assert "2\n7, 1, 1., 6, 1, -1.\n" in body and "*EQUATION\n2\n7, 2, 1., 9, 2, -1.\n" in body
     assert not conv.reduced_physics
@@ -28615,7 +28655,7 @@ def test_imperfection_first_pass_refusals():
 def test_rigid_rotation_bcs_with_a_transformed_reference_node():
     # task 155: members of a rigid constraint whose reference node has a *TRANSFORM are tied to
     # a ROT NODE in its local axes; their rotation BCs go through _plan_coupled_bcs as without
-    # the *TRANSFORM (they bypassed it: no warning, and --approximate kept them)
+    # the *TRANSFORM (they bypassed it: no warning): off, as Abaqus ignores them
     tr = "*Nset, nset=R\n10\n*Transform, nset=R\n0.8660254, 0.5, 0., -0.5, 0.8660254, 0.\n"
     beam = ("*Node\n" + "".join(f"{i}, {0.5 * (i - 1)}, 0., 0.\n" for i in range(1, 6)) +
             "10, 2.5, 0.3, 0.\n*Element, type=B31, elset=E\n" +
@@ -28625,14 +28665,11 @@ def test_rigid_rotation_bcs_with_a_transformed_reference_node():
             "*Boundary\n1, 1, 6\n{ref}*Step\n*Static\n*Boundary\n{bc}*Cload\n5, 2, 1e-3\n*End Step\n")
     kin = "*Surface, type=NODE, name=S\nT\n*Coupling, ref node=10, surface=S, constraint name=C\n*Kinematic\n"
     rb = "*Rigid Body, ref node=10, tie nset=T\n"
-    clash = "Possible overconstraint: node 5 DOF 6"
     for t in ("", tr):
         body, conv, rep = convert_str(beam.format(tr=t, con=kin, ref="", bc="5, 6, 6, 0.01\n"))
-        assert clash in rep.text() and \
-            "*BOUNDARY on rotations a rigid constraint ties kept as written" in conv.reduced_physics, t
-        body, conv, rep = convert_str(beam.format(tr=t, con=kin, ref="", bc="5, 6, 6, 0.01\n"),
-                                      approximate=True)
-        assert "\n5, 6, 6, 0.01" not in body and "[APPROX] *BOUNDARY taken off 1 DOF(s)" in rep.text(), t
+        assert "\n5, 6, 6, 0.01" not in body and "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 " \
+            "DOF 6): a kinematic coupling" in rep.text() and "Possible overconstraint" not in rep.text(), t
+        assert not any("rotations a rigid constraint" in r for r in conv.reduced_physics), t
     # a *RIGID BODY: identical member BCs and one the reference node imposes (its local 3-axis is
     # the global z) stay, exact (the tie turns round); different ones are warned, as Abaqus stops
     for ref, bc, warned in (("", "4, 6, 6, 0.01\n5, 6, 6, 0.01\n", False), ("10, 6, 6\n", "5, 6, 6\n", False),
@@ -31088,8 +31125,11 @@ def test_equation_term_with_a_zero_coefficient():
         body, _, rep = convert_str(HEX_MODEL + f"*Equation\n{nterm}\n{text}\n*Step\n*Static\n*Cload\n"
                                    "7, 3, 1.\n*End Step\n")
         return body[:body.index("*STEP")], rep.text()
-    body, rep = equations("1, 1, 1., 2, 2, -1., 5, 1, 0.", 3)       # (1 and 2 held by BCs)
+    with _conditions_kept():
+        body, rep = equations("1, 1, 1., 2, 2, -1., 5, 1, 0.", 3)   # (1 and 2 held by BCs)
     assert "*EQUATION" not in body and "redundant equation(s) dropped" in rep
+    body, rep = equations("1, 1, 1., 2, 2, -1., 5, 1, 0.", 3)       # (1's BC goes, as in Abaqus)
+    assert "*EQUATION\n3\n1, 1, 1., 2, 2, -1., 5, 1, 0." in body and "node 1 DOF 1" in rep
     body, rep = equations("6, 1, 1., 7, 1, -1., 5, 1, 0.", 3)       # (as written)
     assert "*EQUATION\n3\n6, 1, 1., 7, 1, -1., 5, 1, 0." in body and "zero coefficient" not in rep
     body, rep = equations("5, 1, 0., 6, 1, 1., 7, 1, -1.", 3)       # (first term: ccx stops on it)
@@ -35162,8 +35202,7 @@ def test_first_sentences_keep_the_consequence_or_the_remedy():
     ccx does with the deck, or what helps, is in the first sentence."""
     step = "*Step\n*Static\n*Cload\n8, 3, 1.\n*End Step\n"
     explicit = "*Step\n*Dynamic, explicit\n, 1.e-4\n*Cload\n8, 3, 1.\n*End Step\n"
-    kin = ("*Node\n100, 0.5, 0.5, 2.\n*Nset, nset=TOPN\n5, 6, 7, 8\n*Surface, type=node, name=TOPS\nTOPN\n"
-           "*Coupling, constraint name=C1, ref node=100, surface=TOPS\n*Kinematic\n1, 3\n")
+    rigid = "*Node\n100, 0.5, 0.5, 2.\n*Nset, nset=TOPN\n5, 6, 7, 8\n*Rigid Body, tie nset=TOPN, ref node=100\n"
     shell = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=S4R, elset=EALL\n1, 1, 2, 3, 4\n"
              "*Material, name=M\n*Elastic, type=LAMINA\n1e5, 1e4, 0.3, 5e3, 5e3, 4e3\n"
              "*Shell Section, elset=EALL, material=M\n0.1\n*Step\n*Static\n*Cload\n3, 3, 1.\n*End Step\n")
@@ -35175,7 +35214,7 @@ def test_first_sentences_keep_the_consequence_or_the_remedy():
         (TD_CUBE + _td_step(), "*DYNAMIC TEMPERATURE-DISPLACEMENT", ("ccx stops", "--approximate")),
         (HEX.replace("C3D8", "C3D8I") + STEEL + explicit, "Explicit dynamics on C3D8I",
          ("6.4 times too small", "--ccx-version 2.24")),
-        (HEX + STEEL + kin + step.replace("*Cload", "*Boundary\n5, 3, 3, 0.1\n*Cload"), "Possible overconstraint",
+        (HEX + STEEL + rigid + step.replace("*Cload", "*Boundary\n5, 3, 3, 0.1\n*Cload"), "Possible overconstraint",
          ("ccx stops",)),
         (shell, "*ELASTIC TYPE=LAMINA", ("DO enter the stiffness", "verify")),
         (HYPER_BAR.format(card="*Hyperelastic, neo hooke\n0.4, 0.\n"), "*HYPERELASTIC of material",
@@ -35708,21 +35747,23 @@ def test_tie_written_as_equations_of_each_slave_nodes_nearest_master_point():
     # ccx's master search (from the nearest triangle centre, over every tie's triangles) tied an
     # overhang's nodes beyond the tolerance onto the master's edge (17 % off) and others to other
     # faces: the converter ties each slave node within Abaqus' tolerance to its nearest master
-    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free
+    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free, but for
+    # those of a slave face half on the master, which Abaqus 2026 ties whole (tie_overhang_s2s)
     body, conv, rep = convert_str(overhang_tie(0.02))
     assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
-    assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0844083)]
+    assert _tie_notes(rep) == [("*TIE T", 42, 7, 0.0844083)]
     rows, xyz = _eq_rows(body), _node_xyz(body)
     tied = sorted({rw[0][0] for rw in rows})
-    assert len(rows) == 3 * 35 and len(tied) == 35
+    assert len(rows) == 3 * 42 and len(tied) == 42
     for rw in rows:                             # the slave node's DOF first; the weights sum to 1
         assert rw[0][2] == 1.0 and abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
         assert {d for _, d, _ in rw} == {rw[0][1]} and all(n <= 50 for n, _, _ in rw[1:])
-    assert all(abs(xyz[n][2]) < 1e-12 and xyz[n][0] <= 2.0 + 1e-12 for n in tied)      # moved onto it
-    assert all(xyz[n][0] > 2.1 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
+    assert all(abs(xyz[n][2]) < 1e-12 for n in tied)                    # moved onto it, or onto its plane
+    assert sum(xyz[n][0] > 2.0 + 1e-12 for n in tied) == 7
+    assert all(xyz[n][0] > 2.4 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
     # ADJUST=NO: the gap kept (a deck without NLGEOM: the rows are linear in any case)
     body, _, rep = convert_str(overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n"))
-    assert _tie_notes(rep)[0][1:3] == (35, 14) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
+    assert _tie_notes(rep)[0][1:3] == (42, 7) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
 
 
 def test_tie_equations_need_no_pooling_rule():
@@ -35733,7 +35774,7 @@ def test_tie_equations_need_no_pooling_rule():
     for how, label in (("tie", "*TIE T2"), ("pair", "*CONTACT PAIR, TIED")):
         body, conv, rep = convert_str(second_tie(one, how))
         assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
-        assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
+        assert _tie_notes(rep) == [("*TIE T", 42, 7, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
     # a tied pair's ADJUST is its tolerance
     pair = second_tie(one, "pair").replace("*CONTACT PAIR, INTERACTION=SI, TIED\n", "*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.05\n")
     assert _tie_notes(convert_str(pair)[2])[1] == ("*CONTACT PAIR, TIED", 4, 0, 0.05)
@@ -35746,22 +35787,539 @@ def test_tie_equations_tie_temperatures_where_a_step_solves_for_them():
     heat = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n"
                         "BOT, 11, 11, 0.\n*END STEP\n")
     rows = _eq_rows(convert_str(heat)[0])
-    assert len(rows) == 35 and {rw[0][1] for rw in rows} == {11}
+    assert len(rows) == 42 and {rw[0][1] for rw in rows} == {11}
     coupled = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n"
                            "1., 1.\n*BOUNDARY\nBOT, 11, 11, 0.\n*END STEP\n")
     rows = _eq_rows(convert_str(coupled)[0])
-    assert len(rows) == 4 * 35 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
+    assert len(rows) == 4 * 42 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
 
 
-def test_tie_equation_on_a_held_slave_node_keeps_both():
-    # a *BOUNDARY on a slave node: ccx's own tie drops the tie in that DOF (gentiedmpc.f; probed,
-    # 12 % off where the BC does not hold the master too); the row keeps it, its dependent moved to
-    # a master term (_settle_dependents)
+def test_conditions_on_eliminated_dofs_are_dropped():
+    # Abaqus/Standard ignores a *BOUNDARY on a DOF a constraint eliminates ('Boundary conditions are
+    # specified on inactive dof'; measured on Abaqus 2026: bc_on_dependent, coupling_axis_bc,
+    # tie_held_slave_many); the converter kept it, a stiffer model, or ccx stopped
+    step = "*Step\n*Static\n{}*Cload\n25, 3, 1.\n*End Step\n"
+    pairs = list(zip((21, 22, 23, 24), (5, 6, 7, 8)))
+    eq = "*Equation\n" + "".join(f"2\n{d}, {k}, 1., {i}, {k}, -1.\n" for d, i in pairs for k in (1, 2, 3))
+    blocks = TWO_BLOCKS_DECK.split("{con}")[0] + "*Boundary\nABOT, 1, 3\n"
+    pin = "*MPC\n" + "".join(f"PIN, {d}, {i}\n" for d, i in pairs)
+    kin = ("*Node\n9, 0.5, 0.5, 1.\n*Boundary\n9, 4, 6\n*Surface, name=SB\nB, S1\n*Coupling, constraint name=C, "
+           "ref node=9, surface=SB\n*Kinematic\n1, 3\n*Equation\n2\n9, 3, 1., 5, 3, -1.\n")
+    for con, what in ((eq, "an *EQUATION (its first term)"), (pin, "an *MPC PIN (its first node)"),
+                      (kin, "a kinematic coupling")):
+        body, conv, rep = convert_str(blocks + con + step.format("*Boundary\n21, 1, 2, 0.1\nBTOP, 1, 1\n"))
+        assert "BTOP,1,1" in _bc_lines(body) and not any(l.startswith("21,") for l in _bc_lines(body)), (what, body)
+        assert f"*BOUNDARY dropped on 2 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): {what} eliminates them" in rep.text()
+        assert not conv.reduced_physics and "Possible overconstraint" not in rep.text(), what
+        # a step whose only load is such a condition has none in Abaqus either
+        body, conv, rep = convert_str(blocks + con + "*Step\n*Static\n*Boundary\n21, 1, 1, 0.1\n*End Step\n")
+        assert "the step has no load, in ccx as in Abaqus" in rep.text() and not conv.reduced_physics, what
+        assert conv.unloaded_steps == [], what
+    # the other nodes and DOFs of a line stay, more than eight of them as a set; in every step
+    many = "".join(f"{n}, 5., 0., {n}.\n" for n in range(201, 212))
+    body, _, rep = convert_str(blocks.replace("*Element, type=C3D8, elset=A", many + "*Nset, nset=MANY, generate\n201, 211\n"
+                                              "*Element, type=C3D8, elset=A", 1) + "*Nset, nset=MANY\n21\n" + eq +
+                               step.format("*Boundary\nMANY, 2, 6\n") + step.format("*Boundary, op=NEW\nABOT, 1, 3\nMANY, 1, 1\n"))
+    lines = _bc_lines(body)
+    assert lines.count("ABQ2CCX_ACT1,2,3") == 1 and "MANY,4,6" in lines and lines[-1] == "ABQ2CCX_ACT1,1,1", lines
+    assert reparse(body).nsets["ABQ2CCX_ACT1"] == list(range(201, 212))
+    # ... and the first term's of an equation that closes a loop of ties: it follows from the others, so
+    # nothing eliminates the DOF (without the condition the tied nodes were free)
+    loop = "".join(f"*Equation\n2\n{a}, 1, 1., {b}, 1, -1.\n" for a, b in ((21, 22), (22, 23), (23, 21)))
+    body, _, rep = convert_str(blocks + loop + step.format("*Boundary\n23, 1, 1, 0.1\n"))
+    assert "23,1,1,0.1" in _bc_lines(body) and "*BOUNDARY dropped" not in rep.text()
+    assert len(_equations(body)) == 2
+    body, _, rep = convert_str(blocks + loop + step.format("*Boundary\n22, 1, 1, 0.1\n"))
+    assert "22,1,1,0.1" not in _bc_lines(body) and "(e.g. node 22 DOF 1)" in rep.text()
+    # the second term's condition stays; so does DOF 3 of a plane model, which Abaqus does not have,
+    # and an Abaqus/Explicit deck's, which eliminates none
+    body, _, rep = convert_str(blocks + eq + step.format("*Boundary\n5, 1, 1, 0.1\n"))
+    assert "5,1,1,0.1" in _bc_lines(body) and "*BOUNDARY dropped" not in rep.text()
+    plane = Q4 + "*Node\n9, -0.5, 0.5\n*Equation\n2\n1, 3, 1., 4, 3, -1.\n*Boundary\n2, 1, 2\n3, 1, 2\n1, 3, 3\n" + \
+        "*Step\n*Static\n*Cload\n1, 1, 1.\n*End Step\n"
+    assert "*BOUNDARY dropped" not in convert_str(plane)[2].text()
+    explicit = "*Step\n*Dynamic, explicit\n, 1.\n*Boundary\n21, 1, 1, 0.1\n*End Step\n"
+    body, _, rep = convert_str(blocks + eq + explicit)
+    assert "21,1,1" in _bc_lines(body) and "*BOUNDARY dropped" not in rep.text()
+    # a tie line left on ccx's *TIE, which drops the tie in a held DOF: the condition goes too where the
+    # node lies between master nodes, and stays (warned, flagged) on a node on one of them
     deck = overhang_tie(0.0, allfaces=False).replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n60, 1, 1\n")
-    body, conv, _ = convert_str(deck)
-    assert "60,1,1" in _bc_lines(body)
+    with _ties_left_to_ccx():
+        body, conv, rep = convert_str(deck)
+        assert "*TIE" in "\n".join(_live(body)) and _bc_lines(body) == ["BOT,1,3"]
+        assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 60 DOF 1)" in rep.text()
+        assert not any("held by a *BOUNDARY" in r for r in conv.reduced_physics), conv.reduced_physics
+
+
+def test_condition_on_a_tied_slave_node():
+    # a *BOUNDARY on a slave node with several master nodes: Abaqus 2026 ignores it (measured:
+    # tie_held_slave_many), so it goes and the row stays as it is; ccx's own tie drops the tie in
+    # that DOF instead (gentiedmpc.f)
+    deck = overhang_tie(0.0, allfaces=False).replace("*BOUNDARY\nBOT, 1, 3\n", "*BOUNDARY\nBOT, 1, 3\n60, 1, 1\n")
+    body, conv, rep = convert_str(deck)
+    assert _bc_lines(body) == ["BOT,1,3"] and not conv.reduced_physics
     row = [rw for rw in _eq_rows(body) if (60, 1) in [(n, d) for n, d, _ in rw]]
-    assert len(row) == 1 and row[0][0][0] != 60 and not conv.reduced_physics
+    assert len(row) == 1 and row[0][0][0] == 60
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 60 DOF 1): a *TIE (a slave node with several " \
+        "master nodes) eliminates them, and Abaqus/Standard ignores a condition there" in rep.text()
+    # one master node: Abaqus hands the condition on to it (measured: tie_held_slave_one), the same
+    # as both holding: the row's dependent is the master's DOF (_settle_dependents) ...
+    tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
+    one = TWO_BLOCKS_DECK.format(con=tie, held="ABOT", load="BTOP")
+    body, conv, rep = convert_str(one.replace("*Cload\n", "*Boundary\n21, 1, 1, 0.01\n*Cload\n", 1))
+    assert "21,1,1,0.01" in _bc_lines(body) and "*BOUNDARY dropped" not in rep.text() and not conv.reduced_physics
+    assert [rw[0][:2] for rw in _eq_rows(body) if (21, 1) in [t[:2] for t in rw]] == [(5, 1)]
+    # ... but not where the master has one of its own on that DOF ('nonoverlapping' ones only)
+    body, _, rep = convert_str(one.replace("*Cload\n", "*Boundary\n21, 1, 2, 0.01\n5, 1, 1, 0.02\n*Cload\n", 1))
+    assert "21,2,2,0.01" in _bc_lines(body) and "5,1,1,0.02" in _bc_lines(body)
+    assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): a *TIE whose master node has" in rep.text()
+
+
+def test_quadratic_masters_are_extended_by_their_corner_functions():
+    # beyond a quadratic master face's edge its own functions grow with the square of the distance (a slave face over
+    # ten masters: weights of 90); from its value at the edge on the corners' functions go on, straight.  A CPE4 edge 0..L
+    # on one CPE8 edge 0..1, by hand: the fit's value at the slave's ends, (2 / L) int f (2 - 3 x / L) dx and
+    # (2 / L) int f (3 x / L - 1) dx, f the master node's function, x or 1 - x beyond 1 (0 for the midside node)
+    L = 1.25
+    text = ("*Node\n1, 0., -1.\n2, 1., -1.\n3, 1., 0.\n4, 0., 0.\n5, .5, -1.\n6, 1., -.5\n7, .5, 0.\n8, 0., -.5\n"
+            f"11, 0., 0.\n12, {L}, 0.\n13, {L}, .5\n14, 0., .5\n*Element, type=CPE8, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*Element, type=CPE4, elset=E\n2, 11, 12, 13, 14\n*Solid Section, elset=E, material=M\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Surface, name=MA\n1, S3\n*Surface, name=SL\n2, S1\n*Tie, name=T\nSL, MA\n"
+            "*Boundary\n1, 1, 2\n2, 2\n*Step\n*Static\n*End Step\n")
+    f = {4: lambda x: (1 - x) * (1 - 2 * x) if x < 1 else 1 - x, 7: lambda x: 4 * x * (1 - x) if x < 1 else 0.0,
+         3: lambda x: x * (2 * x - 1) if x < 1 else x}
+    ends = {11: lambda x: 2 - 3 * x / L, 12: lambda x: 3 * x / L - 1}
+
+    def simpson(g):                                     # (exact: cubics on 0..1 and 1..L)
+        return sum((b - a) / 6 * (g(a) + 4 * g((a + b) / 2) + g(b)) for a, b in ((0.0, 1.0), (1.0, L)))
+    rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(convert_str(text)[0]) if rw[0][1] == 1}
+    assert set(rows) == {11, 12}
+    for n, e in ends.items():
+        for m, g in f.items():
+            assert abs(rows[n].get(m, 0.0) - 2 / L * simpson(lambda x: g(x) * e(x))) < 1e-9, (n, m, rows[n])
+    # faces: a C3D8 face 0.6 on C3D20 masters eight times finer: 46 with their own functions; a linear field stays exact
+    ids, xyz = {}, []
+
+    def node(p):
+        if p not in ids:
+            ids[p] = len(ids) + 101
+            xyz.append(f"{ids[p]}, {p[0] / 16 * 0.2:.12g}, {p[1] / 2}, {-1 + p[2] / 2}")
+        return ids[p]
+    els = []
+    for i in range(8):
+        cor = [(2 * i + a, b, c) for c in (0, 2) for a, b in ((0, 0), (2, 0), (2, 2), (0, 2))]
+        mid = [tuple((u + v) // 2 for u, v in zip(cor[a], cor[b])) for a, b in
+               ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+        conn = [node(p) for p in cor + mid]
+        els.append(f"{i + 1}, " + ", ".join(map(str, conn[:15])) + ",\n" + ", ".join(map(str, conn[15:])))
+    text = ("*Node\n" + "\n".join(xyz) + "\n1, 0., 0., 0.\n2, .33, 0., 0.\n3, .33, 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, .33, 0., 1.\n"
+            "7, .33, 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D20, elset=MAS\n" + "\n".join(els) + "\n*Element, type=C3D8, elset=SL\n"
+            "9, 1, 2, 3, 4, 5, 6, 7, 8\n*Elset, elset=E\nMAS, SL\n*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n"
+            "1000., 0.3\n*Surface, name=MA\nMAS, S2\n*Surface, name=SS\nSL, S1\n*Tie, name=T\nSS, MA\n*Boundary\n101, 1, 3\n"
+            "*Step\n*Static\n*End Step\n")
+    body, conv, _ = convert_str(text)
+    at = conv.geom.nodes
+    rows = _eq_rows(body)
+    assert len(rows) == 12
+    for rw in rows:
+        assert abs(sum(c * (1 + 2 * at[n][0] - at[n][1]) for n, _d, c in rw)) < 1e-9 and max(abs(c) for _n, _d, c in rw) < 7, rw
+
+
+def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
+    # a solid master ties no rotations: a shell's edge or a beam's end tied to it is a hinge, in Abaqus by its manual
+    # too, and the converted model turns about it where nothing else holds it (ccx: no error, displacements of 5e10 to 1e13)
+    def deck(section="*Shell Section, elset=S, material=M\n0.1", held="", step="*Static", extra="", beam=False, tie="*Tie, name=T\nTS, TM"):
+        strip = "".join(f"{10 * j + i + 1}, {0.5 * i}, {0.5 * j}, 0.\n" for j in range(3) for i in range(4))
+        quads = "".join(f"{10 * j + i + 1}, {10 * j + i + 1}, {10 * j + i + 2}, {10 * j + i + 12}, {10 * j + i + 11}\n"
+                        for j in range(2) for i in range(3))
+        if beam:
+            strip, quads = "".join(f"{11 + i}, {0.5 * i}, 0.5, 0.\n" for i in range(4)), "".join(f"{i}, {10 + i}, {11 + i}\n" for i in (1, 2, 3))
+        return ("*Node\n" + strip + "101, -1., 0., -.5\n102, 0., 0., -.5\n103, 0., 1., -.5\n104, -1., 1., -.5\n105, -1., 0., .5\n"
+                "106, 0., 0., .5\n107, 0., 1., .5\n108, -1., 1., .5\n*Nset, nset=BK\n101, 104, 105, 108\n"
+                f"*Element, type={'B31' if beam else 'S4'}, elset=S\n" + quads + "*Element, type=C3D8, elset=B\n"
+                "31, 101, 102, 103, 104, 105, 106, 107, 108\n" + section + "\n*Solid Section, elset=B, material=M\n*Material, name=M\n"
+                "*Elastic\n1000., 0.3\n*Density\n1.\n*Surface, name=TM\nB, S4\n" +
+                ("*Surface, name=TS, type=node\n11\n" if beam else "*Elset, elset=EL\n1, 11\n*Surface, name=TS\nEL, E4\n") + tie +
+                "\n" + extra + "*Boundary\nBK, 1, 3\n" + held + f"*Step\n{step}\n*End Step\n")
+
+    def said(text):
+        _body, conv, rep = convert_str(text)
+        words = " ".join(rep.text().split())
+        return ("tied to the solid master TM along one line (" in words or "tied to the solid master TM along one point (" in words,
+                any("tie to a solid along one line" in x for x in conv.reduced_physics), words)
+    free = said(deck())
+    assert free[:2] == (True, True) and "(node 1 and 11 more)" in free[2] and "not measured for an edge" in free[2]
+    offset = said(deck("*Shell Section, elset=S, material=M, offset=0.5\n0.1"))
+    assert offset[:2] == (True, True)
+    note = offset[2][offset[2].index("slave surface TS on conventional shells"):]
+    assert "an edge so tied is a hinge" in note and "Exact." not in note[:note.index("hinge")]
+    assert said(deck("*Beam Section, elset=S, material=M, section=RECT\n0.1, 0.1\n0., 1., 0.", beam=True))[:2] == (True, True)
+    assert said(deck(held="14, 2\n"))[:2] == (True, True)                       # (held along the line only)
+    assert said(deck(step="*Frequency\n3"))[:2] == (True, False)                # (a motion at 0 Hz)
+    assert said(deck(held="4, 3\n") + "*Step\n*Static\n*Boundary, op=NEW\nBK, 1, 3\n*End Step\n")[:2] == (True, True)
+    for text in (deck(held="4, 3\n"), deck(held="1, 5\n"),                       # held at the tip, against turning
+                 deck(extra="*Element, type=SPRING1, elset=SP\n41, 14\n*Spring, elset=SP\n3\n1.\n"),
+                 deck(extra="*Element, type=CONN3D2, elset=CN\n41, , 14\n*Connector Section, elset=CN\nJOIN\n"),
+                 deck(extra="*Element, type=CONN3D2, elset=CN\n41, , 14\n*Connector Section, elset=CN, behavior=CB\nCARTESIAN\n"
+                      "*Connector Behavior, name=CB\n*Connector Elasticity, component=3\n5.\n"),
+                 deck(extra="*Equation\n2\n4, 3, 1., 106, 3, -1.\n"),           # held by the block
+                 deck().replace("-1., 0., .5\n106, 0., 0., .5\n107, 0., 1., .5\n108, -1., 1., .5", "-1., 0., 0.\n106, 1.5, 0., 0.\n"
+                                "107, 1.5, 1., 0.\n108, -1., 1., 0.").replace("B, S4", "B, S2").replace("EL, E4", "S, SNEG")):    # an area
+        assert said(text)[:2] == (False, False), text
+    # the nodes that are tied decide, not the slave surface: the strip's whole side, or all its nodes, with only its
+    # edge row within the tolerance (ccx: 2.2e11, 1.05e11)
+    side, nodes = deck().replace("EL, E4", "S, SNEG"), deck().replace("*Surface, name=TS\nEL, E4", "*Nset, nset=ALLS, elset=S\n"
+                                                                    "*Surface, name=TS, type=node\nALLS")
+    for text in (side, nodes):
+        got = said(text)
+        assert got[:2] == (True, True) and "along one line (3 node(s)" in got[2], got[2]
+    # two ties along one line do not hold each other's turn (ccx: 1.25e13); two edges apart do
+    halves = ("*Elset, elset=E1\n1\n*Elset, elset=E2\n11\n*Surface, name=TS\nE1, E4\n*Surface, name=TS2\nE2, E4\n")
+    two = deck(tie="*Tie, name=T\nTS, TM\n*Tie, name=T2\nTS2, TM").replace("*Elset, elset=EL\n1, 11\n*Surface, name=TS\nEL, E4\n", halves)
+    got = said(two)
+    assert got[:2] == (True, True) and "*TIE T2 (TS2) likewise" in got[2] and got[2].count("is tied to the solid master") == 1, got[2]
+    far = ("111, 1.5, 0., -.5\n112, 2.5, 0., -.5\n113, 2.5, 1., -.5\n114, 1.5, 1., -.5\n115, 1.5, 0., .5\n116, 2.5, 0., .5\n"
+           "117, 2.5, 1., .5\n118, 1.5, 1., .5\n*Nset, nset=BK\n")
+    portal = (two.replace("*Nset, nset=BK\n", far, 1).replace("31, 101", "32, 111, 112, 113, 114, 115, 116, 117, 118\n31, 101")
+              .replace("E1\n1\n", "E1\n1, 11\n").replace("E2\n11\n", "E2\n3, 13\n").replace("E2, E4", "E2, E2")
+              .replace("*Surface, name=TM\nB, S4\n", "*Surface, name=TM\n31, S4\n*Surface, name=TM2\n32, S6\n").replace("TS2, TM", "TS2, TM2"))
+    held = "*Boundary\n112, 1, 3\n113, 1, 3\n116, 1, 3\n117, 1, 3\n"
+    assert said(portal.replace("*Step\n", held + "*Step\n"))[:2] == (False, False)
+    got = said(portal)                          # (the far block free: it and the strip turn)
+    assert got[1] and "from turning about them" in got[2], got[2]
+    # many such parts: four in full, the others counted
+    fins = "".join(f"*Node\n{n}1, 0., 0., {z}\n{n}2, 0., 1., {z}\n{n}3, 2., 1., {z}\n{n}4, 2., 0., {z}\n*Element, type=S4, elset=FINS\n"
+                   f"{n}, {n}1, {n}2, {n}3, {n}4\n*Surface, name=F{n}\n{n}, E1\n*Tie, name=T{n}\nF{n}, TM\n"
+                   for n, z in zip(range(900, 907), (-.4, -.3, -.2, -.1, .1, .2, .3)))
+    got = said(deck(extra=fins + "*Shell Section, elset=FINS, material=M\n0.1\n*Boundary\n4, 1, 3\n14, 1, 3\n"))
+    assert got[1] and got[2].count("is tied to the solid master") == 4, got[2]
+    assert "3 more parts of the model turn in the same way" in got[2] and "*TIE T904 (F904), e.g. node 904" in got[2], got[2]
+
+
+def _blocks_on_a_plane(plane, first="5, 3"):
+    """Two C3D8 one on the other, joined by equations; the upper one's lowest nodes lead them, and a condition on
+    DOF 3 there is the only one along z; the lower one stands on a rigid surface in contact: ``plane``, its cards"""
+    grid = "".join(f"{b + 4 * k + i + 1}, {x}, {y}, {z + k}\n" for b, z in ((0, 1.0), (10, 0.0)) for k in (0, 1)
+                   for i, (x, y) in enumerate(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))))
+    eqs = "".join(f"*Equation\n2\n{i}, {d}, 1., {14 + i}, {d}, -1.\n" for i in (1, 2, 3, 4) for d in (1, 2, 3))
+    return ("*Node\n" + grid + "99, 0., 0., 0.\n*Element, type=C3D8, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+            "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n*Surface, name=SB\n2, S1\n" + plane + eqs +
+            "*Surface Interaction, name=I\n*Surface Behavior, pressure-overclosure=HARD\n*Contact Pair, interaction=I, "
+            "type=SURFACE TO SURFACE\nSB, SR\n*Nset, nset=LEAD\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n*Boundary\n99, 1, 6\n"
+            "LEAD, 3, 3\nTOP, 1, 2\n*Step\n*Static\n*Cload\nTOP, 3, -1.\n*End Step\n")
+
+
+def test_contact_with_an_analytical_surface_holds_a_part():
+    # an analytical rigid surface has no nodes of its own in the deck: the part in contact with it seemed to stand
+    # alone, "the ONLY SUPPORT ... now free to move, in Abaqus too" and reduced physics (ccx: 0.020, as without
+    # the condition)
+    plane = "*Surface, type=CYLINDER, name=SR\n0., 0., 0., 1., 0., 0.\n0., 0., 1.\nSTART, {}, 0.\nLINE, {}, 0.\n" \
+            "*Rigid Body, analytical surface=SR, ref node=99\n"
+    round_ = "*Surface, type=REVOLUTION, name=SR\n0., 0., -5., 0., 0., 1.\nSTART, 5., 0.\nCIRCL, 0., 5., 0., 0.\n" \
+             "*Rigid Body, analytical surface=SR, ref node=99\n"
+    r3d4 = "*Node\n21, -1., -1., 0.\n22, 2., -1., 0.\n23, 2., 2., 0.\n24, -1., 2., 0.\n*Element, type=R3D4, elset=R\n9, 21, 22, 23, 24\n" \
+           "*Rigid Body, elset=R, ref node=99\n*Surface, name=SR\nR, SPOS\n"
+    for cards in (plane.format("-3.", "3."), plane.format("3.", "-3."), r3d4, round_):       # (round_: not converted without --approximate)
+        _body, conv, rep = convert_str(_blocks_on_a_plane(cards))
+        words = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on 4 DOF(s)" in words and "ONLY SUPPORT" not in words, words
+        assert not any("supports lost" in x for x in conv.reduced_physics), conv.reduced_physics
+    alone = _blocks_on_a_plane(plane.format("-3.", "3.")).replace("*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nSB, SR\n", "")
+    assert "the ONLY SUPPORT in DOF 3" in " ".join(convert_str(alone)[2].text().split())
+
+
+def test_messages_claim_a_measurement_only_where_a_case_ran():
+    # "measured on Abaqus 2026" with the reference case for faces like those it had, "by analogy" for the rest
+    def said(text):
+        return " ".join(convert_str(text)[2].text().split())
+    two = ("*Tie, name=T1\nSS, SA\n",)
+    whole = {"masters": ((0.0, 2.0),), "slave": (0.0, 0.7, 1.4, 2.0)}
+
+    def row(flat=False, **kw):
+        return _row_on_two(two[0], **{**whole, **kw}, flat=flat)[0].replace("*Surface, name=SB\nMB, S5\n", "").replace(
+            "*Surface, name=SB\nMB, S3\n", "").replace("MA, MB, S", "MA, S")
+    measured = "measured on Abaqus 2026 on such faces, reference case "
+    analogy = "by analogy with the faces measured on Abaqus 2026, not measured for these"
+    assert measured + "tie_rows_3on2" in said(row()) and "left free, as in Abaqus" in said(row())
+    plane = row(flat=True)
+    assert measured + "tie_rows_plane" in said(plane)
+    assert measured + "tie_rows_cax" in said(plane.replace("CPE4", "CAX4"))
+    for other in (plane.replace("CPE4", "CPS4"), row(flat=False).replace(
+            "*Step\n", "*Nset, nset=TR\n" + str(_row_on_two(two[0], **whole)[1][1]) + "\n*Transform, nset=TR\n1., 1., 0., -1., 1., 0.\n*Step\n", 1)):
+        words = said(other)
+        assert analogy in words and measured not in words, words
+    # a face less than half on the master stays free, one from half on is tied whole: as measured
+    words = said(row(slave=(0.0, 1.0, 1.7, 2.4)))                 # (0.43 of the last face)
+    assert "left free, as in Abaqus (2 of them on slave faces with less than half within it" in words
+    words = said(row(slave=(0.0, 1.0, 1.7, 2.2)))                 # (0.6)
+    assert "2 of them beyond the master's edge" in words and "on C3D8 faces, reference case tie_overhang_s2s" in words
+    # conditions on eliminated DOFs: the translations ran, rotations did not
+    base = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 3, 4\n"
+            "*Beam Section, elset=B, material=M, section=RECT\n0.1, 0.1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "{}*Boundary\n1, 1, 6\n4, 1, 6\n{}*Step\n*Static\n*End Step\n")
+    assert "measured on Abaqus 2026, reference case bc_on_dependent)" in said(base.format("*Equation\n2\n2, 1, 1., 3, 1, -1.\n", "2, 1\n"))
+    assert "in reference case bc_on_dependent, by analogy for rotations)" in said(base.format("*Equation\n2\n2, 5, 1., 3, 5, -1.\n", "2, 5\n"))
+    for typ in ("PIN", "TIE"):
+        assert f"an *MPC {typ} (its first node) eliminates them" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
+        assert f"2026, reference case bc_on_mpc_{typ.lower()})" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
+    beam = said(base.format("*MPC\nBEAM, 2, 3\n", "2, 1\n"))
+    assert "an *MPC BEAM (its first node) eliminates them" in beam and "2026, reference case bc_on_mpc_beam)" in beam, beam
+    beam = beam.split("*BOUNDARY dropped")[1].split("The nodes follow")[0]
+    assert "ORIENTATION" not in beam and "oblique" not in beam and "coupling" not in beam, beam
+    # a coupling: one axis turned in the plane ran, neither the global axes nor several oblique ones did; each is
+    # told what it has, and nothing of *MPC BEAM
+    for axis, dofs, what, seen in (
+            ("", "1, 1", "a kinematic coupling eliminates them", "in reference case coupling_axis_bc, by analogy for a coupling along the global axes)"),
+            ("0.8, 0.6, 0., -0.6, 0.8, 0.", "1, 1", "a kinematic coupling along an axis of its ORIENTATION eliminates them",
+             "2026, reference case coupling_axis_bc)"),
+            ("0.8, 0.6, 0., -0.48, 0.64, 0.6", "1, 2", "a kinematic coupling along axes of its ORIENTATION eliminates them",
+             "in reference case coupling_axis_bc, by analogy for several oblique axes)")):
+        words = said(TWO_BLOCKS_DECK.split("{con}")[0] + "*Node\n9, 0.5, 0.5, 1.\n" + (f"*Orientation, name=OR\n{axis}\n" if axis else "") +
+                     "*Surface, name=SB\nB, S1\n*Coupling, constraint name=C, ref node=9, surface=SB" + (", orientation=OR" if axis else "") +
+                     f"\n*Kinematic\n{dofs}\n*Boundary\nABOT, 1, 3\nBTOP, 1, 3\n9, 1, 6\n21, 1, 1, 0.1\n*Step\n*Static\n*End Step\n")
+        assert what in words and seen in words and "*MPC BEAM" not in words, words
+
+
+def test_quadratic_face_functions():
+    # face_shape writes the 8-node functions out (no derivatives), and the way back from a point to a curved face's
+    # coordinates stops at the first step below 1e-8, whose error is its square
+    for n, face in ((8, ((0., 0.), (1., .1), (1.2, .9), (-.1, 1.), (.5, -.04), (1.15, .5), (.55, 1.05), (.01, .5))),
+                    (8, ((0., 0.), (1., 0.), (1., 1.), (0., 1.), (.5, 1e-7), (1., .5), (.5, 1.), (0., .5))),
+                    (6, ((0., 0.), (1., 0.), (0., 1.), (.5, -.03), (.52, .52), (.02, .5)))):
+        back = A.face_natural_any(face)
+        for a, b in ((.1, .2), (.7, .15), (.3, .3), (.0, .9), (1 / 3, 1 / 7)):
+            assert A.face_shape(n, a, b) == A._shape("area", n, a, b)[0]
+            N = A.face_shape(n, a, b)
+            assert math.dist(back(tuple(sum(w * p[k] for w, p in zip(N, face)) for k in (0, 1))), (a, b)) < 1e-12, (n, a, b)
+    m = [[4., 1., 0.], [1., 3., -1.], [2., 0., 5.]]
+    cols = A.small_solves(m, [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+    assert all(abs(sum(m[i][k] * cols[j][k] for k in range(3)) - (i == j)) < 1e-14 for i in range(3) for j in range(3))
+    assert A.small_solve(m, [0., 1., 0.]) == cols[1] and A.small_solves([[1., 2.], [2., 4.]], [[1., 0.]]) is None
+
+
+def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
+    """A row of slave bricks (``flat``: CPE4), its nodes at ``slave`` along x, on two master blocks with nodes of their own;
+    ``ties``: the *TIE cards on surfaces SA, SB (the masters) and SS (the slaves; ``split``: SS and ST, from that brick on)"""
+    nodes, elements, n = [], [], 0
+
+    def block(xs, y0, y1, elset):
+        nonlocal n
+        zs = (0.0,) if flat else (0.0, 0.5)
+        ids = {}
+        for z in zs:
+            for y in (y0, y1):
+                for i, x in enumerate(xs):
+                    n += 1
+                    ids[i, y, z] = n
+                    nodes.append(f"{n}, {x}, {y}, {z}")
+        for i in range(len(xs) - 1):
+            ring = [(i, y0), (i + 1, y0), (i + 1, y1), (i, y1)]
+            conn = [ids[a, b, z] for z in zs for a, b in ring]
+            elements.append(f"*Element, type={'CPE4' if flat else 'C3D8'}, elset={elset}\n{len(elements) + 1}, " + ", ".join(map(str, conn)))
+        return [ids[i, y0, z] for z in zs for i in range(len(xs))]
+    for (a, b), name in zip(masters, "AB"):
+        block((a, (a + b) / 2, b), -1.0, 0.0, "M" + name)
+    first = len(elements) + 1
+    low = block(slave, 0.0, 0.5, "S")
+    ids = list(range(first, first + len(slave) - 1))
+    cut = ids[split:] if split else []
+    # (the slaves' bottom S3 in 3-D is the ring's first edge: S1 in 2-D)
+    bottom, top = ("S1", "S3") if flat else ("S3", "S5")
+    surf = "".join(f"*Surface, name={name}\n" + "".join(f"{e}, {bottom}\n" for e in es)
+                   for name, es in (("SS", [e for e in ids if e not in cut]), ("ST", cut)) if es)
+    return ("*Node\n" + "\n".join(nodes) + "\n" + "\n".join(elements) + "\n*Elset, elset=ALL\nMA, MB, S\n"
+            "*Solid Section, elset=ALL, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            f"*Surface, name=SA\nMA, {top}\n*Surface, name=SB\nMB, {top}\n" + surf + ties +
+            "*Boundary\n1, 1, 2\n*Step\n*Static\n*End Step\n"), low
+
+
+def test_the_seam_of_two_master_blocks_is_not_decided_by_rounding():
+    # one master surface of two blocks that meet below a slave face: overlapping by 1e-7 they lay "on the master
+    # twice" and the face's nodes fell back to nearest-point weights (ccx: 5 % off), a gap of 1e-7 did not
+    def rows(over, flat):
+        text, _low = _row_on_two("*Surface, name=SAB\nMA, S5\nMB, S5\n*Tie, name=T\nSS, SAB\n".replace("S5", "S3" if flat else "S5"),
+                                 masters=((0.0, 1.05), (1.05 - over, 2.0)), flat=flat)
+        _body, conv, rep = convert_str(text)
+        eqs = conv.summary().tie_equations[0]["rows"]
+        return {rw[0][:2]: {(n, d): c for n, d, c in rw[1:]} for rw in eqs}, " ".join(rep.text().split())
+    for flat in (False, True):
+        want, words = rows(0.0, flat)
+        n = 6 if flat else 12
+        assert f"{n} with surface-to-surface weights" in words
+        for over in (1e-7, -1e-7, 1e-5, 2e-4):                  # (2e-4: half a thousandth of a slave face)
+            got, words = rows(over, flat)
+            assert f"{n} with surface-to-surface weights" in words, (over, words)
+            assert got.keys() == want.keys()
+            assert max(abs(got[k].get(m, 0.0) - want[k].get(m, 0.0)) for k in want for m in {**got[k], **want[k]}) < 5 * abs(over) + 1e-9
+        assert f"{n} with surface-to-surface weights" not in rows(0.02, flat)[1]        # (two layers there)
+
+
+def test_a_slave_node_is_tied_once():
+    # one slave surface tied to two masters: the slave face over the joint lies mostly on A, so the overhang rule would
+    # tie its far nodes to A as well as to B, on which they lie.  Abaqus/Standard enforces one tie on a node: here the
+    # nearest master's, whatever the order of the cards
+    ties = ("*Tie, name=T1\nSS, SA\n", "*Tie, name=T2\nSS, SB\n")
+    for flat in (False, True):
+        for order in (ties, ties[::-1]):
+            text, low = _row_on_two("".join(order), flat=flat)
+            body, conv, rep = convert_str(text)
+            first = [rw[0][:2] for rw in _eq_rows(body)]
+            assert len(set(first)) == len(first) == len(low) * (2 if flat else 3), (flat, len(first), len(low))
+            words = " ".join(rep.text().split())
+            assert f"{len(low) // 6} tied by another line and not here too (a slave node is tied once: to the nearest master, at equal distances by the first line)" in words, words
+            assert "of the master itself not tied" not in words and "Each is tied once" not in words
+            assert not conv.reduced_physics
+            xyz = conv.geom.nodes
+            for rw in _eq_rows(body):                   # (each on the master below it)
+                assert {n > (6 if flat else 12) for n, _d, _c in rw[1:]} == {xyz[rw[0][0]][0] > 1.05}, rw
+    # a slave node on the joint of the two masters: within both tolerances, the first line's, warned
+    for flat in (False, True):
+        for order, on_b in ((ties, False), (ties[::-1], True)):
+            text, low = _row_on_two("".join(order), slave=(0.0, 0.5, 1.05, 1.5, 2.0), flat=flat)
+            body, conv, rep = convert_str(text)
+            first = [rw[0][:2] for rw in _eq_rows(body)]
+            words = " ".join(rep.text().split())
+            assert len(set(first)) == len(first) == len(low) * (2 if flat else 3) and "Each is tied once" in words
+            mid = next(rw for rw in _eq_rows(body) if rw[0][0] == low[2])
+            assert {n > (6 if flat else 12) for n, _d, _c in mid[1:]} == {on_b}, mid
+    # two slave surfaces that share the nodes of an edge
+    text, low = _row_on_two("*Tie, name=T1\nSS, SA\n*Tie, name=T2\nST, SB\n", slave=(0.0, 0.5, 1.05, 1.5, 2.0), split=2)
+    body, conv, rep = convert_str(text)
+    first = [rw[0][:2] for rw in _eq_rows(body)]
+    assert len(set(first)) == len(first) == len(low) * 3
+    assert "2 slave node(s) (e.g. node" in rep.text() and "*TIE T1 (SS, SA); *TIE T2 (ST, SB)" in " ".join(rep.text().split())
+    # one master only: nothing is left to another line
+    text, low = _row_on_two(ties[0])
+    assert "tied by another line" not in convert_str(text)[2].text()
+
+
+def test_lost_supports_are_named_and_flagged():
+    # conditions dropped on eliminated DOFs that were all that held a part: ccx ends with exit 0 and displacements of
+    # 1e12 (probed on 2.23 and 2.24, each case below), so the warning says so first, and a static step is flagged
+    def block(n0, e0, z, flat):
+        ps = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        xyz = [(x, y + z, 0) for x, y in ps] if flat else [(x, y, z + k) for k in (0, 1) for x, y in ps]
+        typ = ("CPS4" if flat else "C3D8")
+        return "*Node\n" + "".join(f"{n0 + i}, {x}., {y}., {z}.\n" for i, (x, y, z) in enumerate(xyz)) + \
+            f"*Element, type={typ}, elset=E\n{e0}, " + ", ".join(str(n0 + i) for i in range(len(xyz))) + "\n"
+
+    def deck(held, step="*Static\n", more="", flat=False):
+        pairs = ((11, 4), (12, 3)) if flat else tuple(zip((11, 12, 13, 14), (5, 6, 7, 8)))
+        return (block(1, 1, 0, flat) + block(11, 2, 1, flat) + "*Solid Section, elset=E, material=M\n"
+                "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1e-3\n*Nset, nset=TOP\n" +
+                ", ".join(str(a) for a, _ in pairs) + "\n*Nset, nset=BOT\n" + ("1, 2" if flat else "1, 2, 3, 4") + "\n*Equation\n" +
+                "".join(f"2\n{a}, {d}, 1., {b}, {d}, -1.\n" for a, b in pairs for d in ((1, 2) if flat else (1, 2, 3))) +
+                more + "*Boundary\n" + held + "*Step\n" + step + "*Cload\n13, 1, 1.\n*End Step\n")
+
+    def lost(text):
+        _, conv, rep = convert_str(text)
+        words = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on" in words
+        got = re.search(r"among them the ONLY SUPPORT (.*?) of the part of the model with node \d+ \(step 1\): an \*EQ", words)
+        return got.group(1) if got else None, any("supports lost" in x for x in conv.reduced_physics)
+    everything = "in DOFs 1, 2 and 3 and against turning"
+    assert lost(deck("TOP, 1, 3\n")) == (everything, True)
+    assert lost(deck("TOP, 1, 3\nBOT, 1, 2\n17, 1, 2\n")) == ("in DOF 3", True)
+    assert lost(deck("TOP, 1, 3\n1, 1, 3\n")) == ("against turning", True)
+    assert lost(deck("TOP, 1, 3\nBOT, 1\nBOT, 3\n",
+                     more="*Transform, nset=BOT\n1., 1., 0., -1., 1., 0.\n")) == ("in a direction between the axes", True)
+    assert lost(deck("TOP, 1, 2\nBOT, 2\n", flat=True)) == ("in DOF 1", True)
+    assert lost(deck("TOP, 1, 3\n", "*Frequency\n3\n").replace("*Cload\n13, 1, 1.\n", "")) == (everything, False)
+    # held enough by the rest: node conditions, springs to ground
+    for text in (deck("TOP, 1, 3\nBOT, 1, 3\n"), deck("TOP, 1, 3\n1, 1, 3\n2, 2, 3\n4, 3, 3\n"),
+                 deck("TOP, 1, 2\nBOT, 1, 2\n", flat=True),
+                 deck("TOP, 1, 3\n", more="".join(f"*Element, type=SPRING1, elset=G{d}\n{d}01, 1\n{d}02, 2\n{d}03, 3\n"
+                                                  f"*Spring, elset=G{d}\n{d}\n1000.\n" for d in (1, 2, 3)))):
+        assert lost(text) == (None, False)
+    # a coupling's nodes, its reference node free or held
+    kin = deck("TOP, 1, 3\n").split("*Equation\n")[0] + \
+        "*Node\n90, .5, .5, 2.5\n*Surface, name=S\n2, S2\n*Tie, name=T\nB, A\n*Surface, name=B\n2, S1\n*Surface, name=A\n1, S2\n" \
+        "*Nset, nset=CN\n15, 16, 17, 18\n*Coupling, constraint name=C, ref node=90, surface=S\n*Kinematic\n*Boundary\nCN, 1, 3\n%s" \
+        "*Step\n*Static\n*Cload\n1, 1, 1.\n*End Step\n"
+    _, conv, rep = convert_str(kin % "")
+    words = " ".join(rep.text().split())
+    assert "(e.g. node 15 DOF 1), among them the ONLY SUPPORT " + everything + " of the part of the model with node 15 (step 1): " \
+        "a kinematic coupling eliminates" in words and "NUMERICAL SINGULARITY" in words and conv.reduced_physics
+    _, conv, rep = convert_str(kin % "90, 1, 6\n")
+    assert "ONLY SUPPORT" not in rep.text() and not conv.reduced_physics
+
+
+def _nested_blocks(digits, shift=57.1234567, off=0.0):
+    """Assembly deck: a block of 3 x 3 C3D8 and one of 6 x 6 tied on it, a face 1/3 and 1/6 wide, the upper one a
+    part of its own written with ``digits`` digits about another origin and moved back by its instance;
+    ``off``: the upper block shifted along x."""
+    def block(n, z0, x0, eid):
+        nid = lambda i, j, k: 1 + i + (n + 1) * (j + (n + 1) * k)       # noqa: E731
+        g = f"%.{digits}g"
+        ns = [f"{nid(i, j, k)}, {g % (i / n + x0)}, {g % (j / n + x0)}, {g % (z0 + k * 0.5)}"
+              for k in (0, 1) for j in range(n + 1) for i in range(n + 1)]
+        es = [", ".join(map(str, [eid + i + n * j] + [nid(i + a, j + b, k) for k in (0, 1) for a, b in
+                                                      ((0, 0), (1, 0), (1, 1), (0, 1))]))
+              for j in range(n) for i in range(n)]
+        return "*Node\n" + "\n".join(ns) + "\n*Element, type=C3D8, elset=E\n" + "\n".join(es) + \
+            "\n*Solid Section, elset=E, material=M\n"
+    return ("*Part, name=LOW\n" + block(3, -0.5, 0.0, 1) + "*Nset, nset=BOT, generate\n1, 16, 1\n*Surface, name=TOP\nE, S2\n"
+            "*End Part\n*Part, name=UP\n" + block(6, 0.0, -shift, 1) + "*Surface, name=BOT\nE, S1\n*End Part\n"
+            "*Assembly, name=A\n*Instance, name=L, part=LOW\n*End Instance\n*Instance, name=U, part=UP\n"
+            f"{shift + off}, {shift}, 0.\n*End Instance\n*Tie, name=T\nU.BOT, L.TOP\n*Nset, nset=ON, instance=U\n17, 19\n"
+            "*Nset, nset=BETWEEN, instance=U\n18\n*End Assembly\n*Material, name=M\n*Elastic\n1000., 0.3\n*Boundary\nL.BOT, 1, 3\n"
+            "*Step\n*Static\n*Boundary\nON, 1, 1, 0.02\nBETWEEN, 2, 2, 0.01\n*End Step\n")
+
+
+def test_one_master_node_with_rounded_coordinates():
+    # a slave node on a master node but for the digits its coordinates are written with follows that node alone,
+    # so its condition is handed on to it (Abaqus 2026: tie_held_slave_one), one between the master's nodes loses it
+    # (tie_held_slave_many).  One rule: 1e-3 of a master face (_one_master)
+    for digits in (6, 7, 8, 15):
+        body, conv, rep = convert_str(_nested_blocks(digits))
+        text = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s)" in text and not conv.reduced_physics, (digits, text)
+        assert len([ln for ln in _bc_lines(body) if ln.endswith("0.02")]) == 1, digits
+        ws = [[(m, -c) for m, _d, c in rw[1:]] for rw in conv.summary().tie_equations[0]["rows"]]
+        assert sum(A.Converter._one_master(w) is not None for w in ws) == 16 * 3, digits    # (16 of the 49 on master nodes)
+        # (the rows keep the weights of rounding, but none is eliminated by one: ccx would divide by it)
+        assert max(abs(c / rw[0][2]) for rw in _eq_rows(body) for _n, _d, c in rw) < 1.001, digits
+    # a hundredth of a face off: several masters (the reach of the rule)
+    text = " ".join(convert_str(_nested_blocks(8, off=0.005))[2].text().split())
+    assert "*BOUNDARY dropped on 3 DOF(s) of 3 node(s)" in text, text
+    one = A.Converter._one_master
+    assert one([(1, 0.9995), (2, 5e-4)]) == 1 and one([(1, 0.995), (2, 5e-3)]) is None and one([]) is None
+    assert one([(1, 0.6), (1, 0.4), (2, -9e-4)]) == 1 and one([(1, 0.5), (2, 0.5)]) is None
+
+
+def test_skewed_slave_faces_keep_their_small_weights():
+    # a skewed slave face with a corner on a master corner: the fit gives that node true weights of 2e-4 on others,
+    # which the patch test needs (2.4e-5 off in ccx without them, 2e-7 with them: tie_s2s_weights)
+    import validate_with_ccx as V
+    text, xyz = V.s2s_deck("patch", "z", skew=0.2)
+    rows = [rw for rw in convert_str(text)[1].summary().tie_equations[0]["rows"]]
+    small = 0
+    for rw in rows:
+        for k in (0, 1):                        # (a linear field: exact, every weight kept)
+            assert abs(sum(c * xyz[n][k] for n, _d, c in rw)) < 1e-8, rw
+        others = [abs(c) for _n, _d, c in rw[1:]]
+        small += 1e-6 < max(sorted(others)[:-1], default=0.0) < 1e-3
+    assert small, "no node on a master corner with small weights beside it: the test shows nothing"
+
+
+def test_slave_face_partly_on_two_layers_of_the_master():
+    # a tongue between two plates, its faces a quarter over them; the master has both faces of both plates, so two
+    # layers of it face each side of the tongue: counted twice, the quarter was half a face, "tied whole", and the
+    # adjusted nodes turned the elements over (ccx: nonpositive jacobian).  Nearest-point rows, as for a face that
+    # lies on the master twice as a whole; the outer nodes stay free
+    import validate_with_ccx as V
+    body, conv, rep = convert_str(V.mapped_tie("slot"))
+    text = " ".join(rep.text().split())
+    assert "24 slave node(s) tied" in text and "half or more" not in text, text
+    # in plane strain: two parallel master edges 0.05 apart below a slave edge a quarter on them
+    c = A.Converter.__new__(A.Converter)
+    c.geom = type("Geom", (), {})()
+    c.geom.nodes = {1: (0.0, 0.0, 0.0), 2: (1.0, 0.0, 0.0), 3: (0.0, -0.05, 0.0), 4: (1.0, -0.05, 0.0),
+                    11: (0.75, 0.02, 0.0), 12: (1.75, 0.02, 0.0)}
+    two = c._averaged_edge_weights([[11, 12]], [[1, 2], [3, 4]], 0.2, False)
+    assert two[0] == {} and two[1] == set(), two
+    one = c._averaged_edge_weights([[11, 12]], [[1, 2]], 0.2, False)
+    assert one[1] == set() and 12 in one[3], one
 
 
 def _quadratic_blocks(ns, typ="C3D20"):
@@ -35827,11 +36385,10 @@ def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
     # its local axes: a turned slave node's rows are written along them, a turned master node goes
     # through its untransformed twin where one equation would hold several of its local DOFs (the
     # plain deck's displacements to the printed digits on 2.23 and 2.24, validate_with_ccx.py
-    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off), with
-    # node-to-surface weights
+    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off), with the
+    # plain deck's weights
     plain = overhang_tie(0.0, allfaces=False)
-    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(
-        plain.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"))[0])}
+    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(plain)[0])}
     ax = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
     body, conv, rep = convert_str(plain.replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
                                                 "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n"))
@@ -36186,19 +36743,20 @@ def test_rigid_punch_tied_at_too_few_master_nodes_is_flagged():
     # a rigid face over one node of the other surface, or over nodes in a line: they join the body,
     # which stays free to turn about them (|u| 1e13 in ccx; p13 of the probes, 2.23 and 2.24):
     # warned and flagged, unless the deck holds that rotation; a body tied at two places, or over
-    # three nodes off a line, is held.  The same with the rigid face as the master
+    # three nodes off a line, is held.  The same with the rigid face as the master (0.4 of a slave face
+    # on it: from half on the whole face is tied)
     flag = "*TIE T1: a rigid body tied at too few nodes to stop its rotation"
     q = ((0.25, 0.25), (0.75, 0.75))
     for args, says in (((*q,), "about any axis through it"),
                        ((*q, 2, "*Boundary\n900, 4, 5\n"), "about the axis (0., 0., 1.) through it"),
                        ((*q, 2, "*Boundary\n900, 4, 6\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0)), "about the axis (0., 1., 0.) through them"),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 4\n"), "about the axis (0., 1., 0.) through them"),
+                       (((0.3125, 0.25), (0.6875, 1.0)), "about the axis (0., 1., 0.) through them"),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Boundary\n900, 4\n"), "about the axis (0., 1., 0.) through them"),
                        # (local DOF 4 is the turn about y)
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=RT\n900\n*Transform, nset=RT\n0., 1., 0., -1., 0., 0.\n"
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Nset, nset=RT\n900\n*Transform, nset=RT\n0., 1., 0., -1., 0., 0.\n"
                          "*Boundary\n900, 4\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 5\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Boundary\n900, 5\n"), ""),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
                        (((0.25, 0.25), (0.75, 0.75), 3), ""),
                        (((0.125, 0.125), (0.375, 0.375), 4, "", [((0.625, 0.125), (0.875, 0.375)),
                                                                ((0.625, 0.625), (0.875, 0.875))]), "")):
@@ -36277,12 +36835,13 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
     body, conv, rep = convert_str(LM4_SKIN + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
     (plan,) = conv.summary().tie_equations
     assert plan["slaves"] == (1, 2, 4, 5) and "*TIE" not in "\n".join(_live(body)) and not conv.reduced_physics
-    assert "a slave on membranes" in rep.text() or "matching nodes" in rep.text()
-    # weights as ccx's own tie's on unlike meshes (node to surface; a solid slave alone: surface to surface)
+    assert "4 with surface-to-surface weights" in " ".join(rep.text().split())
+    # the averaged weights on unlike meshes (a slave inside one master face: that face's own functions)
     off = LM4_SKIN.replace("2, 1., 0., 0.\n", "2, 0.6, 0., 0.\n").replace("5, 1., 1., 0.\n", "5, 0.6, 1., 0.\n")
     _, conv, rep = convert_str(off + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
     row = next(rw for rw in conv.summary().tie_equations[0]["rows"] if rw[0][:2] == (2, 1))
-    assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "a slave on membranes" in rep.text()
+    assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "4 with surface-to-surface weights" in \
+        " ".join(rep.text().split())
     # solid faces whose nodes a shell shares; a web of an unread section, or a
     # truss on such a node: as before
     web = _tie_two_blocks() + "{}*Step\n*Static\n*End Step\n"
@@ -36316,12 +36875,13 @@ def test_reaction_warning_counts_only_master_nodes_a_slave_is_tied_to():
 
 
 def test_tie_equations_overconstrained_by_inconsistent_bcs_warned():
-    # a slave face held at -0.01 and its master at 0 in x: no row satisfies both; ccx would stop
-    # on the row, Abaqus reports the overconstraint: the rows go, warned with the nodes and what
-    # stays (the *BOUNDARY)
+    # a slave face held at -0.01 (a step alone, so its condition is not one Abaqus ignores: one
+    # master node each) and then its master at 0 in x: no row satisfies both; ccx would stop on the
+    # row: the rows go, warned with the nodes and what stays (the *BOUNDARY)
     tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
     deck = TWO_BLOCKS_DECK.format(con=tie, held="ABOT", load="BTOP").replace(
-        "*Cload\n", "*Boundary\nBBOT, 1, 1, -0.01\nATOP, 1, 1, 0.\n*Cload\n", 1)
+        "*Cload\n", "*Boundary\nATOP, 1, 1, 0.\n*Cload\n", 1).replace(
+        "*Step\n", "*Step\n*Static\n*Boundary\nABOT, 1, 3\nBBOT, 1, 1, -0.01\n*End Step\n*Step\n", 1)
     _, conv, rep = convert_str(deck)
     text = " ".join(rep.text().split())
     m = re.search(r"\[WARNING\][^\[]*Overconstraint: (\d+) tie equation\(s\) of slave node\(s\) 21, 22, 23, 24 left out", text)
@@ -36680,7 +37240,8 @@ RF
 def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
     # PR 65's review: ccx's RF at a held node leaves out what a deck's own constraint carries to
     # it (probed on 2.23 and 2.24: the total over the held face 0 for (-4, 0, 2)): a *TIE's held
-    # master face, either face of an *EQUATION or *MPC PIN; not where the held face is no term
+    # master face, the second face of an *EQUATION or *MPC PIN (the first one's condition goes, as
+    # Abaqus ignores it: its reaction is 0 there too); not where the held face is no term
     # (the total right). A held *TIE slave is not tied by ccx at all (the loaded block floats,
     # |u| 3e14): reduced physics
     eq = "*Equation\n" + "".join(f"2\n{d}, {k}, 1., {i}, {k}, -1.\n" for d, i in zip((21, 22, 23, 24), (5, 6, 7, 8))
@@ -36689,15 +37250,17 @@ def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
     tie = "*Surface, name=SA\nA, S2\n*Surface, name=SB\nB, S1\n*Tie, name=T1\nSB, SA\n"
     short = "is short: part of their reaction goes through equations"
     # (a *TIE on solids is the converter's rows: both sides lose what they carry, warned once)
-    for con, held, load, what in ((eq, "ATOP", "BTOP", "(*EQUATION terms)"), (eq, "BBOT", "ABOT", "(*EQUATION terms)"),
-                                  (mpc, "ATOP", "BTOP", "(*MPC nodes)"), (mpc, "BBOT", "ABOT", "(*MPC nodes)"),
+    for con, held, load, what in ((eq, "ATOP", "BTOP", "(*EQUATION terms)"), (eq, "BBOT", "ABOT", None),
+                                  (mpc, "ATOP", "BTOP", "(*MPC nodes)"), (mpc, "BBOT", "ABOT", None),
                                   (tie, "ATOP", "BTOP", "(a *TIE's equations)"), (tie, "BBOT", "ABOT", "(a *TIE's equations)"),
                                   (eq, "ABOT", "BTOP", None), (mpc, "ABOT", "BTOP", None), (tie, "ABOT", "BTOP", None)):
         _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=con, held=held, load=load))
         text = " ".join(rep.text().split())
         assert (short in text) == (what is not None) and (what is None or what in text), (held, con[:9], text)
         assert text.count(short) <= 1 and "a *BOUNDARY holds" not in text, text
-        assert not conv.reduced_physics, conv.reduced_physics
+        floats = held == "BBOT" and con != tie      # (held on the eliminated side alone: free to move, in Abaqus too)
+        assert ("*BOUNDARY dropped on 12 DOF(s) of 4 node(s)" in text) == ("ONLY SUPPORT" in text) == floats, text
+        assert [x.split(":")[0] for x in conv.reduced_physics] == ["supports lost"] * floats, conv.reduced_physics
     with _ties_left_to_ccx():                   # (a tie left on ccx's *TIE card)
         _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="ATOP", load="BTOP"))
         assert "(a *TIE's master nodes)" in " ".join(rep.text().split()) and not conv.reduced_physics
@@ -36987,8 +37550,8 @@ def test_tie_surface_to_surface_weights():
     # Abaqus/Standard's default tie is surface-to-surface: the master averaged over each slave
     # node's share of the slave surface (dual mortar): each row a partition of unity that
     # reproduces a linear field (the patch test: 4 % for node-to-surface rows on unlike meshes,
-    # probed), the master nodes under the node's slave faces; at the slave surface's edge (part
-    # of a face off the master) a node keeps its node-to-surface row, counted in the note
+    # probed), the master nodes under the node's slave faces; the last faces, half off the master, are
+    # tied whole
     deck = overhang_tie(0.0, allfaces=False)
     rows = _mortar_rows(deck)
     xyz = _node_xyz(convert_str(deck)[0])
@@ -37000,8 +37563,8 @@ def test_tie_surface_to_surface_weights():
         longer += len(ws) > 4
     assert longer >= 5
     notes = " ".join(convert_str(deck)[2].text().split())
-    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 28 with " \
-        "surface-to-surface weights" in notes and ", 7 node to surface" in notes, notes
+    assert "42 slave node(s) tied within the position tolerance of their nearest master point, 42 with " \
+        "surface-to-surface weights" in notes and " node to surface (" not in notes, notes
     # node to surface where Abaqus ties so: TYPE=NODE TO SURFACE, a tied pair without
     # TYPE=SURFACE TO SURFACE, an Abaqus/Explicit deck: rows of at most 4 terms (a face's nodes)
     n2s = (deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"),
@@ -37011,12 +37574,125 @@ def test_tie_surface_to_surface_weights():
         assert rows_ok(d), d[-200:]
 
 
+def _measured_rows(case, extra=""):
+    """The largest difference of a deck of validate_with_ccx.py abaqus_tie_rows_deck's written tie weights along the
+    normal from Abaqus 2026's, as the check compares the displacements ccx gives."""
+    import validate_with_ccx as V
+    text, slave = V.abaqus_tie_rows_deck(case, extra)
+    up = 1 + len(next(iter(slave.values())))
+    # (the master's top nodes in the order of the steps, y first, then x; their written rows)
+    body, xyz = convert_str(text)[0], _node_xyz(text)
+    top = sorted((n for n, p in xyz.items() if n not in slave and abs(p[up - 1] - 1.0) < 1e-9 and n < min(slave)),
+                 key=lambda n: (xyz[n][1] if up == 3 else 0.0, xyz[n][0]))
+    rows = {}
+    for rw in _eq_rows(body):                   # (a row's first term may be a master node's)
+        own = [(n, d, c) for n, d, c in rw if n in slave and d <= 3]
+        if len(own) == 1 and own[0][1] == up:
+            rows[own[0][0]] = {n: -c / own[0][2] for n, d, c in rw if n not in slave}
+    blocks = [{n: [ws.get(m, 0.0)] * 3 for n, ws in rows.items()} for m in top]
+    return V.abaqus_tie_rows_apart(blocks, slave, case), body
+
+
+def test_tie_weights_are_abaqus_2026s_measured_ones():
+    # reference cases tie_rows_3on2, _tet10, _plane ... (Abaqus 2026): each slave node's weights on the master nodes; the
+    # shape functions of the nearest master point were 0.084 (CPE4) to 0.51 off (C3D10, diagonals crossing).  The
+    # note on the tie names the case
+    import validate_with_ccx as V
+    for case, tol in (("3on2", 1.5e-3), ("tet10", 0.03), ("tet_on_hex", 7e-3), ("quad_3on2", 0.011), ("plane", 6e-4),
+                      ("plane_quad", 7.5e-3), ("cax", 6e-4)):
+        apart, body = _measured_rows(case)
+        assert apart < tol and not re.search(r"^\*TIE", body, re.M), (case, apart)
+        assert f"measured on Abaqus 2026 on such faces, reference case tie_rows_{case})" in \
+            " ".join(convert_str(V.abaqus_tie_rows_deck(case)[0])[2].text().split()), case
+
+
+def test_tie_patch_of_every_face_pair_carries_a_linear_field():
+    # each row sums to 1 and reproduces a linear field; the rows' transposes give the master a uniform traction's
+    # nodal loads (an 8-node face's: -1/12 of its area at a corner, 1/3 at a midside node), so a uniform pull is exact
+    # on any pair (validate_with_ccx.py tie_node_matching's pull): 1 to 9 % off on 6- and 8-node faces before.  Slaves
+    # that halve or thirds the master, then the coarse side as the slave
+    for ns, swap in ((1, False), (3, False), (2, True), (3, True)):
+        deck = _quadratic_blocks(ns)
+        for line in [ln for ln in deck.splitlines() if ln.replace(" ", "").upper() == "SL,MAS"] if swap else ():
+            deck = deck.replace(line + "\n", "MAS, SL\n")
+        rows, xyz = _mortar_rows(deck), _node_xyz(convert_str(deck)[0])
+        load: dict = {}
+        cells = ns if not swap else 1
+        for n, ws in rows.items():
+            assert abs(sum(ws.values()) - 1.0) < 1e-9
+            assert math.dist([sum(w * xyz[m][k] for m, w in ws.items()) for k in range(3)], xyz[n]) < 1e-9, (n, ws)
+            u, v = (round(2 * cells * c) for c in xyz[n][:2])
+            faces = (1 if u in (0, 2 * cells) else 2 - u % 2) * (1 if v in (0, 2 * cells) else 2 - v % 2)
+            f = (1 / 3 if u % 2 or v % 2 else -1 / 12) * faces / cells ** 2
+            for m, w in ws.items():
+                load[m] = load.get(m, 0.0) + w * f
+        cells = 1 if not swap else ns
+        for m, f in load.items():
+            u, v = (round(2 * cells * c) for c in xyz[m][:2])
+            faces = (1 if u in (0, 2 * cells) else 2 - u % 2) * (1 if v in (0, 2 * cells) else 2 - v % 2)
+            assert abs(f - (1 / 3 if u % 2 or v % 2 else -1 / 12) * faces / cells ** 2) < 1e-9, (ns, swap, m, f)
+        assert abs(sum(load.values()) - 1.0) < 1e-9
+
+
+def test_tie_faces_beyond_the_masters_edge_are_tied_whole():
+    # reference case tie_overhang (Abaqus 2026): slave nodes at 0.3, 1.3, 2.3 on a master that ends at 2, its nodes at 1, 0,
+    # 1: 0.575061, 0.148351, 1.3; the last node was left free.  tie_overhang_s2s, 0.05 to 0.95 of the face beyond the edge
+    # ((the node beside the edge, the outer node) at 1 + s, 2 + s): tied from half on; a face covered 0.4 counts in the
+    # average of the node beside the edge, one covered 0.2 does not
+    import validate_with_ccx as V
+    for typ, k in (("C3D8", 3), ("CPE4", 2)):
+        body, conv, rep = convert_str(V.abaqus_tie_overhang_deck(typ))
+        rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == k}
+        got = [sum(w * abs((m - 1) % 3 - 1) for m, w in rows[n].items()) for n in (101, 102, 103)]
+        assert max(abs(a - b) for a, b in zip(got, (0.575061, 0.148351, 1.3))) < 5e-3, (typ, got)
+        assert _node_xyz(body)[103][0] == 2.3 and not conv.reduced_physics        # (not moved onto the edge)
+        text = " ".join(rep.text().split())
+        assert f"{2 if typ == 'C3D8' else 1} of them beyond the master's edge" in text, text
+    for shift, beside in V.TIE_OVERHANG.items():
+        for typ, k in (("C3D8", 3), ("CPE4", 2)):
+            body, _, rep = convert_str(V.abaqus_tie_overhang_deck(typ, shift=shift))
+            tied, width = 6 if shift <= 0.5 else 4, 2 if typ == "C3D8" else 1
+            assert _tie_notes(rep)[0][1:3] == (tied // (3 - width), (6 - tied) // (3 - width)), (typ, shift)
+            rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == k}
+            got = [sum(w * abs((m - 1) % 3 - 1) for m, w in rows[n].items()) for n in (102, 103) if n in rows]
+            assert abs(got[0] - beside) < 0.018 and len(got) == tied // 2 - 1, (typ, shift, got)
+            assert got[1:] == [] or abs(got[1] - 1.0 - shift) < 1e-9, (typ, shift, got)
+    # (coordinates with few digits do not decide at exactly half)
+    for shift in (0.5 - 1e-5, 0.5 + 1e-5):
+        assert _tie_notes(convert_str(V.abaqus_tie_overhang_deck(shift=shift))[2])[0][1:3] == (6, 0), shift
+    # node to surface: each node by its own distance
+    _, _, rep = convert_str(V.abaqus_tie_overhang_deck(tie=", TYPE=NODE TO SURFACE"))
+    assert _tie_notes(rep)[0][1:3] == (4, 2)
+
+
+def test_tie_of_a_shells_side_through_a_rigid_offset():
+    # reference cases tie_rows_shell, tie_shell_rotation (Abaqus 2026): the shell's side is tied, u + theta x (half the
+    # thickness), with averaged weights: equations at knot beams on unlike meshes and across a gap; ccx's own *TIE of
+    # the shell's face where it is that same tie (as merged bricks, to the printed digits)
+    import validate_with_ccx as V
+    apart, body = _measured_rows("shell")
+    assert apart < 1.5e-3 and not re.search(r"^\*TIE", body, re.M)
+    turns = [rw for rw in _eq_rows(body) if any(d in (4, 5) for _n, d, _c in rw)]
+    arms = {round(abs(c), 9) for rw in turns for _n, d, c in rw if d > 3}
+    assert len(turns) == 32 and arms == {0.01}          # (DOFs 1 and 2 of 16 nodes; 3 has no arm)
+    for mx, my, gap, eq in ((5, 1, 0.0, True), (8, 2, 0.05, True), (8, 2, 0.0, False), (16, 4, 0.0, False)):
+        body, conv, rep = convert_str(V.tie_skin_offset_deck(False, mx, my, gap))
+        assert bool(re.search(r"^\*TIE", body, re.M)) == (not eq) and bool(conv.reduced_physics) == (not eq), (mx, gap)
+        if gap:                                 # (the shell moved until its side touches)
+            assert all(abs(p[2] - 2.25) < 1e-9 for n, p in _node_xyz(body).items() if 10001 <= n < 10028)
+            assert "at the side of their shell" in " ".join(rep.text().split())
+    # no knots where ccx mishandles them: NLGEOM, *MODAL DYNAMIC, a *DYNAMIC step after another
+    deck = V.tie_skin_offset_deck(False, 5, 1)
+    assert not re.search(r"^\*TIE", convert_str(deck)[0], re.M)
+    for a, b in (("*STEP\n", "*STEP, NLGEOM\n"), ("*END STEP\n", "*END STEP\n*STEP\n*DYNAMIC\n0.1, 1.\n*END STEP\n"),
+                 ("*END STEP\n", "*END STEP\n*STEP\n*FREQUENCY\n2\n*END STEP\n*STEP\n*MODAL DYNAMIC\n0.1, 1.\n*END STEP\n")):
+        assert re.search(r"^\*TIE", convert_str(deck.replace(a, b))[0], re.M), b
+
+
 def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
-    # solid slave faces that share nodes with a shell or membrane, and ties with a tied node that
-    # has a *TRANSFORM, keep the node-to-surface weights of ccx's own *TIE, which carried them
-    # before (validate_with_ccx.py tie_unlike_shared_nodes: nearer the fine mesh in shear and
-    # frequency on the usual meshes); a shell, membrane or *TRANSFORM on nodes that are not tied
-    # changes nothing: the surface-to-surface weights of every solid tie
+    # slave faces that share nodes with a shell or membrane, and nodes with a *TRANSFORM, have the
+    # surface-to-surface weights of the plain tie: Abaqus' manual makes no exception, and its measured ones
+    # are averages on every kind of face (validate_with_ccx.py tie_unlike_shared_nodes)
     deck = _skewed_tie(0.0)
     xyz = _node_xyz(convert_str(deck)[0])
     at = {tuple(round(c, 6) for c in q): n for n, q in xyz.items() if n > 50}       # (the plate's nodes)
@@ -37032,19 +37708,17 @@ def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
     side = [[at[a, 0.0, 0.0], at[b, 0.0, 0.0], at[b, 0.0, 0.5], at[a, 0.0, 0.5]] for a, b in ((0.4, 0.8), (0.8, 1.2))]
     face = [[at[0.4, 0.4, z], at[0.8, 0.4, z], at[0.8, 0.8, z], at[0.4, 0.8, z]] for z in (0.0, 0.5)]
     tr = "*NSET, NSET=TR\n%d\n*TRANSFORM, NSET=TR\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n"
-    shared, turned = "solid faces sharing nodes with shells or membranes", "a tied node with a *TRANSFORM"
-    for extra, why in ((sheet("S4", side), shared), (sheet("M3D4", side, "MEMBRANE"), shared), (sheet("S4", face[:1]), shared),
-                       (sheet("S4", face[1:]), ""), (tr % at[0.8, 0.8, 0.5], ""), (tr % low[0.0, 0.0, -1.0], "")):
+    for extra in (sheet("S4", side), sheet("M3D4", side, "MEMBRANE"), sheet("S4", face[:1]), sheet("S4", face[1:]),
+                  tr % at[0.8, 0.8, 0.5], tr % low[0.0, 0.0, -1.0]):
         body, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", extra + "*TIE, NAME=T\n"))
         rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == 1}
-        assert rows == (n2s if why else s2s) and not conv.reduced_physics, extra
-        assert conv.summary().tie_equations[0]["averaged"] == (not why)
-        assert not why or f"node-to-surface rule: {why})" in " ".join(rep.text().split()), extra
+        assert rows == s2s and not conv.reduced_physics, extra
+        assert conv.summary().tie_equations[0]["averaged"]
     # (a turned slave or master node: rows in local DOFs, so the weights by the note and the number of nodes)
     for n in (at[0.8, 0.8, 0.0], low[1.0, 1.0, 0.0]):
         _, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", tr % n + "*TIE, NAME=T\n"))
-        assert f"node-to-surface rule: {turned})" in " ".join(rep.text().split())
-        assert not conv.summary().tie_equations[0]["averaged"] and not conv.reduced_physics
+        assert "36 with surface-to-surface weights" in " ".join(rep.text().split())
+        assert conv.summary().tie_equations[0]["averaged"] and not conv.reduced_physics
 
 
 def rows_ok(deck):
@@ -37113,10 +37787,12 @@ def test_tie_note_says_why_node_to_surface():
     # the note of a tie written with node-to-surface weights says why
     deck = overhang_tie(0.0, allfaces=False)
     for d, why in ((deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"), "TYPE=NODE TO SURFACE"),
-                   (_quadratic_blocks(3), "quadratic faces"),
                    (deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, "
                                  "ADJUST=0.07\n"), "a tied contact pair (its default)")):
         assert f"Abaqus' node-to-surface rule: {why})" in " ".join(convert_str(d)[2].text().split()), why
+    # 8-node faces are averaged too (Abaqus 2026 averages 6-node ones: tie_rows_tet10)
+    text = " ".join(convert_str(_quadratic_blocks(3))[2].text().split())
+    assert "40 with surface-to-surface weights" in text and "node-to-surface rule" not in text
 
 
 def _curved_tie(ns, nm):
@@ -37149,8 +37825,8 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     # (the review): a node whose row point lies farther than a quarter of the tolerance from its
     # nearest master point keeps the node-to-surface row and ADJUST, counted; a finer slave does not.
     # The tie's note says the slave is coarser (Abaqus advises the finer surface as the slave)
-    # (2 on 21 segments: the middle slave nodes lie on no master node; 2 on 20 all do: matching
-    # nodes, the nodal identities, still noted as coarser)
+    # (2 on 21 segments: the middle slave nodes lie on no master node; 2 on 20 all do: the same rows as
+    # the nodal identities)
     body, _, rep = convert_str(_curved_tie(2, 21))
     text = " ".join(rep.text().split())
     assert "6 slave node(s) tied within the position tolerance of their nearest master point, 0 with " \
@@ -37160,13 +37836,14 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     deck = _curved_tie(2, 20)
     body, _, rep = convert_str(deck)
     text = " ".join(rep.text().split())
-    assert "rule: matching nodes" in text and "the slave surface SL is coarser than its master MAS" in text
+    assert "0 with surface-to-surface weights" in text and "the slave surface SL is coarser than its master MAS" in text
+    assert all(len(rw) == 2 for rw in _eq_rows(body))
     src = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:4]) for ln in deck.split("*ELEMENT")[0].splitlines()[3:]}
     xyz = _node_xyz(body)
     assert all(math.dist(xyz[n], src[n]) < 1e-9 for n in src)          # (on the master already: not moved)
     _, _, rep = convert_str(_curved_tie(16, 20))
     text = " ".join(rep.text().split())
-    assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
+    assert "34 with surface-to-surface weights" in text and "whose averaged point lies farther" not in text
     assert "is coarser than its master" not in text
 
 
@@ -37206,8 +37883,8 @@ def test_tie_of_shell_slaves_on_solid_faces_by_equations():
            "*Surface, name=TOP\n41, S2\n*Tie, name=T1\nFOOT, TOP\n")
     _, conv, rep = convert_str(tee)
     assert _tie_notes(rep) == [("*TIE T1", 2, 0, 0.141421)] and "rule: shell edges" in rep.text()
-    # today's forms stay: nodes off the face (a rigid offset), a section OFFSET (knots), a step
-    # solving for temperatures (no shell temperature)
+    # ccx's *TIE stays: nodes off the face whose side touches it, weighed by their nearest points (ccx ties
+    # the shell's face there, as merged bricks), a section OFFSET (knots)
     for deck in (_skin(z="-0.05"), _skin(off=", offset=0.5")):
         body, _, rep = convert_str(deck)
         assert not _tie_notes(rep) and any(ln.startswith("*TIE") for ln in body.splitlines())
@@ -37232,20 +37909,24 @@ def test_face_nearest_far_from_the_origin():
 
 
 def test_tie_of_node_matching_faces_writes_nodal_identities():
-    # every tied slave node on a master node (within 1e-4 of the master facet size): the nodal
-    # identities u_s = u_m of a merged mesh, whatever the face shapes; the mortar weights of
-    # triangles on quadrilaterals smeared such a node over four (probed: S3 skins 3.5e-3 off the
-    # merged mesh in static, 4.5e-2 in frequency; C3D4 / C3D6 on C3D8 9.9e-3 / 6.6e-3; now 0)
+    # every tied slave node on a master node (within 1e-3 of the master facet size), the faces the same: the
+    # nodal identities u_s = u_m of a merged mesh.  Other faces on the same nodes are averaged, as Abaqus 2026
+    # averages a C3D10 corner on a master corner (tie_rows_tet10: 0.62 of it): triangles on a quadrilateral's
+    # nodes carry a uniform pull exactly, which a merged mesh does not (C3D4 on C3D8 7.6e-2 off)
+    _, conv, rep = convert_str(_skin())
+    assert "rule: matching nodes" in rep.text() and all(len(r) == 2 for r in conv.summary().tie_equations[0]["rows"])
     tri = _skin().replace("*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n",
                           "*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n*Element, type=S3, elset=SH\n"
                           "2, 2, 3, 6\n3, 2, 6, 5\n").replace("*Elset, elset=END\n2\n", "*Elset, elset=END\n2, 3\n")
     assert tri != _skin()
     body, conv, rep = convert_str(tri)
-    rows = _eq_rows(body)
-    assert len(rows) == 12 and not [r for r in conv.reduced_physics if "TIE" in r]      # (S3 itself: flagged)
-    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(2, 15), (3, 16), (6, 17), (5, 18)] * 3)
-    assert all(len(r) == 2 and r[0][2] == 1.0 and r[1][2] == -1.0 and r[0][1] == r[1][1] for r in rows)
-    assert "rule: matching nodes" in " ".join(rep.text().split())
+    assert not [r for r in conv.reduced_physics if "TIE" in r]                          # (S3 itself: flagged)
+    # (by hand: x y fitted by least squares on the triangle (0, 0), (1, 0), (1, 1) is -0.15, 0.05 and 0.85 at its corners,
+    # so the triangle's right angle keeps 0.95 of its master node, an end of the diagonal 0.85)
+    want = {3: {15: 0.05, 16: 0.95, 17: 0.05, 18: -0.05}, 6: {15: -0.15, 16: 0.15, 17: 0.85, 18: 0.15}}
+    got = {r[0][0]: {n: round(-c, 6) for n, _d, c in r[1:]} for r in _eq_rows(body) if r[0][1] == 3}
+    assert {n: got[n] for n in want} == want and set(got) == {2, 3, 5, 6}, got
+    assert "4 with surface-to-surface weights" in " ".join(rep.text().split())
     # solids: a C3D8 cell's top face, six C3D4 on it on nodes of their own at the same points
     hexa = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
             "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, 1., 0., 1.\n13, 1., 1., 1.\n14, 0., 1., 1.\n"
@@ -37258,8 +37939,7 @@ def test_tie_of_node_matching_faces_writes_nodal_identities():
             "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n17, 1, 1.\n*End Step\n")
     body, conv, rep = convert_str(hexa)
     rows = _eq_rows(body)
-    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(11, 5), (12, 6), (13, 7), (14, 8)] * 3)
-    assert all(len(r) == 2 for r in rows) and "rule: matching nodes" in " ".join(rep.text().split())
+    assert len(rows) == 12 and all(len(r) == 5 for r in rows) and "matching nodes" not in rep.text()
     # a partly matching interface keeps the surface-to-surface weights (the patch decks)
     _, _, rep = convert_str(_skewed_tie(0.2, 0.0))
     assert "with surface-to-surface weights" in rep.text() and "matching nodes" not in rep.text()
