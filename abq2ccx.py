@@ -7186,6 +7186,11 @@ TWO_BY_TWO_2D_TYPES = frozenset({"CAX8R", "CPE8R", "CPS8R"})
 HALF_MASS_2D_TYPES = frozenset({"CPE4", "CPS4", "CAX4"}) | TWO_BY_TWO_2D_TYPES
 _GAUSS2_QUAD = tuple((a, b, 1.0) for b in (-0.5773502691896258, 0.5773502691896258)
                      for a in (-0.5773502691896258, 0.5773502691896258))
+# The points at which Abaqus takes a pressure that is cut off inside an edge or face (kind, nodes):
+# its full integration of distributed loads ("Solid (continuum) elements"), 2 points a direction on
+# linear and 3 on quadratic ones (measured on Abaqus 2026 on a C3D8 face, reference case
+# hydro_zero_level).  Not known on triangles.
+FULL_POINTS = {("line", 2): _GAUSS2_LINE, ("line", 3): _GAUSS3, ("area", 4): _GAUSS2_QUAD, ("area", 8): _GAUSS_QUAD}
 
 
 def _q8_rule_tables(rule) -> List[Tuple[List[float], List[float], List[float], float]]:
@@ -45739,8 +45744,12 @@ class _Loads:
         ``pairs`` ((element / set, face: 1-6, S1-S6, SPOS / SNEG or none)) -> consistent nodal
         forces (_to_nodal_forces), which ccx keeps on the undeformed faces: exact in a small-
         strain step on a face wholly below the zero-pressure level or above it (the pressure is
-        a polynomial there), to quadrature accuracy on curved quadratic faces; a face the level
-        cuts (the pressure kinks inside) is left out, as are the levels the other way round.
+        a polynomial there), to quadrature accuracy on curved quadratic faces.  A face the level
+        cuts: the pressure at Abaqus' own points, those above the level at zero (measured on
+        Abaqus 2026, reference case hydro_zero_level: a unit face cut in the middle bears 0.2887,
+        its 2 x 2 points' sum, not the 0.25 under the kinked pressure; FULL_POINTS); a triangle's
+        points are not known, so its forces are the kinked pressure's integral at 7 points, noted.
+        Levels the other way round are left out.
         It pushes into a continuum face (against its outward normal: the side away from the
         element's centroid), along the positive normal of an element-based shell or membrane
         line, against the surface normal of a surface-based one (SPOS: the element normal)."""
@@ -45753,6 +45762,7 @@ class _Loads:
                                               "zero-pressure level, which Abaqus' definition (zero "
                                               "above that level) does not cover")
         faces: list = []
+        cut: List[Tuple[int, bool]] = []            # (element of a face the level cuts, points known)
         for token, face in pairs:
             label = (face or "").upper()
             label = label if label in ("SPOS", "SNEG") or not label else f"S{label[-1]}"
@@ -45777,13 +45787,19 @@ class _Loads:
                 k = 1 if planar else 2
                 hs = [x[k] for x in xyz]
                 if min(hs) < za < max(hs):
-                    return self._drop_load_line(b, g, f"its zero-pressure level ({short_real(za, 9)}) "
-                                                      f"cuts a face of element {e}, inside which the "
-                                                      f"pressure kinks (nodal forces exact only where "
-                                                      f"it is linear over each face)")
+                    cut.append((e, (kind, len(nodes)) in FULL_POINTS))
                 faces.append((nodes, kind, scale, axi, planar, n1, sense))
         if not faces:
             return self._drop_load_line(b, g, f"'{g[0]}' gives no element faces", reduces=False)
+        if cut:
+            tri = [e for e, known in cut if not known]
+            self.report.note(f"*{b.keyword} HP: the zero-pressure level cuts {len(cut)} face(s) (e.g. of element "
+                             f"{cut[0][0]}): their nodal forces take the pressure at Abaqus' integration points, "
+                             f"zero at those above the level, as Abaqus 2026 does (a unit face cut in the middle "
+                             f"bears 0.289, not 0.25)."
+                             + (f" On the triangular ones (e.g. of element {tri[0]}) Abaqus' points are not known: "
+                                f"they get the integral of the pressure cut off at the level, which can differ by "
+                                f"some of that face's load." if tri else ""), once=True)
         return self._to_nodal_forces(b, b.keyword, list(g[:5]) + [""] * (5 - len(g[:5])), faces, None)
 
     def _two_point_pressure(self, b: Block, g: List[str], pairs: Sequence[Tuple[str, str]]
@@ -45999,7 +46015,10 @@ class _Loads:
                     return rotary_body_force(base, mag, d, axis, vadd(p, vscale(normal, s)) if s else p)
             else:                               # the same on every face
                 load = common_load
-            fv = consistent_nodal_forces(kind, [self.geom.nodes[n] for n in nodes], load, axi)
+            xyz = [self.geom.nodes[n] for n in nodes]
+            hs = [x[1 if planar else 2] for x in xyz]
+            rule = FULL_POINTS.get((kind, len(nodes))) if base == "HP" and min(hs) < d[0] < max(hs) else None
+            fv = consistent_nodal_forces(kind, xyz, load, axi, rule)    # (rule: cut off inside, _hydrostatic)
             for nd, v in zip(nodes, fv):
                 for k in range(2 if planar else 3):
                     if v[k]:

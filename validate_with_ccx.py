@@ -25957,6 +25957,70 @@ def check_abaqus_mass_scaling_steps(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "
+       "reference case hydro_zero_level (Abaqus 2026: 0.11383545 and 0.030502117) on springs, walls of six element types")
+def check_abaqus_hydro_level(ccx, env, tmp, shared):
+    # tolerance 1e-5 of the forces, which Abaqus prints to 8 digits and ccx' displacements to 7. ccx leaves the loads
+    # on held nodes out of its reactions, and the case holds every node: here the block hangs on springs
+    # of 1000, so that u = f / 1000
+    o = ["*NODE"] + [f"{n}, {x}, {y}, {z}" for n, (x, y, z) in enumerate(itertools.product((0, 1), repeat=3), 1)]
+    o += [f"{n + 100}, -1., {y}, {z}" for n, (y, z) in enumerate(itertools.product((0, 1), repeat=2), 1)]
+    o += ["*ELEMENT, TYPE=C3D8, ELSET=E", "1, 1, 5, 7, 3, 2, 6, 8, 4", "*ELEMENT, TYPE=SPRINGA, ELSET=S"]
+    o += [f"{n + 10}, {n + 100}, {n}" for n in range(1, 5)] + ["*SPRING, ELSET=S", "", "1000."]
+    o += ["*SOLID SECTION, ELSET=E, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC", "1E-3, 0.", "*NSET, NSET=FACE", "1, 2, 3, 4", "*BOUNDARY"]
+    o += [f"{n + 100}, 1, 3" for n in range(1, 5)] + [f"{n}, 2, 3" for n in range(1, 9)]
+    o += ["*STEP", "*STATIC", "1., 1.", "*DLOAD", "E, HP6, 1., 0.5, 0.", "*NODE PRINT, NSET=FACE", "U", "*END STEP", ""]
+    got = shared["review_run"]("\n".join(o), "hydro_level_springs", dat_displacements)
+    if not got:
+        return 1
+    f = [1000 * got[n][0] for n in (1, 2, 3, 4)]                    # (1, 3 at z = 0; 2, 4 at z = 1)
+    err = max(abs(a / b - 1) for a, b in zip(f, (0.11383545, 0.030502117) * 2))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_hydro_level (the pressure 1 at z = 0, 0 at 0.5, on a unit face): nodal forces "
+          f"{f[0]:.6g} and {f[1]:.6g}, sum {sum(f):.6g}; Abaqus 2026 0.113835 and 0.0305021, 0.288675, reference case "
+          f"hydro_zero_level ({err:.0e}; the load was left out)")
+    failures = 0 if ok else 1
+
+    # walls of height 4 in 4 elements under water up to 2.5: the reactions are the sum over 2 (linear)
+    # or 3 (quadratic elements, reduced ones too) points a layer; 1.5 % of the exact 31.25 at most
+    def total(k):
+        pts = {2: ((-3 ** -0.5, 1), (3 ** -0.5, 1)), 3: ((-0.6 ** 0.5, 5 / 9), (0, 8 / 9), (0.6 ** 0.5, 5 / 9))}[k]
+        return sum(w / 2 * max(0.0, 10 * (2.5 - i - (1 + g) / 2)) for i in range(4) for g, w in pts)
+    err, sums = 0.0, []
+    for typ, k in (("C3D8R", 2), ("C3D20R", 3), ("CPE4", 2), ("CPS8R", 3)):
+        solid, quad = typ.startswith("C3D"), k == 3
+        nid = {}
+
+        def at(*p):
+            return nid.setdefault(p, len(nid) + 1)
+        conn = []
+        for i in range(4):
+            c = [(0, 0), (1, 0), (1, 1), (0, 1)]
+            if solid:
+                c = [(x, y, i + z) for z in (0, 1) for x, y in c]
+                edges = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+            else:
+                c, edges = [(x, i + y) for x, y in c], ((0, 1), (1, 2), (2, 3), (3, 0))
+            conn.append([at(*map(float, p)) for p in c + ([tuple((a + b) / 2 for a, b in zip(c[m], c[n])) for m, n in edges] if quad else [])])
+        rows = [f"{i}, " + ", ".join(map(str, c)) for i, c in enumerate(conn, 1)]
+        rows = [r if len(c) < 16 else ", ".join(r.split(", ")[:16]) + ",\n" + ", ".join(r.split(", ")[16:]) for r, c in zip(rows, conn)]
+        hold = [str(n) for p, n in nid.items() if p[0] == 1.0]
+        o = ["*NODE"] + [f"{n}, " + ", ".join(map(str, p)) for p, n in nid.items()] + [f"*ELEMENT, TYPE={typ}, ELSET=E", *rows,
+             "*SOLID SECTION, ELSET=E, MATERIAL=M"] + ([] if solid else ["1."]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1E5, 0.3",
+             "*NSET, NSET=HOLD"] + [", ".join(hold[i:i + 8]) for i in range(0, len(hold), 8)]
+        o += ["*SURFACE, NAME=WET", f"E, S{6 if solid else 4}", "*BOUNDARY", f"HOLD, 1, {3 if solid else 2}", "*STEP", "*STATIC",
+              "*DSLOAD", "WET, HP, 25., 2.5, 0.", "*NODE PRINT, NSET=HOLD, TOTALS=ONLY", "RF", "*END STEP", ""]
+        got = shared["review_run"]("\n".join(o), f"hydro_level_{typ}", dat_totals)
+        if not got:
+            return failures + 1
+        sums.append(f"{typ} {-got[-1][0]:.5g}")
+        err = max(err, abs(-got[-1][0] / total(k) - 1))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_hydro_level (walls 4 high in 4 elements, water up to 2.5): {', '.join(sums)}; "
+          f"{total(2):.5g} by 2 points a layer, {total(3):.5g} by 3 ({err:.0e}), 31.25 the exact integral")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

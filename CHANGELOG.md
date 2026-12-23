@@ -101,6 +101,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*FIXED MASS SCALING` card on a part of the model made the converter drop all mass scaling. Parts that
   the later card does not name now keep their scaled mass, as in Abaqus, and masses that change from step to
   step are switched on and off with extra point masses.
+* **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
+  used to be left out. It is now converted, with the same forces as in Abaqus.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -109,6 +111,13 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Hydrostatic pressures (`HP`) whose zero level cuts element faces** become nodal forces too; the whole load line
+  was left out, warned. Abaqus takes the pressure at the face's integration points and sets it to zero at those
+  above the level (measured on Abaqus 2026: a unit face cut in the middle bears 0.288675, nodes 0.113835 and
+  0.0305021; not the 0.25 under the kinked pressure); ccx 0 before, now the same digits on 2.23 and 2.24. The
+  points are 2 a direction on linear and 3 on quadratic elements (Abaqus' documented full integration of
+  distributed loads); on triangular faces they are not known, which a note says. New check
+  `abaqus_hydro_level`.
 * **`*FIXED MASS SCALING` over several steps.** An element that no card of a later step names keeps its scaled
   mass; the converter returned it to the true mass, found that the factor changed, and wrote the true mass
   throughout. Measured on Abaqus (a factor 4 on two free blocks, then 9 on one of them): velocities 0.361111

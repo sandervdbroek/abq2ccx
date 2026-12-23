@@ -26326,10 +26326,22 @@ def test_hydrostatic_pressure_as_nodal_forces():
     for load, sign in (("*Dload\nSH, HP, 2., 5., 0.\n", ""), ("*Dsload\nTOP, HP, 2., 5., 0.\n", "-")):
         body, conv, _ = convert_str(shell + step.format("", load))
         assert f"1, 3, {sign}0.5\n" in body.split("\n*CLOAD")[1] and conv.reduced_physics == []
-    # left out: under NLGEOM (the pressure follows the deforming faces), a zero-pressure level
-    # that cuts a face (the pressure kinks inside), levels the other way round
+    # a zero-pressure level that cuts a face: the pressure at Abaqus' integration points, zero at those
+    # above it (measured on Abaqus 2026, reference case hydro_zero_level: 0.11383545 and 0.030502117;
+    # the load was left out); a triangle's points are not known: said
+    body, conv, rep = convert_str(HEX + HEX_SEC + step.format("", "*Dload\n1, HP4, 1., 0.5, 0.\n"))
+    cl = dict(((int(f[0]), int(f[1])), float(f[2])) for f in (ln.split(",") for ln in
+              body.split("\n*CLOAD")[1].split("\n*")[0].splitlines()[1:]))
+    assert {k: round(v, 8) for k, v in cl.items()} == {(2, 1): -0.11383545, (3, 1): -0.11383545,
+                                                       (6, 1): -0.03050212, (7, 1): -0.03050212}
+    assert not conv.reduced_physics and "cuts 1 face(s) (e.g. of element 1)" in " ".join(rep.text().split())
+    assert "triangular" not in rep.text()
+    tet = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 0., 1., 0.\n4, 0., 0., 1.\n*Element, type=C3D4, elset=E\n"
+           "1, 1, 2, 3, 4\n") + HEX_SEC.replace("HEX", "E")
+    body, conv, rep = convert_str(tet + step.format("", "*Dload\n1, HP2, 1., 0.5, 0.\n"))
+    assert "\n*CLOAD" in body and "On the triangular ones (e.g. of element 1)" in " ".join(rep.text().split())
+    # left out: under NLGEOM (the pressure follows the deforming faces), levels the other way round
     for nl, line, why in (("nlgeom", "1, HP4, 1., 1., 0.", "under NLGEOM a hydrostatic pressure"),
-                          ("", "1, HP4, 1., 0.5, 0.", "cuts a face of element 1"),
                           ("", "1, HP4, 1., 0., 1.", "does not lie below the zero-pressure level")):
         body, conv, rep = convert_str(HEX + HEX_SEC + step.format(", " + nl if nl else "", "*Dload\n" + line + "\n"))
         assert f"** {line}" in body and why in rep.text() and "*DLOAD HP4 load dropped" in conv.reduced_physics
