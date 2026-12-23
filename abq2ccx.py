@@ -36010,6 +36010,27 @@ class _Constraints:
         out |= {self._ref_node(b) for b in blocks if b.keyword == "RIGID BODY" or id(b) in self._distributing_ids}
         return out - {None}
 
+    def _eliminated_turns(self, blocks: List[Block]) -> Dict[int, str]:
+        """The nodes whose rotations Abaqus/Standard eliminates through an *MPC BEAM or TIE line (its
+        first node) or a kinematic coupling (a coupled node), and by what: a *BOUNDARY there is
+        ignored (_plan_inactive_bcs).  Not a *RIGID BODY's nodes, which hand it on to the body."""
+        out = {n: "an *MPC BEAM (its first node)" for bodies in self._mpc_bodies.values() for body in bodies
+               if not body.get("conn") for n in body["members"] if n != body["ref"]}
+        out.update({dep: "an *MPC TIE (its first node)" for mode, arg in self._mpc_plan.values() if mode == "tie"
+                    for dep, ind in arg if dep != ind})
+        for i in range(len(blocks)):
+            cg = self._coupling_groups(blocks, i)
+            for ns, ds in cg[1] if cg is not None else ():
+                out.update({n: "a kinematic coupling" for n in ns if {4, 5, 6} <= ds})
+        return out
+
+    def _rotationless(self) -> set:
+        """The nodes of elements (not point ones) that no *MPC BEAM or the like gives a rotation:
+        on solids, membranes and trusses they have none (shell and beam nodes: the caller)."""
+        beams = {n for bodies in self._mpc_bodies.values() for body in bodies for n in [body["ref"], *body["members"]]}
+        return {n for typ, conn in self.geom.elements.values()
+                if not typ.upper().startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "DCOUP")) for n in conn} - beams
+
     def _plan_rotation_links(self, blocks: List[Block]) -> None:
         """The reference nodes of kinematic couplings that a constraint ties in rotation to
         another such node, or to one whose rotation a *BOUNDARY holds (_rotation_links, an
@@ -36039,11 +36060,12 @@ class _Constraints:
         for g in groups:
             for n in g[1:]:
                 parent[root(n)] = root(g[0])
-        held = {n for n, d in self._boundary_dofs(blocks) if d >= 4 and n in parent and n not in own}
-        met = Counter(root(n) for n in kin | held if n in parent)
-        # (a coupled node of a solid has no rotation to tie, one in a second constraint has)
+        # (a coupled node of a solid has no rotation to hold or tie, one in a second constraint has)
+        elsewhere = self._turned_elsewhere(blocks)
+        held = {n for n, d in self._boundary_dofs(blocks) if 4 <= d <= 6 and n in parent and n not in own}
+        met = Counter(root(n) for n in kin | held - (self._rotationless() - elsewhere) if n in parent)
         loaded = {n for n, us in self._rotation_users(blocks).items() if any(k in ("load", "spring") for k, _ in us)}
-        turn = Counter(root(n) for n in (self._turned_elsewhere(blocks) | loaded | {n for g in rows for n in g}) - own
+        turn = Counter(root(n) for n in (elsewhere | loaded | {n for g in rows for n in g}) - own
                        if n in parent)
         self._kin_linked = {n for n in kin if n in parent and (
             met[root(n)] > 1 or turn[root(n)] > 1 and isinstance(self._mpc_frame(n), tuple))}
@@ -36082,14 +36104,15 @@ class _Constraints:
         if not todo:
             return
         users = self._rotation_users(blocks)
-        beams = {n for bodies in self._mpc_bodies.values() for body in bodies for n in [body["ref"], *body["members"]]}
-        meshed = {n for typ, conn in self.geom.elements.values()
-                  if not typ.upper().startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "DCOUP")) for n in conn}
+        rotationless, gone = self._rotationless(), self._eliminated_turns(blocks)
+        meshed = {n for _typ, conn in self.geom.elements.values() for n in conn}
         for n in todo:
             if n in self._free_refs and links[n] == 1:
                 continue                            # (its stand-in's ROT NODE has them: _plan_ref_nodes)
             uses = {k for k, _ in users.get(n, ())}
-            if (links[n] > 1 or uses & {"bc", "load", "spring"}) and (n in beams or n not in meshed) or \
+            if n in gone and n in meshed and (n in self._plane_only or not self._explicit_deck):
+                uses.discard("bc")                  # (ignored there, and nothing in ccx on a solid)
+            if (links[n] > 1 or uses & {"bc", "load", "spring"}) and n not in rotationless or \
                     links[n] > 1 and uses - {"bc", "load", "equation", "spring"}:
                 rot = self.geom.top_node() + 1
                 self.geom.add_node(rot, self.geom.nodes[n])
@@ -36158,10 +36181,17 @@ class _Constraints:
     def _plan_carrier_ties(self, blocks: List[Block]) -> None:
         """The twins the rows of _carrier_ties need, made before the mesh is written, and their
         warnings: every link as its handler ties it (_rotation_ties)."""
+        gone = self._eliminated_turns(blocks)
+
+        def tied(n: int, rows: List[List[Tuple[int, int, float]]]) -> None:
+            mine = self._rotation_carrier(n) if n not in self._rot_nodes else None      # (those: _plan_coupled_bcs)
+            if len(rows) == (1 if self.geom.elements and not self._planar_others else 3) and n in gone and mine is not None:
+                self._turns_tied.update({(mine[0], mine[1] + k): (n, gone[n]) for k in (1, 2, 3)})
+        self._turns_tied = {}
         for bodies in self._mpc_bodies.values():
             for body in bodies:
                 for n in body["members"]:
-                    self._carrier_ties(n, body["rot"], -3, (4, 5, 6), plan=True)
+                    tied(n, self._carrier_ties(n, body["rot"], -3, (4, 5, 6), plan=True))
         for i, b in enumerate(blocks):
             if b.keyword == "RIGID BODY":
                 ref, rot = self._ref_node(b), self._rot_node(b)
@@ -36177,11 +36207,11 @@ class _Constraints:
                 if ds & {4, 5, 6}:
                     rot = self._kin_rb.get(id(b))
                     for n in ns:
-                        self._carrier_ties(n, cg[0] if rot is None else rot, 0 if rot is None else -3,
-                                           sorted(ds), self._coupling_frame(b), plan=True)
+                        tied(n, self._carrier_ties(n, cg[0] if rot is None else rot, 0 if rot is None else -3,
+                                                   sorted(ds), self._coupling_frame(b), plan=True))
         for mode, arg in self._mpc_plan.values():
             for dep, ind in arg if mode == "tie" else ():
-                self._mpc_tie_rotations(dep, ind, plan=True)
+                tied(dep, self._mpc_tie_rotations(dep, ind, plan=True))
 
     def _mpc_tie_rotations(self, dep: int, ind: int, plan: bool = False) -> List[List[Tuple[int, int, float]]]:
         """rotation(dep) = rotation(ind) of an *MPC TIE between nodes of which one has no knot
@@ -52813,6 +52843,8 @@ class _Output:
           goes (_tied_to_one);
         * the coupled DOFs of a kinematic coupling (coupling_axis_bc): _plan_coupled_bcs.
         * the first node of an *MPC PIN or TIE pair (bc_on_mpc_pin, bc_on_mpc_tie).
+        * the rotations of a reference node that such an MPC or coupling eliminates (_turns_tied; on its
+          ROT NODE).
         By analogy, not measured: rotations, a tied slave's temperature, local DOFs of nodes with a
         *TRANSFORM, a shell tied by its side.  Not in an Abaqus/Explicit deck
         (it eliminates no DOFs), nor for a TIED *CONTACT PAIR (contact, no tie constraint), nor on
@@ -52843,6 +52875,7 @@ class _Output:
                         elif not any(m in self._transformed for m in (n, *ws)):
                             m = self._one_master(list(ws.items()))
                             self._tied_to_one.update({(n, d): (m, d) for d in dofs})
+        self._inactive_bcs.update({k: what for k, (_n, what) in self._turns_tied.items()})
         for mode, arg in self._mpc_plan.values():
             if mode in ("pin", "tie"):
                 for dep, ind in arg:
@@ -52867,7 +52900,8 @@ class _Output:
         used = {n for n, _d in terms_on}
         # (the rows of a node with a *TRANSFORM may stand on others of its DOFs)
         why = {k: w for k, w in self._inactive_bcs.items()
-               if k in terms_on or k[0] in used and k[0] in self._transformed or k[0] in self._held_on_tie}
+               if k in terms_on or k[0] in used and (k[0] in self._transformed or k[0] in self._rot_axes) or
+               k[0] in self._held_on_tie}
         rows, states = self._written_bcs(deck)
         first = next((c for c in deck.cards if c.keyword in ("STEP", "BOUNDARY")), None)    # (new node sets go there)
         over: set = set()                       # (single master nodes' own conditions go first)
@@ -52913,8 +52947,11 @@ class _Output:
             deck.insert_before(first, ["** abq2ccx: the nodes of *BOUNDARY lines without those a constraint eliminates"] +
                                [x for ids, name in new_sets.items()
                                 for x in [f"*NSET, NSET={name}"] + reflow([str(n) for n in ids])])
-        for k in sorted(gone):
-            self._ignored.setdefault(why.get(k, "a *TIE whose master node has a condition of its own there"), []).append(k)
+        carried = {rot: n for n, rot in self._rb_rot.items()}
+        for k in sorted(gone):              # (a ROT NODE's: the deck's node and rotation)
+            n = self._turns_tied[k][0] if k in self._turns_tied else carried.get(k[0]) if k[1] <= 3 else None
+            self._ignored.setdefault(why.get(k, "a *TIE whose master node has a condition of its own there"), []).append(
+                k if n is None or n == k[0] else (n, k[1] + 3))
         return deck.edited()
 
     def _written_bcs(self, deck: EmittedDeck) -> Tuple[List[Tuple[int, List[str], List[int], range]], List[set]]:
@@ -58459,6 +58496,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # left out); id(*COUPLING / *KINEMATIC COUPLING)
         self._kin_dyn: set = set()
         self._kin_linked: set = set()           # (_plan_rotation_links)
+        self._turns_tied: Dict[Tuple[int, int], Tuple[int, str]] = {}      # (_plan_carrier_ties)
         self._kin_split: List[int] = []         # reference nodes of couplings of different DOFs
         self._kin_carriers: set = set()         # _kinematic_refs, once the couplings' forms are known
         # *RIGID BODY reference nodes that a kinematic coupling (ccx's own) shares: the body's ROT

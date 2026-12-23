@@ -13,6 +13,19 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Parts coupled to one reference point, or to joined ones, now turn together.** When the
+  reference nodes of two couplings or rigid bodies are joined, by `*MPC`, another rigid body or
+  coupling, a connector or equations, CalculiX kept a rotation for each of them, and the
+  converter tied only their displacements: the parts were joined as if by a ball joint, without a
+  warning. They now pass moments as in Abaqus. The same holds for kinematic couplings of different
+  directions on one reference node, which were wrong but flagged. Results of earlier conversions
+  with such a joint are worth checking again.
+* **Couplings of large surfaces work together.** Two `*DISTRIBUTING` couplings of more than about
+  a hundred nodes each on one reference node made CalculiX print "zero coefficient on the
+  dependent side of an equation" without end, or gave a result several per cent off. The
+  converter now writes large couplings as many short equations, which are exact, and which
+  CalculiX also solves much faster where something besides loads acts on the reference node: two
+  surfaces of 5,000 nodes each take about ten seconds.
 * **More ties are decided by the converter, and boundary conditions on tied nodes no longer
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
@@ -106,6 +119,38 @@ entries. The GitHub release notes use the same section. A version with many chan
   node that follows a single node of the other part keeps its condition, as in Abaqus.
 
 ### Details
+
+* **Couplings whose reference nodes are shared or joined** (measured on ccx 2.23 and 2.24 against
+  the constraints written out by hand as equations on the coupled nodes, in static, frequency,
+  implicit dynamic and `NLGEOM` steps):
+  * *Joined reference nodes.* A distributing coupling, a kinematic coupling and a rigid body each
+    carry their rotation on a node or degrees of freedom of their own in ccx. Where `*MPC` `BEAM` or
+    `TIE`, a `*RIGID BODY` with `TIE NSET`, a `BEAM`, `WELD` or `HINGE` connector, `*EQUATION`s on DOFs
+    4-6 or a further coupling join two reference nodes, equations now tie these rotations (for a
+    `HINGE`, two of the three). They were left free of each other, silently, for 11 to 13 of 23 ways
+    of joining two nodes. `PIN`, `LINK`, `JOIN` and `PIN NSET` still leave them free, as in Abaqus.
+    New check `linked_couplings` (76 pairs).
+  * *Large surfaces.* The equations of two couplings on one reference node hold each other's
+    eliminated degrees of freedom. ccx substitutes them one term at a time, without rescaling, and
+    compares what is left with an absolute 1e-10: with weights of 1 / nodes that fails from about 100
+    nodes a surface on (4 % off at 121 nodes, no end at 441), and the converter's own check of the
+    equations against each other gave up after 500 substitutions. That check now runs to its end, and
+    such groups are written solved. A distributing coupling of 100 nodes or more whose reference node
+    something other than a load uses gets nodes that stand for groups of the surface's nodes, 8 at
+    a time: the constraint is the same, but ccx no longer couples every node with every other one
+    (441 nodes a surface: 1.1 s for 12 s; 1,681: 4 s, where the full form took more than 10 minutes and
+    8 GB; 5,041: 10 s and 740 MB). New check `large_shared_coupling`.
+  * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
+    one, so two equations that look independent could take the same one: a `HINGE` between such
+    nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
+    distributing coupling whose reference node is held was 9 % off at 16 nodes or never ended. The
+    equations are now checked in the degrees of freedom that ccx eliminates.
+  * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
+    common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
+    joined ones); under `NLGEOM` they stay flagged. A coupling of rotations alone beside another
+    constraint is no longer left out.
+  * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
+    ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 
 * **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
   the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
