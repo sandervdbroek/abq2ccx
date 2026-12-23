@@ -5425,28 +5425,29 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
         assert [l for l in _live(body) if l.startswith("*COUPLING")] == \
             ["*COUPLING, CONSTRAINT NAME=C2, REF NODE=100, SURFACE=TS"]
         assert "*CLOAD\n100,5,2." in body and not rep.reduced and "different DOFs" not in rep.text()
-    # another constraint on the node's rotation that the ROT NODE cannot carry: left as it was
-    for extra, who in (("*Node\n200,2.5,0.5,0\n*Element, type=CONN3D2, elset=CN\n60, 100, 200\n"
-                        "*Connector Section, elset=CN\nBeam\n", "a rigid connector"),
-                       ("*Node\n200,2.5,0.5,0\n*MPC\nBEAM, 100, 200\n", "an *MPC"),
-                       ("*Node\n200,2.5,0.5,0\n*Nset, nset=RB\n100\n*Rigid Body, ref node=200, "
-                        "tie nset=RB\n", "a *RIGID BODY"),
-                       ("*Element, type=SPRING1, elset=SP\n70, 100\n*Spring, elset=SP\n5\n5.\n",
-                        "a spring")):
-        body, conv, rep = convert_str(native + extra + step)
-        assert 100 not in conv.summary().rotation_nodes or not any(f",{conv.summary().rotation_nodes[100]}," in e for e in _equations(body))
-        # (a spring on the node's rotation is then left out too: ccx carries no rotation there)
-        left = ["SPRING1 / SPRING2 element left out"] if who == "a spring" else []
-        assert rep.reduced == left + ["*KINEMATIC rotation-only coupling"] and f"rotation {who}" in rep.text()
-        assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
-    # ... also in a deck of linear rigid equations (a *DYNAMIC step without NLGEOM), which had
-    # the 'ties' form before: no ties to a ROT NODE beside the connector body's
+    # a rigid link on the node: each has a ROT NODE, and equations tie the two (probed: the same
+    # as the moment on the coupling's node alone; before, the coupling was left out)
+    links = ("*Node\n200,2.5,0.5,0\n*Element, type=CONN3D2, elset=CN\n60, 100, 200\n"
+             "*Connector Section, elset=CN\nBeam\n",
+             "*Node\n200,2.5,0.5,0\n*MPC\nBEAM, 100, 200\n",
+             "*Node\n200,2.5,0.5,0\n*Nset, nset=RB\n100\n*Rigid Body, ref node=200, tie nset=RB\n")
+    dens = native.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Density\n1e-6\n")
     dyn = step.replace("*Static", "*Dynamic\n0.01, 0.1").replace("100,5,2.", "100,5,0.005")
-    body, conv, rep = convert_str(native.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Density\n1e-6\n")
-                                  + "*Node\n200,2.5,0.5,0\n*Element, type=CONN3D2, elset=CN\n60, 100, 200\n"
-                                  "*Connector Section, elset=CN\nBeam\n" + dyn)
-    assert not any(e.startswith(("5,", "6,")) for e in _equations(body))
-    assert "*KINEMATIC rotation-only coupling" in rep.reduced and "rotation a rigid connector" in rep.text()
+    for deck in [native + x + step for x in links] + [dens + links[0] + dyn]:
+        body, conv, rep = convert_str(deck)
+        rots = conv.summary().rotation_nodes
+        assert f"5,4,1.,{rots[100]},1,-1." in _equations(body) and not rep.reduced
+        # (a connector's body is rooted at either end: at node 100 it has the coupling's ROT NODE)
+        assert 200 in rots or f"REF NODE=100, ROT NODE={rots[100]}" in body or deck.startswith(dens)
+        assert 200 not in rots or {frozenset([(rots[100], k), (rots[200], k)]) for k in (1, 2, 3)} <= \
+            {frozenset((n, d) for n, d, _ in eq) for eq in _equation_terms(body)}
+        assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
+    # a spring on the node's rotation, which the ROT NODE cannot carry: left as it was
+    body, conv, rep = convert_str(native + "*Element, type=SPRING1, elset=SP\n70, 100\n*Spring, elset=SP\n5\n5.\n" + step)
+    assert 100 not in conv.summary().rotation_nodes and "rotation a spring" in rep.text()
+    # (the spring is then left out too: ccx carries no rotation there)
+    assert rep.reduced == ["SPRING1 / SPRING2 element left out", "*KINEMATIC rotation-only coupling"]
+    assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
     # a connector whose rows read the ROT NODE (HINGE), or a rotary inertia (left out itself): tied
     for extra in ("*Node\n200,2.5,0.5,0\n*Element, type=CONN3D2, elset=CN\n60, 100, 200\n"
                   "*Connector Section, elset=CN\nHinge\n",
@@ -15997,10 +15998,11 @@ def test_no_planner_reads_a_fact_only_a_later_planner_writes():
              ("_plan_transformed_rotations", "_untr")}    # (_plan_transformed_corners re-pieces them)
     # (_rotation_users calls _coupling_groups without live=True, the only branch reading them)
     known |= {("_plan_pretension_cuts", a) for a in ("_kin_dyn", "_kin_twist_eq", "_linear_rigid",
-                                                      "_plane_only")}
+                                                      "_plane_only", "_kin_linked")}
+    known |= {("_plan_shared_ref_couplings", a) for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked")}
     # (likewise; and _tie_equation_plan returns its dry run before it reads the last two)
-    known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_twist_eq", "_held_moves",
-                                                       "_tie_elim")}
+    known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked",
+                                                       "_held_moves", "_tie_elim")}
     assert len(order) > 100 and not found - known, sorted(found - known)
 
 
