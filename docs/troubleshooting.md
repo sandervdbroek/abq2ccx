@@ -20,6 +20,11 @@ overconstraint: node N DOF d …"). The warning says what Abaqus does there and 
 closed loop of ties doesn't stop ccx — it holds the loop at zero — so the converter drops the
 closing equation.
 
+**No error, but displacements of 1e10 and more.** A part of the model is free to move: ccx's
+static steps then end normally with arbitrary displacements. If the converter's report says that
+dropped conditions were "the ONLY SUPPORT" of a part, Abaqus ignores those conditions too and its
+model is just as loose; put them on nodes that no constraint moves, as the warning says.
+
 **`*ERROR in gen3dmpc: nodes belonging to shell elements must not be subject to a RIGID
 MPC`.** ccx 2.23 rejects rigid constraints on shell, membrane, beam and truss nodes (2.24
 only warns, and does not couple them reliably). The converter attaches *knot beams* to such

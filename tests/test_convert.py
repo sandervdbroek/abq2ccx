@@ -35869,6 +35869,57 @@ def test_condition_on_a_tied_slave_node():
     assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): a *TIE whose master node has" in rep.text()
 
 
+def test_lost_supports_are_named_and_flagged():
+    # conditions dropped on eliminated DOFs that were all that held a part: ccx ends with exit 0 and displacements of
+    # 1e12 (probed on 2.23 and 2.24, each case below), so the warning says so first, and a static step is flagged
+    def block(n0, e0, z, flat):
+        ps = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        xyz = [(x, y + z, 0) for x, y in ps] if flat else [(x, y, z + k) for k in (0, 1) for x, y in ps]
+        typ = ("CPS4" if flat else "C3D8")
+        return "*Node\n" + "".join(f"{n0 + i}, {x}., {y}., {z}.\n" for i, (x, y, z) in enumerate(xyz)) + \
+            f"*Element, type={typ}, elset=E\n{e0}, " + ", ".join(str(n0 + i) for i in range(len(xyz))) + "\n"
+
+    def deck(held, step="*Static\n", more="", flat=False):
+        pairs = ((11, 4), (12, 3)) if flat else tuple(zip((11, 12, 13, 14), (5, 6, 7, 8)))
+        return (block(1, 1, 0, flat) + block(11, 2, 1, flat) + "*Solid Section, elset=E, material=M\n"
+                "*Material, name=M\n*Elastic\n1000., 0.3\n*Density\n1e-3\n*Nset, nset=TOP\n" +
+                ", ".join(str(a) for a, _ in pairs) + "\n*Nset, nset=BOT\n" + ("1, 2" if flat else "1, 2, 3, 4") + "\n*Equation\n" +
+                "".join(f"2\n{a}, {d}, 1., {b}, {d}, -1.\n" for a, b in pairs for d in ((1, 2) if flat else (1, 2, 3))) +
+                more + "*Boundary\n" + held + "*Step\n" + step + "*Cload\n13, 1, 1.\n*End Step\n")
+
+    def lost(text):
+        _, conv, rep = convert_str(text)
+        words = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on" in words
+        got = re.search(r"among them the ONLY SUPPORT (.*?) of the part of the model with node \d+ \(step 1\): an \*EQ", words)
+        return got.group(1) if got else None, any("supports lost" in x for x in conv.reduced_physics)
+    everything = "in DOFs 1, 2 and 3 and against turning"
+    assert lost(deck("TOP, 1, 3\n")) == (everything, True)
+    assert lost(deck("TOP, 1, 3\nBOT, 1, 2\n17, 1, 2\n")) == ("in DOF 3", True)
+    assert lost(deck("TOP, 1, 3\n1, 1, 3\n")) == ("against turning", True)
+    assert lost(deck("TOP, 1, 3\nBOT, 1\nBOT, 3\n",
+                     more="*Transform, nset=BOT\n1., 1., 0., -1., 1., 0.\n")) == ("in a direction between the axes", True)
+    assert lost(deck("TOP, 1, 2\nBOT, 2\n", flat=True)) == ("in DOF 1", True)
+    assert lost(deck("TOP, 1, 3\n", "*Frequency\n3\n").replace("*Cload\n13, 1, 1.\n", "")) == (everything, False)
+    # held enough by the rest: node conditions, springs to ground
+    for text in (deck("TOP, 1, 3\nBOT, 1, 3\n"), deck("TOP, 1, 3\n1, 1, 3\n2, 2, 3\n4, 3, 3\n"),
+                 deck("TOP, 1, 2\nBOT, 1, 2\n", flat=True),
+                 deck("TOP, 1, 3\n", more="".join(f"*Element, type=SPRING1, elset=G{d}\n{d}01, 1\n{d}02, 2\n{d}03, 3\n"
+                                                  f"*Spring, elset=G{d}\n{d}\n1000.\n" for d in (1, 2, 3)))):
+        assert lost(text) == (None, False)
+    # a coupling's nodes, its reference node free or held
+    kin = deck("TOP, 1, 3\n").split("*Equation\n")[0] + \
+        "*Node\n90, .5, .5, 2.5\n*Surface, name=S\n2, S2\n*Tie, name=T\nB, A\n*Surface, name=B\n2, S1\n*Surface, name=A\n1, S2\n" \
+        "*Nset, nset=CN\n15, 16, 17, 18\n*Coupling, constraint name=C, ref node=90, surface=S\n*Kinematic\n*Boundary\nCN, 1, 3\n%s" \
+        "*Step\n*Static\n*Cload\n1, 1, 1.\n*End Step\n"
+    _, conv, rep = convert_str(kin % "")
+    words = " ".join(rep.text().split())
+    assert "(e.g. node 15 DOF 1), among them the ONLY SUPPORT " + everything + " of the part of the model with node 15 (step 1): " \
+        "a kinematic coupling" in words and "NUMERICAL SINGULARITY" in words and conv.reduced_physics
+    _, conv, rep = convert_str(kin % "90, 1, 6\n")
+    assert "ONLY SUPPORT" not in rep.text() and not conv.reduced_physics
+
+
 def _nested_blocks(digits, shift=57.1234567, off=0.0):
     """Assembly deck: a block of 3 x 3 C3D8 and one of 6 x 6 tied on it, a face 1/3 and 1/6 wide, the upper one a
     part of its own written with ``digits`` digits about another origin and moved back by its instance;
@@ -36845,8 +36896,9 @@ def test_rf_at_nodes_held_on_a_deck_constraint_is_warned():
         text = " ".join(rep.text().split())
         assert (short in text) == (what is not None) and (what is None or what in text), (held, con[:9], text)
         assert text.count(short) <= 1 and "a *BOUNDARY holds" not in text, text
-        assert ("*BOUNDARY dropped on 12 DOF(s) of 4 node(s)" in text) == (held == "BBOT" and con != tie), text
-        assert not conv.reduced_physics, conv.reduced_physics
+        floats = held == "BBOT" and con != tie      # (held on the eliminated side alone: free to move, in Abaqus too)
+        assert ("*BOUNDARY dropped on 12 DOF(s) of 4 node(s)" in text) == ("ONLY SUPPORT" in text) == floats, text
+        assert [x.split(":")[0] for x in conv.reduced_physics] == ["supports lost"] * floats, conv.reduced_physics
     with _ties_left_to_ccx():                   # (a tie left on ccx's *TIE card)
         _, conv, rep = convert_str(TWO_BLOCKS_DECK.format(con=tie, held="ATOP", load="BTOP"))
         assert "(a *TIE's master nodes)" in " ".join(rep.text().split()) and not conv.reduced_physics

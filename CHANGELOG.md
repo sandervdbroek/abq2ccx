@@ -392,6 +392,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Kept as before: conditions on nodes of a distributing coupling, on `*RIGID BODY` nodes (moved to
     the reference node) and in Abaqus/Explicit decks; a slave node's with one master node, unless the
     master node has one of its own on that degree of freedom.
+  * Where the dropped conditions were all that held a part of the model, the warning says so first and
+    names the motions that are now free. In a step without inertia the results are flagged as reduced
+    physics: ccx ends without an error there, with displacements of up to 1e14 (18 models probed on ccx
+    2.23 and 2.24; the 11 static ones named are free there, the 6 others held). Abaqus warns of a
+    "numerical singularity" and goes on, measured on models that are free to move, not on this case.
   * A slave node counts as following one master node when it lies within a thousandth of a master face of
     it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition
     (each of its other master nodes has a weight under 1e-3). The same limit decides which ties are

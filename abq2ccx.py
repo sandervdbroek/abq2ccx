@@ -38323,15 +38323,8 @@ class _Constraints:
                              "DOF and no rotation about the other two axes"
                              + (" (and DOF 3 of 2-D nodes, which has no meaning there)"
                                 if planar3 else "") + ". Exact.", once=True)
-        if abaqus:
-            nodes = {m for m, _ in abaqus}
-            self.report.warn(f"*BOUNDARY dropped on {len(abaqus)} DOF(s) of {len(nodes)} node(s) (e.g. node "
-                             f"{abaqus[0][0]} DOF {abaqus[0][1]}): a kinematic coupling or *MPC BEAM eliminates them, "
-                             f"and Abaqus/Standard ignores a condition there ('Boundary conditions are "
-                             f"specified on inactive dof'; measured on Abaqus 2026 for a coupling). The nodes follow the "
-                             f"constraint: no reaction acts there (Abaqus prints RF = 0, ccx the force the constraint "
-                             f"carries). If the condition is meant to hold, put it on the "
-                             f"reference node, or take the node out of the coupling.", once=True)
+        if abaqus:                              # (_warn_ignored_bcs tells of them, with the supports lost)
+            self._ignored["a kinematic coupling or *MPC BEAM"] = abaqus
 
     def _rigid_constraints(self, blocks: List[Block]) -> List[dict]:
         """The rigid constraints as the converter emits them: per constraint its Abaqus kind
@@ -52090,40 +52083,16 @@ class _Output:
         DOF and keep it, a stiffer model than Abaqus'."""
         if not self._inactive_bcs and not self._tied_to_one:
             return deck
-        sets = self._mesh_sets.read(deck)
-        isint = re.compile(r"[-+]?\d+").fullmatch
-
-        def nodes_of(tok: str) -> List[int]:
-            ids = sets.members("NSET", tok)
-            return ids if ids is not None else self.geom.nset(tok)
         eqs = [terms for _ci, terms in self._emitted_equations(deck) if terms]
         terms_on = {(n, d) for terms in eqs for n, d, _c in terms}
         used = {n for n, _d in terms_on}
         # (the rows of a node with a *TRANSFORM may stand on others of its DOFs)
         why = {k: w for k, w in self._inactive_bcs.items()
                if k in terms_on or k[0] in used and k[0] in self._transformed or k[0] in self._held_on_tie}
-        rows: List[Tuple[int, List[str], List[int], range]] = []       # (line, fields, nodes, DOFs)
-        cards: List[Block] = []                 # *STEP, *END STEP and *BOUNDARY, for StepModel.states
-        given: Dict[int, List[Tuple[Tuple[int, int], bool]]] = {}
-        first: Optional[EmittedCard] = None     # (where new node sets go)
-        for card in deck.cards:
-            if card.keyword in ("STEP", "END STEP", "BOUNDARY"):
-                cards.append(Block(card.keyword, card.params))
-                first = first if first is not None or card.keyword == "END STEP" else card
-            if card.keyword != "BOUNDARY":
-                continue
-            entries = given[id(cards[-1])] = []
-            for j in card.rows:
-                f = trimmed_fields(deck.lines[j].split(","))
-                if len(f) < 2 or not isint(f[1]):
-                    continue
-                d1 = int(f[1])
-                d2 = int(f[2]) if len(f) > 2 and isint(f[2]) else d1
-                rows.append((j, f, nodes_of(f[0]), range(min(d1, d2), max(d1, d2) + 1)))
-                entries += [((n, d), True) for n in rows[-1][2] for d in rows[-1][3]]
+        rows, states = self._written_bcs(deck)
+        first = next((c for c in deck.cards if c.keyword in ("STEP", "BOUNDARY")), None)    # (new node sets go there)
         over: set = set()                       # (single master nodes' own conditions go first)
         if self._tied_to_one:
-            states = [set(st) for st in self.steps.states(lambda b: given[id(b)], blocks=cards)]
             for k, m in self._tied_to_one.items():
                 on = [st for st in states if k in st]
                 if on and k[0] in used and all(m in st for st in on):
@@ -52165,23 +52134,239 @@ class _Output:
             deck.insert_before(first, ["** abq2ccx: the nodes of *BOUNDARY lines without those a constraint eliminates"] +
                                [x for ids, name in new_sets.items()
                                 for x in [f"*NSET, NSET={name}"] + reflow([str(n) for n in ids])])
-        by: "OrderedDict[str, List[Tuple[int, int]]]" = OrderedDict()
         for k in sorted(gone):
-            by.setdefault(why.get(k, "a *TIE whose master node has a condition of its own there"), []).append(k)
-        for what, ks in by.items():
-            nodes = len({n for n, _ in ks})
-            seen = "measured on Abaqus 2026" + (" for an *EQUATION" if what.startswith("an *MPC") else "")
-            self.report.warn(f"*BOUNDARY dropped on {len(ks)} DOF(s) of {nodes} node(s) (e.g. node {ks[0][0]} DOF "
-                             f"{ks[0][1]}): {what} eliminates them, and Abaqus/Standard ignores a condition there "
-                             f"('Boundary conditions are specified on inactive dof'; {seen}). The "
-                             f"nodes follow the constraint: no reaction acts there (Abaqus prints RF = 0, ccx the "
-                             f"force the constraint carries). If the condition is meant to hold, "
-                             + ("list another node first in the equation, or put the condition on the other nodes."
-                                if what.startswith("an *EQ") else
-                                "swap the nodes of the line, or put the condition on the other node."
-                                if what.startswith("an *MPC") else
-                                "put it on the master's nodes, or make this surface the master."), once=True)
+            self._ignored.setdefault(why.get(k, "a *TIE whose master node has a condition of its own there"), []).append(k)
         return deck.edited()
+
+    def _written_bcs(self, deck: EmittedDeck) -> Tuple[List[Tuple[int, List[str], List[int], range]], List[set]]:
+        """The *BOUNDARY lines of the converted ``deck``, (line, fields, nodes, DOFs), and the (node, DOF)s
+        held in each step (a deck without steps: by its model data)."""
+        sets = self._mesh_sets.read(deck)
+        isint = re.compile(r"[-+]?\d+").fullmatch
+        rows: List[Tuple[int, List[str], List[int], range]] = []
+        cards: List[Block] = []                 # *STEP, *END STEP and *BOUNDARY, for StepModel.states
+        given: Dict[int, List[Tuple[Tuple[int, int], bool]]] = {}
+        for card in deck.cards:
+            if card.keyword in ("STEP", "END STEP", "BOUNDARY"):
+                cards.append(Block(card.keyword, card.params))
+            if card.keyword != "BOUNDARY":
+                continue
+            entries = given[id(cards[-1])] = []
+            for j in card.rows:
+                f = trimmed_fields(deck.lines[j].split(","))
+                if len(f) < 2 or not isint(f[1]):
+                    continue
+                d1 = int(f[1])
+                d2 = int(f[2]) if len(f) > 2 and isint(f[2]) else d1
+                ids = sets.members("NSET", f[0])
+                rows.append((j, f, ids if ids is not None else self.geom.nset(f[0]), range(min(d1, d2), max(d1, d2) + 1)))
+                entries += [((n, d), True) for n in rows[-1][2] for d in rows[-1][3]]
+        return rows, [set(st) for st in self.steps.states(lambda b: given[id(b)], blocks=cards)]
+
+    def _warn_ignored_bcs(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn of the *BOUNDARY conditions dropped on DOFs a constraint eliminates (_ignored: the
+        constraint -> the (node, DOF)s; _plan_coupled_bcs, _drop_inactive_bcs), first of the supports lost
+        with them (_lost_supports)."""
+        if not self._ignored:
+            return
+        lost = self._lost_supports(blocks, deck, {k for ks in self._ignored.values() for k in ks})
+        named = lambda ds: " and ".join(filter(None, [", ".join(map(str, ds[:-1])), str(ds[-1])]))      # noqa: E731
+        for what, ks in self._ignored.items():
+            nodes = len({n for n, _ in ks})
+            seen = {"an *MPC (its first node)": "measured on Abaqus 2026 for an *EQUATION, by analogy here",
+                    "a kinematic coupling or *MPC BEAM": "measured on Abaqus 2026 for a coupling"}.get(what, "measured on Abaqus 2026")
+            mine = [x for x in lost if x["keys"].intersection(ks)]
+            only = after = ""
+            if mine:
+                dofs = sorted(set().union(*(x["dofs"] for x in mine)))
+                steps = sorted({i for x in mine for i in x["steps"]})
+                only = (", among them the ONLY SUPPORT " + " and ".join(
+                    ([f"in DOF{'s' if len(dofs) > 1 else ''} {named(dofs)}"] if dofs else []) +
+                    (["in a direction between the axes"] if any(x["slants"] for x in mine) else []) +
+                    (["against turning"] if any(x["turns"] for x in mine) else [])) +
+                    f" of the part of the model with node {mine[0]['node']}" +
+                    (f" and of {len(mine) - 1} more" if len(mine) > 1 else "") +
+                    f" (step{'s' if len(steps) > 1 else ''} {named(steps)})")
+                after = " That part is now free to move, in Abaqus too."
+                if any(x["static"] for x in mine):
+                    after += (" In a static step nothing then decides how far: ccx ends without an error, its displacements "
+                              "arbitrary and, where a load pushes that way, huge; Abaqus warns of a 'NUMERICAL SINGULARITY' "
+                              "and also goes on (measured on Abaqus 2026 on models that are free to move, not on ignored conditions).")
+                    self._reduces("supports lost: conditions on eliminated DOFs were a part's only support")
+            self.report.warn(
+                f"*BOUNDARY dropped on {len(ks)} DOF(s) of {nodes} node(s) (e.g. node {ks[0][0]} DOF {ks[0][1]})"
+                f"{only}: {what} eliminates them, and Abaqus/Standard ignores a condition there ('Boundary conditions "
+                f"are specified on inactive dof'; {seen}).{after} The nodes follow the constraint: no reaction acts "
+                f"there (Abaqus prints RF = 0, ccx the force the constraint carries). If the condition is meant to hold, "
+                + ("list another node first in the equation, or put the condition on the other nodes."
+                   if what.startswith("an *EQ") else
+                   "swap the nodes of the line, or put the condition on the other node."
+                   if what.startswith("an *MPC") else
+                   "put it on the reference node, or take the node out of the coupling."
+                   if what.startswith("a kin") else
+                   "put it on the master's nodes, or make this surface the master."), once=True)
+
+    # (_lost_supports) procedures without inertia: a part free to move has no unique solution
+    _NO_INERTIA = ("STATIC", "VISCO", "BUCKLE", "COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT")
+
+    def _lost_supports(self, blocks: List[Block], deck: EmittedDeck, gone: set) -> List[dict]:
+        """The parts of the model that the conditions dropped on the (node, DOF)s ``gone`` alone held in some
+        step of the converted ``deck``: [{node (one of them), keys (its dropped conditions), dofs (the
+        translations now free, 1-3), slants (one between the axes is), turns (it can turn), steps, static (a
+        step without inertia among them)}].
+
+        A part: the nodes that elements, equations, ties, contact, couplings and rigid bodies join.  Each
+        of these lets it move as a rigid body, an *EQUATION only where its terms cancel; so a rigid motion
+        that violates no condition and no equation costs no energy, and the step has no unique solution.
+        The motions are found from the rows (e_d, p x e_d) of the conditions and equations.  Not found: a part
+        held by the others through a hinge, an equation on some DOFs, contact or a spring only.  None is named
+        on springs or dashpots to ground, a foundation, cyclic symmetry or an *MPC that ccx evaluates."""
+        kws = {c.keyword for c in deck.cards}
+        if not deck.steps or kws & {"CYCLIC SYMMETRY MODEL", "FOUNDATION"} or any(
+                r and r[0].strip().upper() not in ("PLANE", "STRAIGHT") for c in deck.cards if c.keyword == "MPC"
+                for r in c.records()):
+            return []
+        xyz = self.geom.nodes
+        parent: Dict[int, int] = {}
+
+        def find(x: int) -> int:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def join(ns: Iterable[Optional[int]]) -> None:
+            ids = [n for n in ns if n is not None]
+            for n in ids[1:]:
+                parent[find(n)] = find(ids[0])
+        ground: set = set()
+        axi: set = set()
+        for typ, conn in self.geom.elements.values():
+            join(conn)
+            t = typ.upper()
+            if t in ("SPRING1", "DASHPOT1"):
+                ground.update(conn)
+            elif t.startswith(("CAX", "SAX", "CGAX", "MAX")):
+                axi.update(conn)
+        for c in deck.cards:                    # (those the converter wrote)
+            if c.keyword == "ELEMENT" and not c.opaque:
+                for rec in merged_data_records(c):
+                    ids = [int(x) for x in rec if x.strip().isdigit()][1:]
+                    join(ids)
+                    if c.uparam("TYPE") in ("SPRING1", "DASHPOT1"):
+                        ground.update(ids)
+        for c in self._rigid_constraints(blocks):
+            join([c["ref"], c["rot"], *c["trans"], *c["rots"]])
+        for b in blocks:
+            if b.keyword == "COUPLING":
+                join([self._ref_node(b), (self._coupling_plan.get(id(b)) or {}).get("rot"),
+                      *self._surface_member_nodes((b.param("SURFACE") or "").strip())])
+            elif b.keyword in ("TIE", "CONTACT PAIR"):
+                for rec in merged_data_records(b):
+                    join([n for f in rec[:2] if f.strip() for n in self._surface_member_nodes(f.strip())])
+            elif b.keyword == "CONTACT":        # (general contact: all of the model)
+                join([conn[0] for _t, conn in self.geom.elements.values()])
+        eqs = [[(n, d, pf(c)) for n, d, c in terms] for _ci, terms in self._emitted_equations(deck)
+               if terms and all(d <= 6 for _n, d, _c in terms)]
+        for terms in eqs:
+            join([n for n, _d, _c in terms])
+        for ref, rot in self._rb_rot.items():
+            join([ref, rot])
+        turning = set(self._rb_rot.values())
+        before = [{k for k in st if k in gone and k[1] <= 6} for st in self._bc_states(blocks, {n for n, _ in gone}, True)[0]]
+        _rows, after = self._written_bcs(deck)
+        if len(before) != len(after):
+            return []
+        nodes_of: Dict[int, List[int]] = {}
+        for n in {n for st in before for n, _ in st}:
+            nodes_of.setdefault(find(n), []).append(n)
+        held_by_ground = {find(n) for n in ground}
+        parts: Dict[int, List[int]] = {root: [] for root in nodes_of}
+        for n in list(parent):
+            if n in xyz and find(n) in parts:
+                parts[find(n)].append(n)
+        out: List[dict] = []
+        for root, ours in nodes_of.items():
+            part = parts[root]
+            if root in held_by_ground or not part:
+                continue
+            c = tuple(sum(xyz[n][k] for n in part) / len(part) for k in range(3))
+            size = max(math.dist(xyz[n], c) for n in part) or 1.0
+            free = (1,) if any(n in axi for n in part) else (0, 1, 5) if all(n in self._plane_only for n in ours) else tuple(range(6))
+
+            def row(n: int, d: int) -> Optional[List[float]]:
+                """What DOF ``d`` of node ``n`` does in the part's rigid motions (t, theta x size)"""
+                frame = self._eq_frame(n)
+                if isinstance(frame, str) or n not in xyz:
+                    return None                 # (axes undefined: taken as held)
+                v = frame[(d - 1) % 3] if frame else tuple(float(k == (d - 1) % 3) for k in range(3))
+                turn = v if d > 3 or n in turning else vcross(vscale(vsub(xyz[n], c), 1.0 / size), v)
+                x = [0.0, 0.0, 0.0, *turn] if d > 3 or n in turning else [*v, *turn]
+                return [y if k in free else 0.0 for k, y in enumerate(x)]
+
+            def widen(base: List[List[float]], x: Optional[List[float]]) -> bool:
+                """Add ``x`` to the orthonormal ``base`` where it is no combination of it"""
+                if x is None:
+                    return False
+                big = math.sqrt(sum(y * y for y in x))
+                for _ in range(2):
+                    for q in base:
+                        a = sum(map(operator.mul, q, x))
+                        x = [y - a * z for y, z in zip(x, q)]
+                left = math.sqrt(sum(y * y for y in x))
+                if left <= 1e-6 * big or left <= 1e-9:
+                    return False
+                base.append([y / left for y in x])
+                return True
+            tied: List[List[float]] = []        # (an equation's row: 0 where a rigid motion satisfies it)
+            for terms in eqs:
+                if find(terms[0][0]) == root and len(tied) < len(free):
+                    rs = [(row(n, d), a) for n, d, a in terms]
+                    if any(x is None for x, _a in rs):
+                        tied = [[float(j == k) for j in range(6)] for k in free]
+                        break
+                    big = max(abs(a) for _x, a in rs)
+                    x = [sum(a * y[k] for y, a in rs) / big for k in range(6)]
+                    if max(map(abs, x)) > 1e-4:     # (coordinates written with few digits)
+                        widen(tied, x)
+            mine = None
+            for i, (was, now) in enumerate(zip(before, after)):
+                proc = deck.steps[i].proc.keyword if i < len(deck.steps) and deck.steps[i].proc is not None else "STATIC"
+                keys = {k for k in was if find(k[0]) == root}
+                if not keys or proc in ("HEAT TRANSFER", "ELECTROMAGNETICS"):
+                    continue
+                base = list(tied)
+                for n, d in now:
+                    if len(base) == len(free):
+                        break
+                    if d <= 6 and find(n) == root:
+                        x = row(n, d)
+                        if x is None:
+                            base = [[]] * len(free)
+                            break
+                        widen(base, x)
+                if len(base) == len(free):
+                    continue
+                full = [list(q) for q in base]
+                if not sum(widen(full, row(n, d)) for n, d in sorted(keys)):
+                    continue                    # (they did not hold it either)
+                on = lambda rows, k: any(abs(q[k]) > 1e-6 for q in rows)      # noqa: E731
+                dofs = {k + 1 for k in free if k < 3 and on(full, k) and not on(base, k)}
+                slides = 0                      # (translations no longer held, along the axes or between them)
+                for rows, sign in ((full, 1), (base, -1)):
+                    held: List[List[float]] = []
+                    slides += sign * sum(widen(held, [*q[:3], 0.0, 0.0, 0.0]) for q in rows)
+                mine = mine or {"node": min(ours), "keys": set(), "dofs": set(), "slants": False, "turns": False,
+                                "steps": [], "static": False}
+                mine["keys"] |= keys
+                mine["dofs"] |= dofs
+                mine["slants"] |= slides > len(dofs)
+                mine["turns"] |= len(full) - len(base) > slides
+                mine["steps"].append(i + 1)
+                mine["static"] |= proc in self._NO_INERTIA
+            if mine:
+                out.append(mine)
+        return out
 
     @staticmethod
     def _first_of_redundant(eqs: Sequence[Sequence[Tuple[int, int, str]]], held: set) -> set:
@@ -57101,6 +57286,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._inactive_bcs: Dict[Tuple[int, int], str] = {}
         self._tied_to_one: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self._bcs_ignored: set = set()          # ... the (node, DOF)s whose conditions went (_drop_inactive_bcs)
+        # ... and those a coupling eliminates (_plan_coupled_bcs), by constraint, for _warn_ignored_bcs
+        self._ignored: "OrderedDict[str, List[Tuple[int, int]]]" = OrderedDict()
         # tie line -> the slave nodes a rigid body or coupling ties (_plan_rigid_tie_members)
         self._tie_joined: Dict[Tuple[object, Tuple[str, ...]], set] = {}
         # ... those on a rigid face that covers part of the master: (its slave nodes on master
@@ -58186,6 +58373,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             all(st.end is not None for st in deck.steps), "a step written inside another"
         deck = self._drop_zero_terms(deck)      # before every pass that reads the equations
         deck = self._drop_inactive_bcs(deck)    # before every pass that reads the BCs
+        self._warn_ignored_bcs(blocks, deck)
         self._plan_fixed_helpers(blocks, deck)  # before the restore, which asks _fixed_holds
         deck = self._settle_dependents(deck)
         deck = self._hold_tied_masses(deck)     # after it: the equations as written
