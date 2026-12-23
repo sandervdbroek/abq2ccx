@@ -162,6 +162,30 @@ def find_ccx():
 TARGET = None
 
 
+SECTION_CARDS = ("SOLID SECTION", "SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION", "MEMBRANE SECTION",
+                 "FLUID SECTION", "USER SECTION", "SPRING", "DASHPOT", "GAP", "MASS", "DISTRIBUTING COUPLING")
+
+
+def without_section(lines):
+    """The elements of the converted deck ``lines`` that no section card (SECTION_CARDS) names: ccx stops on
+    one at once ('first thickness in node 1 of element ... is zero'), as it did on converter knot beams added
+    after the set that carries their section."""
+    deck = A.EmittedDeck(lines)
+    sets, elements, named = A.EmittedSets().read(deck), {}, set()
+    for c in deck.cards:
+        if c.keyword == "ELEMENT":
+            size = 1 + (A.element_node_count(c.uparam("TYPE")) or 0)
+            numbers = [int(x) for r in c.records() for x in r if x]     # (a long element's nodes go on in the next line)
+            ids = numbers[::size] if size > 1 else [int(r[0]) for r in c.records()]
+            elements.update((e, c.uparam("TYPE")) for e in ids)
+            if c.uparam("ELSET"):
+                sets.defs.setdefault(("ELSET", c.uparam("ELSET")), []).append(ids)
+    for c in deck.cards:
+        if c.keyword in SECTION_CARDS:
+            named.update(sets.members("ELSET", c.uparam("ELSET")) or ())
+    return {e: t for e, t in elements.items() if e not in named}
+
+
 def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx_version=None):
     """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: TARGET, the running
     ccx's); returns the report and the converter (``setup``: called with the converter before
@@ -177,6 +201,9 @@ def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx
     text = "\n".join(rep.header_comment_lines() + body) + "\n"
     with open(out_inp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
+    bare = without_section(body)
+    if bare:
+        raise AssertionError(f"{len(bare)} element(s) without a section, e.g. {list(bare.items())[:3]}")
     return rep, conv
 
 

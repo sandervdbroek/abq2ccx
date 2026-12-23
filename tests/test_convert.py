@@ -39328,6 +39328,24 @@ def test_offset_knots_in_steps_ccx_iterates():
         assert conv._knot_balance
 
 
+def test_knot_beams_of_both_kinds_all_get_a_section():
+    # the knots of offset shells have a second beam (_plan_offset_knot_balance), and the first ones' section then
+    # goes by a set of its own: a knot beam that a later planner added (for a beam clamped along the axes of a
+    # *TRANSFORM) was not in it, and ccx stopped at once on its "first thickness"
+    import validate_with_ccx as V
+    beam = ("*Node\n91, 5., 0., 0.\n92, 6., 0., 0.\n*Element, type=B31, elset=BM\n91, 91, 92\n*Beam Section, elset=BM, "
+            "material=M, section=RECT\n0.1, 0.1\n0., 1., 0.\n*Nset, nset=N91\n91\n*Transform, nset=N91\n0.8, 0.6, 0., -0.6, 0.8, 0.\n")
+    body = _offset_strips("** apart\n", "CLAMP, 1, 6\nTIP, 1, 3\n91, 1, 6", head=", nlgeom", extra=beam, out=True)
+    assert "ELSET=ABQ2CCX_KNOT_B1" in body and "\n91, " in body[body.index("ELSET=ABQ2CCX_KNOT"):]
+    assert V.without_section(body.splitlines()) == {}
+    # the check itself, and in every example but those whose section ccx has no form for (commented out, warned)
+    cut = body.replace("*BEAM SECTION, ELSET=BM", "** *BEAM SECTION, ELSET=BM")
+    assert V.without_section(cut.splitlines()) == {91: "B31"}
+    for name in sorted(os.listdir(EXAMPLES)):
+        if name.endswith(".inp") and name not in ("beam_u1_ibeam.inp", "coverage_kitchen_sink.inp"):
+            assert V.without_section(convert(os.path.join(EXAMPLES, name))[0].splitlines()) == {}, name
+
+
 def test_offset_note_says_what_a_snap_through_and_s4r_do():
     snap, wrong = "look for a snap-through", "ccx bends the {} elements among these shells wrongly"
     _, _, text = _offset_strips("** apart\n", "TIP, 1, 3")
