@@ -1272,16 +1272,16 @@ class SolvedEquations:
         return {q: v for q, v in res.items() if abs(v) > 1e-9 * size[q]}
 
 
-def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> bool:
-    """Whether ccx's cascade.c gets through ``eqs``: equations as (DOF, coefficient) terms, the
+def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> float:
+    """How far ccx's cascade.c gets through ``eqs``: the least coefficient that it leaves on an eliminated
+    DOF, of what was written there where that is above 1; 0 where that is below ``small`` or the
+    substitution does not end.  ``eqs``: the equations as (DOF, coefficient) terms, the
     eliminated DOF first, in the order of the deck, with all equations theirs lead to.  Its
     substitution is followed on the eliminated DOFs alone (the others have no say in it): each
     sweep replaces, in each equation, the first term another one eliminates by that equation as
     it then stands, adds up the terms of a DOF at the first of them and drops what is below
-    1e-10.  False where the coefficient left on an eliminated DOF falls below ``small``, or below
-    ``small`` of what was written there where that is above 1 - the terms of 1e-10 dropped beside
-    it are then no longer small (probed: 8e-5 left, results 1.5e-6 off) - or where the sweeps do
-    not end."""
+    1e-10: beside a small coefficient left on the eliminated DOF those are no longer small (probed:
+    8e-5 left, results 1.5e-6 off)."""
     of = {eq[0][0]: i for i, eq in enumerate(eqs)}
 
     def collect(terms: List[Tuple[Tuple[int, int], float]]) -> List[Tuple[Tuple[int, int], float]]:
@@ -1291,8 +1291,10 @@ def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
         own = terms[0][0]
         return [(q, c) for q, c in tot.items() if q == own or abs(c) >= 1e-10]
     rows = [collect([t for t in eq if t[0] in of]) for eq in eqs]
-    least = [small * max(1.0, abs(eq[0][1])) for eq in eqs]
-    spent = 0
+    scale = [max(1.0, abs(eq[0][1])) for eq in eqs]
+    least, spent = 1.0, 0
+    if any(abs(eq[0][1]) < 1e-10 for eq in eqs):
+        return 0.0
     todo = [i for i, row in enumerate(rows) if len(row) > 1]
     while todo:
         for i in todo:
@@ -1302,10 +1304,16 @@ def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
             f = -c / other[0][1]
             rows[i] = row = collect(row[:1] + [(p, f * a) for p, a in other[1:]] + row[2:])
             spent += len(row) + len(other)
-            if abs(row[0][1]) < least[i] or spent > 1_000_000:
-                return False
+            least = min(least, abs(row[0][1]) / scale[i])
+            if least < max(small, 1e-10) or spent > 1_000_000:
+                return 0.0
         todo = [i for i in todo if len(rows[i]) > 1]
-    return True
+    return least
+
+
+def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> bool:
+    """Whether ccx gets through ``eqs`` with ``small`` or more left on every DOF: cascade_left."""
+    return cascade_left(eqs, small) > 0.0
 
 
 def by_magnitude(row: Dict[Tuple[int, int], float]) -> List[Tuple[Tuple[int, int], float]]:
@@ -56804,7 +56812,8 @@ class _PostPasses:
                 for m in surface_nodes((params.get("SURFACE") or "").strip()):
                     if m != int(ref):
                         busy.update({(m, d): "*KINEMATIC coupling" for d in elim})
-                        follows.setdefault(m, (ci, int(ref), int(ref), 3, dofs & {1, 2, 3}, frame))
+                        # (readinput.c: ccx reads the *COUPLING cards before the rest of the deck)
+                        follows.setdefault(m, (ci - len(cards), int(ref), int(ref), 3, dofs & {1, 2, 3}, frame))
             elif kw == "MPC":
                 for j in card.rows:
                     f = fields(j)
@@ -57016,13 +57025,53 @@ class _PostPasses:
             src = done.reduce(row)
             if src and abs(src.get(k, 0.0)) > 1e-9:
                 done.accept(k, src)
-            if inside is not None and k[0] not in taxes:
-                gsrc = inside.reduce(expand(row))
-                if gsrc and abs(gsrc.get(k, 0.0)) > 1e-9:
-                    inside.accept(k, gsrc)
+        seen = fixed if inside is None else self._ccx_rows(eq_dofs, follows, busy, {}, set())   # (in global DOFs)
+        for k, (_at, row, _whole) in seen.items() if inside is not None else ():
+            gsrc = inside.reduce(row)
+            if gsrc and abs(gsrc.get(k, 0.0)) > 1e-9:
+                inside.accept(k, gsrc)
         final: List[Optional[List[Tuple[int, int, str]]]] = []
         by_dep: Dict[Tuple[int, int], int] = {}         # an accepted DOF -> its equation in final
         bodily: set = set()         # the accepted DOFs whose reduced equation holds a link of ``fixed``
+
+        def weight(k: Tuple[int, int], coef: Dict[Tuple[int, int], float], res: Dict[Tuple[int, int], float]) -> float:
+            """How well the equation ``coef``, ``res`` once reduced, is eliminated by its DOF ``k``: its
+            coefficient's share of the largest, the smaller of the two forms'.  ccx divides by the
+            first as it substitutes the equation and drops terms below 1e-10, and has the second left."""
+            return min(abs(form.get(k, 0.0)) / max(map(abs, form.values()), default=1.0) for form in (coef, res))
+
+        def choose(able: List[Tuple[int, int]], coef: Dict[Tuple[int, int], float],
+                   res: Optional[Dict[Tuple[int, int], float]], glob: Optional[Dict[Tuple[int, int], float]],
+                   weigh: bool, better: float = 4.0) -> Optional[Tuple[int, int]]:
+            """The first DOF of ``able`` that ccx can eliminate the equation ``coef`` by, or with ``weigh`` the best
+            one where that is ``better`` times better (weight).  Not by a DOF of which the equations before it leave
+            next to nothing: the others' coefficients over its own go squared into the stiffness (probed: two
+            couplings on nearly the same 130 nodes, joined: 6e5, and results 2e-4 off; 1e-7 so).  Not ``weigh``
+            under NLGEOM beside a rigid body, where it can close a loop through that (probed)."""
+            dep = next((k for k in able if stays(k, ccx_pick(k, coef), glob)), None)
+            if dep is None or not weigh or not res or not any(q in done.rank for q in coef) and coef is not res:
+                return dep
+            size = {k: weight(k, coef, res) for k in able}
+            return next((k for k in sorted(able, key=lambda k: -size[k])
+                         if size[k] > better * size[dep] and stays(k, ccx_pick(k, coef), glob)), dep)
+        # (the local translations of transformed nodes written on nodes of their own: one_each)
+        twins: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
+        twin_of: Dict[int, int] = {}
+        top = self._emitted_top_node(deck)
+
+        def one_each(terms: List[Tuple[int, int, str]]) -> List[Tuple[int, int, str]]:
+            """An equation's ``terms`` with one local translation at most of each node with a *TRANSFORM: ccx
+            2.23 mis-assembles several (each is up to three global ones, and it adds those of one DOF up
+            only where it substitutes).  The others go to a node without a *TRANSFORM whose DOFs 1 to 3 are the
+            node's local ones, by an equation each."""
+            seen, out = set(), []
+            for n, d, c in terms:
+                if d <= 3 and n in transformed:
+                    if n in seen:
+                        n = twins.setdefault((n, d), twin_of.setdefault(n, top + 1 + len(twin_of)))
+                    seen.add(n)
+                out.append((n, d, c))
+            return out
 
         def through(coef: Dict[Tuple[int, int], float], res: Dict[Tuple[int, int], float],
                     glob: Optional[Dict[Tuple[int, int], float]]) -> Tuple[
@@ -57038,10 +57087,9 @@ class _PostPasses:
                        for v in [coef.get(k, 0.0) - f * row.get(k, 0.0)] if v}
                 if any(v > 1 for v in Counter(m for m, d in new if d <= 3 and m in transformed).values()):
                     continue
-                for k in sorted(row, key=lambda k: -abs(res.get(k, 0.0))):
-                    if k in new and k not in taken and k not in accepted and \
-                            abs(res.get(k, 0.0)) > 1e-9 * max(map(abs, res.values())) and \
-                            stays(k, ccx_pick(k, new), glob):
+                # (not by a coefficient of rounding in ``new``: probed, -1.6e-15 written there, 57 % off)
+                for k in sorted((k for k in row if weight(k, new, res) > 1e-6), key=lambda k: -weight(k, new, res)):
+                    if k not in taken and k not in accepted and stays(k, ccx_pick(k, new), glob):
                         return k, new
             return None, res
         unknown: List[Tuple[int, int]] = []             # equations past the work limit
@@ -57078,14 +57126,7 @@ class _PostPasses:
             able = [k for k in order if k not in taken and k not in accepted and
                     k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
                     (res is None or abs(res.get(k, 0.0)) > rtol)]
-            dep = next((k for k in able if stays(k, ccx_pick(k, coef), glob)), None)
-            if dep is not None and res and any(q in done.rank for q in coef) and not (rigid and self._nl_any):
-                # not by a DOF of which the equations before it leave next to nothing: the others'
-                # coefficients over its own go squared into the stiffness (probed: two couplings on
-                # nearly the same 130 nodes, joined: 6e5, and results 2e-4 off; 1e-7 so).  Not under
-                # NLGEOM beside a rigid body, where it can close a loop through that (probed)
-                able = [k for k in able if abs(res[k]) > 10.0 * abs(res[dep])]
-                dep = next((k for k in sorted(able, key=lambda k: -abs(res[k])) if stays(k, ccx_pick(k, coef), glob)), dep)
+            dep = choose(able, coef, res, glob, not (rigid and self._nl_any))
             if dep is not None:
                 accept(dep, ccx_pick(dep, coef), coef if res is None else res, glob)
                 bodily.update([dep] if rigid else [])
@@ -57096,22 +57137,21 @@ class _PostPasses:
                     moved += 1
                 final.append(terms)
                 continue
-            # (not where the reduced equation holds several local translations of one node:
-            # ccx's expansion would repeat its global DOFs, which ccx 2.23 mis-assembles)
+            # (where the reduced equation holds several local translations of one node, whose global
+            # DOFs ccx's expansion would repeat, rather by one with one other equation put in: through)
             several = res is not None and any(
                 v > 1 for v in Counter(m for m, d in res if d <= 3 and m in transformed).values())
-            alt = None if several else \
-                next((k for k in (res or {}) if k not in taken and k not in accepted and
-                      abs(res[k]) > rtol and stays(k, ccx_pick(k, res), glob)), None)
+            able = [k for k in (res or {}) if k not in taken and k not in accepted and abs(res[k]) > rtol]
+            alt, form = None if several or res is None else choose(able, res, res, glob, not (rigid and self._nl_any)), res
             if alt is None and res is not None:
                 alt, form = through(coef, res, glob)
-            else:
-                form = res
+                if alt is None and several:             # (with nodes for them: one_each)
+                    alt = choose(able, res, res, glob, True, 1.0)
             # (a DOF whose BCs can just go first, then one whose BCs move)
             rel = None if alt is not None or res is None else \
                 next((k for move in (False, True) for k in order + [q for q in res if q not in present]
                       if abs(res.get(k, 0.0)) > rtol and release_to(k, res, move) is not None and
-                      (k not in twice and abs(coef[k]) > tol if k in present else not several)),
+                      (k not in present or k not in twice and abs(coef[k]) > tol)),
                      None)
             if alt is not None:
                 # no DOF of the equation itself is free, but the equation reduced by the
@@ -57120,8 +57160,8 @@ class _PostPasses:
                 bodily.update([alt] if rigid else [])
                 linear += rigid and form is res
                 by_dep[alt] = len(final)
-                final.append([(alt[0], alt[1], f"{form[alt]:.12g}")] +
-                             [(q[0], q[1], f"{c:.12g}") for q, c in form.items() if q != alt])
+                final.append(one_each([(alt[0], alt[1], f"{form[alt]:.12g}")] +
+                                      [(q[0], q[1], f"{c:.12g}") for q, c in form.items() if q != alt]))
                 rewritten += 1
             elif rel is not None:
                 # every DOF of it has a BC, but the steps that hold ``rel`` hold the others at
@@ -57137,8 +57177,8 @@ class _PostPasses:
                     k = dofs.index(rel)
                     final.append([terms[k]] + terms[:k] + terms[k + 1:])
                 else:
-                    final.append([(rel[0], rel[1], f"{res[rel]:.12g}")] +
-                                 [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel])
+                    final.append(one_each([(rel[0], rel[1], f"{res[rel]:.12g}")] +
+                                          [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel]))
             elif frozenset(dofs) in self._gen_ties and len(terms) == 2:
                 final.append(None)
                 if any(k in spc for k in dofs):
@@ -57152,7 +57192,10 @@ class _PostPasses:
             else:
                 final.append(terms)
                 stuck.append(dofs[0])
-        groups, stay = self._solve_cycles(final, by_dep, done, transformed, work, [ci for ci, _ in eqs], fixed)
+        groups, stay = self._solve_cycles(final, by_dep, done, work, [ci for ci, _ in eqs], seen, bc_ev, taxes,
+                                          one_each, twins)
+        used = {n for terms in final if terms for n, _, _ in terms}
+        twins = OrderedDict((k, m) for k, m in twins.items() if m in used)
         solved = sum(map(len, groups))
         linear += sum(len(g) for g in groups if not bodily.isdisjoint(g))
         if linear and self._nl_any:
@@ -57162,15 +57205,13 @@ class _PostPasses:
                              f"for small rotations only, in a deck with NLGEOM.", once=True)
             self._reduces("equations in a loop with a rigid body linear in its rotation")
         if stay:
-            self.report.warn(f"*EQUATION: {len(stay)} equation(s) on nodes with a *TRANSFORM hold each "
-                             f"other's eliminated DOFs (the first eliminates node {stay[0][0]} DOF "
-                             f"{stay[0][1]}), with coefficients so small that ccx takes products of them "
-                             f"for zero: it can print '*WARNING in cascade: zero coefficient on the "
-                             f"dependent side of an equation' without end, or solve another model. "
-                             f"Written solved for those DOFs, each would hold several local translations "
-                             f"of one node, which ccx mis-assembles. Check ccx's output for that line, or "
-                             f"remove the *TRANSFORM.", once=True)
-            self._reduces("equations on transformed nodes that ccx cannot substitute into each other")
+            self.report.warn(f"*EQUATION: {len(stay)} equation(s) hold each other's eliminated DOFs (the "
+                             f"first eliminates node {stay[0][0]} DOF {stay[0][1]}), and ccx leaves next to "
+                             f"nothing of one of them however they are written: it can print '*WARNING in "
+                             f"cascade: zero coefficient on the dependent side of an equation' without end, "
+                             f"or solve another model. Check ccx's output for that line; hold fewer DOFs of "
+                             f"the nodes there, or remove a *TRANSFORM on one of them.", once=True)
+            self._reduces("equations that ccx cannot substitute into each other")
         if solved:
             self.report.note(f"*EQUATION: {solved} equation(s) that hold each other's eliminated DOFs "
                              f"written solved for them: the same constraints. ccx substitutes such "
@@ -57273,6 +57314,14 @@ class _PostPasses:
                              f"which is held at zero instead), so the equation holds it there, and "
                              f"the steps that free them keep the equation — as in Abaqus.")
         self._warn_explicit_mpcs(final, set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
+        if twins:
+            for (n, _), m in twins.items():
+                self.geom.add_node(m, self.geom.nodes[n])
+            deck.insert_before(deck.cards[min(ci for ci, _ in eqs)], [
+                "** abq2ccx: nodes whose DOFs 1 to 3 are the local ones of a node with a *TRANSFORM, for "
+                "equations with several of them (ccx mis-assembles those)", "*NODE"] + [
+                f"{m}, " + ", ".join(short_real(x, 12) for x in self.geom.nodes[m]) for m in dedup(twins.values())] +
+                ["*EQUATION"] + [x for (n, d), m in twins.items() for x in ("2", f"{m}, {d}, 1., {n}, {d}, -1.")])
         return self._with_equations(deck, eqs, final, swap)
 
     def _warn_explicit_mpcs(self, eqs: Sequence[Optional[List[Tuple[int, int, str]]]], members: set, turners: set,
@@ -57375,83 +57424,161 @@ class _PostPasses:
         return out
 
     @staticmethod
-    def _solve_cycles(final: List[Optional[List[Tuple[int, int, str]]]], by_dep: Dict[Tuple[int, int], int],
-                      solved: SolvedEquations, transformed: set, work: List[int], at: Sequence[int],
-                      fixed: Dict[Tuple[int, int], tuple]) -> Tuple[List[List[Tuple[int, int]]], List[Tuple[int, int]]]:
+    def _ccx_mpcs(eqs: Sequence[Tuple[Tuple[int, int, int], Sequence[Tuple[int, int, str]]]],
+                  fixed: Dict[Tuple[int, int], tuple], held: Sequence[Tuple[int, int, int]],
+                  taxes: Dict[int, Tuple[Vec, Vec, Vec]]) -> List[Tuple[int, List[Tuple[Tuple[int, int], float]]]]:
+        """The linear constraints as ccx has them once it has read the deck, in its order and in the
+        global DOFs it substitutes in: (the place in ``eqs``, or -1 for one ccx makes itself; the terms on
+        DOFs that a constraint eliminates, its own first).  ``eqs``: (place in the deck, terms) of
+        each equation; ``fixed``: the constraints of the rigid bodies and kinematic couplings
+        (_ccx_rows, in global DOFs); ``held``: (card, node, DOF) of the first *BOUNDARY on each local
+        translation of a node with a *TRANSFORM, an equation too for ccx; ``taxes``: those nodes'
+        axes.  A local translation is up to three terms: for an equation's first one equations.f
+        eliminates the first global DOF from the local one's number on that no constraint before it
+        does and whose share is 1e-5 or more, for a BC bounadd.f the one with the largest share."""
+        order: List[Tuple[Tuple[int, int, int], int, Tuple[int, int]]] =             [(place, e, terms[0][:2]) for e, (place, terms) in enumerate(eqs)]
+        order += [(v[0], -1, k) for k, v in fixed.items()] + [((ci, n, d), -2, (n, d)) for ci, n, d in held]
+        order.sort(key=lambda t: t[0])
+        heads: List[Tuple[int, int]] = []
+        used: set = set()
+        for _, e, (n, d) in order:
+            if n in taxes and d <= 3 and e != -1:
+                size = [abs(x) for x in taxes[n][d - 1]]
+                free = [g for g in (d, d % 3 + 1, (d + 1) % 3 + 1) if (n, g) not in used and size[g - 1] >= 1e-5]
+                d = (free[0] if e >= 0 else max(free, key=lambda g: size[g - 1])) if free else d
+            heads.append((n, d))
+            used.add((n, d))
+        nodes = {n for n, _ in used}
+
+        def seen(n: int, d: int, c: float, g: int) -> List[Tuple[Tuple[int, int], float]]:
+            """The terms of c x the DOF d of node n, from the global DOF g on."""
+            if n not in taxes or d > 3:
+                return [((n, d), c)]
+            ax = taxes[n][d - 1]
+            return [((n, i), c * ax[i - 1]) for i in (g, g % 3 + 1, (g + 1) % 3 + 1)
+                    if abs(ax[i - 1]) >= 1e-5 and (n, i) in used]
+        out: List[Tuple[int, List[Tuple[Tuple[int, int], float]]]] = []
+        for (_, e, k), head in zip(order, heads):
+            if e >= 0:
+                own, *rest = eqs[e][1]
+                row = seen(own[0], own[1], pf(own[2]), head[1])
+                for n, d, c in rest:
+                    if n in nodes and ((n, d) in used or n in taxes):
+                        row += seen(n, d, pf(c), d)
+            elif e == -1:
+                row = [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and q in used]
+            else:
+                row = seen(k[0], k[1], 1.0, head[1])
+            out.append((max(e, -1), row))
+        return out
+
+    def _solve_cycles(self, final: List[Optional[List[Tuple[int, int, str]]]], by_dep: Dict[Tuple[int, int], int],
+                      solved: SolvedEquations, work: List[int], at: Sequence[int], fixed: Dict[Tuple[int, int], tuple],
+                      held: Sequence[Tuple[int, int, int]], taxes: Dict[int, Tuple[Vec, Vec, Vec]],
+                      one_each: Callable, twins: Dict[Tuple[int, int], int]
+                      ) -> Tuple[List[List[Tuple[int, int]]], List[Tuple[int, int]]]:
         """Write the equations of ``final`` that hold each other's eliminated DOFs, directly or
         through others (``by_dep``: the DOF -> its equation) or through the constraints ccx makes
-        itself (``fixed``: _ccx_rows), solved for those DOFs: each then holds its own and none of the
-        others', nor one of ccx's, so ccx has nothing to substitute in a circle.
+        itself (``fixed``, ``held``: _ccx_mpcs), solved for those DOFs: each then holds its own and
+        none of the others', nor one of ccx's, so ccx has nothing to substitute in a circle.
         ccx's cascade.c substitutes one term of an equation at a time, never rescales, and
         compares the coefficient left on the eliminated DOF with an absolute 1e-10: the weights of
         a large coupling surface (1 / nodes, and 1 / (nodes x lever) in a rotation's row)
         multiplied with each other pass below it, ccx then puts 1e-5 of the smallest coefficient
         there, and the substitution never ends or ends in another model (probed: two distributing
-        couplings on one node, 121 nodes a surface 4 % off, 441 without end).  Not a group in which an
-        equation would hold several local translations of one node with a *TRANSFORM (ccx 2.23
-        mis-assembles those): its equations are scaled instead, to 1 on the coefficient the
-        others leave on the eliminated DOF (``solved.left``).  A group ccx gets through (cascade_ends,
-        on all constraints it leads to, in their order in the deck, ``at``: the equations' cards)
-        stays as written.
-        Returns (the eliminated DOFs of each group written so, those of the scaled groups that ccx
-        does not get through either)."""
+        couplings on one node, 121 nodes a surface 4 % off, 441 without end).  A group that ccx gets
+        through stays as written: cascade_left, on all constraints it leads to, as ccx has them
+        (_ccx_mpcs; ``at``: the equations' cards).  ``one_each`` takes the terms of a solved equation and gives
+        all but one local translation of a node with a *TRANSFORM to a node of their own: ``twins``,
+        (node, DOF) -> that one, by an equation each before the others.  A group that ccx does not get
+        through solved either is written in the form it gets furthest with: as it was, scaled to 1 on the
+        coefficient the others leave on the eliminated DOF (``solved.left``), or solved.
+        Returns (the eliminated DOFs of each group written solved, those of the groups ccx does not
+        get through)."""
         dep_of = {e: k for k, e in by_dep.items()}
-        own = {len(final) + j: k for j, k in enumerate(fixed)}          # ccx's constraints
-        index = {**{k: e for e, k in own.items()}, **by_dep}
+        first = min(at, default=0)
+        groups: Dict[frozenset, None] = {}              # the groups solved (their equations)
+        before: Dict[int, Any] = {}                     # ... those equations as they were
+        tried: set = set()                              # (not solved: their form is settled)
+        stay: List[Tuple[int, int]] = []
 
-        def terms(e: int) -> List[Tuple[Tuple[int, int], float]]:
-            """The terms of a constraint on eliminated DOFs, its own first."""
-            if e in own:
-                k = own[e]
-                return [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and q in index]
-            return [((n, d), pf(c)) for n, d, c in final[e] if (n, d) in index]
+        def model() -> Tuple[list, Dict[Tuple[int, int], int]]:
+            """The constraints as ccx has them, and which one eliminates a DOF."""
+            place = [e for e, terms in enumerate(final) if terms]
+            eqs = [((at[e], e, 0), final[e]) for e in place] +                 [((first, -1, j), [(m, d, "1."), (n, d, "-1.")]) for j, ((n, d), m) in enumerate(twins.items())]
+            rows = [(place[e] if 0 <= e < len(place) else -1, row)
+                    for e, row in self._ccx_mpcs(eqs, fixed, held, taxes)]
+            return rows, {row[0][0]: i for i, (_, row) in enumerate(rows)}
 
-        def ends(group: Sequence[int], small: float = 1e-3) -> bool:
-            seen, todo = set(group), list(group)
-            rows = {}
+        def left(rows: list, index: Dict[Tuple[int, int], int], group: Iterable[int], small: float = 1e-3) -> float:
+            seen = set(group)
+            todo = list(seen)
             while todo:
-                e = todo.pop()
-                rows[e] = terms(e)
-                if e in own and not fixed[own[e]][2]:
-                    return False                    # (ccx holds it in other terms)
-                new = {index[q] for q, _ in rows[e][1:]} - seen
+                new = {index[q] for q, _ in rows[todo.pop()][1][1:]} - seen
                 seen |= new
                 todo += new
-            return cascade_ends([rows[e] for e in sorted(rows, key=lambda e: fixed[own[e]][0] if e in own else
-                                                         (at[e], e, 0))], small)
-        cyclic = strong_groups({e: [index[q] for q, _ in terms(e)[1:]] for e in [*dep_of, *own]})
-        done: List[List[Tuple[int, int]]] = []
-        stay: List[Tuple[int, int]] = []
-        for group in cyclic:
-            if ends(group):
-                continue
-            deps = sorted((dep_of[e] for e in group if e in dep_of), key=solved.rank.__getitem__)
-            rows: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
+            if any(rows[i][0] < 0 and not fixed.get(rows[i][1][0][0], (0, 0, True))[2] for i in seen):
+                return 0.0                              # (ccx holds it in other terms)
+            return cascade_left([rows[i][1] for i in sorted(seen)], small)
+
+        def solve(es: Iterable[int]) -> bool:
+            """Writes the equations ``es`` solved for their DOFs, False past the work limit."""
+            deps = sorted((dep_of[e] for e in es), key=solved.rank.__getitem__)
+            new: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
             for k in reversed(deps):             # (its equation holds later ones only)
                 row, size = dict(solved.rows[k]), {q: abs(v) for q, v in solved.rows[k].items()}
-                for j in [q for q in row if q in rows]:
+                for j in [q for q in row if q in new]:
                     c = row.pop(j)
-                    work[0] -= len(rows[j])
-                    for q, a in rows[j].items():
+                    work[0] -= len(new[j])
+                    for q, a in new[j].items():
                         v = c * a
                         row[q] = row.get(q, 0.0) + v
                         size[q] = max(size.get(q, 0.0), abs(v))
-                rows[k] = {q: v for q, v in row.items() if abs(v) > 1e-9 * size[q]}
+                new[k] = {q: v for q, v in row.items() if abs(v) > 1e-9 * size[q]}
                 if work[0] < 0:
-                    return done, stay
-            if any(v > 1 for row in rows.values() for v in Counter(
-                    m for m, d in row if d <= 3 and m in transformed).values()):
-                if ends(group, 1e-4):
-                    continue
-                for k in deps:
-                    final[by_dep[k]] = [(n, d, f"{pf(c) / solved.left[k]:.13g}") for n, d, c in final[by_dep[k]]]
-                stay += [] if ends(group, 1e-4) else deps
-                continue
+                    return False
             for k in deps:
-                final[by_dep[k]] = [(k[0], k[1], "1.")] + \
-                    [(n, d, f"{-c:.13g}") for (n, d), c in by_magnitude(rows[k])]
-            done.append(deps)
-        return done, stay
+                e = by_dep[k]
+                before.setdefault(e, final[e])
+                final[e] = one_each([(k[0], k[1], "1.")] + [(n, d, f"{-c:.13g}") for (n, d), c in by_magnitude(new[k])])
+            return True
+
+        def scaled(e: int) -> List[Tuple[int, int, str]]:
+            return [(n, d, f"{pf(c) / solved.left[dep_of[e]]:.13g}") for n, d, c in before[e]]
+        while True:
+            rows, index = model()
+            bad = []
+            for group in strong_groups({i: [index[q] for q, _ in row[1:]] for i, (_, row) in enumerate(rows)}):
+                es = frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)
+                if not tried.issuperset(es) and not left(rows, index, group):
+                    bad.append(es)
+            for es in bad:
+                if not any(es <= g for g in groups):
+                    more = es.union(*[g for g in groups if g & es])
+                    if not solve(more):
+                        bad = []
+                        break
+                    groups[more] = None
+                    continue
+                now = {e: final[e] for e in es}         # (solved, and still in a circle)
+                forms = [{e: before[e] for e in es}, {e: scaled(e) for e in es}, now]
+                best, k = -1.0, 0
+                for i, form in enumerate(forms):
+                    for e in es:
+                        final[e] = form[e]
+                    rows, index = model()
+                    size = left(rows, index, [i for i, (e, _) in enumerate(rows) if e in es], 0.0)
+                    if size > best:
+                        best, k = size, i
+                for e in es:
+                    final[e] = forms[k][e]
+                tried |= es
+                if best < 1e-4:
+                    stay += [dep_of[e] for e in sorted(es) if dep_of[e] not in stay]
+            if not bad:
+                break
+        done = [[dep_of[e] for e in sorted(g)] for g in groups if not any(g < h for h in groups)]
+        return [g for g in done if not any(by_dep[k] in tried for k in g)], stay
 
     def _warn_knot_equations(self, blocks: List[Block], deck: EmittedDeck) -> None:
         """Warn (reduced physics) of eigenvalue and modal steps after a step ccx 2.23 runs
