@@ -17,7 +17,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
   on nodes with a local coordinate system. A boundary condition on a slave node used to drop the
-  tie there; now both hold. A solid part tied to the nodes of a rigid body or a kinematic coupling
+  tie there; now the tie stays, and the condition too unless Abaqus itself ignores it (below). A
+  solid part tied to the nodes of a rigid body or a kinematic coupling
   now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
   and followed a turning body only linearly when it was the master. The warning that printed
   reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
@@ -115,6 +116,32 @@ entries. The GitHub release notes use the same section. A version with many chan
   short sentence that says what was done, with the detail after it. Messages that
   `--brief` now cuts earlier keep what ccx does, or what helps, in that sentence. The full report
   says the same as before, and no converted card changes.
+* **Ties across unlike meshes now have the weights measured on Abaqus 2026.** Abaqus joins two
+  meshes that do not match by averaging the coarser side over each slave face; its manual does not
+  say how. The rule was read from Abaqus runs with `C3D8`, `C3D10`, `C3D20`, `S4` and `CPE4` elements,
+  and the converter now writes it for every kind of tie it writes as equations, for the others by
+  analogy; the note on each tie says which. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
+  axisymmetric elements, of membranes, and of parts that share the tied nodes with a shell or have a
+  local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
+  to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
+  the same nodes change too: Abaqus averages there, and a merged mesh is the less exact of the two.
+* **A tied surface that reaches a little beyond its master stays tied to its edge.** Abaqus ties all
+  nodes of a slave face of which a good part lies on the master, also those beyond the master's edge,
+  which then follow the slope of the master's last element. The converter left them free, so the
+  joint opened there. It now does as Abaqus 2026 did in test runs: a face of which half or more lies
+  on the master is tied whole.
+* **Shell skins tied to a solid across unlike meshes or a gap follow Abaqus.** A shell drawn at its
+  middle surface lies half its thickness off the solid it is tied to, and Abaqus ties the shell's
+  side, not its middle: the shell's rotation moves the joint. The converter now writes that tie
+  itself, with the averaged weights, where CalculiX's own tie was 0.5 to 12 % off (a coarse skin, a
+  small gap). On matching meshes CalculiX's tie was already right and stays.
+* **Boundary conditions that Abaqus ignores are now left out, with a warning.** Where an equation, a
+  coupling or a tie already decides how a node moves, Abaqus drops a boundary condition given for
+  the same direction and mentions it only as a warning. The converter kept most of these conditions,
+  which made the model stiffer than Abaqus' (a prescribed displacement of 0.001 was applied, Abaqus
+  gave 0), and CalculiX stopped on those of coupled nodes. They are now left out, as in test runs
+  of Abaqus 2026 (some kinds by analogy with these), and the warning says which ones and how to write them so that they hold. A tied
+  node that follows a single node of the other part keeps its condition, as in Abaqus.
 
 ### Details
 
@@ -218,35 +245,25 @@ entries. The GitHub release notes use the same section. A version with many chan
     and flagged too. New check `tie_rigid_members`.
   * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
     degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
-    (up to 0.4 off); it is exact now. New check `tie_transformed_nodes`.
+    (up to 0.4 off); the tie now stays, and the condition where the node has one master node (on the
+    others it is left out, by analogy with what Abaqus does without a `*TRANSFORM`, below). New check `tie_transformed_nodes`.
   * *Membranes, shared nodes, plane and axisymmetric elements.* A slave surface of membranes on
     solid faces, one of solid faces whose nodes shells or membranes share (or of both), and `CPS`,
     `CPE` and `CAX` elements tied to each other are equations, in Abaqus/Standard decks without a
     temperature step. With a boundary condition on slave nodes ccx's tie was 0.01 to 12 times the
-    displacements off; the equations equal the merged mesh (plane stress: 2e-2, as ccx's merged
-    nodes share the expanded thickness). Without one the answers are as before, but for slave
+    displacements off; on matching meshes the equations equal the merged mesh (plane stress: 2e-2, as
+    ccx's merged nodes share the expanded thickness), on others the condition is left out, by analogy
+    with Abaqus' `C3D8` ties (below). Without one the answers are as before, but for slave
     nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
     before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
     the merged answer to 1e-9 in axisymmetric models too.
-  * *Weights.* The ties of the last two points (a tied node with a `*TRANSFORM`; membranes, solid
-    faces that share nodes with a shell or membrane, plane elements) keep the node-to-surface
-    weights of ccx's own tie, so on unlike meshes too their answers without a boundary condition
-    stay as they were. On those with a `*TRANSFORM` or shared nodes the surface-to-surface weights
-    of the other solid ties were measured, on meshes of 3 on 4 to 12 on 16 elements: up to 2.2
-    times farther from a fine mesh in shear on the coarser ones, nearer when pulled apart. New
-    check `tie_unlike_shared_nodes`.
+  * *Weights.* On unlike meshes these ties have Abaqus' averaged weights (below), by analogy but for
+    `CPE4`, `CPE8R` and `CAX4`.
   * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
     counts only the master nodes a slave node is tied to, not the whole surface.
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
     `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
     generalized plane strain elements.
-
-* **Boundary conditions on a transformed node that the deck's own `*EQUATION`s eliminate in all
-  three directions, released by a later `*BOUNDARY, OP=NEW`** (no tie needed). Such conditions go
-  to a helper node, so that their release does not loosen the equations (as since 1.8.0 for a node
-  with a direction to spare); this case was left as written and flagged. Two blocks joined by
-  equations, one node held and then released: 8.9e-2 off the merged mesh before, 7e-15 now, on ccx
-  2.23 and 2.24.
 
 * **Sets written as a range, on the cards whose ccx reader does not expand it.** The converter writes
   any set of regularly spaced numbers as a `GENERATE` range, also one the deck lists. ccx keeps it as
@@ -441,6 +458,123 @@ entries. The GitHub release notes use the same section. A version with many chan
   not square to a global axis (flagged since the frequency warning above). Its converted cards are
   unchanged. The corpus now has 180 decks that solve the deck's own physics and 59 that solve with
   reduced physics.
+
+* **Surface-to-surface tie weights as measured on Abaqus 2026.** On each slave face the master's
+  displacement is fitted by the slave face's own shape functions (least squares over the face); a
+  node takes the mean of its slave faces' values, weighed by the integral of its function on each. On
+  linear faces this is the dual mortar form already written. The largest difference of a weight from
+  Abaqus', before and now, the same on ccx 2.23 and 2.24:
+  * `C3D8` faces, 3 on 2 and 2 on 3: 1.3e-3 and 1.4e-3, unchanged (Abaqus' own integration).
+  * `C3D10` faces whose diagonals cross: 0.51, now 0.026.
+  * `CPE4` edges, 3 on 2: 0.084, now 5.2e-4.
+  * `C3D10` faces, one on two: 0.87, now 0.050; `C3D10` on `C3D8`: 0.32, now 6.4e-3.
+  * `C3D20` faces, 3 on 2: 0.19, now 0.010.
+  * `CPE8R` edges, 3 on 2: 0.18, now 7.0e-3.
+  * `CAX4` edges, 3 on 2: 0.10, now 5.3e-4 (weighed by the radius; 0.020 without it).
+  * `C3D4` faces, `C3D20` faces that halve the master's, node to surface, and two tied cubes: to 4e-4,
+    unchanged.
+
+  By analogy, since the manual makes no exception and no run decides: faces of other unlike shapes,
+  membranes, solid faces that share nodes with shells or membranes, nodes with a `*TRANSFORM`, plane
+  stress and quadratic axisymmetric edges. The note on a tie names the case that measured its kind of
+  faces, or says that none did. A uniform pull across 24 pairs of element types and meshes is exact
+  (0.9 to 9 % off before with quadratic faces, 0.5 to 4.8 % on plane edges). Nodal
+  identities, u = u_m, are kept only where the two surfaces have the same faces: `C3D4` and `C3D6` on
+  the nodes of `C3D8` faces are averaged (against the merged mesh, which is itself 7.6 % and 11 % off
+  a uniform pull there, up to 3 % off). New check `abaqus_tie_rows`; `tie_unlike_shared_nodes`,
+  `tie_node_matching`, `tie_2d_faces` and `tie_slave_trimmed` now compare with Abaqus' rule or its
+  numbers instead of a merged mesh.
+
+* **Slave faces beyond the master's edge** (`*TIE`, surface to surface; solid, membrane and plane faces).
+  Where half or more of a slave face lies within the position tolerance of master faces less than
+  30 degrees off, all its nodes are tied, and beyond the edge the fit takes the nearest master face,
+  extended; `ADJUST` moves such a node onto that face's plane instead of leaving it. Abaqus 2026, a
+  slave moved 0.3 of a face past the edge: 0.5751, 0.1484 and 1.3 at its nodes; before 0.5740, 0.3 and a
+  free node, now 0.5740, 0.1530 and 1.3, on ccx 2.23 and 2.24. 60 variations (element types, corners, gaps,
+  tilts) reproduce a linear field to 1e-11. A quadratic master face goes on from its value at the edge by
+  its corners' functions, a choice, not measured: its own functions grow with the square of the distance,
+  to weights of 91 where a slave face lies on ten masters, now 6.6 at most (`C3D8` 5.0). Under load, a
+  slave face 0.6 on `C3D20R` masters eight times finer: its edge moves 0.0057, a fine mesh 0.0046, with the
+  nodes left free 0.028. Abaqus 2026 with 0.05 to 0.95 of a `C3D8` face beyond the edge: the outer nodes tied
+  up to 0.5 and free from 0.6 on, as now. A face less than half on the master ties no node, but Abaqus still
+  counts it in the average of its nodes on the master when 0.4 of it lies there, and no longer at 0.2; the
+  converter counts it from 0.3 on, a choice. The node beside the edge is then at most 0.017 off Abaqus' in the
+  eight runs. Plane and quadratic faces go by analogy; the note counts the free nodes of such faces apart. Two
+  master blocks in one surface that meet below a slave face may overlap by up to a thousandth of it, so the
+  last digits of their coordinates do not decide (nearest-point weights before where they overlapped by
+  1e-7, 5 and 10 % off in two probes; a gap of 1e-7 gave the averaged ones). New check `abaqus_tie_overhang`.
+
+* **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
+  edge, could tie a node twice, which also tied the two masters to each other there. The nearest master
+  now takes the node (the first line's at equal distances), one on which it lies before one that only
+  reaches it by a slave face beyond its edge. The order of the cards decides only for a node as near to both,
+  such as one on the joint of two blocks: swapping them changed the displacements there by up to 3.4e-3 of
+  0.011 (list the blocks as one surface instead). A node within the position tolerance of two masters is
+  warned of: by its manual, Abaqus/Standard enforces one of two ties
+  whose rows share a master node, not saying which, and stops with an error otherwise. Not measured.
+  A row of five `C3D8` on two masters that meet under one of them, the slave face's displacement beside
+  the joint: 2.19e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
+
+* **A shell or beam held by its tied edge or end alone is named.** A tie to solids carries translations
+  only (by its manual Abaqus ties rotations where both surfaces have them; not measured for an edge), so a
+  shell's edge or a beam's end tied to a solid is a hinge. Where nothing else holds the shell or beam, it
+  turns about it: ccx ends without an error and with displacements of 5e10 to 1e13. Now a warning with the
+  steps and, in a static step, the reduced-physics flag. The nodes that are tied decide, not the slave
+  surface (a plate standing on a block, its whole side the slave), and several ties along one line count
+  together. The note on a tied edge of shells with a section `OFFSET` no longer says "Exact".
+
+* **Shells tied half their thickness off a solid face.** Abaqus 2026 ties the shell's side: its rows are
+  u + theta x d = sum w_i u_i with the averaged weights, the shell's rotation being held by nothing
+  else (the root of a tied strip moves by 0.05 times its rotation, to all digits). The converter writes
+  these as equations at knot beams. The weights of an `S4` surface, 3 on 2: 0.12 off Abaqus' before,
+  1.3e-3 now. A skin on a cantilever against a tied layer of bricks (static, frequency, buckling):
+  2 faces on 3 5.4e-3 / 1.7e-2 / 0.12 before, 2.2e-4 / 1.8e-4 / 1.8e-3 now; across a gap 3.8e-2 /
+  8.3e-3 / 4.2e-2 and 3.9e-4 / 2.9e-4 / 4.5e-4, on ccx 2.23 and 2.24. ccx's `*TIE` of the shell's face
+  stays where it is that same tie to the printed digits (the side touches the master, like meshes: a
+  strip tied at its root 2.9e-3 off Abaqus, ccx's `S4` being stiffer in shear), and, flagged as
+  before, where ccx mishandles knots: under `NLGEOM`, in explicit decks, before a `*MODAL DYNAMIC` step
+  or a `*DYNAMIC` step after another, and for more than 5000 nodes. New check
+  `abaqus_tie_shell_side`.
+* **Conditions on eliminated degrees of freedom** (Abaqus/Standard decks). Abaqus 2026 solves without a
+  `*BOUNDARY` on the first term of an `*EQUATION`, on the first node of an `*MPC` `PIN`, `TIE` or `BEAM`,
+  on the translations of a `*TIE`'s slave node with several master nodes, and on the degree of freedom a
+  kinematic coupling eliminates ("Boundary conditions are specified on inactive dof"); a slave node with one master node hands its condition on
+  to it. The manual says instead that Abaqus stops on slave nodes whose conditions differ.
+  * The converter now drops such conditions by default, from each step's cards, with one warning per
+    kind of constraint. For kinematic couplings and `*MPC BEAM` this needed `--approximate`; without it
+    ccx stopped (`*ERROR in cascade`), or the coupling was rewritten to keep the condition.
+  * Along an `ORIENTATION` axis the eliminated degree of freedom is the global one of the axis's
+    largest component (measured for one axis turned 30°); a condition on another one stays, as both hold.
+  * By analogy, not measured: the temperature of a tied slave node, nodes with a `*TRANSFORM`, shells tied by
+    their side.
+  * Kept as before: conditions on nodes of a distributing coupling, on `*RIGID BODY` nodes (moved to
+    the reference node) and in Abaqus/Explicit decks; a slave node's with one master node, unless the
+    master node has one of its own on that degree of freedom.
+  * Where the dropped conditions were all that held a part of the model, the warning says so first and
+    names the motions that are now free. In a step without inertia the results are flagged as reduced
+    physics: ccx ends without an error there, with displacements of up to 1e14 (18 models probed on ccx
+    2.23 and 2.24; the 10 static ones named are free there, the 7 others held). By the same rule nothing
+    holds the part in Abaqus either; that was not run. Models free to move for other reasons were: Abaqus
+    2026 warns of a "numerical singularity" and goes on.
+  * A part that rests in contact on an analytical rigid surface is not named: the surface holds it. Nor is one
+    held by something the converter does not follow to the ground (a connector or spring to ground, a user
+    element, a contact surface it did not convert, `*INERTIA RELIEF`).
+  * A slave node counts as following one master node when it lies within a thousandth of a master face of
+    it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition
+    (each of its other master nodes has a weight under 1e-3; the equation keeps those weights). The same
+    limit decides which ties are written as nodal identities, u = u_m (1e-4 before). Where Abaqus draws
+    this line is not measured.
+  * A step whose only load is such a condition has none, in Abaqus too: warned, no longer flagged as
+    reduced physics.
+  * Reference cases against Abaqus 2026, before and now, on ccx 2.23 and 2.24: `bc_on_dependent`,
+    `bc_on_mpc_pin` and `bc_on_mpc_tie` 1.0e-3 and 0; `bc_on_mpc_beam`, on which ccx stopped, 0; `coupling_axis_bc` 1.4e-2 and 7.4e-4; `tie_held_slave_many` 5.0e-3 and 3.7e-5;
+    `tie_held_slave_one` 8.1e-4, unchanged. What is left is the element: Abaqus' `C3D8` averages the
+    volume change, ccx's does not; an own finite element model with the averaged one gives Abaqus'
+    numbers to 6e-7 or better. New check `abaqus_inactive_bc`; `tie_held_slaves`, `review1_couplings_beams`,
+    `step_rules`, `t155` and `connector_elements` now expect Abaqus' answer.
+  * Of the 1052 corpus decks three change their cards. One, a bracket whose clamp shares 38 nodes with a
+    coupling, stopped ccx and solves now on 2.23 and 2.24; the other two keep their results. 181 decks
+    now solve the deck's own physics.
 
 ## 1.8.1 (November 2026)
 

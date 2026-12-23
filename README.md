@@ -95,7 +95,7 @@ with the reason, so ccx never silently runs a different model.
 
 In a clone of the repository, `python validate_with_ccx.py` converts the bundled examples for
 the ccx it finds (as `--run` does), runs them and compares each result with an independent
-reference. It prints one `PASS` line per result, about 1000 from 188 checks: `--list` names the
+reference. It prints one `PASS` line per result, about 1000 from 192 checks: `--list` names the
 checks, `--only` runs some of them, and [testing](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/testing.md) describes them.
 
 | Check | Reference | Agreement |
@@ -119,12 +119,12 @@ checks, `--only` runs some of them, and [testing](https://github.com/sandervdbro
 A **corpus of 1052 genuine Abaqus decks** — 1022 from about 180 public repositories (CAE
 exports, UMAT and UEL decks, explicit and coupled models, …) and 30 NAFEMS benchmark decks of
 the Abaqus 2017 documentation — is fetched on demand and run through convert → integrity check
-→ ccx. On ccx 2.23 all 1052 convert with no dangling reference; **180 solve the deck's own
+→ ccx. On ccx 2.23 all 1052 convert with no dangling reference; **181 solve the deck's own
 physics**; 66 more solve but stay out of that count — 14 load nothing in the source deck, 59
 (8 of them also unloaded) solve a model with reduced physics, and two (one also reduced) converge to solutions
 that are not the deck's (a part that only contact holds drifts away in ccx; a plate pushed far past
 its buckling load, whose lowest factors ccx's `*BUCKLE` does not return) — and 221 mesh-only
-decks are accepted. On ccx 2.24 each of these 467 decks gives the same outcome. The other 585 need what ccx cannot run — mostly user materials (349) and
+decks are accepted. On ccx 2.24 each of these 468 decks gives the same outcome. The other 584 need what ccx cannot run — mostly user materials (349) and
 user elements (66). **30 benchmark decks are checked against their published answer**: 23
 match Abaqus' result for the same mesh (within 0.5 % for temperatures and frequencies, 1 % for
 stresses and displacements), 7 differ for reasons traced to ccx (its nodal extrapolation,
