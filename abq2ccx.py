@@ -10499,34 +10499,74 @@ class _Mesh:
             if record is not None:
                 record.record(out[-1 - len(lines)], list(ids))
 
-    @staticmethod
-    def _list_rigid_elsets(out: List[str], mesh: int) -> int:
-        """Lists the members of the element sets that the written *RIGID BODY cards of ``out``
+    # the cards whose ccx reader takes a set's stored entries one by one (_list_sets_read_by_entry)
+    # -> the kind of set they name, and the parameter that names it (None: their data lines)
+    _ENTRY_READERS: Dict[str, Tuple[str, Optional[str]]] = {
+        "RIGID BODY": ("ELSET", "ELSET"),                   # rigidbodys.f
+        "MODEL CHANGE": ("ELSET", None),                    # modelchanges.f (TYPE=ELEMENT)
+        "MPC": ("NSET", None),                              # mpcs.f (PLANE, STRAIGHT)
+        "SUBMODEL": ("ELSET", "GLOBAL ELSET"),              # submodels.f
+        "CYCLIC SYMMETRY MODEL": ("ELSET", "ELSET"),        # multistages.f (with a multistage tie)
+        "DESIGN VARIABLES": ("NSET", None),                 # getdesiinfo2d.f
+        "DESIGN RESPONSE": ("NSET", None)}                  # getdesiinfo2d.f
+
+    def _list_sets_read_by_entry(self, out: List[str], mesh: int) -> int:
+        """Lists the members of the sets that the written cards of ``out`` named in _ENTRY_READERS
         name, where _emit_set wrote a GENERATE range (``out`` changed in place, its first ``mesh``
         lines the mesh's; returns their new number).  ccx keeps a range as first, last,
-        -increment, and rigidbodys.f takes each entry as an element: it reads ipkon(-increment),
-        memory before the array, and with what it finds there the element's nodes.  A run goes on
-        or crashes as the job starts, by what lies there (2.23 and 2.24: a crash each time with
-        that memory guarded, none with the set listed; conda-forge's Windows builds crashed in
-        CI).  A node set's range does no harm: its entries are only compared."""
-        names = set()
+        -increment.  Most of its readers expand it; these take each entry as a label: the members
+        between the first and the last are left out without a word, and the -increment is a read,
+        or in modelchanges.f a write, in front of an array.  Probed on 2.23 and 2.24, the range
+        against the list:
+
+        * *RIGID BODY, ELSET=: ipkon(-increment) read, a crash as the job starts by what lies
+          there (each time with that memory guarded; conda-forge's Windows builds in CI);
+        * *MODEL CHANGE: the first and last element alone removed or added;
+        * *MPC, PLANE / STRAIGHT: two nodes and a stray one constrained, or a crash;
+        * *SUBMODEL, GLOBAL ELSET=: a stop (its manual page does not allow GENERATE for this set);
+        * *CYCLIC SYMMETRY MODEL, ELSET= beside a *TIE, MULTISTAGE: the stages' numbers of
+          sectors not found: no end in a static step, a crash in a frequency step;
+        * *DESIGN VARIABLES, *DESIGN RESPONSE: the other nodes' share missing.  This reader is for
+          a model with a plane element or a shell, but a spring counts as one (allocation.f), so
+          the sets are listed in any model.
+
+        *EQUATION's reader is one more, but its sets are written as node numbers (or stop ccx)."""
+        named: Dict[str, set] = {k: set() for k in self._ENTRY_READERS}
+        kw, multistage = "", False              # the card whose data lines name sets, if any
         for ln in itertools.islice(out, mesh, None):
-            if ln.startswith("*RIGID BODY"):
-                kw, params = parse_keyword_line(ln)
-                names.add(Block(kw, params).uparam("ELSET"))
-        names.discard("")
-        if not names:
+            if ln[:1] != "*":
+                if kw:
+                    named[kw].update(x.strip().upper() for x in ln.split(","))
+            elif ln[1:2] != "*":
+                kw = ln[1:].split(",", 1)[0].strip().upper()
+                if kw != "TIE" and kw not in named:
+                    kw = ""
+                    continue
+                card = Block(*parse_keyword_line(ln))
+                param = self._ENTRY_READERS.get(kw, ("", ""))[1]
+                multistage = multistage or (kw == "TIE" and card.has("MULTISTAGE"))
+                if param:
+                    named[kw].add(card.uparam(param))
+                if param is not None or (kw == "MODEL CHANGE" and card.uparam("TYPE") != "ELEMENT"):
+                    kw = ""
+        if not multistage:
+            named["CYCLIC SYMMETRY MODEL"].clear()
+        sets = {(self._ENTRY_READERS[k][0], name) for k, names in named.items() for name in names if name}
+        if not sets:
             return mesh
-        for i in range(mesh - 2, -1, -1):
-            if out[i].startswith("*ELSET") and out[i].endswith(", GENERATE"):
-                kw, params = parse_keyword_line(out[i])
-                if Block(kw, params).uparam("ELSET") in names:
+        res: List[str] = []
+        done = 0                                # the lines of the mesh taken over so far
+        for i in range(mesh - 1):
+            if out[i].endswith(", GENERATE") and out[i].startswith(("*NSET", "*ELSET")):
+                block = Block(*parse_keyword_line(out[i]))
+                if (block.keyword, block.uparam(block.keyword)) in sets:
                     a, b, inc = (int(x) for x in out[i + 1].split(","))
-                    lines = [out[i][:-len(", GENERATE")]] + \
-                        reflow([str(e) for e in range(a, b + 1, inc)], MAX_ENTRIES_PER_LINE)
-                    out[i:i + 2] = lines
-                    mesh += len(lines) - 2
-        return mesh
+                    res += out[done:i] + [out[i][:-len(", GENERATE")]] + \
+                        reflow(list(map(str, range(a, b + 1, inc))))
+                    done = i + 2
+        res += out[done:mesh]
+        out[:mesh] = res
+        return len(res)
 
     def _range_gaps(self, kind: str, raw: List[int], ids: List[int],
                     ranges: List[range]) -> Tuple[int, int]:
@@ -57523,7 +57563,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             out += ["** abq2ccx: zero springs to held nodes on distributing-coupling reference "
                     "nodes with MASS elements alone (ccx stops on them otherwise)"] + self._mass_hold_cards
         out.extend(self.emit_other(blocks))
-        mesh = self._list_rigid_elsets(out, mesh)
+        mesh = self._list_sets_read_by_entry(out, mesh)
         self._warn_two_point_kept()
         self._warn_two_by_two_kept()
         if self._late_elsets:                   # (_late_elset: before the first *STEP and the copies)

@@ -35973,6 +35973,46 @@ def test_element_set_of_a_rigid_body_is_listed_not_a_range():
     assert "*NSET, NSET=NN, GENERATE\n1, 16, 1\n" in body and "*ELSET, ELSET=UP, GENERATE\n21, 40, 1\n" in body
 
 
+def test_sets_whose_ccx_reader_takes_their_entries_one_by_one_are_listed():
+    # ccx keeps a GENERATE range as first, last, -increment; the readers of these cards take each
+    # as a label: *MODEL CHANGE removed the first and last element alone, *MPC held two nodes and a
+    # stray one, *SUBMODEL stopped, the design cards missed nodes, a *TIE, MULTISTAGE never ended.
+    # The sets of other cards stay ranges, those of a cyclic model without such a tie too
+    nodes = "".join(f"{n + 4 * k}, {x}, {y}, {k}\n" for k in range(41) for n, (x, y) in
+                    enumerate(((0, 0), (1, 0), (1, 1), (0, 1)), 1))
+    hexa = "*Node\n" + nodes + "*Element, type=C3D8, elset=A\n" + "".join(
+        f"{e}, " + ", ".join(str(4 * (e - 1) + c) for c in range(1, 9)) + "\n" for e in range(1, 41))
+    sets = "".join(f"*Elset, elset={name}, generate\n{a}, {b}, {inc}\n*Nset, nset={name}, generate\n{a}, {b}, {inc}\n"
+                   for name, (a, b, inc) in (("S1", (21, 40, 1)), ("s2", (1, 9, 2)), ("S3", (10, 18, 4))))
+    cyclic = ("*Surface, name=L, type=node\n1,\n*Surface, name=R, type=node\n2,\n*Tie, name=T, cyclic symmetry\nL, R\n"
+              "*Cyclic Symmetry Model, n=4, tie=T, elset=S1\n0., 0., 0., 0., 0., 1.\n")
+    out = "*El Print, elset=S1\nS\n*Node Print, nset=S1\nU\n"
+    for model, step, listed in (
+            ("", "*Model Change, remove\ns1, S2\n", ["ELSET S1", "ELSET S2"]),
+            ("", "*Model Change, type=ELEMENT, add\nS3,\n", ["ELSET S3"]),
+            ("*MPC\nPLANE, S1\nSTRAIGHT, s2\n", "", ["NSET S1", "NSET S2"]),
+            ("*Submodel, type=NODE, input=glob.frd, global elset=S1\nS2,\n", "", ["ELSET S1"]),
+            ("*Design Variables, type=COORDINATE\nS1\n", "", ["NSET S1"]),
+            ("", "*End Step\n*Step\n*Sensitivity\n*Design Response, name=D\nALL-DISP, S3\n", ["NSET S3"]),
+            (cyclic, "", []),
+            (cyclic + "*Tie, name=M, multistage\nL, R\n", "", ["ELSET S1"]),
+            ("", "", [])):
+        body, _, _ = convert_str(hexa + sets + model + "*Solid Section, elset=A, material=M\n*Material, name=M\n*Elastic\n"
+                                 "1000., 0.3\n*Density\n1e-6\n*Boundary\n161, 1, 3\n162, 1, 3\n163, 1, 3\n*Step\n*Static\n" +
+                                 out + "*Cload\n4, 1, 1.\n" + step + "*End Step\n")
+        for kind in ("ELSET", "NSET"):
+            for name, a, b, inc in (("S1", 21, 40, 1), ("s2", 1, 9, 2), ("S3", 10, 18, 4)):
+                members = ", ".join(map(str, range(a, b + 1, inc)[:16])) + "\n"
+                got = re.search(rf"\*{kind}, {kind}={name}(, GENERATE)?\n(.*\n(?:[^*].*\n)*)", body, re.I)
+                assert got, (model, step, kind, name)
+                if f"{kind} {name.upper()}" in listed:
+                    assert not got[1] and got[2].startswith(members), (model, step, got[0])
+                    assert [int(x) for x in got[2].replace("\n", ",").split(",") if x.strip()] == [*range(a, b + 1, inc)]
+                else:
+                    assert got[1] and got[2] == f"{a}, {b}, {inc}\n", (model, step, got[0])
+        assert "*ELSET, ELSET=A, GENERATE\n1, 40, 1\n" in body
+
+
 def test_tie_on_a_rigid_body_joins_its_nodes_to_the_body():
     # ccx's own tie makes no equation on a slave node a rigid body moves ('is not active': the
     # block came loose, |u| 1e13, no word) and follows a rigid master's finite rotation only
