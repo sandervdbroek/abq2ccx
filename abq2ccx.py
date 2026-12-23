@@ -42187,11 +42187,13 @@ class _Constraints:
         nodes of shells with an OFFSET run wherever the deck runs without them: a list of allowed decks, each kind
         run on ccx 2.23 or 2.24 beside bricks held on the same face.  Empty: the deck is one of them.
 
-        Inside: general steps of the cards in _OFFSET_KNOT_STEP_CARDS that are *STATIC, with elastic, hyperelastic
-        and isotropically hardening materials, or implicit *DYNAMIC, with elastic ones and with NLGEOM only as
-        APPLICATION=QUASI-STATIC, which ramps the loads; contact of both types, NLGEOM; one step, or several where nothing below applies.  Outside ccx stopped in some deck of the kind, or
-        none was tried.  (A yielding shell in a *DYNAMIC step: many cutbacks, right where it ends, but an S8R strip
-        under several times the load at which it starts to yield got stuck, where solids and the plain form ran.)
+        Inside: general steps of the cards in _OFFSET_KNOT_STEP_CARDS that are *STATIC, with elastic,
+        hyperelastic and isotropically hardening materials, or implicit *DYNAMIC, with elastic ones and with
+        NLGEOM only as APPLICATION=QUASI-STATIC, which ramps the loads; contact of both types, NLGEOM; one step,
+        or several where nothing below applies. Outside ccx stopped in some deck of the kind, or none was tried.
+        (A yielding shell in a *DYNAMIC step: many cutbacks, right where it ends, but an S8R strip under several
+        times the load at which it starts to yield got stuck, where solids and the plain form ran; so did an
+        elastic one under NLGEOM whose load a plain *DYNAMIC step applied at once. Neither is explained.)
         Two kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
         (a snap-through: the note's), and S4R shells pulled to about their full yield load.
         Three causes in ccx, which the cards of a deck cannot take away:
@@ -42201,9 +42203,8 @@ class _Constraints:
           nonhomogeneous term is one (nonlinmpc.f): the turned section jumps by its whole turn.  An elastic shell
           recovers in the next iteration, one that yields does not.
         * without contact nonlingeo.c does not weigh the forces again after it has turned the knots (icascade 0),
-          so a knot that turns far in one iteration does not converge: a load applied at once (as *DYNAMIC steps
-          do), a support that a later step takes away.  Cutbacks do not help: the change does not shrink with the
-          increment.
+          so a knot that turns far in one iteration does not converge: a load applied at once, a support that a
+          later step takes away.  Cutbacks do not help: the change does not shrink with the increment.
         * at the start of a *DYNAMIC step resultsini.c puts (fixed value - value) / (beta dt^2), with dt 1e-20,
           into the accelerations of nodes an MPC eliminates, and with contact they stay there."""
         steps = [st for st in self.steps if not st.perturbation]
