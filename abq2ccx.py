@@ -32936,8 +32936,6 @@ class _Constraints:
             return self._kin_dynamic_cards(b, plan, plan["groups"])
         if plan.get("ties_only"):
             return self._ties_beside_lines(b, plan)
-        if id(b) in self._kin_ties_refused:
-            return self._ties_refused_lines(b)
         own: "OrderedDict[str, set]" = OrderedDict()            # member -> the DOFs it couples
         for tok, dofs in recs:
             own.setdefault(tok, set()).update(dofs)
@@ -33085,7 +33083,7 @@ class _Constraints:
                 dofs.append(ds)
                 pers.append({n: set(ds or range(1, 7)) for n in members[-1]})
             # a card of rotations only of shell/beam nodes makes no ccx coupling: its rotations
-            # are tied to the node's own DOFs 4-6 (_ties_beside) or to a ROT NODE (_plan_ties_refs)
+            # are tied to the node's own DOFs 4-6 (_ties_beside) or to a ROT NODE (_ties_refs)
             keep = [k for k, (ms, ds) in enumerate(zip(members, dofs))
                     if not (self._mechanical and ds and ds <= {4, 5, 6} and ms and
                             all(n in self._rot_nodes for n in ms))]
@@ -33984,9 +33982,6 @@ class _Constraints:
             return dropped
         if beside:
             return self._ties_beside_lines(b, self.emit.last_coupling)
-        if id(b) in self._kin_ties_refused:
-            self.emit.last_coupling = {"commented": True}       # (and its *KINEMATIC)
-            return self._ties_refused_lines(b)
         if kind in ("rb", "rbk"):
             return self._coupling_as_rigid_body(self.emit.last_coupling)
         if kind == "kdyn":
@@ -35107,16 +35102,6 @@ class _Constraints:
             "tied); the card itself is left out (ccx's *KINEMATIC couples translations only). "
             "Exact.", [emit_keyword(b.keyword, b.params)] + list(b.data), False, warn=False) + ties
 
-    def _ties_refused_lines(self, b: Block) -> List[str]:
-        """A kinematic coupling of rotations only of shell/beam nodes left out because another
-        constraint uses its reference node's rotation (_plan_ties_refs): commented out (ccx's
-        *KINEMATIC would couple nothing), reduced physics."""
-        return self._commented(b, f"Kinematic coupling of rotations only of shell/beam nodes whose "
-                                  f"reference node's rotation {self._kin_ties_refused[id(b)]} also "
-                                  f"uses: rotation ties to a ROT NODE would turn apart from it, so the "
-                                  f"coupling is commented out — rotations are NOT coupled.",
-                               reduces="*KINEMATIC rotation-only coupling")
-
     def _warn_modal_ties(self, ties: List[str]) -> None:
         """Warn of rotation ties of a kinematic coupling of rotations only (_kin_dynamic_cards,
         _ties_beside_lines) in a deck with a *MODAL DYNAMIC step: each eliminates a knot's
@@ -35670,45 +35655,22 @@ class _Constraints:
         axes = sum(1 for k in range(3) if sum(q[k] ** 2 for q in basis) > 1.0 - 1e-9)
         return basis if len(basis) > axes else []
 
-    def _plan_ties_refs(self, blocks: List[Block], structural: set) -> Tuple[set, set]:
+    def _ties_refs(self, blocks: List[Block], structural: set) -> set:
         """Reference nodes (not shell/beam/membrane nodes) whose every kinematic coupling ties
         rotations only (_kin_ties_only), which _plan_kinematic_rot_nodes gives a ROT NODE (the
-        'ties' form of _kin_dynamic_cards), where nothing else uses the node's rotation in a way
-        that ROT NODE cannot carry: BCs, moments, *EQUATION terms and connector rows move there
-        (``_rb_rot``), a rigid body, *MPC, rigid connector or distributing coupling on the node is
-        tied to it (_carrier_ties), a spring or rotary inertia on the node would keep a rotation
-        of its own (silently wrong: the coupled nodes turned apart from it) — such a coupling is
-        left as it was, its reason in ``_kin_ties_refused``
-        (handle_kinematic, handle_coupling warn of it).  One beside a coupling of translations
-        on the node ties to the node's DOFs 4-6 instead (_plan_rigid_couplings, 'ties_only').
-        Returns (those reference nodes, those left as they were)."""
+        'ties' form of _kin_dynamic_cards): BCs, moments, *EQUATION terms, connector rows and
+        springs on the node's rotation move there (``_rb_rot``), and a rigid body, *MPC, rigid
+        connector or distributing coupling on the node is tied to it (_carrier_ties).  One
+        beside a coupling of translations on the node ties to the node's DOFs 4-6 instead
+        (_plan_rigid_couplings, 'ties_only')."""
         per: Dict[int, bool] = {}
-        ids: Dict[int, List[int]] = {}
         for i, b in enumerate(blocks):
             cg = self._coupling_groups(blocks, i)
             if cg is None or not cg[1] or cg[0] in structural or cg[0] not in self.geom.nodes:
                 continue
             only = self._kin_ties_only(cg[0], cg[1], self._coupling_frame(b))
             per[cg[0]] = per.get(cg[0], True) and only
-            ids.setdefault(cg[0], []).append(id(b))
-        refs = {ref for ref, only in per.items() if only}
-        if not refs:
-            return refs, set()
-        users = self._rotation_users(blocks)
-        what = {"spring": "a spring or dashpot"}
-        out: set = set()
-        for ref in refs:
-            # (a ROTARYI there is left out with its card, reduced physics: it acts on nothing)
-            kinds = {k for k, key in users.get(ref, ()) if not (k == "spring" and str(
-                self.geom.elements.get(key, ("",))[0]).upper().startswith("ROTARYI"))} - \
-                {"bc", "load", "equation", "kinematic", "rigid", "mpc", "distributing", "connector"}
-            if kinds:
-                why = ", ".join(what.get(k, k) for k in sorted(kinds))
-                for c in ids[ref]:
-                    self._kin_ties_refused[c] = why
-                continue
-            out.add(ref)
-        return out, refs - out
+        return {ref for ref, only in per.items() if only}
 
     def _plan_kinematic_twists(self, blocks: List[Block], next_id: int, structural: set) -> int:
         """Kinematic couplings whose reference node has a free rotation off the global axes
@@ -37099,7 +37061,7 @@ class _Constraints:
             # some rotations of shell/beam nodes, tied as theta_k(node) = theta_k(ref) (a 2-D
             # beam's DOF 6 is all of its rotations; an ORIENTATION's: _rotation_ties_along)
             per: Dict[int, set] = {}
-            for ns, ds in cg[1] if id(b) not in self._kin_ties_refused else ():
+            for ns, ds in cg[1]:
                 for n in ns:
                     per.setdefault(n, set()).update(ds & {4, 5, 6})
             if self._coupling_frame(b) is None and any(
@@ -37216,12 +37178,12 @@ class _Constraints:
         convertible: set = set()             # couplings of all translations, 3-D members
         # ref -> (id, its members are plain, it constrains anything: a ROT NODE is needed)
         dyn: "OrderedDict[int, List[Tuple[int, bool, bool]]]" = OrderedDict()
-        # refs whose couplings all tie rotations (a ROT NODE), and those left as they were
-        ties, refused = self._plan_ties_refs(blocks, structural)
+        # refs whose couplings all tie rotations (a ROT NODE)
+        ties = self._ties_refs(blocks, structural)
 
         def add_dyn(b: Block, ref: int, groups: List[Tuple[List[int], set]], members: List[int]) -> None:
             frame = self._coupling_frame(b)
-            plain = bool(members) and ref not in refused and (
+            plain = bool(members) and (
                 (dynamic and not any(n in structural or n in self._plane_only for n in members)) or
                 ((self._linear_rigid or ref in self._kin_twist_eq) and
                  all(self._kin_line_form(ref, ns, ds, frame) in ("eq", "ties") for ns, ds in groups)) or
@@ -38557,7 +38519,7 @@ class _Constraints:
         ``ref`` shares that node with a coupling of translations ccx's *KINEMATIC writes (``kin``,
         _kinematic_refs): its rotations are then tied to the node's DOFs 4-6, which carry that
         coupling's rotation, as a rotation line beside a translation line is — not to a ROT NODE
-        of their own, which would turn apart from it (_plan_ties_refs)."""
+        of their own, which would turn apart from it (_ties_refs)."""
         return ref in kin and ref not in structural and bool(groups) and \
             self._kin_ties_only(ref, groups, frame)
 
@@ -38946,7 +38908,7 @@ class _Constraints:
                                  tie + pin)
             else:
                 lines = (self._coupling_groups(blocks, i) or (ref, []))[1]
-                if not lines or id(b) in self._kin_ties_refused:      # (commented out)
+                if not lines:                          # (commented out)
                     continue
                 kind, rb = "kin", plan in ("rb", "rbk")
                 if b.keyword == "COUPLING":
@@ -58353,7 +58315,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._kin_dyn: set = set()
         self._kin_linked: set = set()           # (_plan_rotation_links)
         self._kin_carriers: set = set()         # _kinematic_refs, once the couplings' forms are known
-        self._kin_ties_refused: Dict[int, str] = {}  # rotation-only couplings left out: why
         # *RIGID BODY reference nodes that a kinematic coupling (ccx's own) shares: the body's ROT
         # NODE follows the node's DOFs 4-6 (_plan_rigid_couplings)
         self._rb_follow: set = set()

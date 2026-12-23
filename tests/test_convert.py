@@ -5436,18 +5436,20 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
     for deck in [native + x + step for x in links] + [dens + links[0] + dyn]:
         body, conv, rep = convert_str(deck)
         rots = conv.summary().rotation_nodes
-        assert f"5,4,1.,{rots[100]},1,-1." in _equations(body) and not rep.reduced
+        assert f"5,4,1.,{rots[100]},1,-1." in _equations(body)
+        # (the dynamic deck: another limit of shells without NLGEOM)
+        assert not rep.reduced if deck[:len(dens)] != dens else "*KINEMATIC rotation-only coupling" not in rep.reduced
         # (a connector's body is rooted at either end: at node 100 it has the coupling's ROT NODE)
         assert 200 in rots or f"REF NODE=100, ROT NODE={rots[100]}" in body or deck.startswith(dens)
         assert 200 not in rots or {frozenset([(rots[100], k), (rots[200], k)]) for k in (1, 2, 3)} <= \
             {frozenset((n, d) for n, d, _ in eq) for eq in _equation_terms(body)}
         assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
-    # a spring on the node's rotation, which the ROT NODE cannot carry: left as it was
+    # a spring on the node's rotation acts on the ROT NODE too (probed: the shell gets the closed
+    # form's part of the moment)
     body, conv, rep = convert_str(native + "*Element, type=SPRING1, elset=SP\n70, 100\n*Spring, elset=SP\n5\n5.\n" + step)
-    assert 100 not in conv.summary().rotation_nodes and "rotation a spring" in rep.text()
-    # (the spring is then left out too: ccx carries no rotation there)
-    assert rep.reduced == ["SPRING1 / SPRING2 element left out", "*KINEMATIC rotation-only coupling"]
-    assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
+    rot, h = conv.summary().rotation_nodes[100], conv.geom.elements[70][1][0]
+    assert f"5,4,1.,{rot},1,-1." in _equations(body) and not rep.reduced
+    assert any({(n, d) for n, d, _ in eq} == {(h, 1), (rot, 2)} for eq in _equation_terms(body))
     # a connector whose rows read the ROT NODE (HINGE), or a rotary inertia (left out itself): tied
     for extra in ("*Node\n200,2.5,0.5,0\n*Element, type=CONN3D2, elset=CN\n60, 100, 200\n"
                   "*Connector Section, elset=CN\nHinge\n",
