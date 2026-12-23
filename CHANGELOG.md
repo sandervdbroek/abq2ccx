@@ -132,8 +132,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     of joining two nodes. `PIN`, `LINK`, `JOIN` and `PIN NSET` still leave them free, as in Abaqus.
     A `*BOUNDARY` on the rotation of a reference node that an `*MPC` line (its first node) or a kinematic
     coupling eliminates is left out with a warning, as Abaqus/Standard ignores it (by analogy with the
-    translations measured there, and as beam and shell nodes already had it). New check
-    `linked_couplings` (92 pairs).
+    translations measured there, and as beam and shell nodes already had it). Where every degree of
+    freedom that such an equation leads to is held or eliminated (three of a coupling's four nodes
+    held, for example), the rotation stays free: warned of and flagged. New check `linked_couplings`
+    (92 pairs).
   * *Large surfaces.* The equations of two couplings on one reference node hold each other's
     eliminated degrees of freedom. ccx substitutes them one term at a time, without rescaling, and
     compares what is left with an absolute 1e-10: with weights of 1 / nodes that fails from about 100
