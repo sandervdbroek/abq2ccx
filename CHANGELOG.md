@@ -178,6 +178,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   right: the held nodes stay at the midsurface, warned, reduced physics. An offset shell tied to a solid, right in
   a linear step, is wrong in such a step (9.7e-4 for 1.73e-3, or ccx stops): now warned, reduced physics. New
   check `offset_knots_nlgeom`.
+* **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
+  such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
+  stopped. That rotation is now held, as on shells of one section.
 * **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in one row
   or nearer the master's face than the midsurface does, so that the joint and the load act in one surface: strips lapped and pulled -7.815e-4,
   joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). Nodes tied by a face or an edge get none, since ccx's tie

@@ -53866,7 +53866,9 @@ class _PostPasses:
 
     def _hold_knot_drilling(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """The drilling rotation of a converter knot beam's knot on a smooth shell node — one
-        that ccx 2.23 would make no knot by itself (one group of shells, _ccx_knot's test),
+        that ccx 2.23 would make no knot by itself (one group of shells, _ccx_knot's test), or
+        only for shells of several sections in one plane (probed: a pinned S8R strip of two
+        thicknesses, pinned where they meet too, stopped, or ran for another knot modulus),
         with no other element but solids (no rotations: _plan_offset_solid_knots), where no
         *EQUATION holds a part of its turn about the normal (none names its rotations, or
         each that does holds a direction normal to it: a coupling of some rotations about
@@ -53980,12 +53982,13 @@ class _PostPasses:
         for n in sorted(knots):
             types = {e: ccx_type(self.geom.elements[e][0]) for e in at.get(n, ()) if e not in beams}
             own = [e for e, t in types.items() if t in SHEET_SHELLS]
-            if not own or any(t not in SHEET_SHELLS and not t.startswith("C3D") for t in types.values()) or \
-                    len({sections.get(e) for e in own}) > 1 or None in {sections.get(e) for e in own}:
+            kinds = {sections.get(e) for e in own}
+            if not own or any(t not in SHEET_SHELLS and not t.startswith("C3D") for t in types.values()) or None in kinds:
                 continue
             normals = [self._shell_node_normal(e, n) for e in own]
-            if any(v is None for v in normals) or \
-                    any(vdot(v, normals[0]) < math.cos(math.radians(19.9)) for v in normals):
+            # (shells of several sections: ccx's own knot, on one line all the same where they are flat)
+            if any(v is None for v in normals) or any(
+                    vdot(v, normals[0]) < (0.999962 if len(kinds) > 1 else math.cos(math.radians(19.9))) for v in normals):
                 continue                        # (ccx's own knot, or a fold: other normals)
             nrm = self._ccx_shell_normal(n, at)
             if nrm is None:

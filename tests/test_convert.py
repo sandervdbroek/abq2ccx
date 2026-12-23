@@ -38617,6 +38617,19 @@ def test_offset_knots_in_steps_ccx_iterates():
         assert (said in conv.reduced_physics) == want == ("takes the arm from there" in " ".join(rep.text().split()))
 
 
+def test_drilling_rotation_held_where_shells_of_two_sections_meet():
+    # flat, the arms of both lie on one normal: the turn about it has no stiffness there either
+    def held(z):
+        body, conv, _ = convert_str(
+            f"*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., {z}\n11, 0., 1., 0.\n12, 1., 1., 0.\n13, 2., 1., {z}\n"
+            "*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n*Element, type=S4, elset=B\n2, 2, 3, 13, 12\n"
+            "*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n*Shell Section, elset=B, material=M, offset=SPOS\n0.2\n"
+            "*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n11, 1, 3\n2, 1, 3\n12, 1, 3\n" + _deck_step("Static", "*Dload\nA, P, 1.\n"))
+        assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
+        return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
+    assert held("0.") and not held("0.5")
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
