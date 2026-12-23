@@ -15025,7 +15025,8 @@ def test_settle_dependents_writes_no_equation_with_several_local_translations():
     # where that frees one — not where the reduced equation would hold two local translations
     # of a node with a *TRANSFORM (the last one here would become u_11,2, u_12,2, u_9,2 and
     # u_9,3): ccx 2.23 expands them into repeated global DOFs and mis-assembles such an
-    # equation without a message, so it stays as written, with the overconstraint warning
+    # equation without a message, so one other equation is substituted into it, which frees a
+    # DOF too: the same constraints
     eqs = [[(11, 1, 2.), (11, 2, 2.), (12, 2, 0.5)], [(10, 2, 1.), (11, 2, 1.), (9, 2, -1.), (12, 1, 2.)],
            [(12, 1, -1.), (9, 3, -1.), (12, 2, 1.), (10, 1, 2.)], [(12, 1, -1.), (10, 3, 2.)],
            [(10, 1, 2.), (11, 1, 1.), (10, 2, 0.5)]]
@@ -15034,8 +15035,13 @@ def test_settle_dependents_writes_no_equation_with_several_local_translations():
             "".join(f"*Equation\n{len(eq)}\n" + ", ".join(f"{n}, {d}, {c}" for n, d, c in eq) + "\n"
                     for eq in eqs))
     body, _, rep = convert_str(deck)
-    assert _equation_terms(body)[4] == eqs[4] and not _ccx_expansion_repeats(body)
-    assert "Possible overconstraint" in rep.text()
+    got = _equation_terms(body)
+    firsts = [eq[0][:2] for eq in got]
+    assert len(got) == 5 and len(set(firsts)) == 5 and not _ccx_expansion_repeats(body)
+    assert "Possible overconstraint" not in rep.text()
+    dofs = sorted({t[:2] for eq in eqs for t in eq})
+    rows = [[sum(c for n, d, c in eq if (n, d) == q) for q in dofs] for eq in eqs + got]
+    assert len(A.row_basis(rows)[1]) == 5
 
 
 def _transform_axes(typ, a, b, x):
