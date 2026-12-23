@@ -25640,6 +25640,83 @@ def check_abaqus_axi_spring(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+def abaqus_offset_strip(bc, load, typ="S4", offset="SPOS", step="Static", nl="", line=()):
+    """A strip 10 x 1 x 0.1 along x (E 1e6, nu 0, 20 x 2 elements) whose nodes lie on its upper face with
+    OFFSET=SPOS; C3D8I: bricks with those nodes on their upper face, the strip as it is."""
+    brick, f = typ == "C3D8I", 2 if typ == "S8R" else 1
+    deck = ["*NODE, NSET=NALL"]
+    for k in range(2 if brick else 1):
+        deck += [f"{100000 * k + 1000 * j + i + 1}, {i / (2 * f)}, {j / (2 * f)}, {-0.1 * k}"
+                 for j in range(2 * f + 1) for i in range(20 * f + 1) if not (f == 2 and i % 2 and j % 2)]
+    deck.append(f"*ELEMENT, TYPE={typ}, ELSET=EALL")
+    for e in range(40):
+        i, j = f * (e % 20), f * (e // 20)
+        at = [(i, j), (i + f, j), (i + f, j + f), (i, j + f)]
+        at += [(i + 1, j), (i + 2, j + 1), (i + 1, j + 2), (i, j + 1)] if f == 2 else []
+        deck.append(", ".join(map(str, [e + 1] + [100000 * k + 1000 * b + a + 1 for k in ((1, 0) if brick else (0,))
+                                                  for a, b in at])))
+    left, right = ([1000 * j + i + 1 for j in range(2 * f + 1)] for i in (0, 20 * f))
+    deck += ["*NSET, NSET=LEFT", ", ".join(map(str, left)), "*NSET, NSET=RIGHT", ", ".join(map(str, right)),
+             "*NSET, NSET=MID", f"{1000 * f + 10 * f + 1}, {1000 * f + 20 * f + 1}",
+             "*SOLID SECTION, ELSET=EALL, MATERIAL=M" if brick else
+             f"*SHELL SECTION, ELSET=EALL, MATERIAL=M, OFFSET={offset}\n0.1", "*SURFACE, NAME=TOP",
+             "EALL, " + ("S2" if brick else "SPOS"), "*MATERIAL, NAME=M", "*ELASTIC", "1000000., 0.", "*DENSITY",
+             "0.001", *line, "*BOUNDARY", *bc, f"*STEP, INC=200{nl}"]
+    return "\n".join(deck + (["*FREQUENCY", "1"] if step == "Frequency" else [
+        "*STATIC", *load, "*NODE PRINT, NSET=MID, FREQUENCY=100", "U"]) + ["*END STEP", ""])
+
+
+@check("abaqus_shell_offset", "supports, loads and connections of shells with a section OFFSET act at the nodes, on the "
+       "reference surface: the pinned strip of reference case shell_offset_pinned against Abaqus 2026's 0.006214, "
+       "others against beam theory, a *FREQUENCY and an NLGEOM step against bricks")
+def check_abaqus_shell_offset(ccx, env, tmp, shared):
+    # tolerances: the S4 deck solves as Abaqus' S4 does (1e-3); 20 S4 along the strip are 0.5 % off beam theory where a
+    # pressure bends them (as without an offset), S8R 0.1 %; the shell is its own expansion in bricks (1e-3)
+    pinned, clamped = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
+    press, pull = ["*DLOAD", "EALL, P, 0.01"], ["*CLOAD", "RIGHT, 1, 1."]
+    ei, arm, length = 1e6 / 12e3, 0.05, 10.0
+    def pin(a):                             # the ends' force N acts at a off the midsurface
+        turn = 0.01 * length ** 3 / 24 / ei
+        n = 2 * a * turn / (length / 1e5 + a * a * length / ei)
+        return 5 * 0.01 * length ** 4 / 384 / ei - n * a * length ** 2 / 8 / ei
+    # a spring of k at the tip along the strip: its force F at the arm too
+    give = length / 1e5 + arm ** 2 * length / ei
+    spring = (3 - 300 * 3 * give / (1 + 300 * give)) * arm * length ** 2 / 2 / ei
+    springs = ["*ELEMENT, TYPE=SPRING1, ELSET=SP", "8001, 21", "8002, 1021", "8003, 2021", "*SPRING, ELSET=SP", "1", "100."]
+    runs = [("pinned S4", "mid", 6.21393938e-3, 1e-3, dict(bc=pinned, load=press)),             # (Abaqus' number)
+            ("pinned S8R", "mid", pin(arm), 1e-3, dict(bc=pinned, load=press, typ="S8R")),
+            ("pinned, OFFSET=SNEG", "mid", pin(arm), 7e-3, dict(bc=pinned, load=press, offset="SNEG")),
+            ("pinned, OFFSET=0.25", "mid", pin(arm / 2), 7e-3, dict(bc=pinned, load=press, offset="0.25")),
+            ("tip force", "tip", -3 * arm * length ** 2 / 2 / ei, 1e-3, dict(bc=clamped, load=pull)),
+            ("traction", "tip", -0.3 * arm * length ** 3 / 3 / ei, 1e-3,
+             dict(bc=clamped, load=["*DSLOAD", "TOP, TRVEC, 0.3, 1., 0., 0."])),
+            ("tip force and springs", "tip", -spring, 1e-3, dict(bc=clamped, load=pull, line=springs)),
+            ("clamped", "mid", 0.01 * length ** 4 / 384 / ei * 17, 7e-3, dict(bc=clamped, load=press)),
+            ("pinned, NLGEOM", "mid", None, 1e-3, dict(bc=pinned, load=press, nl=", NLGEOM")),
+            ("pinned, *FREQUENCY", "hz", None, 1e-3, dict(bc=pinned, load=[], step="Frequency"))]
+    bad, worst, first = [], ("", 0.0), None
+    for name, what, want, tol, how in runs:
+        read = (lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")) if what == "hz" else \
+            (lambda dat, k=what: [u[2] for _, u in sorted(dat_displacements(dat).items())][{"mid": 0, "tip": 1}[k]:][:1])
+        tag = "offset_" + re.sub(r"\W+", "_", name)
+        if want is None:
+            twin = shared["review_run"](abaqus_offset_strip(**{**how, "typ": "C3D8I", "load": [
+                "*DSLOAD", "TOP, P, -0.01"] if how["load"] else []}), tag + "_bricks", read)
+            want = twin[0] if twin else math.nan
+        got = shared["review_run"](abaqus_offset_strip(**how), tag, read)
+        first = got[0] if first is None and got else first
+        err = abs(ccx_ratio(got[0], want) - 1) if got else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name} {got[0] if got else None} for {want:.6g}")
+    print(f"{'FAIL' if bad else 'PASS'}  abaqus_shell_offset (a strip pinned at its ends under a pressure, OFFSET=SPOS: "
+          f"{first if first is None else format(first, '.5g')}, Abaqus 2026 0.0062139, reference case "
+          f"shell_offset_pinned; {pin(0.0):.5g} at the midsurface): {len(runs) - len(bad)} of {len(runs)} supports, "
+          f"loads and steps right, at most {worst[1]:.2f} of their tolerance off ({worst[0]})"
+          + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

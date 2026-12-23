@@ -24066,22 +24066,25 @@ def test_tie_of_shells_with_a_section_offset_knots_their_nodes():
         body, conv, rep = convert_str(_skin(face=", SNEG", off=off))
         assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3", "6", "5"], off
         assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"]
-        assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and conv._offset_knots == {2, 3, 5, 6}
+        # (node 1 for its load along the shell, _plan_offset_dof_knots)
+        assert sorted(conv.summary().knot_beams) == [1, 2, 3, 5, 6] and conv._offset_knots == {1, 2, 3, 5, 6}
         assert "ELSET=ABQ2CCX_KNOT" in body and "nodes of shells with a section OFFSET knotted" in rep.text()
         assert not conv.reduced_physics
     # a TIED contact pair too; the master's own node stays out (merged: _plan_offset_solid_knots)
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", tie="*Surface Interaction, name=SI\n*Contact Pair, "
                                                                 "interaction=SI, tied\nSKIN, TOP\n"))
     assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.025") == ["SKIN_NODES, TOP"]
-    assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [1, 2, 3, 5, 6] and not conv.reduced_physics
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", n2="15"))
     assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
-    assert sorted(conv.summary().knot_beams) == [3, 5, 6, 15] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [1, 3, 5, 6, 15] and not conv.reduced_physics
     # no knot beams in an explicit deck (they stop its solver): the deck's surface, warned
     body, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SNEG", step=S4_SKIN_STEP.replace(
         "*Static", "*Dynamic, Explicit\n, 1e-4")))
     assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv.summary().knot_beams
     assert conv.reduced_physics == ["explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)",       # (task 189 E2: S4 in an explicit step, 2.23)
+                                    "supports, loads or connections on shells with an OFFSET (ccx takes them at "
+                                    "the midsurface)",                    # (node 1's load)
                                     "*TIE on conventional shells: a shell section OFFSET at the master "
                                     "(Abaqus ties the reference surface, ccx's node its midsurface; the "
                                     "knot beams that would make it the reference point stop ccx's "
@@ -38264,6 +38267,47 @@ def test_springs_of_an_axisymmetric_model_are_the_rings():
     body, said = run("CAX4R", el.format("MASS", "") + "*Mass, elset=S\n90.\n")
     assert "*MASS, ELSET=S\n90.\n" in body and not said
     assert not run("CAX4", springs[0][0].replace("90.", "0."))[1]
+
+
+def test_supports_loads_and_connections_of_offset_shells_act_at_the_nodes():
+    # ccx takes a plain shell node for the midsurface whatever the OFFSET (Abaqus 2026, reference
+    # case shell_offset_pinned: a pinned strip 0.00621, ccx 0.0156); a knot is the node itself
+    def run(bc="", load="*Dload\nE, P, 1.\n", off=", offset=SPOS", extra="", step="Static", typ="S4", steps=None):
+        body, conv, rep = convert_str(
+            "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 2., 0., 0.\n6, 2., 1., 0.\n90, 3., 0., 0.\n"
+            f"*Element, type={typ}, elset=E\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n*Nset, nset=L\n1, 4\n*Nset, nset=R\n5, 6\n"
+            f"*Shell Section, elset=E, material=M{off}\n0.1\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-6\n"
+            f"{extra}*Surface, name=TOP\nE, SPOS\n*Boundary\n{bc}\n" + (steps or _deck_step(step, load)))
+        return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
+    clamp = "L, 1, 6"
+    for bc, load, want in [
+            ("L, 1, 3\nR, 1, 3", "", [1, 4, 5, 6]), (clamp, "*Cload\nR, 1, 1.\n", [5, 6]),
+            (clamp, "*Dsload\nTOP, TRVEC, 1., 1., 0., 0.\n", [2, 3, 5, 6]),
+            # no difference: held rotations, a symmetry plane, a support or force along the normal
+            (clamp, "", []), ("L, XSYMM\nR, 3, 3\n1, 2", "", [1]), ("L, 3, 3", "", []),
+            (clamp, "*Cload\nR, 3, 1.\n", []), (clamp, "*Cload\nR, 1, 0.\n", []),
+            (clamp, "*Dsload\nTOP, TRVEC, 1., 0., 0., 1.\n", [])]:
+        knots, conv, text = run(bc, load or "*Dload\nE, P, 1.\n")
+        assert knots == want and not conv.reduced_physics, (bc, load, knots)
+        assert ("on the shell's reference surface" in text) == bool(want)
+        assert run(bc, load, off="")[0] == [], (bc, load)            # no OFFSET: ccx's node is right
+    # a symmetry plane frees one rotation in a later step: its node turns there
+    two = "*Step\n*Static\n*Dload\nE, P, 1.\n*End Step\n*Step\n*Static\n*Boundary, op=NEW\nL, 1, 3\nR, 3, 3\n*End Step\n"
+    assert run("L, XSYMM\nL, 2, 3\nL, 4\nR, 3, 3", steps=two)[0] == [1, 4]
+    # connections: a spring, an equation, a point mass
+    for extra in ("*Element, type=SPRING1, elset=S\n50, 5\n*Spring, elset=S\n1\n9.\n",
+                  "*Equation\n2\n90, 1, 1., 5, 1, -1.\n", "*Element, type=MASS, elset=S\n50, 5\n*Mass, elset=S\n1.\n"):
+        assert run(clamp, extra=extra)[0] == [5], extra
+    # an explicit deck gets no knots (they stop its solver): warned, reduced physics
+    knots, conv, text = run("L, 1, 3\nR, 1, 3", step="Dynamic, Explicit\n, 1e-4", typ="S4R")
+    assert not knots and "were not added: they stop ccx's explicit solver" in text
+    assert "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)" in \
+        conv.reduced_physics
+    # EDNOR presses on ccx's expanded edge, its moment about the midsurface is lost: warned
+    knots, conv, text = run(clamp, "*Dload\n2, EDNOR2, 1.\n")
+    assert not knots and "EDNOR load on shells with a section OFFSET" in text
+    assert conv.reduced_physics == ["EDNOR on shells with an OFFSET (ccx applies it at the midsurface)"]
+    assert not run(clamp, "*Dload\n2, EDNOR2, 1.\n", off="")[1].reduced_physics
 
 
 if __name__ == "__main__":

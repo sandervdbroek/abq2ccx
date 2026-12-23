@@ -41029,6 +41029,152 @@ class _Constraints:
             self._add_knot_beams(need, blocks)
             self._offset_knots |= set(need)
 
+    def _plan_offset_dof_knots(self, blocks: List[Block]) -> None:
+        """Supports, loads and connections on the nodes of conventional shells with a section OFFSET.
+
+        Abaqus' node is a point of the shell's reference surface, OFFSET thicknesses off its
+        midsurface; ccx joins a shell node that is no knot to the mean of its expanded top and
+        bottom nodes, the midsurface, whatever the offset.  So a support along the surface leaves the
+        turn about it free of the axial force it causes, and a force along the surface bends nothing.
+        Measured on Abaqus 2026 (reference case shell_offset_pinned: a strip pinned at both ends under
+        a pressure, OFFSET=SPOS): 0.006214; ccx 0.01557, the answer without an offset.  On a knot ccx
+        takes the node itself as the reference point, with the section rigid about it, so such a node
+        gets a force-free knot beam (_add_knot_beams) as on solids (_plan_offset_solid_knots).
+
+        The displacement along d of the two points differs by offset x theta . (n x d) (n the normal),
+        so a translation is the same for both where d is along the normal, and where the rotation about
+        n x d is held at zero: a clamped edge and a symmetry plane stay as they are, in each step in
+        which the BC acts, a load or connection in every step.  Loads: *CLOAD forces, and tractions
+        (TRVEC, TRSHR), which become forces on the nodes of their shells.  Connections: *EQUATION,
+        *MPC, couplings, connectors, springs, dashpots, gaps and point masses (a mass off the
+        midsurface has a turning inertia).  Not ties (_plan_offset_tie_knots); nor EDNOR, a pressure
+        on ccx's expanded edge face, whose moment is lost (warned, reduced physics; ccx has no other
+        edge load).  Equal to C3D8I bricks held and loaded on the face at the reference surface, to all
+        digits (S4, S8R 6e-4; static, *FREQUENCY; NLGEOM 6e-5, *DYNAMIC 1e-4; probed on 2.23 and 2.24).
+        Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
+        beams (ccx stops on any B31 there): warned, reduced physics."""
+        if not self._mechanical or getattr(self.opt, "solid_dof", False):
+            return
+        offset: Dict[int, float] = {}           # node -> the OFFSET of a shell there
+        shells: set = set()
+        for b in blocks:
+            if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION"):
+                off = offset_fraction(b.param("OFFSET"))
+                for e in self.geom.elset((b.param("ELSET") or "").strip()) if off else ():
+                    if e in self.geom.elements and ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS:
+                        shells.add(e)
+                        for n in self.geom.elements[e][1]:
+                            offset.setdefault(n, off)
+        if not offset:
+            return
+        plain = set(offset) - set(self._knots)
+        at = self._elements_at(plain)
+        unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        states, _ = self._bc_states(blocks, plain, all_dofs=True)
+        need: Dict[int, str] = {}               # node -> what acts on it
+
+        def turns(n: int, ds, steps) -> bool:
+            """Whether the two points of node n differ along one of ``ds`` (a DOF, or a direction)
+            in one of ``steps``."""
+            normal, frame = self._ccx_shell_normal(n, at), self._mpc_frame(n) or unit
+            if normal is None or isinstance(frame, str):
+                return True
+            for d in ds:
+                arm = vcross(normal, frame[d - 1] if isinstance(d, int) else d)
+                if vnorm(arm) < 1e-3:
+                    continue
+                for st in steps:
+                    left = arm
+                    for k in range(3):
+                        e = st.get((n, k + 4))
+                        if e and e[3] == "disp" and e[1] == 0.0:
+                            left = vsub(left, vscale(frame[k], vdot(arm, frame[k])))
+                    if vnorm(left) > 1e-3:
+                        return True
+            return False
+        held: Dict[int, set] = {}               # node -> its translations under a BC in a step
+        for st in states:
+            for n, d in st:
+                if d <= 3:
+                    held.setdefault(n, set()).add(d)
+        for n in sorted(held):
+            if any(turns(n, [d], [st for st in states if (n, d) in st]) for d in sorted(held[n])):
+                need[n] = "support"
+        given: Dict[int, set] = {}
+        for b in blocks:
+            for n, _src, d, v in self._rot_moments(b, plain, (1, 3)) if b.keyword == "CLOAD" else ():
+                if v != 0.0:
+                    given.setdefault(n, set()).add(d)
+        ednor = False
+        for e, label, way in self._shell_line_loads(blocks, shells):
+            ednor = ednor or label == "EDNOR"
+            for n in self.geom.elements[e][1] if label != "EDNOR" else ():
+                if n in plain:
+                    given.setdefault(n, set()).update(unit if way is None else [way])
+        for n in sorted(given):
+            if n not in need and turns(n, sorted(given[n], key=str), states or [{}]):
+                need[n] = "force"
+        if ednor:
+            self.report.warn("EDNOR load on shells with a section OFFSET: Abaqus applies it on the shell's reference "
+                             "surface, ccx over the thickness of the edge, so the bending it causes about the "
+                             "midsurface is lost. Give it as concentrated forces on the edge's nodes (*CLOAD), which "
+                             "the converter puts on the reference surface.", once=True)
+            self._reduces("EDNOR on shells with an OFFSET (ccx applies it at the midsurface)")
+        tied = self._constraint_nodes([b for b in blocks if b.keyword != "TIE" and not (
+            b.keyword == "CONTACT PAIR" and b.has("TIED"))], set())
+        tied |= {n for typ, conn in self.geom.elements.values() if typ.upper().startswith(EDGELESS_TYPES)
+                 for n in conn}
+        for n in sorted((tied & plain) - set(need)):
+            if turns(n, (1, 2, 3), states or [{}]):
+                need[n] = "connection"
+        if not need:
+            return
+        first = min(need)
+        kinds = [k for k in ("support", "force", "connection") if k in need.values()]
+        what = (f"{len(need)} node(s) of conventional shells with a section OFFSET (e.g. node {first}, "
+                f"OFFSET={short_real(offset[first], 4)}) carry a {' or a '.join(kinds)} along the shell: in Abaqus "
+                f"it acts at the node, on the shell's reference surface, in ccx at the midsurface of a plain "
+                f"shell node, as without an offset (a strip pinned at its ends: 0.0156 for 0.0062, measured on "
+                f"Abaqus 2026)")
+        if self._explicit_deck or self._u1:
+            why = "they stop ccx's explicit solver" if self._explicit_deck else \
+                "ccx stops on them in a model with U1 beams"
+            self.report.warn(f"{what}. The knot beams that would put it at the node were not added: {why}. "
+                             f"Model the shell at its midsurface, or its parts as solids.", once=True)
+            self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)")
+            return
+        self._add_knot_beams(sorted(need), blocks)
+        self._offset_knots |= set(need)
+        self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
+                         f"which makes ccx act at the node, with the shell's section rigid about it "
+                         f"(validate_with_ccx.py abaqus_shell_offset). Abaqus prints displacements at the "
+                         f"reference surface, ccx those of the offset shells' other nodes at the midsurface, "
+                         f"and at these nodes, in the .frd and in the directions a support holds, a mean over "
+                         f"the section, not the support's own value: they differ along the shell where it "
+                         f"turns.", once=True)
+
+    def _shell_line_loads(self, blocks: List[Block], shells: set) -> List[Tuple[int, str, Optional[Vec]]]:
+        """(element, "TRVEC" / "TRSHR" / "EDNOR", unit direction or None) of the tractions and edge
+        pressures on ``shells`` that reach ccx; the direction of a TRVEC, None where it is not known
+        (TRSHR: along the surface; an ORIENTATION, a user load)."""
+        out: List[Tuple[int, str, Optional[Vec]]] = []
+        for b in blocks:
+            for f in ([x.strip() for x in r] for r in merged_data_records(b)) if b.keyword in ("DLOAD", "DSLOAD") else ():
+                m = re.match(r"(TRVEC|TRSHR|EDNOR)\d?(NU)?$", f[1].upper()) if len(f) > 1 else None
+                if not m or (m.group(1) == "EDNOR" and b.keyword == "DSLOAD"):
+                    continue                    # (a *DSLOAD on shell edges is not converted, warned)
+                es = {e for t, _ in (self.surfaces.get(f[0].upper()) or ("", ()))[1] for e in self._resolve_elements(t)} \
+                    if b.keyword == "DSLOAD" else {int(f[0])} if f[0].isdigit() else set(self.geom.elset(f[0]))
+                way: Optional[Vec] = None
+                if m.group(1) == "TRVEC" and not b.has("ORIENTATION"):
+                    try:
+                        v = tuple(pf(x or "0") for x in (f[3:6] + ["0"] * 3)[:3])
+                        way = vunit(v) if vnorm(v) > 0.0 else None
+                    except ValueError:
+                        pass
+                out += [(e, m.group(1), way) for e in sorted(es & shells)]
+        return out
+
     def _plan_modal_knots(self, blocks: List[Block]) -> None:
         """ccx 2.23's modal procedures on shell/beam nodes that are not knots (probed on S4
         strips and a B32R column, against a superposition of ccx's own modes that matches a
@@ -57595,6 +57741,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_modal_knots(blocks)          # before _plan_op_new_rotations: its knots stay knots
         self._plan_offset_solid_knots(blocks)   # likewise
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
+        self._plan_offset_dof_knots(blocks)     # likewise; after both (their knots)
         self._plan_held_tie_slaves(blocks)      # before it: the slave DOFs under a BC
         self._plan_tie_equations(blocks)        # after the knot planners; before it (its pooled lines)
         self._plan_tie_masters(blocks)

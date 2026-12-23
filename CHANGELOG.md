@@ -78,6 +78,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   too stiff, without a message. The converter now scales them. This was found by running the same
   small decks in Abaqus 2026 and in CalculiX. Results of earlier conversions of axisymmetric
   models with springs, dashpots or connectors are worth checking again.
+* **Supports and loads on shells with an offset act at the nodes.** With a section `OFFSET`, Abaqus
+  puts the nodes on a surface beside the middle of the shell, and a support or a force along the
+  shell acts there, so it also bends the shell. CalculiX took them at the middle: a strip pinned at
+  both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
+  makes them act at the nodes, also for springs, equations, couplings, point masses and surface
+  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -86,6 +92,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Knot beams on supported, loaded and connected nodes of shells with an `OFFSET`.** Measured on Abaqus
+  2026: a pinned `S4` strip under a pressure, `OFFSET=SPOS`, deflects 0.0062139; ccx gave 0.015565 and now
+  gives 0.0062134, on 2.23 and 2.24. A force-free knot beam on the node makes ccx take the node itself, with
+  the shell's section rigid about it. The results equal those of `C3D8I` bricks held and loaded on the same
+  face, in static, frequency, `NLGEOM` and `*DYNAMIC` steps. Nodes whose support or load gives the same result
+  at the midsurface (along the normal, or with the rotation held) get none. Where knot beams stop ccx (a
+  deck with an explicit step or `U1` beams), and for `EDNOR` edge loads, the converter warns and reports reduced
+  physics. New check `abaqus_shell_offset`.
 * **`*SPRING` and `*DASHPOT` in axisymmetric models divided by 180.** ccx divides `*CLOAD` and `*MASS`
   by 180 where the model has `CAX` elements, not these two cards. Measured on Abaqus 2026: a
   `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and
