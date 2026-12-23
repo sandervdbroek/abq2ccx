@@ -432,8 +432,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Where the dropped conditions were all that held a part of the model, the warning says so first and
     names the motions that are now free. In a step without inertia the results are flagged as reduced
     physics: ccx ends without an error there, with displacements of up to 1e14 (18 models probed on ccx
-    2.23 and 2.24; the 10 static ones named are free there, the 7 others held). Abaqus warns of a
-    "numerical singularity" and goes on, measured on models that are free to move, not on this case.
+    2.23 and 2.24; the 10 static ones named are free there, the 7 others held). By the same rule nothing
+    holds the part in Abaqus either; that was not run. Models free to move for other reasons were: Abaqus
+    2026 warns of a "numerical singularity" and goes on.
   * A part that rests in contact on an analytical rigid surface is not named: the surface holds it. Nor is one
     held by something the converter does not follow to the ground (a connector or spring to ground, a user
     element, a contact surface it did not convert, `*INERTIA RELIEF`).

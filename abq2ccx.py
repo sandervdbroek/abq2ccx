@@ -38324,7 +38324,8 @@ class _Constraints:
         for c in cons:
             if c["kind"] in ("rb", "conn"):
                 moved |= self._plan_rigid_body_move(c, cards, verdict, owner)
-        implied, planar3, abaqus = [], 0, []
+        implied, planar3 = [], 0
+        abaqus: "OrderedDict[str, List[Tuple[int, int]]]" = OrderedDict()      # the constraint -> what it eliminates
         eq_only = True                   # every implied BC is on a constraint of linear equations
         for (m, d), ok in verdict.items():
             if (m, d) in moved:
@@ -38349,7 +38350,10 @@ class _Constraints:
             for card in cards[(m, d)]:
                 self._bc_drop.setdefault(card, set()).add((m, d))
             if loose:
-                abaqus.append((m, d))
+                slant = c.get("across", {}).get(m, set())       # (the global DOFs its ORIENTATION axes only touch)
+                abaqus.setdefault("an *MPC BEAM (its first node)" if c["kind"] == "mpc" else "a kinematic coupling" + (
+                    "" if d not in slant else " along an axis of its ORIENTATION" if len(slant & c["elim"].get(m, set())) == 1 else
+                    " along axes of its ORIENTATION"), []).append((m, d))
             else:
                 if d == 3 and c["planar"]:
                     planar3 += 1
@@ -38373,8 +38377,7 @@ class _Constraints:
                              "DOF and no rotation about the other two axes"
                              + (" (and DOF 3 of 2-D nodes, which has no meaning there)"
                                 if planar3 else "") + ". Exact.", once=True)
-        if abaqus:                              # (_warn_ignored_bcs tells of them, with the supports lost)
-            self._ignored["a kinematic coupling or *MPC BEAM"] = abaqus
+        self._ignored.update(abaqus)            # (_warn_ignored_bcs tells of them, with the supports lost)
 
     def _rigid_constraints(self, blocks: List[Block]) -> List[dict]:
         """The rigid constraints as the converter emits them: per constraint its Abaqus kind
@@ -52380,11 +52383,12 @@ class _Output:
                     f" of the part of the model with node {mine[0]['node']}" +
                     (f" and of {len(mine) - 1} more" if len(mine) > 1 else "") +
                     f" (step{'s' if len(steps) > 1 else ''} {named(steps)})")
-                after = " That part is now free to move, in Abaqus too."
-                if any(x["static"] for x in mine):
-                    after += (" In a static step nothing then decides how far: ccx ends without an error, its displacements "
-                              "arbitrary and, where a load pushes that way, huge; Abaqus warns of a 'NUMERICAL SINGULARITY' "
-                              "and also goes on (measured on Abaqus 2026 on models that are free to move, not on ignored conditions).")
+                static = any(x["static"] for x in mine)
+                after = (" Nothing else holds the part that way, by the same rule in Abaqus either; no such model was run there" + (
+                    ", but models free to move for other reasons were (Abaqus 2026): it warns of a 'NUMERICAL SINGULARITY' and "
+                    "goes on. In a static step nothing decides how far the part moves: ccx ends without an error, its "
+                    "displacements arbitrary and, where a load pushes that way, huge." if static else "."))
+                if static:
                     self._reduces("supports lost: conditions on eliminated DOFs were a part's only support")
             self.report.warn(
                 f"*BOUNDARY dropped on {len(ks)} DOF(s) of {nodes} node(s) (e.g. node {ks[0][0]} DOF {ks[0][1]})"
@@ -52393,6 +52397,7 @@ class _Output:
                 f"there (Abaqus prints RF = 0, ccx the force the constraint carries). If the condition is meant to hold, "
                 + ("list another node first in the equation, or put the condition on the other nodes."
                    if what.startswith("an *EQ") else
+                   "put the condition on the other node of the line." if what.startswith("an *MPC B") else
                    "swap the nodes of the line, or put the condition on the other node."
                    if what.startswith("an *MPC") else
                    "put it on the reference node, or take the node out of the coupling."
@@ -52403,17 +52408,16 @@ class _Output:
         """Which reference case, run on Abaqus 2026, shows that a condition on DOFs that constraint ``what``
         eliminates is ignored, and for which of the (node, DOF)s ``ks`` that is by analogy only."""
         case = {"an *EQ": "bc_on_dependent", "a kine": "coupling_axis_bc", "an *MPC P": "bc_on_mpc_pin",
-                "an *MPC T": "bc_on_mpc_tie"}.get(what[:9 if what.startswith("an *MPC") else 6])
+                "an *MPC T": "bc_on_mpc_tie", "an *MPC B": "bc_on_mpc_beam"}.get(what[:9 if what.startswith("an *MPC") else 6])
         if what.startswith("a *TIE whose"):
             return "its manual: 'the nonoverlapping boundary conditions will be transferred' to the master node; not measured"
         ne, els = self._node_elems(), self.geom.elements
-        kinds = {("temperatures" if d == 11 else "rotations" if 4 <= d <= 6 and case != "coupling_axis_bc" else
-                  "nodes with a *TRANSFORM" if n in self._transformed else
+        axes = "" if case != "coupling_axis_bc" or what.endswith("an axis of its ORIENTATION") else \
+            "several oblique axes" if what.endswith("ORIENTATION") else "a coupling along the global axes"
+        kinds = {("temperatures" if d == 11 else "rotations" if 4 <= d <= 6 else
+                  "nodes with a *TRANSFORM" if n in self._transformed else axes if axes else
                   "shell nodes" if case is None and any(ccx_type(els[e][0]) in SHEET_SHELLS for e in ne.get(n, ())) else "")
                  for n, d in ks}
-        if case == "coupling_axis_bc":
-            case += " (for *MPC BEAM bc_on_mpc_beam)"
-            kinds.add("several oblique axes")
         named = " and ".join(sorted(kinds - {""}))
         case = case or "tie_held_slave_many"
         return (f"measured on Abaqus 2026, reference case {case}" + (f"; by analogy for {named}" if named else "")

@@ -35805,7 +35805,7 @@ def test_conditions_on_eliminated_dofs_are_dropped():
     kin = ("*Node\n9, 0.5, 0.5, 1.\n*Boundary\n9, 4, 6\n*Surface, name=SB\nB, S1\n*Coupling, constraint name=C, "
            "ref node=9, surface=SB\n*Kinematic\n1, 3\n*Equation\n2\n9, 3, 1., 5, 3, -1.\n")
     for con, what in ((eq, "an *EQUATION (its first term)"), (pin, "an *MPC PIN (its first node)"),
-                      (kin, "a kinematic coupling or *MPC BEAM")):
+                      (kin, "a kinematic coupling")):
         body, conv, rep = convert_str(blocks + con + step.format("*Boundary\n21, 1, 2, 0.1\nBTOP, 1, 1\n"))
         assert "BTOP,1,1" in _bc_lines(body) and not any(l.startswith("21,") for l in _bc_lines(body)), (what, body)
         assert f"*BOUNDARY dropped on 2 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): {what} eliminates them" in rep.text()
@@ -36054,6 +36054,22 @@ def test_messages_claim_a_measurement_only_where_a_case_ran():
     for typ in ("PIN", "TIE"):
         assert f"an *MPC {typ} (its first node) eliminates them" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
         assert f"2026, reference case bc_on_mpc_{typ.lower()})" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
+    beam = said(base.format("*MPC\nBEAM, 2, 3\n", "2, 1\n"))
+    assert "an *MPC BEAM (its first node) eliminates them" in beam and "2026, reference case bc_on_mpc_beam)" in beam, beam
+    beam = beam.split("*BOUNDARY dropped")[1].split("The nodes follow")[0]
+    assert "ORIENTATION" not in beam and "oblique" not in beam and "coupling" not in beam, beam
+    # a coupling: one axis turned in the plane ran, neither the global axes nor several oblique ones did; each is
+    # told what it has, and nothing of *MPC BEAM
+    for axis, dofs, what, seen in (
+            ("", "1, 1", "a kinematic coupling eliminates them", "in reference case coupling_axis_bc, by analogy for a coupling along the global axes)"),
+            ("0.8, 0.6, 0., -0.6, 0.8, 0.", "1, 1", "a kinematic coupling along an axis of its ORIENTATION eliminates them",
+             "2026, reference case coupling_axis_bc)"),
+            ("0.8, 0.6, 0., -0.48, 0.64, 0.6", "1, 2", "a kinematic coupling along axes of its ORIENTATION eliminates them",
+             "in reference case coupling_axis_bc, by analogy for several oblique axes)")):
+        words = said(TWO_BLOCKS_DECK.split("{con}")[0] + "*Node\n9, 0.5, 0.5, 1.\n" + (f"*Orientation, name=OR\n{axis}\n" if axis else "") +
+                     "*Surface, name=SB\nB, S1\n*Coupling, constraint name=C, ref node=9, surface=SB" + (", orientation=OR" if axis else "") +
+                     f"\n*Kinematic\n{dofs}\n*Boundary\nABOT, 1, 3\nBTOP, 1, 3\n9, 1, 6\n21, 1, 1, 0.1\n*Step\n*Static\n*End Step\n")
+        assert what in words and seen in words and "*MPC BEAM" not in words, words
 
 
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
@@ -36198,7 +36214,7 @@ def test_lost_supports_are_named_and_flagged():
     _, conv, rep = convert_str(kin % "")
     words = " ".join(rep.text().split())
     assert "(e.g. node 15 DOF 1), among them the ONLY SUPPORT " + everything + " of the part of the model with node 15 (step 1): " \
-        "a kinematic coupling" in words and "NUMERICAL SINGULARITY" in words and conv.reduced_physics
+        "a kinematic coupling eliminates" in words and "NUMERICAL SINGULARITY" in words and conv.reduced_physics
     _, conv, rep = convert_str(kin % "90, 1, 6\n")
     assert "ONLY SUPPORT" not in rep.text() and not conv.reduced_physics
 

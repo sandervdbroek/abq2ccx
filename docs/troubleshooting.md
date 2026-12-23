@@ -22,10 +22,11 @@ closing equation.
 
 **No error, but displacements of 1e10 and more.** A part of the model is free to move: ccx's
 static steps then end normally with arbitrary displacements. If the converter's report says that
-dropped conditions were "the ONLY SUPPORT" of a part, Abaqus ignores those conditions too and its
-model is just as loose; put them on nodes that no constraint moves, as the warning says. If it says
-that a shell or beam "is tied to the solid master … along one line", the joint is a hinge and the part
-turns about it: tie a strip of the shell's area, or hold the rotation.
+dropped conditions were "the ONLY SUPPORT" of a part, Abaqus ignores those conditions too and by
+that rule its model is just as loose (not run there); put them on nodes that no constraint
+moves, as the warning says. If it says that a shell or beam "is tied to the solid master … along
+one line", the joint is a hinge and the part turns about it: tie a strip of the shell's area, or
+hold the rotation.
 
 **`*ERROR in gen3dmpc: nodes belonging to shell elements must not be subject to a RIGID
 MPC`.** ccx 2.23 rejects rigid constraints on shell, membrane, beam and truss nodes (2.24
