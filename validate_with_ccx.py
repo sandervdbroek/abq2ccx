@@ -14139,6 +14139,67 @@ def tie_nearest_check(src_text, conv_text, u, whole=False):
     return out
 
 
+def tie_flat_rule(src_text, u):
+    """Abaqus 2026's surface-to-surface tie worked out from the solved displacements ``u`` of the master's nodes, for
+    tie lines between rectangles along the axes on parallel planes: each slave face of which half or more lies over the
+    master fits the master's displacement by its own four functions (least squares over the face, the nearest master
+    face extended beyond the master's edge), and a node takes the mean of its faces' values.  (the most that a slave
+    node's displacement is off that, of the largest displacement; the nodes compared)."""
+    X, E, SU, TI = tie_deck_parts(src_text)
+    scale = max(math.sqrt(sum(x * x for x in v)) for v in u.values()) or 1.0
+
+    def rect(e, f):
+        ns = [E[e][1][i] for i in _HEX_FACES[f]]
+        lo, hi = ([g(X[n][k] for n in ns) for k in range(3)] for g in (min, max))
+        k = min(range(3), key=lambda a: hi[a] - lo[a])
+        i, j = (a for a in range(3) if a != k)
+        assert hi[k] - lo[k] < 1e-9 and all(min(abs(X[n][a] - lo[a]), abs(X[n][a] - hi[a])) < 1e-9 for n in ns for a in (i, j))
+        return k, lo[k], (lo[i], hi[i], lo[j], hi[j]), {(X[n][i] > (lo[i] + hi[i]) / 2, X[n][j] > (lo[j] + hi[j]) / 2): n for n in ns}
+
+    def functions(box, p, q):
+        s, t = (p - box[0]) / (box[1] - box[0]), (q - box[2]) / (box[3] - box[2])
+        return {(a, b): (s if a else 1 - s) * (t if b else 1 - t) for a in (False, True) for b in (False, True)}
+    outside = lambda b, p, q: math.hypot(max(b[0] - p, 0.0, p - b[1]), max(b[2] - q, 0.0, q - b[3]))
+    corners = [(False, False), (True, False), (True, True), (False, True)]
+    off, count = 0.0, 0
+    for sl, ma in TI:
+        slaves, masters = [rect(e, f) for e, f in SU[sl][1]], [rect(e, f) for e, f in SU[ma][1]]
+        k = slaves[0][0]                        # (of each side the faces on the plane nearest to the other's)
+        assert all(s[0] == k for s in slaves)
+        at, plane = min(((s[1], m[1]) for s in slaves for m in masters if m[0] == k), key=lambda x: abs(x[0] - x[1]))
+        slaves = [s for s in slaves if abs(s[1] - at) < 1e-9]
+        masters = [m for m in masters if m[0] == k and abs(m[1] - plane) < 1e-9]
+        mean = {}                               # slave node -> [its weight, the values times theirs]
+        for _k, _at, box, ids in slaves:
+            cuts = [sorted({box[a], box[a + 1], *(m[2][a + b] for m in masters for b in (0, 1) if box[a] < m[2][a + b] < box[a + 1])})
+                    for a in (0, 2)]
+            area = (box[1] - box[0]) * (box[3] - box[2])
+            M, R, over = [[0.0] * 4 for _ in range(4)], [[0.0] * 3 for _ in range(4)], 0.0
+            for (p0, p1), (q0, q1) in itertools.product(*(zip(c, c[1:]) for c in cuts)):
+                mid = ((p0 + p1) / 2, (q0 + q1) / 2)
+                under = min(masters, key=lambda m: outside(m[2], *mid))
+                over += (p1 - p0) * (q1 - q0) * (outside(under[2], *mid) == 0.0)
+                for gp, gq in itertools.product((-1 / math.sqrt(3), 1 / math.sqrt(3)), repeat=2):
+                    p, q, w = mid[0] + gp * (p1 - p0) / 2, mid[1] + gq * (q1 - q0) / 2, (p1 - p0) * (q1 - q0) / 4
+                    N, um = functions(box, p, q), functions(under[2], p, q)
+                    for i, a in enumerate(corners):
+                        for j, b in enumerate(corners):
+                            M[i][j] += w * N[a] * N[b]
+                        for d in range(3):
+                            R[i][d] += w * N[a] * sum(x * u[under[3][c]][d] for c, x in um.items())
+            if over < 0.5 * area - 1e-9:        # (0.3 to 0.5 also counts, beside a face that is tied: none here)
+                assert over < 1e-9
+                continue
+            fit = [_solve(M, [r[d] for r in R]) for d in range(3)]
+            for i, a in enumerate(corners):
+                got = mean.setdefault(ids[a], [0.0, [0.0] * 3])
+                got[0] += area / 4              # (the integral of the node's function)
+                got[1] = [x + area / 4 * fit[d][i] for d, x in enumerate(got[1])]
+        for n, (w, v) in mean.items():
+            off, count = max(off, math.dist(u[n], [x / w for x in v]) / scale), count + 1
+    return off, count
+
+
 def two_tie_deck(kind):
     """overhang_tie (top-face master) with a second tie, as PR 46's review built them: "h1" a
     second block on the same master (gap 0, both overhanging); "h2b" a block butted 0.03 off the
@@ -14239,9 +14300,10 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
                mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")))
     # (the nearest-point rows are node to surface: TYPE=NODE TO SURFACE; the default,
     # surface-to-surface weights on these linear faces, ties the same nodes, the answer within
-    # 1e-3 of it — no conforming reference exists for these shapes: tie_s2s_weights has them —, and
-    # where the overhang's outer faces lie on the master by half, their outer nodes too, as Abaqus
-    # does: a longer joint, whose answer abaqus_tie_overhang compares with Abaqus')
+    # 1e-3 of it — no conforming reference exists for these shapes: tie_s2s_weights has them.  Where the
+    # overhang's outer faces lie on the master by half, their outer nodes are tied too, as Abaqus does: a
+    # longer joint, far from node to surface.  There each tied node's displacement is compared with the
+    # measured rule, integrated here on its own from the master's: tie_flat_rule)
     for what, deck0 in shapes:
       # (the master block held at its whole base: overhang_tie holds one edge, a mechanism whose
       # answers two weightings cannot be compared by)
@@ -14269,9 +14331,12 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
             sc = max(math.sqrt(sum(x * x for x in v)) for v in n2s_u.values()) or 1.0
             apart = max(math.dist(u[n], n2s_u[n]) for n in u if n in n2s_u) / sc
             more = sum(t for _w, t, _b, _m, _e in got) - sum(n2s_tied)
-            ok = bool(got) and all(w == t and b == 0 and m == 0 for w, t, b, m, e in got) and (apart < 1e-3 or more > 0)
+            rule, count = tie_flat_rule(deck, u) if more else (0.0, 0)
+            ok = bool(got) and all(w == t and b == 0 and m == 0 for w, t, b, m, e in got) and (
+                rule < 2e-6 and count == sum(t for _w, t, _b, _m, _e in got) if more else apart < 1e-3)
             off = f"; surface-to-surface weights {apart:.1e} from node to surface" + (
-                f", {more} more node(s) tied, of faces half on the master" if more else "")
+                f", {more} more node(s) tied, of faces half on the master; the {count} tied nodes {rule:.1e} off Abaqus "
+                f"2026's rule at most" if more else "")
         ok = ok and not any(ln.startswith("*TIE") for ln in conv.splitlines())
         print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest ({what}, {form}): " + "; ".join(
             f"{t} of {w} within the tolerance{'' if form == 'n2s' else ' or on a face half on the master'} tied, {b} beyond it tied, {m} within it untied" +
