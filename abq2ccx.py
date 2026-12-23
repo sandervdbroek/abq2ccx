@@ -6929,23 +6929,29 @@ _TRI_RULE4 = tuple((bc, w) for al, w in ((0.445948490915965, 0.223381589678011),
                    for bc in ((al, al, 1 - 2 * al), (al, 1 - 2 * al, al), (1 - 2 * al, al, al)))
 
 
+def clip_half(P: Sequence[Tuple[float, float]], a: Tuple[float, float], b: Tuple[float, float]
+              ) -> List[Tuple[float, float]]:
+    """The part of polygon ``P`` (2-D) on the left of the line from ``a`` to ``b``."""
+    out: List[Tuple[float, float]] = []
+    for j in range(len(P)):
+        p, q = P[j], P[(j + 1) % len(P)]
+        sp = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        sq = (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])
+        if sp >= 0.0:
+            out.append(p)
+        if (sp >= 0.0) != (sq >= 0.0):
+            t = sp / (sp - sq)
+            out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+    return out
+
+
 def clip_convex(subject: Sequence[Tuple[float, float]], clip: Sequence[Tuple[float, float]]
                 ) -> List[Tuple[float, float]]:
     """Polygon ``subject`` (2-D) clipped by convex polygon ``clip`` (counterclockwise):
     Sutherland-Hodgman."""
     out = list(subject)
     for i in range(len(clip)):
-        a, b = clip[i], clip[(i + 1) % len(clip)]
-        inp, out = out, []
-        for j in range(len(inp)):
-            p, q = inp[j], inp[(j + 1) % len(inp)]
-            sp = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-            sq = (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])
-            if sp >= 0.0:
-                out.append(p)
-            if (sp >= 0.0) != (sq >= 0.0):
-                t = sp / (sp - sq)
-                out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        out = clip_half(out, clip[i], clip[(i + 1) % len(clip)])
         if not out:
             break
     return out
@@ -6956,16 +6962,24 @@ def polygon_area(P: Sequence[Tuple[float, float]]) -> float:
     return 0.5 * sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
 
 
-def polygon_points(P: Sequence[Tuple[float, float]]) -> List[Tuple[Tuple[float, float], float]]:
+# A 12-point rule of degree 6 (Dunavant), for the products of two 8-node faces' functions.
+_TRI_RULE6 = tuple((bc, w) for al, w in ((0.249286745170910, 0.116786275726379),
+                                        (0.063089014491502, 0.050844906370207))
+                   for bc in ((al, al, 1 - 2 * al), (al, 1 - 2 * al, al), (1 - 2 * al, al, al))) + tuple(
+    (bc, 0.082851075618374) for bc in itertools.permutations((0.310352451033785, 0.053145049844816, 0.636502499121399)))
+
+
+def polygon_points(P: Sequence[Tuple[float, float]], rule: Sequence[tuple] = _TRI_RULE4
+                   ) -> List[Tuple[Tuple[float, float], float]]:
     """Integration points (2-D point, weight) of convex polygon ``P``: a fan of triangles from its
-    first corner, each with _TRI_RULE4 (exact for the products of two bilinear functions on a
-    parallelogram)."""
+    first corner, each with ``rule`` (_TRI_RULE4: exact for the products of two bilinear functions
+    on a parallelogram, and of two 6-node triangles')."""
     c = P[0]
     out = []
     for i in range(1, len(P) - 1):
         a, b = P[i], P[i + 1]
         area = abs((a[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (a[1] - c[1])) / 2
-        for (l0, l1, l2), w in _TRI_RULE4:
+        for (l0, l1, l2), w in rule:
             out.append(((l0 * c[0] + l1 * a[0] + l2 * b[0], l0 * c[1] + l1 * a[1] + l2 * b[1]), w * area))
     return out
 
@@ -7027,6 +7041,42 @@ def face_natural_2d(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) ->
         if abs(sa) + abs(sb) < 1e-14:
             break
     return a, b
+
+
+def face_shape(n: int, a: float, b: float) -> List[float]:
+    """_shape "area" of a face of ``n`` nodes, without the derivatives."""
+    return linear_face_shape(n, a, b) if n < 5 else _shape("area", n, a, b)[0]
+
+
+def face_natural_any(P: Sequence[Tuple[float, float]]) -> Callable[[Tuple[float, float]], Tuple[float, float]]:
+    """face_natural_map of a face of 3, 4, 6 or 8 nodes ``P`` (2-D, corners first): a quadratic
+    face's is its corners' where its midside nodes halve straight edges, else Newton from there."""
+    n = len(P)
+    if n < 5:
+        return face_natural_map(P)
+    k = n // 2
+    base = face_natural_map(P[:k])
+    size = max(math.dist(P[0], P[i]) for i in range(1, k))
+    if all(math.dist(P[k + i], ((P[i][0] + P[(i + 1) % k][0]) / 2, (P[i][1] + P[(i + 1) % k][1]) / 2)) <= 1e-9 * size
+           for i in range(k)):
+        return base
+
+    def natural(x: Tuple[float, float]) -> Tuple[float, float]:
+        a0, b0 = a, b = base(x)
+        for _ in range(20):
+            N, da, db = _shape("area", n, a, b)
+            fx, fy = (sum(N[i] * P[i][k] for i in range(n)) - x[k] for k in (0, 1))
+            j11, j21 = (sum(da[i] * P[i][k] for i in range(n)) for k in (0, 1))
+            j12, j22 = (sum(db[i] * P[i][k] for i in range(n)) for k in (0, 1))
+            det = j11 * j22 - j12 * j21
+            if det == 0.0:
+                return a0, b0
+            sa, sb = (j12 * fy - j22 * fx) / det, (j21 * fx - j11 * fy) / det
+            a, b = a + sa, b + sb
+            if abs(sa) + abs(sb) < 1e-13:
+                return a, b
+        return a0, b0
+    return natural
 
 
 def ccx_integration_points(typ: str, xyz: Sequence[Vec]) -> Optional[List[Vec]]:
@@ -7155,6 +7205,8 @@ def rotary_body_force(label: str, mag: float, x0: Vec, axis: Vec, p: Vec) -> Vec
 # matrix and distributed loadings use full integration")
 TWO_POINT_AXI_EDGE_TYPES = frozenset({"CAX8R", "CAX6"})
 _GAUSS2_LINE = ((-0.5773502691896258, 1.0), (0.5773502691896258, 1.0))
+_GAUSS4_LINE = tuple((s * x, w) for x, w in ((0.3399810435848563, 0.6521451548625461),
+                                             (0.8611363115940526, 0.3478548451374538)) for s in (-1.0, 1.0))
 
 
 def two_point_edge_shift(xyz: Sequence[Vec]) -> float:
@@ -22511,7 +22563,7 @@ class _Rigid:
         for a node-based slave).  The distance is measured from the side of a slave shell
         that faces the master (its half thickness and OFFSET) unless NO THICKNESS, and
         ADJUST (the default) moves a tied node that is farther than that to just touch the
-        master.  Not modelled: the surface-to-surface addendum that also ties the nodes of
+        master.  Not modelled here: the surface-to-surface addendum that also ties the nodes of
         slave faces lying mostly within the tolerance.  A TIED contact pair ties the nodes
         ccx's *TIE would, as the converter writes such a pair on deformable surfaces as one:
         within ADJUST (a distance) or ccx's default 2.5 % of the master faces' edges, moved
@@ -40268,10 +40320,11 @@ class _Constraints:
         line) -> plan, _tie_equation_plan) instead of ccx's *TIE, whose master search (a walk
         from the nearest triangle centre over the triangles of every *TIE of the deck,
         tiedcontact.c / gentiedmpc.f) can tie other nodes, to other faces, than Abaqus: per slave
-        node within the position tolerance of its nearest master point, u = sum N_i(xi) u_i over
-        that face's nodes in each tied DOF — Abaqus' node-to-surface tie, and ccx's own tie MPCs
-        where its search picks the right face (probed on 2.23 and 2.24: a merged mesh's answer
-        to the printed digits in static, frequency, buckling, implicit and explicit dynamic,
+        node within the position tolerance of its nearest master point, u = sum w_i u_i over master
+        nodes in each tied DOF: Abaqus' surface-to-surface average (_averaged_weights) or, where it
+        ties node to surface, that point's shape functions, ccx's own tie MPCs where its search
+        picks the right face (probed on 2.23 and 2.24: a merged mesh's answer to the printed
+        digits on the same faces in static, frequency, buckling, implicit and explicit dynamic,
         modal dynamic, heat transfer and coupled steps).  Lines on solid elements: a master of
         solid element faces, or of conventional shells' sides (SPOS / SNEG: through a rigid
         offset, at knot beams), a slave of solid faces or a node surface of nodes of solid
@@ -40336,7 +40389,7 @@ class _Constraints:
     def _tie_equation_plan(self, slave: str, master: str, b: Block, pair: bool,
                            dofs: Tuple[int, ...], solid: Dict[int, bool],
                            rigid: Optional[set] = None, joined: Optional[set] = None,
-                           dry: bool = False, nodal: str = "") -> Optional[dict]:
+                           dry: bool = False) -> Optional[dict]:
         """The *EQUATIONs of tie line ``slave, master`` of card ``b`` (_plan_tie_equations), or
         None where the line stays ccx's *TIE: elements other than those named below, a tied node
         with a *TRANSFORM whose axes are undefined there, or in a tie of shells or on a rigid
@@ -40368,10 +40421,9 @@ class _Constraints:
         probed on 2.23 and 2.24, an S4 skin on a C3D8 cantilever: the merged mesh to the printed
         digits, static to NLGEOM with a 30 degree turn), distances from the shell's side ("measured
         from the actual top or bottom side", Mesh tie constraints; not with NO THICKNESS or a
-        node-based slave); a node within the tolerance but off the face (Abaqus' rigid offset),
-        or one off it with ADJUST=NO: None (_shell_tie_slave warns).  ``dry``: nothing moved, for
-        _plan_rigid_tie_members; ``nodal``: node-to-surface weights, and why (the line once more,
-        after a tied node with a *TRANSFORM was met).  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
+        node-based slave); a shell's node within the tolerance but off the face, or one off it with
+        ADJUST=NO, needs the rigid offset: None (_shell_tie_slave).  ``dry``: nothing moved, for
+        _plan_rigid_tie_members.  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
             return None
@@ -40457,55 +40509,36 @@ class _Constraints:
         hung: set = set()                           # the bodies' (ref, rot) whose nodes rows weigh
         gap = 0.0
         keep = [n for n in nodes if n not in mnodes]
-        # surface-to-surface weights (_mortar_weights) where Abaqus uses that formulation: an
-        # Abaqus/Standard deck, element-based slave and master surfaces of linear faces, a *TIE
-        # without TYPE=NODE TO SURFACE (a tied contact pair: TYPE=SURFACE TO SURFACE, its
-        # default being node to surface)
+        # surface-to-surface weights (_averaged_weights) where Abaqus uses that formulation: an
+        # Abaqus/Standard deck, element-based slave and master surfaces, a *TIE without TYPE=NODE TO
+        # SURFACE (a tied contact pair: TYPE=SURFACE TO SURFACE, its default being node to surface).
+        # Measured on Abaqus 2026 on C3D8, S4, CPE4 and C3D10 faces (the pack's tie_rows_* cases); on
+        # membranes, shell masters, solid faces that share nodes with shells or membranes and nodes with
+        # a *TRANSFORM, which the manual treats alike, by analogy
         form = (b.param("TYPE") or "").replace(" ", "").upper()
-        # (membranes: node to surface, as ccx's tie; probed, an M3D4 skin's surface-to-surface rows are
-        # farther from the fine mesh than those with the skin finer, or twice as coarse, as the solid)
-        if not nodal and not node_based:
-            if any(e in self._qmem or self.geom.elements[e][0].upper().startswith("M3D")
-                   for e in self._surface_elements(slave) if e in self.geom.elements):
-                nodal = "a slave on membranes"
-            # So do solid faces that share nodes with shells or membranes, and ties with a tied
-            # node with a *TRANSFORM (below), which were ccx's *TIE before they were equations.
-            # Probed (2.23 and 2.24): two C3D8I cubes, an S4 / M3D4 web or skin or a *TRANSFORM on the
-            # slave's nodes, 3 on 4 to 12 on 16 and 2 : 3 both ways, against a merged mesh of 24.
-            # Surface-to-surface weights converge as a merged mesh does and are nearer when
-            # pulled (56 of 60 cases, up to 14 times), but farther in shear while the finer side has
-            # at most 8 elements (66 of 80, up to 2.2 times; 22 of 40 beyond) and in the first
-            # frequency (57 of 60)
-            elif any(n not in mnodes and not solid.get(n, False) and
-                     any(ccx_type(self.geom.elements[e][0]).startswith("C3D") for e in ne.get(n, ())) for n in nodes):
-                nodal = "solid faces sharing nodes with shells or membranes"
-        s2s = not half and not nodal and not node_based and not self._explicit_deck and \
-            all(len(fc[0]) in (3, 4) for fc in faces) \
-            and (form == "SURFACETOSURFACE" if pair else form != "NODETOSURFACE")
-        why_n2s = ("a shell master (its rigid offsets)" if half else "a node-based slave" if node_based else
-                   nodal if nodal else
+        why_n2s = ("a node-based slave" if node_based else
                    "an Abaqus/Explicit deck (its default)" if self._explicit_deck else
-                   "quadratic faces" if not all(len(fc[0]) in (3, 4) for fc in faces) else
                    "a tied contact pair (its default)" if pair and form != "SURFACETOSURFACE" else
                    "TYPE=NODE TO SURFACE" if form == "NODETOSURFACE" else "")
-        sfaces: List[List[int]] = []
-        if s2s:
+        sfaces: List[Tuple[List[int], int]] = []
+        if not why_n2s:
             types: Dict[str, str] = {}
             for token, face in sd[1]:
                 for e in self._resolve_elements(token):
                     fs, corners = self._facet(e, face, types)
-                    if len(fs) != corners or corners not in (3, 4):
-                        s2s, why_n2s = False, "shell edges" if corners == 2 else "quadratic faces"
-                    sfaces.append(fs)
-        mortar, missed = self._mortar_weights(sfaces, faces, grid, cell, tol) if s2s and sfaces else ({}, set())
-        s2s_nodes = fell = off_master = 0
+                    if corners not in (3, 4) or len(fs) not in (3, 4, 6, 8):
+                        why_n2s = "shell edges" if corners == 2 else "faces of other shapes"
+                    sfaces.append((fs, corners))
+        s2s = bool(sfaces) and not why_n2s
+        mortar, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, [])
+        fell = off_master = 0
         coarse = None                               # (slave facets this many times the master's)
         # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
         # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
         meps = 1e-4 * self._mean_diagonal([fc[1] for fc in faces])
         match: Dict[int, int] = {}
-        if s2s and sfaces:
-            r = self._mean_diagonal([[xyz[n] for n in f] for f in sfaces]) / \
+        if s2s:
+            r = self._mean_diagonal([[xyz[n] for n in f] for f, _c in sfaces]) / \
                 max(self._mean_diagonal([fc[1] for fc in faces]), 1e-300)
             coarse = r if r > 1.5 else None
         for n in keep:
@@ -40523,38 +40556,36 @@ class _Constraints:
                 d, a, c = face_nearest(faces[i][1], p)
                 if d <= rad and (best is None or d < best[0] - 1e-12 * cell):
                     best = (d, i, a, c)
-            if best is None:
-                continue
-            d, i, a, c = best
-            if d > tol and n not in flat and not half:
+            # (each weight with its master face's offset: a shell's side; ADJUST moves the node onto their point)
+            fit, near = mortar.get(n), []
+            at = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3)) if fit else None
+            by_body = joined is not None and n in joined
+            if best is None or best[0] > tol and n not in flat and not half:
                 continue                            # (a shell's side reaches farther than a solid face)
-            if n in flat and d > flat[n] and (reach or not adjust):
-                return None                         # (off the face: Abaqus ties it through a rigid offset)
+            d, i, a, c = best
             fn, off = faces[i][0], faces[i][4]
             if not half:
                 dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
                 if dm <= meps:
                     match[n] = m0
             N = _shape("area", len(fn), a, c)[0]
-            by_body = joined is not None and n in joined
+            near = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
+            s = sum(w for _, w in near)
+            if at is not None:
+                # (the row's point: within a quarter of the tolerance of the master)
+                near_pt = tuple(sum(w / s * (xyz[m][k] + off[k]) for m, w in near) for k in range(3))
+                if math.dist(at, near_pt) > 0.25 * tol or math.dist(at, p) > rad:
+                    fit, off_master = None, off_master + 1
+            fell += s2s and not fit
+            fit = fit or [(m, w / s, off) for m, w in near]
+            if n in flat and d > flat[n] and (reach or not adjust):
+                return None                         # (off the face: its rotation moves the tie)
             if rigid and n in rigid and not by_body:
                 return None                         # (a rigid body's or coupling's node: ccx's tie)
-            ws = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
-            s = sum(w for _, w in ws)
-            ws = [(m, w / s) for m, w in ws]
-            move = ws                               # (ADJUST: the nearest point)
-            if s2s:
-                row = None
-                if n in mortar:                     # (its row's point: within a quarter of the
-                    row = tuple(sum(w * xyz[m][k] for m, w in mortar[n]) for k in range(3))     # tolerance
-                    near_pt = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))        # of the
-                    if math.dist(row, near_pt) > 0.25 * tol or math.dist(row, p) > tol:         # master)
-                        row, off_master = None, off_master + 1
-                if row is not None:
-                    ws = move = mortar[n]           # (ADJUST: onto the point the row reproduces)
-                    s2s_nodes += 1
-                else:
-                    fell += 1
+            sums: Dict[int, float] = {}
+            for m, w, _o in fit:
+                sums[m] = sums.get(m, 0.0) + w
+            ws = list(sums.items())
             if rigid and not by_body and any(m in rigid for m, _ in ws):
                 if flat or half or n in self._held_moves:
                     return None                     # (shells: not probed; a held node: no DOF of its row is free)
@@ -40564,18 +40595,19 @@ class _Constraints:
             if turned and (half or flat or rigid and any(m in rigid for m in [n] + [m for m, _ in ws]) or
                            any(isinstance(self._mpc_frame(m), str) for m in turned)):
                 return None                         # (not probed, or axes undefined: ccx's tie)
-            if turned and s2s:
-                return self._tie_equation_plan(slave, master, b, pair, dofs, solid, rigid, joined, dry,
-                                               "a tied node with a *TRANSFORM")
             if half:                                # u = sum N (u_i + theta_i x d), at knots
                 mid = tuple(sum(w * xyz[m][k] for m, w in ws) for k in range(3))
+                off = tuple(sum(w * o[k] for _m, w, o in fit) for k in range(3))
                 if vdot(vsub(p, mid), off) < 0.25 * vdot(off, off):
                     return None                     # (a node within the shell: on no side of it)
                 for k in range(3):
                     j1, j2 = (k + 1) % 3, (k + 2) % 3     # (theta x d)_k = theta_j1 d_j2 - theta_j2 d_j1
                     rw = [(n, k + 1, 1.0)] + [(m, k + 1, -w) for m, w in ws]
-                    rw += [t for m, w in ws for t in ((m, 4 + j1, -w * off[j2]), (m, 4 + j2, w * off[j1]))
-                           if abs(t[2]) > 1e-10]
+                    turn: Dict[Tuple[int, int], float] = {}
+                    for m, w, o in fit:
+                        for j, x in ((j1, -w * o[j2]), (j2, w * o[j1])):
+                            turn[m, 4 + j] = turn.get((m, 4 + j), 0.0) + x
+                    rw += [(m, j, x) for (m, j), x in turn.items() if abs(x) > 1e-10]
                     rows.append(rw)
                 knots.update(m for m, _ in ws)
             elif mech:                              # (global DOFs: a *TRANSFORM's, _tie_local_rows)
@@ -40584,14 +40616,17 @@ class _Constraints:
                 rows.append([(n, 11, 1.0)] + [(m, 11, -w) for m, w in ws])
             ties[n] = dict(ws)
             if adjust:
-                q = tuple(sum(w * xyz[m][k] for m, w in move) + off[k] for k in range(3))
+                q = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3))
                 if q != tuple(p):
                     moved[n] = q
             elif not by_body:
                 gap = max(gap, d)
-        if not half and ties and all(n in match for n in ties):
-            # (the mortar weights of unlike faces, triangles on quadrilaterals, smear a node that
-            # sits on a master node: probed, an S3 skin on C3D8 faces 1.6e-2 off the merged mesh)
+        whole = {frozenset(fc[0]) for fc in faces}
+        if not half and ties and all(n in match for n in ties) and \
+                all(frozenset(match.get(n, n) for n in sf) in whole for sf in used):
+            # (the same nodes and the same faces.  Other faces on the same nodes, a triangle's on a
+            # quadrilateral's or two diagonals that cross, are averaged: Abaqus 2026 gives a C3D10 corner
+            # on a master corner 0.62 of it, tie_rows_tet10)
             mech = tuple(k for k in dofs if k <= 3)
             rows, moved = [], {}
             for n in ties:
@@ -40602,9 +40637,9 @@ class _Constraints:
                 ties[n] = {m: 1.0}
                 if adjust and tuple(xyz[m]) != tuple(xyz[n]):
                     moved[n] = tuple(xyz[m])
-            s2s, s2s_nodes, fell, off_master = False, 0, 0, 0
+            s2s, fell, off_master = False, 0, 0
             why_n2s = ("matching nodes: each tied slave node on a master node, within 1e-4 of the "
-                       "master facet size, u = u_m as in a merged mesh")
+                       "master facet size" + (", and the same faces" if used else "") + ", u = u_m as in a merged mesh")
         if gap > 1e-9 * cell and self._nl_any and not dry:
             return None
         nearest = None
@@ -40620,12 +40655,12 @@ class _Constraints:
                 xyz[n] = q
         rows = self._tie_local_rows(rows)
         by = {n: ws for n, ws in ties.items() if joined and n in joined}     # (in no displacement row)
-        own = {n: ws for n, ws in ties.items() if n not in by}
-        return {"hung": hung, "by_body": len(by), "nearest": nearest, "slaves": set(own),
-                "masters": {m for ws in own.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
-                "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": s2s_nodes,
-                "fell": fell, "missed": len(missed & set(ties)), "why_n2s": why_n2s, "off_master": off_master,
-                "coarse": coarse, "shell": bool(flat),
+        rest = {n: ws for n, ws in ties.items() if n not in by}
+        return {"hung": hung, "by_body": len(by), "nearest": nearest, "slaves": set(rest),
+                "masters": {m for ws in rest.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
+                "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
+                "fell": fell, "why_n2s": why_n2s, "off_master": off_master,
+                "coarse": coarse, "shell": bool(flat), "apart": "",
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
     def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set) -> Optional[dict]:
@@ -40633,8 +40668,9 @@ class _Constraints:
         faces (CPS, CPE, CAX; a slave node surface of their nodes too), or None: per slave node
         within the position tolerance of its nearest point of the master's edges (a quadratic
         edge's parabola, edge_nearest), u = sum N_i u_i in DOFs 1 and 2, the node moved onto it
-        with ADJUST.  The weights are those of ccx's own tie of the nodes (node to surface:
-        _tie_slave_form's other route), which skips a DOF a *BOUNDARY holds, ties an
+        with ADJUST.  The weights are Abaqus/Standard's surface-to-surface ones where it uses them
+        (_averaged_edge_weights; as in _tie_equation_plan), else node to surface: those of ccx's own
+        tie of the nodes (_tie_slave_form's other route), which skips a DOF a *BOUNDARY holds, ties an
         axisymmetric node to the chord of its wedge and moves an adjusted node without its
         elements.  Probed on 2.23 and 2.24 (CPS4 to CAX8R blocks, static, frequency, NLGEOM,
         OP=NEW): the merged mesh to the printed digits in plane strain and axisymmetric, with
@@ -40684,26 +40720,43 @@ class _Constraints:
         adjust = bool(given) if pair else (b.param("ADJUST") or "YES").strip().upper() != "NO"
         near = self._surface_gaps(keep, [(0, fn, 2) for fn in edges], tol + max(
             [self._facet_distance(xyz[fn[2]], fn[:2], 2) or 0.0 for fn in edges if len(fn) > 2] or [0.0]))
-        at: Dict[int, List[int]] = {}
+        at_node: Dict[int, List[int]] = {}
         for i, fn in enumerate(edges):
             for n in fn:
-                at.setdefault(n, []).append(i)
+                at_node.setdefault(n, []).append(i)
+        form = (b.param("TYPE") or "").replace(" ", "").upper()
+        why_n2s = ("a node-based slave" if node_based else
+                   "a tied contact pair (its default)" if pair and form != "SURFACETOSURFACE" else
+                   "TYPE=NODE TO SURFACE" if form == "NODETOSURFACE" else "")
+        sedges = [] if why_n2s else [self._facet(e, face, types)[0] for token, face in sd[1]
+                                     for e in self._resolve_elements(token)]
+        s2s = bool(sedges) and all(len(e) in (2, 3) for e in sedges)
+        fits = self._averaged_edge_weights(sedges, edges, tol, any(
+            els[e][0].upper().startswith("CAX") for e in self._surface_elements(master))) if s2s else {}
+        fell = off_master = 0
         ties: Dict[int, Dict[int, float]] = {}
         moved: Dict[int, Vec] = {}
         rows: List[List[Tuple[int, int, float]]] = []
         for n in keep:
             i = near[n][1]
-            if i is None:
-                continue
-            d, fn, N = min(((dN[0], edges[j], dN[1]) for j in sorted({j for m in edges[i] for j in at[m]})
-                            for dN in [edge_nearest([xyz[m] for m in edges[j]], xyz[n])]), key=lambda x: x[0])
+            fit = dict(fits.get(n, ()))
+            at = tuple(sum(w * xyz[m][k] for m, w in fit.items()) for k in range(3)) if fit else None
+            d = math.inf
+            if i is not None:
+                d, fn, N = min(((dN[0], edges[j], dN[1]) for j in sorted({j for m in edges[i] for j in at_node[m]})
+                                for dN in [edge_nearest([xyz[m] for m in edges[j]], xyz[n])]), key=lambda x: x[0])
             if d > tol:
                 continue
             ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
             s = sum(w for _, w in ws)
             ties[n] = {m: w / s for m, w in ws}
+            near_pt = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
+            if at is not None and (math.dist(at, near_pt) > 0.25 * tol or math.dist(at, xyz[n]) > tol):
+                fit, off_master = {}, off_master + 1
+            fell += s2s and not fit
+            ties[n] = fit or ties[n]
             q = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
-            if d > 1e-9 * tol:
+            if math.dist(q, xyz[n]) > 1e-9 * tol:
                 if not adjust and self._nl_any:
                     return None
                 if adjust:
@@ -40718,12 +40771,12 @@ class _Constraints:
         return {"hung": set(), "by_body": 0, "nearest": nearest,
                 "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows,
                 "tied": len(ties), "free": len(keep) - len(ties), "tol": tol, "moved": len(moved),
-                "shared": len(nodes) - len(keep), "s2s": False, "s2s_nodes": 0, "fell": 0, "missed": 0,
-                "why_n2s": "plane or axisymmetric elements" + (
+                "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0, "fell": fell,
+                "off_master": off_master, "why_n2s": why_n2s, "apart": (
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
-                "off_master": 0, "coarse": None, "shell": False, "knots": []}
+                "coarse": None, "shell": False, "knots": []}
 
     def _tie_local_rows(self, rows: List[List[Tuple[int, int, float]]]) -> List[List[Tuple[int, int, float]]]:
         """A tie's ``rows``, in global DOFs, as ccx reads them on nodes with a *TRANSFORM: such a
@@ -40775,41 +40828,52 @@ class _Constraints:
                 out[n] = 1e-3 * min(sec[e][0] for e in sheets)
         return out
 
-    def _mortar_weights(self, sfaces: List[List[int]], faces: list, grid: dict, cell: float, tol: float
-                        ) -> Tuple[Dict[int, List[Tuple[int, float]]], set]:
-        """Surface-to-surface (dual mortar) weights of the slave nodes of linear slave faces
-        ``sfaces`` on the linear master ``faces`` (_tie_equation_plan's, found through ``grid``):
-        per slave node s, u_s = sum_m (int psi_s N_m dA / int psi_s dA) u_m, one slave node per
-        row, as Abaqus' surface-to-surface constraint "involves only one slave node (and multiple
-        master nodes)" and is "enforced in an average sense over a finite region".  Per slave
-        face: the master faces facing it projected onto its plane (along its normal), clipped
-        (clip_convex) and integrated (polygon_points, each point mapped back to both faces'
-        coordinates, face_natural_2d); psi its dual basis (A = D M^-1) from M and D integrated at
-        the SAME points: biorthogonal under that rule, so each row is a partition of unity that
-        reproduces a linear field exactly on any linear face (the patch test), skewed or not.
-        -> ({node: [(master node, weight)]}, the nodes whose projection along the slave normal
-        misses the master, which Abaqus ties node to surface).  A node with a slave face not
-        wholly covered once (an edge, a failed clip, a degenerate face, two master layers) gets
-        no weights here: its node-to-surface row stays."""
+    def _averaged_weights(self, sfaces: List[Tuple[List[int], int]], faces: list, grid: dict, cell: float,
+                          reach: float) -> Tuple[Dict[int, List[Tuple[int, float, Vec]]], List[List[int]]]:
+        """The weights of Abaqus' surface-to-surface tie for the slave nodes of the slave faces ``sfaces``
+        ((nodes, corners): 3, 4, 6 or 8 nodes) on the master ``faces`` (_tie_equation_plan's, found
+        through ``grid``, within ``reach``): on each slave face the master's displacement is fitted by
+        the slave face's own shape functions (least squares over the face, its coefficients the values
+        at its nodes), and a node takes the mean of its faces' values, each weighed by the integral of
+        the node's function over the face (a 6-node face's corners, where it is zero, and an 8-node
+        face's where the signs differ: by the face's area).  One slave node per row, a partition of
+        unity that carries a linear field exactly.  On linear faces this is the dual mortar form.
+
+        Abaqus 2026's own rows, measured with the reference pack: C3D8, S4 and CPE4 faces, 3 on 2 and
+        2 on 3, to 1.3e-3, C3D10 faces whose diagonals cross to 2.6e-2 where the shape functions of the
+        nearest point are 0.51 off; the rest is Abaqus' own numerical integration (its products of
+        one-dimensional weights differ from the integrals by 1/2340 and 1/3876).  C3D20 faces: the
+        measured case has a slave that halves its master, where this fit is plain interpolation.
+
+        The master faces facing the slave face are projected onto its plane (along its normal),
+        clipped (clip_convex) and integrated (polygon_points, each point mapped back to both faces'
+        coordinates, face_natural_any); both sides of the least squares use the SAME points, so the
+        fit is exact for the slave face's own functions whatever its shape.
+
+        A slave face that reaches beyond the master takes no part.
+
+        -> ({node: [(master node, weight, the master face's offset)]}; the slave faces that took part).  A node
+        without such a face, or with one that lies on the master twice or is degenerate, gets no
+        weights here: its node-to-surface row stays."""
         xyz = self.geom.nodes
-        num: Dict[int, Dict[int, float]] = {}
-        cov: Dict[int, float] = {}
-        normal: Dict[int, Vec] = {}
-        near: Dict[int, set] = {}
-        partial: set = set()
-        mn = []
-        for fn, ps, _lo, _hi, _d in faces:
-            v = vcross(vsub(ps[2], ps[0]), vsub(ps[3], ps[1])) if len(fn) == 4 else vcross(vsub(ps[1], ps[0]), vsub(ps[2], ps[0]))
-            mn.append(vunit(v) if vnorm(v) > 0.0 else None)
-        for sf in sfaces:
+        parts: Dict[int, List[Tuple[float, float, Dict[Tuple[int, Vec], float]]]] = {}
+        bad: set = set()
+        used: List[List[int]] = []
+
+        def corners_of(fn: Sequence[int]) -> int:
+            return len(fn) if len(fn) < 5 else len(fn) // 2
+
+        def normal(ps: Sequence[Vec], k: int) -> Optional[Vec]:
+            v = vcross(vsub(ps[2], ps[0]), vsub(ps[3], ps[1])) if k == 4 else vcross(vsub(ps[1], ps[0]), vsub(ps[2], ps[0]))
+            return vunit(v) if vnorm(v) > 0.0 else None
+        mn = [normal(fc[1], corners_of(fc[0])) for fc in faces]
+        for sf, kc in sfaces:
             P = [xyz[n] for n in sf]
-            k_s = len(sf)
-            v = vcross(vsub(P[2], P[0]), vsub(P[3], P[1])) if k_s == 4 else vcross(vsub(P[1], P[0]), vsub(P[2], P[0]))
-            if vnorm(v) == 0.0:
-                partial.update(sf)
+            k_s, ns = len(sf), normal(P, kc)
+            if ns is None:
+                bad.update(sf)
                 continue
-            ns = vunit(v)
-            c = tuple(sum(p[k] for p in P) / k_s for k in range(3))
+            c = tuple(sum(p[k] for p in P[:kc]) / kc for k in range(3))
             e1 = vsub(P[1], P[0])
             e1 = vunit(vsub(e1, vscale(ns, vdot(e1, ns))))
             e2 = vcross(ns, e1)
@@ -40818,17 +40882,16 @@ class _Constraints:
                 r = vsub(q, c)
                 return vdot(r, e1), vdot(r, e2)
             S = [flat(q) for q in P]
-            area = polygon_area(S)
+            area = polygon_area(S[:kc])
             if area <= 0.0:
-                partial.update(sf)
+                bad.update(sf)
                 continue
-            for n in sf:
-                normal[n] = vadd(normal.get(n, (0.0, 0.0, 0.0)), ns)
-            lo = [min(q[k] for q in P) - tol for k in range(3)]
-            hi = [max(q[k] for q in P) + tol for k in range(3)]
-            pts: List[Tuple[List[float], float, int, List[float]]] = []    # (phi, weight, master face, N)
+            lo = [min(q[k] for q in P) - reach for k in range(3)]
+            hi = [max(q[k] for q in P) + reach for k in range(3)]
+            nats = face_natural_any(S)
+            on: List[tuple] = []                    # (master face, its coordinates' map)
+            pts: List[Tuple[Tuple[float, float], float, int]] = []    # (point, weight, index in on)
             seen: set = set()
-            nats = face_natural_map(S)
             for key in itertools.product(*[range(math.floor(lo[k] / cell), math.floor(hi[k] / cell) + 1) for k in range(3)]):
                 for j in grid.get(key, ()):
                     if j in seen:
@@ -40838,70 +40901,162 @@ class _Constraints:
                     if mn[j] is None or vdot(mn[j], ns) > -0.1 or any(flo[k] > hi[k] or fhi[k] < lo[k] for k in range(3)):
                         continue                    # (a master face that does not face the slave face)
                     Q = [flat(q) for q in pm]
-                    clip = clip_convex(Q, S)
+                    poly = Q[:corners_of(fm)]
+                    if polygon_area(poly) < 0.0:
+                        poly.reverse()
+                    clip = clip_convex(S[:kc], poly)
                     if len(clip) < 3 or abs(polygon_area(clip)) <= 1e-12 * area:
                         continue
-                    for n in sf:
-                        near.setdefault(n, set()).add(j)
-                    natq = face_natural_map(Q)
-                    pts += [(linear_face_shape(k_s, *nats(x)), w, j, linear_face_shape(len(fm), *natq(x)))
-                            for x, w in polygon_points(clip)]
-            if abs(sum(w for _p, w, _j, _N in pts) - area) > 1e-9 * area:
-                partial.update(sf)                  # (not wholly on the master, or on it twice)
+                    rule = _TRI_RULE6 if k_s == 8 or len(fm) == 8 else _TRI_RULE4
+                    pts += [(x, w, len(on)) for x, w in polygon_points(clip, rule)]
+                    on.append((j, face_natural_any(Q)))
+            covered = sum(w for _x, w, _j in pts)
+            if covered > (1.0 + 1e-9) * area:
+                bad.update(sf)                      # (on the master twice)
+            if abs(covered - area) > 1e-9 * area:
                 continue
-            M = [[0.0] * k_s for _ in range(k_s)]  # (one pass, each sum in the points' order)
+            at = [(face_shape(len(faces[on[o][0]][0]), *on[o][1](x)), x, w, o) for x, w, o in pts]
+            M = [[0.0] * k_s for _ in range(k_s)]
             D = [0.0] * k_s
-            for ph, w, _j, _N in pts:
+            R = [[[0.0] * len(faces[o[0]][0]) for _ in range(k_s)] for o in on]
+            for N, x, w, o in at:
+                ph, Ro = face_shape(k_s, *nats(x)), R[o]
                 for i in range(k_s):
-                    Mi, pi = M[i], ph[i]
-                    D[i] += pi * w
+                    t = ph[i] * w
+                    D[i] += t
+                    Mi, r = M[i], Ro[i]
                     for k in range(k_s):
-                        Mi[k] += pi * ph[k] * w
+                        Mi[k] += t * ph[k]
+                    for k, v in enumerate(N):
+                        r[k] += t * v
             inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
             if any(col is None for col in inv):
-                partial.update(sf)
+                bad.update(sf)
                 continue
-            A = [[D[i] * inv[k][i] for k in range(k_s)] for i in range(k_s)]   # (M symmetric)
-            acc: Dict[Tuple[int, int], float] = {}
-            for ph, w, j, Nm in pts:
-                fm = faces[j][0]
+            used.append(sf)
+            for i, n in enumerate(sf):
+                fit: Dict[Tuple[int, Vec], float] = {}
+                for o, Ro in zip(on, R):
+                    fm, off = faces[o[0]][0], faces[o[0]][4]
+                    for k, m in enumerate(fm):
+                        fit[m, off] = fit.get((m, off), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
+                parts.setdefault(n, []).append((D[i], area, fit))
+        out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
+        return out, used
+
+    def _averaged_edge_weights(self, sedges: List[List[int]], edges: List[List[int]], reach: float, axi: bool
+                               ) -> Dict[int, List[Tuple[int, float]]]:
+        """_averaged_weights for the slave edges ``sedges`` (2 nodes, or 3 with the midside node last) of
+        plane or, ``axi``, axisymmetric elements on the master ``edges``: the fit along each slave edge
+        (tie_rows_plane, CPE4: Abaqus' rows to 5.2e-4), weighed by the radius on axisymmetric ones
+        (an equal pressure stays equal; by analogy: not measured)."""
+        xyz = self.geom.nodes
+        near = self._edge_finder(edges, reach)
+        parts: Dict[int, List[Tuple[float, float, Dict[tuple, float]]]] = {}
+        bad: set = set()
+
+        def natural(q: List[float]) -> Callable[[float], float]:    # position along the edge -> its coordinate
+            a, b = q[0], q[1]
+            c = q[2] - (a + b) / 2 if len(q) > 2 else 0.0
+            if abs(c) <= 1e-9 * abs(b - a):
+                return lambda x: (2 * x - a - b) / (b - a)
+
+            def curved(x: float) -> float:          # (x = (a + b) / 2 + t (b - a) / 2 + c (1 - t^2))
+                t = (2 * x - a - b) / (b - a)
+                for _ in range(20):
+                    g = (b - a) / 2 - 2 * c * t
+                    if g == 0.0:
+                        break
+                    dt = ((a + b) / 2 + t * (b - a) / 2 + c * (1 - t * t) - x) / g
+                    t -= dt
+                    if abs(dt) < 1e-13:
+                        break
+                return t
+            return curved
+        for se in sedges:
+            A, B = xyz[se[0]], xyz[se[1]]
+            size, k_s = math.dist(A, B), len(se)
+            if size <= 0.0:
+                bad.update(se)
+                continue
+            e = vscale(vsub(B, A), 1.0 / size)
+            on: List[tuple] = []                    # (master edge, its coordinates' map)
+            spans: List[Tuple[float, float, int]] = []
+            for j in near(se):
+                q = [vdot(vsub(xyz[m], A), e) for m in edges[j]]
+                lo, hi = max(min(q[:2]), 0.0), min(max(q[:2]), size)
+                if hi - lo > 1e-12 * size:
+                    spans.append((lo, hi, len(on)))
+                    on.append((j, natural(q)))
+            covered = sum(hi - lo for lo, hi, _o in spans)
+            if covered > (1.0 + 1e-9) * size:
+                bad.update(se)                      # (on the master twice)
+            if abs(covered - size) > 1e-9 * size:
+                continue
+
+            def points(lo: float, hi: float) -> List[Tuple[float, float]]:
+                return [((lo + hi) / 2 + g * (hi - lo) / 2, w * (hi - lo) / 2) for g, w in _GAUSS4_LINE]
+            at = [(x, w, o) for lo, hi, o in spans for x, w in points(lo, hi)]
+            own = natural([vdot(vsub(xyz[m], A), e) for m in se])
+            M = [[0.0] * k_s for _ in range(k_s)]
+            D = [0.0] * k_s
+            R = [[[0.0] * len(edges[o[0]]) for _ in range(k_s)] for o in on]
+            for x, w, o in at:
+                ph, N = _shape("line", k_s, own(x))[0], _shape("line", len(edges[on[o][0]]), on[o][1](x))[0]
+                if axi:
+                    w *= max(A[0] + e[0] * x, 0.0)
                 for i in range(k_s):
-                    psi = sum(map(operator.mul, A[i], ph)) * w
-                    cov[sf[i]] = cov.get(sf[i], 0.0) + psi
-                    for jm, m in enumerate(fm):
-                        acc[i, m] = acc.get((i, m), 0.0) + psi * Nm[jm]
-            for (i, m), v in acc.items():
-                row = num.setdefault(sf[i], {})
-                row[m] = row.get(m, 0.0) + v
-        out: Dict[int, List[Tuple[int, float]]] = {}
-        missed: set = set()
-        for n, row in num.items():
-            if n in partial or not cov.get(n, 0.0) > 0.0:
+                    D[i] += ph[i] * w
+                    for k in range(k_s):
+                        M[i][k] += ph[i] * ph[k] * w
+                    for k, v in enumerate(N):
+                        R[o][i][k] += ph[i] * w * v
+            inv = [small_solve(M, [1.0 if r == k else 0.0 for r in range(k_s)]) for k in range(k_s)]
+            if any(col is None for col in inv):
+                bad.update(se)
                 continue
-            # (Abaqus: node to surface where the projection along the slave normal misses the master)
-            nrm = vunit(normal[n]) if vnorm(normal[n]) > 0.0 else None
-            if nrm is None or not self._normal_hits(xyz[n], nrm, [faces[j][1] for j in near.get(n, ())]):
-                missed.add(n)
-                continue
-            ws = [(m, v / cov[n]) for m, v in sorted(row.items()) if abs(v / cov[n]) > 1e-12]
-            t = sum(w for _, w in ws)
-            out[n] = [(m, w / t) for m, w in ws]
-        return out, missed
+            for i, n in enumerate(se):
+                fit: Dict[tuple, float] = {}
+                for o, Ro in zip(on, R):
+                    for k, m in enumerate(edges[o[0]]):
+                        fit[m,] = fit.get((m,), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
+                parts.setdefault(n, []).append((D[i], sum(D), fit))
+        out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
+        return out
+
+    def _edge_finder(self, edges: List[List[int]], reach: float) -> Callable[[List[int]], List[int]]:
+        """edge (its nodes) -> the indices of ``edges`` whose boxes come within ``reach`` of its box."""
+        xyz = self.geom.nodes
+        box = [tuple((min(xyz[m][k] for m in e), max(xyz[m][k] for m in e)) for k in (0, 1)) for e in edges]
+        cell = max(sum(max(hi - lo for lo, hi in b) for b in box) / len(box), reach, 1e-30)
+        grid: Dict[Tuple[int, int], List[int]] = {}
+
+        def cells(b: Sequence[Tuple[float, float]], r: float) -> Iterable[Tuple[int, ...]]:
+            return itertools.product(*[range(math.floor((lo - r) / cell), math.floor((hi + r) / cell) + 1) for lo, hi in b])
+        for i, b in enumerate(box):
+            for key in cells(b, 0.0):
+                grid.setdefault(key, []).append(i)
+
+        def near(e: List[int]) -> List[int]:
+            b = tuple((min(xyz[m][k] for m in e), max(xyz[m][k] for m in e)) for k in (0, 1))
+            return sorted({i for key in cells(b, reach) for i in grid.get(key, ())
+                           if all(box[i][k][0] <= b[k][1] + reach and box[i][k][1] >= b[k][0] - reach for k in (0, 1))})
+        return near
 
     @staticmethod
-    def _normal_hits(p: Vec, nrm: Vec, polys: List[List[Vec]]) -> bool:
-        """Whether the line through ``p`` along ``nrm`` meets one of the faces ``polys``."""
-        e1 = vcross(nrm, (1.0, 0.0, 0.0) if abs(nrm[0]) < 0.9 else (0.0, 1.0, 0.0))
-        e1 = vunit(e1)
-        e2 = vcross(nrm, e1)
-        for ps in polys:
-            Q = [(vdot(vsub(q, p), e1), vdot(vsub(q, p), e2)) for q in ps]
-            if polygon_area(Q) < 0.0:
-                Q = Q[::-1]
-            if all((Q[(i + 1) % len(Q)][0] - Q[i][0]) * (-Q[i][1]) - (Q[(i + 1) % len(Q)][1] - Q[i][1]) * (-Q[i][0])
-                   >= -1e-9 * (abs(Q[i][0]) + abs(Q[i][1]) + 1e-30) for i in range(len(Q))):
-                return True
-        return False
+    def _averaged_row(parts: List[Tuple[float, float, Dict[tuple, float]]]) -> List[tuple]:
+        """The mean of a slave node's values on its faces (_averaged_weights): ``parts``, per face the
+        integral of the node's function, the face's area and {master node, ...: weight} -> [(master
+        node, ..., weight inserted second)]."""
+        own = all(d > 0.02 * a for d, a, _ in parts) or all(d < -0.02 * a for d, a, _ in parts)
+        row: Dict[tuple, float] = {}
+        for d, a, fit in parts:
+            for key, v in fit.items():
+                row[key] = row.get(key, 0.0) + (d if own else a) * v
+        t = sum(d if own else a for d, a, _ in parts)
+        ws = [(key, v / t) for key, v in sorted(row.items()) if abs(v / t) > 1e-9]
+        t = sum(w for _, w in ws)
+        return [(key[0], w / t, *key[1:]) for key, w in ws]
 
     def _tie_equation_lines(self, label: str, slave: str, master: str, plan: dict) -> List[str]:
         """The cards of a tie line written as *EQUATIONs (_tie_equation_plan), and its note."""
@@ -40928,14 +41083,14 @@ class _Constraints:
                 f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
                 f"within the position tolerance of their nearest master point" +
                 (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
-                 f"master averaged over each node's share of the slave surface, dual mortar), "
-                 f"{plan['fell']} node to surface (u = sum N_i u_i at its nearest point: "
-                 f"{plan['missed']} whose projection along the slave normal misses the master, as Abaqus "
-                 f"falls back, {plan['off_master']} whose averaged point lies farther than a quarter of the "
-                 f"position tolerance from the master (a slave coarser than its curved master), the others at "
-                 f"the slave surface's edge or not integrable)"
+                 f"master averaged over each node's slave faces, as measured on Abaqus 2026)" +
+                 (f", {plan['fell']} node to surface (u = sum N_i u_i at its nearest point: {plan['off_master']} whose "
+                  f"averaged point lies farther than a quarter of the position tolerance from the master, a slave "
+                  f"coarser than its curved master; the others on slave faces that reach beyond the master)"
+                  if plan["fell"] else "")
                  if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
                  f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
+                plan["apart"] +
                 (", in the shell nodes' translations (a solid master has no rotations to tie them to)"
                  if plan.get("shell") else "") +
                 (f", {plan['by_body']} of them by the rigid constraint both sides belong to, without equations of "

@@ -13677,9 +13677,10 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
         "\n*Surface, type=NODE, name=NEARS\nNEAR\n*Tie, name=BlockOnPlate")
     wide = text.replace("adjust=no", "adjust=no, position tolerance=1000.")
     s2s = text.replace(", type=node to surface", "")        # (the default: surface-to-surface weights)
-    assert hand != text and wide != text and s2s != text
+    swap = s2s.replace("PLATETOP, BLOCKBASE\n", "BLOCKBASE, PLATETOP\n")       # (the finer block as the slave)
+    assert hand != text and wide != text and s2s != text and swap != s2s
     res = {}
-    for kind, deck in (("default", text), ("hand", hand), ("wide", wide), ("s2s", s2s)):
+    for kind, deck in (("default", text), ("hand", hand), ("wide", wide), ("s2s", s2s), ("swap", swap)):
         src = os.path.join(tmp, f"tie_trim_{kind}_src.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(deck)
@@ -13693,7 +13694,7 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
         d, status, out = run_ccx(ccx, env, inp)
         res[kind] = (dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}, tied)
         shutil.rmtree(d, ignore_errors=True)
-    (a, ta), (b, tb), (_, tw), (c, tc) = res["default"], res["hand"], res["wide"], res["s2s"]
+    (a, ta), (b, tb), (_, tw), (c, tc), (w, _) = res["default"], res["hand"], res["wide"], res["s2s"], res["swap"]
     nodes = sorted(set(a) & set(b))
     if len(nodes) == 25:
         scale = max(abs(x) for n in nodes for x in b[n])
@@ -13704,14 +13705,16 @@ def check_tie_slave_trimmed(ccx, env, tmp, shared):
               f"{scale:.4f}; slave nodes tied {ta} / {tb} (of {len(near)} under the block); at a "
               f"tolerance of 1000 {tw} (of {len(top)}: Abaqus' rule, distance alone)")
         failures += 0 if ok else 1
-        # the default, surface-to-surface weights: the same nodes tied; the plate's node under the
-        # block's middle averages the block's base over its share (a plate face twice the block's
-        # elements), the others at the block's edge node to surface: close to the same reference
-        es = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(c[n], b[n])), scale) if \
-            len(set(c) & set(b)) == 25 else math.inf
-        ok = tc == tb and es < 0.1
+        # the default, surface-to-surface weights: the same nodes tied, the block's base averaged over the
+        # plate's faces (twice the block's: Abaqus 2026's rows of reference case tie_rows_2on3).  The
+        # reference is the same joint with the finer block as the slave: 0.7 % apart, where the plate's
+        # nodes tied node to surface (above) let the block tilt 87 % farther
+        both = set(c) & set(w)
+        size = max((abs(x) for n in both for x in w[n]), default=0.0)
+        es = ccx_ratio(max(abs(x - y) for n in both for x, y in zip(c[n], w[n])), size) if len(both) == 25 else math.inf
+        ok = tc == tb and es < 0.015
         print(f"{'PASS' if ok else 'FAIL'}  tie_slave_trimmed (the default weights, surface to surface): 25 "
-              f"block nodes vs the same reference, max difference {es:.1e}; slave nodes tied {tc}")
+              f"block nodes vs the finer block as the slave, max difference {es:.1e}; slave nodes tied {tc}")
         failures += 0 if ok else 1
     else:
         print(f"FAIL  tie_slave_trimmed: did not solve ({len(a)} / {len(b)} nodes printed)")
@@ -14596,82 +14599,139 @@ def check_tie_transformed_nodes(ccx, env, tmp, shared):
     return failures
 
 
-def tie_unlike_deck(kind, ns, nm, merged=False):
-    """Two unit cubes of C3D8I, the upper (ns x ns x ns, the slave) on the lower one (nm x nm x nm), whose
-    base is held; ``merged``: one mesh through both, no tie.  ``kind``: "S4 web" / "M3D4 skin" (a sheet on
-    the upper cube's nodes, on its y = 0 side / its tied face) or "*TRANSFORM" (oblique, on its tied
-    nodes).  Step 1 pulls the top (z), step 2 shears it (x), by a uniform traction's nodal loads.
-    Returns the deck and node -> coordinates."""
-    xyz, els, at = {}, {}, {}
-    for name, n, z0 in (("A", nm, 0.0), ("B", ns, 1.0)):
-        below = at
-        at = {}
-        for k, j, i in itertools.product(range(n + 1), repeat=3):
-            if merged and name == "B" and k == 0:
-                at[i, j, k] = below[i, j, n]
-                continue
-            at[i, j, k] = len(xyz) + 1
-            xyz[len(xyz) + 1] = (i / n, j / n, z0 + k / n)
-        els[name] = [((i, j, k), [at[i + a, j + b, k + c] for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))])
-                     for k, j, i in itertools.product(range(n), repeat=3)]
-    n, grid = ns, list(itertools.product(range(ns), repeat=2))
-    out, eid, ends = ["*HEADING", f"{kind}, {ns} on {nm}", "*NODE"] + [
-        f"{i}, {x:.12g}, {y:.12g}, {z:.12g}" for i, (x, y, z) in xyz.items()], 0, {"A": [], "B": []}
-    for name, side in (("A", nm - 1), ("B", 0)):
-        out.append(f"*ELEMENT, TYPE=C3D8I, ELSET={name}")
-        for ijk, c in els[name]:
-            eid += 1
-            out.append(f"{eid}, " + ", ".join(map(str, c)))
-            if ijk[2] == side:
-                ends[name].append(eid)
-    if "TRANSFORM" not in kind:
-        quads = [[at[i, 0, k], at[i + 1, 0, k], at[i + 1, 0, k + 1], at[i, 0, k + 1]] if "web" in kind else
-                 [at[i, k, 0], at[i + 1, k, 0], at[i + 1, k + 1, 0], at[i, k + 1, 0]] for i, k in grid]
-        out += [f"*ELEMENT, TYPE={kind.split()[0]}, ELSET=SHEET"]
-        out += [f"{eid + i}, " + ", ".join(map(str, q)) for i, q in enumerate(quads, 1)]
-        out += ["*MATERIAL, NAME=MS", "*ELASTIC", "20000., 0.3",
-                f"*{'SHELL' if kind[0] == 'S' else 'MEMBRANE'} SECTION, ELSET=SHEET, MATERIAL=MS", "0.05"]
-    elif not merged:
-        out += ["*NSET, NSET=TIED"] + [str(at[i, j, 0]) for i, j in itertools.product(range(n + 1), repeat=2)]
-        out += ["*TRANSFORM, NSET=TIED", "0.6, 0.64, 0.48, -0.8, 0.48, 0.36"]
-    out += ["*NSET, NSET=ALLN"] + [str(i) for i in xyz] + ["*NSET, NSET=BASE"] + [str(i) for i, p in xyz.items() if p[2] == 0.0]
-    out += ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SOLID SECTION, ELSET=A, MATERIAL=M",
-            "*SOLID SECTION, ELSET=B, MATERIAL=M"]
-    if not merged:
-        out += ["*SURFACE, NAME=MASTER"] + [f"{e}, S2" for e in ends["A"]] + ["*SURFACE, NAME=SLAVE"]
-        out += [f"{e}, S1" for e in ends["B"]] + ["*TIE, NAME=T, POSITION TOLERANCE=0.01", "SLAVE, MASTER"]
-    out += ["*BOUNDARY", "BASE, 1, 3"]
-    share = [(0.5 if i in (0, n) else 1.0) / n for i in range(n + 1)]
-    for d in (3, 1):
-        out += ["*STEP", "*STATIC", "*CLOAD, OP=NEW"]
-        out += [f"{at[i, j, n]}, {d}, {10 * share[i] * share[j]:.12g}" for i, j in itertools.product(range(n + 1), repeat=2)]
-        out += ["*NODE PRINT, NSET=ALLN, GLOBAL=YES", "U", "*END STEP"]
-    return "\n".join(out) + "\n", xyz
+def abaqus_tie_rows_deck(case, extra=""):
+    """The model of the reference pack's cases ``tie_rows_*`` (run on Abaqus 2026): a unit block tied on another's top
+    (nu 0.3), one step per master node with that node moved by 1 along the normal and the rest held, so
+    that the slave nodes' displacements are the tie's weights; ``extra``: model data of variants.
+    3on2 / 2on3 (C3D8, slave and master faces per side), tet10 (C3D10 on one cell each, the diagonals of the
+    two sides crossing), shell (S4 0.02 thick, half its thickness off), plane (CPE4).
+    -> (text, {slave node: (x, y)})."""
+    ns, nm = {"2on3": (2, 3), "tet10": (1, 1)}.get(case, (3, 2))
+    typ = {"tet10": "C3D10", "plane": "CPE4"}.get(case, "C3D8")
+    X, els, slave, faces = {}, {"MAST": [], "SLAV": []}, {}, {"MAST": [], "SLAV": []}
+    ids = {}
+
+    def node(side, *q):                         # (q: in the block's half steps)
+        if (side, q) not in ids:
+            n, up = (nm, 0.0) if side == "MAST" else (ns, 1.0)
+            ids[side, q] = nid = len(ids) + 1
+            X[nid] = (q[0] / (2 * n), q[1] / (2 * n), up + q[2] / 2) if typ != "CPE4" else (q[0] / (2 * n), up + q[2] / 2)
+            if case == "shell" and side == "SLAV":
+                X[nid] = X[nid][:2] + (1.01,)
+        return ids[side, q]
+    for side, n in (("MAST", nm), ("SLAV", ns)):
+        for j in range(1 if typ == "CPE4" else n):
+            for i in range(n):
+                q = [(2 * i + a, 2 * j + b, c) for c in (0, 2) for a, b in ((0, 0), (2, 0), (2, 2), (0, 2))]
+                if typ == "CPE4":
+                    els[side].append([node(side, *q[k]) for k in (0, 1, 5, 4)])
+                elif typ == "C3D8":
+                    els[side].append([node(side, *a) for a in (q[:4] if case == "shell" and side == "SLAV" else q)])
+                for t in ((0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)) if typ == "C3D10" else ():
+                    c = [q[k] if side == "MAST" else (2 - q[k][0],) + q[k][1:] for k in t]
+                    if side == "SLAV":          # (the mirrored cell's tetrahedra are turned over)
+                        c[1], c[2] = c[2], c[1]
+                    mids = [tuple((a + b) // 2 for a, b in zip(c[u], c[v])) for u, v in ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))]
+                    els[side].append([node(side, *a) for a in c + mids])
+                    for f, ix in ((1, (0, 1, 2)), (2, (0, 3, 1)), (3, (1, 3, 2)), (4, (2, 3, 0))):
+                        if all(c[k][2] == (2 if side == "MAST" else 0) for k in ix):
+                            faces[side].append(f"{len(els['MAST']) + len(els['SLAV'])}, S{f}")
+    kinds = {"MAST": typ, "SLAV": "S4" if case == "shell" else typ}
+    face = {"MAST": "S3" if typ == "CPE4" else "S2", "SLAV": "SNEG" if case == "shell" else "S1"}
+    out = ["*NODE, NSET=NALL"] + [f"{n}, " + ", ".join(f"{c:.12g}" for c in p) for n, p in X.items()]
+    e = 0
+    for side in ("MAST", "SLAV"):
+        out.append(f"*ELEMENT, TYPE={kinds[side]}, ELSET={side}")
+        for c in els[side]:
+            e += 1
+            out.append(", ".join(map(str, [e] + c)))
+    out += ["*SURFACE, NAME=SM"] + (faces["MAST"] or ["MAST, " + face["MAST"]]) + ["*SURFACE, NAME=SS"] + \
+        (faces["SLAV"] or ["SLAV, " + face["SLAV"]]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3"]
+    for side in ("MAST", "SLAV"):
+        out += ["*SHELL SECTION, ELSET=SLAV, MATERIAL=M", "0.02"] if case == "shell" and side == "SLAV" else \
+            [f"*SOLID SECTION, ELSET={side}, MATERIAL=M"] + (["1."] if typ == "CPE4" else [])
+    out += extra.splitlines() + ["*TIE, NAME=T1", "SS, SM"]
+    up = 2 if typ == "CPE4" else 3
+    low = [n for (side, q), n in ids.items() if side == "MAST" and q[2] < 2]
+    top = sorted((q[1], q[0], n) for (side, q), n in ids.items() if side == "MAST" and q[2] == 2)
+    slave = {n: X[n][:up - 1] for (side, q), n in ids.items() if side == "SLAV" and q[2] == 0}
+    out += ["*NSET, NSET=SLAVE"] + [str(n) for n in sorted(slave)]
+    for _y, _x, on in top:
+        out += ["*STEP", "*STATIC", "1., 1.", "*BOUNDARY, OP=NEW"] + [f"{n}, 1, {up}" for n in low] + \
+            [f"{n}, 1, {up - 1}" for _a, _b, n in top] + [f"{n}, {up}, {up}, {float(n == on)}" for _a, _b, n in top] + \
+            ["*NODE PRINT, NSET=SLAVE, GLOBAL=YES", "U", "*END STEP"]
+    return "\n".join(out) + "\n", slave
 
 
-@check("tie_unlike_shared_nodes", "ties across unlike meshes whose slave nodes a shell or membrane shares or that have a "
-       "*TRANSFORM: node-to-surface weights, vs a fine merged mesh (a regression guard: ccx's *TIE has them too)")
-def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
-    # these two kinds of tie keep the node-to-surface weights of ccx's own *TIE, which carried them
-    # before they were equations.  Slave 3 x 3 on master 4 x 4 against a merged mesh of 12, in shear:
-    # nearer than the merged mesh of 4, where surface-to-surface weights are farther (pulled apart it is
-    # the other way round: docs/compatibility.md has the refinement series).  ccx's own *TIE passes:
-    # all three results guard the choice of weights (with surface-to-surface ones they fail)
-    review_run = shared["review_run"]
+# Abaqus 2026's own rows (the reference pack, 23 December 2026).  tie_rows_3on2 and tie_rows_shell are to all digits the
+# products of one-dimensional rows on the master nodes at 0, 1/2 and 1: a slave node at 0, 1/3, 2/3, 1; tie_rows_plane
+# the CPE4 edge's; tie_rows_tet10's nine by nine by the slave node's place, the master nodes x first, then y
+ABAQUS_TIE_ROWS = {
+    "3on2": {0: (1.0, 0.0, 0.0), 1: (0.291239, 0.750855, -0.042094), 2: (-0.042094, 0.750855, 0.291239), 3: (0.0, 0.0, 1.0)},
+    "plane": {0: (1.0, 0.0, 0.0), 1: (0.291409, 0.750516, -0.041925), 2: (-0.041925, 0.750516, 0.291409), 3: (0.0, 0.0, 1.0)},
+    "tet10": {(1, 0): (-0.127233, 0.502848, 0.624385, 0.006083, -0.508931, 0.502848, 0.12115, 0.006083, -0.127233),
+              (0, 0): (1.018133, -0.024595, 0.006462, -0.024595, 0.025849, -0.001254, 0.006462, -0.001254, -0.005209),
+              (0.5, 0.5): (-0.058071, 0.116143, -0.058071, 0.116143, 0.767715, 0.116143, -0.058071, 0.116143, -0.058071),
+              (0, 0.5): (0.124871, -0.219063, 0.094192, 0.907814, 0.123016, -0.030829, -0.032685, 0.096048, -0.063363)}}
+
+
+def abaqus_tie_rows_apart(blocks, slave, case):
+    """The largest difference between the slave nodes' displacements along the normal (one print block per
+    master node) and Abaqus' rows; inf without all of them."""
+    want = {}
+    for n, p in slave.items():
+        if case == "tet10":
+            row = ABAQUS_TIE_ROWS[case].get(tuple(p))
+        elif case == "plane":
+            row = ABAQUS_TIE_ROWS[case][round(3 * p[0])]
+        else:
+            rows = ABAQUS_TIE_ROWS["3on2"]
+            row = [a * b for b in rows[round(3 * p[1])] for a in rows[round(3 * p[0])]]
+        if row is not None:
+            want[n] = row
+    k = 1 if case == "plane" else 2
+    if not blocks or len(blocks) != len(next(iter(want.values()))):
+        return math.inf
+    return max(abs(b.get(n, [math.inf] * 3)[k] - row[i]) for n, row in want.items() for i, b in enumerate(blocks))
+
+
+@check("abaqus_tie_rows", "the weights of a surface-to-surface tie, node by node, against Abaqus 2026's of reference "
+       "cases tie_rows_3on2, tie_rows_tet10 and tie_rows_plane (C3D8, C3D10 and CPE4 faces)")
+def check_abaqus_tie_rows(ccx, env, tmp, shared):
+    # Abaqus fits the master's displacement on each slave face by the face's own shape functions (least squares) and
+    # averages a node's faces; what is left is its numerical integration, whose products of one-dimensional
+    # weights differ from the integrals by 1/2340 (3-D) and 1/3876 (2-D): 1.3e-3, 5e-4 and, on its tetrahedra's
+    # triangles, 2.6e-2 of a unit displacement.  The shape functions of the nearest point, before: 0.084 (CPE4),
+    # 0.51 off (C3D10)
     failures = 0
-    for i, kind in enumerate(("S4 web", "M3D4 skin", "*TRANSFORM")):
-        got = []
-        for tag, ns, nm, merged in (("tied", 3, 4, False), ("coarse", 4, 4, True), ("fine", 12, 12, True)):
-            text, xyz = tie_unlike_deck(kind, ns, nm, merged)
-            blocks = review_run(text, f"tie_unlike_{i}_{tag}", dat_node_blocks)
-            got.append([{tuple(round(c, 6) for c in xyz[n]): u for n, u in b.items() if n in xyz} for b in blocks or []])
-        fine = got.pop()
-        errs = [[max(math.dist(b[p][:3], f[p][:3]) for p in b if p in f) / max(math.hypot(*u[:3]) for u in f.values())
-                 for b, f in zip(bs, fine)] for bs in got] if all(len(g) == 2 for g in got + [fine]) else [[math.inf] * 2] * 2
-        ok = errs[0][1] < 0.8 * errs[1][1] < math.inf
-        print(f"{'PASS' if ok else 'FAIL'}  tie_unlike_shared_nodes ({kind}{' on the slave nodes' if i == 2 else ' sharing the slave nodes'}, "
-              f"3 x 3 on 4 x 4): off a merged mesh of 12 in shear {errs[0][1]:.2e} (a merged mesh of 4: {errs[1][1]:.2e}), "
-              f"pulled {errs[0][0]:.2e} ({errs[1][0]:.2e})")
+    for case, tol, before in (("3on2", 1.5e-3, "1.3e-3"), ("tet10", 0.03, "0.51"), ("plane", 6e-4, "0.084")):
+        text, slave = abaqus_tie_rows_deck(case)
+        err = abaqus_tie_rows_apart(shared["review_run"](text, f"abaqus_tie_{case}", dat_node_blocks), slave, case)
+        ok = err < tol
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_rows (reference case tie_rows_{case}): the slave nodes' weights of "
+              f"each master node {err:.1e} off Abaqus 2026's at most (tolerance {tol:g}: its own integration; nearest-point "
+              f"weights: {before})")
+        failures += 0 if ok else 1
+    return failures
+
+
+@check("tie_unlike_shared_nodes", "a tie across unlike meshes whose slave nodes a shell or membrane shares or that have a "
+       "*TRANSFORM has the plain tie's weights: Abaqus 2026's of reference case tie_rows_3on2")
+def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
+    # (Abaqus' manual makes no exception for such nodes; the case that ran has none of them: by analogy)
+    failures = 0
+    text, slave = abaqus_tie_rows_deck("3on2")
+    at = {(round(3 * x), round(3 * y)): n for n, (x, y) in slave.items()}
+    web = "".join(f"{900 + i}, {at[i, 0]}, {at[i + 1, 0]}, {at[i + 1, 1]}, {at[i, 1]}\n" for i in range(3))
+    for kind, extra in (("S4", f"*ELEMENT, TYPE=S4, ELSET=WEB\n{web}*SHELL SECTION, ELSET=WEB, MATERIAL=M\n1e-3"),
+                        ("M3D4", f"*ELEMENT, TYPE=M3D4, ELSET=WEB\n{web}*MEMBRANE SECTION, ELSET=WEB, MATERIAL=M\n1e-3"),
+                        ("*TRANSFORM", "*NSET, NSET=TR\n" + ", ".join(str(at[i, j]) for i in (0, 1, 2) for j in (1, 2)) +
+                         "\n*TRANSFORM, NSET=TR\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36")):
+        text, slave = abaqus_tie_rows_deck("3on2", extra)
+        err = abaqus_tie_rows_apart(shared["review_run"](text, f"tie_unlike_{kind.strip('*')}", dat_node_blocks), slave, "3on2")
+        ok = err < 1.5e-3
+        print(f"{'PASS' if ok else 'FAIL'}  tie_unlike_shared_nodes ({kind} on the slave nodes, 3 x 3 on 2 x 2): weights "
+              f"{err:.1e} off Abaqus 2026's of the plain tie at most (node to surface, before: 0.12)")
         failures += 0 if ok else 1
     return failures
 
@@ -14789,7 +14849,8 @@ def tie_skin_deck(merged, step, tri=False, membrane=False):
 def tie_matching_solid_deck(kind, merged, step):
     """A C3D8 block (4 x 2 x 1 cells) under a block of C3D4 (six per cell) or C3D6 (two per cell)
     ``kind`` whose base nodes sit on its top nodes: with ``merged`` the same nodes, else nodes of
-    their own tied by a *TIE (slave the upper block's base faces); ``step`` static or frequency."""
+    their own tied by a *TIE (slave the upper block's base faces); ``step`` static, frequency or pull (a
+    uniform tension, the sides free)."""
     nx, ny = 4, 2
     nid = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)
     X = {nid(i, j, k): (float(i), float(j), float(k)) for k in range(3) for j in range(ny + 1) for i in range(nx + 1)}
@@ -14828,44 +14889,56 @@ def tie_matching_solid_deck(kind, merged, step):
     out += ["*NSET, NSET=FIX", ", ".join(map(str, fix)), "*BOUNDARY", "FIX, 1, 3"]
     if step == "frequency":
         return "\n".join(out + ["*STEP", "*FREQUENCY", "6", "*END STEP"]) + "\n"
+    if step == "pull":
+        sides = [f"{n}, {k + 1}" for n, p in sorted(X.items()) for k in range(3) if p[k] == 0.0]
+        return "\n".join(out[:-2] + ["*BOUNDARY"] + sides + ["*STEP", "*STATIC", "*BOUNDARY"] + [
+            f"{n}, 3, 3, 0.002" for n, p in sorted(X.items()) if p[2] == 2.0] + ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]) + "\n"
     return "\n".join(out + ["*STEP", "*STATIC", "*CLOAD"] + [f"{n}, 3, -10." for n in tip] +
                       [f"{n}, 2, 3." for n in tip] + ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]) + "\n"
 
 
-@check("tie_node_matching", "ties whose slave nodes all sit on master nodes: an S3 skin on C3D8 faces, C3D4 and "
-       "C3D6 on C3D8, the nodal identities vs merged")
+@check("tie_node_matching", "ties whose slave nodes all sit on master nodes: the same faces (C3D8, an S4 skin) as "
+       "merged; triangles on quadrilaterals averaged, as Abaqus averages C3D10 faces: a uniform pull exact")
 def check_tie_node_matching(ccx, env, tmp, shared):
-    # Every tied slave node on a master node: a node-matching interface, written as the nodal
-    # identities u_s = u_m of the merged mesh whatever the face shapes.  The surface-to-surface
-    # weights of triangles on quadrilaterals smeared such a node over four (probed on 2.23 and
-    # 2.24 against the merged mesh: the S3 skin 3.5e-3 off in static, 4.5e-2 in frequency, 2.6e-2
-    # in buckling; C3D4 on C3D8 9.9e-3 / 3.4e-2 / 1.3e-2; C3D6 6.6e-3 / 3.8e-2 / 8.8e-3); now 0.
+    # Every tied slave node on a master node.  Where the faces are the same too, the averaged weights are
+    # u_s = u_m: the merged mesh.  Triangles on quadrilaterals are averaged like any other faces: Abaqus 2026 gives a
+    # C3D10 corner on a master corner 0.62 of it where the diagonals cross (reference case tie_rows_tet10; an S3 or
+    # C3D4 on a C3D8 face has not run there).  Such a joint carries a uniform pull exactly, which the merged
+    # mesh does not (a triangle and a quadrilateral share a uniform traction differently among their nodes: 7.6e-2
+    # off with C3D4, 0.11 with C3D6, as the converter's nodal identities were); under the other loads the merged mesh
+    # is a bound, not a reference.
     review_run = shared["review_run"]
     failures = 0
-    cases = [("S3 skin", step, lambda merged, step=step: tie_skin_deck(merged, step, tri=True))
-             for step in ("static", "frequency", "buckle")]
-    cases += [(f"{kind} on C3D8", step, lambda merged, kind=kind, step=step: tie_matching_solid_deck(kind, merged, step))
-              for kind in ("C3D4", "C3D6") for step in ("static", "frequency")]
-    for what, step, deck in cases:
+    cases = [("S4 skin, the same faces", step, lambda merged, step=step: tie_skin_deck(merged, step), 1e-7)
+             for step in ("static", "buckle")]
+    cases += [("S3 skin", step, lambda merged, step=step: tie_skin_deck(merged, step, tri=True), 0.03)
+              for step in ("static", "frequency", "buckle")]
+    cases += [(f"{kind} on C3D8", step, lambda merged, kind=kind, step=step: tie_matching_solid_deck(kind, merged, step), 0.03)
+              for kind in ("C3D4", "C3D6") for step in ("static", "frequency", "pull")]
+    for what, step, deck, tol in cases:
         title = "B U C K L I N G" if step == "buckle" else "E I G E N V A L U E   O U T P U T"
-        read = dat_displacements if step == "static" else (lambda p, title=title: dat_eigen_table(p, title))
+        read = dat_displacements if step in ("static", "pull") else (lambda p, title=title: dat_eigen_table(p, title))
         tag = "tie_match_" + re.sub(r"\W+", "_", what) + "_" + step
         got = [review_run(deck(merged), tag + ("_merged" if merged else ""), read) for merged in (False, True)]
         if not all(got):
             failures += 1
             continue
         a, b = got
+        if step == "pull":                      # (the exact answer, x and y free: a strain of 1e-3 along z)
+            b = {n: [-3e-4 * ((n - 1) % 5), -3e-4 * ((n - 1) // 5 % 3), 1e-3 * ((n - 1) // 15)] for n in b if n < 5001}
         written = open(os.path.join(tmp, f"{tag}.inp"), encoding="utf-8").read()
-        ident = "rule: matching nodes" in " ".join(written.split()) and not re.search(r"^\*TIE", written, re.M | re.I)
-        if step == "static":
+        ident = "rule: matching nodes" in " ".join(written.replace("\n**", " ").split())
+        rows = "*EQUATION" in written and not re.search(r"^\*TIE", written, re.M | re.I)
+        if step in ("static", "pull"):
             nodes = [n for n in b if n < 5001]
             scale = max(abs(x) for n in nodes for x in b[n])
             err = ccx_ratio(max(abs(x - y) for n in nodes for x, y in zip(a.get(n, [math.inf] * 3), b[n])), scale)
         else:
             err = eigen_apart(a, b)
-        ok = ident and err < 1e-7
-        print(f"{'PASS' if ok else 'FAIL'}  tie_node_matching ({what}, {step}): "
-              f"{'nodal identities' if ident else 'NOT the nodal identities'} vs merged, largest difference {err:.1e}")
+        same = "same faces" in what
+        ok = rows and ident == same and err < (1e-7 if step == "pull" else tol)
+        print(f"{'PASS' if ok else 'FAIL'}  tie_node_matching ({what}, {step}): {'nodal identities' if ident else 'averaged'}, "
+              f"largest difference from {'the exact answer' if step == 'pull' else 'the merged mesh'} {err:.1e}")
         failures += 0 if ok else 1
     return failures
 
@@ -22334,7 +22407,7 @@ def check_tie_2d_faces(ccx, env, tmp, shared):
                       for a, b in zip(g.get(n, [math.inf] * 3), v[:3]))
             moved = min(max(abs(x) for v in w.values() for x in v[:3]) for w in want)
             ok = err <= tol * moved and moved > 1e-5 and not runs[0][2] and \
-                "(u = sum N_i u_i of that face, Abaqus' node-to-surface rule: plane or axisymmetric" in runs[0][1]
+                ("node-to-surface rule: a tied contact pair" if pair else "with surface-to-surface weights") in runs[0][1]
             print(f"{'PASS' if ok else 'FAIL'}  tie_2d_faces_{tag} ({typ} strips, the upper's bottom faces "
                   f"tied to the lower's top{' by a TIED *CONTACT PAIR' if pair else ''}, nu {nu:g}, pulled along "
                   f"x, then y): its top nodes as the strips merged in both steps ({err:.1e} apart; |u| {moved:.4g} "

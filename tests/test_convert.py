@@ -35827,11 +35827,10 @@ def test_tie_rows_on_transformed_nodes_in_their_local_dofs():
     # its local axes: a turned slave node's rows are written along them, a turned master node goes
     # through its untransformed twin where one equation would hold several of its local DOFs (the
     # plain deck's displacements to the printed digits on 2.23 and 2.24, validate_with_ccx.py
-    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off), with
-    # node-to-surface weights
+    # tie_transformed_nodes; two axes swapped, without the rows' own frame: 58 % off), with the
+    # plain deck's weights
     plain = overhang_tie(0.0, allfaces=False)
-    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(
-        plain.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"))[0])}
+    want = {(rw[0][0], rw[0][1]): rw[1:] for rw in _eq_rows(convert_str(plain)[0])}
     ax = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
     body, conv, rep = convert_str(plain.replace("*TIE, NAME=T\n", "*NSET, NSET=TR\n60\n*TRANSFORM, NSET=TR\n"
                                                 "0., 1., 0., -1., 0., 0.\n*TIE, NAME=T\n"))
@@ -36277,12 +36276,13 @@ def test_tie_of_membranes_and_of_nodes_shared_with_shells_by_equations():
     body, conv, rep = convert_str(LM4_SKIN + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
     (plan,) = conv.summary().tie_equations
     assert plan["slaves"] == (1, 2, 4, 5) and "*TIE" not in "\n".join(_live(body)) and not conv.reduced_physics
-    assert "a slave on membranes" in rep.text() or "matching nodes" in rep.text()
-    # weights as ccx's own tie's on unlike meshes (node to surface; a solid slave alone: surface to surface)
+    assert "4 with surface-to-surface weights" in " ".join(rep.text().split())
+    # the averaged weights on unlike meshes (a slave inside one master face: that face's own functions)
     off = LM4_SKIN.replace("2, 1., 0., 0.\n", "2, 0.6, 0., 0.\n").replace("5, 1., 1., 0.\n", "5, 0.6, 1., 0.\n")
     _, conv, rep = convert_str(off + "*Tie, name=T1\nMS, BS\n" + LM4_STEP)
     row = next(rw for rw in conv.summary().tie_equations[0]["rows"] if rw[0][:2] == (2, 1))
-    assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "a slave on membranes" in rep.text()
+    assert {n: round(-c, 9) for n, _d, c in row[1:]} == {105: 0.4, 106: 0.6} and "4 with surface-to-surface weights" in \
+        " ".join(rep.text().split())
     # solid faces whose nodes a shell shares; a web of an unread section, or a
     # truss on such a node: as before
     web = _tie_two_blocks() + "{}*Step\n*Static\n*End Step\n"
@@ -36987,8 +36987,8 @@ def test_tie_surface_to_surface_weights():
     # Abaqus/Standard's default tie is surface-to-surface: the master averaged over each slave
     # node's share of the slave surface (dual mortar): each row a partition of unity that
     # reproduces a linear field (the patch test: 4 % for node-to-surface rows on unlike meshes,
-    # probed), the master nodes under the node's slave faces; at the slave surface's edge (part
-    # of a face off the master) a node keeps its node-to-surface row, counted in the note
+    # probed), the master nodes under the node's slave faces; the last faces, half off the master, take
+    # no part: their inner nodes have the faces beside them
     deck = overhang_tie(0.0, allfaces=False)
     rows = _mortar_rows(deck)
     xyz = _node_xyz(convert_str(deck)[0])
@@ -37000,8 +37000,8 @@ def test_tie_surface_to_surface_weights():
         longer += len(ws) > 4
     assert longer >= 5
     notes = " ".join(convert_str(deck)[2].text().split())
-    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 28 with " \
-        "surface-to-surface weights" in notes and ", 7 node to surface" in notes, notes
+    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 35 with " \
+        "surface-to-surface weights" in notes and " node to surface (" not in notes, notes
     # node to surface where Abaqus ties so: TYPE=NODE TO SURFACE, a tied pair without
     # TYPE=SURFACE TO SURFACE, an Abaqus/Explicit deck: rows of at most 4 terms (a face's nodes)
     n2s = (deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"),
@@ -37011,12 +37011,65 @@ def test_tie_surface_to_surface_weights():
         assert rows_ok(d), d[-200:]
 
 
+def _measured_rows(case, extra=""):
+    """The largest difference of a deck of validate_with_ccx.py abaqus_tie_rows_deck's written tie weights along the
+    normal from Abaqus 2026's, as the check compares the displacements ccx gives."""
+    import validate_with_ccx as V
+    text, slave = V.abaqus_tie_rows_deck(case, extra)
+    up = 2 if case == "plane" else 3
+    # (the master's top nodes in the order of the steps, y first, then x; their written rows)
+    body, xyz = convert_str(text)[0], _node_xyz(text)
+    top = sorted((n for n, p in xyz.items() if n not in slave and abs(p[up - 1] - 1.0) < 1e-9 and n < min(slave)),
+                 key=lambda n: (xyz[n][1] if up == 3 else 0.0, xyz[n][0]))
+    rows = {}
+    for rw in _eq_rows(body):                   # (a row's first term may be a master node's)
+        own = [(n, d, c) for n, d, c in rw if n in slave and d <= 3]
+        if len(own) == 1 and own[0][1] == up:
+            rows[own[0][0]] = {n: -c / own[0][2] for n, d, c in rw if n not in slave}
+    blocks = [{n: [ws.get(m, 0.0)] * 3 for n, ws in rows.items()} for m in top]
+    return V.abaqus_tie_rows_apart(blocks, slave, case), body
+
+
+def test_tie_weights_are_abaqus_2026s_measured_ones():
+    # reference cases tie_rows_3on2, _tet10, _plane (Abaqus 2026): each slave node's weights on the master nodes; the
+    # shape functions of the nearest master point were 0.084 (CPE4) and 0.51 off (C3D10, diagonals crossing)
+    for case, tol in (("3on2", 1.5e-3), ("tet10", 0.03), ("plane", 6e-4)):
+        apart, body = _measured_rows(case)
+        assert apart < tol and not re.search(r"^\*TIE", body, re.M), (case, apart)
+
+
+def test_tie_patch_of_every_face_pair_carries_a_linear_field():
+    # each row sums to 1 and reproduces a linear field; the rows' transposes give the master a uniform traction's
+    # nodal loads (an 8-node face's: -1/12 of its area at a corner, 1/3 at a midside node), so a uniform pull is exact
+    # on any pair (validate_with_ccx.py tie_node_matching's pull): 1 to 9 % off on 6- and 8-node faces before.  Slaves
+    # that halve or thirds the master, then the coarse side as the slave
+    for ns, swap in ((1, False), (3, False), (2, True), (3, True)):
+        deck = _quadratic_blocks(ns)
+        for line in [ln for ln in deck.splitlines() if ln.replace(" ", "").upper() == "SL,MAS"] if swap else ():
+            deck = deck.replace(line + "\n", "MAS, SL\n")
+        rows, xyz = _mortar_rows(deck), _node_xyz(convert_str(deck)[0])
+        load: dict = {}
+        cells = ns if not swap else 1
+        for n, ws in rows.items():
+            assert abs(sum(ws.values()) - 1.0) < 1e-9
+            assert math.dist([sum(w * xyz[m][k] for m, w in ws.items()) for k in range(3)], xyz[n]) < 1e-9, (n, ws)
+            u, v = (round(2 * cells * c) for c in xyz[n][:2])
+            faces = (1 if u in (0, 2 * cells) else 2 - u % 2) * (1 if v in (0, 2 * cells) else 2 - v % 2)
+            f = (1 / 3 if u % 2 or v % 2 else -1 / 12) * faces / cells ** 2
+            for m, w in ws.items():
+                load[m] = load.get(m, 0.0) + w * f
+        cells = 1 if not swap else ns
+        for m, f in load.items():
+            u, v = (round(2 * cells * c) for c in xyz[m][:2])
+            faces = (1 if u in (0, 2 * cells) else 2 - u % 2) * (1 if v in (0, 2 * cells) else 2 - v % 2)
+            assert abs(f - (1 / 3 if u % 2 or v % 2 else -1 / 12) * faces / cells ** 2) < 1e-9, (ns, swap, m, f)
+        assert abs(sum(load.values()) - 1.0) < 1e-9
+
+
 def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
-    # solid slave faces that share nodes with a shell or membrane, and ties with a tied node that
-    # has a *TRANSFORM, keep the node-to-surface weights of ccx's own *TIE, which carried them
-    # before (validate_with_ccx.py tie_unlike_shared_nodes: nearer the fine mesh in shear and
-    # frequency on the usual meshes); a shell, membrane or *TRANSFORM on nodes that are not tied
-    # changes nothing: the surface-to-surface weights of every solid tie
+    # slave faces that share nodes with a shell or membrane, and nodes with a *TRANSFORM, have the
+    # surface-to-surface weights of the plain tie: Abaqus' manual makes no exception, and its measured ones
+    # are averages on every kind of face (validate_with_ccx.py tie_unlike_shared_nodes)
     deck = _skewed_tie(0.0)
     xyz = _node_xyz(convert_str(deck)[0])
     at = {tuple(round(c, 6) for c in q): n for n, q in xyz.items() if n > 50}       # (the plate's nodes)
@@ -37032,19 +37085,17 @@ def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
     side = [[at[a, 0.0, 0.0], at[b, 0.0, 0.0], at[b, 0.0, 0.5], at[a, 0.0, 0.5]] for a, b in ((0.4, 0.8), (0.8, 1.2))]
     face = [[at[0.4, 0.4, z], at[0.8, 0.4, z], at[0.8, 0.8, z], at[0.4, 0.8, z]] for z in (0.0, 0.5)]
     tr = "*NSET, NSET=TR\n%d\n*TRANSFORM, NSET=TR\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n"
-    shared, turned = "solid faces sharing nodes with shells or membranes", "a tied node with a *TRANSFORM"
-    for extra, why in ((sheet("S4", side), shared), (sheet("M3D4", side, "MEMBRANE"), shared), (sheet("S4", face[:1]), shared),
-                       (sheet("S4", face[1:]), ""), (tr % at[0.8, 0.8, 0.5], ""), (tr % low[0.0, 0.0, -1.0], "")):
+    for extra in (sheet("S4", side), sheet("M3D4", side, "MEMBRANE"), sheet("S4", face[:1]), sheet("S4", face[1:]),
+                  tr % at[0.8, 0.8, 0.5], tr % low[0.0, 0.0, -1.0]):
         body, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", extra + "*TIE, NAME=T\n"))
         rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == 1}
-        assert rows == (n2s if why else s2s) and not conv.reduced_physics, extra
-        assert conv.summary().tie_equations[0]["averaged"] == (not why)
-        assert not why or f"node-to-surface rule: {why})" in " ".join(rep.text().split()), extra
+        assert rows == s2s and not conv.reduced_physics, extra
+        assert conv.summary().tie_equations[0]["averaged"]
     # (a turned slave or master node: rows in local DOFs, so the weights by the note and the number of nodes)
     for n in (at[0.8, 0.8, 0.0], low[1.0, 1.0, 0.0]):
         _, conv, rep = convert_str(deck.replace("*TIE, NAME=T\n", tr % n + "*TIE, NAME=T\n"))
-        assert f"node-to-surface rule: {turned})" in " ".join(rep.text().split())
-        assert not conv.summary().tie_equations[0]["averaged"] and not conv.reduced_physics
+        assert "36 with surface-to-surface weights" in " ".join(rep.text().split())
+        assert conv.summary().tie_equations[0]["averaged"] and not conv.reduced_physics
 
 
 def rows_ok(deck):
@@ -37113,10 +37164,12 @@ def test_tie_note_says_why_node_to_surface():
     # the note of a tie written with node-to-surface weights says why
     deck = overhang_tie(0.0, allfaces=False)
     for d, why in ((deck.replace("*TIE, NAME=T\n", "*TIE, NAME=T, TYPE=NODE TO SURFACE\n"), "TYPE=NODE TO SURFACE"),
-                   (_quadratic_blocks(3), "quadratic faces"),
                    (deck.replace("*TIE, NAME=T\n", "*SURFACE INTERACTION, NAME=SI\n*CONTACT PAIR, INTERACTION=SI, TIED, "
                                  "ADJUST=0.07\n"), "a tied contact pair (its default)")):
         assert f"Abaqus' node-to-surface rule: {why})" in " ".join(convert_str(d)[2].text().split()), why
+    # 8-node faces are averaged too (Abaqus 2026 averages 6-node ones: tie_rows_tet10)
+    text = " ".join(convert_str(_quadratic_blocks(3))[2].text().split())
+    assert "40 with surface-to-surface weights" in text and "node-to-surface rule" not in text
 
 
 def _curved_tie(ns, nm):
@@ -37149,8 +37202,8 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     # (the review): a node whose row point lies farther than a quarter of the tolerance from its
     # nearest master point keeps the node-to-surface row and ADJUST, counted; a finer slave does not.
     # The tie's note says the slave is coarser (Abaqus advises the finer surface as the slave)
-    # (2 on 21 segments: the middle slave nodes lie on no master node; 2 on 20 all do: matching
-    # nodes, the nodal identities, still noted as coarser)
+    # (2 on 21 segments: the middle slave nodes lie on no master node; 2 on 20 all do: the same rows as
+    # the nodal identities)
     body, _, rep = convert_str(_curved_tie(2, 21))
     text = " ".join(rep.text().split())
     assert "6 slave node(s) tied within the position tolerance of their nearest master point, 0 with " \
@@ -37160,13 +37213,14 @@ def test_tie_coarse_slave_on_a_curved_master_keeps_node_to_surface():
     deck = _curved_tie(2, 20)
     body, _, rep = convert_str(deck)
     text = " ".join(rep.text().split())
-    assert "rule: matching nodes" in text and "the slave surface SL is coarser than its master MAS" in text
+    assert "0 with surface-to-surface weights" in text and "the slave surface SL is coarser than its master MAS" in text
+    assert all(len(rw) == 2 for rw in _eq_rows(body))
     src = {int(ln.split(",")[0]): tuple(float(x) for x in ln.split(",")[1:4]) for ln in deck.split("*ELEMENT")[0].splitlines()[3:]}
     xyz = _node_xyz(body)
     assert all(math.dist(xyz[n], src[n]) < 1e-9 for n in src)          # (on the master already: not moved)
     _, _, rep = convert_str(_curved_tie(16, 20))
     text = " ".join(rep.text().split())
-    assert "with surface-to-surface weights" in text and ", 0 whose averaged point lies farther" in text
+    assert "34 with surface-to-surface weights" in text and "whose averaged point lies farther" not in text
     assert "is coarser than its master" not in text
 
 
@@ -37206,8 +37260,8 @@ def test_tie_of_shell_slaves_on_solid_faces_by_equations():
            "*Surface, name=TOP\n41, S2\n*Tie, name=T1\nFOOT, TOP\n")
     _, conv, rep = convert_str(tee)
     assert _tie_notes(rep) == [("*TIE T1", 2, 0, 0.141421)] and "rule: shell edges" in rep.text()
-    # today's forms stay: nodes off the face (a rigid offset), a section OFFSET (knots), a step
-    # solving for temperatures (no shell temperature)
+    # ccx's *TIE stays: nodes off the face whose side touches it, weighed by their nearest points (ccx ties
+    # the shell's face there, as merged bricks), a section OFFSET (knots)
     for deck in (_skin(z="-0.05"), _skin(off=", offset=0.5")):
         body, _, rep = convert_str(deck)
         assert not _tie_notes(rep) and any(ln.startswith("*TIE") for ln in body.splitlines())
@@ -37232,20 +37286,24 @@ def test_face_nearest_far_from_the_origin():
 
 
 def test_tie_of_node_matching_faces_writes_nodal_identities():
-    # every tied slave node on a master node (within 1e-4 of the master facet size): the nodal
-    # identities u_s = u_m of a merged mesh, whatever the face shapes; the mortar weights of
-    # triangles on quadrilaterals smeared such a node over four (probed: S3 skins 3.5e-3 off the
-    # merged mesh in static, 4.5e-2 in frequency; C3D4 / C3D6 on C3D8 9.9e-3 / 6.6e-3; now 0)
+    # every tied slave node on a master node (within 1e-4 of the master facet size), the faces the same: the
+    # nodal identities u_s = u_m of a merged mesh.  Other faces on the same nodes are averaged, as Abaqus 2026
+    # averages a C3D10 corner on a master corner (tie_rows_tet10: 0.62 of it): triangles on a quadrilateral's
+    # nodes carry a uniform pull exactly, which a merged mesh does not (C3D4 on C3D8 7.6e-2 off)
+    _, conv, rep = convert_str(_skin())
+    assert "rule: matching nodes" in rep.text() and all(len(r) == 2 for r in conv.summary().tie_equations[0]["rows"])
     tri = _skin().replace("*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n",
                           "*Element, type=S4, elset=SH\n1, 1, 2, 5, 4\n*Element, type=S3, elset=SH\n"
                           "2, 2, 3, 6\n3, 2, 6, 5\n").replace("*Elset, elset=END\n2\n", "*Elset, elset=END\n2, 3\n")
     assert tri != _skin()
     body, conv, rep = convert_str(tri)
-    rows = _eq_rows(body)
-    assert len(rows) == 12 and not [r for r in conv.reduced_physics if "TIE" in r]      # (S3 itself: flagged)
-    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(2, 15), (3, 16), (6, 17), (5, 18)] * 3)
-    assert all(len(r) == 2 and r[0][2] == 1.0 and r[1][2] == -1.0 and r[0][1] == r[1][1] for r in rows)
-    assert "rule: matching nodes" in " ".join(rep.text().split())
+    assert not [r for r in conv.reduced_physics if "TIE" in r]                          # (S3 itself: flagged)
+    # (by hand: x y fitted by least squares on the triangle (0, 0), (1, 0), (1, 1) is -0.15, 0.05 and 0.85 at its corners,
+    # so the triangle's right angle keeps 0.95 of its master node, an end of the diagonal 0.85)
+    want = {3: {15: 0.05, 16: 0.95, 17: 0.05, 18: -0.05}, 6: {15: -0.15, 16: 0.15, 17: 0.85, 18: 0.15}}
+    got = {r[0][0]: {n: round(-c, 6) for n, _d, c in r[1:]} for r in _eq_rows(body) if r[0][1] == 3}
+    assert {n: got[n] for n in want} == want and set(got) == {2, 3, 5, 6}, got
+    assert "4 with surface-to-surface weights" in " ".join(rep.text().split())
     # solids: a C3D8 cell's top face, six C3D4 on it on nodes of their own at the same points
     hexa = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
             "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, 1., 0., 1.\n13, 1., 1., 1.\n14, 0., 1., 1.\n"
@@ -37258,8 +37316,7 @@ def test_tie_of_node_matching_faces_writes_nodal_identities():
             "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Cload\n17, 1, 1.\n*End Step\n")
     body, conv, rep = convert_str(hexa)
     rows = _eq_rows(body)
-    assert sorted((r[0][0], r[1][0]) for r in rows) == sorted([(11, 5), (12, 6), (13, 7), (14, 8)] * 3)
-    assert all(len(r) == 2 for r in rows) and "rule: matching nodes" in " ".join(rep.text().split())
+    assert len(rows) == 12 and all(len(r) == 5 for r in rows) and "matching nodes" not in rep.text()
     # a partly matching interface keeps the surface-to-surface weights (the patch decks)
     _, _, rep = convert_str(_skewed_tie(0.2, 0.0))
     assert "with surface-to-surface weights" in rep.text() and "matching nodes" not in rep.text()

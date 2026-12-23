@@ -77,6 +77,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   short sentence that says what was done, with the detail after it. Messages that
   `--brief` now cuts earlier keep what ccx does, or what helps, in that sentence. The full report
   says the same as before, and no converted card changes.
+* **Ties across unlike meshes now have the weights measured on Abaqus 2026.** Abaqus joins two
+  meshes that do not match by averaging the coarser side over each slave face; its manual does not
+  say how. The rule was read from Abaqus runs, and the converter now writes it for every kind of
+  tie it writes as equations. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
+  axisymmetric elements, of membranes, and of parts that share the tied nodes with a shell or have a
+  local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
+  to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
+  the same nodes change too: Abaqus averages there, and a merged mesh is the less exact of the two.
 
 ### Details
 
@@ -107,13 +115,7 @@ entries. The GitHub release notes use the same section. A version with many chan
     nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
     before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
     the merged answer to 1e-9 in axisymmetric models too.
-  * *Weights.* The ties of the last two points (a tied node with a `*TRANSFORM`; membranes, solid
-    faces that share nodes with a shell or membrane, plane elements) keep the node-to-surface
-    weights of ccx's own tie, so on unlike meshes too their answers without a boundary condition
-    stay as they were. On those with a `*TRANSFORM` or shared nodes the surface-to-surface weights
-    of the other solid ties were measured, on meshes of 3 on 4 to 12 on 16 elements: up to 2.2
-    times farther from a fine mesh in shear on the coarser ones, nearer when pulled apart. New
-    check `tie_unlike_shared_nodes`.
+  * *Weights.* On unlike meshes these ties have the weights measured on Abaqus 2026 (below).
   * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
     counts only the master nodes a slave node is tied to, not the whole surface.
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
@@ -320,6 +322,26 @@ entries. The GitHub release notes use the same section. A version with many chan
   not square to a global axis (flagged since the frequency warning above). Its converted cards are
   unchanged. The corpus now has 180 decks that solve the deck's own physics and 59 that solve with
   reduced physics.
+
+* **Surface-to-surface tie weights as measured on Abaqus 2026.** On each slave face the master's
+  displacement is fitted by the slave face's own shape functions (least squares over the face); a
+  node takes the mean of its slave faces' values, weighed by the integral of its function on each. On
+  linear faces this is the dual mortar form already written. The largest difference of a weight from
+  Abaqus', before and now, the same on ccx 2.23 and 2.24:
+  * `C3D8` faces, 3 on 2 and 2 on 3: 1.3e-3 and 1.4e-3, unchanged (Abaqus' own integration).
+  * `C3D10` faces whose diagonals cross: 0.51, now 0.026.
+  * `CPE4` edges, 3 on 2: 0.084, now 5.2e-4.
+  * `C3D20` faces that halve the master's, node to surface, and two tied cubes: to 7e-5, unchanged.
+
+  By analogy, since the manual makes no exception and no run decides: membranes, solid faces that
+  share nodes with shells or membranes, nodes with a `*TRANSFORM`, axisymmetric edges (weighed by the
+  radius), 8-node faces that do not nest. A uniform pull across 24 pairs of element types and meshes
+  is exact (0.9 to 9 % off before with quadratic faces, 0.5 to 4.8 % on plane edges). Nodal
+  identities, u = u_m, are kept only where the two surfaces have the same faces: `C3D4` and `C3D6` on
+  the nodes of `C3D8` faces are averaged (against the merged mesh, which is itself 7.6 % and 11 % off
+  a uniform pull there, up to 3 % off). New check `abaqus_tie_rows`; `tie_unlike_shared_nodes`,
+  `tie_node_matching`, `tie_2d_faces` and `tie_slave_trimmed` now compare with Abaqus' rule or its
+  numbers instead of a merged mesh.
 
 ## 1.8.1 (November 2026)
 
