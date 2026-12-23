@@ -25944,49 +25944,80 @@ def check_offset_shell_ties(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
-@check("offset_knots_nlgeom", "supports and loads of shells with a section OFFSET in an NLGEOM step: a strip clamped at one end "
-       "and pinned at the other against bricks, and beside a clamped strip, whose mean rotations spoil ccx's knots; "
-       "beside a rigid body on shell nodes, a turned support or an equation the midsurface, flagged")
-def check_offset_knots_nlgeom(ccx, env, tmp, shared):
-    # an S4 strip is its own expansion in bricks (1e-3); the rest is one deck's strip against another's
+@check("offset_knots_iterated", "supports and loads of shells with a section OFFSET in steps ccx iterates: a pinned strip under "
+       "NLGEOM, beside two bodies in contact and yielding, beside a clamped strip and a rigid body, with a turned support, pulled "
+       "by equations, of two sections, against bricks; with face-to-face contact and equations the midsurface, flagged")
+def check_offset_knots_iterated(ccx, env, tmp, shared):
+    # an S4 strip is its own expansion in bricks (tolerance 1e-3; 1e-4 against another strip's deck).  ccx writes the
+    # mean of the section over a held node's displacement; without the counterweight beams the decks with contact and
+    # with yielding stop on 2.23 and 2.24
     def beside(tail=()):                    # a second strip, on plain nodes
         return ["*NODE"] + [f"{8001 + 100 * j + i}, {i / 2}, {5 + j}, 0." for j in range(2) for i in range(3)] + [
             "9000, 2., 5.5, 0.", "*ELEMENT, TYPE=S4, ELSET=EB", "8001, 8001, 8002, 8102, 8101", "8002, 8002, 8003, 8103, 8102",
             "*SHELL SECTION, ELSET=EB, MATERIAL=M", "0.1", "*BOUNDARY", "8001, 1, 6", "8101, 1, 6", *tail]
-    rigid = ["*NSET, NSET=NB", "8003, 8103", "*RIGID BODY, REF NODE=9000, PIN NSET=NB"]
-    press, pull = ["0.1, 1.", "*DLOAD", "EALL, P, 0.01"], ["0.1, 1.", "*CLOAD", "RIGHT, 1, 1."]
-    pins, clamp = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
-    turned = ["*TRANSFORM, NSET=RIGHT", "0.8, 0.6, 0., -0.6, 0.8, 0."]
-    equation = [t for n in (21, 1021, 2021) for t in ("*EQUATION", "2", f"{n}, 1, 1., 9000, 1, -1.")]
-    mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
 
-    def run(name, bc, load, flag=False, **how):
-        deck = abaqus_offset_strip(bc, load, nl=", NLGEOM", **how)
-        got = shared["review_run"](deck, "offset_nl_" + re.sub(r"\W+", "_", name), mid)
+    def touching(form):                     # two cubes, pushed together
+        out = [x for b, z in ((7000, 0), (7100, 1)) for x in ["*NODE"] + [
+            f"{b + 4 * k + m + 1}, {20 + x}, {y}, {z + k}" for k in (0, 1) for m, (x, y) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))] + [
+            f"*ELEMENT, TYPE=C3D8, ELSET=Q{b}", ", ".join(str(x) for x in [b] + [b + m + 1 for m in range(8)]),
+            f"*SOLID SECTION, ELSET=Q{b}, MATERIAL=M", "*NSET, NSET=NQ", f"{b + 1}, {b + 2}, {b + 3}, {b + 4}, {b + 5}, {b + 6}, {b + 7}, {b + 8}"]]
+        return out + ["*SURFACE, NAME=CM", "7000, S2", "*SURFACE, NAME=CS", "7100, S1", "*SURFACE INTERACTION, NAME=I",
+                      "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1e7", f"*CONTACT PAIR, INTERACTION=I, TYPE={form}", "CS, CM",
+                      "*BOUNDARY", "NQ, 1, 2", "7001, 3, 3", "7002, 3, 3", "7003, 3, 3", "7004, 3, 3"]
+    push = ["*BOUNDARY"] + [f"710{m}, 3, 3, -0.001" for m in (5, 6, 7, 8)]
+    rigid = ["*NSET, NSET=NB", "8003, 8103", "*RIGID BODY, REF NODE=9000, PIN NSET=NB"]
+    press, brick = ["*DLOAD", "EALL, P, 0.01"], ["*DSLOAD", "TOP, P, -0.01"]
+    pins, clamp = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
+    root = [f"{100000 * k + 1000 * j + 1}, 1, 3" for k in range(2) for j in range(3)]
+    turned = ["*TRANSFORM, NSET=RIGHT", "0.8, 0.6, 0., -0.6, 0.8, 0."]
+    equation = ["*NODE", "9000, 12., 0., 0."] + [t for n in (21, 1021, 2021) for t in ("*EQUATION", "2", f"{n}, 1, 1., 9000, 1, -1.")]
+    soft = ["*PLASTIC", "25., 0.", "1025., 0.1"]
+    thick = ["*ELSET, ELSET=EHALF, GENERATE", "11, 20, 1", "31, 40, 1", "*SHELL SECTION, ELSET=EHALF, MATERIAL=M, OFFSET=-0.25", "0.2"]
+    face, node = touching("SURFACE TO SURFACE"), touching("NODE TO SURFACE")
+    mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
+    bad: list = []
+
+    def run(name, bc, load, line=(), nl=", NLGEOM", flag=False, **how):
+        deck = abaqus_offset_strip(bc, ["0.1, 1.", *load], nl=nl, line=line, **how)
+        got = shared["review_run"](deck, "offset_it_" + re.sub(r"\W+", "_", name), mid)
         flags = [r for r in A.convert_text(deck, ccx_version=TARGET).reduced_physics if "with an OFFSET (ccx takes them at the midsurface)" in r]
         if bool(flags) != flag:
             bad.append(f"{name} {'not ' if flag else ''}flagged")
         return got or [math.nan] * 2
-    bad: list = []
-    whole = [f"{100000 * k + 1000 * j + 1}, 1, 3" for k in range(2) for j in range(3)] + ["RIGHT, 1, 3"]
-    bricks = run("bricks", whole, ["0.1, 1.", "*DSLOAD", "TOP, P, -0.01"], typ="C3D8I")
-    pinned, flat = run("pinned", pins, press), run("pinned, no offset", pins, press, offset="0.")
-    pulled = run("pulled", clamp, pull)
-    runs = [("clamped and pinned", run("clamped and pinned", clamp + pins[1:], press)[0], bricks[0], 1e-3),
-            ("beside a clamped strip", run("beside a clamped strip", pins, press, line=beside())[0], pinned[0], 1e-4),
-            ("pulled beside a rigid body", run("pulled beside a rigid body", clamp, pull, line=beside(rigid))[1], pulled[1], 1e-4),
-            ("beside a rigid body", run("beside a rigid body", pins, press, True, line=beside(rigid))[0], flat[0], 1e-4),
-            ("turned support", run("turned support", pins, press, True, line=turned)[0], flat[0], 1e-4),
-            ("pulled by equations", run("pulled by equations", clamp, ["0.1, 1.", "*CLOAD", "9000, 1, 3."], True,
-                                        line=["*NODE", "9000, 12., 0., 0.", *equation, "*BOUNDARY", "9000, 2, 3"])[1], None, 1e-9)]
-    for name, got, want, tol in runs:
-        err = abs(got) if want is None else abs(ccx_ratio(got, want) - 1)
+    pull = ["*CLOAD", "9000, 1, 3."]
+    pinned = run("pinned", pins, press)
+    want = {k: run("bricks " + k, bc, brick, line, nl, typ="C3D8I") for k, bc, line, nl in (
+        ("pinned", pins, (), ", NLGEOM"), ("clamped", root + pins[1:], (), ", NLGEOM"), ("linear", pins, (), ""), ("yielding", pins, soft, ""))}
+    drawn = run("bricks pulled", root, pull, equation + ["*BOUNDARY", "9000, 2, 3"], typ="C3D8I")
+    runs = [("pinned", pinned[0], want["pinned"][0], 1e-3),
+            ("clamped and pinned", run("clamped and pinned", clamp + pins[1:], press)[0], want["clamped"][0], 1e-3),
+            ("beside contact", run("beside contact", pins, push + press, face, "")[0], want["linear"][0], 1e-3),
+            ("beside node-to-face contact", run("beside node-to-face contact", pins, push + press, node, "")[0], want["linear"][0], 1e-3),
+            ("beside contact, NLGEOM", run("beside contact, NLGEOM", pins, push + press, face)[0], pinned[0], 1e-3),
+            ("yielding", run("yielding", pins, press, soft, "")[0], want["yielding"][0], 2e-3),
+            ("beside a clamped strip", run("beside a clamped strip", pins, press, beside())[0], pinned[0], 1e-4),
+            ("beside a rigid body", run("beside a rigid body", pins, press, beside(rigid))[0], pinned[0], 1e-4),
+            ("turned support", run("turned support", pins, press, turned)[0], pinned[0], 1e-4),
+            ("pulled by equations", run("pulled by equations", clamp, pull, equation + ["*BOUNDARY", "9000, 2, 3"])[1], drawn[1], 1e-3),
+            ("equations, node-to-face contact", run("equations, node-to-face contact", clamp, push + pull, equation + [
+                "*BOUNDARY", "9000, 2, 3"] + node)[1], drawn[1], 1e-3),
+            ("equations, face-to-face contact", run("equations, face-to-face contact", clamp, push + pull, equation + [
+                "*BOUNDARY", "9000, 2, 3"] + face, flag=True)[1], None, 1e-9)]
+    # two sections that meet on one plane, held there too: the turn about the normal has no stiffness
+    halves = [run("two sections" + x, pins + ["NMEET, 1, 3"], press, ["*NSET, NSET=NMEET", "11, 1011, 2011"] + thick, nl, typ="S8R" if x else "S4")
+              for x, nl in (("", ", NLGEOM"), (" S8R", ", NLGEOM"))]
+    if any(not abs(u) < math.inf for h in halves for u in h):
+        bad.append("two sections stopped")
+    for name, got, right, tol in runs:
+        err = abs(got) if right is None else abs(ccx_ratio(got, right) - 1)
         if not err < tol:
-            bad.append(f"{name} {got} for {want}")
-    print(f"{'FAIL' if bad else 'PASS'}  offset_knots_nlgeom (a strip with OFFSET=SPOS, NLGEOM): clamped and pinned "
-          f"{runs[0][1]:.5g}, bricks {bricks[0]:.5g}; pinned {pinned[0]:.5g}, the same beside a clamped strip "
-          f"{runs[1][1]:.5g}; beside a rigid body on shell nodes or with a turned support as without an offset, "
-          f"{flat[0]:.5g}, flagged" + (f"; {'; '.join(bad)}" if bad else ""))
+            bad.append(f"{name} {got} for {right}")
+    by = {r[0]: r[1] for r in runs}
+    print(f"{'FAIL' if bad else 'PASS'}  offset_knots_iterated (a strip with OFFSET=SPOS, bricks in brackets): NLGEOM pinned "
+          f"{pinned[0]:.5g} ({want['pinned'][0]:.5g}), clamped and pinned {by['clamped and pinned']:.5g} ({want['clamped'][0]:.5g}); beside "
+          f"contact {by['beside contact']:.5g} ({want['linear'][0]:.5g}); yielding {by['yielding']:.5g} ({want['yielding'][0]:.5g}); pulled by "
+          f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged"
+          + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
 

@@ -38344,10 +38344,11 @@ class _Constraints:
         a = fmt_num(self._knot_a)
         thermal = [] if self._knot_k is None else \
             ["*CONDUCTIVITY", fmt_num(self._knot_k), "*SPECIFIC HEAT", "0."]
+        beams = [(f"{KNOT_SET}_A" if self._knot_balance else KNOT_SET, "1., -1., 0.", "")] + [
+            (name, way, f", OFFSET1={shift}") for name, way, shift in self._knot_balance]
         return [f"*MATERIAL, NAME={KNOT_SET}", "*ELASTIC", f"{short_real(self._knot_e, 12)}, 0.",
-                "*DENSITY", "0."] + thermal + [
-                f"*BEAM SECTION, ELSET={KNOT_SET}, MATERIAL={KNOT_SET}, SECTION=RECT",
-                f"{a}, {a}", "1., -1., 0."]
+                "*DENSITY", "0."] + thermal + [x for name, way, shift in beams for x in (
+                    f"*BEAM SECTION, ELSET={name}, MATERIAL={KNOT_SET}, SECTION=RECT{shift}", f"{a}, {a}", way)]
 
     def _rotation_ties(self, members: Sequence[int], target: int, offset: int,
                        dofs: Sequence[int] = (4, 5, 6),
@@ -41392,6 +41393,13 @@ class _Constraints:
         digits (S4, S8R 6e-4; static, *FREQUENCY; NLGEOM 6e-5, *DYNAMIC 1e-4; probed on 2.23 and 2.24).
         Ties of shells that stay ccx's *TIE (_shell_tie_points): slave nodes tied as nodes count as a
         connection, those tied by their shells' faces get no knot (warned, reduced physics).
+        In a deck with a step ccx iterates (NLGEOM, contact, plasticity) the knots need a counterweight
+        (_plan_offset_knot_balance).  Two kinds of nodes get no knot there (at the midsurface as without
+        an offset, warned, reduced physics): held or eliminated ones whose section the converter cannot
+        weigh (_knot_levers: *NODAL THICKNESS, *NORMAL, *MODEL CHANGE); and, with face-to-face contact in
+        the deck, the shells' nodes that an equation, a tie or a turned support eliminates: ccx expands
+        MPCs that depend on others in an increment's first iteration only there (nonlingeo.c: mortar 1
+        skips remastruct), and loses them in the next (exit 255, or a wrong answer without a message).
         Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
         beams (ccx stops on any B31 there): warned, reduced physics."""
         if not self._mechanical or getattr(self.opt, "solid_dof", False):
@@ -41468,29 +41476,42 @@ class _Constraints:
         for n in sorted((tied & plain) - set(need)):
             if turns(n, (1, 2, 3), states or [{}]):
                 need[n] = "connection"
-        at_node, by_face, joined = self._shell_tie_points(blocks, plain)
+        at_node, by_face = self._shell_tie_points(blocks, plain)
         for n in sorted(at_node - set(need)):
             if turns(n, (1, 2, 3), states or [{}]):
                 need[n] = "connection"
-        if need and self._offset_knots_turn():
-            # (what ccx's iterated steps do with such knots: _plan_offset_rotation_knots.  The shells of
-            # such a node stay plain with all their nodes, so that loads and supports act in one surface)
-            bad = (self._first_equation_nodes(blocks) & set(need)) | joined
-            if self._recascaded(blocks, set(need)):
-                bad |= {n for st in states for n, _d in st if n in need}
-            left = sorted(self._joined_nodes(bad) & set(need)) if bad else []
+        def without(nodes: set, why: str) -> None:
+            left = sorted(nodes & set(need))
             if left:
                 self.report.warn(f"{len(left)} node(s) of conventional shells with a section OFFSET (e.g. node {left[0]}, "
                                  f"OFFSET={short_real(offset[left[0]], 4)}) carry a support, a force or a connection "
                                  f"along the shell: in Abaqus it acts at the node, on the shell's reference surface, "
                                  f"in ccx at the midsurface. The knot beams that would put it at the node were not "
-                                 f"added: in this deck an equation, an *MPC, a tie, a rigid body or a coupling ties "
-                                 f"shell nodes, and beside one a step ccx iterates (NLGEOM, contact, plasticity) stops "
-                                 f"on such knots or gives a wrong answer (probed). Model the shell at its midsurface, "
-                                 f"or its parts as solids; a linear step gets the knots.", once=True)
+                                 f"added: {why}", once=True)
                 self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the "
                               "midsurface)")
-                need = {n: k for n, k in need.items() if n not in set(left)}
+                for n in left:
+                    del need[n]
+        if need and self._offset_knots_turn():
+            eliminated = self._first_equation_nodes(blocks)
+            weighed = self._knot_levers(set(need), blocks)
+            without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
+                    "a step ccx iterates (NLGEOM, contact, plasticity) gives a right answer with them only where the "
+                    "converter knows the thickness and the normals of the node's shells, and these have a NODAL "
+                    "THICKNESS, a *NORMAL or a *MODEL CHANGE. Give the shells one thickness, or model them at their "
+                    "midsurface.")
+            # (the shells of such a node stay plain with all their nodes, so that loads and supports act in one surface)
+            tied = {n for b in blocks if b.keyword == "TIE" or (b.keyword == "CONTACT PAIR" and b.has("TIED"))
+                    for f in merged_data_records(b) for x in f[:2] for n in self._surface_member_nodes(x.strip())}
+            chained = (eliminated | tied) & set(need) if self._face_to_face_deck(blocks) else set()
+            if chained:
+                what = [w for w, ns in (("an *EQUATION, *MPC, coupling or support along the axes of a *TRANSFORM", eliminated),
+                                        ("a tie", tied)) if ns & chained]
+                without(self._joined_nodes(chained),
+                        f"{' and '.join(what)} acts on nodes of these shells, and with face-to-face contact in the deck "
+                        f"(*CONTACT PAIR, TYPE=SURFACE TO SURFACE) ccx loses such a condition on a knot after the first "
+                        f"iteration, and stops or gives a wrong answer (probed). Write the contact pairs as TYPE=NODE "
+                        f"TO SURFACE: then these nodes get the knots.")
         kept = sorted(by_face & set(need))
         if kept:
             self.report.warn(f"{len(kept)} node(s) of conventional shells with a section OFFSET (e.g. node {kept[0]}, "
@@ -41524,72 +41545,102 @@ class _Constraints:
         self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
                          f"which makes ccx act at the node, with the shell's section rigid about it "
                          f"(validate_with_ccx.py abaqus_shell_offset). Abaqus prints displacements at the "
-                         f"reference surface, ccx those of the offset shells' other nodes at the midsurface, "
-                         f"and at these nodes, in the .frd and in the directions a support holds, a mean over "
-                         f"the section, not the support's own value: they differ along the shell where it "
-                         f"turns.", once=True)
+                         f"reference surface, ccx those of the offset shells' other nodes at the midsurface"
+                         + (": they differ along the shell where it turns. A second such beam on the other side of the node "
+                            "keeps ccx's mean over the section, which it writes over a held node's displacement, at the "
+                            "node." if self._offset_knots_turn() else
+                            ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
+                            "section, not the support's own value: they differ along the shell where it turns."), once=True)
 
-    def _plan_offset_rotation_knots(self, blocks: List[Block]) -> None:
-        """Shell and beam nodes with rotational BCs or moments, in a deck with knots on shells with a
-        section OFFSET (_offset_knots) and a step ccx iterates: knots too.
+    def _knot_levers(self, nodes: set, blocks: List[Block]) -> Dict[int, Optional[Vec]]:
+        """For each of ``nodes`` the sum of the arms from it to the points at which ccx averages the shells
+        there (map3dto1d2d_v: each shell once, at its midsurface); None where the converter cannot tell.
+        ccx expands the shells of one thickness and offset whose normals lie within 20 deg of the
+        lowest-numbered one's along their mean normal (gen3dnor), and leaves out those a *MODEL CHANGE has
+        removed."""
+        sections, at = self._shell_thicknesses(blocks), self._elements_at(nodes)
+        switched = {e for b in blocks if b.keyword == "MODEL CHANGE" for r in merged_data_records(b)
+                    for x in r if x.strip() for e in self._resolve_elements(x.strip())}
 
-        Where a nonlinear MPC and another MPC depend on each other, ccx takes every MPC apart and
-        together again in each iteration ('*INFO in cascade: linear MPCs and nonlinear MPCs depend on
-        each other').  A knot off the midsurface that a BC holds comes out of that wrong, wherever
-        the two MPCs are in the model: ccx overwrites the displacement of a held shell node with the
-        mean of its section, and only the MPCs it leaves alone do not read it.  It stops ('too many
-        cutbacks') or gives a wrong answer without a word; so does a knot whose displacement a linear
-        equation eliminates.  Knots with forces alone, or that a *RIGID BODY or coupling takes, are
-        exact.  ccx's mean-rotation MPCs, which hold the rotations of a node that is no knot, are such
-        a pair on any plain shell or beam node (a strip clamped at one end and pinned at the other; two
-        separate strips, one clamped and one pinned): with every such node a knot none is left, and
-        the strip equals C3D8I bricks held on the same face (probed on 2.23 and 2.24;
-        validate_with_ccx.py offset_knots_nlgeom).  Beside ties, rigid bodies and couplings of shell nodes
-        (_recascaded) no such cure is left: _plan_offset_dof_knots gives held nodes no knot there."""
-        if not self._offset_knots or not self._offset_knots_turn() or self._explicit_deck or self._u1:
+        def lever(n: int) -> Optional[Vec]:
+            if self._has_normal or n in self._node_normals:
+                return None
+            rest: List[Tuple[Tuple[float, float], Vec]] = []
+            for e in sorted(at.get(n, ())):
+                if e in self._qmem or ccx_type(self.geom.elements[e][0]) not in SHEET_SHELLS:
+                    continue
+                normal = self._shell_node_normal(e, n)
+                if e in switched or e in self._shell_tie_unbounded or e not in sections or normal is None:
+                    return None
+                rest.append((sections[e], normal))
+            out: Vec = (0.0, 0.0, 0.0)
+            while rest:
+                (t, off), first = rest[0]
+                like = [i == 0 or (vdot(v, first) > 0.939693 and max(abs(t2 - t), abs(o2 - off)) < 1e-10)
+                        for i, ((t2, o2), v) in enumerate(rest)]
+                group = [v for (_sec, v), same in zip(rest, like) if same]
+                rest = [r for r, same in zip(rest, like) if not same]
+                mean = vunit((sum(v[0] for v in group), sum(v[1] for v in group), sum(v[2] for v in group)))
+                out = vsub(out, vscale(mean, len(group) * off * t))
+            return out
+        return {n: lever(n) for n in nodes}
+
+    def _plan_offset_knot_balance(self, blocks: List[Block]) -> None:
+        """A counterweight beam at each knot on shells with a section OFFSET (_offset_knots), in a deck with a
+        step ccx iterates: a second force-free beam whose section lies on the other side of the node.
+
+        In every pass over the elements ccx writes the mean of the expanded nodes over the displacement of
+        a shell node that a BC holds or an MPC eliminates (map3dto1d2d_v, called by resultsprint): each shell
+        counts once, at its midsurface, each beam four times, at its section's centre.  At a knot off the
+        midsurface that is not the node's displacement, and ccx's next solution moves the section by the
+        difference (resultsini: the BC's value less the stored one): in the first iteration of every increment
+        after the first, which an elastic shell under NLGEOM recovers from and one that yields does not; and in
+        every iteration once nonlingeo.c passes twice in each, with contact in the deck (ncont) or with
+        nonlinear MPCs that depend on others (icascade), so that it never converges ('too many cutbacks') or
+        converges to a wrong answer.  With the counterweight the mean is the node itself, also as the section
+        turns (its arms sum to zero), and neither happens.  Read in ccx 2.23 and 2.24, and run on both: a pinned strip
+        beside bodies in contact, and one that yields, equal bricks held on the same face
+        (validate_with_ccx.py offset_knots_iterated)."""
+        if not self._offset_knots or not self._offset_knots_turn():
             return
-        states, _ = self._bc_states(blocks, self._offset_knots, all_dofs=True)
-        if not any(states) or self._recascaded(blocks, set()):
-            return
-        cand = (self._expanded_nodes() & self._rot_nodes) - set(self._knots)
-        need: set = set()
-        for b in blocks:
-            if b.keyword in ("BOUNDARY", "CLOAD"):
-                need.update(self._rot_items(b, cand))
-        if not need:
-            return
-        self._add_knot_beams(sorted(need), blocks)
-        self.report.note(f"{len(need)} shell/beam node(s) with a rotational BC or a moment (e.g. node {min(need)}) got a "
-                         f"force-free knot beam (elset/material {KNOT_SET}, no density): ccx's own form of these "
-                         f"conditions (mean rotations) stops a step it iterates, or gives a wrong answer, beside the "
-                         f"knots of shells with a section OFFSET, wherever they are in the model (probed). The knot "
-                         f"holds the section rigid at the node.", once=True)
+        groups: "OrderedDict[Tuple[str, str], List[int]]" = OrderedDict()
+        turn: Dict[Tuple[str, str], Vec] = {}
+        for n, lever in sorted(self._knot_levers(self._offset_knots, blocks).items()):
+            if lever is None or vnorm(lever) < 1e-12:
+                continue
+            way = vunit(lever)
+            key = (", ".join(_fmt_unit(x) for x in way), short_real(vnorm(lever) / 4 / self._knot_a, 12))
+            groups.setdefault(key, []).append(n)
+            turn[key] = way
+        nid, eid = self._next_ids()
+        for i, (key, nodes) in enumerate(groups.items(), 1):
+            way = turn[key]
+            axis = min(range(3), key=lambda k: abs(way[k]))
+            along = vunit(vcross(way, tuple(float(k == axis) for k in range(3))))
+            name, elems = f"{KNOT_SET}_B{i}", []
+            for n in nodes:
+                nid, eid = nid + 1, eid + 1
+                self.geom.add_node(nid, vadd(self.geom.nodes[n], vscale(along, self._knot_ell)))
+                self.geom.add_element(eid, "B31", [n, nid])
+                elems.append(eid)
+            self.geom.add_to_elset(name, elems)
+            self._knot_balance.append((name, *key))
+        if groups:
+            self.geom.add_to_elset(f"{KNOT_SET}_A", self.geom.elset(KNOT_SET))
+            for name, *_ in self._knot_balance:
+                self.geom.add_to_elset(KNOT_SET, self.geom.elset(name))
 
     def _offset_knots_turn(self) -> bool:
         """Whether a step of the deck is one ccx iterates, so that it updates its knots' MPCs."""
         return self._mechanical and (self._nl_any or any(self._solver_steps))
 
-    def _recascaded(self, blocks: List[Block], but: set) -> bool:
-        """Whether nonlinear MPCs of ccx and other MPCs depend on each other in this deck, mean rotations
-        aside (_plan_offset_rotation_knots), not counting equations on the nodes ``but``: a *RIGID BODY or
-        coupling on nodes of shells or beams, or on nodes that ties or equations name; an equation or
-        a tie that eliminates a knot's displacement."""
-        members: set = set()
-        for c in self._rigid_constraints(blocks):
-            if c["emit"] != "eq":
-                members.add(c["ref"])
-                members.update(n for n, ds in c["elim"].items() if ds)
-        ties = {n for b in blocks if b.keyword == "TIE" or (b.keyword == "CONTACT PAIR" and b.has("TIED"))
-                for f in merged_data_records(b) for x in f[:2] for n in self._surface_member_nodes(x.strip())}
-        linear = ties | self._constraint_nodes([b for b in blocks if b.keyword in ("EQUATION", "MPC")], set())
-        own = self._expanded_nodes()
-        if members & (own | linear):
-            return True
-        first = (self._first_equation_nodes(blocks) | ties) & own - but
-        if any(n in self._rot_nodes and self._mpc_frame(n) for n in first):
-            return True                             # (its rotation knot's BC is an MPC too)
-        sections, at = self._knot_sections(blocks), self._elements_at(first)
-        return any(self._ccx_knot(n, sections, at) for n in first)
+    @staticmethod
+    def _face_to_face_deck(blocks: List[Block]) -> bool:
+        """Whether ccx may get a contact pair of the deck face-to-face: by its TYPE, or by a *CLEARANCE
+        (_plan_clearances); read before the planners of the pairs settle it (_ccx_f2f)."""
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")]
+        return any(b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE" for b in pairs) or (
+            bool(pairs) and any(b.keyword == "CLEARANCE" for b in blocks))
 
     def _expanded_nodes(self) -> set:
         """The nodes of the shells and beams ccx expands to solids."""
@@ -41628,15 +41679,16 @@ class _Constraints:
 
     def _warn_offset_knot_equations(self, blocks: List[Block], deck: EmittedDeck) -> None:
         """Warn (reduced physics) of knots on shells with a section OFFSET whose displacement an emitted
-        *EQUATION or *TIE eliminates, in a deck with a step ccx iterates.
+        *EQUATION or *TIE eliminates, in a deck with face-to-face contact.
 
-        The knot's own MPCs then depend on a linear one (_plan_offset_rotation_knots), and the arm
-        between node and midsurface comes out wrong: a strip pulled through equations stops ('too many
-        cutbacks'); a skin on a block's top, its reference surface tied to it, gives 9.7e-4 for
-        1.73e-3 with its free end clamped and stops with it pinned (probed on 2.23 and 2.24; merged with
-        the block it is right).  _plan_offset_dof_knots adds none on such nodes; those left are the
-        ties of shells to solids (_plan_offset_tie_knots) and connections written as equations."""
-        if not self._offset_knots or not self._offset_knots_turn():
+        The knot's own MPCs then depend on another one, and ccx writes the one into the other again in each
+        iteration, but with face-to-face contact only in the first of an increment (nonlingeo.c: no remastruct
+        for mortar 1), so that the condition is lost in the next: a strip pulled through equations stops
+        (exit 255, a singular matrix), strips tied to each other turn 135 for 0.17, and a skin tied to a block
+        comes within 3e-4 of the merged mesh (probed on 2.23 and 2.24; right with node-to-face contact).
+        _plan_offset_dof_knots adds none on such nodes; those left are the ties of shells to solids
+        (_plan_offset_tie_knots), which stopped before their counterweights (_plan_offset_knot_balance)."""
+        if not self._offset_knots or not any(self._ccx_f2f(b) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")):
             return
         hit = {terms[0][0] for ci, terms in self._emitted_equations(deck)
                if deck.cards[ci].step <= 0 and int(terms[0][1]) <= 3}
@@ -41649,18 +41701,16 @@ class _Constraints:
         if not knots:
             return
         self.report.warn(f"{len(knots)} node(s) of shells with a section OFFSET (e.g. node {knots[0]}) are tied at the "
-                         f"shell's reference surface (knot beams): a step ccx iterates (NLGEOM, contact, plasticity) "
-                         f"takes the arm from there to the midsurface wrongly. It stops ('too many cutbacks') or gives "
-                         f"a wrong answer without a word (probed: a skin tied to a block, 9.7e-4 for 1.73e-3); a "
-                         f"linear step is right. Merge the shell's nodes with the solid's, or model the shell "
-                         f"without an OFFSET.", once=True)
-        self._reduces("tied shells with an OFFSET in a step ccx iterates (wrong, or it stops)")
+                         f"shell's reference surface (knot beams), and the deck has face-to-face contact (*CONTACT PAIR, "
+                         f"TYPE=SURFACE TO SURFACE): ccx loses such a tie after the first iteration of an increment. It "
+                         f"may stop or give a wrong answer without a word (probed). Write the contact pairs as "
+                         f"TYPE=NODE TO SURFACE, or merge the shell's nodes with the solid's.", once=True)
+        self._reduces("tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)")
 
-    def _shell_tie_points(self, blocks: List[Block], plain: set) -> Tuple[set, set, set]:
+    def _shell_tie_points(self, blocks: List[Block], plain: set) -> Tuple[set, set]:
         """The nodes ``plain`` (of conventional shells with a section OFFSET, no knots yet) that a *TIE /
         TIED *CONTACT PAIR line on shells ties in ccx's own way (_shell_tie_slave): (those tied as nodes
-        that need a knot, those tied by the faces of their expanded shells, the first's lines' nodes on
-        both sides).
+        that need a knot, those tied by the faces of their expanded shells).
 
         ccx ties a plain node of a node surface at its midsurface, a knot at the node.  Where the
         slave nodes lie in one row the tie is a hinge (ccx ties no rotations), and with the hinge at
@@ -41675,7 +41725,6 @@ class _Constraints:
         loose, a mode at 0 Hz): such nodes stay as they are."""
         at_node: set = set()
         by_face: set = set()
-        joined: set = set()
         els, sec, pts, types = self.geom.elements, self._shell_sec, self.geom.nodes, {}
         for b in blocks if sec else ():
             pair = b.keyword == "CONTACT PAIR" and b.has("TIED")
@@ -41712,7 +41761,7 @@ class _Constraints:
                 if not any(e in sec for e, _fn, _c in mf):
                     continue                        # (solid faces: _plan_offset_tie_knots)
                 row = self._in_one_row(tied)
-                at, before = self._elements_at(plain.intersection(tied)), len(at_node)
+                at = self._elements_at(plain.intersection(tied))
                 for n, es in at.items():
                     i = gaps[n][1]
                     es = [e for e in es if e in sec and sec[e][1]]
@@ -41728,9 +41777,7 @@ class _Constraints:
                     mid = h - sec[es[0]][1] * sec[es[0]][0] * vdot(ns, nm)
                     if abs(h) < abs(mid):
                         at_node.add(n)
-                if len(at_node) > before:
-                    joined |= set(tied) | shared
-        return at_node, by_face, joined
+        return at_node, by_face
 
     def _in_one_row(self, nodes: Sequence[int]) -> bool:
         """Whether ``nodes`` lie on one straight line (within 1e-3 of its length), or are one node."""
@@ -57501,6 +57548,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._sect_axes: Dict[int, Tuple[Vec, Vec, Vec]] = {}
         self._still_knots: set = set()             # ... and their knot beams held at zero throughout
         self._offset_knots: set = set()            # knots of offset shells on solids (_plan_offset_solid_knots)
+        # the counterweight beams' (elset, section direction 1, OFFSET1) (_plan_offset_knot_balance)
+        self._knot_balance: List[Tuple[str, str, str]] = []
         self._tie_masters: Dict[str, set] = {}     # tie slave surface -> its masters (_plan_tie_masters)
         self._tie_eq: Dict[Tuple[int, Tuple[str, ...]], dict] = {}     # tie lines as *EQUATIONs (_plan_tie_equations)
         self._tie_row_dofs: set = set()         # their rows' DOFs (_settle_dependents may leave them out)
@@ -58514,7 +58563,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_offset_solid_knots(blocks)   # likewise
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
         self._plan_offset_dof_knots(blocks)     # likewise; after both (their knots)
-        self._plan_offset_rotation_knots(blocks)    # after the three: their knots
+        self._plan_offset_knot_balance(blocks)  # after the three: their knots
         self._plan_held_tie_slaves(blocks)      # before it: the slave DOFs under a BC
         self._plan_tie_equations(blocks)        # after the knot planners; before it (its pooled lines)
         self._plan_tie_masters(blocks)

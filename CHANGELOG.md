@@ -83,9 +83,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   shell acts there, so it also bends the shell. CalculiX took them at the middle: a strip pinned at
   both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
   makes them act at the nodes, also for springs, equations, couplings, point masses and surface
-  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. With large
-  displacements, contact or plasticity this is not always possible, and where two shells are tied the joint may
-  turn freely in CalculiX: the report says so and what helps.
+  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. Two cases remain in
+  which this is not possible or not enough: an equation, a tie or a turned support on such a shell in a model with
+  surface-to-surface contact, and two shells tied to each other, whose joint may turn freely in CalculiX. The report
+  says so and what helps.
 * **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
   pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
@@ -169,15 +170,19 @@ entries. The GitHub release notes use the same section. A version with many chan
   at the midsurface (along the normal, or with the rotation held) get none. Where knot beams stop ccx (a
   deck with an explicit step or `U1` beams), and for `EDNOR` edge loads, the converter warns and reports reduced
   physics. New check `abaqus_shell_offset`.
-* **Such knot beams in steps ccx iterates** (`NLGEOM`, contact, plasticity). ccx takes a held node off the
-  midsurface wrongly where its nonlinear constraints and others depend on each other, wherever those are in the model:
-  it stops ("too many cutbacks") or gives a wrong answer without a message. Its mean rotations, which hold the
-  rotations of plain shell and beam nodes, are such constraints: in these decks the clamped nodes get knot beams too
-  (a strip clamped at one end and pinned at the other: 0.005102, as with `C3D8I` bricks). Beside a tie, a rigid
-  body, a coupling or an equation on shell nodes, or with a support along the axes of a `*TRANSFORM`, no form is
-  right: the held nodes stay at the midsurface, warned, reduced physics. An offset shell tied to a solid, right in
-  a linear step, is wrong in such a step (9.7e-4 for 1.73e-3, or ccx stops): now warned, reduced physics. New
-  check `offset_knots_nlgeom`.
+* **Such knot beams in steps ccx iterates** (`NLGEOM`, contact, plasticity). There ccx writes the mean of the
+  shell's section over the displacement of every held node. At a node off the midsurface that is another point, and
+  ccx's next solution moves the section by the difference: with contact anywhere in the model it stopped ("too many
+  cutbacks"), and a shell that yields stopped or came out wrong. In these decks each such node gets a second
+  force-free beam on the other side, sized so that the mean is the node itself. A pinned strip beside two bodies in
+  contact now gives 0.0062134, as `C3D8I` bricks do; one that yields 0.05446 for 0.05446; clamped at one end and
+  pinned at the other, `NLGEOM`, 0.005102 for 0.005102. So do strips beside rigid bodies, with supports along the axes
+  of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
+  1.61e-3 for 1.76e-3, or ccx stopped). What remains is a fault of ccx with surface-to-surface contact: after the first
+  iteration it loses an equation, a tie or a turned support that acts on such a node. Those nodes stay at the
+  midsurface, warned, reduced physics; with `TYPE=NODE TO SURFACE` they are right. So do held nodes of shells with a
+  `NODAL THICKNESS`, a `*NORMAL` or a `*MODEL CHANGE`. New check
+  `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section.

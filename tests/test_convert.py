@@ -24699,7 +24699,7 @@ def test_explicit_contact_pair_op_delete_removes_the_pair():
     deck = EXPLICIT_PAIR.format(line="Surf-master, Surf-slave", params="", **dict(
         EXPLICIT_RIGID, more=step.format(op="", line="Surf-master, Surf-side")))
     body, conv, rep = convert_str(deck.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\n"
-                                                                       "BLOCK, S3\n*SURFACE INTERACTION"))
+                                                                       "BLK, S3\n*SURFACE INTERACTION"))
     assert pair_lines(body) == ["Surf-slave, Surf-master", "Surf-side, Surf-master"]
     assert "Surf-master, Surf-side is first defined in step 2: ccx reads every *CONTACT PAIR before " \
            "the first step" in rep.text()
@@ -25204,7 +25204,7 @@ def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
     # nodes passed through it), whatever the colouring of the other pairs
     side = EXPLICIT_PAIR.format(line="Surf-slave, Surf-side\nSurf-master, Surf-slave",
                                 params=", MECHANICAL CONSTRAINT=PENALTY", **EXPLICIT_RIGID)
-    body, _, _ = convert_str(side.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\nBLOCK, S3\n"
+    body, _, _ = convert_str(side.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\nBLK, S3\n"
                                                                    "*SURFACE INTERACTION"))
     assert re.search(r"\nSurf-slave, Surf-side\nSurf-slave, Surf-master\n", body)
     # WEIGHT=0 under penalty contact makes an element-based rigid surface named first the slave
@@ -38535,7 +38535,7 @@ def test_reactions_and_stresses_beside_abaqus():
     assert ring_rf == {"RP": -4320.0, "CORNER": -540.0, "BOT": -12.0, "TOP": 12.0}      # (BOT, TOP: the .frd's)
 
 
-def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra=""):
+def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra="", nodal=False, out=False, typ="S4"):
     # two S4 strips along x with an OFFSET, A (1, 2) from its CLAMP and B (3, 4) to its TIP, B on A's end: lapped by an
     # element, end to end or as a T; the knots, the converter and its report
     x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
@@ -38544,11 +38544,13 @@ def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="St
     slave = {"nodes": ", type=NODE\nSN", "face": "\n3, SNEG", "edge": "\n3, E4"}[form]
     body, conv, rep = convert_str(
         f"*Node\n{nodes}90, 9., 0., 0.\n*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n2, 2, 3, 13, 12\n"
-        "*Element, type=S4, elset=B\n3, 21, 22, 32, 31\n4, 22, 23, 33, 32\n*Nset, nset=CLAMP\n1, 11\n*Nset, nset=TIP\n23, 33\n"
+        f"*Element, type={typ}, elset=B\n3, 21, 22, 32, 31\n4, 22, 23, 33, 32\n*Nset, nset=CLAMP\n1, 11\n*Nset, nset=TIP\n23, 33\n"
         f"*Nset, nset=SN\n21, 31{', 22, 32' if joint == 'lap' else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
-        f"*Shell Section, elset=B, material=M, offset=SPOS\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
+        f"*Shell Section, elset=B, material=M, offset=SPOS{', nodal thickness' if nodal else ''}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
         f"*Surface, name=SS{slave}\n*Surface, name=MS\nA, SPOS\n" + (tie or "*Tie, name=T1, adjust=NO\nSS, MS\n")
         + f"*Boundary\n{bc}\n" + _deck_step(step, load, head))
+    if out:
+        return body
     return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
 
 
@@ -38568,7 +38570,8 @@ def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
     text = _offset_strips(joint="butt", tie="*Tie, name=T1, adjust=NO, no rotation\nSS, MS\n")[2]
     assert "turns freely" not in text
     # tied by an edge: whether it turns depends on the master behind the edge
-    assert "whether this joint holds the rotation depends on the master" in _offset_strips(joint="T", form="edge")[2]
+    text = _offset_strips(joint="T", form="edge")[2]
+    assert "whether this joint holds the rotation depends on the master" in text
     # tied by the face: ccx's tie skips a knot's expanded nodes, so a held tied node gets none
     knots, conv, text = _offset_strips(form="face", bc="CLAMP, 1, 6\n21, 2, 2")
     assert not knots and "the joint comes loose" in text and mid.format("tied nodes of ") in conv.reduced_physics
@@ -38576,45 +38579,67 @@ def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
 
 
 def test_offset_knots_in_steps_ccx_iterates():
-    # a knot off the midsurface that a BC holds comes out wrong where ccx takes its MPCs apart in each
-    # iteration (nonlinear MPCs that depend on others): 'too many cutbacks', or a wrong answer
+    # ccx writes the mean of the section over a held node's displacement (map3dto1d2d_v: a shell once, at its
+    # midsurface, a beam four times): a second beam on the other side of the knot keeps the mean at the node
     mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
     pins, both = "TIP, 1, 3", "CLAMP, 1, 6\nTIP, 1, 3"
 
     def run(bc=both, load="*Dload\nB, P, 1.\n", extra="", head=", nlgeom", tie="** the strips apart\n", **how):
         knots, conv, text = _offset_strips(tie, bc, load, head=head, extra=extra, **how)
-        return knots, mid in conv.reduced_physics, text
-    # the mean rotations that hold a plain clamped node are such MPCs, wherever it is: knots there too
-    knots, flagged, text = run()
-    assert knots == [1, 11, 23, 33] and not flagged and "ccx's own form of these conditions (mean rotations)" in text
-    assert run(head="")[0] == [23, 33] and run(extra="*Plastic\n1e3, 0.\n")[0] == [1, 11, 23, 33]
-    # ... only beside a knot that a BC holds
-    assert run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n")[0] == [23, 33]
-    # a rigid body or coupling on shell nodes anywhere: no knots on held nodes (the midsurface), flagged; a load's stay
+        return knots, mid in conv.reduced_physics, text, conv
+    knots, flagged, text, conv = run()
+    assert knots == [23, 33] and not flagged and "A second such beam on the other side of the node" in text
+    # the arms sum to zero: 0.05 above the midsurface, one shell at each node
+    (name, way, shift), = conv._knot_balance
+    assert way == "0., 0., -1." and abs(4 * float(shift) * conv._knot_a - 0.05) < 1e-9
+    beams = [conv.geom.elements[e] for e in conv.geom.elset(name)]
+    assert [(t, c[0]) for t, c in beams] == [("B31", 23), ("B31", 33)] and all(
+        conv.geom.nodes[c[1]][2] == 0.0 for _, c in beams)
+    assert set(conv.geom.elset(name)) < set(conv.geom.elset("ABQ2CCX_KNOT"))
+    cards = _offset_strips("** apart\n", both, extra="*Plastic\n1e3, 0.\n", out=True)
+    assert "*BEAM SECTION, ELSET=ABQ2CCX_KNOT_A, MATERIAL=ABQ2CCX_KNOT, SECTION=RECT\n" in cards
+    assert f"*BEAM SECTION, ELSET={name}, MATERIAL=ABQ2CCX_KNOT, SECTION=RECT, OFFSET1={shift}\n" in cards
+    # none in a deck of linear steps
+    assert not run(head="")[3]._knot_balance and "OFFSET1" not in _offset_strips("** apart\n", both, out=True)
+    # beside a rigid body, a coupling, a turned support, an equation: the same knots
     for body in ("*Rigid Body, ref node=90, pin nset=SN\n", "*MPC\nBEAM, 21, 90\nBEAM, 31, 90\n",
                  "*Surface, name=S9, type=NODE\nSN\n*Coupling, constraint name=C, ref node=90, surface=S9\n*Kinematic\n"):
-        knots, flagged, text = run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body)
-        assert flagged and not {1, 3, 11, 13} & set(knots), (body, knots)
-        assert "a rigid body or a coupling ties shell nodes" in text
-        assert {3, 13} <= set(run("CLAMP, 1, 6", "*Cload\n3, 1, 1.\n13, 1, 1.\n", body)[0]), body
-        assert {1, 3, 11, 13} <= set(run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body, head="")[0]), body
-    # nodes whose displacement an equation or a *TRANSFORM's BC eliminates: none on their shells; written
-    # with the other node first, the knot stays
-    for extra, want in (("*Equation\n2\n23, 1, 1., 90, 1, -1.\n", False), ("*Equation\n2\n90, 1, 1., 23, 1, -1.\n", True),
-                        ("*MPC\nPIN, 23, 90\n", False)):
-        knots, flagged, _ = run("CLAMP, 1, 6", extra=extra)
-        assert (23 in knots, flagged) == (want, not want), extra
-        assert 23 in run("CLAMP, 1, 6", extra=extra, head="")[0], extra
-    knots, flagged, _ = run(pins + "\n21, 1, 3\n31, 1, 3\nCLAMP, 1, 6", extra="*Transform, nset=TIP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n")
-    assert not knots and flagged
-    # tied as nodes: the joint's shells stay as they were, all of them
-    knots, flagged, _ = run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", tie="")
-    assert not knots and flagged
-    # an offset skin tied to a solid at its reference surface: ccx's tie eliminates the knots' displacements
-    said = "tied shells with an OFFSET in a step ccx iterates (wrong, or it stops)"
-    for step, want in ((S4_SKIN_STEP.replace("*Step", "*Step, nlgeom"), True), (S4_SKIN_STEP, False)):
-        _, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SPOS", step=step))
-        assert (said in conv.reduced_physics) == want == ("takes the arm from there" in " ".join(rep.text().split()))
+        knots, flagged, text, _ = run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body)
+        assert not flagged and {1, 3, 11, 13} <= set(knots), (body, knots)
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type={}\nC1, C2\n").format
+    face, node = pair("SURFACE TO SURFACE"), pair("NODE TO SURFACE")
+    turned, turn = pins + "\n21, 1, 3\n31, 1, 3\nCLAMP, 1, 6", "*Transform, nset=TIP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+    # only with face-to-face contact, where ccx loses the condition after an increment's first iteration: none
+    # on their shells, flagged, the real cause named
+    for bc, load, tie, extra, cause in (
+            ("CLAMP, 1, 6", None, None, "*Equation\n2\n23, 1, 1., 90, 1, -1.\n", "an *EQUATION, *MPC, coupling or support along"),
+            ("CLAMP, 1, 6", None, None, "*MPC\nPIN, 23, 90\n", "an *EQUATION, *MPC, coupling or support along"),
+            (turned, None, None, turn, "support along the axes of a *TRANSFORM"),
+            ("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", "", "", "added: a tie acts on nodes of these shells")):
+        how = {k: v for k, v in (("load", load), ("tie", tie)) if v is not None}
+        for contact, want in (("", False), (node, False), (face, True)):
+            knots, flagged, text, _ = run(bc, extra=extra + contact, **how)
+            assert (23 not in knots, flagged, cause in text, "TYPE=NODE TO SURFACE: then" in text) == (want,) * 4, (extra, contact)
+    # written with the other node first the condition is no knot's; a pinned strip beside the pair keeps its own
+    assert 23 in run("CLAMP, 1, 6", extra="*Equation\n2\n90, 1, 1., 23, 1, -1.\n" + face)[0]
+    knots, flagged, _, conv = run(extra=face)
+    assert knots == [23, 33] and not flagged and conv._knot_balance
+    # where the converter cannot weigh the shells: held nodes get none, flagged; loaded ones do
+    for extra in ("*Nodal Thickness\n21, 0.1\n22, 0.1\n23, 0.2\n31, 0.1\n32, 0.1\n33, 0.2\n", "*Normal, type=ELEMENT\n4, 23, 0., 0., 1.\n"):
+        thick = extra.startswith("*Nodal")
+        knots, flagged, text, _ = run(extra=extra, nodal=thick)
+        assert not knots and flagged and "a NODAL THICKNESS, a *NORMAL or a *MODEL CHANGE" in text, extra
+        assert run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", extra, nodal=thick)[0] == [23, 33], extra
+    # an offset skin tied to a solid at its reference surface: right, but beside face-to-face contact
+    said = "tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)"
+    nl = S4_SKIN_STEP.replace("*Step", "*Step, nlgeom")
+    for contact, want in (("", False), (node, False), (face, True)):
+        contact = contact[contact.find("*Surface Interaction"):].replace("C1, C2", "S1, S2") if contact else ""
+        _, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SPOS", step="*Surface, name=S1\nBLK, S3\n*Surface, "
+                                         "name=S2\nBLK, S5\n" + contact + nl))
+        assert (said in conv.reduced_physics) == want == ("ccx loses such a tie" in " ".join(rep.text().split())), contact
+        assert conv._knot_balance
 
 
 def test_drilling_rotation_held_where_shells_of_two_sections_meet():
