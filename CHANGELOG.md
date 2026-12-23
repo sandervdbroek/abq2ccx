@@ -97,6 +97,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   is often used. CalculiX ignores dashpots there without a message, so an unstable model may behave
   differently and a slowly loaded one move too far. The converter now warns and names a way to get them:
   a slow dynamic step with hardly any mass.
+* **Mass scaling that changes during an Abaqus/Explicit analysis is converted.** Before, one later
+  `*FIXED MASS SCALING` card on a part of the model made the converter drop all mass scaling. Parts that
+  the later card does not name now keep their scaled mass, as in Abaqus, and masses that change from step to
+  step are switched on and off with extra point masses.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -105,6 +109,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **`*FIXED MASS SCALING` over several steps.** An element that no card of a later step names keeps its scaled
+  mass; the converter returned it to the true mass, found that the factor changed, and wrote the true mass
+  throughout. Measured on Abaqus (a factor 4 on two free blocks, then 9 on one of them): velocities 0.361111
+  and 0.5 on R2017x, 0.350539 and 0.489428 on 2026; ccx gave 2 and 2, now 0.361111 and 0.5 on 2.23 and 2.24.
+  Factors that change between steps, or differ within a section: the smallest goes into the density, the
+  rest into point masses with ccx's own lumping for explicit steps, which `*MODEL CHANGE` takes out and in
+  (`*MASS` elements and linear solids of one density). Where that does not go, the warning now says what the
+  true mass means, and the deck counts as reduced physics. New check `abaqus_mass_scaling_steps`.
 * **Dashpots and connector damping in `*STATIC`, `*VISCO` and `*GEOSTATIC` steps: warned, reduced physics.**
   Measured on Abaqus 2026: a rod of stiffness 1000 with a `DASHPOT1` of 1000 under a load ramped to 1 moves
   3.697e-4 (velocity = displacement increment / time increment); ccx gives 1e-3, as without the dashpot.

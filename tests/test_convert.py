@@ -18927,7 +18927,8 @@ def test_explicit_mass_scaling_over_steps():
     # the scaled masses carry into the later steps, and a later card scales the original
     # masses again: ccx has one density for all steps, so a factor that changes (also back to
     # the true mass: a card without FACTOR and DT) or starts after the first step is not
-    # converted (ccx runs the true mass, as before); the same factor again is
+    # converted where point masses cannot stand in for the change (two rows of *DENSITY here;
+    # test_explicit_mass_scaling_that_changes); the same factor again is
     fms = "*FIXED MASS SCALING, FACTOR=100.\n"
     for steps, ok in (((fms, ""), True), ((fms, fms), True), ((fms, "*FIXED MASS SCALING\n"), False),
                       (("", fms), False), ((fms, "*FIXED MASS SCALING, FACTOR=10.\n"), False)):
@@ -18935,9 +18936,9 @@ def test_explicit_mass_scaling_over_steps():
         assert (conv.summary().mass_scale == 0.01) == ok, steps
         assert ("7.8e-07, 20." in body) == ok and ("98.1" in body) == ok, steps
         assert ("the factor changes between steps" in rep.text()) != ok, steps
-        assert not conv.reduced_physics
-    assert "factor changes between steps (100 in step 1, 1 in step 2), and ccx has one density" in rep.text() \
-        .replace("10 in step 2", "1 in step 2")
+        assert conv.reduced_physics == ([] if ok else ["*FIXED MASS SCALING, FACTOR (ccx runs the true mass)"]), steps
+    assert "factor changes between steps (element 1: 100 in step 1, 10 in step 2), and ccx has one density" in \
+        " ".join(rep.text().split())
     # outside an explicit step the card is not Abaqus/Explicit's: dropped with the reason
     body, conv, rep = convert_str(EXPLICIT_HEX + fms + _explicit_steps(""))
     assert conv.summary().mass_scale is None and "outside a step" in rep.text()
@@ -19041,8 +19042,8 @@ def test_explicit_mass_scaling_part_of_the_model():
             (two + sets + _explicit_steps(fms), "*SOLID SECTION, ELSET=EALL: its elements have different "
                                                 "factors (1, 4), and a material has one density"),
             (umat + sets + _explicit_steps(fms), "material M of *SOLID SECTION, ELSET=EALL is a user material"),
-            (EXPLICIT_HEX + sets + _explicit_steps(fms, "*FIXED MASS SCALING, FACTOR=4., ELSET=PM\n"),
-             "the factor changes between steps (element 1: 4 in step 1, 1 in step 2)"),
+            (EXPLICIT_HEX + sets + _explicit_steps(fms, "*FIXED MASS SCALING, FACTOR=9., ELSET=SOME\n"),
+             "the factor changes between steps (element 1: 4 in step 1, 9 in step 2)"),
             (EXPLICIT_HEX + sets + _explicit_steps(fms + "*FIXED MASS SCALING, FACTOR=3., ELSET=ALL\n"),
              "the element sets of step 1's *FIXED MASS SCALING cards overlap"),
             (EXPLICIT_HEX + beam + stars + _explicit_steps("*FIXED MASS SCALING, FACTOR=10., ELSET=EM\n"),
@@ -38407,6 +38408,54 @@ def test_dashpots_in_quasi_static_steps_warned():
     for steps in (("Dynamic, application=QUASI-STATIC\n0.01, 1.",), ("Dynamic\n0.01, 1.", "Frequency\n1")):
         assert not run("DASHPOTA", *steps)[0], steps
     assert not run("SPRINGA", "Static")[0]
+
+
+def test_explicit_mass_scaling_that_changes():
+    # an element no card of a later step names keeps its scaled mass (Abaqus 2026 and R2017x, reference
+    # case explicit_scaling_later: 4 on all, then 9 on one set; it went back to the true mass here); a
+    # factor that changes, or differs within a section: the smallest in the density, the rest as point
+    # masses with ccx's explicit lumping, which *MODEL CHANGE takes out and in
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n9, 0., 0., 3.\n10, 1., 0., 3.\n11, 1., 1., 3.\n12, 0., 1., 3.\n"
+            "*ELEMENT, TYPE=C3D8R, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+            "*ELEMENT, TYPE=MASS, ELSET=PM\n3, 9\n*MASS, ELSET=PM\n0.5\n*ELSET, ELSET=TWO\n2\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+            "*BOUNDARY\n1, 1, 3\n")
+    all4, two9 = "*FIXED MASS SCALING, FACTOR=4.\n", "*FIXED MASS SCALING, FACTOR=9., ELSET=TWO\n"
+
+    def run(*steps, extra=""):
+        body, conv, rep = convert_str(deck + extra + _explicit_steps(*steps))
+        masses = {m: sorted(conv.geom.elements[e][1][0] for e in conv.geom.elset(name)) for name, m in
+                  re.findall(r"\*MASS, ELSET=(ABQ2CCX_MASS_LAYER\S*)\n(\S+)\n", body)}
+        switches = [re.findall(r"\*MODEL CHANGE, TYPE=ELEMENT, (\w+)\n(\S+)\n", _step(body, k + 1))
+                    for k in range(len(steps))]
+        return body, conv, masses, switches
+    # 4 on all, then 9 on element 2 (volume 2): the density takes the 4, step 2 has 5 x 2 / 8 a node more
+    body, conv, masses, switches = run(all4, two9)
+    assert conv.summary().mass_scale == 0.25 and _card(body, "*DENSITY") == ["4"] and _card(body, "*MASS, ELSET=PM") == ["2"]
+    assert masses == {"1.25": [5, 6, 7, 8, 9, 10, 11, 12]} and not conv.reduced_physics
+    assert switches == [[("REMOVE", "ABQ2CCX_MASS_LAYER")], [("ADD", "ABQ2CCX_MASS_LAYER")]]
+    # the same factor again, on one set: nothing changes; so do three steps, the last back to the true mass
+    body, conv, masses, switches = run(all4, "*FIXED MASS SCALING, FACTOR=4., ELSET=TWO\n")
+    assert conv.summary().mass_scale == 0.25 and not masses and switches == [[], []]
+    body, conv, masses, switches = run(all4, "", "*FIXED MASS SCALING\n")
+    assert conv.summary().mass_scale is None and _card(body, "*DENSITY") == ["1."]
+    assert masses == {"0.375": [1, 2, 3, 4], "1.125": [5, 6, 7, 8], "0.75": [10, 11, 12], "2.25": [9]}  # (9: 0.75 + 1.5)
+    assert switches == [[], [], [("REMOVE", "ABQ2CCX_MASS_LAYER")]]
+    # two factors in one section (it has one density): there in all steps, never switched
+    body, conv, masses, switches = run(all4 + two9)
+    assert masses == {"1.25": [5, 6, 7, 8, 9, 10, 11, 12]} and switches == [[]] and not conv.reduced_physics
+    # a point mass whose factor changes alone
+    body, conv, masses, switches = run("", "*FIXED MASS SCALING, FACTOR=3., ELSET=PM\n")
+    assert masses == {"1.": [9]} and switches[1] == [("ADD", "ABQ2CCX_MASS_LAYER")]
+    # the lumps of a wedge and a tetrahedron: thirds of the triangles, quarters
+    geom = run(all4, extra="*ELEMENT, TYPE=C3D6, ELSET=E\n4, 1, 2, 3, 5, 6, 7\n*ELEMENT, TYPE=C3D4, ELSET=E\n5, 1, 2, 3, 5\n")[1]
+    assert all(abs(m - 1 / 12) < 1e-12 for _n, m in geom._node_masses(4, 1.0)) and len(geom._node_masses(4, 1.0)) == 6
+    assert [(n, round(m * 24, 9)) for n, m in geom._node_masses(5, 1.0)] == [(1, 1.0), (2, 1.0), (3, 1.0), (5, 1.0)]
+    # not on other elements (C3D8I has masses inside): the true mass, warned, reduced physics
+    body, conv, rep = convert_str(deck.replace("C3D8R", "C3D8I") + _explicit_steps(all4, two9))
+    assert "\n*MODEL CHANGE" not in body and "linear solids of one density only" in " ".join(rep.text().split())
+    assert "*FIXED MASS SCALING, FACTOR (ccx runs the true mass)" in conv.reduced_physics
 
 
 if __name__ == "__main__":

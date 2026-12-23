@@ -235,9 +235,12 @@ TRANSLATED = {
         "minimum increment). `FACTOR` on part of the model (`ELSET`, overriding the global one) → "
         "per section of one factor a copy of its materials with density × f and specific heat / f, "
         "`*MASS` values and rotary inertias × f, GRAV magnitudes / f, on a set per factor where a "
-        "GRAV set holds several. Otherwise (a section of two factors, a user material, a factor "
-        "that changes between steps, `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
-        "with `DT`, `ROLLING`) a numerical control: ccx runs the true mass.",
+        "GRAV set holds several. A factor that changes between steps, or within a section → the "
+        "section's smallest in the density, the rest as point masses on the nodes that "
+        "`*MODEL CHANGE` takes out and in (`*MASS` elements and linear solids of one density, all "
+        "steps explicit). Otherwise (other elements, a user material to be scaled) ccx runs the true "
+        "mass: warned, reduced physics. `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
+        "with `DT` and `ROLLING`: a numerical control, left out.",
     "*FREQUENCY": "Abaqus-only params dropped; the data line holds the number of eigenvalues and the "
         "lower and upper frequency (ccx reads a 4th field as a mass-scaling increment): shift points, "
         "block sizes, vectors, iterations, AMS cut-offs dropped, `SUBSPACE`'s maximum (+12.5 %, as Abaqus) "

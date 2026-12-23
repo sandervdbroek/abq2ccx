@@ -25852,6 +25852,111 @@ def check_abaqus_static_dashpot(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("abaqus_mass_scaling_steps", "mass scaling factors that change between steps or within a section, as point masses that "
+       "*MODEL CHANGE switches: reference case explicit_scaling_later (Abaqus 2026 and R2017x), a brick on its own "
+       "stiffness against the closed form, a distorted bar against its twin with the masses in the densities")
+def check_abaqus_mass_scaling_steps(ccx, env, tmp, shared):
+    # tolerances: 1e-5 against 1/4 + 1/9 and 1/2, which R2017x prints to six digits; 3 % against Abaqus 2026,
+    # whose own first step comes out 4 % short of the load's impulse under a body force; the oscillator's
+    # error must be below 0.6 % of the amplitude and halve with the increment (ccx starts a step with the
+    # acceleration of the one before, so of the old mass, for half an increment: 0.47 and 0.23 %; no
+    # error of this kind where no mass changes)
+    failures = 0
+    fms = "*FIXED MASS SCALING, FACTOR={:g}".format
+    keep = ["*NODE PRINT, NSET=TIP, FREQUENCY=100000", "U, V", "*END STEP"]
+    cube = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+
+    def ends(dat):
+        """{node: {0: displacements, 1: velocities}} of the last tables of the .dat file ``dat``."""
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        out = {}
+        for k, what in enumerate(("displacements", "velocities")):
+            for m in re.finditer(rf"^ *{what} .*\n\n((?: +\d+ .*\n?)+)", text, re.M):
+                for line in m.group(1).splitlines():
+                    f = line.split()
+                    out.setdefault(int(f[0]), {})[k] = [float(x) for x in f[1:4]]
+        return out
+
+    def two_blocks(first, later):
+        o = ["*NODE"] + [f"{8 * b + i + 1}, {x + 2 * b}, {y}, {z}" for b in (0, 1) for i, (x, y, z) in enumerate(cube)]
+        o += ["*ELEMENT, TYPE=C3D8R, ELSET=EALL", "1, 1, 2, 3, 4, 5, 6, 7, 8", "2, 9, 10, 11, 12, 13, 14, 15, 16",
+              "*ELSET, ELSET=ONE", "1", "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC",
+              "1000., 0.", "*DENSITY", "1.", "*NSET, NSET=TIP", "5, 13"]
+        for k, card in enumerate((first, later)):
+            o += ["*STEP", "*DYNAMIC, EXPLICIT", ", 1.", card] + (["*DLOAD", "EALL, BZ, 1."] if not k else []) + keep
+        return "\n".join(o) + "\n"
+    got = shared["review_run"](two_blocks(fms(4), fms(9) + ", ELSET=ONE"), "mass_scaling_later", ends)
+    if not got:
+        return 1
+    v = [got[n][1][2] for n in (5, 13)]
+    ok = all(abs(a / b - 1) < 1e-5 for a, b in zip(v, (1 / 4 + 1 / 9, 0.5))) and \
+        all(abs(a / b - 1) < 0.035 for a, b in zip(v, (0.350539, 0.489428)))
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (factor 4 on all, then 9 on one of two free blocks): "
+          f"velocities {v[0]:.6f} and {v[1]:.6f}; Abaqus R2017x 0.361111 and 0.5, 2026 0.350539 and 0.489428, "
+          f"reference case explicit_scaling_later (it was 2 and 2)")
+    failures += not ok
+
+    # one brick, clamped, its four top nodes free along z: a mass f / 2 on a spring of 100 under 0.01
+    factors, t = (4.0, 9.0, 9.0, 1.0, 2.0), 0.35
+    errs = []
+    for dt in (0.00025, 0.000125):
+        o = ["*NODE"] + [f"{i + 1}, {x}, {y}, {z}" for i, (x, y, z) in enumerate(cube)]
+        o += ["*ELEMENT, TYPE=C3D8, ELSET=E", "1, 1, 2, 3, 4, 5, 6, 7, 8", "*SOLID SECTION, ELSET=E, MATERIAL=M",
+              "*MATERIAL, NAME=M", "*ELASTIC", "100., 0.", "*DENSITY", "1.", "*NSET, NSET=TIP", "5, 6, 7, 8", "*BOUNDARY",
+              "1, 1, 3", "2, 1, 3", "3, 1, 3", "4, 1, 3", "TIP, 1, 2", "*AMPLITUDE, NAME=ON", "0., 1., 100., 1."]
+        u, w, exact = 0.0, 0.0, []
+        for k, f in enumerate(factors):
+            o += ["*STEP, NLGEOM=NO", "*DYNAMIC, EXPLICIT, DIRECT USER CONTROL", f"{dt}, {t}"] + \
+                ([] if k == 2 else ["*FIXED MASS SCALING"] if f == 1 else [fms(f)]) + \
+                (["*CLOAD, AMPLITUDE=ON", "TIP, 3, 0.0025"] if not k else []) + keep
+            om = math.sqrt(200.0 / f)
+            a, b = u - 1e-4, w / om
+            u, w = 1e-4 + a * math.cos(om * t) + b * math.sin(om * t), om * (b * math.cos(om * t) - a * math.sin(om * t))
+            exact.append((u, w))
+        got = shared["review_run"]("\n".join(o) + "\n", f"mass_scaling_oscillator_{len(errs)}", ends)
+        if not got:
+            return failures + 1
+        (ue, we), (uc, wc) = exact[-1], (got[5][0][2], got[5][1][2])
+        errs.append(max(abs(uc - ue) / max(abs(x) for x, _ in exact), abs(wc - we) / max(abs(x) for _, x in exact)))
+    ok = errs[0] < 6e-3 and 0.45 < errs[1] / errs[0] < 0.55
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (a clamped brick swinging through factors 4, 9, 9, 1, 2 in "
+          f"five steps): u {uc:.5g}, v {wc:.5g} at the end, closed form {ue:.5g}, {we:.5g}: {100 * errs[1]:.2f} % of the "
+          f"largest, {100 * errs[0]:.2f} % at twice the increment")
+    failures += not ok
+
+    # the lumps on distorted elements: two factors in one section (point masses) against two sections (densities)
+    worst = {}
+    for typ in ("C3D8R", "C3D8", "C3D6", "C3D4"):
+        nid = lambda i, j, k: 1 + i + 4 * (j + 2 * k)  # noqa: E731
+        nodes = {nid(i, j, k): [c + 0.12 * math.sin(7.0 * nid(i, j, k) + 2.0 * q) for q, c in enumerate((i, j, k))] for k in (0, 1) for j in (0, 1) for i in range(4)}
+        cells = {"C3D8R": [range(8)], "C3D8": [range(8)], "C3D6": [(0, 1, 2, 4, 5, 6), (0, 2, 3, 4, 6, 7)],
+                 "C3D4": [(0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)]}[typ]
+        tips = []
+        for secs in (["EALL"], ["A", "B"]):
+            o = ["*NODE"] + [f"{n}, " + ", ".join(f"{c:.6f}" for c in p) for n, p in nodes.items()]
+            e = 0
+            for i in range(3):
+                h = [nid(i, 0, 0), nid(i + 1, 0, 0), nid(i + 1, 1, 0), nid(i, 1, 0), nid(i, 0, 1), nid(i + 1, 0, 1), nid(i + 1, 1, 1), nid(i, 1, 1)]
+                o.append(f"*ELEMENT, TYPE={typ}, ELSET={'A' if i < 1 else 'B'}")
+                for c in cells:
+                    e += 1
+                    o.append(f"{e}, " + ", ".join(str(h[q]) for q in c))
+            o += ["*ELSET, ELSET=EALL", "A, B"] + [f"*SOLID SECTION, ELSET={x}, MATERIAL=M" for x in secs]
+            o += ["*MATERIAL, NAME=M", "*ELASTIC", "100., 0.3", "*DENSITY", "1.", "*NSET, NSET=TIP", ", ".join(str(nid(3, j, k)) for j in (0, 1) for k in (0, 1)),
+                  "*STEP", "*DYNAMIC, EXPLICIT, DIRECT USER CONTROL", "0.002, 0.5", fms(4), fms(9) + ", ELSET=B", "*BOUNDARY"]
+            o += [f"{nid(0, j, k)}, 1, 3" for j in (0, 1) for k in (0, 1)] + ["*CLOAD", "TIP, 1, 0.5", "TIP, 3, 0.05", "*DLOAD", "EALL, GRAV, 0.5, 0., 0., -1."] + keep
+            got = shared["review_run"]("\n".join(o) + "\n", f"mass_scaling_{typ}_{len(secs)}", ends)
+            if not got:
+                return failures + 1
+            tips.append([x for n in sorted(got) for k in (0, 1) for x in got[n][k]])
+        worst[typ] = max(abs(a - b) for a, b in zip(*tips)) / max(map(abs, tips[1]))
+    ok = max(worst.values()) < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (distorted bars under loads and gravity, factors 4 and 9 in "
+          f"one section): as with a section each within {', '.join(f'{x:.0e} ({t})' for t, x in worst.items())}")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -13983,6 +13983,9 @@ class _Mesh:
         (_plan_dashpots), the SPRING1 / SPRING2 ones' and their helper nodes (_plan_springs)
         and the anisotropic masses' (_plan_anisotropic_masses)."""
         out: List[str] = [f"*SPRING, ELSET={FREE_MASS_SET}", "0."] if self._free_mass_rows else []
+        if self._mass_layer_cards:
+            out += ["** abq2ccx: *FIXED MASS SCALING: the masses that are not in every step or not in the "
+                    "densities"] + self._mass_layer_cards
         for rows, what in ((self._dashpot_rows, "DASHPOT1 / DASHPOT2 -> DASHPOTA to a new node kept on "
                                                 "the DOF's line"),
                            (self._spring_rows, "SPRING1 / SPRING2 -> SPRINGA to a new node held on the "
@@ -26510,12 +26513,15 @@ class _Materials:
         element of its ELSET (all elements without one; *MASS, *ROTARY INERTIA and rigid
         elements too, springs and dashpots have none) once at the start of the step that gives
         it.  The scaled masses carry into the later steps; a step's *FIXED MASS SCALING cards
-        scale the original masses again (without FACTOR and DT: back to them), the card with
-        an ELSET overriding the one without on its set (Abaqus 2017 Analysis guide, "Mass
-        scaling": one fixed definition per element set, the sets of a step's definitions do
-        not overlap); an element no card of the step names keeps its original mass.  Gravity
-        loads and the thermal response keep the true mass.  ccx has one density per material
-        for all steps, so each element's factor must be the same in every explicit step.
+        scale the original masses of their elements again (without FACTOR and DT: back to them),
+        the card with an ELSET overriding the one without on its set (Abaqus 2017 Analysis
+        guide, "Mass scaling": one fixed definition per element set, the sets of a step's
+        definitions do not overlap); an element no card of a later step names keeps the mass it
+        has (measured on Abaqus 2026 and R2017x, reference case explicit_scaling_later: a factor 4
+        on all, then 9 on one set; the others go on with 4).  Gravity loads and the thermal
+        response keep the true mass.  ccx has one density per material for all steps: a factor
+        that changes between steps, or within a section, goes into point masses that
+        *MODEL CHANGE takes out and in (_mass_layers_of).
         This reads, per explicit step, the factor of each element with mass (MASS_SECTION_
         CARDS) and the target increment DT, and why either is not converted, into
         ``_ms_plan``, which _plan_explicit_mass_scaling converts and reports.  Where the
@@ -26614,8 +26620,9 @@ class _Materials:
                 why = why or f"step {s.no} has more than one *FIXED MASS SCALING without ELSET"
             if len(var) > 1:
                 dt_why = dt_why or f"step {s.no} has more than one *VARIABLE MASS SCALING"
-            if fixed:                               # the original masses, scaled again
-                default, local = 1.0, {}
+            if fixed:                               # their elements' original masses, scaled again
+                default: Optional[float] = None
+                local: Dict[int, float] = {}
                 for b in fixed:
                     f = factor_of(b)
                     name = (b.param("ELSET") or "").strip()
@@ -26627,7 +26634,7 @@ class _Materials:
                             why = why or (f"the element sets of step {s.no}'s *FIXED MASS SCALING "
                                           f"cards overlap (Abaqus allows one definition per element)")
                         local[e] = f
-                field = (default, local)
+                field = (field[0], {**field[1], **local}) if default is None else (default, local)
                 ts = [t for t in (target(b, s) for b in fixed) if t is not None]
                 dt_mass = max(ts) if ts else None
                 for b in fixed:
@@ -26652,29 +26659,150 @@ class _Materials:
         f = 1.0                                     # the factor of every element with mass
         part: Dict[int, float] = {}                 # else: element -> its factor other than 1
         if steps and not why:
-            if not any(local for _d, local in fields.values()):
-                if len({d for d, _l in fields.values()}) > 1:
-                    why = (f"the factor changes between steps ("
-                           f"{', '.join(f'{fields[n][0]:g} in step {n}' for n in steps)}), and ccx "
-                           f"has one density per material for all steps")
-                else:
-                    f = fields[steps[0]][0]
+            if len({d for d, _l in fields.values()}) == 1 and not any(local for _d, local in fields.values()):
+                f = fields[steps[0]][0]
             else:
                 mass = mass_elements()
-                eff = {n: [local.get(e, d) for e in mass] for n, (d, local) in fields.items()}
-                k = next((i for i in range(len(mass)) if len({eff[n][i] for n in steps}) > 1), None)
-                if k is not None:
-                    why = (f"the factor changes between steps (element {mass[k]}: "
-                           f"{', '.join(f'{eff[n][k]:g} in step {n}' for n in steps)}), and ccx "
-                           f"has one density per material for all steps")
-                elif len(set(eff[steps[0]])) > 1:
-                    part = {e: x for e, x in zip(mass, eff[steps[0]]) if x != 1.0}
+                eff = {e: tuple(fields[n][1].get(e, fields[n][0]) for n in steps) for e in mass}
+                base, layers, why = self._mass_layers_of(blocks, eff, steps)
+                if not why and len(set(base.values())) > 1:
+                    part = {e: x for e, x in base.items() if x != 1.0}
                     why = self._plan_partial_mass_scaling(blocks, part, mass)
-                else:
-                    f = eff[steps[0]][0] if mass else fields[steps[0]][0]
+                elif not why:
+                    f = next(iter(base.values()), fields[steps[0]][0])
+                if not why:
+                    self._mass_layers = layers
         self._ms_plan = dict(cards=cards, why=why, dt_why=dt_why, f=f if not why else 1.0,
                              steps=steps, targets=targets,
                              part=sorted(set(part.values())) if part and not why else [])
+
+    # the elements whose lumped explicit mass _node_masses gives
+    LAYER_TYPES = frozenset({"C3D4", "C3D6", "C3D8", "C3D8R"})
+
+    def _mass_layers_of(self, blocks: List[Block], eff: Dict[int, Tuple[float, ...]], steps: List[int]
+                        ) -> Tuple[Dict[int, float], Dict[Tuple[bool, ...], List[Tuple[int, float]]], str]:
+        """The mass factors ``eff`` (element -> its factor in each explicit step of ``steps``) as
+        (base, layers, why not): base, one factor per section card for all steps, the smallest
+        of its elements', which the densities take; and the rest, per pattern of the steps it is
+        there in, [(element, density or point mass times the factor left)], which
+        _plan_mass_layers puts on the nodes.  An explicit step's mass matrix is the lumped one,
+        so point masses with ccx's own lumping are exact: a factor 4, then 9 on one of two
+        blocks gives 0.361111 and 0.5 on 2.23 and 2.24, as Abaqus R2017x (reference case
+        explicit_scaling_later).  For *MASS elements and linear solids of one density, where all
+        steps are explicit."""
+        base: Dict[int, float] = {}
+        layers: Dict[Tuple[bool, ...], List[Tuple[int, float]]] = {}
+        opts: Optional[Dict[str, List[Block]]] = None
+
+        def number(b: Optional[Block]) -> Optional[float]:
+            """The one value of a *DENSITY or *MASS card; None where it has more, or none."""
+            recs = [trimmed_fields(r) for r in merged_data_records(b)] if b is not None else []
+            if len(recs) != 1 or len(recs[0]) != 1 or b is None or b.has("DISTRIBUTION") or b.uparam("TYPE") == "ANISOTROPIC":
+                return None
+            try:
+                return pf(recs[0][0])
+            except ValueError:
+                return None
+        for b in blocks:
+            if b.keyword not in MASS_SECTION_CARDS or not b.param("ELSET"):
+                continue
+            elset = (b.param("ELSET") or "").strip()
+            es = [e for e in dedup(self.geom.elset(elset) + self._rotaryi_members.get(elset.upper(), [])) if e in eff]
+            if not es:
+                continue
+            low = min(min(eff[e]) for e in es)
+            base.update((e, low) for e in es)
+            odd = next((e for e in es if len(set(eff[e])) > 1), None)
+            if odd is None and len({eff[e] for e in es}) == 1:
+                continue
+            why = (f"the factor changes between steps (element {odd}: "
+                   f"{', '.join(f'{x:g} in step {n}' for x, n in zip(eff[odd], steps))}), and ccx has one "
+                   f"density per material for all steps") if odd is not None else (
+                f"*{b.keyword}, ELSET={elset}: its elements have different factors "
+                f"({', '.join(f'{x:g}' for x in sorted({eff[e][0] for e in es}))}), and "
+                f"{'ccx has one mass per *MASS card' if b.keyword == 'MASS' else 'a material has one density'}")
+            unit = None
+            if b.keyword == "MASS":
+                unit = number(b)
+            elif b.keyword == "SOLID SECTION" and not b.has("COMPOSITE") and id(b) not in self._slab_sections and \
+                    id(b) not in self._ply_sections and all(ccx_type(self.geom.elements[e][0]) in self.LAYER_TYPES
+                                                             for e in es if e in self.geom.elements):
+                opts = opts if opts is not None else self._material_options(blocks)
+                rho = [c for c in opts.get(b.uparam("MATERIAL"), []) if c.keyword == "DENSITY"]
+                unit = number(rho[0]) if len(rho) == 1 else None
+            if unit is None or any(not s.explicit for s in self.steps):
+                return {}, {}, (f"{why} (point masses that *MODEL CHANGE takes out and in stand in for the "
+                                f"difference on *MASS elements and linear solids of one density only, in decks "
+                                f"of explicit steps)")
+            for e in es:
+                if e not in self.geom.elements:
+                    continue
+                left = [x - low for x in eff[e]]
+                below = 0.0
+                for x in sorted({x for x in left if x > 0.0}):
+                    layers.setdefault(tuple(y >= x for y in left), []).append((e, unit * (x - below)))
+                    below = x
+        return base, layers, ""
+
+    def _node_masses(self, e: int, rho: float) -> List[Tuple[int, float]]:
+        """The lumped masses of element ``e`` (LAYER_TYPES or MASS) of density (mass) ``rho`` on its
+        nodes as ccx has them in an explicit step (e_c3d.f): its consistent matrix's diagonal,
+        scaled to the element's mass, both by the element's own integration points; a C3D8R's
+        eight are equal (one point) and its volume is exact (shape8hr.f), as C3D8's points give it."""
+        typ, conn = self.geom.elements[e]
+        ct = ccx_type(typ)
+        if ct not in self.LAYER_TYPES:
+            return [(conn[0], rho)]
+        n, points = CCX_SOLID_IPS["C3D8" if ct == "C3D8R" else ct]
+        xyz = [self.geom.nodes[k] for k in conn[:n]]
+        w = {8: 1.0, 6: 0.5, 4: 1.0 / 6.0}[n]
+        mass, diag = 0.0, [0.0] * n
+        for pt in points:
+            dv = w * _solid_jacobian(xyz, *pt)
+            mass += rho * dv
+            diag = [d + (dv if ct == "C3D8R" else dv * v * v) for d, v in zip(diag, _solid_shape(n, *pt))]
+        return [(k, mass * d / sum(diag)) for k, d in zip(conn, diag)]
+
+    def _plan_mass_layers(self) -> None:
+        """The mass factors the densities cannot take (_mass_layers_of) as MASS elements on the
+        nodes of their elements: per pattern of steps a set, which handle_dynamic removes from the
+        steps without it and adds back (_mass_switches)."""
+        if not self._mass_layers:
+            return
+        nos = self._ms_plan["steps"] if self._ms_plan else []
+        eid = self._next_ids()[1]
+        count, names = 0, []
+        for steps, items in self._mass_layers.items():
+            sums: Dict[int, float] = {}
+            for e, rho in items:
+                for n, m in self._node_masses(e, rho):
+                    sums[n] = sums.get(n, 0.0) + m
+            by: "OrderedDict[str, List[int]]" = OrderedDict()
+            for n in sorted(sums):
+                eid += 1
+                self.geom.add_element(eid, "MASS", [n])
+                by.setdefault(short_real(sums[n], 12), []).append(eid)
+            es = [e for group in by.values() for e in group]
+            count += len(es)
+            name = self._fresh_name("ABQ2CCX_MASS_LAYER")
+            names.append(name)
+            self.geom.add_to_elset(name, es)
+            for m, group in by.items():
+                sub = name if len(by) == 1 else self._fresh_name(f"{name}_1")
+                if sub != name:
+                    self.geom.add_to_elset(sub, group)
+                self._mass_layer_cards += [f"*MASS, ELSET={sub}", m]
+            there = True
+            for no, on in zip(nos, steps):
+                if on != there:
+                    self._mass_switches.setdefault(no, []).append((name, "ADD" if on else "REMOVE"))
+                there = on
+        self.report.note(f"*FIXED MASS SCALING factors that change between steps, or within a section -> the "
+                         f"smallest of each section in its density, the rest as {count} point masses on the "
+                         f"nodes (element set{'s' if len(names) > 1 else ''} {', '.join(names)}), which "
+                         f"*MODEL CHANGE takes out in the steps without them: exact, as ccx lumps the masses "
+                         f"of an explicit step on the nodes. ccx sizes its increments by the densities, so they "
+                         f"are smaller than Abaqus' where the point masses add to them.", once=True)
 
     def _plan_partial_mass_scaling(self, blocks: List[Block], part: Dict[int, float],
                                    massive: Sequence[int]) -> str:
@@ -26846,7 +26974,7 @@ class _Materials:
                       "(--approximate: ccx's selective mass scaling)")
         for b in cards:
             dt = b.param("DT") or b.uparam("TYPE") == "ROLLING"
-            self._mass_scaling_cards[id(b)] = (None if part else f, why or (dt_why if dt else ""))
+            self._mass_scaling_cards[id(b)] = (None if part or self._mass_layers else f, why or (dt_why if dt else ""))
         if f != 1.0:
             if self._mass_scale:                    # (no explicit step in such a deck)
                 for b in cards:
@@ -26892,8 +27020,14 @@ class _Materials:
         if why:
             mass = ("the masses the *FIXED MASS SCALING factors scale per element set" if f is None else
                     f"the masses scaled by FACTOR={f:g}" if f != 1.0 else "the true mass")
+            tail = ""
+            if b.param("FACTOR") and self.steps.steps:      # (the deck's own masses; DT: a numerical control)
+                tail = (" An explicit step moves by its scaled masses (measured on Abaqus 2026: a velocity "
+                        "of 0.35 for the true mass's 2, factors 4 and 9); only a quasi-static result, with "
+                        "little kinetic energy, does not depend on them.")
+                self._reduces("*FIXED MASS SCALING, FACTOR (ccx runs the true mass)")
             return self._commented(b, f"*{kw}: explicit mass scaling (artificial mass) not converted: "
-                                      f"{why}; commented out, so ccx runs {mass}.", reduces=False)
+                                      f"{why}; commented out, so ccx runs {mass}.{tail}", reduces=False)
         done = [x for x, given in (("its FACTOR in the scaled masses", b.param("FACTOR")),
                                    ("its DT as the step's minimum increment (ccx's selective mass "
                                     "scaling)", b.param("DT"))) if given]
@@ -48004,7 +48138,10 @@ class _Loads:
                 fields += [""] * (3 - len(fields))
                 fields[2] = short_real(dt, 12)
                 data = [", ".join(fields)] + data[1:]
-        return [emit_keyword("DYNAMIC", keep)] + data
+        out = [emit_keyword("DYNAMIC", keep)] + data
+        for name, how in self._mass_switches.get(self.emit.no, ()):     # (_plan_mass_layers)
+            out += [f"*MODEL CHANGE, TYPE=ELEMENT, {how}", name]
+        return out
 
     def _ic_rows(self, typ: str, eid: int, ctype: str, v: List[float], n: int,
                  unrotated: Dict[Tuple[str, str], int]) -> Optional[List[List[str]]]:
@@ -56739,6 +56876,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # scaling (--approximate) (_plan_explicit_mass_scaling)
         self._mass_scaling_cards: Dict[int, Tuple[Optional[float], str]] = {}
         self._sms_target: Dict[int, float] = {}
+        # _mass_layers_of's: the steps a mass is there in -> [(element, density or mass)]; its *MASS
+        # cards; step -> the sets *MODEL CHANGE takes out or in at its start
+        self._mass_layers: Dict[Tuple[bool, ...], List[Tuple[int, float]]] = {}
+        self._mass_layer_cards: List[str] = []
+        self._mass_switches: Dict[int, List[Tuple[str, str]]] = {}
         # the deck's mass scaling as _plan_mass_scaling_factors reads it, for
         # _plan_explicit_mass_scaling; GRAV / CENTRIF element set or element (upper case) ->
         # [(set written, its elements' factor)] where an explicit FACTOR scales part of the model
@@ -57882,6 +58024,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._settle_instance_axes(blocks)
         self._warn_linear_nonlinear_springs(blocks)
         self._plan_anisotropic_masses(blocks)   # after _plan_node_classes: the nodes with rotations
+        self._plan_mass_layers()                # after the mesh planners: the elements as ccx gets them
         self._plan_free_masses(blocks)          # after it and the planners adding elements above
         self._plan_driven_dashpots(blocks)      # after _plan_dashpots: their rows
         self._warn_partial_couplings_nlgeom(blocks)
