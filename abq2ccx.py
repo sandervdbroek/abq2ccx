@@ -11857,8 +11857,9 @@ class _Mesh:
                              f"holds it (1-4 % off, probed). At the master's rim (a corner joint, a thicker edge on a "
                              f"thinner one) one side finds no face, and the joint turns freely: displacements "
                              f"without bound under a load that turns it, a mode near 0 Hz. An edge that meets the "
-                             f"master's face in its own plane cannot turn with it (a butt joint: a quarter to half of "
-                             f"the deflection; edges on edges of one section are exact). {cure}", once=True)
+                             f"master's face in its own plane is wrong either way (a butt joint: a quarter to half of "
+                             f"a cantilever's deflection, up to 2.6 times a strip's that is pinned at its end; edges "
+                             f"on edges of one section are exact). {cure}", once=True)
         self._reduces(f"*TIE on conventional shells: {why}")
 
     # (_tie_ambiguous) a master face within the tolerance more than this many degrees off a slave
