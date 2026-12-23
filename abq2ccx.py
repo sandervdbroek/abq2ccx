@@ -11361,6 +11361,18 @@ class _Mesh:
     # connector behaviour have no ccx counterpart (commented out or kept as an indicator), so
     # PERTURBATION brings none in.
 
+    def _contact_lines(self, blocks: List[Block]) -> List[Tuple[Block, str, str]]:
+        """The contact pairs ccx gets, (card, slave, master): not TIED, the lines on no analytical rigid
+        surface left unconverted (_pair_lines comments those out)."""
+        lines: List[Tuple[Block, str, str]] = []
+        for b in blocks:
+            if b.keyword == "CONTACT PAIR" and not b.has("TIED"):
+                for rec in merged_data_records(b):
+                    toks = [x.strip().upper() for x in rec[:2]]
+                    if len(toks) == 2 and all(toks) and not any(t in self._analytic_skipped for t in toks):
+                        lines.append((b, toks[0], toks[1]))
+        return lines
+
     def _contact_overclosed(self, blocks: List[Block], lines: List[Tuple[Block, str, str]]) -> bool:
         """Whether a contact pair line ccx gets ((card, slave, master)) starts overclosed: a
         *CLEARANCE with a negative value, or a slave node behind a face or edge of the master
@@ -41873,12 +41885,14 @@ class _Constraints:
         Ties of shells that stay ccx's *TIE (_shell_tie_points): slave nodes tied as nodes count as a
         connection, those tied by their shells' faces get no knot (warned, reduced physics).
         In a deck with a step ccx iterates (NLGEOM, contact, plasticity) the knots need a counterweight
-        (_plan_offset_knot_balance).  Two kinds of nodes get no knot there (at the midsurface as without
-        an offset, warned, reduced physics): held or eliminated ones whose section the converter cannot
-        weigh (_knot_levers: *MODEL CHANGE); and, with face-to-face contact in
-        the deck, the shells' nodes that an equation, a tie or a turned support eliminates: ccx expands
-        MPCs that depend on others in an increment's first iteration only there (nonlingeo.c: mortar 1
-        skips remastruct), and loses them in the next (exit 255, or a wrong answer without a message).
+        (_plan_offset_knot_balance), and there are none (the nodes act at the midsurface as without an
+        offset, warned, reduced physics) but in the kinds of decks known to run with them
+        (_offset_knots_outside); nor, in those, on held or eliminated nodes whose section the converter
+        cannot weigh (_knot_levers), and, with face-to-face contact in the deck, on the shells' nodes that
+        an equation, a tie or a turned support eliminates: ccx expands MPCs that depend on others in an
+        increment's first iteration only there (nonlingeo.c: mortar 1 skips remastruct), and loses them in
+        the next (a strip on an inclined roller stops or is 2 % off, one held by *MPC, PIN stops with exit
+        255; node-to-surface both are right).
         Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
         beams (ccx stops on any B31 there): warned, reduced physics."""
         if not self._mechanical or getattr(self.opt, "solid_dof", False):
@@ -41971,13 +41985,19 @@ class _Constraints:
                               "midsurface)")
                 for n in left:
                     del need[n]
+        outside = self._offset_knots_outside(blocks) if need and self._offset_knots_turn() else []
+        if outside:
+            without(set(need), f"with NLGEOM, contact or a material that yields such a deck is known to run with them "
+                               f"only where its steps are plain, and this one has {'; '.join(outside)}. ccx may then stop "
+                               f"with too many cutbacks where the deck runs without them. Load and support the shells "
+                               f"in one *STATIC step that ramps, or model them at their midsurface.")
         if need and self._offset_knots_turn():
             eliminated = self._first_equation_nodes(blocks)
             weighed = self._knot_levers(set(need), blocks)
             without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
                     "a step ccx iterates (NLGEOM, contact, plasticity) gives a right answer with them only where the "
                     "converter knows the thickness and the normals of the node's shells, and it cannot read these "
-                    "(*MODEL CHANGE, SHELL THICKNESS from a *DISTRIBUTION, or a *NODAL THICKNESS or *NORMAL line without a value). "
+                    "(SHELL THICKNESS from a *DISTRIBUTION, or a *NODAL THICKNESS or *NORMAL line without a value). "
                     "Give the shells one thickness, or model them at their midsurface.")
             # (the shells of such a node stay plain with all their nodes, so that loads and supports act in one surface)
             tied = {n for b in blocks if b.keyword == "TIE" or (b.keyword == "CONTACT PAIR" and b.has("TIED"))
@@ -42043,8 +42063,8 @@ class _Constraints:
                             "node. If ccx stops with too many cutbacks where the shell is compressed, look for a snap-"
                             "through: a strip held off its midsurface bends one way under a push along it, a load may "
                             "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
-                            "(solids held on the same face stop there too). A *DYNAMIC, APPLICATION=QUASI-STATIC step "
-                            "follows it." if self._offset_knots_turn() else
+                            "(solids held on the same face may stop there too). A *DYNAMIC, APPLICATION=QUASI-STATIC "
+                            "step in place of the deck's first *STATIC step follows it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
                             "section, not the support's own value: they differ along the shell where it turns.")
                          + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
@@ -42118,7 +42138,8 @@ class _Constraints:
         every iteration once nonlingeo.c passes twice in each, with contact in the deck (ncont) or with
         nonlinear MPCs that depend on others (icascade), so that it never converges ('too many cutbacks') or
         converges to a wrong answer.  With the counterweight the mean is the node itself, also as the section
-        turns (its arms sum to zero), and neither happens.  Read in ccx 2.23 and 2.24, and run on both: a pinned strip
+        turns (its arms sum to zero), and neither happens within a step (what the start of a later one
+        may do: _offset_knots_outside).  Read in ccx 2.23 and 2.24, and run on both: a pinned strip
         beside bodies in contact, and one that yields, equal bricks held on the same face
         (validate_with_ccx.py offset_knots_iterated)."""
         if not self._offset_knots or not self._offset_knots_turn():
@@ -42153,6 +42174,102 @@ class _Constraints:
     def _offset_knots_turn(self) -> bool:
         """Whether a step of the deck is one ccx iterates, so that it updates its knots' MPCs."""
         return self._mechanical and (self._nl_any or any(self._solver_steps))
+
+    # the cards a step of a deck in ``_offset_knots_outside`` may have
+    _OFFSET_KNOT_STEP_CARDS = frozenset({
+        "STEP", "END STEP", "STATIC", "DYNAMIC", "BOUNDARY", "CLOAD", "DLOAD", "DSLOAD", "TEMPERATURE", "MONITOR",
+        "PRINT", "RESTART", "FILE FORMAT", "OUTPUT", "FACE PRINT", "SECTION PRINT", "TIME POINTS", "ENERGY OUTPUT",
+        "ENERGY PRINT", "ENERGY FILE", "INTEGRATED OUTPUT", "INCREMENTATION OUTPUT"} | OUTPUT_CARDS)
+
+    def _offset_knots_outside(self, blocks: List[Block]) -> List[str]:
+        """What puts a deck with a step ccx iterates outside the decks in which knots on held, loaded and joined
+        nodes of shells with an OFFSET run wherever the deck runs without them: a list of allowed decks, each kind
+        run on ccx 2.23 or 2.24 beside bricks held on the same face.  Empty: the deck is one of them.
+
+        Inside: general steps that are *STATIC or implicit *DYNAMIC, of the cards in _OFFSET_KNOT_STEP_CARDS, with
+        elastic, hyperelastic and isotropically hardening materials, contact of both types, NLGEOM; one step, or
+        several where nothing below applies.  Outside ccx stopped in some deck of the kind, or none was tried.
+        Two kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
+        (a snap-through: the note's), and S4R shells pulled to about their full yield load.
+        Three causes in ccx, which the cards of a deck cannot take away:
+
+        * at the first increment of a *STATIC step after another general step nonlingeo.c passes once over the
+          total displacements when an SPC's value has changed by more than 1e-5 (iforbou), and a knot's
+          nonhomogeneous term is one (nonlinmpc.f): the turned section jumps by its whole turn.  An elastic shell
+          recovers in the next iteration, one that yields does not.
+        * without contact nonlingeo.c does not weigh the forces again after it has turned the knots (icascade 0),
+          so a knot that turns far in one iteration does not converge: a load applied at once, a support that a
+          later step takes away.  Cutbacks do not help: the change does not shrink with the increment.
+        * at the start of a *DYNAMIC step resultsini.c puts (fixed value - value) / (beta dt^2), with dt 1e-20,
+          into the accelerations of nodes an MPC eliminates, and with contact they stay there."""
+        steps = [st for st in self.steps if not st.perturbation]
+        out: List[str] = []
+        foreign = {b.keyword for st in steps for b in st.cards} - self._OFFSET_KNOT_STEP_CARDS
+        out += [f"*{k} in a step" for k in sorted(foreign)]
+        out += sorted({f"a step after a *{(a.procedure or a.head).keyword} step" for a, b in zip(self.steps, self.steps.steps[1:])
+                       if a.perturbation and a.proc != "FREQUENCY" and not b.perturbation})
+        nonlinear = [b for b in blocks if b.keyword == "HYPERELASTIC" or
+                     (b.keyword == "PLASTIC" and self._plastic_kept(b))]
+        laws = {f"*{b.keyword}" for b in blocks if b.keyword in INELASTIC_MATERIAL_CARDS - {"HYPERELASTIC"}} | {
+            f"*PLASTIC, HARDENING={b.uparam('HARDENING')}" for b in nonlinear
+            if b.keyword == "PLASTIC" and b.uparam("HARDENING") not in ("", "ISOTROPIC")}
+        out += [f"a material with {x}" for x in sorted(laws)]
+        out += sorted({f"*{b.keyword}" for b in blocks if b.keyword in ("PRE-TENSION SECTION", "SUBMODEL")})
+        out += sorted({f"*INITIAL CONDITIONS, TYPE={b.uparam('TYPE')}" for b in blocks
+                       if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") != "TEMPERATURE"})
+        contact = self._contact_lines(blocks)
+        if nonlinear and contact and self._contact_overclosed(blocks, contact):
+            out.append("a nonlinear material and contact that starts overclosed")
+        if nonlinear and any(st.proc == "STATIC" for st in steps[1:]):
+            out.append("a nonlinear material and a *STATIC step after another step")
+        if contact and any(st.proc == "DYNAMIC" for st in steps[1:]):
+            out.append("contact and a *DYNAMIC step after another step")
+        if not (nonlinear or self._nl_any):
+            return out
+        what = "NLGEOM" if self._nl_any else "a nonlinear material"
+        if self._nl_any and any(b.keyword == "TEMPERATURE" for st in steps for b in st.cards):
+            out.append("NLGEOM and a *TEMPERATURE")
+        if len(steps) > 1:
+            states, _ = self._bc_states(blocks, set(self.geom.nodes), all_dofs=True)
+            held = [{k: e[1:] for k, e in st.items()} for step, st in zip(self.steps, states) if not step.perturbation]
+            if any(a != b for a, b in zip(held, held[1:])):
+                out.append(f"{what} and supports that differ between the steps")
+        for st in steps:
+            why = self._sudden(st, st is steps[0])
+            if why:
+                out.append(f"{what} and {why}")
+                break
+        return out
+
+    def _sudden(self, st: "Step", first: bool) -> str:
+        """What in general step ``st`` (``first``: the deck's first) may change the loads or supports at once,
+        whatever the increment, or keeps ccx from cutting its increments back; "" if nothing."""
+        card = st.proc_card
+        if card is not None and (card.has("DIRECT") or card.has("RIKS")):
+            return f"*{card.keyword}, {'DIRECT' if card.has('DIRECT') else 'RIKS'}"
+        if st.proc != "STATIC":
+            return ""
+        if st.ccx_amp == "STEP":
+            return "*STEP, AMPLITUDE=STEP"
+        rec = (merged_data_records(card) or [[]])[0] if card is not None else []
+        try:
+            least = pf(rec[2]) if len(rec) > 2 and rec[2].strip() else 0.0
+        except ValueError:
+            least = 0.0
+        if least > 0.01 * (st.period or 1.0):
+            return "a smallest increment above 1/100 of the step"
+        for name in dedup(b.uparam("AMPLITUDE") for b in st.cards[1:] if b.has("AMPLITUDE")):
+            curve = self._amp_curves.get(name)
+            if not first:
+                return "an *AMPLITUDE in a *STATIC step after another step"
+            if curve is None or not curve.breaks or curve.panel or curve.total or curve.value(0.0) != 0.0:
+                return f"loads or supports with *AMPLITUDE {name}, which is not known to start at zero"
+            at = sorted({0.0, *curve.breaks})
+            top = max(abs(curve.value(t)) for t in at)
+            if any(abs(curve.value(b) - curve.value(a)) * (st.period or 1.0) > 100.0 * top * (b - a)
+                   for a, b in zip(at, at[1:])):
+                return f"loads or supports with *AMPLITUDE {name}, which jumps"
+        return ""
 
     @staticmethod
     def _face_to_face_deck(blocks: List[Block]) -> bool:
@@ -61508,16 +61625,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *BUCKLE step: handle_step)
         self._initial_stresses = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS"
                                      for b in blocks)
-        # the contact pairs ccx gets: not TIED, the lines on no analytical rigid surface left
-        # unconverted (_pair_lines comments those out)
-        lines: List[Tuple[Block, str, str]] = []
-        for b in blocks:
-            if b.keyword == "CONTACT PAIR" and not b.has("TIED"):
-                for rec in merged_data_records(b):
-                    toks = [x.strip().upper() for x in rec[:2]]
-                    if len(toks) == 2 and all(toks) and \
-                            not any(t in self._analytic_skipped for t in toks):
-                        lines.append((b, toks[0], toks[1]))
+        lines = self._contact_lines(blocks)
         self._freq_contact = bool(lines)
         self._overclosed = bool(lines) and any(b.keyword == "FREQUENCY" for b in blocks) and \
             self._contact_overclosed(blocks, lines)

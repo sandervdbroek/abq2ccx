@@ -84,10 +84,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   shell acts there, so it also bends the shell. CalculiX took them at the middle: a strip pinned at
   both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
   makes them act at the nodes, also for springs, equations, couplings, point masses and surface
-  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. Two cases remain in
-  which this is not possible or not enough: an equation, a tie or a turned support on such a shell in a model with
-  surface-to-surface contact, and two shells tied to each other, whose joint may turn freely in CalculiX. The report
-  says so and what helps.
+  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. In some models
+  this is not possible or not enough. In models with large deformation, contact or yielding, the supports and loads
+  stay at the middle where CalculiX could stop otherwise: mostly models with later steps, or with loads applied all
+  at once, and equations, ties or turned supports beside surface-to-surface contact. And two shells tied to each
+  other may have a joint that turns freely in CalculiX. The report says so and what helps.
 * **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
   pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
@@ -205,12 +206,17 @@ entries. The GitHub release notes use the same section. A version with many chan
   contact now gives 0.0062134, as `C3D8I` bricks do; one that yields 0.05446 for 0.05446; clamped at one end and
   pinned at the other, `NLGEOM`, 0.005102 for 0.005102. So do strips beside rigid bodies, with supports along the axes
   of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
-  1.61e-3 for 1.76e-3, or ccx stopped). What remains is a fault of ccx with surface-to-surface contact: after the first
-  iteration it loses an equation, a tie or a turned support that acts on such a node. Those nodes stay at the
-  midsurface, warned, reduced physics; with `TYPE=NODE TO SURFACE` they are right. So do held nodes of shells
-  that a `*MODEL CHANGE` names; those with a `NODAL THICKNESS` or a `*NORMAL` get the beams too. A strip pushed along its supports can snap through, which a
-  `*STATIC` step cannot follow (bricks stop there too): the note says so and what helps. New check
-  `offset_knots_iterated`.
+  1.61e-3 for 1.76e-3, or ccx stopped). So do shells with a `NODAL THICKNESS` or a `*NORMAL`.
+  ccx has faults of its own with such nodes, so the beams are written only in the kinds of decks known to run with
+  them. In the others the nodes stay at the midsurface, warned, reduced physics, and the warning names what the deck
+  has: a `*STATIC` step after another step and a material that is not elastic; supports that differ between the steps,
+  or loads that act at once (`AMPLITUDE=STEP`, `DIRECT`, an amplitude that does not start at zero), with `NLGEOM` or
+  such a material; a `*DYNAMIC` step after another step, with contact; a `*TEMPERATURE` under `NLGEOM`; a step after a
+  `*BUCKLE` step; `*VISCO` steps, creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With
+  surface-to-surface contact ccx also loses, after the first iteration, an equation, a tie or a turned support that
+  acts on such a node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip
+  pushed along its supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the
+  note says so and what helps. New check `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the

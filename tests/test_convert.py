@@ -39334,6 +39334,57 @@ def test_offset_knots_in_steps_ccx_iterates():
         assert conv._knot_balance
 
 
+def test_offset_knots_only_in_the_kinds_of_decks_that_run():
+    # ccx stops on turned knots in other decks it iterates: there the nodes stay as without the knots, flagged,
+    # and the warning names what puts the deck outside
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    both, press = "CLAMP, 1, 6\nTIP, 1, 3", "*Dload\nB, P, 1.\n"
+    plastic, soft = "*Plastic\n1e3, 0.\n", "*Creep\n1e-18, 4., 0.\n"
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nC1, C2\n")
+    near = plastic + "*Clearance, slave=C1, master=C2, value={}\n" + pair
+
+    def run(extra="", head="", then="", load=press, step="Static", proc="Static"):
+        load += f"*End Step\n*Step{head}\n*{proc}\n0.25, 1.\n{then}" if then else ""
+        knots, conv, text = _offset_strips("** apart\n", both, load, step, head=head, extra=extra, joint="gap")
+        out = 23 not in knots                   # (the clamped nodes, whose rotations an OP=NEW removes, are knots as before)
+        assert (mid in conv.reduced_physics) == out == ("ccx may then stop with too many cutbacks" in text) and not (out and conv._knot_balance)
+        return re.search(r"and this one has (.*?)\. ccx may then", text)[1] if out else ""
+    nl, more, free = ", nlgeom", "*Dload\nB, P, 2.\n", "*Boundary, op=NEW\nCLAMP, 1, 6\nTIP, 3, 3\n"
+    amp = "*Amplitude, name=RAMP\n0., 0., 1., 1.\n*Amplitude, name=JUMP\n0., 0., 0.001, 1., 1., 1.\n*Amplitude, name=FULL\n0., 1., 1., 1.\n"
+    on = press.replace("*Dload", "*Dload, amplitude={}").format
+    for how in (dict(head=nl), dict(extra=plastic), dict(extra=pair), dict(head=nl, extra=plastic + pair),
+                dict(head=nl, then=more), dict(extra=pair, then=more), dict(extra=pair, then=free), dict(head=nl, then=more, proc="Dynamic"),
+                dict(extra=plastic, then=more, proc="Dynamic"), dict(head=nl, extra=pair, step="Dynamic\n0.1, 1."),
+                dict(extra=pair, head=", amplitude=STEP"), dict(head=nl, extra=amp, load=on("RAMP")),
+                dict(extra=near.format("0.1")), dict(extra="*Plastic, hardening=ISOTROPIC\n1e3, 0.\n")):
+        assert run(**how) == "", how
+    yields, later = "a nonlinear material", "a *STATIC step after another step"
+    for want, how in ((f"{yields} and {later}", dict(extra=plastic, then=more)),
+                      (f"{yields} and contact that starts overclosed", dict(extra=near.format("-0.1"))),
+                      ("contact and a *DYNAMIC step after another step", dict(extra=pair, then=more, proc="Dynamic")),
+                      ("NLGEOM and supports that differ between the steps", dict(head=nl, then=free)),
+                      (f"{yields} and supports that differ between the steps", dict(extra=plastic, then=free, proc="Dynamic")),
+                      ("NLGEOM and *STEP, AMPLITUDE=STEP", dict(head=nl + ", amplitude=STEP")),
+                      (f"{yields} and *STATIC, DIRECT", dict(extra=plastic, step="Static, direct\n1., 1.")),
+                      ("NLGEOM and a smallest increment above 1/100 of the step", dict(head=nl, step="Static\n1., 1., 0.5")),
+                      ("NLGEOM and loads or supports with *AMPLITUDE FULL, which is not known to start at zero",
+                       dict(head=nl, extra=amp, load=on("FULL"))),
+                      ("NLGEOM and loads or supports with *AMPLITUDE JUMP, which jumps", dict(head=nl, extra=amp, load=on("JUMP"))),
+                      ("NLGEOM and an *AMPLITUDE in a *STATIC step after another step",
+                       dict(head=nl, extra=amp, then=on("RAMP"))),
+                      ("NLGEOM and a *TEMPERATURE", dict(head=nl, load="*Temperature\nTIP, 1.\n" + press)),
+                      ("a material with *PLASTIC, HARDENING=KINEMATIC", dict(extra="*Plastic, hardening=KINEMATIC\n1e3, 0.\n2e3, 1.\n")),
+                      ("*VISCO in a step; a material with *CREEP", dict(extra=soft, step="Visco, cetol=1e-3\n0.1, 1.")),
+                      ("*MODEL CHANGE in a step", dict(extra=pair, load="*Model Change, remove\nA\n" + press)),
+                      ("*INITIAL CONDITIONS, TYPE=STRESS", dict(head=nl, extra="*Initial Conditions, type=STRESS\nB, 1., 0., 0., 0.\n"))):
+        assert want in run(**how), (want, run(**how))
+    buckle = "*End Step\n*Step\n*Buckle\n2\n" + press
+    assert "a step after a *BUCKLE step" in run(head=nl, load=press + buckle, then=more)
+    # in a deck of linear steps nothing of it matters
+    assert run(then=free) == ""
+
+
 def test_knot_beams_of_both_kinds_all_get_a_section():
     # the knots of offset shells have a second beam (_plan_offset_knot_balance), and the first ones' section then
     # goes by a set of its own: a knot beam that a later planner added (for a beam clamped along the axes of a

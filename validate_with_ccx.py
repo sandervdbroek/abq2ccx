@@ -26434,11 +26434,13 @@ def check_offset_shell_ties(ccx, env, tmp, shared):
 
 @check("offset_knots_iterated", "supports and loads of shells with a section OFFSET in steps ccx iterates: a pinned strip under "
        "NLGEOM, beside two bodies in contact and yielding, beside a clamped strip and a rigid body, with a turned support, pulled "
-       "by equations, of two sections, against bricks; with face-to-face contact and equations the midsurface, flagged")
+       "by equations, of two sections, against bricks, some with a second step; with face-to-face contact and equations, and with "
+       "later or sudden steps in which ccx stops on the turned nodes, the midsurface, flagged")
 def check_offset_knots_iterated(ccx, env, tmp, shared):
     # an S4 strip is its own expansion in bricks (tolerance 1e-3; 1e-4 against another strip's deck).  ccx writes the
     # mean of the section over a held node's displacement; without the counterweight beams the decks with contact and
-    # with yielding stop on 2.23 and 2.24
+    # with yielding stop on 2.23 and 2.24.  The flagged kinds of steps stop on both with the knots
+    # (_offset_knots_outside)
     def beside(tail=()):                    # a second strip, on plain nodes
         return ["*NODE"] + [f"{8001 + 100 * j + i}, {i / 2}, {5 + j}, 0." for j in range(2) for i in range(3)] + [
             "9000, 2., 5.5, 0.", "*ELEMENT, TYPE=S4, ELSET=EB", "8001, 8001, 8002, 8102, 8101", "8002, 8002, 8003, 8103, 8102",
@@ -26465,8 +26467,10 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
     mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
     bad: list = []
 
-    def run(name, bc, load, line=(), nl=", NLGEOM", flag=False, **how):
-        deck = abaqus_offset_strip(bc, ["0.1, 1.", *load], nl=nl, line=line, **how)
+    def run(name, bc, load, line=(), nl=", NLGEOM", flag=False, then=(), edit=lambda deck: deck, **how):
+        deck = edit(abaqus_offset_strip(bc, ["0.1, 1.", *load], nl=nl, line=line, **how))
+        if then:
+            deck += "\n".join([f"*STEP, INC=200{nl}", *then, "*NODE PRINT, NSET=MID, FREQUENCY=100", "U", "*END STEP", ""])
         got = shared["review_run"](deck, "offset_it_" + re.sub(r"\W+", "_", name), mid)
         flags = [r for r in A.convert_text(deck, ccx_version=TARGET).reduced_physics if "with an OFFSET (ccx takes them at the midsurface)" in r]
         if bool(flags) != flag:
@@ -26496,6 +26500,50 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
               for x, nl in (("", ", NLGEOM"), (" S8R", ", NLGEOM"))]
     if any(not abs(u) < math.inf for h in halves for u in h):
         bad.append("two sections stopped")
+    # a second step, and what else a deck may have beside the knots
+    static, slide = ["*STATIC", "0.1, 1."], ["*BOUNDARY, OP=NEW", "LEFT, 1, 3", "RIGHT, 2, 3"]
+    still = ["NQ, 1, 2", "7001, 3, 3", "7002, 3, 3", "7003, 3, 3", "7004, 3, 3"] + push[1:]
+    roller = [*slide, *still]
+    frame = ["*NODE", "9101, 30., 0., 0.", "9102, 31., 0., 0.", "*ELEMENT, TYPE=B31, ELSET=EF", "9101, 9101, 9102", "*BEAM SECTION, "
+             "ELSET=EF, MATERIAL=M, SECTION=RECT", "0.1, 0.1", "0., 1., 0.", "*NSET, NSET=NF", "9101", "*TRANSFORM, NSET=NF", turned[1]]
+
+    def nodal(deck):                        # the same thickness, given at the nodes
+        return deck.replace("*SHELL SECTION, ELSET=EALL,", "*NODAL THICKNESS\nNALL, 0.1\n*SHELL SECTION, NODAL THICKNESS, ELSET=EALL,")
+
+    def mixed(deck):                        # the right half's elements numbered the other way round, the nodes on the same face
+        rows, on = [], False
+        for ln in deck.split("\n"):
+            f = [x.strip() for x in ln.split(",")]
+            on = ln.startswith("*ELEMENT, TYPE=S4, ELSET=EALL") if ln.startswith("*") else on
+            rows.append(", ".join([f[0], f[1], f[4], f[3], f[2]]) if on and f[0].isdigit() and int(f[0]) % 20 in (*range(11, 20), 0) else ln)
+        # (the sets of the two halves stand before their sections)
+        return "\n".join(rows).replace("\n" + "\n".join(middle[2:]), "").replace("*SHELL SECTION, ELSET=EALL, MATERIAL=M, OFFSET=SPOS\n0.1", "\n".join(
+            [*middle[2:], "*SHELL SECTION, ELSET=E1, MATERIAL=M, OFFSET=SPOS", "0.1", "*SHELL SECTION, ELSET=E2, MATERIAL=M, OFFSET=SNEG", "0.1"]))
+    middle = ["*NSET, NSET=NMEET", "11, 1011, 2011", "*ELSET, ELSET=E1, GENERATE", "1, 10, 1", "21, 30, 1", "*ELSET, ELSET=E2, GENERATE",
+              "11, 20, 1", "31, 40, 1"]
+    quarter = lambda deck: deck.replace("*NSET, NSET=MID\n1011,", "*NSET, NSET=MID\n1006,").replace("1000000., 0.", "1000000., 0.3")
+    more, bmore = ["*DLOAD", "EALL, P, 0.015"], ["*DSLOAD", "TOP, P, -0.015"]
+    first = {k: run("bricks " + k, bc, brick, line, nl, then=[*static, *cards], typ="C3D8I") for k, bc, line, nl, cards in (
+        ("more", pins, (), ", NLGEOM", bmore), ("released", pins, (), "", slide))}
+    met = run("numbered one way", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, -0.3"], middle, edit=quarter)
+    runs += [("more load in step 2", run("more load in step 2", pins, press, then=[*static, *more])[0], first["more"][0], 1e-3),
+             ("released in step 2, contact", run("released in step 2, contact", pins, push + press, face, "", then=[*static, *roller])[0],
+              first["released"][0], 1e-3),
+             ("beside a beam on turned axes", run("beside a beam on turned axes", pins + ["9101, 1, 6"], press, frame)[0], pinned[0], 1e-4),
+             ("nodal thickness", run("nodal thickness", pins, press, edit=nodal)[0], pinned[0], 1e-4),
+             ("numbered both ways", run("numbered both ways", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, 0.3"],
+                                       middle, edit=lambda d: quarter(mixed(d)))[0],
+              met[0], 1e-4)]
+    # flagged, at the midsurface: the kinds in which ccx stops with the nodes on the shell's face
+    dynamic = ["*DYNAMIC", "1e-3, 1e-2", "*DLOAD", "EALL, P, 0.005"]
+    aside = {name: run(name, pins, load, line, nl, True, then) for name, load, line, nl, then in (
+        ("yielding, then more", press, soft, "", [*static, *more]),
+        ("yielding, then released", press, soft, "", [*static, *slide]),
+        ("yielding beside node-to-face contact, then more", push + press, soft + node, "", [*static, *more]),
+        ("NLGEOM, then released", press, (), ", NLGEOM", [*static, *slide]),
+        ("contact, then *DYNAMIC", push + press, face, "", dynamic),
+        ("NLGEOM, loaded at once", press, (), ", NLGEOM, AMPLITUDE=STEP", ()))}
+    bad += [f"{name} stopped" for name, u in aside.items() if any(not abs(x) < math.inf for x in u)]
     for name, got, right, tol in runs:
         err = abs(got) if right is None else abs(ccx_ratio(got, right) - 1)
         if not err < tol:
@@ -26504,7 +26552,9 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
     print(f"{'FAIL' if bad else 'PASS'}  offset_knots_iterated (a strip with OFFSET=SPOS, bricks in brackets): NLGEOM pinned "
           f"{pinned[0]:.5g} ({want['pinned'][0]:.5g}), clamped and pinned {by['clamped and pinned']:.5g} ({want['clamped'][0]:.5g}); beside "
           f"contact {by['beside contact']:.5g} ({want['linear'][0]:.5g}); yielding {by['yielding']:.5g} ({want['yielding'][0]:.5g}); pulled by "
-          f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged"
+          f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged; "
+          f"a second step: more load {by['more load in step 2']:.5g} ({first['more'][0]:.5g}), a support released beside contact "
+          f"{by['released in step 2, contact']:.5g} ({first['released'][0]:.5g}); {len(aside)} kinds of steps flagged"
           + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
