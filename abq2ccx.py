@@ -21875,6 +21875,11 @@ class _Mesh:
         self._planar_others = sorted(others)
         self._flat_model = flat and all(t.startswith(AXISYMMETRIC_PREFIXES + ("DCOUP2D",)) for t in others)
 
+    def _in_plane(self) -> bool:
+        """Whether nodes move in the plane 1-2 and turn about its normal only: a plane or an
+        axisymmetric model (ccx holds DOF 3 of a CAX node, and stops where an equation eliminates it)."""
+        return bool(self.geom.elements) and (self._flat_model or not self._planar_others)
+
     def _plan_planar_constraint(self, blocks: List[Block]) -> None:
         """Keep a planar model's 2-D beams and trusses in their plane.  ccx runs them as 3-D
         B31/B32R/T3D2 elements whose out-of-plane motion nothing restrains (probed on 2.23):
@@ -33100,7 +33105,7 @@ class _Constraints:
         def turns(n: int, card: int) -> bool:
             return n in self._rot_nodes or n in joined or bool(refs.get(n, set()) - {card}) or \
                 n not in meshed and any(key != card for _, key in users.get(n, ()))
-        flat = bool(self.geom.elements) and not self._planar_others     # (a 2-D model: about z)
+        flat = self._in_plane()                 # (a 2-D model: about z)
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         copies: Dict[int, int] = {}
         put: Dict[int, List[Block]] = {}                # where blocks go in, and those that go
@@ -34407,7 +34412,7 @@ class _Constraints:
                 why = why or f"a *DISTRIBUTING line that does not read ({', '.join(rec)})"
                 continue
             listed.update(range(min(d1, d2), max(d1, d2) + 1))
-        two_d = bool(self.geom.elements) and not self._planar_others
+        two_d = self._in_plane()
         plan = self._distributing_constraint(b, ref, weights, why, listed, two_d, blocks, expanded, u1, facts,
                                              line=emit_keyword("COUPLING", b.params),
                                              method=dist.uparam("WEIGHTING METHOD") or "UNIFORM",
@@ -36262,7 +36267,7 @@ class _Constraints:
         if mine is None or mine == other or not self._mechanical:
             return []
         rots = sorted({k for k in dofs if 4 <= k <= 6})
-        if self.geom.elements and not self._planar_others:      # (a 2-D model: about z)
+        if self._in_plane():                    # (a 2-D model: about z)
             rots = [k for k in rots if k == 6]
         ends = [mine, other]
         why = None
@@ -36303,7 +36308,7 @@ class _Constraints:
 
         def tied(n: int, rows: List[List[Tuple[int, int, float]]]) -> None:
             mine = self._rotation_carrier(n) if n not in self._rot_nodes else None      # (those: _plan_coupled_bcs)
-            if len(rows) == (1 if self.geom.elements and not self._planar_others else 3) and n in gone and mine is not None:
+            if len(rows) == (1 if self._in_plane() else 3) and n in gone and mine is not None:
                 self._turns_tied.update({(mine[0], mine[1] + k): (n, gone[n]) for k in (1, 2, 3)})
         self._turns_tied = {}
         for bodies in self._mpc_bodies.values():
@@ -54767,10 +54772,10 @@ class _PostPasses:
         with one it solves for them.  Probed on CPS4 and CAX4 (a spring to a held node), exit 255:
         a node of a *RIGID BODY (an *MPC BEAM too), unless DOF 3 of the reference node and DOFs 1
         and 2 of the ROT NODE are held; the reference node of a *KINEMATIC coupling, unless its
-        DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, a distributing coupling of an
-        axisymmetric model, the deck's own) unless those that share a free DOF 3 are as many as
-        those DOFs.  Not on a *TIE.  Holding DOFs 3 to 5 of the reference node, or DOF 3 of a node
-        of the equation, solves each."""
+        DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, the deck's own) unless those that
+        share a free DOF 3 are as many as those DOFs.  Not on a *TIE, nor on a distributing coupling
+        (no equation in DOF 3 in a plane model).  Holding DOFs 3 to 5 of the reference node, or DOF 3
+        of a node of the equation, solves each."""
         if not nodes:
             return
         held, by_step = self._held_dofs(deck)
@@ -54803,8 +54808,7 @@ class _PostPasses:
                 free = set().union(*linked) - held
                 linked = [x for x in flat if x & free or x in linked]
             if len(free) > len(linked):
-                found.setdefault(("an equation moves it in DOF 3 (*EQUATION, *MPC PIN or TIE, a distributing coupling)",
-                                  "hold its DOF 3 (DOFs 3 to 5 of a coupling's reference node)"), []).append(n)
+                found.setdefault(("an equation moves it in DOF 3 (*EQUATION, *MPC PIN or TIE)", "hold its DOF 3"), []).append(n)
         for (what, cure), ns in found.items():
             if ns:
                 more = f" and {len(set(ns)) - 1} more" if len(set(ns)) > 1 else ""

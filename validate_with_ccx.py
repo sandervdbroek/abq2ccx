@@ -1105,6 +1105,34 @@ def joined_couplings_decks(n, faces, kinds, link):
             + "".join(f"{q}, {d}, {v:.12g}\n" for (q, d), v in pull.items() if v) + end)
 
 
+def joined_plane_couplings_decks(typ):
+    """(Abaqus deck, reference deck): a ring's section of 2 x 2 ``typ`` elements, *DISTRIBUTING couplings
+    on its inner and outer edges, their reference nodes joined by an *MPC BEAM; the reference deck
+    has the constraints in the plane 1-2 written out as equations on the nodes of the two edges."""
+    xyz = {3 * j + i + 1: (1. + i, float(j), 0.) for j in range(3) for i in range(3)}
+    refs, edges = {100: (1.5, 0.8, 0.), 101: (3.4, 1.3, 0.)}, ((1, 4, 7), (3, 6, 9))
+    head = "*NODE, NSET=NALL\n" + "".join(f"{n}, {x[0]}, {x[1]}\n" for n, x in xyz.items())
+    head += (f"*ELEMENT, TYPE={typ}, ELSET=EALL\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n3, 4, 5, 8, 7\n4, 5, 6, 9, 8\n"
+             "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n1.\n")
+    cards, rows = "*NODE\n" + "".join(f"{n}, {x[0]}, {x[1]}\n" for n, x in refs.items()), []
+    for (r, x), ns in zip(refs.items(), edges):
+        cards += (f"*SURFACE, TYPE=NODE, NAME=S{r}\n" + "".join(f"{n}, 1.\n" for n in ns)
+                  + f"*COUPLING, CONSTRAINT NAME=C{r}, REF NODE={r}, SURFACE=S{r}\n*DISTRIBUTING\n")
+        mid = [sum(xyz[n][k] for n in ns) / len(ns) for k in (0, 1)]
+        arm = {n: (xyz[n][0] - mid[0], xyz[n][1] - mid[1]) for n in ns}
+        polar = sum(a * a + b * b for a, b in arm.values())             # (equal weights)
+        turn = {(n, d): c / polar for n, (a, b) in arm.items() for d, c in ((1, -b), (2, a))}
+        for d, lever in ((1, mid[1] - x[1]), (2, x[0] - mid[0])):       # mean motion + rotation x arm
+            rows.append({(r, d): -1.0, **{q: lever * c + (q[1] == d) / len(ns) for q, c in turn.items()}})
+        rows.append({(r, 6): -1.0, **turn})
+    rows += follow_rows(100, refs[100], {101: refs[101]}, ((1., 0., 0.), (0., 1., 0.)), True)
+    rows = [{q: c for q, c in r.items() if q[1] in (1, 2, 6) and c} for r in rows]
+    step = ("*STEP\n*STATIC\n*BOUNDARY\n5, 1, 2\n2, 1\n*CLOAD\n8, 1, 2.\n9, 2, -3.\n1, 2, 2.\n"
+            "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+    return (head + cards + "*MPC\nBEAM, 101, 100\n" + step,
+            head + equations_on([r for r in rows if len(r) > 1], set(edges[0] + edges[1])) + step)
+
+
 # (elements, the two node sets, their couplings, whether *MPC BEAM names node 90002 first): sizes at
 # which the equations' circle through the *RIGID BODY broke ccx's substitution
 JOINED_COUPLINGS = (((5, 5, 1), "opposite", "DD", True), ((4, 4, 4), "adjacent", "DD", True), ((9, 4, 1), "halves", "DD", False),
@@ -16195,12 +16223,17 @@ def check_joined_couplings(ccx, env, tmp, shared):
     # together with the couplings' equations.  In a circle through both, the coefficient left on
     # an eliminated DOF cancelled: exit code 0 with results 20 to 170 % off, often without a
     # word from ccx, or no end.  Each against the constraints written out on the surface nodes.
+    # In an axisymmetric model the equations out of the plane stopped ccx; there the same
+    # constraints with other DOFs eliminated differ by 1.3e-4 in ccx itself (CPE4: 0).
     back, forth = "*MPC\nBEAM, 90001, 90002\n", "*MPC\nBEAM, 90002, 90001\n"
     out, ok = [], True
-    for n, faces, kinds, link in JOINED_COUPLINGS:
+    runs = [(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]}", joined_couplings_decks(n, faces, kinds, forth if link else back), 1e-6)
+            for n, faces, kinds, link in JOINED_COUPLINGS]
+    runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
+    for label, decks, least in runs:
         res = []
-        for tag, text in zip(("src", "ref"), joined_couplings_decks(n, faces, kinds, forth if link else back)):
-            name = f"joined_{faces}_{kinds}_{n[0]}_{n[1]}_{tag}"
+        for tag, text in zip(("src", "ref"), decks):
+            name = f"joined_{label.replace(' ', '_')}_{tag}"
             path = os.path.join(tmp, name + ".inp")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
@@ -16214,9 +16247,9 @@ def check_joined_couplings(ccx, env, tmp, shared):
         if all(res):
             top = max(abs(x) for v in res[1].values() for x in v)
             err = max(abs(x - y) for q in res[1] for x, y in zip(res[0][q], res[1][q])) / top
-        good = err < 1e-6 and not conv.reduced_physics
+        good = err < least and not conv.reduced_physics
         ok = ok and good
-        out.append(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]} {err:.1e}" + ("" if good else " (off)"))
+        out.append(f"{label} {err:.1e}" + ("" if good else " (off)"))
     print(f"{'PASS' if ok else 'FAIL'}  joined_couplings (against the constraints written out, largest difference, of the "
           f"largest displacement): " + ", ".join(out))
     return 0 if ok else 1

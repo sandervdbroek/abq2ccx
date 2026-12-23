@@ -38844,10 +38844,10 @@ def test_plane_model_nodes_of_springs_on_constraints_warned():
             got = said(line, types=types)
             assert len(got) == 1 and got[0][0] == "80" and what in got[0][1], (line, types, got)
             assert said(line, bc + "\n", types) == [], (line, types)
-    # a distributing coupling moves its reference node in DOF 3 in axisymmetric models only
-    far = side + "*Distributing\n"
-    assert said(far) == [] and "DOFs 3 to 5 of a coupling's reference node" in said(far, types="CAX4")[0][2]
-    assert said(far, "80, 3, 3\n", "CAX4") and not said(far, "80, 3, 5\n", "CAX4")
+    # a distributing coupling moves its reference node in the plane only, and the converter holds DOF 3
+    # (in axisymmetric models equations moved it there, and ccx stopped)
+    for types in ("CPS4", "CAX4"):
+        assert said(side + "*Distributing\n", types=types) == []
     # a hold in one step only; a load out of the plane; nothing on the node
     one = _deck_step("Static", "*Boundary\n80, 3, 5\n*Cload\n3, 1, 1.\n")
     kin = side + "*Kinematic\n"
@@ -39370,6 +39370,29 @@ def test_cascade_ends_follows_ccx():
     for order in itertools.permutations("abc"):
         ends, least, _ = _ccx_cascade([rows[k] for k in order])
         assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-3)
+
+
+def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
+    # a CAX node has no motion around the axis (DOF 3) and no rotation about r and z: ccx holds
+    # DOF 3 itself and stops on an equation that eliminates it, as the rows of DOFs 3-5 did
+    nodes = {3 * j + i + 1: (1.0 + i, float(j)) for j in range(3) for i in range(3)}
+    mesh = "*NODE\n" + "".join(f"{n}, {x}, {y}\n" for n, (x, y) in nodes.items()) + "100, 1.5, 0.8\n101, 3.4, 1.3\n"
+    for typ in ("CAX4", "CPE4"):
+        for kinds in (("*DISTRIBUTING",) * 2, ("*KINEMATIC", "*DISTRIBUTING")):
+            for link in ("*MPC\nBEAM, 101, 100\n", "*SURFACE, TYPE=NODE, NAME=T\n101,\n*COUPLING, CONSTRAINT NAME=T, "
+                         "REF NODE=100, SURFACE=T\n*KINEMATIC\n4, 6\n"):
+                deck = (mesh + f"*ELEMENT, TYPE={typ}, ELSET=E\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n3, 4, 5, 8, 7\n4, 5, 6, 9, 8\n"
+                        "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+                        + "".join(f"*SURFACE, TYPE=NODE, NAME=S{r}\n" + "".join(f"{n}, 1.\n" for n in ns) +
+                                  f"*COUPLING, CONSTRAINT NAME=C{r}, REF NODE={r}, SURFACE=S{r}\n{kind}\n"
+                                  for r, ns, kind in ((100, (1, 4, 7), kinds[0]), (101, (3, 6, 9), kinds[1])))
+                        + link + "*STEP\n*STATIC\n*CLOAD\n8, 1, 2.\n*END STEP\n")
+                body, conv, _ = convert_str(deck)
+                assert not conv.reduced_physics
+                eqs = _equation_terms(body)
+                assert eqs and not [t for eq in eqs for t in eq if t[0] in nodes and t[1] == 3], (typ, kinds, link)
+                turned = len(_constraints_on(_ccx_constraints(body) + [{(n, 3): 1.0} for n in nodes], set(nodes))) - 9
+                assert turned == {True: 3, False: 1}["MPC" in link] + (3 if "*KINEMATIC" in kinds else 0)
 
 
 def test_rotation_tie_without_a_free_dof_is_flagged():

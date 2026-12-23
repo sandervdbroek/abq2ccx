@@ -154,6 +154,11 @@ entries. The GitHub release notes use the same section. A version with many chan
     (441 nodes a surface: 1.1 s for 12 s; 1,681: 4 s, where the full form took more than 10 minutes and
     8 GB; 5,041: 10 s and 740 MB). Plane couplings keep the full form (301 nodes an edge: 4 s; 501:
     22 s). New checks `large_shared_coupling` and `joined_couplings`.
+  * *Axisymmetric models.* Reference nodes of distributing couplings follow and turn in the r-z plane
+    only, as in plane models. The equations for the motion around the axis and the rotations about r
+    and z, which do not exist there, stopped ccx in two cases: a coupling joined to another one or to a
+    rigid body ("dependent side of a MPC and a SPC"), and a spring on the reference node (exit 255).
+    Both now give the result of the constraints written out, to ccx's own accuracy on such elements.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
@@ -379,8 +384,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*TIE` slave on such a spring, silently wrong before where the far end was loose (displacements of
   4e13), is right now. Left as they are: 3-D models, and a spring that leaves the plane or acts in DOF 3.
   ccx still stops where a constraint moves the node or a force pushes it out of the plane: on a
-  `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling or, in
-  axisymmetric models, a `*DISTRIBUTING` one, and an `*EQUATION` in DOF 3. The converter now warns of
+  `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling and an
+  `*EQUATION` in DOF 3. The converter now warns of
   these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed).
   New check `plane_spring_nodes`.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
