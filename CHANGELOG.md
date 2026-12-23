@@ -108,7 +108,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   `--run` digest now say so where it applies, and the digest gives the reactions of the whole ring in axisymmetric
   models.
 * **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
-  used to be left out. It is now converted, with the same forces as in Abaqus.
+  used to be left out. It is now converted, on hexahedra with the same forces as in Abaqus.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -119,8 +119,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 * **Reactions and stresses set beside Abaqus'** (new section of `docs/output-reference.md`). Measured on Abaqus 2026:
   its printed RF contains the loads that act on the held nodes themselves (a bar's supports sum to 10, its whole
-  load), ccx's leaves them out (4). A note says it where RF is asked for and such loads act; the `--run` digest says it
-  beside its sums (`rf_note` in `--json`), whose documentation claimed the two were the same. Under NLGEOM Abaqus gives
+  load), ccx's leaves them out (4). A note says it where RF is asked for and such loads act, and names the load; the
+  `--run` digest says it beside its sums (`rf_note` in `--json`), whose documentation claimed the two were the
+  same. Under NLGEOM Abaqus gives
   the stresses of a solid with an `*ORIENTATION` in axes that turn with the material (S11 223.885, S22 188.059 after a
   90 degree turn), ccx in the undeformed ones (188.056, 223.887): noted on `*EL PRINT`. The digest's reactions of an
   axisymmetric model were 1/180 of Abaqus' wherever the deck prints RF to the `.dat` (ccx's 2 degree sector): now times
@@ -130,8 +131,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   above the level (measured on Abaqus 2026: a unit face cut in the middle bears 0.288675, nodes 0.113835 and
   0.0305021; not the 0.25 under the kinked pressure); ccx 0 before, now the same digits on 2.23 and 2.24. The
   points are 2 a direction on linear and 3 on quadratic elements (Abaqus' documented full integration of
-  distributed loads); on triangular faces they are not known, which a note says. New check
-  `abaqus_hydro_level`.
+  distributed loads; measured on `C3D8` only); on triangular faces they are not known, which a note says. New
+  check `abaqus_hydro_level`.
 * **`*FIXED MASS SCALING` over several steps.** An element that no card of a later step names keeps its scaled
   mass; the converter returned it to the true mass, found that the factor changed, and wrote the true mass
   throughout. Measured on Abaqus (a factor 4 on two free blocks, then 9 on one of them): velocities 0.361111

@@ -38479,13 +38479,17 @@ def test_reactions_and_stresses_beside_abaqus():
            "7, 1., 1., 1.\n8, 0., 1., 1.\n9, 0., 0., 2.\n10, 1., 0., 2.\n11, 1., 1., 2.\n12, 0., 1., 2.\n"
            "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
            "*SOLID SECTION, ELSET=E, MATERIAL=M{ori}\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
-           "*NSET, NSET=BOT\n1, 2, 3, 4\n*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n")
+           "*NSET, NSET=BOT\n1, 2, 3, 4\n*SURFACE, NAME=SIDE\n1, S3\n*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n")
     step = "*STEP{nl}\n*STATIC\n1., 1.\n{load}*NODE PRINT, NSET=BOT\nRF\n*END STEP\n"
     say = "ccx's RF is the force of the node's elements"
     for load, first in (
             ("*DLOAD\nE, GRAV, 9.81, 0., 0., -1.\n", "*DLOAD GRAV at node 1"),
             ("*CLOAD\n2, 3, -2.\n", "*CLOAD at node 2"), ("*CLOAD\n2, 2, -2.\n", "*CLOAD at node 2"),
             ("*DLOAD\n1, P1, 1.\n", "*DLOAD P1 at node 1"),
+            # (written as nodal forces: the deck's own card is named, not a load the deck has besides)
+            ("*DLOAD\nE, GRAV, 0., 0., 0., -1.\n1, HP3, 1., 0.5, 0.\n", "*DLOAD HP3 at node 1"),
+            ("*DLOAD\n1, HP3, 1., 0.5, 0.\n2, P4, 1.\n", "*DLOAD HP3 at node 1"),
+            ("*DSLOAD\nSIDE, HP, 1., 3., 0.\n", "*DSLOAD HP at node 1"),
             # (no load along a DOF held at a node it acts on: a free node or direction, a face away
             # from the support or beside held DOFs, no load at all)
             ("*CLOAD\n5, 3, -2.\n", None), ("*CLOAD\n3, 1, -2.\n", None), ("*DLOAD\n2, P2, 1.\n", None),

@@ -46074,8 +46074,9 @@ class _Loads:
             tri = [e for e, known in cut if not known]
             self.report.note(f"*{b.keyword} HP: the zero-pressure level cuts {len(cut)} face(s) (e.g. of element "
                              f"{cut[0][0]}): their nodal forces take the pressure at Abaqus' integration points, "
-                             f"zero at those above the level, as Abaqus 2026 does (a unit face cut in the middle "
-                             f"bears 0.289, not 0.25)."
+                             f"zero at those above the level (measured on a C3D8 face, Abaqus 2026: a unit face cut "
+                             f"in the middle bears 0.289, not 0.25; on other elements by analogy, with the points "
+                             f"its manual gives, 2 a direction on linear and 3 on quadratic ones)."
                              + (f" On the triangular ones (e.g. of element {tri[0]}) Abaqus' points are not known: "
                                 f"they get the integral of the pressure cut off at the level, which can differ by "
                                 f"some of that face's load." if tri else ""), once=True)
@@ -52826,8 +52827,8 @@ class _Output:
             for key, on in state.items():
                 hit = reach.get(key, set()) & now if on else ()
                 if hit:
-                    what = f"*{key[0]}" + ("" if key[0] == "CLOAD" else f" {key[2]}")
-                    self.loaded_supports[st.number] = f"{what} at node {min(hit)[0]}"
+                    n, d = min(hit)
+                    self.loaded_supports[st.number] = f"{self._deck_load(blocks, st.number, n, d, key, state)} at node {n}"
                     break
         if self.loaded_supports and any(
                 b.keyword in ("NODE PRINT", "NODE FILE", "NODE OUTPUT") and
@@ -52839,6 +52840,40 @@ class _Output:
                              f"them (measured on Abaqus 2026: 10, the whole load, for ccx's 4). So ccx's reactions "
                              f"sum to less than the loads; Abaqus' value is ccx's minus the load on the node. "
                              f"The solution is the same.", once=True)
+
+    def _deck_load(self, blocks: List[Block], step: int, n: int, d: int, key: Tuple[str, str, str],
+                   written: Iterable[tuple]) -> str:
+        """The deck's own load on node ``n`` along DOF ``d`` in ``step``, for a load ``key`` of the converted deck
+        ((card, target, label); nodal forces can stand for a pressure or a line load): its card and label.
+        The converted one's where the deck has the same or none is found; else one that is not among the
+        converted loads ``written``."""
+        no, found = 0, []
+        at = {e for es in self._elements_at({n}).values() for e in es}
+        for b in blocks:
+            no += b.keyword == "STEP"
+            if no > step:
+                break
+            if b.keyword not in ("CLOAD", "DLOAD", "DSLOAD"):
+                continue
+            for rec in merged_data_records(b):
+                if len(rec) < 2 or not (rec[0].strip() or b.keyword == "DLOAD"):
+                    continue
+                label = rec[1].strip().upper()
+                if b.keyword == "CLOAD":
+                    if label == str(d) and n in self._resolve_nodes(rec[0].strip()):
+                        found.append(("CLOAD", ""))
+                    continue
+                if b.keyword == "DSLOAD":
+                    face = self.surfaces.get(rec[0].strip().upper())
+                    on = {e for token, _f in face[1] for e in self._resolve_elements(token)} if face else set()
+                else:
+                    on = set(self._load_elements(rec[0].strip())) if rec[0].strip() else at
+                if on & at:
+                    found.append((b.keyword, label))
+        own, *kept = [(k[0], "" if k[0] == "CLOAD" else k[2]) for k in (key, *written)]
+        gone = [f for f in found if f not in kept] or found
+        kw, label = own if own in found or not found else gone[-1]
+        return f"*{kw} {label}".rstrip()
 
     def _rot_node_request(self, b: Block, cc: str, params: "OrderedDict[str, Optional[str]]",
                           ctl: tuple, default: bool) -> Tuple[Optional[dict], str]:
