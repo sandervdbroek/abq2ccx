@@ -41548,7 +41548,11 @@ class _Constraints:
                          f"reference surface, ccx those of the offset shells' other nodes at the midsurface"
                          + (": they differ along the shell where it turns. A second such beam on the other side of the node "
                             "keeps ccx's mean over the section, which it writes over a held node's displacement, at the "
-                            "node." if self._offset_knots_turn() else
+                            "node. If ccx stops with too many cutbacks where the shell is compressed, look for a snap-"
+                            "through: a strip held off its midsurface bends one way under a push along it, a load may "
+                            "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
+                            "(solids held on the same face stop there too). A *DYNAMIC, APPLICATION=QUASI-STATIC step "
+                            "follows it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
                             "section, not the support's own value: they differ along the shell where it turns."), once=True)
 

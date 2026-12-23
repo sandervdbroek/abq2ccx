@@ -181,7 +181,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   1.61e-3 for 1.76e-3, or ccx stopped). What remains is a fault of ccx with surface-to-surface contact: after the first
   iteration it loses an equation, a tie or a turned support that acts on such a node. Those nodes stay at the
   midsurface, warned, reduced physics; with `TYPE=NODE TO SURFACE` they are right. So do held nodes of shells with a
-  `NODAL THICKNESS`, a `*NORMAL` or a `*MODEL CHANGE`. New check
+  `NODAL THICKNESS`, a `*NORMAL` or a `*MODEL CHANGE`. A strip pushed along its supports can snap through, which a
+  `*STATIC` step cannot follow (bricks stop there too): the note says so and what helps. New check
   `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,

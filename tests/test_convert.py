@@ -38642,6 +38642,13 @@ def test_offset_knots_in_steps_ccx_iterates():
         assert conv._knot_balance
 
 
+def test_offset_note_says_what_a_snap_through_does():
+    snap = "look for a snap-through"
+    _, _, text = _offset_strips("** apart\n", "TIP, 1, 3")
+    assert snap not in text
+    assert snap in _offset_strips("** apart\n", "TIP, 1, 3", head=", nlgeom")[2]
+
+
 def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     # flat, the arms of both lie on one normal: the turn about it has no stiffness there either
     def held(z):
