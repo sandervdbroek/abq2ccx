@@ -392,6 +392,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Kept as before: conditions on nodes of a distributing coupling, on `*RIGID BODY` nodes (moved to
     the reference node) and in Abaqus/Explicit decks; a slave node's with one master node, unless the
     master node has one of its own on that degree of freedom.
+  * A slave node counts as following one master node when it lies within a thousandth of a master face of
+    it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition
+    (each of its other master nodes has a weight under 1e-3). The same limit decides which ties are
+    written as nodal identities, u = u_m (1e-4 before). Where Abaqus draws this line is not measured.
   * A step whose only load is such a condition has none, in Abaqus too: warned, no longer flagged as
     reduced physics.
   * Reference cases against Abaqus 2026, before and now, on ccx 2.23 and 2.24: `bc_on_dependent` 1.0e-3

@@ -40508,9 +40508,9 @@ class _Constraints:
         fell = off_master = over = offset = 0
         face_tie = True
         coarse = None                               # (slave facets this many times the master's)
-        # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
-        # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
-        meps = 1e-4 * self._mean_diagonal([fc[1] for fc in faces])
+        # a node-matching interface: every tied slave node on a master node (within TIE_ONE_NODE of the
+        # typical master facet diagonal: match) -> the nodal identities u_s = u_m of a merged mesh
+        meps = self.TIE_ONE_NODE * self._mean_diagonal([fc[1] for fc in faces])
         match: Dict[int, int] = {}
         if s2s:
             r = self._mean_diagonal([[xyz[n] for n in f] for f, _c in sfaces]) / \
@@ -40550,6 +40550,7 @@ class _Constraints:
                         match[n] = m0
                 N = _shape("area", len(fn), a, c)[0]
                 near = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
+                near = [x for x in near if x[0] == self._one_master(near)] or near
                 s = sum(w for _, w in near)
                 if at is not None:
                     # (the row's point: within a quarter of the tolerance of the master, or where a face
@@ -40559,6 +40560,11 @@ class _Constraints:
                         fit, off_master = None, off_master + 1
                 fell += s2s and not fit
                 fit = fit or [(m, w / s, off) for m, w in near]
+            one = self._one_master([(m, w) for m, w, _o in fit])
+            if one is not None and len(fit) > 1:    # (a node on a master node but for rounded coordinates)
+                t = sum(w for m, w, _o in fit if m == one)
+                fit = [(m, w / t, o) for m, w, o in fit if m == one]
+                at = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3))
             arm: Vec = (0.0, 0.0, 0.0)
             if n in flat and d > flat[n] and (reach or not adjust):
                 # (off the face: tied through a rigid offset, at a knot)
@@ -40646,7 +40652,7 @@ class _Constraints:
                 if adjust and tuple(xyz[m]) != tuple(xyz[n]):
                     moved[n] = tuple(xyz[m])
             s2s, fell, off_master = False, 0, 0
-            why_n2s = ("matching nodes: each tied slave node on a master node, within 1e-4 of the "
+            why_n2s = ("matching nodes: each tied slave node on a master node, within 1e-3 of the "
                        "master facet size" + (", and the same faces" if used else "") + ", u = u_m as in a merged mesh")
         if gap > 1e-9 * cell and self._nl_any and not dry:
             return None
@@ -40760,6 +40766,7 @@ class _Constraints:
                 ties[n] = fit
             else:
                 ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
+                ws = [x for x in ws if x[0] == self._one_master(ws)] or ws
                 s = sum(w for _, w in ws)
                 ties[n] = {m: w / s for m, w in ws}
                 near_pt = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
@@ -40768,6 +40775,9 @@ class _Constraints:
                     fit, off_master = {}, off_master + 1
                 fell += s2s and not fit
                 ties[n] = fit or ties[n]
+            one = self._one_master(list(ties[n].items()))
+            if one is not None:                     # (a node on a master node but for rounded coordinates)
+                ties[n] = {one: 1.0}
             q = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
             if math.dist(q, xyz[n]) > 1e-9 * tol:
                 if not adjust and self._nl_any:
@@ -40790,6 +40800,23 @@ class _Constraints:
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
                 "coarse": None, "shell": False, "offset": 0, "knots": [], "weights": ties}
+
+    # (_one_master) how near a slave node is to a master node, in master face sizes, to follow that node
+    # alone: coordinates written with 6 to 8 digits, or moved by an instance's translation, are off by less
+    TIE_ONE_NODE = 1e-3
+
+    @classmethod
+    def _one_master(cls, ws: Sequence[Tuple[int, float]]) -> Optional[int]:
+        """The one master node that a tied slave node with weights ``ws`` ((master node, weight), a node
+        possibly more than once) follows, or None where it follows several.  The one rule for every
+        decision that hangs on it (nodal identities, a slave's *BOUNDARY handed on or ignored, ties left
+        to ccx's *TIE): the other nodes' weights are below TIE_ONE_NODE, as those of a point that far, in
+        face sizes, from the node are."""
+        sums: Dict[int, float] = {}
+        for m, w in ws:
+            sums[m] = sums.get(m, 0.0) + w
+        one = max(sums, key=lambda m: abs(sums[m]), default=None)
+        return None if any(abs(w) > cls.TIE_ONE_NODE for m, w in sums.items() if m != one) else one
 
     # (_skin_knots_fit) the most nodes of a shell skin that get knot beams for a tie's rigid offset: ccx
     # expands each into nonlinear MPCs (probed: 10,000 tied nodes with a knot on either side 3 GB, 20,000
@@ -52039,7 +52066,7 @@ class _Output:
                     plan = self._tie_eq.get(self._tie_eq_key(b, [x for x in r if x.strip()]))
                     for n, ws in plan["weights"].items() if plan is not None else ():
                         dofs = ((1, 2, 3) if self._mechanical else ()) + ((11,) if self._mpc_thermal else ())
-                        if len(ws) > 1:
+                        if self._one_master(list(ws.items())) is None:
                             for d in dofs:
                                 self._inactive_bcs.setdefault((n, d), "a *TIE (a slave node with several master nodes)")
                         elif not any(m in self._transformed for m in (n, *ws)):
@@ -52248,7 +52275,7 @@ class _Output:
 
     def _several_tie_masters(self, nodes: Sequence[int], master: str) -> set:
         """Those of tied slave ``nodes`` whose nearest point of surface ``master`` lies on no node of
-        it (within 1e-3 of the face's functions): tied to several master nodes."""
+        it (_one_master, on the face's functions there): tied to several master nodes."""
         facets, _solid, _skins, why = self._tie_master_facets(self.surfaces[master.upper()])
         if why or not facets or any(len(fc[0]) not in (3, 4, 6, 8) for fc in facets):
             return set()
@@ -52260,7 +52287,7 @@ class _Output:
             at = [(face_nearest([xyz[m] for m in facets[j][0]], xyz[n]), len(facets[j][0])) for j in near_of(xyz[n])]
             if at:
                 (_d, u, v), k = min(at, key=lambda a: a[0][0])
-                if max(map(abs, _shape("area", k, u, v)[0])) < 1.0 - 1e-3:
+                if self._one_master(list(enumerate(_shape("area", k, u, v)[0]))) is None:
                     out.add(n)
         return out
 

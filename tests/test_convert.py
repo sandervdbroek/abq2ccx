@@ -35869,6 +35869,47 @@ def test_condition_on_a_tied_slave_node():
     assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): a *TIE whose master node has" in rep.text()
 
 
+def _nested_blocks(digits, shift=57.1234567, off=0.0):
+    """Assembly deck: a block of 3 x 3 C3D8 and one of 6 x 6 tied on it, a face 1/3 and 1/6 wide, the upper one a
+    part of its own written with ``digits`` digits about another origin and moved back by its instance;
+    ``off``: the upper block shifted along x."""
+    def block(n, z0, x0, eid):
+        nid = lambda i, j, k: 1 + i + (n + 1) * (j + (n + 1) * k)       # noqa: E731
+        g = f"%.{digits}g"
+        ns = [f"{nid(i, j, k)}, {g % (i / n + x0)}, {g % (j / n + x0)}, {g % (z0 + k * 0.5)}"
+              for k in (0, 1) for j in range(n + 1) for i in range(n + 1)]
+        es = [", ".join(map(str, [eid + i + n * j] + [nid(i + a, j + b, k) for k in (0, 1) for a, b in
+                                                      ((0, 0), (1, 0), (1, 1), (0, 1))]))
+              for j in range(n) for i in range(n)]
+        return "*Node\n" + "\n".join(ns) + "\n*Element, type=C3D8, elset=E\n" + "\n".join(es) + \
+            "\n*Solid Section, elset=E, material=M\n"
+    return ("*Part, name=LOW\n" + block(3, -0.5, 0.0, 1) + "*Nset, nset=BOT, generate\n1, 16, 1\n*Surface, name=TOP\nE, S2\n"
+            "*End Part\n*Part, name=UP\n" + block(6, 0.0, -shift, 1) + "*Surface, name=BOT\nE, S1\n*End Part\n"
+            "*Assembly, name=A\n*Instance, name=L, part=LOW\n*End Instance\n*Instance, name=U, part=UP\n"
+            f"{shift + off}, {shift}, 0.\n*End Instance\n*Tie, name=T\nU.BOT, L.TOP\n*Nset, nset=ON, instance=U\n17, 19\n"
+            "*Nset, nset=BETWEEN, instance=U\n18\n*End Assembly\n*Material, name=M\n*Elastic\n1000., 0.3\n*Boundary\nL.BOT, 1, 3\n"
+            "*Step\n*Static\n*Boundary\nON, 1, 1, 0.02\nBETWEEN, 2, 2, 0.01\n*End Step\n")
+
+
+def test_one_master_node_with_rounded_coordinates():
+    # a slave node on a master node but for the digits its coordinates are written with follows that node alone,
+    # so its condition is handed on to it (Abaqus 2026: tie_held_slave_one), one between the master's nodes loses it
+    # (tie_held_slave_many).  One rule: 1e-3 of a master face (_one_master)
+    for digits in (6, 7, 8, 15):
+        body, conv, rep = convert_str(_nested_blocks(digits))
+        text = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s)" in text and not conv.reduced_physics, (digits, text)
+        assert len([ln for ln in _bc_lines(body) if ln.endswith("0.02")]) == 1, digits
+        ws = conv.summary().tie_equations[0]["rows"]
+        assert sum(len(rw) == 2 for rw in ws) == 16 * 3, digits             # (16 of the 49 on master nodes)
+    # a hundredth of a face off: several masters (the reach of the rule)
+    text = " ".join(convert_str(_nested_blocks(8, off=0.005))[2].text().split())
+    assert "*BOUNDARY dropped on 3 DOF(s) of 3 node(s)" in text, text
+    one = A.Converter._one_master
+    assert one([(1, 0.9995), (2, 5e-4)]) == 1 and one([(1, 0.995), (2, 5e-3)]) is None and one([]) is None
+    assert one([(1, 0.6), (1, 0.4), (2, -9e-4)]) == 1 and one([(1, 0.5), (2, 0.5)]) is None
+
+
 def _quadratic_blocks(ns, typ="C3D20"):
     """A master C3D20 brick 0..1 x 0..1 x -1..0 and a slave plate of ns x ns C3D20 0.5 thick on it,
     its bottom tied to the brick's top: an Abaqus deck."""
@@ -37437,7 +37478,7 @@ def test_face_nearest_far_from_the_origin():
 
 
 def test_tie_of_node_matching_faces_writes_nodal_identities():
-    # every tied slave node on a master node (within 1e-4 of the master facet size), the faces the same: the
+    # every tied slave node on a master node (within 1e-3 of the master facet size), the faces the same: the
     # nodal identities u_s = u_m of a merged mesh.  Other faces on the same nodes are averaged, as Abaqus 2026
     # averages a C3D10 corner on a master corner (tie_rows_tet10: 0.62 of it): triangles on a quadrilateral's
     # nodes carry a uniform pull exactly, which a merged mesh does not (C3D4 on C3D8 7.6e-2 off)
