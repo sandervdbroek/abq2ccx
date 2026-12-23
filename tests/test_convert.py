@@ -39380,7 +39380,9 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
                       ("*INITIAL CONDITIONS, TYPE=STRESS", dict(head=nl, extra="*Initial Conditions, type=STRESS\nB, 1., 0., 0., 0.\n"))):
         assert want in run(**how), (want, run(**how))
     buckle = "*End Step\n*Step\n*Buckle\n2\n" + press
-    assert "a step after a *BUCKLE step" in run(head=nl, load=press + buckle, then=more)
+    modes = "*End Step\n*Step, perturbation\n*Frequency\n2\n"
+    for between, out in ((buckle, True), (buckle + modes, True), (modes, False)):
+        assert ("a step after a *BUCKLE step" in run(head=nl, load=press + between, then=more)) == out, between
     # in a deck of linear steps nothing of it matters
     assert run(then=free) == ""
 

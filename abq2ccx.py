@@ -42206,8 +42206,9 @@ class _Constraints:
         out: List[str] = []
         foreign = {b.keyword for st in steps for b in st.cards} - self._OFFSET_KNOT_STEP_CARDS
         out += [f"*{k} in a step" for k in sorted(foreign)]
-        out += sorted({f"a step after a *{(a.procedure or a.head).keyword} step" for a, b in zip(self.steps, self.steps.steps[1:])
-                       if a.perturbation and a.proc != "FREQUENCY" and not b.perturbation})
+        out += sorted({f"a step after a *{(st.procedure or st.head).keyword} step" for i, st in enumerate(self.steps)
+                       if st.perturbation and st.proc != "FREQUENCY" and
+                       any(not later.perturbation for later in self.steps.steps[i + 1:])})
         nonlinear = [b for b in blocks if b.keyword == "HYPERELASTIC" or
                      (b.keyword == "PLASTIC" and self._plastic_kept(b))]
         laws = {f"*{b.keyword}" for b in blocks if b.keyword in INELASTIC_MATERIAL_CARDS - {"HYPERELASTIC"}} | {
