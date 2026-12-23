@@ -39372,6 +39372,27 @@ def test_cascade_ends_follows_ccx():
         assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-3)
 
 
+def test_rotation_tie_without_a_free_dof_is_flagged():
+    # three of the four nodes of a coupling held along z: ccx's kinematic card eliminates the
+    # rotations of its reference node, and no DOF is left to tie the second one by.  The tie was
+    # left out with a note that a *BOUNDARY there governs it; none is there
+    cube = "".join(f"{4 * k + i + 1}, {x}, {y}, {k}.\n" for k in (0, 1) for i, (x, y) in enumerate(
+        (("0.", "0."), ("1.", "0."), ("1.", "1."), ("0.", "1."))))
+    deck = ("*NODE\n" + cube + "100, 0.4, 0.7, -0.3\n101, 0.6, 0.2, 1.4\n*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            + "".join(f"*SURFACE, TYPE=NODE, NAME=S{r}\n" + "".join(f"{n},\n" for n in nodes) +
+                      f"*COUPLING, CONSTRAINT NAME=C{r}, REF NODE={r}, SURFACE=S{r}\n*DISTRIBUTING\n"
+                      for r, nodes in ((100, (1, 2, 3, 4)), (101, (5, 6, 7, 8))))
+            + "*SURFACE, TYPE=NODE, NAME=T\n100,\n*COUPLING, CONSTRAINT NAME=T, REF NODE=101, SURFACE=T\n*KINEMATIC\n1, 5\n"
+            "*STEP\n*STATIC\n{}*CLOAD\n7, 1, 2.\n*END STEP\n")
+    flag = "coupled rotations without a free DOF to tie them by"
+    _, conv, rep = convert_str(deck.format("*BOUNDARY\n1, 1, 3\n2, 2, 3\n4, 3\n"))
+    assert flag in conv.reduced_physics and "the BC governs it" not in rep.text()
+    body, conv, rep = convert_str(deck.format(""))
+    assert not conv.reduced_physics and "[WARN" not in rep.text()
+    assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
+
+
 def test_equation_is_eliminated_by_a_sound_dof():
     # the first equation leaves 1e-4 of node 2's coefficient in the second one: eliminated by that
     # DOF, the third node's would be 1e4 times its motion and go squared into the stiffness

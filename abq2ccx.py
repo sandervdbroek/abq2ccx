@@ -33117,7 +33117,8 @@ class _Constraints:
                 continue
             frame = self._coupling_frame(b)
             some = any(per[n] != {4, 5, 6} for n in mine) and not flat
-            free = len(mine) == 1 and not turns(ref, id(b)) and len(per) == 1
+            if len(per) == 1 and not turns(ref, id(b)):
+                continue                        # (one node tied to one that nothing else turns)
             why = next((f"node {n} has a *TRANSFORM whose axes are not known" for n in [ref] + mine
                         if n in self._transformed and isinstance(self._local_axes(n), str)), None)
             if why is None and some and isinstance(frame, str):
@@ -33131,7 +33132,7 @@ class _Constraints:
                                  f"{mine[0]}): {why}; the rotations of the coupled node(s) are not tied to "
                                  f"the reference node's, they turn apart.", once=True)
                 self._reduces("rotations of a kinematic coupling between reference nodes not tied")
-            elif not free:
+            else:
                 if some and self._nl_any:
                     self.report.warn("[APPROX] Kinematic coupling of some rotations between reference nodes in a "
                                      "deck with NLGEOM: tied about the initial axes, which Abaqus turns with the "
@@ -57043,6 +57044,7 @@ class _PostPasses:
         moved = dropped = tie_dropped = redundant = rewritten = linear = 0
         tie_lost: List[List[Tuple[int, int]]] = []      # (the tie rows left out: their DOFs)
         stuck: List[Tuple[int, int]] = []
+        untied: List[List[Tuple[int, int]]] = []        # (the converter's rotation ties left out)
         for e, (ci, terms) in enumerate(eqs):
             flush(ci)
             dofs = [(n, d) for n, d, _ in terms]
@@ -57135,7 +57137,10 @@ class _PostPasses:
                                  [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel])
             elif frozenset(dofs) in self._gen_ties and len(terms) == 2:
                 final.append(None)
-                dropped += 1
+                if any(k in spc for k in dofs):
+                    dropped += 1
+                else:
+                    untied.append(dofs)
             elif frozenset(dofs) in self._tie_row_dofs:
                 final.append(None)                  # (_plan_tie_equations' rows)
                 tie_dropped += 1
@@ -57208,6 +57213,14 @@ class _PostPasses:
                              "the body's rotation DOF is already fixed or eliminated (ccx stops on a "
                              "DOF that is SPC'd and dependent in an MPC) — the BC governs it.",
                              once=True)
+        if untied:
+            (n, d), (m, e) = untied[0]
+            self.report.warn(f"{len(untied)} rotation(s) that a coupling, rigid body or link ties to another "
+                             f"node's are left free of it (the first: the tie of node {n} DOF {d} to node "
+                             f"{m} DOF {e}): every DOF that its equation leads to has a *BOUNDARY or is "
+                             f"eliminated by another constraint, and ccx stops on such an equation. Take a "
+                             f"*BOUNDARY off the coupled nodes, or couple more of them.", once=True)
+            self._reduces("coupled rotations without a free DOF to tie them by")
         for n, d in stuck[:5]:
             self.report.warn(f"Possible overconstraint: node {n} DOF {d} is on the dependent side of "
                              f"an *EQUATION whose every DOF has a *BOUNDARY or is eliminated by "
