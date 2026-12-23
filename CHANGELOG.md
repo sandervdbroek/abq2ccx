@@ -213,7 +213,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
-  stopped. That rotation is now held, as on shells of one section.
+  stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the
+  other way round, so that their normals are opposite.
 * **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in
   one row or nearer the master's face than the midsurface does, so that the joint and the load act in one
   surface: strips lapped and pulled -7.815e-4, joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). A tied area

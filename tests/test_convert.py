@@ -39346,6 +39346,19 @@ def test_knot_beams_of_both_kinds_all_get_a_section():
             assert V.without_section(convert(os.path.join(EXAMPLES, name))[0].splitlines()) == {}, name
 
 
+def test_drilling_rotation_held_where_shells_numbered_both_ways_meet():
+    # opposite normals lie on one line: flat, the turn about it has no stiffness there either (a strip held
+    # where the two halves meet stopped ccx under NLGEOM)
+    def held(z, second="3, 2, 12, 13"):
+        body, _, _ = convert_str(
+            f"*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., {z}\n11, 0., 1., 0.\n12, 1., 1., 0.\n13, 2., 1., {z}\n"
+            f"*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n*Element, type=S4, elset=B\n2, {second}\n"
+            "*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n*Shell Section, elset=B, material=M, offset=SNEG\n0.1\n"
+            "*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n11, 1, 3\n2, 1, 3\n12, 1, 3\n" + _deck_step("Static", "*Dload\nA, P, 1.\n", ", nlgeom"))
+        return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
+    assert held("0.") and not held("0.05") and not held("1.")
+
+
 def test_offset_note_says_what_a_snap_through_and_s4r_do():
     snap, wrong = "look for a snap-through", "ccx bends the {} elements among these shells wrongly"
     _, _, text = _offset_strips("** apart\n", "TIP, 1, 3")
