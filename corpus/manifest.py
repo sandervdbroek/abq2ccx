@@ -14,12 +14,12 @@ conversion. (CalculiX-native decks are deliberately excluded.) Files are NOT com
 Abaqus 2017 documentation (``abaqus2017_*``). Every deck converts cleanly (zero dangling
 references). Each entry carries one of three expectations:
 
-* ``expect_solve=True`` (246) - an analysis step runs to completion in CalculiX 2.23:
+* ``expect_solve=True`` (247) - an analysis step runs to completion in CalculiX 2.23:
   ccx exits 0, prints "Job finished" with no *ERROR and no crash/abort, executes at
   least one STEP and writes no NaN/Inf to the .dat print blocks or the .frd - under
   the deck's own loads: no step the deck loads may lose all its loads in the
   conversion (abq2ccx's load audit, ``Converter.unloaded_steps``).
-  Three flags keep such a deck out of the headline count of faithful solves (180):
+  Three flags keep such a deck out of the headline count of faithful solves (181):
   - ``source_unloaded=True`` (14): the source deck applies no load, prescribed
     displacement or initial velocity in any step (and has no eigenvalue step), so it
     solves to a zero response;
@@ -47,7 +47,7 @@ references). Each entry carries one of three expectations:
 * ``parse_only=True`` (221) - mesh-only decks with no *STEP (FE-library test meshes,
   CAE part exports): there is nothing to solve, so ccx is only checked to ACCEPT the
   converted deck (same clean-exit rules, no step required).
-* neither (585) - decks that use features ccx cannot run - UMAT/VUMAT user materials,
+* neither (584) - decks that use features ccx cannot run - UMAT/VUMAT user materials,
   *USER ELEMENT (UEL), Riks, piezoelectric/acoustic coupling, joint elements, NLGEOM
   follower tractions, other user subroutines - or are CAE part fragments / incomplete
   or invalid source decks (see each entry's ``note``). Each was verified to fail no
@@ -3632,9 +3632,9 @@ CORPUS = [
          note="ccx limitation: *BEAM SECTION, SECTION=I has no ccx profile, and ccx 2.23's U1 beam, which carries it, cannot share a deck with the S4 shells (--approximate runs it as the RECT of equal area and strong-axis inertia, and then solves without the *FREQUENCY step's prestress: ccx's steady-state dynamics refuses perturbation eigenmodes)",
          url='https://raw.githubusercontent.com/marcello-gori/udemy-abaqus-cae-structural-analysis/main/12.%20Project.%20Two-Story%20Building/Harmonic_Analysis.inp',
          sha256='36b69d9932731df20750631e233c5e82f3520ebc648b02fa5cadc062243e7af4'),
-    dict(name='marcello_gori_job_1_3', expect_solve=False, license='MIT',
+    dict(name='marcello_gori_job_1_3', expect_solve=True, license='MIT',
          exercises='C3D8, C3D6 — parts/instances/assembly',
-         note='source overconstraint: the clamp BC set shares 38 nodes with a kinematic coupling whose reference node is free (loaded), so the BCs are not implied by the coupling and ccx stops (*ERROR in cascade: dependent side of a MPC and a SPC); Abaqus/Standard eliminates the coupled DOFs and documents that an eliminated DOF "cannot be referenced in any boundary condition" (About kinematic constraints), not what it does with one; the deck solves with --approximate, which drops those BCs',
+         note='the clamp BC set shares 38 nodes with a kinematic coupling whose reference node is free (loaded); Abaqus/Standard ignores a BC on a coupled DOF (measured on Abaqus 2026) and so does the converted deck; written as they stand, those BCs stop ccx (*ERROR in cascade: dependent side of a MPC and a SPC)',
          url='https://raw.githubusercontent.com/marcello-gori/udemy-abaqus-cae-structural-analysis/main/4.%20Linear%20Static%20Structural%20Analysis/2.%20Beam%20Bracket/Job-1.inp',
          sha256='bc4d3f5984bbd2d2b433d7247bbf8597535e88d5ddb54e654eb4245ddc1596fe'),
     dict(name='marcello_gori_modal_analysis_beam', expect_solve=False, license='MIT',
