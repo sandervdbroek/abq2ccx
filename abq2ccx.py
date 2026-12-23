@@ -41985,7 +41985,8 @@ class _Constraints:
                               "midsurface)")
                 for n in left:
                     del need[n]
-        outside = self._offset_knots_outside(blocks) if need and self._offset_knots_turn() else []
+        none = self._explicit_deck or self._u1      # (no knots at all: said below, with the reason)
+        outside = self._offset_knots_outside(blocks) if need and self._offset_knots_turn() and not none else []
         if outside:
             without(set(need), f"with NLGEOM, contact or a material that yields such a deck is known to run with them "
                                f"only where its steps are plain, and this one has {'; '.join(outside)}. ccx may then stop "
