@@ -37085,6 +37085,30 @@ def test_tie_faces_beyond_the_masters_edge_are_tied_whole():
     assert _tie_notes(rep)[0][1:3] == (4, 2)
 
 
+def test_tie_of_a_shells_side_through_a_rigid_offset():
+    # reference cases tie_rows_shell, tie_shell_rotation (Abaqus 2026): the shell's side is tied, u + theta x (half the
+    # thickness), with averaged weights: equations at knot beams on unlike meshes and across a gap; ccx's own *TIE of
+    # the shell's face where it is that same tie (as merged bricks, to the printed digits)
+    import validate_with_ccx as V
+    apart, body = _measured_rows("shell")
+    assert apart < 1.5e-3 and not re.search(r"^\*TIE", body, re.M)
+    turns = [rw for rw in _eq_rows(body) if any(d in (4, 5) for _n, d, _c in rw)]
+    arms = {round(abs(c), 9) for rw in turns for _n, d, c in rw if d > 3}
+    assert len(turns) == 32 and arms == {0.01}          # (DOFs 1 and 2 of 16 nodes; 3 has no arm)
+    for mx, my, gap, eq in ((5, 1, 0.0, True), (8, 2, 0.05, True), (8, 2, 0.0, False), (16, 4, 0.0, False)):
+        body, conv, rep = convert_str(V.tie_skin_offset_deck(False, mx, my, gap))
+        assert bool(re.search(r"^\*TIE", body, re.M)) == (not eq) and bool(conv.reduced_physics) == (not eq), (mx, gap)
+        if gap:                                 # (the shell moved until its side touches)
+            assert all(abs(p[2] - 2.25) < 1e-9 for n, p in _node_xyz(body).items() if 10001 <= n < 10028)
+            assert "at the side of their shell" in " ".join(rep.text().split())
+    # no knots where ccx mishandles them: NLGEOM, *MODAL DYNAMIC, a *DYNAMIC step after another
+    deck = V.tie_skin_offset_deck(False, 5, 1)
+    assert not re.search(r"^\*TIE", convert_str(deck)[0], re.M)
+    for a, b in (("*STEP\n", "*STEP, NLGEOM\n"), ("*END STEP\n", "*END STEP\n*STEP\n*DYNAMIC\n0.1, 1.\n*END STEP\n"),
+                 ("*END STEP\n", "*END STEP\n*STEP\n*FREQUENCY\n2\n*END STEP\n*STEP\n*MODAL DYNAMIC\n0.1, 1.\n*END STEP\n")):
+        assert re.search(r"^\*TIE", convert_str(deck.replace(a, b))[0], re.M), b
+
+
 def test_tie_weights_on_unlike_meshes_with_shared_or_transformed_nodes():
     # slave faces that share nodes with a shell or membrane, and nodes with a *TRANSFORM, have the
     # surface-to-surface weights of the plain tie: Abaqus' manual makes no exception, and its measured ones

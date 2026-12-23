@@ -90,6 +90,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   which then follow the slope of the master's last element. The converter left them free, so the
   joint opened there. It now does as Abaqus 2026 did in a test run: a face more than half on the
   master is tied whole. Abaqus gives no number for the least part; half is the converter's choice.
+* **Shell skins tied to a solid across unlike meshes or a gap follow Abaqus.** A shell drawn at its
+  middle surface lies half its thickness off the solid it is tied to, and Abaqus ties the shell's
+  side, not its middle: the shell's rotation moves the joint. The converter now writes that tie
+  itself, with the averaged weights, where CalculiX's own tie was 0.5 to 12 % off (a coarse skin, a
+  small gap). On matching meshes CalculiX's tie was already right and stays.
 
 ### Details
 
@@ -356,6 +361,19 @@ entries. The GitHub release notes use the same section. A version with many chan
   free node, now 0.5740, 0.1530 and 1.3, on ccx 2.23 and 2.24. 60 variations (element types, corners, gaps,
   tilts) reproduce a linear field to 1e-11 with no weight over 2.6. Faces half on the master or less
   are as before. New check `abaqus_tie_overhang`.
+
+* **Shells tied half their thickness off a solid face.** Abaqus 2026 ties the shell's side: its rows are
+  u + theta x d = sum w_i u_i with the averaged weights, the shell's rotation being held by nothing
+  else (the root of a tied strip moves by 0.05 times its rotation, to all digits). The converter writes
+  these as equations at knot beams. The weights of an `S4` surface, 3 on 2: 0.12 off Abaqus' before,
+  1.3e-3 now. A skin on a cantilever against a tied layer of bricks (static, frequency, buckling):
+  2 faces on 3 5.4e-3 / 3.4e-2 / 0.12 before, 2.2e-4 / 3.6e-4 / 1.8e-3 now; across a gap 3.8e-2 /
+  1.7e-2 / 4.2e-2 and 3.9e-4 / 5.7e-4 / 4.5e-4, on ccx 2.23 and 2.24. ccx's `*TIE` of the shell's face
+  stays where it is that same tie to the printed digits (the side touches the master, like meshes: a
+  strip tied at its root 2.9e-3 off Abaqus, ccx's `S4` being stiffer in shear), and, flagged as
+  before, where ccx mishandles knots: under `NLGEOM`, in explicit decks, before a `*MODAL DYNAMIC` step
+  or a `*DYNAMIC` step after another, and for more than 5000 nodes. New check
+  `abaqus_tie_shell_side`.
 
 ## 1.8.1 (November 2026)
 

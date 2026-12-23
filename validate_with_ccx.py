@@ -14767,6 +14767,83 @@ def check_abaqus_tie_overhang(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+def tie_skin_offset_deck(brick, mx, my, gap=0.0, step="static"):
+    """An S4 skin (0.5 thick, mx x my), its nodes half the thickness (and ``gap``) above the top of a C3D8 cantilever
+    (20 x 4 x 2, 8 x 2 x 2) tied by a *TIE; ``brick``: C3D8I bricks for the skin, on the top itself."""
+    X = {1 + i + 9 * (j + 3 * k): (2.5 * i, 2.0 * j, float(k)) for k in range(3) for j in range(3) for i in range(9)}
+    nid = lambda i, j, k=0: 10001 + i + (mx + 1) * j + 5000 * k
+    for j, i in itertools.product(range(my + 1), range(mx + 1)):
+        for k in (0, 1) if brick else (0,):
+            X[nid(i, j, k)] = (20.0 * i / mx, 4.0 * j / my, 2.0 + 0.5 * k if brick else 2.25 + gap)
+    out = ["*NODE, NSET=NALL"] + [f"{n}, " + ", ".join(f"{c:.12g}" for c in p) for n, p in X.items()] + ["*ELEMENT, TYPE=C3D8, ELSET=BLOCK"]
+    cell = ((0, 0), (1, 0), (1, 1), (0, 1))
+    for k, j, i in itertools.product((0, 1), (0, 1), range(8)):
+        out.append(", ".join(map(str, [1 + i + 8 * (j + 2 * k)] + [1 + i + a + 9 * (j + b + 3 * (k + h)) for h in (0, 1) for a, b in cell])))
+    out.append(f"*ELEMENT, TYPE={'C3D8I' if brick else 'S4'}, ELSET=SKIN")
+    for j, i in itertools.product(range(my), range(mx)):
+        out.append(", ".join(map(str, [101 + i + mx * j] + [nid(i + a, j + b, k) for k in ((0, 1) if brick else (0,)) for a, b in cell])))
+    out += ["*ELSET, ELSET=UPPER, GENERATE", "17, 32", "*SURFACE, NAME=TOPF", "UPPER, S2", "*SURFACE, NAME=SKINS",
+            "SKIN, " + ("S1" if brick else "SNEG"), "*MATERIAL, NAME=M", "*ELASTIC", "210000., 0.3", "*DENSITY", "7.85e-9",
+            "*SOLID SECTION, ELSET=BLOCK, MATERIAL=M"] + \
+        (["*SOLID SECTION, ELSET=SKIN, MATERIAL=M"] if brick else ["*SHELL SECTION, ELSET=SKIN, MATERIAL=M", "0.5"]) + \
+        ["*TIE, NAME=T1", "SKINS, TOPF", "*BOUNDARY"] + [f"{n}, 1, 3" for n, p in X.items() if p[0] == 0.0 and n < 10001]
+    out += ["*STEP", "*FREQUENCY", "4"] if step == "frequency" else [
+        "*STEP", "*STATIC", "*CLOAD", "63, 3, 100.", "72, 3, 100.", "81, 3, 100.", "63, 2, 30.", "*NODE PRINT, NSET=NALL", "U"]
+    return "\n".join(out + ["*END STEP"]) + "\n"
+
+
+@check("abaqus_tie_shell_side", "a shell half its thickness off the solid it is tied to: the shell's side is tied, its rotation "
+       "with it: Abaqus 2026's numbers of reference cases tie_rows_shell and tie_shell_rotation, and skins on unlike meshes or "
+       "across a gap against the same skin of bricks")
+def check_abaqus_tie_shell_side(ccx, env, tmp, shared):
+    # Abaqus ties u + theta x (half the thickness): tie_shell_rotation's root moves along the strip by 0.05 times its
+    # turn, 1.11820994e-5, to all digits.  Where the shell's side touches the master and the weights are those of the
+    # nearest points, ccx's own *TIE of the shell's face does that (0.3 % off Abaqus' tip, whose S4 is the softer in
+    # shear); on unlike meshes, whose weights Abaqus averages, and across a gap the converter writes it as
+    # equations at knot beams (the bricks' answer to 2e-3: a knot keeps the shell's section rigid)
+    failures = 0
+    text, slave = abaqus_tie_rows_deck("shell")
+    err = abaqus_tie_rows_apart(shared["review_run"](text, "abaqus_tie_shell", dat_node_blocks), slave, "shell")
+    ok = err < 1.5e-3
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_shell_side (reference case tie_rows_shell): the shell nodes' weights of each "
+          f"master node {err:.1e} off Abaqus 2026's at most (ccx's *TIE, before: 0.12)")
+    failures += 0 if ok else 1
+    X = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 1.0, 0.0)]
+    strip = ["*NODE, NSET=NMAST"] + [f"{1 + i + 4 * k}, {x}, {y}, {k - 1}." for k in (0, 1) for i, (x, y, _z) in enumerate(X)]
+    strip += ["*ELEMENT, TYPE=C3D8, ELSET=MAST", "1, 1, 2, 4, 3, 5, 6, 8, 7", "*NODE, NSET=NSTRIP"]
+    strip += [f"{9 + i + 9 * j}, {i / 4}, {j / 2}, 0.05" for j in range(3) for i in range(9)] + ["*ELEMENT, TYPE=S4, ELSET=STRIP"]
+    strip += [f"{2 + i + 8 * j}, {9 + i + 9 * j}, {10 + i + 9 * j}, {19 + i + 9 * j}, {18 + i + 9 * j}" for j in (0, 1) for i in range(8)]
+    strip += ["*ELSET, ELSET=ON", "2, 3, 4, 5, 10, 11, 12, 13", "*SURFACE, NAME=SM", "MAST, S2", "*SURFACE, NAME=SS", "ON, SNEG",
+              "*MATERIAL, NAME=M", "*ELASTIC", "1200000., 0.", "*SOLID SECTION, ELSET=MAST, MATERIAL=M",
+              "*SHELL SECTION, ELSET=STRIP, MATERIAL=M", "0.1", "*TIE, NAME=T1", "SS, SM", "*STEP", "*STATIC", "1., 1.",
+              "*BOUNDARY", "NMAST, 1, 3", "*CLOAD", "17, 3, 0.25", "26, 3, 0.5", "35, 3, 0.25", "*NODE PRINT, NSET=NSTRIP", "U", "*END STEP"]
+    got = shared["review_run"]("\n".join(strip) + "\n", "abaqus_tie_shell_rotation", dat_displacements) or {}
+    tip = got.get(17, [math.nan] * 3)[2]
+    err = abs(tip / 0.00352489824 - 1.0)
+    ok = err < 4e-3
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_shell_side (reference case tie_shell_rotation): the strip's tip {tip:.6g}, Abaqus "
+          f"2026 0.00352490, {err:.1e} apart (a clamped root: 0.0033)")
+    failures += 0 if ok else 1
+    for what, mx, my, gap, before in (("2 faces on 3", 5, 1, 0.0, "5.4e-3, 3.4e-2"), ("across a gap of 0.05", 8, 2, 0.05, "3.8e-2, 1.7e-2")):
+        errs = []
+        for step in ("static", "frequency"):
+            read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" else dat_displacements
+            a, b = [shared["review_run"](tie_skin_offset_deck(brick, mx, my, 0.0 if brick else gap, step),
+                                         f"tie_skin_offset_{mx}_{step}{'_brick' if brick else ''}", read) for brick in (False, True)]
+            if not a or not b:
+                errs.append(math.inf)
+            elif step == "frequency":
+                errs.append(eigen_apart(a, b))
+            else:
+                size = max(abs(x) for n, v in b.items() if n < 10001 for x in v)
+                errs.append(max(abs(x - y) for n, v in b.items() if n < 10001 for x, y in zip(a.get(n, [math.inf] * 3), v)) / size)
+        ok = max(errs) < 2e-3
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_shell_side (a skin on a cantilever, {what}): static {errs[0]:.1e}, "
+              f"frequency {errs[1]:.1e} off the skin of bricks (ccx's *TIE, before: {before})")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("tie_unlike_shared_nodes", "a tie across unlike meshes whose slave nodes a shell or membrane shares or that have a "
        "*TRANSFORM has the plain tie's weights: Abaqus 2026's of reference case tie_rows_3on2")
 def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):

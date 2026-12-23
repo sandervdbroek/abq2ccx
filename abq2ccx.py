@@ -40450,7 +40450,9 @@ class _Constraints:
         digits, static to NLGEOM with a 30 degree turn), distances from the shell's side ("measured
         from the actual top or bottom side", Mesh tie constraints; not with NO THICKNESS or a
         node-based slave); a shell's node within the tolerance but off the face, or one off it with
-        ADJUST=NO, needs the rigid offset: None (_shell_tie_slave).  ``dry``: nothing moved, for
+        ADJUST=NO, is tied through a rigid offset, u + theta x arm = sum N u_i, at a knot beam (Abaqus
+        2026: tie_shell_rotation, the shell's side tied and its rotation not), where knots serve
+        (_skin_knots_fit); else None (_shell_tie_slave warns).  ``dry``: nothing moved, for
         _plan_rigid_tie_members.  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
@@ -40524,6 +40526,7 @@ class _Constraints:
         if not faces:
             return None
         rad = tol + reach                           # (a shell's nodes: the side's distance, Abaqus')
+        skin_knots = bool(flat) and not dry and self._skin_knots_fit(len(nodes))
         cell = max(sum(max(hi[k] - lo[k] for k in range(3)) for _, _, lo, hi, _ in faces) / len(faces), rad, 1e-30)
         grid: Dict[Tuple[int, int, int], List[int]] = {}
         for i, (_, _, lo, hi, _) in enumerate(faces):
@@ -40559,7 +40562,8 @@ class _Constraints:
                     sfaces.append((fs, corners))
         s2s = bool(sfaces) and not why_n2s
         mortar, bound, wide, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, set(), set(), [])
-        fell = off_master = over = 0
+        fell = off_master = over = offset = 0
+        face_tie = True
         coarse = None                               # (slave facets this many times the master's)
         # a node-matching interface: every tied slave node within 1e-4 of the typical master facet
         # diagonal of a master node (match) -> the nodal identities u_s = u_m of a merged mesh
@@ -40612,8 +40616,27 @@ class _Constraints:
                         fit, off_master = None, off_master + 1
                 fell += s2s and not fit
                 fit = fit or [(m, w / s, off) for m, w in near]
+            arm: Vec = (0.0, 0.0, 0.0)
             if n in flat and d > flat[n] and (reach or not adjust):
-                return None                         # (off the face: its rotation moves the tie)
+                # (off the face: tied through a rigid offset, at a knot)
+                if at is None and fit:
+                    at = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3))
+                if not skin_knots or at is None or any(e not in self._shell_sec for e in ne[n]):
+                    return None
+                arm = vsub(at, p)
+                thick = 0.5 * max(self._shell_sec[e][0] for e in ne[n])
+                side = thick if reach else 0.0      # (NO THICKNESS: the nodes themselves)
+                # (ccx's *TIE of the shell's face is this same tie where the face touches the master and the
+                # weights are those of its nearest points: _tie_equation_plan's end)
+                own: Dict[int, float] = {m: -w / sum(w for _, w in near) for m, w in near}
+                for m, w, _o in fit:
+                    own[m] = own.get(m, 0.0) + w
+                face_tie = face_tie and not node_based and bool(near) and abs(vnorm(arm) - thick) <= 1e-3 * thick and \
+                    max(map(abs, own.values())) < 2e-3
+                if adjust and vnorm(arm) > side:    # (the shell's side moved onto the master)
+                    moved[n] = vsub(at, vscale(vunit(arm), side))
+                    arm = vsub(at, moved[n])
+                knots.add(n)
             if rigid and n in rigid and not by_body:
                 return None                         # (a rigid body's or coupling's node: ccx's tie)
             sums: Dict[int, float] = {}
@@ -40644,17 +40667,25 @@ class _Constraints:
                     rw += [(m, j, x) for (m, j), x in turn.items() if abs(x) > 1e-10]
                     rows.append(rw)
                 knots.update(m for m, _ in ws)
+            elif vnorm(arm) > 0.0:                  # u_s + theta_s x arm = sum N u_i (Abaqus 2026: tie_shell_rotation)
+                rows += [[(n, k + 1, 1.0)] + [(m, k + 1, -w) for m, w in ws] +
+                         [(n, 4 + j, c) for j, c in (((k + 1) % 3, arm[(k + 2) % 3]), ((k + 2) % 3, -arm[(k + 1) % 3]))
+                          if abs(c) > 1e-9 * vnorm(arm)] for k in range(3)]
             elif mech:                              # (global DOFs: a *TRANSFORM's, _tie_local_rows)
                 rows += [[(n, k, 1.0)] + [(m, k, -w) for m, w in ws] for k in mech]
             if 11 in dofs:
                 rows.append([(n, 11, 1.0)] + [(m, 11, -w) for m, w in ws])
             ties[n] = dict(ws)
-            if adjust:
+            if vnorm(arm) > 0.0:
+                offset += 1
+            elif adjust:
                 q = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3))
                 if q != tuple(p):
                     moved[n] = q
             elif not by_body:
                 gap = max(gap, d)
+        if offset and face_tie:                     # (probed: a skin on matching faces as one of bricks merged with the
+            return None                             # solid, to the printed digits; at knots, rigid sections, 4e-4 to 9e-4 off)
         whole = {frozenset(fc[0]) for fc in faces}
         if not half and ties and all(n in match for n in ties) and \
                 all(frozenset(match.get(n, n) for n in sf) in whole for sf in used):
@@ -40694,7 +40725,7 @@ class _Constraints:
                 "masters": {m for ws in rest.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
                 "fell": fell, "over": over, "why_n2s": why_n2s, "off_master": off_master,
-                "coarse": coarse, "shell": bool(flat), "apart": "",
+                "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset,
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
     def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set) -> Optional[dict]:
@@ -40815,7 +40846,24 @@ class _Constraints:
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
-                "coarse": None, "shell": False, "knots": []}
+                "coarse": None, "shell": False, "offset": 0, "knots": []}
+
+    # (_skin_knots_fit) the most nodes of a shell skin that get knot beams for a tie's rigid offset: ccx
+    # expands each into nonlinear MPCs (probed: 10,000 tied nodes with a knot on either side 3 GB, 20,000
+    # over 4 GB)
+    TIE_SKIN_KNOTS = 5000
+
+    def _skin_knots_fit(self, nodes: int) -> bool:
+        """Whether the ``nodes`` nodes of a shell skin tied half its thickness off a solid face can carry
+        the rigid offset u_s + theta_s x arm = sum N u_i as equations on knot beams: rows that eliminate
+        a knot's DOF.  Not under NLGEOM (the arm would not turn), in an explicit or U1 deck (knots stop
+        ccx), beside a *MODAL DYNAMIC step or a *DYNAMIC step after another step (ccx 2.23 and 2.24 crash
+        at random on such MPCs) nor before eigenvalue or linear steps after one ccx runs nonlinearly
+        (_warn_knot_equations): there the line stays ccx's tie of the shell's face (_shell_tie_slave)."""
+        procs = [st.proc for st in self.steps]
+        return not (self._nl_any or self._explicit_deck or self._u1 or self._mpc_thermal or
+                    getattr(self.opt, "solid_dof", False) or nodes > self.TIE_SKIN_KNOTS or
+                    "MODAL DYNAMIC" in procs or "DYNAMIC" in procs[1:] or self._eigen_after_solver()[2])
 
     def _tie_local_rows(self, rows: List[List[Tuple[int, int, float]]]) -> List[List[Tuple[int, int, float]]]:
         """A tie's ``rows``, in global DOFs, as ccx reads them on nodes with a *TRANSFORM: such a
@@ -41190,7 +41238,10 @@ class _Constraints:
                  if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
                  f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
                 plan["apart"] +
-                (", in the shell nodes' translations (a solid master has no rotations to tie them to)"
+                (f", {plan['offset']} of them at the side of their shell, half its thickness off, by a rigid offset "
+                 f"(knot beams give those nodes the rotations it turns with; the rotations themselves are not tied, a "
+                 f"solid master having none, as measured on Abaqus 2026)" if plan["offset"] else
+                 ", in the shell nodes' translations (a solid master has no rotations to tie them to)"
                  if plan.get("shell") else "") +
                 (f", {plan['by_body']} of them by the rigid constraint both sides belong to, without equations of "
                  f"their displacements" if plan["by_body"] else "") +
