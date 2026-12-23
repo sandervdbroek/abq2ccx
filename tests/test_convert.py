@@ -35744,21 +35744,23 @@ def test_tie_written_as_equations_of_each_slave_nodes_nearest_master_point():
     # ccx's master search (from the nearest triangle centre, over every tie's triangles) tied an
     # overhang's nodes beyond the tolerance onto the master's edge (17 % off) and others to other
     # faces: the converter ties each slave node within Abaqus' tolerance to its nearest master
-    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free
+    # point itself, u = sum N_i u_i of that face, the node moved onto it (ADJUST); the rest free, but for
+    # those of a slave face half on the master, which Abaqus 2026 ties whole (tie_overhang_s2s)
     body, conv, rep = convert_str(overhang_tie(0.02))
     assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
-    assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0844083)]
+    assert _tie_notes(rep) == [("*TIE T", 42, 7, 0.0844083)]
     rows, xyz = _eq_rows(body), _node_xyz(body)
     tied = sorted({rw[0][0] for rw in rows})
-    assert len(rows) == 3 * 35 and len(tied) == 35
+    assert len(rows) == 3 * 42 and len(tied) == 42
     for rw in rows:                             # the slave node's DOF first; the weights sum to 1
         assert rw[0][2] == 1.0 and abs(sum(c for _, _, c in rw[1:]) + 1.0) < 1e-9
         assert {d for _, d, _ in rw} == {rw[0][1]} and all(n <= 50 for n, _, _ in rw[1:])
-    assert all(abs(xyz[n][2]) < 1e-12 and xyz[n][0] <= 2.0 + 1e-12 for n in tied)      # moved onto it
-    assert all(xyz[n][0] > 2.1 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
+    assert all(abs(xyz[n][2]) < 1e-12 for n in tied)                    # moved onto it, or onto its plane
+    assert sum(xyz[n][0] > 2.0 + 1e-12 for n in tied) == 7
+    assert all(xyz[n][0] > 2.4 and xyz[n][2] == 0.02 for n in range(51, 100) if n not in tied)
     # ADJUST=NO: the gap kept (a deck without NLGEOM: the rows are linear in any case)
     body, _, rep = convert_str(overhang_tie(0.02).replace("*TIE, NAME=T\n", "*TIE, NAME=T, ADJUST=NO\n"))
-    assert _tie_notes(rep)[0][1:3] == (35, 14) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
+    assert _tie_notes(rep)[0][1:3] == (42, 7) and all(_node_xyz(body)[n][2] == 0.02 for n in range(51, 100))
 
 
 def test_tie_equations_need_no_pooling_rule():
@@ -35769,7 +35771,7 @@ def test_tie_equations_need_no_pooling_rule():
     for how, label in (("tie", "*TIE T2"), ("pair", "*CONTACT PAIR, TIED")):
         body, conv, rep = convert_str(second_tie(one, how))
         assert not [ln for ln in body.splitlines() if ln.startswith("*TIE")] and not conv.reduced_physics
-        assert _tie_notes(rep) == [("*TIE T", 35, 14, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
+        assert _tie_notes(rep) == [("*TIE T", 42, 7, 0.0707107), (label, 4, 0, 0.141421 if how == "tie" else 0.025)]
     # a tied pair's ADJUST is its tolerance
     pair = second_tie(one, "pair").replace("*CONTACT PAIR, INTERACTION=SI, TIED\n", "*CONTACT PAIR, INTERACTION=SI, TIED, ADJUST=0.05\n")
     assert _tie_notes(convert_str(pair)[2])[1] == ("*CONTACT PAIR, TIED", 4, 0, 0.05)
@@ -35782,11 +35784,11 @@ def test_tie_equations_tie_temperatures_where_a_step_solves_for_them():
     heat = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n"
                         "BOT, 11, 11, 0.\n*END STEP\n")
     rows = _eq_rows(convert_str(heat)[0])
-    assert len(rows) == 35 and {rw[0][1] for rw in rows} == {11}
+    assert len(rows) == 42 and {rw[0][1] for rw in rows} == {11}
     coupled = cond.replace("*STEP\n*STATIC\n*END STEP\n", "*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n"
                            "1., 1.\n*BOUNDARY\nBOT, 11, 11, 0.\n*END STEP\n")
     rows = _eq_rows(convert_str(coupled)[0])
-    assert len(rows) == 4 * 35 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
+    assert len(rows) == 4 * 42 and {rw[0][1] for rw in rows} == {1, 2, 3, 11}
 
 
 def test_conditions_on_eliminated_dofs_are_dropped():
@@ -35800,7 +35802,7 @@ def test_conditions_on_eliminated_dofs_are_dropped():
     pin = "*MPC\n" + "".join(f"PIN, {d}, {i}\n" for d, i in pairs)
     kin = ("*Node\n9, 0.5, 0.5, 1.\n*Boundary\n9, 4, 6\n*Surface, name=SB\nB, S1\n*Coupling, constraint name=C, "
            "ref node=9, surface=SB\n*Kinematic\n1, 3\n*Equation\n2\n9, 3, 1., 5, 3, -1.\n")
-    for con, what in ((eq, "an *EQUATION (its first term)"), (pin, "an *MPC (its first node)"),
+    for con, what in ((eq, "an *EQUATION (its first term)"), (pin, "an *MPC PIN (its first node)"),
                       (kin, "a kinematic coupling or *MPC BEAM")):
         body, conv, rep = convert_str(blocks + con + step.format("*Boundary\n21, 1, 2, 0.1\nBTOP, 1, 1\n"))
         assert "BTOP,1,1" in _bc_lines(body) and not any(l.startswith("21,") for l in _bc_lines(body)), (what, body)
@@ -35974,22 +35976,25 @@ def test_messages_claim_a_measurement_only_where_a_case_ran():
     assert measured + "tie_rows_3on2" in said(row()) and "left free, as in Abaqus" in said(row())
     plane = row(flat=True)
     assert measured + "tie_rows_plane" in said(plane)
-    for other in (plane.replace("CPE4", "CPS4"), plane.replace("CPE4", "CAX4"), row(flat=False) .replace(
+    assert measured + "tie_rows_cax" in said(plane.replace("CPE4", "CAX4"))
+    for other in (plane.replace("CPE4", "CPS4"), row(flat=False).replace(
             "*Step\n", "*Nset, nset=TR\n" + str(_row_on_two(two[0], **whole)[1][1]) + "\n*Transform, nset=TR\n1., 1., 0., -1., 1., 0.\n*Step\n", 1)):
         words = said(other)
         assert analogy in words and measured not in words, words
-    # a face half or less on the master stays free: the converter's choice, not Abaqus' (0.7 is what ran)
+    # a face less than half on the master stays free, one from half on is tied whole: as measured
     words = said(row(slave=(0.0, 1.0, 1.7, 2.4)))                 # (0.43 of the last face)
-    assert "left free (2 of them on slave faces with half or less within it" in words and "left free, as in Abaqus" not in words
+    assert "left free, as in Abaqus (2 of them on slave faces with less than half within it" in words
     words = said(row(slave=(0.0, 1.0, 1.7, 2.2)))                 # (0.6)
-    assert "2 of them beyond the master's edge" in words and "measured with 0.7 of a C3D8 face, reference case tie_overhang" in words
-    # conditions on eliminated DOFs: the *EQUATION ran, an *MPC and rotations did not
+    assert "2 of them beyond the master's edge" in words and "on C3D8 faces, reference case tie_overhang_s2s" in words
+    # conditions on eliminated DOFs: the translations ran, rotations did not
     base = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 3, 4\n"
             "*Beam Section, elset=B, material=M, section=RECT\n0.1, 0.1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n"
             "{}*Boundary\n1, 1, 6\n4, 1, 6\n{}*Step\n*Static\n*End Step\n")
     assert "measured on Abaqus 2026, reference case bc_on_dependent)" in said(base.format("*Equation\n2\n2, 1, 1., 3, 1, -1.\n", "2, 1\n"))
     assert "in reference case bc_on_dependent, by analogy for rotations)" in said(base.format("*Equation\n2\n2, 5, 1., 3, 5, -1.\n", "2, 5\n"))
-    assert "for an *EQUATION, reference case bc_on_dependent, by analogy here)" in said(base.format("*MPC\nPIN, 2, 3\n", "2, 1\n"))
+    for typ in ("PIN", "TIE"):
+        assert f"an *MPC {typ} (its first node) eliminates them" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
+        assert f"2026, reference case bc_on_mpc_{typ.lower()})" in said(base.format(f"*MPC\n{typ}, 2, 3\n", "2, 1\n"))
 
 
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
@@ -36580,19 +36585,20 @@ def test_rigid_punch_tied_at_too_few_master_nodes_is_flagged():
     # a rigid face over one node of the other surface, or over nodes in a line: they join the body,
     # which stays free to turn about them (|u| 1e13 in ccx; p13 of the probes, 2.23 and 2.24):
     # warned and flagged, unless the deck holds that rotation; a body tied at two places, or over
-    # three nodes off a line, is held.  The same with the rigid face as the master
+    # three nodes off a line, is held.  The same with the rigid face as the master (0.4 of a slave face
+    # on it: from half on the whole face is tied)
     flag = "*TIE T1: a rigid body tied at too few nodes to stop its rotation"
     q = ((0.25, 0.25), (0.75, 0.75))
     for args, says in (((*q,), "about any axis through it"),
                        ((*q, 2, "*Boundary\n900, 4, 5\n"), "about the axis (0., 0., 1.) through it"),
                        ((*q, 2, "*Boundary\n900, 4, 6\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0)), "about the axis (0., 1., 0.) through them"),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 4\n"), "about the axis (0., 1., 0.) through them"),
+                       (((0.3125, 0.25), (0.6875, 1.0)), "about the axis (0., 1., 0.) through them"),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Boundary\n900, 4\n"), "about the axis (0., 1., 0.) through them"),
                        # (local DOF 4 is the turn about y)
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=RT\n900\n*Transform, nset=RT\n0., 1., 0., -1., 0., 0.\n"
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Nset, nset=RT\n900\n*Transform, nset=RT\n0., 1., 0., -1., 0., 0.\n"
                          "*Boundary\n900, 4\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Boundary\n900, 5\n"), ""),
-                       (((0.25, 0.25), (0.75, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Boundary\n900, 5\n"), ""),
+                       (((0.3125, 0.25), (0.6875, 1.0), 2, "*Nset, nset=TIP\n900\n*Boundary\nTIP, 1\n"), ""),
                        (((0.25, 0.25), (0.75, 0.75), 3), ""),
                        (((0.125, 0.125), (0.375, 0.375), 4, "", [((0.625, 0.125), (0.875, 0.375)),
                                                                ((0.625, 0.625), (0.875, 0.875))]), "")):
@@ -37386,8 +37392,8 @@ def test_tie_surface_to_surface_weights():
     # Abaqus/Standard's default tie is surface-to-surface: the master averaged over each slave
     # node's share of the slave surface (dual mortar): each row a partition of unity that
     # reproduces a linear field (the patch test: 4 % for node-to-surface rows on unlike meshes,
-    # probed), the master nodes under the node's slave faces; the last faces, half off the master, take
-    # no part: their inner nodes have the faces beside them
+    # probed), the master nodes under the node's slave faces; the last faces, half off the master, are
+    # tied whole
     deck = overhang_tie(0.0, allfaces=False)
     rows = _mortar_rows(deck)
     xyz = _node_xyz(convert_str(deck)[0])
@@ -37399,7 +37405,7 @@ def test_tie_surface_to_surface_weights():
         longer += len(ws) > 4
     assert longer >= 5
     notes = " ".join(convert_str(deck)[2].text().split())
-    assert "35 slave node(s) tied within the position tolerance of their nearest master point, 35 with " \
+    assert "42 slave node(s) tied within the position tolerance of their nearest master point, 42 with " \
         "surface-to-surface weights" in notes and " node to surface (" not in notes, notes
     # node to surface where Abaqus ties so: TYPE=NODE TO SURFACE, a tied pair without
     # TYPE=SURFACE TO SURFACE, an Abaqus/Explicit deck: rows of at most 4 terms (a face's nodes)
@@ -37415,7 +37421,7 @@ def _measured_rows(case, extra=""):
     normal from Abaqus 2026's, as the check compares the displacements ccx gives."""
     import validate_with_ccx as V
     text, slave = V.abaqus_tie_rows_deck(case, extra)
-    up = 2 if case == "plane" else 3
+    up = 1 + len(next(iter(slave.values())))
     # (the master's top nodes in the order of the steps, y first, then x; their written rows)
     body, xyz = convert_str(text)[0], _node_xyz(text)
     top = sorted((n for n, p in xyz.items() if n not in slave and abs(p[up - 1] - 1.0) < 1e-9 and n < min(slave)),
@@ -37430,11 +37436,16 @@ def _measured_rows(case, extra=""):
 
 
 def test_tie_weights_are_abaqus_2026s_measured_ones():
-    # reference cases tie_rows_3on2, _tet10, _plane (Abaqus 2026): each slave node's weights on the master nodes; the
-    # shape functions of the nearest master point were 0.084 (CPE4) and 0.51 off (C3D10, diagonals crossing)
-    for case, tol in (("3on2", 1.5e-3), ("tet10", 0.03), ("plane", 6e-4)):
+    # reference cases tie_rows_3on2, _tet10, _plane ... (Abaqus 2026): each slave node's weights on the master nodes; the
+    # shape functions of the nearest master point were 0.084 (CPE4) to 0.51 off (C3D10, diagonals crossing).  The
+    # note on the tie names the case
+    import validate_with_ccx as V
+    for case, tol in (("3on2", 1.5e-3), ("tet10", 0.03), ("tet_on_hex", 7e-3), ("quad_3on2", 0.011), ("plane", 6e-4),
+                      ("plane_quad", 7.5e-3), ("cax", 6e-4)):
         apart, body = _measured_rows(case)
         assert apart < tol and not re.search(r"^\*TIE", body, re.M), (case, apart)
+        assert f"measured on Abaqus 2026 on such faces, reference case tie_rows_{case})" in \
+            " ".join(convert_str(V.abaqus_tie_rows_deck(case)[0])[2].text().split()), case
 
 
 def test_tie_patch_of_every_face_pair_carries_a_linear_field():
@@ -37467,7 +37478,9 @@ def test_tie_patch_of_every_face_pair_carries_a_linear_field():
 
 def test_tie_faces_beyond_the_masters_edge_are_tied_whole():
     # reference case tie_overhang (Abaqus 2026): slave nodes at 0.3, 1.3, 2.3 on a master that ends at 2, its nodes at 1, 0,
-    # 1: 0.575061, 0.148351, 1.3; the last node was left free.  A face with half of it or less on the master: as before
+    # 1: 0.575061, 0.148351, 1.3; the last node was left free.  tie_overhang_s2s, 0.05 to 0.95 of the face beyond the edge
+    # ((the node beside the edge, the outer node) at 1 + s, 2 + s): tied from half on; a face covered 0.4 counts in the
+    # average of the node beside the edge, one covered 0.2 does not
     import validate_with_ccx as V
     for typ, k in (("C3D8", 3), ("CPE4", 2)):
         body, conv, rep = convert_str(V.abaqus_tie_overhang_deck(typ))
@@ -37477,8 +37490,18 @@ def test_tie_faces_beyond_the_masters_edge_are_tied_whole():
         assert _node_xyz(body)[103][0] == 2.3 and not conv.reduced_physics        # (not moved onto the edge)
         text = " ".join(rep.text().split())
         assert f"{2 if typ == 'C3D8' else 1} of them beyond the master's edge" in text, text
-    for shift, tied in ((0.45, 6), (0.5, 4), (0.6, 4)):
-        assert _tie_notes(convert_str(V.abaqus_tie_overhang_deck(shift=shift))[2])[0][1:3] == (tied, 6 - tied), shift
+    for shift, beside in V.TIE_OVERHANG.items():
+        for typ, k in (("C3D8", 3), ("CPE4", 2)):
+            body, _, rep = convert_str(V.abaqus_tie_overhang_deck(typ, shift=shift))
+            tied, width = 6 if shift <= 0.5 else 4, 2 if typ == "C3D8" else 1
+            assert _tie_notes(rep)[0][1:3] == (tied // (3 - width), (6 - tied) // (3 - width)), (typ, shift)
+            rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(body) if rw[0][1] == k}
+            got = [sum(w * abs((m - 1) % 3 - 1) for m, w in rows[n].items()) for n in (102, 103) if n in rows]
+            assert abs(got[0] - beside) < 0.018 and len(got) == tied // 2 - 1, (typ, shift, got)
+            assert got[1:] == [] or abs(got[1] - 1.0 - shift) < 1e-9, (typ, shift, got)
+    # (coordinates with few digits do not decide at exactly half)
+    for shift in (0.5 - 1e-5, 0.5 + 1e-5):
+        assert _tie_notes(convert_str(V.abaqus_tie_overhang_deck(shift=shift))[2])[0][1:3] == (6, 0), shift
     # node to surface: each node by its own distance
     _, _, rep = convert_str(V.abaqus_tie_overhang_deck(tie=", TYPE=NODE TO SURFACE"))
     assert _tie_notes(rep)[0][1:3] == (4, 2)

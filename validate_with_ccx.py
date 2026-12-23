@@ -14604,11 +14604,14 @@ def abaqus_tie_rows_deck(case, extra=""):
     """The model of the reference pack's cases ``tie_rows_*`` (run on Abaqus 2026): a unit block tied on another's top
     (nu 0.3), one step per master node with that node moved by 1 along the normal and the rest held, so
     that the slave nodes' displacements are the tie's weights; ``extra``: model data of variants.
-    3on2 / 2on3 (C3D8, slave and master faces per side), tet10 (C3D10 on one cell each, the diagonals of the
-    two sides crossing), shell (S4 0.02 thick, half its thickness off), plane (CPE4).
+    3on2 / 2on3 (C3D8, slave and master faces per side), quad_3on2 (C3D20), tet10 (C3D10 on one cell each, the
+    diagonals of the two sides crossing), tet_on_hex (that slave on 2 x 2 C3D8), shell (S4 0.02 thick, half its
+    thickness off), plane (CPE4), plane_quad (CPE8R), cax (CAX4, from r = 0.5).
     -> (text, {slave node: (x, y)})."""
-    ns, nm = {"2on3": (2, 3), "tet10": (1, 1)}.get(case, (3, 2))
-    typ = {"tet10": "C3D10", "plane": "CPE4"}.get(case, "C3D8")
+    ns, nm = {"2on3": (2, 3), "tet10": (1, 1), "tet_on_hex": (1, 2)}.get(case, (3, 2))
+    typ = {"tet10": "C3D10", "tet_on_hex": "C3D10", "plane": "CPE4", "plane_quad": "CPE8R", "cax": "CAX4", "quad_3on2": "C3D20"}.get(case, "C3D8")
+    kinds = {"MAST": "C3D8" if case == "tet_on_hex" else typ, "SLAV": "S4" if case == "shell" else typ}
+    flat, r0 = typ[1:2] in "PA", 0.5 if case == "cax" else 0.0
     X, els, slave, faces = {}, {"MAST": [], "SLAV": []}, {}, {"MAST": [], "SLAV": []}
     ids = {}
 
@@ -14616,43 +14619,46 @@ def abaqus_tie_rows_deck(case, extra=""):
         if (side, q) not in ids:
             n, up = (nm, 0.0) if side == "MAST" else (ns, 1.0)
             ids[side, q] = nid = len(ids) + 1
-            X[nid] = (q[0] / (2 * n), q[1] / (2 * n), up + q[2] / 2) if typ != "CPE4" else (q[0] / (2 * n), up + q[2] / 2)
+            X[nid] = (r0 + q[0] / (2 * n), up + q[2] / 2) if flat else (q[0] / (2 * n), q[1] / (2 * n), up + q[2] / 2)
             if case == "shell" and side == "SLAV":
                 X[nid] = X[nid][:2] + (1.01,)
         return ids[side, q]
+
+    def middle(c, *pairs):
+        return [tuple((a + b) // 2 for a, b in zip(c[u], c[v])) for u, v in pairs]
     for side, n in (("MAST", nm), ("SLAV", ns)):
-        for j in range(1 if typ == "CPE4" else n):
+        for j in range(1 if flat else n):
             for i in range(n):
                 q = [(2 * i + a, 2 * j + b, c) for c in (0, 2) for a, b in ((0, 0), (2, 0), (2, 2), (0, 2))]
-                if typ == "CPE4":
-                    els[side].append([node(side, *q[k]) for k in (0, 1, 5, 4)])
-                elif typ == "C3D8":
-                    els[side].append([node(side, *a) for a in (q[:4] if case == "shell" and side == "SLAV" else q)])
-                for t in ((0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)) if typ == "C3D10" else ():
+                if flat:
+                    q = [q[k] for k in (0, 1, 5, 4)]
+                    els[side].append([node(side, *a) for a in q + middle(q, (0, 1), (1, 2), (2, 3), (3, 0)) * (typ == "CPE8R")])
+                elif kinds[side] != "C3D10":
+                    ring = [(a + k, (a + 1) % 4 + k) for k in (0, 4) for a in range(4)] + [(a, a + 4) for a in range(4)]
+                    els[side].append([node(side, *a) for a in q[:4 if kinds[side] == "S4" else 8] + middle(q, *ring) * (typ == "C3D20")])
+                for t in ((0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)) if kinds[side] == "C3D10" else ():
                     c = [q[k] if side == "MAST" else (2 - q[k][0],) + q[k][1:] for k in t]
                     if side == "SLAV":          # (the mirrored cell's tetrahedra are turned over)
                         c[1], c[2] = c[2], c[1]
-                    mids = [tuple((a + b) // 2 for a, b in zip(c[u], c[v])) for u, v in ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))]
-                    els[side].append([node(side, *a) for a in c + mids])
+                    els[side].append([node(side, *a) for a in c + middle(c, (0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))])
                     for f, ix in ((1, (0, 1, 2)), (2, (0, 3, 1)), (3, (1, 3, 2)), (4, (2, 3, 0))):
                         if all(c[k][2] == (2 if side == "MAST" else 0) for k in ix):
                             faces[side].append(f"{len(els['MAST']) + len(els['SLAV'])}, S{f}")
-    kinds = {"MAST": typ, "SLAV": "S4" if case == "shell" else typ}
-    face = {"MAST": "S3" if typ == "CPE4" else "S2", "SLAV": "SNEG" if case == "shell" else "S1"}
+    face = {"MAST": "S3" if flat else "S2", "SLAV": "SNEG" if case == "shell" else "S1"}
     out = ["*NODE, NSET=NALL"] + [f"{n}, " + ", ".join(f"{c:.12g}" for c in p) for n, p in X.items()]
     e = 0
     for side in ("MAST", "SLAV"):
         out.append(f"*ELEMENT, TYPE={kinds[side]}, ELSET={side}")
         for c in els[side]:
             e += 1
-            out.append(", ".join(map(str, [e] + c)))
+            out += [", ".join(map(str, ([e] + c)[:15])) + "," * (len(c) > 14)] + [", ".join(map(str, c[14:]))] * (len(c) > 14)
     out += ["*SURFACE, NAME=SM"] + (faces["MAST"] or ["MAST, " + face["MAST"]]) + ["*SURFACE, NAME=SS"] + \
         (faces["SLAV"] or ["SLAV, " + face["SLAV"]]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3"]
     for side in ("MAST", "SLAV"):
         out += ["*SHELL SECTION, ELSET=SLAV, MATERIAL=M", "0.02"] if case == "shell" and side == "SLAV" else \
-            [f"*SOLID SECTION, ELSET={side}, MATERIAL=M"] + (["1."] if typ == "CPE4" else [])
+            [f"*SOLID SECTION, ELSET={side}, MATERIAL=M"] + (["1."] if flat else [])
     out += extra.splitlines() + ["*TIE, NAME=T1", "SS, SM"]
-    up = 2 if typ == "CPE4" else 3
+    up = 2 if flat else 3
     low = [n for (side, q), n in ids.items() if side == "MAST" and q[2] < 2]
     top = sorted((q[1], q[0], n) for (side, q), n in ids.items() if side == "MAST" and q[2] == 2)
     slave = {n: X[n][:up - 1] for (side, q), n in ids.items() if side == "SLAV" and q[2] == 0}
@@ -14666,14 +14672,41 @@ def abaqus_tie_rows_deck(case, extra=""):
 
 # Abaqus 2026's own rows (the reference pack, 23 December 2026).  tie_rows_3on2 and tie_rows_shell are to all digits the
 # products of one-dimensional rows on the master nodes at 0, 1/2 and 1: a slave node at 0, 1/3, 2/3, 1; tie_rows_plane
-# the CPE4 edge's; tie_rows_tet10's nine by nine by the slave node's place, the master nodes x first, then y
+# the CPE4 edge's; the others by the slave node's place (all, or those farthest off), the master nodes x first, then y
 ABAQUS_TIE_ROWS = {
     "3on2": {0: (1.0, 0.0, 0.0), 1: (0.291239, 0.750855, -0.042094), 2: (-0.042094, 0.750855, 0.291239), 3: (0.0, 0.0, 1.0)},
     "plane": {0: (1.0, 0.0, 0.0), 1: (0.291409, 0.750516, -0.041925), 2: (-0.041925, 0.750516, 0.291409), 3: (0.0, 0.0, 1.0)},
     "tet10": {(1, 0): (-0.127233, 0.502848, 0.624385, 0.006083, -0.508931, 0.502848, 0.12115, 0.006083, -0.127233),
               (0, 0): (1.018133, -0.024595, 0.006462, -0.024595, 0.025849, -0.001254, 0.006462, -0.001254, -0.005209),
               (0.5, 0.5): (-0.058071, 0.116143, -0.058071, 0.116143, 0.767715, 0.116143, -0.058071, 0.116143, -0.058071),
-              (0, 0.5): (0.124871, -0.219063, 0.094192, 0.907814, 0.123016, -0.030829, -0.032685, 0.096048, -0.063363)}}
+              (0, 0.5): (0.124871, -0.219063, 0.094192, 0.907814, 0.123016, -0.030829, -0.032685, 0.096048, -0.063363)},
+    "cax": {(0.5,): (1.0, 0.0, 0.0),
+            (0.8333,): (0.281652, 0.770029, -0.051681),
+            (1.1667,): (-0.034956, 0.736578, 0.298378),
+            (1.5,): (0.0, 0.0, 1.0)},
+    "plane_quad": {(0.0,): (1.0, 0.0, 0.0, 0.0, 0.0),
+                   (0.1667,): (0.222222, 0.888889, -0.111111, 0.0, 0.0),
+                   (0.3333,): (-0.135821, 0.959974, 0.157229, 0.015572, 0.003046),
+                   (0.5,): (-0.030084, 0.120336, 0.819495, 0.120336, -0.030084),
+                   (0.6667,): (0.003046, 0.015572, 0.157229, 0.959974, -0.135821),
+                   (0.8333,): (0.0, 0.0, -0.111111, 0.888889, 0.222222),
+                   (1.0,): (0.0, 0.0, 0.0, 0.0, 1.0)},
+    "tet_on_hex": {(0.0, 1.0): (-0.014852, -0.013805, 0.093161, 0.202221, -0.317427, -0.013805, 0.877135, 0.202221,
+                    -0.014852),
+                   (0.5, 0.5): (0.023887, 0.044821, 0.023887, 0.044821, 0.725167, 0.044821, 0.023887, 0.044821,
+                    0.023887),
+                   (0.5, 0.0): (0.163151, 0.800423, 0.100009, -0.133698, 0.013947, -0.007413, 0.063142, 0.00044, 0.0),
+                   (1.0, 1.0): (0.0, 0.031063, 0.032217, 0.031063, -0.124253, -0.03337, 0.032217, -0.03337, 1.06443)},
+    "quad_3on2": {(0.3333, 0.0): (-0.143917, 0.9609, 0.171549, 0.016538, -0.00507, 0.015739, -0.031477, 0.015739,
+                   -0.007869, 0.0, 0.015739, 0.0, -0.007869, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                  (0.5, 0.0): (-0.02158, 0.117799, 0.807563, 0.117799, -0.02158, -0.015739, 0.031477, -0.015739,
+                   0.007869, 0.0, -0.015739, 0.0, 0.007869, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                  (0.5, 0.3333): (-0.024887, 0.047922, -0.182117, 0.047922, -0.024887, 0.02778, 0.905339, 0.02778,
+                   -0.035082, 0.061222, 0.103531, 0.061222, -0.035082, 0.007838, 0.000861, 0.007838, -0.005099,
+                   0.008655, -0.004312, 0.008655, -0.005099),
+                  (0.6667, 0.3333): (-0.003759, -0.001656, -0.246425, 0.331454, -0.215662, 0.011154, 0.618292,
+                   0.331454, -0.001897, 0.025362, -0.239523, 0.618292, -0.246425, -0.007168, 0.025362, -0.001656,
+                   0.004469, -0.007168, -0.001897, 0.011154, -0.003759)}}
 
 
 def abaqus_tie_rows_apart(blocks, slave, case):
@@ -14681,31 +14714,33 @@ def abaqus_tie_rows_apart(blocks, slave, case):
     master node) and Abaqus' rows; inf without all of them."""
     want = {}
     for n, p in slave.items():
-        if case == "tet10":
-            row = ABAQUS_TIE_ROWS[case].get(tuple(p))
-        elif case == "plane":
+        if case == "plane":
             row = ABAQUS_TIE_ROWS[case][round(3 * p[0])]
+        elif case in ABAQUS_TIE_ROWS and case != "3on2":
+            row = ABAQUS_TIE_ROWS[case].get(tuple(round(c, 4) for c in p))
         else:
             rows = ABAQUS_TIE_ROWS["3on2"]
             row = [a * b for b in rows[round(3 * p[1])] for a in rows[round(3 * p[0])]]
         if row is not None:
             want[n] = row
-    k = 1 if case == "plane" else 2
+    k = len(next(iter(slave.values())))
     if not blocks or len(blocks) != len(next(iter(want.values()))):
         return math.inf
     return max(abs(b.get(n, [math.inf] * 3)[k] - row[i]) for n, row in want.items() for i, b in enumerate(blocks))
 
 
 @check("abaqus_tie_rows", "the weights of a surface-to-surface tie, node by node, against Abaqus 2026's of reference "
-       "cases tie_rows_3on2, tie_rows_tet10 and tie_rows_plane (C3D8, C3D10 and CPE4 faces)")
+       "cases tie_rows_3on2, tie_rows_tet10, tie_rows_tet_on_hex, tie_rows_quad_3on2, tie_rows_plane, tie_rows_plane_quad and "
+       "tie_rows_cax (C3D8, C3D10, C3D10 on C3D8, C3D20, CPE4, CPE8R and CAX4 faces)")
 def check_abaqus_tie_rows(ccx, env, tmp, shared):
     # Abaqus fits the master's displacement on each slave face by the face's own shape functions (least squares) and
     # averages a node's faces; what is left is its numerical integration, whose products of one-dimensional
     # weights differ from the integrals by 1/2340 (3-D) and 1/3876 (2-D): 1.3e-3, 5e-4 and, on its tetrahedra's
-    # triangles, 2.6e-2 of a unit displacement.  The shape functions of the nearest point, before: 0.084 (CPE4),
-    # 0.51 off (C3D10)
+    # triangles, 2.6e-2 of a unit displacement (8-node faces 1.0e-2, CPE8R 7e-3).  The shape functions of the
+    # nearest point: 0.084 (CPE4) to 0.51 off (C3D10)
     failures = 0
-    for case, tol, before in (("3on2", 1.5e-3, "1.3e-3"), ("tet10", 0.03, "0.51"), ("plane", 6e-4, "0.084")):
+    for case, tol, before in (("3on2", 1.5e-3, "0.12"), ("tet10", 0.03, "0.51"), ("tet_on_hex", 7e-3, "0.32"), ("quad_3on2", 0.011, "0.19"),
+                              ("plane", 6e-4, "0.084"), ("plane_quad", 7.5e-3, "0.18"), ("cax", 6e-4, "0.10")):
         text, slave = abaqus_tie_rows_deck(case)
         err = abaqus_tie_rows_apart(shared["review_run"](text, f"abaqus_tie_{case}", dat_node_blocks), slave, case)
         ok = err < tol
@@ -14740,24 +14775,42 @@ def abaqus_tie_overhang_deck(typ="C3D8", shift=0.3, tie=""):
     return "\n".join(out + ["*NODE PRINT, NSET=NALL", "U", "*END STEP"]) + "\n"
 
 
-@check("abaqus_tie_overhang", "a slave face that reaches beyond the master's edge is tied whole, the master's face extended: "
-       "Abaqus 2026's displacements of reference case tie_overhang (C3D8, 0.7 of the face on the master); CPE4 edges by "
-       "analogy; less than half on it: not, the converter's choice")
+# Abaqus 2026's displacement of the slave node beside the master's edge (reference case tie_overhang_s2s, C3D8), by the
+# share of the last slave face beyond the edge; the outer node: 1 + the share up to 0.5, free above
+TIE_OVERHANG = {0.05: 0.0, 0.1: 0.0161666, 0.2: 0.0670982, 0.4: 0.2423522, 0.5: 0.3611418, 0.6: 0.4867445, 0.8: 0.7392673,
+                0.95: 0.95}
+
+
+@check("abaqus_tie_overhang", "a slave face that reaches beyond the master's edge is tied whole where half of it or more lies on the "
+       "master, the master's face extended: Abaqus 2026's displacements of reference cases tie_overhang and tie_overhang_s2s "
+       "(C3D8, 0.05 to 0.95 of the face beyond the edge); CPE4 edges by analogy")
 def check_abaqus_tie_overhang(ccx, env, tmp, shared):
     # the slave nodes at x = 0.3, 1.3, 2.3 on a master that ends at 2: Abaqus gives them 0.575061, 0.148351, 1.3 (the
     # last by the slope of the master's last face; free before, 1.27 off).  5e-3: Abaqus' own integration of the cut
-    # faces (the least squares fit integrated exactly: 0.1527 for the second).  Abaqus' manual ties a face of which "a
-    # significant portion" lies within the tolerance, without a number: 0.7 ran, the converter takes more than half
+    # faces (the least squares fit integrated exactly: 0.1527 for the second).  The eight of tie_overhang_s2s: 1.8e-2
+    # beside the edge, the largest where the two slave faces of the node lie on the master by 0.4 to 0.6
     failures = 0
     want = {101: 0.575061, 102: 0.148351, 103: 1.3}
     for typ in ("C3D8", "CPE4"):
         k = 1 if typ == "CPE4" else 2
-        got = shared["review_run"](abaqus_tie_overhang_deck(typ), f"abaqus_tie_overhang_{typ}", dat_displacements) or {}
+        run = lambda s, t=typ: shared["review_run"](      # noqa: E731
+            abaqus_tie_overhang_deck(t, shift=s), f"abaqus_tie_overhang_{t}_{s:g}", dat_displacements) or {}
+        got, by = run(0.3), "reference case tie_overhang" if k == 2 else "by analogy"
         err = max(abs(got.get(n, [math.inf] * 3)[k] - w) for n, w in want.items())
         ok = err < 5e-3
-        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang ({typ}, 0.3 of a face beyond the edge"
-              f"{', reference case tie_overhang' if k == 2 else ', by analogy'}): the slave nodes at most {err:.1e} off Abaqus "
-              f"2026's 0.5751, 0.1484, 1.3 (before: 1.27)")
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang ({typ}, 0.3 of a face beyond the edge, {by}): the slave nodes "
+              f"at most {err:.1e} off Abaqus 2026's 0.5751, 0.1484, 1.3 (before: 1.27)")
+        failures += 0 if ok else 1
+        beside = outer = 0.0
+        for s, w in TIE_OVERHANG.items():
+            got = run(s)
+            beside = max(beside, abs(got.get(102, [math.inf] * 3)[k] - w))
+            if s <= 0.5:
+                outer = max(outer, abs(got.get(103, [math.inf] * 3)[k] - 1.0 - s))
+        ok = beside < 1.8e-2 and outer < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang ({typ}, 0.05 to 0.95 of a face beyond the edge, {by}"
+              f"{'_s2s' if k == 2 else ''}): the node beside the edge at most {beside:.1e} off Abaqus 2026's, the outer node, tied up "
+              f"to 0.5, {outer:.1e}")
         failures += 0 if ok else 1
     src, inp = os.path.join(tmp, "abaqus_tie_overhang_less_src.inp"), os.path.join(tmp, "abaqus_tie_overhang_less.inp")
     with open(src, "w", encoding="utf-8", newline="\n") as fh:
@@ -14765,7 +14818,7 @@ def check_abaqus_tie_overhang(ccx, env, tmp, shared):
     rep, _conv = convert(src, inp)
     text = " ".join(rep.text().split())
     ok = "4 slave node(s) tied" in text and "2 farther than the position tolerance" in text
-    print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang (0.6 of a face beyond the edge): its two outer nodes left free")
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_overhang (0.6 of a face beyond the edge): its two outer nodes left free, as in Abaqus")
     return failures + (0 if ok else 1)
 
 
@@ -14849,7 +14902,8 @@ def check_abaqus_tie_shell_side(ccx, env, tmp, shared):
 def inactive_bc_deck(case, held=True):
     """A *BOUNDARY on DOFs a constraint eliminates (``held``; else the deck without it).  The models of the reference
     pack's cases bc_on_dependent (an *EQUATION's first term), coupling_axis_bc (a coupling along an axis turned 30
-    degrees), tie_held_slave_many and tie_held_slave_one (slave nodes on several master nodes, on one), and by analogy
+    degrees), tie_held_slave_many and tie_held_slave_one (slave nodes on several master nodes, on one), bc_on_mpc_pin,
+    bc_on_mpc_tie and bc_on_mpc_beam (two beams joined end to end by an *MPC), and by analogy
     two blocks joined by an *MPC PIN ("pin") or BEAM ("beam"), an *EQUATION in *TRANSFORM axes ("transform") and a tie
     of unlike meshes in heat transfer ("heat")."""
     if case == "bc_on_dependent":
@@ -14857,6 +14911,12 @@ def inactive_bc_deck(case, held=True):
                 "ELSET=EALL\n1, 1, 2\n2, 3, 4\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n"
                 "1000., 0.\n*BOUNDARY\n1, 1, 1\n3, 1, 1\nNALL, 2, 3\n*EQUATION\n2\n2, 1, 1., 4, 1, -1.\n*STEP\n*STATIC\n"
                 + ("*BOUNDARY\n2, 1, 1, 0.001\n" if held else "") + "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+    if case.startswith("bc_on_mpc_"):
+        typ, x = case[10:].upper(), 1.5 if case == "bc_on_mpc_beam" else 1.0
+        return (f"*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, {x}, 0., 0.\n4, {x + 1}, 0., 0.\n*ELEMENT, TYPE=B31, "
+                "ELSET=EALL\n1, 1, 2\n2, 3, 4\n*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT\n1., 1.\n0., 1., 0.\n"
+                f"*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*MPC\n{typ}, 3, 2\n*BOUNDARY\n1, 1, 6\n4, 2, 6\n*STEP\n*STATIC\n"
+                + ("*BOUNDARY\n3, 1, 1\n" if held else "") + "*CLOAD\n4, 1, 1.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
     unlike = case in ("tie_held_slave_many", "heat")
     out = []
     for name, m, z, n0 in (("A", 2 if unlike else 1, 0, 0), ("B", 3 if unlike else 1, 1, 100)):
@@ -14900,8 +14960,8 @@ def inactive_bc_deck(case, held=True):
 
 
 @check("abaqus_inactive_bc", "a *BOUNDARY on a DOF that an *EQUATION, a kinematic coupling or a *TIE eliminates is ignored: Abaqus "
-       "2026's displacements of reference cases bc_on_dependent, coupling_axis_bc, tie_held_slave_many and tie_held_slave_one; "
-       "*MPC, *TRANSFORM and heat transfer by analogy")
+       "2026's displacements of reference cases bc_on_dependent, coupling_axis_bc, tie_held_slave_many, tie_held_slave_one, "
+       "bc_on_mpc_pin, bc_on_mpc_tie and bc_on_mpc_beam; *TRANSFORM and heat transfer by analogy")
 def check_abaqus_inactive_bc(ccx, env, tmp, shared):
     # Abaqus warns 'Boundary conditions are specified on inactive dof' and solves without them; only a tied node with a
     # single master node hands its condition on.  What is left of the difference is the element: Abaqus' C3D8 averages the
@@ -14915,22 +14975,25 @@ def check_abaqus_inactive_bc(ccx, env, tmp, shared):
     for case, want, tol, before in (
             ("bc_on_dependent", {2: (0., 0., 0.), 4: (0., 0., 0.)}, 1e-15, "1e-3"),
             ("coupling_axis_bc", axis, 8e-4, "1.4e-2"), ("tie_held_slave_many", many, 5e-5, "5e-3"),
-            ("tie_held_slave_one", {102: (0., -1.85804971e-3, -2.8125e-3)}, 9e-4, "the same")):
+            ("tie_held_slave_one", {102: (0., -1.85804971e-3, -2.8125e-3)}, 9e-4, "the same"),
+            *((f"bc_on_mpc_{x}", {2: (1e-3, 0., 0.), 3: (1e-3, 0., 0.)}, 1e-9, "ccx stopped" if x == "beam" else "1e-3")
+              for x in ("pin", "tie", "beam"))):
         got = review_run(inactive_bc_deck(case), "abaqus_inactive_" + case, dat_displacements) or {}
         err = max(abs(p - q) for n, w in want.items() for p, q in zip(got.get(n, [math.inf] * 3), w))
         held = case != "tie_held_slave_one" or abs(got.get(102, [math.inf])[0]) < 1e-15
         ok = err < tol and held
         print(f"{'PASS' if ok else 'FAIL'}  abaqus_inactive_bc (reference case {case}): {err:.1e} off Abaqus 2026's displacements "
-              f"at most (tolerance {tol:g}{': the C3D8 element' if tol > 1e-12 else ''}; before: {before})")
+              f"at most (tolerance {tol:g}{': the C3D8 element' if tol > 1e-8 else ''}; before: {before})")
         failures += 0 if ok else 1
+    named = {"pin": "two blocks joined by *MPC PIN", "beam": "two blocks joined by *MPC BEAM"}
     for case in ("pin", "beam", "transform", "heat"):
         read = (lambda p: {n: [t] for n, t in dat_last_temperatures(p).items()}) if case == "heat" else dat_displacements
         got, ref = [review_run(inactive_bc_deck(case, h), f"abaqus_inactive_{case}{'' if h else '_ref'}", read) or {} for h in (True, False)]
         size = max((abs(x) for v in ref.values() for x in v), default=0.0)
         err = max((abs(p - q) for n, v in ref.items() for p, q in zip(got.get(n, [math.inf] * 3), v)), default=math.inf)
         ok = {101, 102, 103, 104} <= set(ref) and size > 1e-3 and err < 1e-9 * size
-        print(f"{'PASS' if ok else 'FAIL'}  abaqus_inactive_bc ({case}, by analogy): {err:.1e} off the deck without the condition "
-              f"(of {size:.2g})")
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_inactive_bc ({named.get(case, case + ', by analogy')}): {err:.1e} off the "
+              f"deck without the condition (of {size:.2g})")
         failures += 0 if ok else 1
     return failures
 
