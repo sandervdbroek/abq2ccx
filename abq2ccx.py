@@ -52458,14 +52458,30 @@ class _Output:
                 out.append(mine)
         return out
 
+    @staticmethod
+    def _to_ground(typ: str, conn: Sequence[int]) -> bool:
+        """Whether an element may hold its nodes against the ground: one on a single node (SPRING1, DASHPOT1, a
+        connector to ground) that is no mass, a user element, a substructure, an infinite or pipe-soil element."""
+        t = typ.upper()
+        return t.startswith(("U", "VU", "Z", "CIN", "PSI")) or \
+            len(set(conn)) < 2 and not t.startswith(("MASS", "ROTARYI", "HEATCAP"))
+
+    def _contact_nodes(self, name: str) -> List[int]:
+        """The nodes of surface ``name`` of a contact pair or tie; an analytical rigid surface's are those of the
+        facets it was meshed into (_mesh_analytic), nodes of its rigid body."""
+        els = self.geom.elsets.get(self._analytic[name.upper()][0], []) if name.upper() in self._analytic else []
+        return dedup([n for e in els for n in self.geom.elements[e][1]]) or self._surface_member_nodes(name)
+
     def _joined_parts(self, blocks: List[Block], deck: EmittedDeck, skip: Optional[Tuple[int, List[str]]] = None) -> \
             Optional[Tuple[Callable[[int], int], Dict[int, int], set, set, List[List[Tuple[int, int, float]]]]]:
         """The nodes of the converted ``deck`` that elements, equations, ties, contact, couplings and rigid
         bodies join (_lost_supports), but tie line ``skip`` ((id of its card, [slave, master])): (the
-        part of a node, every node, those held by a spring or dashpot to ground, the axisymmetric ones, the
-        *EQUATIONs).  None: a deck without steps, or one whose parts something else holds."""
+        part of a node, every node, those that something without a node may hold (_to_ground, contact with a
+        surface that has none here), the axisymmetric ones, the *EQUATIONs).  None: a deck without steps, or one whose parts something else holds."""
         kws = {c.keyword for c in deck.cards}
         if not deck.steps or kws & {"CYCLIC SYMMETRY MODEL", "FOUNDATION"} or any(
+                b.keyword in ("MATRIX ASSEMBLE", "INERTIA RELIEF") or b.keyword == "CONTACT" and self._analytic_skipped
+                for b in blocks) or any(
                 r and r[0].strip().upper() not in ("PLANE", "STRAIGHT") for c in deck.cards if c.keyword == "MPC"
                 for r in c.records()):
             return None
@@ -52485,17 +52501,16 @@ class _Output:
         axi: set = set()
         for typ, conn in self.geom.elements.values():
             join(conn)
-            t = typ.upper()
-            if t in ("SPRING1", "DASHPOT1"):
+            if self._to_ground(typ, conn):
                 ground.update(conn)
-            elif t.startswith(("CAX", "SAX", "CGAX", "MAX")):
+            elif typ.upper().startswith(("CAX", "SAX", "CGAX", "MAX")):
                 axi.update(conn)
         for c in deck.cards:                    # (those the converter wrote)
             if c.keyword == "ELEMENT" and not c.opaque:
                 for rec in merged_data_records(c):
                     ids = [int(x) for x in rec if x.strip().isdigit()][1:]
                     join(ids)
-                    if c.uparam("TYPE") in ("SPRING1", "DASHPOT1"):
+                    if self._to_ground(c.uparam("TYPE"), ids):
                         ground.update(ids)
         for c in self._rigid_constraints(blocks):
             join([c["ref"], c["rot"], *c["trans"], *c["rots"]])
@@ -52507,7 +52522,10 @@ class _Output:
                 for rec in merged_data_records(b):
                     names = [f.strip() for f in rec[:2] if f.strip()]
                     if (id(b), names) != skip:
-                        join([n for f in names for n in self._surface_member_nodes(f)])
+                        sides = [self._contact_nodes(f) for f in names]
+                        join([n for ns in sides for n in ns])
+                        if not all(sides):      # (what the other side is: not known here)
+                            ground.update(n for ns in sides for n in ns[:1])
             elif b.keyword == "CONTACT":        # (general contact: all of the model)
                 join([conn[0] for _t, conn in self.geom.elements.values()])
         eqs = [[(n, d, pf(c)) for n, d, c in terms] for _ci, terms in self._emitted_equations(deck)

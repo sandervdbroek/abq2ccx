@@ -429,6 +429,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     physics: ccx ends without an error there, with displacements of up to 1e14 (18 models probed on ccx
     2.23 and 2.24; the 10 static ones named are free there, the 7 others held). Abaqus warns of a
     "numerical singularity" and goes on, measured on models that are free to move, not on this case.
+  * A part that rests in contact on an analytical rigid surface is not named: the surface holds it. Nor is one
+    held by something the converter does not follow to the ground (a connector or spring to ground, a user
+    element, a contact surface it did not convert, `*INERTIA RELIEF`).
   * A slave node counts as following one master node when it lies within a thousandth of a master face of
     it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition
     (each of its other master nodes has a weight under 1e-3; the equation keeps those weights). The same

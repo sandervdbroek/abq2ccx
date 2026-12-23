@@ -35963,6 +35963,38 @@ def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
         assert said(text)[:2] == (False, False), text
 
 
+def _blocks_on_a_plane(plane, first="5, 3"):
+    """Two C3D8 one on the other, joined by equations; the upper one's lowest nodes lead them, and a condition on
+    DOF 3 there is the only one along z; the lower one stands on a rigid surface in contact: ``plane``, its cards"""
+    grid = "".join(f"{b + 4 * k + i + 1}, {x}, {y}, {z + k}\n" for b, z in ((0, 1.0), (10, 0.0)) for k in (0, 1)
+                   for i, (x, y) in enumerate(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))))
+    eqs = "".join(f"*Equation\n2\n{i}, {d}, 1., {14 + i}, {d}, -1.\n" for i in (1, 2, 3, 4) for d in (1, 2, 3))
+    return ("*Node\n" + grid + "99, 0., 0., 0.\n*Element, type=C3D8, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+            "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n*Surface, name=SB\n2, S1\n" + plane + eqs +
+            "*Surface Interaction, name=I\n*Surface Behavior, pressure-overclosure=HARD\n*Contact Pair, interaction=I, "
+            "type=SURFACE TO SURFACE\nSB, SR\n*Nset, nset=LEAD\n1, 2, 3, 4\n*Nset, nset=TOP\n5, 6, 7, 8\n*Boundary\n99, 1, 6\n"
+            "LEAD, 3, 3\nTOP, 1, 2\n*Step\n*Static\n*Cload\nTOP, 3, -1.\n*End Step\n")
+
+
+def test_contact_with_an_analytical_surface_holds_a_part():
+    # an analytical rigid surface has no nodes of its own in the deck: the part in contact with it seemed to stand
+    # alone, "the ONLY SUPPORT ... now free to move, in Abaqus too" and reduced physics (ccx: 0.020, as without
+    # the condition)
+    plane = "*Surface, type=CYLINDER, name=SR\n0., 0., 0., 1., 0., 0.\n0., 0., 1.\nSTART, {}, 0.\nLINE, {}, 0.\n" \
+            "*Rigid Body, analytical surface=SR, ref node=99\n"
+    round_ = "*Surface, type=REVOLUTION, name=SR\n0., 0., -5., 0., 0., 1.\nSTART, 5., 0.\nCIRCL, 0., 5., 0., 0.\n" \
+             "*Rigid Body, analytical surface=SR, ref node=99\n"
+    r3d4 = "*Node\n21, -1., -1., 0.\n22, 2., -1., 0.\n23, 2., 2., 0.\n24, -1., 2., 0.\n*Element, type=R3D4, elset=R\n9, 21, 22, 23, 24\n" \
+           "*Rigid Body, elset=R, ref node=99\n*Surface, name=SR\nR, SPOS\n"
+    for cards in (plane.format("-3.", "3."), plane.format("3.", "-3."), r3d4, round_):       # (round_: not converted without --approximate)
+        _body, conv, rep = convert_str(_blocks_on_a_plane(cards))
+        words = " ".join(rep.text().split())
+        assert "*BOUNDARY dropped on 4 DOF(s)" in words and "ONLY SUPPORT" not in words, words
+        assert not any("supports lost" in x for x in conv.reduced_physics), conv.reduced_physics
+    alone = _blocks_on_a_plane(plane.format("-3.", "3.")).replace("*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nSB, SR\n", "")
+    assert "the ONLY SUPPORT in DOF 3" in " ".join(convert_str(alone)[2].text().split())
+
+
 def test_messages_claim_a_measurement_only_where_a_case_ran():
     # "measured on Abaqus 2026" with the reference case for faces like those it had, "by analogy" for the rest
     def said(text):
