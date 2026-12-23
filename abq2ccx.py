@@ -66,7 +66,7 @@ import traceback
 import unicodedata
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
+from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
 __version__ = "1.8.2.dev0"
@@ -6970,6 +6970,41 @@ def clip_outside(P: Sequence[Tuple[float, float]], clip: Sequence[Tuple[float, f
         if len(rest) < 3:
             break
     return out
+
+
+class SparseRows:
+    """Independent rows ({column: value}) by elimination: whether a further one follows from them."""
+
+    def __init__(self) -> None:
+        self.by_lead: Dict[int, Dict[int, float]] = {}      # column -> the row that eliminates it, 1 there
+
+    def _left(self, x: Dict[int, float]) -> Dict[int, float]:
+        x, big = dict(x), max(map(abs, x.values()), default=0.0)
+        while True:
+            k = next((k for k in x if k in self.by_lead), None)
+            if k is None:
+                return {k: v for k, v in x.items() if abs(v) > 1e-4 * big}     # (coordinates of few digits)
+            c = x.pop(k)
+            for q, v in self.by_lead[k].items():
+                if q != k:
+                    x[q] = x.get(q, 0.0) - c * v
+
+    def free(self, x: Dict[int, float]) -> bool:
+        return bool(self._left(x))
+
+    def add(self, x: Dict[int, float]) -> None:
+        left = self._left(x)
+        if not left:
+            return
+        k = max(left, key=lambda q: abs(left[q]))
+        row = {q: v / left[k] for q, v in left.items()}
+        for other in self.by_lead.values():         # (kept reduced: no lead in another row)
+            c = other.pop(k, 0.0)
+            if c:
+                for q, v in row.items():
+                    if q != k:
+                        other[q] = other.get(q, 0.0) - c * v
+        self.by_lead[k] = row
 
 
 def polygon_distance(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> float:
@@ -52472,12 +52507,14 @@ class _Output:
         els = self.geom.elsets.get(self._analytic[name.upper()][0], []) if name.upper() in self._analytic else []
         return dedup([n for e in els for n in self.geom.elements[e][1]]) or self._surface_member_nodes(name)
 
-    def _joined_parts(self, blocks: List[Block], deck: EmittedDeck, skip: Optional[Tuple[int, List[str]]] = None) -> \
+    def _joined_parts(self, blocks: List[Block], deck: EmittedDeck, skip: Container[Tuple[int, Tuple[str, ...]]] = (),
+                      rows: Container[frozenset] = ()) -> \
             Optional[Tuple[Callable[[int], int], Dict[int, int], set, set, List[List[Tuple[int, int, float]]]]]:
         """The nodes of the converted ``deck`` that elements, equations, ties, contact, couplings and rigid
-        bodies join (_lost_supports), but tie line ``skip`` ((id of its card, [slave, master])): (the
-        part of a node, every node, those that something without a node may hold (_to_ground, contact with a
-        surface that has none here), the axisymmetric ones, the *EQUATIONs).  None: a deck without steps, or one whose parts something else holds."""
+        bodies join (_lost_supports), but the tie lines ``skip`` ((id of the card, (slave, master))), written as
+        the equations on the DOFs ``rows``: (the part of a node, every node, those that something without a node
+        may hold (_to_ground, contact with a surface that has none here), the axisymmetric ones, the
+        *EQUATIONs).  None: a deck without steps, or one whose parts something else holds."""
         kws = {c.keyword for c in deck.cards}
         if not deck.steps or kws & {"CYCLIC SYMMETRY MODEL", "FOUNDATION"} or any(
                 b.keyword in ("MATRIX ASSEMBLE", "INERTIA RELIEF") or b.keyword == "CONTACT" and self._analytic_skipped
@@ -52520,8 +52557,8 @@ class _Output:
                       *self._surface_member_nodes((b.param("SURFACE") or "").strip())])
             elif b.keyword in ("TIE", "CONTACT PAIR"):
                 for rec in merged_data_records(b):
-                    names = [f.strip() for f in rec[:2] if f.strip()]
-                    if (id(b), names) != skip:
+                    names = tuple(f.strip() for f in rec[:2] if f.strip())
+                    if (id(b), names) not in skip:
                         sides = [self._contact_nodes(f) for f in names]
                         join([n for ns in sides for n in ns])
                         if not all(sides):      # (what the other side is: not known here)
@@ -52530,10 +52567,8 @@ class _Output:
                 join([conn[0] for _t, conn in self.geom.elements.values()])
         eqs = [[(n, d, pf(c)) for n, d, c in terms] for _ci, terms in self._emitted_equations(deck)
                if terms and all(d <= 6 for _n, d, _c in terms)]
-        if skip:                                # (the rows that tie was written as)
-            slave, master = (set(self._surface_member_nodes(f)) for f in skip[1])
-            eqs = [terms for terms in eqs if slave.isdisjoint(n for n, _d, _c in terms) or
-                   master.isdisjoint(n for n, _d, _c in terms)]
+        if rows:
+            eqs = [terms for terms in eqs if frozenset((n, d) for n, d, _c in terms) not in rows]
         for terms in eqs:
             join([n for n, _d, _c in terms])
         for ref, rot in self._rb_rot.items():
@@ -52598,16 +52633,51 @@ class _Output:
                 self._widen(base, x)
         return len(base) >= len(free)
 
+    def _tie_line_nodes(self, b: Block, f: Sequence[str]) -> Dict[int, int]:
+        """The slave nodes that tie line ``f`` (slave, master) of card ``b`` ties, each with a master node of its row
+        (the one that weighs most), or, on ccx's *TIE, the nearest one."""
+        plan = self._tie_eq.get(self._tie_eq_key(b, f))
+        if plan is not None:
+            return {n: max(ws, key=lambda m: abs(ws[m])) for n, ws in plan["weights"].items() if ws}
+        xyz = self.geom.nodes
+        try:
+            tol = pf(b.param("POSITION TOLERANCE") or "")
+        except ValueError:
+            tol = None
+        ms = [m for m in self._surface_member_nodes(f[1]) if m in xyz]
+        ns = self._ccx_tied_nodes([n for n in self._surface_member_nodes(f[0]) if n in xyz], f[1], tol) if ms else []
+        near = nearest_point_index([xyz[m] for m in ms]) if ns else None
+        return {n: ms[near(xyz[n])] for n in ns}
+
+    def _on_a_line(self, ns: Sequence[int]) -> Optional[Tuple[int, ...]]:
+        """The ends of the straight line on which nodes ``ns`` lie (one node: a point), None where they lie on none."""
+        xyz = self.geom.nodes
+        a = max(ns, key=lambda n: math.dist(xyz[n], xyz[ns[0]]))
+        b = max(ns, key=lambda n: math.dist(xyz[n], xyz[a]))
+        line, long = vsub(xyz[b], xyz[a]), math.dist(xyz[a], xyz[b])
+        return (a,) if long == 0.0 else (a, b) if all(
+            vnorm(vcross(vsub(xyz[n], xyz[a]), line)) <= 1e-3 * long ** 2 for n in ns) else None
+
+    # (_warn_hinged_ties) the most parts whose motions are worked out together
+    HINGED_PARTS = 300
+
     def _warn_hinged_ties(self, blocks: List[Block], deck: EmittedDeck) -> None:
-        """Warn of shells and beams that a tie to solids along one line (a shell's edge, a beam's end) alone
-        holds: the tie carries the translations only, in Abaqus too ("Abaqus will constrain the rotational
+        """Warn of shells and beams that ties to solids along one line (a shell's edge, a beam's end) let turn:
+        such a tie carries the translations only, in Abaqus too ("Abaqus will constrain the rotational
         degrees of freedom when they exist on both slave and master surfaces", Mesh tie constraints; not
-        measured for an edge: the pack's tie_shell_rotation ties an area), so they are free to turn about it.
-        Named only where nothing else joins them to the master and no condition or equation of theirs
-        stops the turn (_joined_parts)."""
-        xyz, ne = self.geom.nodes, self._node_elems()
-        thin = lambda e: ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS or ccx_type(self.geom.elements[e][0]) in BEAM_TYPES      # noqa: E731
-        states: Optional[List[set]] = None
+        measured for an edge: the pack's tie_shell_rotation ties an area).
+
+        The parts of the model without these ties (_joined_parts) are rigid bodies that move with them, their
+        conditions and their equations; a tie on nodes off one line joins two parts wholly.  Named are the
+        parts with a rigid motion left in which such a tie turns; not a straight beam's spin about itself.  A
+        part that something without a node may hold counts as held, contact joins its two sides."""
+        xyz, ne, els = self.geom.nodes, self._node_elems(), self.geom.elements
+        kind = lambda e: ccx_type(els[e][0])      # noqa: E731
+        thin = lambda e: kind(e) in SHEET_SHELLS or kind(e) in BEAM_TYPES      # noqa: E731
+        lines: List[Tuple[str, List[str], Dict[int, int]]] = []
+        skip: set = set()
+        rows: set = set()
+        loose = False
         for b in blocks:
             pair = b.keyword == "CONTACT PAIR" and b.has("TIED")
             if not (b.keyword == "TIE" or pair) or b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"):
@@ -52615,58 +52685,123 @@ class _Output:
             for rec in merged_data_records(b):
                 f = [x.strip() for x in rec[:2] if x.strip()]
                 solid = self._surface_elements(f[1]) if len(f) == 2 else []
-                if not solid or any(not ccx_type(self.geom.elements[e][0]).startswith("C3D") for e in solid):
+                if not solid or any(not kind(e).startswith("C3D") for e in solid):
                     continue
                 mine = [n for n in self._surface_member_nodes(f[0]) if n in xyz]
-                if not mine or any(not thin(e) for n in mine for e in ne.get(n, ())) or \
-                        not any(ne.get(n) for n in mine):
+                if not any(ne.get(n) for n in mine) or any(not thin(e) for n in mine for e in ne.get(n, ())):
                     continue
-                far = max(mine, key=lambda n: math.dist(xyz[n], xyz[mine[0]]))
-                line = vsub(xyz[far], xyz[mine[0]])
-                long = math.sqrt(vdot(line, line))
-                if any(math.sqrt(sum(x * x for x in vcross(vsub(xyz[n], xyz[mine[0]]), line))) > 1e-3 * long ** 2 for n in mine):
+                on = {n: m for n, m in self._tie_line_nodes(b, f).items() if n in xyz}
+                if not on:
                     continue
-                got = self._joined_parts(blocks, deck, (id(b), f))
-                if got is None:
-                    return
-                find, parent, ground, _axi, eqs = got
-                roots = {find(n) for n in mine}
-                if len(roots) > 1 or roots & {find(n) for n in ground} or \
-                        roots & {find(n) for n in self._surface_member_nodes(f[1])}:
-                    continue
-                root = roots.pop()
-                part = [n for n in list(parent) if n in xyz and find(n) == root]
-                c = tuple(sum(xyz[n][k] for n in part) / len(part) for k in range(3))
-                row = functools.partial(self._motion_row, set(self._rb_rot.values()), c,
-                                        max(math.dist(xyz[n], c) for n in part) or 1.0, range(6))
-                tied: List[List[float]] = []
-                if self._hold_by_bcs(tied, [(n, d) for n in mine for d in (1, 2, 3)], row, range(6)) or \
-                        self._hold_by_equations(tied, [t for t in eqs if find(t[0][0]) == root], row, range(6)):
-                    continue
-                states = self._written_bcs(deck)[1] if states is None else states
-                steps, static = [], False
-                for i, now in enumerate(states):
-                    proc = deck.steps[i].proc.keyword if i < len(deck.steps) and deck.steps[i].proc is not None else "STATIC"
-                    if proc not in ("HEAT TRANSFER", "ELECTROMAGNETICS") and not self._hold_by_bcs(
-                            [list(q) for q in tied], [k for k in now if find(k[0]) == root], row, range(6)):
-                        steps.append(i + 1)
-                        static |= proc in self._NO_INERTIA
-                if not steps:
-                    continue
-                self.report.warn(
-                    f"{'*CONTACT PAIR, TIED' if pair else ('*TIE ' + (b.param('NAME') or '').strip()).strip()}: slave {f[0]} "
-                    f"lies along one {'line' if long else 'point'} of the solid master {f[1]}, and nothing else keeps its part of the "
-                    f"model (node {min(part)} and {len(part) - 1} more) from turning about it (step"
-                    f"{'s' if len(steps) > 1 else ''} {', '.join(map(str, steps[:6]))}{', ...' if len(steps) > 6 else ''}). A tie to "
-                    f"solids carries translations only: by its manual Abaqus ties rotations where both surfaces have them "
-                    f"('Mesh tie constraints'; not measured for an edge), so the joint is a hinge there too." +
-                    (" In a static step nothing then decides how far the part turns: ccx ends without an error, its "
-                     "displacements arbitrary and, where a load pushes that way, huge." if static else "") +
-                    " If the joint is meant to be clamped, Abaqus' *SHELL TO SOLID COUPLING does that (not converted); in both "
-                    "solvers a strip of the shell's area tied to the solid holds the rotation (measured on Abaqus 2026, reference "
-                    "case tie_shell_rotation).")
-                if static:
-                    self._reduces("a shell or beam held only by its tie to a solid along one line: free to turn about it")
+                # (a tied node none of whose elements is tied by an area: an edge, or a node, on its own)
+                area = {e for e in {e for n in on for e in ne.get(n, ())} if self._on_a_line([n for n in els[e][1] if n in on]) is None}
+                loose = loose or any(area.isdisjoint(ne.get(n, ())) for n in on)
+                name = "*CONTACT PAIR, TIED" if pair else ("*TIE " + (b.param("NAME") or "").strip()).strip()
+                lines.append((name, f, on))
+                skip.add((id(b), tuple(f)))
+                plan = self._tie_eq.get(self._tie_eq_key(b, f))
+                rows.update(frozenset((n, d) for n, d, _c in rw) for rw in (plan["rows"] if plan is not None else ()))
+        got = self._joined_parts(blocks, deck, skip, rows) if loose else None
+        if got is None:
+            return
+        find, parent, ground, _axi, eqs = got
+        joints: List[Tuple[str, List[str], List[int], Tuple[int, ...], int, int]] = []   # (name, line, its nodes, ends, parts)
+        for name, f, on in lines:
+            groups: Dict[Tuple[int, int], List[int]] = {}
+            for n, m in on.items():
+                if find(n) != find(m):
+                    groups.setdefault((find(n), find(m)), []).append(n)
+            for (a, m), ns in groups.items():
+                ends = self._on_a_line(ns)
+                if ends is None:                    # (an area: one part from here on)
+                    parent[find(a)] = find(m)
+                else:
+                    joints.append((name, f, ns, ends, a, m))
+        joints = [(*j[:4], find(j[4]), find(j[5])) for j in joints if find(j[4]) != find(j[5])]
+        parts: Dict[int, List[int]] = {root: [] for j in joints for root in j[4:]}
+        if not joints or len(parts) > self.HINGED_PARTS:
+            return
+        for n in list(parent):
+            if n in xyz and find(n) in parts:
+                parts[find(n)].append(n)
+        place = {root: i for i, root in enumerate(parts)}
+        turning, six = set(self._rb_rot.values()), range(6)
+        free_to: Dict[int, Tuple[Callable[[int, int], Optional[List[float]]], List[List[float]], float]] = {}
+        for root, ns in parts.items():
+            c = tuple(sum(xyz[n][k] for n in ns) / len(ns) for k in range(3))
+            size = max(math.dist(xyz[n], c) for n in ns) or 1.0
+            row = functools.partial(self._motion_row, turning, c, size, six)
+            base: List[List[float]] = []
+            if root in {find(n) for n in ground}:
+                base = [[float(j == k) for j in six] for k in six]
+            else:
+                line = self._on_a_line(ns)
+                if line is not None and len(line) == 2:
+                    self._widen(base, [0.0, 0.0, 0.0, *vsub(xyz[line[1]], xyz[line[0]])])
+                elif line is not None:
+                    base = [[float(j == k) for j in six] for k in (3, 4, 5)]
+                self._hold_by_equations(base, [t for t in eqs if find(t[0][0]) == root], row, six)
+            free_to[root] = (row, base, size)
+
+        def between(a: int, m: int, x: Sequence[float], y: Sequence[float]) -> Dict[int, float]:
+            """The row ``x`` of part ``a``'s motion less ``y`` of ``m``'s"""
+            out = {6 * place[a] + k: v for k, v in enumerate(x) if v}
+            out.update({6 * place[m] + k: -v for k, v in enumerate(y) if v})
+            return out
+        tied: List[Dict[int, float]] = []
+        turns: List[List[Dict[int, float]]] = []    # each joint's own turn, the part's less the master's
+        for _name, _f, _ns, ends, a, m in joints:
+            for n in ends:
+                for d in (1, 2, 3):
+                    v = tuple(float(k == d - 1) for k in range(3))
+                    x, y = ([*v, *vcross(vscale(vsub(xyz[n], tuple(sum(xyz[q][k] for q in parts[p]) / len(parts[p]) for k in range(3))),
+                                                    1.0 / free_to[p][2]), v)] for p in (a, m))
+                    tied.append(between(a, m, x, y))
+            axes = [vunit(vsub(xyz[ends[1]], xyz[ends[0]]))] if len(ends) == 2 else [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+            turns.append([between(a, m, [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[a][2])],
+                                  [0.0, 0.0, 0.0, *vscale(e, 1.0 / free_to[m][2])]) for e in axes])
+        found: Dict[int, Tuple[List[int], List[int], bool]] = {}     # part -> (its joints, steps, one without inertia)
+        for i, now in enumerate(self._written_bcs(deck)[1]):
+            proc = deck.steps[i].proc.keyword if i < len(deck.steps) and deck.steps[i].proc is not None else "STATIC"
+            if proc in ("HEAT TRANSFER", "ELECTROMAGNETICS"):
+                continue
+            held = SparseRows()
+            by_part: Dict[int, List[Tuple[int, int]]] = {}
+            for k in now:
+                by_part.setdefault(find(k[0]), []).append(k)
+            for root, (row, base, _size) in free_to.items():
+                rs = [list(q) for q in base]
+                self._hold_by_bcs(rs, by_part.get(root, ()), row, six)
+                for q in rs:
+                    held.add({6 * place[root] + k: v for k, v in enumerate(q) if v})
+            for x in tied:
+                held.add(x)
+            for j, ways in enumerate(turns):
+                if any(held.free(x) for x in ways):
+                    js, steps, static = found.get(joints[j][4], ([], [], False))
+                    found[joints[j][4]] = (js + [j] * (j not in js), steps + [i + 1] * (i + 1 not in steps), static or proc in self._NO_INERTIA)
+        for root, (js, steps, static) in found.items():
+            part, own = parts[root], [joints[j] for j in js]
+            name, f, _ns, ends = own[0][:4]
+            ns = dedup([n for j in own for n in j[2]])
+            whole = len(self._on_a_line(ns) or ()) if len(own) > 1 else len(ends)
+            others = dedup([f"{j[0]} ({j[1][0]})" for j in own[1:] if j[1] != f])
+            self.report.warn(
+                f"{name}: slave {f[0]} is tied to the solid master {f[1]} along one {'line' if len(ends) == 2 else 'point'} "
+                f"({len(own[0][2])} node(s), e.g. {ends[0]})" +
+                (f", {', '.join(others[:4])}{', ...' if len(others) > 4 else ''} likewise" if others else "") +
+                f", and nothing else keeps that part of the model (node {min(part)} and {len(part) - 1} more) from turning "
+                f"about {'it' if whole else 'them'} (step"
+                f"{'s' if len(steps) > 1 else ''} {', '.join(map(str, steps[:6]))}{', ...' if len(steps) > 6 else ''}). A tie to "
+                f"solids carries translations only: by its manual Abaqus ties rotations where both surfaces have them "
+                f"('Mesh tie constraints'; not measured for an edge), so the joint is a hinge there too." +
+                (" In a static step nothing then decides how far the part turns: ccx ends without an error, its "
+                 "displacements arbitrary and, where a load pushes that way, huge." if static else "") +
+                " If the joint is meant to be clamped, Abaqus' *SHELL TO SOLID COUPLING does that (not converted); in both "
+                "solvers a strip of the shell's area tied to the solid holds the rotation (measured on Abaqus 2026, reference "
+                "case tie_shell_rotation).")
+            if static:
+                self._reduces("a shell or beam held only by its tie to a solid along one line: free to turn about it")
 
     @staticmethod
     def _first_of_redundant(eqs: Sequence[Sequence[Tuple[int, int, str]]], held: set) -> set:

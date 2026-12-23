@@ -393,9 +393,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **A shell or beam held by its tied edge or end alone is named.** A tie to solids carries translations
   only (by its manual Abaqus ties rotations where both surfaces have them; not measured for an edge), so a
   shell's edge or a beam's end tied to a solid is a hinge. Where nothing else holds the shell or beam, it
-  turns about it: ccx ends without an error and with displacements of 1e5. Now a warning with the steps
-  and, in a static step, the reduced-physics flag. The note on a tied edge of shells with a section
-  `OFFSET` no longer says "Exact".
+  turns about it: ccx ends without an error and with displacements of 5e10 to 1e13. Now a warning with the
+  steps and, in a static step, the reduced-physics flag. The nodes that are tied decide, not the slave
+  surface (a plate standing on a block, its whole side the slave), and several ties along one line count
+  together. The note on a tied edge of shells with a section `OFFSET` no longer says "Exact".
 
 * **Shells tied half their thickness off a solid face.** Abaqus 2026 ties the shell's side: its rows are
   u + theta x d = sum w_i u_i with the averaged weights, the shell's rotation being held by nothing

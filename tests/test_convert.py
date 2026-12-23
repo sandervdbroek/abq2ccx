@@ -35926,7 +35926,7 @@ def test_quadratic_masters_are_extended_by_their_corner_functions():
 
 def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
     # a solid master ties no rotations: a shell's edge or a beam's end tied to it is a hinge, in Abaqus by its manual
-    # too, and the converted model turns about it where nothing else holds it (ccx: no error, displacements of 1e5)
+    # too, and the converted model turns about it where nothing else holds it (ccx: no error, displacements of 5e10 to 1e13)
     def deck(section="*Shell Section, elset=S, material=M\n0.1", held="", step="*Static", extra="", beam=False, tie="*Tie, name=T\nTS, TM"):
         strip = "".join(f"{10 * j + i + 1}, {0.5 * i}, {0.5 * j}, 0.\n" for j in range(3) for i in range(4))
         quads = "".join(f"{10 * j + i + 1}, {10 * j + i + 1}, {10 * j + i + 2}, {10 * j + i + 12}, {10 * j + i + 11}\n"
@@ -35944,7 +35944,7 @@ def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
     def said(text):
         _body, conv, rep = convert_str(text)
         words = " ".join(rep.text().split())
-        return ("one line of the solid master TM" in words or "one point of the solid master TM" in words,
+        return ("tied to the solid master TM along one line (" in words or "tied to the solid master TM along one point (" in words,
                 any("tie to a solid along one line" in x for x in conv.reduced_physics), words)
     free = said(deck())
     assert free[:2] == (True, True) and "(node 1 and 11 more)" in free[2] and "not measured for an edge" in free[2]
@@ -35958,9 +35958,34 @@ def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
     assert said(deck(held="4, 3\n") + "*Step\n*Static\n*Boundary, op=NEW\nBK, 1, 3\n*End Step\n")[:2] == (True, True)
     for text in (deck(held="4, 3\n"), deck(held="1, 5\n"),                       # held at the tip, against turning
                  deck(extra="*Element, type=SPRING1, elset=SP\n41, 14\n*Spring, elset=SP\n3\n1.\n"),
+                 deck(extra="*Element, type=CONN3D2, elset=CN\n41, , 14\n*Connector Section, elset=CN\nJOIN\n"),
+                 deck(extra="*Element, type=CONN3D2, elset=CN\n41, , 14\n*Connector Section, elset=CN, behavior=CB\nCARTESIAN\n"
+                      "*Connector Behavior, name=CB\n*Connector Elasticity, component=3\n5.\n"),
                  deck(extra="*Equation\n2\n4, 3, 1., 106, 3, -1.\n"),           # held by the block
-                 deck().replace("EL, E4", "S, SNEG")):                            # an area
+                 deck().replace("-1., 0., .5\n106, 0., 0., .5\n107, 0., 1., .5\n108, -1., 1., .5", "-1., 0., 0.\n106, 1.5, 0., 0.\n"
+                                "107, 1.5, 1., 0.\n108, -1., 1., 0.").replace("B, S4", "B, S2").replace("EL, E4", "S, SNEG")):    # an area
         assert said(text)[:2] == (False, False), text
+    # the nodes that are tied decide, not the slave surface: the strip's whole side, or all its nodes, with only its
+    # edge row within the tolerance (ccx: 2.2e11, 1.05e11)
+    side, nodes = deck().replace("EL, E4", "S, SNEG"), deck().replace("*Surface, name=TS\nEL, E4", "*Nset, nset=ALLS, elset=S\n"
+                                                                    "*Surface, name=TS, type=node\nALLS")
+    for text in (side, nodes):
+        got = said(text)
+        assert got[:2] == (True, True) and "along one line (3 node(s)" in got[2], got[2]
+    # two ties along one line do not hold each other's turn (ccx: 1.25e13); two edges apart do
+    halves = ("*Elset, elset=E1\n1\n*Elset, elset=E2\n11\n*Surface, name=TS\nE1, E4\n*Surface, name=TS2\nE2, E4\n")
+    two = deck(tie="*Tie, name=T\nTS, TM\n*Tie, name=T2\nTS2, TM").replace("*Elset, elset=EL\n1, 11\n*Surface, name=TS\nEL, E4\n", halves)
+    got = said(two)
+    assert got[:2] == (True, True) and "*TIE T2 (TS2) likewise" in got[2] and got[2].count("is tied to the solid master") == 1, got[2]
+    far = ("111, 1.5, 0., -.5\n112, 2.5, 0., -.5\n113, 2.5, 1., -.5\n114, 1.5, 1., -.5\n115, 1.5, 0., .5\n116, 2.5, 0., .5\n"
+           "117, 2.5, 1., .5\n118, 1.5, 1., .5\n*Nset, nset=BK\n")
+    portal = (two.replace("*Nset, nset=BK\n", far, 1).replace("31, 101", "32, 111, 112, 113, 114, 115, 116, 117, 118\n31, 101")
+              .replace("E1\n1\n", "E1\n1, 11\n").replace("E2\n11\n", "E2\n3, 13\n").replace("E2, E4", "E2, E2")
+              .replace("*Surface, name=TM\nB, S4\n", "*Surface, name=TM\n31, S4\n*Surface, name=TM2\n32, S6\n").replace("TS2, TM", "TS2, TM2"))
+    held = "*Boundary\n112, 1, 3\n113, 1, 3\n116, 1, 3\n117, 1, 3\n"
+    assert said(portal.replace("*Step\n", held + "*Step\n"))[:2] == (False, False)
+    got = said(portal)                          # (the far block free: it and the strip turn)
+    assert got[1] and "from turning about them" in got[2], got[2]
 
 
 def _blocks_on_a_plane(plane, first="5, 3"):
