@@ -365,6 +365,15 @@ entries. The GitHub release notes use the same section. A version with many chan
   tilts) reproduce a linear field to 1e-11 with no weight over 2.6. Faces half on the master or less
   are as before. New check `abaqus_tie_overhang`.
 
+* **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
+  edge, could tie a node twice, which also tied the two masters to each other there. The nearest master
+  now takes the node (the first line's at equal distances), one on which it lies before one that only
+  reaches it by a slave face beyond its edge; the order of the cards no longer matters. A node within the
+  position tolerance of two masters is warned of: by its manual, Abaqus/Standard enforces one of two ties
+  whose rows share a master node, not saying which, and stops with an error otherwise. Not measured.
+  A row of five `C3D8` on two masters that meet under one of them, the slave face's displacement beside
+  the joint: 2.17e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
+
 * **Shells tied half their thickness off a solid face.** Abaqus 2026 ties the shell's side: its rows are
   u + theta x d = sum w_i u_i with the averaged weights, the shell's rotation being held by nothing
   else (the root of a tied strip moves by 0.05 times its rotation, to all digits). The converter writes
@@ -395,7 +404,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Where the dropped conditions were all that held a part of the model, the warning says so first and
     names the motions that are now free. In a step without inertia the results are flagged as reduced
     physics: ccx ends without an error there, with displacements of up to 1e14 (18 models probed on ccx
-    2.23 and 2.24; the 11 static ones named are free there, the 6 others held). Abaqus warns of a
+    2.23 and 2.24; the 10 static ones named are free there, the 7 others held). Abaqus warns of a
     "numerical singularity" and goes on, measured on models that are free to move, not on this case.
   * A slave node counts as following one master node when it lies within a thousandth of a master face of
     it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition

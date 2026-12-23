@@ -35869,6 +35869,81 @@ def test_condition_on_a_tied_slave_node():
     assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): a *TIE whose master node has" in rep.text()
 
 
+def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
+    """A row of slave bricks (``flat``: CPE4), its nodes at ``slave`` along x, on two master blocks with nodes of their own;
+    ``ties``: the *TIE cards on surfaces SA, SB (the masters) and SS (the slaves; ``split``: SS and ST, from that brick on)"""
+    nodes, elements, n = [], [], 0
+
+    def block(xs, y0, y1, elset):
+        nonlocal n
+        zs = (0.0,) if flat else (0.0, 0.5)
+        ids = {}
+        for z in zs:
+            for y in (y0, y1):
+                for i, x in enumerate(xs):
+                    n += 1
+                    ids[i, y, z] = n
+                    nodes.append(f"{n}, {x}, {y}, {z}")
+        for i in range(len(xs) - 1):
+            ring = [(i, y0), (i + 1, y0), (i + 1, y1), (i, y1)]
+            conn = [ids[a, b, z] for z in zs for a, b in ring]
+            elements.append(f"*Element, type={'CPE4' if flat else 'C3D8'}, elset={elset}\n{len(elements) + 1}, " + ", ".join(map(str, conn)))
+        return [ids[i, y0, z] for z in zs for i in range(len(xs))]
+    for (a, b), name in zip(masters, "AB"):
+        block((a, (a + b) / 2, b), -1.0, 0.0, "M" + name)
+    first = len(elements) + 1
+    low = block(slave, 0.0, 0.5, "S")
+    ids = list(range(first, first + len(slave) - 1))
+    cut = ids[split:] if split else []
+    # (the slaves' bottom S3 in 3-D is the ring's first edge: S1 in 2-D)
+    bottom, top = ("S1", "S3") if flat else ("S3", "S5")
+    surf = "".join(f"*Surface, name={name}\n" + "".join(f"{e}, {bottom}\n" for e in es)
+                   for name, es in (("SS", [e for e in ids if e not in cut]), ("ST", cut)) if es)
+    return ("*Node\n" + "\n".join(nodes) + "\n" + "\n".join(elements) + "\n*Elset, elset=ALL\nMA, MB, S\n"
+            "*Solid Section, elset=ALL, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            f"*Surface, name=SA\nMA, {top}\n*Surface, name=SB\nMB, {top}\n" + surf + ties +
+            "*Boundary\n1, 1, 2\n*Step\n*Static\n*End Step\n"), low
+
+
+def test_a_slave_node_is_tied_once():
+    # one slave surface tied to two masters: the slave face over the joint lies mostly on A, so the overhang rule would
+    # tie its far nodes to A as well as to B, on which they lie.  Abaqus/Standard enforces one tie on a node: here the
+    # nearest master's, whatever the order of the cards
+    ties = ("*Tie, name=T1\nSS, SA\n", "*Tie, name=T2\nSS, SB\n")
+    for flat in (False, True):
+        for order in (ties, ties[::-1]):
+            text, low = _row_on_two("".join(order), flat=flat)
+            body, conv, rep = convert_str(text)
+            first = [rw[0][:2] for rw in _eq_rows(body)]
+            assert len(set(first)) == len(first) == len(low) * (2 if flat else 3), (flat, len(first), len(low))
+            words = " ".join(rep.text().split())
+            assert f"{len(low) // 6} tied by another line, to a nearer master, and not here too" in words, words
+            assert "of the master itself not tied" not in words and "Each is tied once" not in words
+            assert not conv.reduced_physics
+            xyz = conv.geom.nodes
+            for rw in _eq_rows(body):                   # (each on the master below it)
+                assert {n > (6 if flat else 12) for n, _d, _c in rw[1:]} == {xyz[rw[0][0]][0] > 1.05}, rw
+    # a slave node on the joint of the two masters: within both tolerances, the first line's, warned
+    for flat in (False, True):
+        for order, on_b in ((ties, False), (ties[::-1], True)):
+            text, low = _row_on_two("".join(order), slave=(0.0, 0.5, 1.05, 1.5, 2.0), flat=flat)
+            body, conv, rep = convert_str(text)
+            first = [rw[0][:2] for rw in _eq_rows(body)]
+            words = " ".join(rep.text().split())
+            assert len(set(first)) == len(first) == len(low) * (2 if flat else 3) and "Each is tied once" in words
+            mid = next(rw for rw in _eq_rows(body) if rw[0][0] == low[2])
+            assert {n > (6 if flat else 12) for n, _d, _c in mid[1:]} == {on_b}, mid
+    # two slave surfaces that share the nodes of an edge
+    text, low = _row_on_two("*Tie, name=T1\nSS, SA\n*Tie, name=T2\nST, SB\n", slave=(0.0, 0.5, 1.05, 1.5, 2.0), split=2)
+    body, conv, rep = convert_str(text)
+    first = [rw[0][:2] for rw in _eq_rows(body)]
+    assert len(set(first)) == len(first) == len(low) * 3
+    assert "2 slave node(s) (e.g. node" in rep.text() and "*TIE T1 (SS, SA); *TIE T2 (ST, SB)" in " ".join(rep.text().split())
+    # one master only: nothing is left to another line
+    text, low = _row_on_two(ties[0])
+    assert "tied by another line" not in convert_str(text)[2].text()
+
+
 def test_lost_supports_are_named_and_flagged():
     # conditions dropped on eliminated DOFs that were all that held a part: ccx ends with exit 0 and displacements of
     # 1e12 (probed on 2.23 and 2.24, each case below), so the warning says so first, and a static step is flagged

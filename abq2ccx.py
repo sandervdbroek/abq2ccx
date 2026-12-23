@@ -40321,6 +40321,7 @@ class _Constraints:
         rigid = set(self._tie_elim)
         solid = self._solid_only()
         knots: List[int] = []
+        lines: List[Tuple[Block, bool, List[str]]] = []
         for b in blocks:
             pair = b.keyword == "CONTACT PAIR" and b.has("TIED")
             if not (b.keyword == "TIE" or pair) or b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE") or \
@@ -40328,21 +40329,74 @@ class _Constraints:
                 continue
             for rec in merged_data_records(b):
                 f = [x.strip() for x in rec if x.strip()]
-                if len(f) < 2 or f[0].upper() == f[1].upper() or (id(b), record_key(f)) in self._tie_to_rigid:
-                    continue
+                if len(f) >= 2 and f[0].upper() != f[1].upper() and (id(b), record_key(f)) not in self._tie_to_rigid:
+                    lines.append((b, pair, f))
+
+        def plan_of(line: Tuple[Block, bool, List[str]], **kw: Any) -> Optional[dict]:
+            b, pair, f = line
+            return self._tie_equation_plan(f[0], f[1], b, pair, dofs, solid, rigid,
+                                           self._tie_joined.get(self._tie_eq_key(b, f)), **kw)
+        taken = self._tie_nodes_taken(lines, plan_of)
+        for i, line in enumerate(lines):
+            plan = plan_of(line, taken=taken.get(i))
+            if plan is not None:
+                b, _pair, f = line
                 key = self._tie_eq_key(b, f)
-                plan = self._tie_equation_plan(f[0], f[1], b, pair, dofs, solid, rigid, self._tie_joined.get(key))
-                if plan is not None:
-                    plan["name"] = (b.param("NAME") or "").strip()
-                    plan["partly"] = self._tie_partly.get(key)
-                    self._tie_eq[key] = plan
-                    knots += [n for n in plan["knots"] if n not in knots]
+                plan["name"] = (b.param("NAME") or "").strip()
+                plan["partly"] = self._tie_partly.get(key)
+                self._tie_eq[key] = plan
+                knots += [n for n in plan["knots"] if n not in knots]
         if knots:                                   # (a shell master's rotations: _tie_equation_plan)
             self._add_knot_beams([n for n in knots if n not in self._knots], blocks)
         # (a row _settle_dependents cannot settle, every DOF held or eliminated elsewhere: left
         # out there, as ccx's own tie skips such a DOF)
         self._tie_row_dofs = {frozenset((n, d) for n, d, _ in rw) for plan in self._tie_eq.values()
                               for rw in plan["rows"]}
+
+    def _tie_nodes_taken(self, lines: Sequence[Tuple[Block, bool, List[str]]],
+                         plan_of: Callable[..., Optional[dict]]) -> Dict[int, set]:
+        """Index of a tie line of ``lines`` ((card, a tied pair, fields)) -> those of its slave nodes that another line
+        ties instead.  A slave node is tied once: Abaqus/Standard enforces only one of two ties whose rows
+        share a master node, with a warning, and stops where they share none (Mesh tie constraints,
+        "Overconstrained slave nodes"; it does not say which one, and no run has measured it); two rows on
+        one node also tie the masters to each other.  The converter takes the nearer master (at equal distances
+        the first line's), and one within whose tolerance the node lies before one that only reaches it by
+        a slave face beyond its edge.  ``plan_of``(line, probe=True): what the line would tie."""
+        seen: Dict[int, int] = {}
+        for _b, _pair, f in lines if len(lines) > 1 else ():
+            for n in self._surface_member_nodes(f[0]):
+                seen[n] = seen.get(n, 0) + 1
+        shared = {n for n, k in seen.items() if k > 1}
+        if not shared:
+            return {}
+        best: Dict[int, List[Tuple[bool, float, int]]] = {}
+        tol = 0.0
+        for i, line in enumerate(lines):
+            nodes = shared.intersection(self._surface_member_nodes(line[2][0]))
+            plan = plan_of(line, probe=True) if nodes else None     # (None: left to ccx's *TIE, as it is)
+            tol = max(tol, plan["tol"]) if plan is not None else tol
+            for n, (beyond, d) in plan["near"].items() if plan is not None else ():
+                if n in nodes:
+                    best.setdefault(n, []).append((beyond, d, i))
+        taken: Dict[int, set] = {}
+        both: Dict[int, List[int]] = {}         # node -> the lines within whose tolerance it lies
+        for n, ties in sorted(best.items()):
+            ties.sort(key=lambda t: (t[0], round(t[1] / tol, 6), t[2]))
+            for _beyond, _d, i in ties[1:]:
+                taken.setdefault(i, set()).add(n)
+            if len(ties) > 1 and not ties[1][0]:
+                both[n] = [i for beyond, _d, i in ties if not beyond]
+        if both:
+            name = lambda i: (f"*TIE {(lines[i][0].param('NAME') or '').strip()}" if not lines[i][1] else      # noqa: E731
+                              "TIED *CONTACT PAIR").strip() + f" ({', '.join(lines[i][2][:2])})"
+            pairs = dedup([i for ks in both.values() for i in ks])
+            self.report.warn(f"{len(both)} slave node(s) (e.g. node {next(iter(both))}) lie within the position tolerance of two "
+                             f"ties' masters: {'; '.join(name(i) for i in sorted(pairs)[:4])}{'; ...' if len(pairs) > 4 else ''}. "
+                             f"Each is tied once, to the nearest master (the first line's at equal distances). Abaqus/Standard's manual "
+                             f"('Overconstrained slave nodes'): it enforces one of the ties, not saying which, where they "
+                             f"weigh a master node in common, and stops with an error otherwise; not measured. If the parts are "
+                             f"meant to be joined there too, tie the masters to each other or list them as one surface.")
+        return taken
 
     @staticmethod
     def _tie_eq_key(b: Block, fields: Sequence[str]) -> Tuple[object, Tuple[str, ...]]:
@@ -40353,7 +40407,7 @@ class _Constraints:
     def _tie_equation_plan(self, slave: str, master: str, b: Block, pair: bool,
                            dofs: Tuple[int, ...], solid: Dict[int, bool],
                            rigid: Optional[set] = None, joined: Optional[set] = None,
-                           dry: bool = False) -> Optional[dict]:
+                           dry: bool = False, taken: Optional[set] = None, probe: bool = False) -> Optional[dict]:
         """The *EQUATIONs of tie line ``slave, master`` of card ``b`` (_plan_tie_equations), or
         None where the line stays ccx's *TIE: elements other than those named below, a tied node
         with a *TRANSFORM whose axes are undefined there, or in a tie of shells or on a rigid
@@ -40389,12 +40443,15 @@ class _Constraints:
         ADJUST=NO, is tied through a rigid offset, u + theta x arm = sum N u_i, at a knot beam (Abaqus
         2026: tie_shell_rotation, the shell's side tied and its rotation not), where knots serve
         (_skin_knots_fit); else None (_shell_tie_slave warns).  ``dry``: nothing moved, for
-        _plan_rigid_tie_members.  -> {rows, tied, free, tol, moved, shared, knots, ...}."""
+        _plan_rigid_tie_members.  ``taken``: slave nodes another line ties (_tie_nodes_taken);
+        ``probe``: nothing moved, -> {"near": {tied node: (beyond the tolerance, its distance from the
+        master, from the nearest node of its row where beyond)}, "tol"}.
+        -> {rows, tied, free, tol, moved, shared, knots, ...}."""
         sd, md = self.surfaces.get(slave.upper()), self.surfaces.get(master.upper())
         if sd is None or md is None or md[0].startswith("NODE"):
             return None
         if not dry and not joined and 1 in dofs and 11 not in dofs:
-            plan = self._plane_tie_plan(slave, master, b, pair, rigid or set())
+            plan = self._plane_tie_plan(slave, master, b, pair, rigid or set(), taken, probe)
             if plan is not None:
                 return plan
         facets, on_solid, skins, why = self._tie_master_facets(md)
@@ -40475,7 +40532,8 @@ class _Constraints:
         ties: Dict[int, Dict[int, float]] = {}
         hung: set = set()                           # the bodies' (ref, rot) whose nodes rows weigh
         gap = 0.0
-        keep = [n for n in nodes if n not in mnodes]
+        keep = [n for n in nodes if n not in mnodes and not (taken and n in taken)]
+        dist: Dict[int, Tuple[bool, float]] = {}
         # surface-to-surface weights (_averaged_weights) where Abaqus uses that formulation: an
         # Abaqus/Standard deck, element-based slave and master surfaces, a *TIE without TYPE=NODE TO
         # SURFACE (a tied contact pair: TYPE=SURFACE TO SURFACE, its default being node to surface).
@@ -40498,6 +40556,8 @@ class _Constraints:
                     sfaces.append((fs, corners))
         s2s = bool(sfaces) and not why_n2s
         mortar, bound, wide, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, set(), set(), [])
+        shared = len([n for n in nodes if n in mnodes])
+        elsewhere = len(nodes) - shared - len(keep)         # (tied by another line)
         fell = off_master = over = offset = 0
         face_tie = True
         coarse = None                               # (slave facets this many times the master's)
@@ -40534,8 +40594,10 @@ class _Constraints:
                 if n not in bound or at is None or math.dist(at, p) > (flat[n] if n in flat else 2.0 * tol):
                     continue
                 d, over = math.dist(at, p), over + 1
+                dist[n] = (True, min(math.dist(p, xyz[m]) for m, _w, _o in fit))
             else:
                 d, i, a, c = best
+                dist[n] = (False, d)
                 fn, off = faces[i][0], faces[i][4]
                 if not half:
                     dm, m0 = min((math.dist(p, xyz[m]), m) for _b, j in cands for m in faces[j][0])
@@ -40654,6 +40716,8 @@ class _Constraints:
             near = nearest_point_index([tuple(sum(p[k] for p in fc[1]) / len(fc[1]) for k in range(3))
                                         for fc in faces])
             nearest = min(face_nearest(faces[near(xyz[n])][1], xyz[n])[0] for n in keep) - reach
+        if probe:
+            return {"near": {n: x for n, x in dist.items() if n in ties}, "tol": tol}
         if dry:
             return {"ties": ties, "onto": moved, "match": {n: m for n, m in match.items() if n in ties},
                     "mnodes": mnodes, "tol": tol, "adjust": adjust}
@@ -40665,12 +40729,13 @@ class _Constraints:
         rest = {n: ws for n, ws in ties.items() if n not in by}
         return {"hung": hung, "by_body": len(by), "nearest": nearest, "slaves": set(rest),
                 "masters": {m for ws in rest.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
-                "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
+                "moved": len(moved), "shared": shared, "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
                 "fell": fell, "over": over, "why_n2s": why_n2s, "off_master": off_master,
-                "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset, "weights": rest,
+                "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset, "elsewhere": elsewhere, "weights": rest,
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
-    def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set) -> Optional[dict]:
+    def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set, taken: Optional[set] = None,
+                        probe: bool = False) -> Optional[dict]:
         """_tie_equation_plan of a tie of plane stress, plane strain or axisymmetric elements'
         faces (CPS, CPE, CAX; a slave node surface of their nodes too), or None: per slave node
         within the position tolerance of its nearest point of the master's edges (a quadratic
@@ -40710,7 +40775,8 @@ class _Constraints:
             return None
         nodes = self._surface_member_nodes(slave)
         mnodes = {n for fn in edges for n in fn}
-        keep = [n for n in nodes if n not in mnodes and n in xyz]
+        keep = [n for n in nodes if n not in mnodes and n in xyz and not (taken and n in taken)]
+        dist: Dict[int, Tuple[bool, float]] = {}
         out = self._knots.keys() | self._transformed.keys() | rigid
         if not keep or any(n in out for n in keep) or mnodes & out or \
                 any(not ne.get(n) or not all(plane(e) for e in ne[n]) for n in keep):
@@ -40756,8 +40822,9 @@ class _Constraints:
                 if n not in bound or at is None or math.dist(at, xyz[n]) > 2.0 * tol:
                     continue
                 d, over = math.dist(at, xyz[n]), over + 1    # (on a slave edge that Abaqus ties whole)
-                ties[n] = fit
+                ties[n], dist[n] = fit, (True, min(math.dist(xyz[n], xyz[m]) for m in fit))
             else:
+                dist[n] = (False, d)
                 ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
                 ws = [x for x in ws if x[0] == self._one_master(ws)] or ws
                 s = sum(w for _, w in ws)
@@ -40778,6 +40845,8 @@ class _Constraints:
                 if adjust:
                     moved[n] = q
             rows += [[(n, k, 1.0)] + [(m, k, -w) for m, w in ties[n].items()] for k in (1, 2)]
+        if probe:
+            return {"near": dist, "tol": tol}
         nearest = None
         if not ties:                                # (how far the line's nodes are: its warning)
             at_mid = nearest_point_index([vscale(vadd(xyz[fn[0]], xyz[fn[1]]), 0.5) for fn in edges])
@@ -40787,7 +40856,8 @@ class _Constraints:
         return {"hung": set(), "by_body": 0, "nearest": nearest,
                 "slaves": set(ties), "masters": {m for ws in ties.values() for m in ws}, "rows": rows,
                 "tied": len(ties), "free": len(keep) - len(ties), "tol": tol, "moved": len(moved),
-                "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0, "fell": fell,
+                "shared": len([n for n in nodes if n in mnodes]), "elsewhere": len(taken.intersection(nodes) - mnodes) if taken else 0,
+                "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0, "fell": fell,
                 "over": over, "off_master": off_master, "why_n2s": why_n2s, "apart": (
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
@@ -41211,6 +41281,8 @@ class _Constraints:
                 f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
                 f"position tolerance {tol} left free, as in Abaqus" +
                 (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
+                (f", {plan['elsewhere']} tied by another line, to a nearer master, and not here too (a slave node is "
+                 f"tied once)" if plan.get("elsewhere") else "") +
                 " — the converter's choice, not ccx's master search.")
         if plan.get("coarse") and not whole:
             self.report.note(f"{label}: the slave surface {slave} is coarser than its master {master} (its "
