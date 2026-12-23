@@ -13121,6 +13121,12 @@ def entry_reader_deck(case, members):
     if case == "model_change":                  # a bar of 10 x 2 elements, every other one of the upper row out
         return (grid(10, 1, 2) + "*ELSET, ELSET=S\n" + members(range(12, 20, 2)) + mat + "*BOUNDARY\n1, 1, 3\n12, 1, 3\n"
                 "23, 1, 3\n34, 1, 3\n*STEP\n*STATIC\n*MODEL CHANGE, REMOVE\nS,\n*CLOAD\n11, 3, 1.\n" + out)
+    if case == "model_change_twice":            # the same elements in two sets of a card, one set again in a later step
+        return (entry_reader_deck("model_change", lambda ids: members(ids[:3]) + "*ELSET, ELSET=T\n" + members(ids[1:]))
+                .replace("REMOVE\nS,\n", "REMOVE\nS, T\n") + "*STEP\n*STATIC\n*MODEL CHANGE, REMOVE\nT,\n" + out)
+    if case == "mpc_plane_rows":                # a face numbered row by row: its first three nodes lie on a line
+        return (grid(2, 2, 1) + "*NSET, NSET=S\n" + members(range(10, 19)) + "*MPC\nPLANE, S\n" + mat + "*BOUNDARY\n" +
+                "".join(f"{n}, 1, 3\n" for n in range(1, 10)) + "*STEP\n*STATIC\n*CLOAD\n14, 3, 5.\n12, 1, 5.\n" + out)
     if case.startswith("mpc"):                  # the top of a block kept plane, or one of its edges straight
         ids = range(21, 31) if case == "mpc_plane" else range(21, 31, 2)
         return (grid(1, 4, 2) + "*NSET, NSET=S\n" + members(ids) + f"*MPC\n{case[4:]}, S\n" + mat + "*BOUNDARY\n" +
@@ -13169,12 +13175,16 @@ def entry_reader_deck(case, members):
 
 
 @check("sets_read_by_entry", "sets of regularly spaced members on the cards whose ccx reader does not expand a GENERATE "
-       "range, vs the members out of order")
+       "range, vs the members out of order; elements a *MODEL CHANGE names twice; a PLANE whose first nodes lie on "
+       "a line (not *RIGID BODY, ELSET=, whose crash on a range is random)")
 def check_sets_read_by_entry(ccx, env, tmp, shared):
     # ccx keeps a range as first, last, -increment.  These readers take each as a label: as ranges,
     # *MODEL CHANGE removed two elements of four, PLANE and STRAIGHT held two nodes and a stray one,
     # *SUBMODEL stopped, the design cards on plane elements missed nodes, a multistage model crashed.
-    # The same members out of order make no range, so the converter always listed them.
+    # The same members out of order make no range, so the converter always listed them.  ccx also
+    # switches an element over each time a *MODEL CHANGE names it, and crashes on a PLANE whose
+    # first three nodes lie on a line.  A *RIGID BODY's range made ccx read past its arrays: it
+    # crashed in some runs only, so no case of it is here (a unit test has it).
     def run(case, members, tag):
         d = tempfile.mkdtemp(prefix="entry_", dir=tmp)
         src = os.path.join(d, "src.inp")
@@ -13198,14 +13208,18 @@ def check_sets_read_by_entry(ccx, env, tmp, shared):
 
     in_order = lambda ids: "".join(f"{n},\n" for n in ids)
     mixed = lambda ids: in_order([ids[1], ids[0], *ids[2:]])
+    apart = lambda ids: in_order([ids[0], ids[-1], *ids[1:-1]])     # (the first three not on a line)
     failures = 0
     global_frd = os.path.join(run("submodel_global", in_order, "global model")[0], "job.frd")
-    for case in ("model_change", "mpc_plane", "mpc_straight", "submodel", "design_variables", "design_response", "multistage"):
-        got, ref = (run(case, members, tag)[1] for members, tag in ((in_order, "in order"), (mixed, "out of order")))
+    for case in ("model_change", "model_change_twice", "mpc_plane", "mpc_plane_rows", "mpc_straight", "submodel",
+                 "design_variables", "design_response", "multistage"):
+        got, ref = (run(deck, members, tag)[1] for deck, members, tag in (
+            (case, in_order, "in order"),
+            (case.replace("_twice", ""), apart if case == "mpc_plane_rows" else mixed, "out of order")))
         top = max((abs(x) for v in (ref or {}).values() for x in v), default=0)
         err = max(abs(x - y) for n, v in ref.items() for x, y in zip(got.get(n, [math.inf] * len(v)), v)) / top \
             if got and top else math.inf
-        ok = err < 1e-5
+        ok = err < (1e-4 if case == "mpc_plane_rows" else 1e-5)    # (another three first: to ccx's convergence)
         print(f"{'PASS' if ok else 'FAIL'}  sets_read_by_entry ({case}): members in order vs out of order {err:.1e}")
         failures += 0 if ok else 1
     return failures

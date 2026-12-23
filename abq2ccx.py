@@ -8477,6 +8477,7 @@ class EmitState:
         # state of a perturbation step after them (_frequency_perturbation)
         self.base_heated = False
         self.base_stressed = False
+        self.removed: set = set()                   # the elements *MODEL CHANGE has out (_switched_once)
         self.stopped: set = set()                   # the steps ccx stops at (_no_analysis)
         # on a yielding material (_yield_segfaults): a *FREQUENCY step ran in ccx since the last
         # *DYNAMIC, and the steps where ccx segfaults
@@ -10536,7 +10537,7 @@ class _Mesh:
         for ln in itertools.islice(out, mesh, None):
             if ln[:1] != "*":
                 if kw:
-                    named[kw].update(x.strip().upper() for x in ln.split(","))
+                    named[kw].update(map(ccx_name_key, ln.split(",")))
             elif ln[1:2] != "*":
                 kw = ln[1:].split(",", 1)[0].strip().upper()
                 if kw != "TIE" and kw not in named:
@@ -10546,7 +10547,7 @@ class _Mesh:
                 param = self._ENTRY_READERS.get(kw, ("", ""))[1]
                 multistage = multistage or (kw == "TIE" and card.has("MULTISTAGE"))
                 if param:
-                    named[kw].add(card.uparam(param))
+                    named[kw].add(ccx_name_key(card.uparam(param)))
                 if param is not None or (kw == "MODEL CHANGE" and card.uparam("TYPE") != "ELEMENT"):
                     kw = ""
         if not multistage:
@@ -10559,7 +10560,7 @@ class _Mesh:
         for i in range(mesh - 1):
             if out[i].endswith(", GENERATE") and out[i].startswith(("*NSET", "*ELSET")):
                 block = Block(*parse_keyword_line(out[i]))
-                if (block.keyword, block.uparam(block.keyword)) in sets:
+                if (block.keyword, ccx_name_key(block.uparam(block.keyword))) in sets:
                     a, b, inc = (int(x) for x in out[i + 1].split(","))
                     res += out[done:i] + [out[i][:-len(", GENERATE")]] + \
                         reflow(list(map(str, range(a, b + 1, inc))))
@@ -20906,14 +20907,53 @@ class _Mesh:
         contact pairs or elements', modelchanges.f), so Abaqus' default TYPE=ELEMENT is written
         (_warn_model_change_readds: what ccx cannot add back; _warn_strain_free_adds: where ccx
         stops on a strain-free ADD).  An element split into plies, named by its label, is all
-        its plies (_pieces_data), as its element sets are."""
-        data = b.data if b.uparam("TYPE") not in ("", "ELEMENT") else self._pieces_data(b.data)
+        its plies (_pieces_data), as its element sets are.  Each element is named only where the
+        card changes it (_switched_once)."""
+        data = b.data
+        if b.uparam("TYPE") in ("", "ELEMENT"):
+            data = self._switched_once(b, self._pieces_data(b.data))
+            if b.data and not data:
+                how, state = ("REMOVE", "out") if b.has("REMOVE") else ("ADD", "in the model")
+                return self._comment_out(f"*MODEL CHANGE, {how} in step {self.emit.no}: left out, its elements are "
+                                         f"{state} already, and ccx would switch them over.",
+                                         [emit_keyword(b.keyword, b.params)] + list(b.data), False, warn=False, at=b)
         if b.has("TYPE"):
             return self.passthrough(Block(b.keyword, b.params, data))
         self.report.note("*MODEL CHANGE without TYPE: TYPE=ELEMENT written (Abaqus' default; ccx "
                          "2.23 stops without TYPE).", once=True)
         return self.passthrough(Block(b.keyword, OrderedDict([("TYPE", "ELEMENT"), *b.params.items()]),
                                       data))
+
+    def _switched_once(self, b: Block, data: List[str]) -> List[str]:
+        """The data lines of an element *MODEL CHANGE with each element it changes named once.
+        ccx switches an element over each time a card names it, whatever its state, for REMOVE
+        and ADD alike (modelchanges.f): one in two sets of a card, or removed again by a later
+        card or step, comes back, and an ADD takes an active one out (probed on 2.23 and 2.24);
+        in Abaqus a removed element stays out until it is reactivated.  An entry whose elements
+        all change stays as written; of another those that do are written, by number."""
+        out, change = self.emit.removed, b.has("REMOVE") or b.has("ADD")
+        seen: set = set()
+        res: List[str] = []
+        again = 0
+        for line in data:
+            toks = [t.strip() for t in line.split(",") if t.strip()]
+            new: List[str] = []
+            for t in toks:                  # (the elements ccx has, as _emit_set)
+                named = [e for e in dedup(self._resolve_elements(t))
+                         if e in self.geom.elements and e not in self._conn]
+                due = [e for e in named if e not in seen and not (change and (e in out) == b.has("REMOVE"))]
+                seen.update(due)
+                again += len(named) - len(due)
+                new += [t] if len(due) == len(named) else map(str, due)
+            res += [line] if new == toks else reflow(new) if new else []
+        if change:
+            self.emit.removed = out | seen if b.has("REMOVE") else out - seen
+        if again and res:
+            self.report.note(f"*MODEL CHANGE in step {self.emit.no}: {again} element(s) that it names twice or "
+                             f"that are {'out' if b.has('REMOVE') else 'in the model'} already are not written "
+                             f"again: ccx switches an element over each time it is named, so a second REMOVE "
+                             f"would bring it back.")
+        return res
 
     def _element_pieces(self, eid: int) -> List[int]:
         """The ccx elements deck element ``eid`` became: the ply solids of a composite element
@@ -32120,8 +32160,9 @@ class _Constraints:
         """Abaqus ``*MPC``, converted line by line (a line ccx cannot take is commented out
         on its own, the rest of the card is kept), from the deck-wide plan of _plan_mpcs:
 
-        * PLANE / STRAIGHT: native ccx MPCs, kept, each line in a card of its own (as the
-          *MPC BEAM of a LINK below): ccx reads one MPC per *MPC card, its type from the
+        * PLANE / STRAIGHT: ccx's own MPC types (Abaqus has neither, its nearest is SLIDER),
+          kept but for the order of a PLANE's nodes (_plane_fields), each line in a card of its
+          own (as the *MPC BEAM of a LINK below): ccx reads one MPC per *MPC card, its type from the
           first line and every later node as a further node of it, and reserves the extra
           node of a BEAM MPC once per card (mpcs.f, allocation.f; probed on 2.23: two BEAM
           lines in one card stop ccx, 'increase nk_', and ccx silently puts a second PLANE /
@@ -32143,7 +32184,7 @@ class _Constraints:
         are written there (_tie_rows, _link_terms), without the node pairs _plan_mpc_transforms
         refuses (undefined local axes, a TIE's rotations on a transformed shell/beam node);
         ccx's *MPC BEAM (a LINK under NLGEOM) is not affected by a transform (probed)."""
-        native: List[str] = []
+        native: List[List[str]] = []
         eqs: List[str] = []
         skipped: "OrderedDict[str, List[str]]" = OrderedDict()     # reason -> lines
         local = False
@@ -32162,7 +32203,7 @@ class _Constraints:
                                        f"out — their constraint is missing (its other pairs are "
                                        f"converted).", []).append(line)
             if typ in ("PLANE", "STRAIGHT") and not b.has("USER"):
-                native.append(line)
+                native.append(self._plane_fields(f) if typ == "PLANE" else f)
             elif re.fullmatch(r"[-+]?\d+", typ) or b.has("USER"):
                 skipped.setdefault(f"*MPC user type {typ}: ccx runs user MPCs only from its own "
                                    f"compiled umpc routine, and the Abaqus MPC subroutine cannot "
@@ -32179,7 +32220,7 @@ class _Constraints:
                 self.report.note("*MPC LINK keeps a distance; a heat-transfer-only deck has no "
                                  "displacements, so it was left out.", once=True)
             elif mode == "link-mpc":
-                native += [f"BEAM, {dep}, {ind}" for dep, ind in arg]
+                native += [["BEAM", str(dep), str(ind)] for dep, ind in arg]
             elif mode == "link-eq":
                 for dep, ind in arg:
                     eqs += self._link_equation(dep, ind)
@@ -32216,14 +32257,64 @@ class _Constraints:
         if local:
             self._note_transformed_mpc()
         out: List[str] = []
-        for line in native:                 # one card per MPC (see above)
-            out += ["*MPC", line]
+        for f in native:                    # one card per MPC (see above), 16 entries a line
+            out += ["*MPC", ", ".join(f[:16])] + \
+                [", ".join(["0"] + f[k:k + 15]) for k in range(16, len(f), 15)]
         out += eqs
         for body in self._mpc_bodies.get(id(b), []):
             out += self._mpc_rigid_body(body)
         for reason, lines in skipped.items():
             out += self._commented(mkblock("MPC", b.params.items(), lines), reason)
         return out
+
+    def _plane_fields(self, f: List[str]) -> List[str]:
+        """The fields of a PLANE *MPC line, by node number and with three nodes far apart first
+        where ccx needs that.  ccx takes the plane through the first three nodes and holds each
+        later one to it (planempc.f).  With the three on a line it crashes without a message
+        (exit 255); with a member far outside their triangle (a face numbered row by row) its
+        iteration diverges.  Probed on 2.23 and 2.24: with a largest weight of one of the three
+        in the extrapolation to a member of 8 to 10 it runs, of 12 to 80 it stops, and with
+        three far-apart nodes first it runs, the order of the others making no difference;
+        one of the three named again hangs it."""
+        def nodes_of(token: str) -> List[int]:
+            return [int(token)] if re.fullmatch(r"[-+]?\d+", token) else self.geom.nset(token)
+
+        named = [n for t in f[1:] for n in nodes_of(t) or [0]]
+        nodes = dedup(named)
+        if len(nodes) < 4 or not all(n in self.geom.nodes for n in nodes):
+            return f                        # (no constraint, or ccx stops with its message)
+        xyz = [self.geom.nodes[n] for n in nodes]
+
+        def weight(i: int, j: int, k: int) -> float:
+            """The largest weight of nodes i, j, k in the extrapolation to any of the others."""
+            u, v = vsub(xyz[j], xyz[i]), vsub(xyz[k], xyz[i])
+            normal = vcross(u, v)
+            size = vdot(normal, normal)
+            if size <= 1e-12 * vdot(u, u) * vdot(v, v):
+                return math.inf             # (on a line)
+            res = 0.0
+            for p in xyz:
+                d = vsub(p, xyz[i])
+                wj, wk = vdot(vcross(d, v), normal) / size, vdot(vcross(u, d), normal) / size
+                res = max(res, abs(wj), abs(wk), abs(1.0 - wj - wk))
+            return res
+
+        if weight(0, 1, 2) <= 8.0 and not any(named.count(n) > 1 for n in nodes[:3]):
+            return f
+        # the first node, the farthest from it, the farthest from their line: weights up to 4
+        arms = [vsub(p, xyz[0]) for p in xyz]
+        j = max(range(len(xyz)), key=lambda q: vnorm(arms[q]))
+        first = [0, j, max(range(len(xyz)), key=lambda q: vnorm(vcross(arms[j], arms[q])))]
+        if weight(*first) == math.inf:
+            self.report.warn(f"*MPC, PLANE: its {len(nodes)} nodes (node {nodes[0]}, ...) lie on one line, so "
+                             f"they give no plane, and ccx crashes there without a message (exit 255). To keep "
+                             f"them on a straight line, use STRAIGHT.")
+            return f
+        self.report.note(f"*MPC, PLANE: nodes {', '.join(str(nodes[q]) for q in first)} written first: ccx takes "
+                         f"the plane through the first three nodes, and stops where they lie on a line or too "
+                         f"near each other for the rest, or are named twice, as here.")
+        return [f[0]] + [str(nodes[q]) for q in first] + \
+            [str(n) for q, n in enumerate(nodes) if q not in first]
 
     def handle_connector_section(self, b: Block) -> List[str]:
         """``*CONNECTOR SECTION``: its connector elements as ccx constraints, from the plan of

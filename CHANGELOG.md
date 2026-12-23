@@ -27,8 +27,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   first and the last element, without a message; a set of nodes kept in a plane or on a straight
   line, and design variables or responses of plane and shell models, lost most of their nodes; a
   submodel stopped; and a rigid body given by an element set could crash CalculiX at random, most
-  often on Windows. The converter now lists the members of the sets these features use. Results
-  of earlier conversions with `*MODEL CHANGE` on a set are worth checking again.
+  often on Windows. The converter now lists the members of the sets these features use.
+  Two more faults of the same cards are cured: an element that `*MODEL CHANGE` removes twice (it is
+  in two of the sets named, or was removed in an earlier step) came back, and CalculiX crashed
+  on a set of nodes kept in a plane whose first three nodes lie on one line. Results of earlier
+  conversions with `*MODEL CHANGE` on a set are worth checking again.
 * **Buckling under pressure is flagged, and CalculiX is asked for accurate buckling factors.**
   Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
   does not, and no CalculiX input adds the effect, so the factors can be far off (a closed ring
@@ -146,6 +149,26 @@ entries. The GitHub release notes use the same section. A version with many chan
 
   A listed set costs 7 bytes a member (100,000 elements: 0.7 MB of an 8.8 MB deck, no measurable
   conversion time). New check `sets_read_by_entry`.
+* **An element named twice by `*MODEL CHANGE` is written once.** ccx switches an element over each
+  time a card names it, whatever its state, for `REMOVE` and `ADD` alike (`modelchanges.f`; probed
+  on 2.23 and 2.24): an element in two sets of one card, or removed again by a second card of the
+  step or in a later step, came back without a message, and an `ADD` took an active element out. In
+  Abaqus a removed element stays out until it is reactivated. The converter now follows each
+  element's state through the steps and names only those a card changes (a set whose elements all
+  change stays a set); a card left without elements becomes a comment. Two overlapping sets removed
+  from a bar: the tip 7e-2 off before, now equal to the deck that names each element once.
+* **`*MPC, PLANE`: three nodes far apart are written first.** `PLANE` is an MPC type of ccx, not of
+  Abaqus. ccx takes the plane through the first three nodes and holds the others to it
+  (`planempc.f`). With the three on a line, as on any face numbered row by row, it crashes without
+  a message (exit 255); with the three close together in a long set its iteration diverges; and
+  with one of the three named again it never ends. In these cases the converter writes the nodes by
+  number, the first one, the farthest from it and the farthest from their line in front. The order
+  of the others makes no difference (identical results), another three in front only within ccx's
+  convergence (6e-5, with tight controls 3e-8). Nodes that all lie on one line give no plane: this
+  is warned of, with `STRAIGHT` as the type to use. A `PLANE` or `STRAIGHT` line that Abaqus-style
+  continuation lines make longer than 16 entries, at which ccx stops, is now continued too.
+* **Names with blanks.** The sets above are also found where the card and the set write a name with
+  different blanks (`my set` and `MYSET`), which Abaqus and ccx read as one name.
 * **`*BUCKLE` with follower loads warned, reduced physics** (issue 78). Abaqus includes the load
   stiffness of pressures (P, HP, pipe pressures), follower tractions and edge loads, `*CLOAD,
   FOLLOWER` and centrifugal loads in an eigenvalue buckling step, those of the step and of its

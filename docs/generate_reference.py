@@ -492,7 +492,8 @@ TRANSLATED = {
             "(shell/beam rotations through knots, DOF 11 in thermal steps); `BEAM` → one "
             "`*RIGID BODY` per independent node (chained lines one body); `LINK` → linearised "
             "`*EQUATION` without `NLGEOM`, ccx `*MPC BEAM` with it (not on beam/shell/plane "
-            "nodes); `PLANE`/`STRAIGHT` kept; user MPCs and other types commented, line by line; a "
+            "nodes); `PLANE`/`STRAIGHT` (ccx's own types) kept, a `PLANE` with three nodes far apart first "
+            "where ccx would crash or diverge; user MPCs and other types commented, line by line; a "
             "line starting with 0 continues the line before. "
             "On a node with a `*TRANSFORM` the equations are in its local DOFs, one local term "
             "per node (through an untransformed twin node where it would need several); a node "
@@ -788,7 +789,8 @@ TRANSLATED = {
     "*CONTACT DAMPING": "`DEFINITION=CRITICAL DAMPING FRACTION` (Abaqus/Explicit) commented out, "
         "reduced physics: ccx would read the fraction as a damping coefficient; otherwise emitted as-is.",
     "*MODEL CHANGE": "`TYPE=ELEMENT` (Abaqus' default) written where none is given: ccx 2.23 stops "
-        "without `TYPE`. Beam, truss, shell, membrane and plane elements the first step removes never "
+        "without `TYPE`. Each element is named once, and only where the card changes it: ccx switches an "
+        "element over each time it is named. Beam, truss, shell, membrane and plane elements the first step removes never "
         "come back in ccx (it expands its elements after that step): an `ADD` of them is warned, "
         "reduced physics.",
     "*SUBMODEL": "`TYPE=NODE` (Abaqus' default) written where none is given: ccx 2.23 stops without "

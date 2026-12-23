@@ -34808,11 +34808,11 @@ def test_split_element_named_by_label_takes_all_its_plies():
             "2, 2, 9, 10, 3, 6, 11, 12, 7\n*Nset, nset=FIX\n1, 4, 5, 8\n*Elset, elset=E2\n2\n"
             "*Material, name=M\n*Elastic\n100., 0.3\n*Shell Section, elset=LAM, composite\n"
             "0.1, 3, M, 0.\n0.1, 3, M, 90.\n*Initial Conditions, type=STRESS\n1, 10., 0., 0., 0., 0., 0.\n"
-            "*Step\n*Static\n*Boundary\nFIX, 1, 3\n*Model Change, remove\n2\n*Model Change, type=ELEMENT, add\n"
+            "*Step\n*Static\n*Boundary\nFIX, 1, 3\n*Model Change, remove\n2, 1\n*Model Change, type=ELEMENT, add\n"
             "E2, 1\n*End Step\n")
     body, conv, rep = convert_str(deck)
     assert conv._ply_ids == {1: [1, 3], 2: [2, 4]}
-    assert _card_at(body, "*MODEL CHANGE, TYPE=ELEMENT, REMOVE") == ["2, 4"]
+    assert _card_at(body, "*MODEL CHANGE, TYPE=ELEMENT, REMOVE") == ["2, 4, 1, 3"]
     assert _card_at(body, "*MODEL CHANGE, TYPE=ELEMENT, ADD") == ["E2, 1, 3"]
     assert [l.split(",")[0] for l in _card_at(body, "*INITIAL CONDITIONS, TYPE=STRESS")] == ["1"] * 8 + ["3"] * 8
     assert conv._pieces_data(["7, 8, 9, 10, 11, 12, 13, 1, 2"]) == ["7, 8, 9, 10, 11, 12, 13, 1", "3, 2, 4"]
@@ -35989,7 +35989,7 @@ def test_sets_whose_ccx_reader_takes_their_entries_one_by_one_are_listed():
     out = "*El Print, elset=S1\nS\n*Node Print, nset=S1\nU\n"
     for model, step, listed in (
             ("", "*Model Change, remove\ns1, S2\n", ["ELSET S1", "ELSET S2"]),
-            ("", "*Model Change, type=ELEMENT, add\nS3,\n", ["ELSET S3"]),
+            ("", "*Model Change, remove\nS3,\n*Model Change, type=ELEMENT, add\nS3,\n", ["ELSET S3"]),
             ("*MPC\nPLANE, S1\nSTRAIGHT, s2\n", "", ["NSET S1", "NSET S2"]),
             ("*Submodel, type=NODE, input=glob.frd, global elset=S1\nS2,\n", "", ["ELSET S1"]),
             ("*Design Variables, type=COORDINATE\nS1\n", "", ["NSET S1"]),
@@ -36011,6 +36011,79 @@ def test_sets_whose_ccx_reader_takes_their_entries_one_by_one_are_listed():
                 else:
                     assert got[1] and got[2] == f"{a}, {b}, {inc}\n", (model, step, got[0])
         assert "*ELSET, ELSET=A, GENERATE\n1, 40, 1\n" in body
+
+
+def _hex_column(n=10):
+    """A column of ``n`` C3D8 along z (set A), nodes 4k+1..4k+4 at z = k."""
+    return ("*Node\n" + "".join(f"{c + 4 * k}, {x}, {y}, {k}\n" for k in range(n + 1) for c, (x, y) in
+                                enumerate(((0, 0), (1, 0), (1, 1), (0, 1)), 1)) +
+            "*Element, type=C3D8, elset=A\n" + "".join(
+                f"{e}, " + ", ".join(str(4 * (e - 1) + c) for c in range(1, 9)) + "\n" for e in range(1, n + 1)))
+
+
+_COLUMN_MODEL = ("*Solid Section, elset=A, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+                 "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n")
+
+
+def test_model_change_names_each_element_once_and_only_where_it_changes():
+    # ccx switches an element over each time a *MODEL CHANGE names it, whatever its state: one in
+    # two sets of a REMOVE, or removed again by a later card or step, came back without a word
+    # (0.103 for 0.116), and an ADD took an active one out.  In Abaqus it stays as the card says
+    def cards(*steps):
+        """The data lines of the *MODEL CHANGE cards written, the report and the deck."""
+        deck = _hex_column() + ("*Elset, elset=S1, generate\n4, 7, 1\n*Elset, elset=S2, generate\n6, 8, 1\n"
+                                "*Elset, elset=my set, generate\n6, 9, 1\n") + _COLUMN_MODEL
+        for step in steps:
+            deck += "*Step\n*Static\n" + "".join(f"*Model Change, type=ELEMENT, {how}\n{data}\n" for how, data in step) + \
+                "*Cload\n41, 1, 1.\n*End Step\n"
+        body, conv, rep = convert_str(deck)
+        assert not conv.reduced_physics and body.count("*STEP") == len(steps)
+        return [m[1].splitlines() for m in re.finditer(r"(?m)^\*MODEL CHANGE.*\n((?:[^*].*\n)*)", body)], rep.text(), body
+
+    out, back = "remove", "add=with strain"
+    for steps, want, note in (
+            ([[(out, "S1, S2")]], [["S1, 8"]], "ccx switches an element over"),
+            ([[(out, "S1"), (out, "S2")]], [["S1"], ["8"]], "ccx switches an element over"),
+            ([[(out, "S1")], [(out, "S2")]], [["S1"], ["8"]], "ccx switches an element over"),
+            ([[(out, "5, 6, 5")]], [["5, 6"]], "ccx switches an element over"),
+            ([[(out, "S1")], [(back, "S2")]], [["S1"], ["6, 7"]], "ccx switches an element over"),
+            ([[(out, "S1")], [(back, "5")], [(out, "S1")]], [["S1"], ["5"], ["5"]], "ccx switches an element over"),
+            ([[(out, "S1")], [(out, "S1")]], [["S1"]], "REMOVE in step 2: left out, its elements are out already"),
+            ([[(back, "S1")]], [], "ADD in step 1: left out, its elements are in the model already"),
+            ([[(out, "S1")], [(back, "S1")], [(out, "S2")]], [["S1"], ["S1"], ["S2"]], None)):
+        got, text, _ = cards(*steps)
+        assert got == want, (steps, got)
+        assert note in text if note else "switch" not in text, (steps, text)
+    # Abaqus drops the blanks of a name without quotes, so does ccx: its set is listed
+    body = cards([(out, "myset")])[2]
+    assert "*ELSET, ELSET=MY SET\n6, 7, 8, 9\n" in body and "*ELSET, ELSET=S1, GENERATE\n" in body
+
+
+def test_plane_mpc_has_three_nodes_apart_first():
+    # ccx takes a PLANE *MPC's plane from its first three nodes: on a line (any face numbered row
+    # by row) it crashed without a message (exit 255), close together in a long set it diverged,
+    # and one of them named again it never ended.  The order of the other nodes makes no difference
+    def mpc(line, nset="", deck=_hex_column()):
+        body, _, rep = convert_str(deck + nset + _COLUMN_MODEL.replace("*Boundary", f"*MPC\n{line}\n*Boundary") +
+                                   "*Step\n*Static\n*Cload\n41, 1, 1.\n*End Step\n")
+        return re.search(r"\*MPC\n((?:[^*].*\n)*)", body)[1].splitlines(), rep.text()
+
+    side = "*Nset, nset=F\n5, 9, 13, 17, 6, 10, 14, 18\n"               # y = 0: x = 0 upwards, then x = 1
+    lines, text = mpc("PLANE, F", side)
+    assert lines[0].startswith("PLANE, 5, 18, ") and "written first" in text, lines
+    assert sorted(int(x) for x in lines[0].split(",")[1:]) == [5, 6, 9, 10, 13, 14, 17, 18] and len(lines) == 1
+    # as written where the first three are apart, for three nodes, and for a node the mesh lacks
+    for line in ("PLANE, 5, 18, 6, 9", "PLANE, 5, 9, 13", "PLANE, 5, 9, 13, 999"):
+        assert mpc(line)[0] == [line] and "written first" not in mpc(line)[1], line
+    # a first node named again is dropped; a long set goes on in lines of 16 entries, after a 0
+    assert mpc("PLANE, 5, 18, 6, 9, 5")[0] == ["PLANE, 5, 18, 6, 9"]
+    lines, text = mpc("PLANE, F", "*Nset, nset=F\n" + "".join(f"{4 * k + 1}, {4 * k + 2}\n" for k in range(1, 21)), _hex_column(20))
+    assert lines[0].startswith("PLANE, 5, 82, ") and [len(x.split(",")) for x in lines] == [16, 16, 11], lines
+    assert all(x.startswith("0, ") for x in lines[1:])
+    assert sorted(int(x) for ln in lines for x in ln.split(",")[1:]) == sorted(4 * k + c for k in range(1, 21) for c in (1, 2))
+    # all on one line: no plane at all, a warning before the run
+    lines, text = mpc("PLANE, F", "*Nset, nset=F\n5, 9, 13, 17\n")
+    assert lines == ["PLANE, F"] and "lie on one line" in text and "use STRAIGHT" in text
 
 
 def test_tie_on_a_rigid_body_joins_its_nodes_to_the_body():
