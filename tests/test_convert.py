@@ -16421,8 +16421,9 @@ def test_member_bcs_on_linear_rigid_constraints():
         static, _, said = convert_str(TOP9 + card + step.replace("*Dynamic\n0.01, 1.", "*Static"))
         assert "5,3,3" not in _bc_lines(static) and ("*KINEMATIC" in static or "*RIGID BODY" in static)
         for text in (rep.text(), said.text()):
-            assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 3): a kinematic coupling or " \
-                "*MPC BEAM eliminates them, and Abaqus/Standard ignores a condition there" in text
+            what = "an *MPC BEAM (its first node)" if card.startswith("*MPC") else "a kinematic coupling"
+            assert f"*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 3): {what} eliminates them, " \
+                "and Abaqus/Standard ignores a condition there" in text, text
             assert "[APPROX]" not in text and "ccx stops" not in text
         assert not conv.reduced_physics
     # a *RIGID BODY: Abaqus moves identical member BCs to the reference node with zero
