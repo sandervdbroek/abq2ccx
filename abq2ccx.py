@@ -57068,10 +57068,17 @@ class _PostPasses:
             rigid = any(q in fixed or q in bodily for q in coef)
             order = ([assign[e]] if e in assign else []) + \
                 sorted(dofs, key=lambda k: k[1] <= 3 and k[0] in transformed)
-            dep = next((k for k in order if k not in taken and k not in accepted and
-                        k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
-                        (res is None or abs(res.get(k, 0.0)) > rtol) and
-                        stays(k, ccx_pick(k, coef), glob)), None)
+            able = [k for k in order if k not in taken and k not in accepted and
+                    k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
+                    (res is None or abs(res.get(k, 0.0)) > rtol)]
+            dep = next((k for k in able if stays(k, ccx_pick(k, coef), glob)), None)
+            if dep is not None and res and any(q in done.rank for q in coef) and not (rigid and self._nl_any):
+                # not by a DOF of which the equations before it leave next to nothing: the others'
+                # coefficients over its own go squared into the stiffness (probed: two couplings on
+                # nearly the same 130 nodes, joined: 6e5, and results 2e-4 off; 1e-7 so).  Not under
+                # NLGEOM beside a rigid body, where it can close a loop through that (probed)
+                able = [k for k in able if abs(res[k]) > 10.0 * abs(res[dep])]
+                dep = next((k for k in sorted(able, key=lambda k: -abs(res[k])) if stays(k, ccx_pick(k, coef), glob)), dep)
             if dep is not None:
                 accept(dep, ccx_pick(dep, coef), coef if res is None else res, glob)
                 bodily.update([dep] if rigid else [])

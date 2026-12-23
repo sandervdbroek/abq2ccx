@@ -39212,6 +39212,32 @@ def _ccx_cascade(eqs, sweeps=60):
     return None, least, most
 
 
+def _ccx_mpcs(body):
+    """Every linear constraint of a converted deck as ccx holds it, [(node, DOF, coefficient), ...]
+    with the eliminated DOF first, in the order of the deck's cards: *EQUATIONs, and the MPCs that
+    ccx makes itself for *RIGID BODY members (rigidmpc.f: none for a DOF already eliminated).  For
+    decks without a *TRANSFORM and without a kinematic coupling."""
+    geom, out = reparse(body), []
+    at = lambda n: [float(x) for x in geom.nodes[n]]
+    assert not _emitted_transforms(body)
+    for card in re.split(r"(?m)^(?=\*[A-Z])", "\n".join(_live(body))):
+        head = card.split("\n", 1)[0].upper()
+        assert not head.startswith("*KINEMATIC")
+        if head.startswith("*EQUATION"):
+            out += _equation_terms(card)
+        elif head.startswith("*RIGID BODY"):
+            p = dict(t.strip().split("=") for t in head.split(",")[1:])
+            ref, rot, taken = int(p["REF NODE"]), int(p["ROT NODE"]), {eq[0][:2] for eq in out}
+            for n in sorted(set(geom.nset(p["NSET"])) - {ref}):
+                r = [a - b for a, b in zip(at(n), at(ref))]
+                for d in (1, 2, 3):
+                    j, k = d % 3, (d + 1) % 3
+                    if (n, d) not in taken:
+                        out.append([(n, d, 1.0), (ref, d, -1.0)] + [t for t in ((rot, j + 1, -r[k]), (rot, k + 1, r[j]))
+                                                                    if t[2]])
+    return out
+
+
 def _facing_plates(n, link, one=False):
     """Two plates of n x n elements that face each other, a distributing coupling on each, their
     reference nodes 9001 and 9002 (``one``: 9001 for both)."""
@@ -39246,6 +39272,19 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
         ends, least, most = _ccx_cascade(eqs)
         assert ends is not None and least > 1e-3 and most < 100, (one, ends, least, most)
         assert max(map(len, eqs)) < 60 and not conv.reduced_physics and "[WARN" not in rep.text()
+    # 36, 49 and 81 nodes a surface: the circle ran through the MPC that ccx makes for the joined
+    # reference node, a member of the link's *RIGID BODY, which the check did not see (36 nodes:
+    # 100 % off, 81: 63 %, no message)
+    for n in (5, 6, 8):
+        for link in ("*MPC\nBEAM, 9002, 9001\n", "*MPC\nBEAM, 9001, 9002\n",
+                     "*NSET, NSET=J\n9002,\n*RIGID BODY, REF NODE=9001, TIE NSET=J\n"):
+            deck, surface = _facing_plates(n, link)
+            body, conv, rep = convert_str(deck)
+            mpcs = _ccx_mpcs(body)
+            assert any(eq[0][:2] == ((9001 if "9001, 9002" in link else 9002), 1) for eq in mpcs)
+            ends, least, most = _ccx_cascade(mpcs)
+            assert ends is not None and least > 1e-4, (n, link, ends, least)
+            assert not conv.reduced_physics and "[WARN" not in rep.text()
     # the same constraints as the two couplings' own: on 25 nodes a surface, written out here
     for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
         deck, surface = _facing_plates(4, link, one)
@@ -39272,6 +39311,20 @@ def test_large_surface_constraints_through_group_nodes():
     assert off(rigid) < 1e-6
     half = {n: v if n < 9000 else [0., 0., 0.] for n, v in rigid.items()}
     assert off(half) > 1e-3
+
+
+def test_circle_through_a_rigid_body_under_nlgeom_is_flagged():
+    # the body's link goes into the equations linear in its rotation: exact for small ones only
+    deck, _ = _facing_plates(5, "*MPC\nBEAM, 9002, 9001\n")
+    old, A.cascade_ends = A.cascade_ends, lambda eqs: False
+    try:
+        _, conv, rep = convert_str(deck.replace("*STEP\n", "*STEP, NLGEOM\n"), approximate=True)
+        _, flat, _ = convert_str(deck)
+    finally:
+        A.cascade_ends = old
+    flag = "equations in a loop with a rigid body linear in its rotation"
+    assert flag in conv.reduced_physics and "linear in the rotation" in re.sub(r"\s+", " ", rep.text())
+    assert flag not in flat.reduced_physics
 
 
 def test_equations_too_large_to_check_are_flagged():
@@ -39310,6 +39363,83 @@ def test_cascade_ends_follows_ccx():
     small = [[(q[0], 1.0), (q[1], 1.0 - 1e-6)], [(q[1], 1.0), (q[0], 1.0)]]
     assert not A.cascade_ends(small)
     assert A.cascade_ends([[(q[0], 1.0), (q[1], 1.0)], [(q[1], 1.0), (q[2], 1.0)]])
+    # the order of the deck counts: what is left on q1 depends on which equation goes first
+    a, b, c = [(q[0], 1.0), (q[1], 1.0), (q[2], 1.0)], [(q[1], 1.0), (q[2], -1.0)], [(q[2], 1.0), (q[0], 0.5)]
+    rows = {k: [(*p, v) for p, v in eq] for k, eq in zip("abc", (a, b, c))}
+    for order in itertools.permutations("abc"):
+        ends, least, _ = _ccx_cascade([rows[k] for k in order])
+        assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-4)
+
+
+def test_equations_in_a_circle_through_a_rigid_body():
+    # a face and the half of it, a *RIGID BODY (or a kinematic coupling) on one and a distributing
+    # coupling on the other, their reference nodes joined: the constraints of the body's nodes that
+    # ccx makes itself are part of the circle, and those of the coupling they already fix are dropped
+    n, m = 6, 7
+    nodes = "*NODE\n" + "".join(f"{49 * k + m * j + i + 1}, {0.5 * i}, {0.4 * j}, {1. * k}\n"
+                                for k in (0, 1) for j in range(m) for i in range(m)) + "201, 1.2, 0.7, 1.4\n202, 1.9, 1.1, 1.6\n"
+    mesh = "*ELEMENT, TYPE=C3D8, ELSET=E\n" + "".join(
+        f"{n * j + i + 1}, " + ", ".join(str(49 * k + m * (j + p) + i + q + 1) for k in (0, 1)
+                                         for p, q in ((0, 0), (0, 1), (1, 1), (1, 0))) + "\n" for j in range(n) for i in range(n))
+    top = [50 + i for i in range(49)]
+    sets = "".join(f"*NSET, NSET={k}\n" + "".join(f"{q},\n" for q in v) for k, v in
+                   (("ALLTOP", top), ("PART", [q for q in top if (q - 50) % 7 < 4])))
+    dist = "*SURFACE, TYPE=NODE, NAME=S\n{},\n*COUPLING, CONSTRAINT NAME=C, REF NODE=202, SURFACE=S\n*DISTRIBUTING\n"
+    step = ("*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*STEP\n*STATIC\n"
+            "*CLOAD\n98, 1, 2.\n*END STEP\n")
+    xyz = {q: (0.5 * ((q - 50) % 7), 0.4 * ((q - 50) // 7), 1.) for q in top}
+    for link, whole in itertools.product(("*MPC\nBEAM, 202, 201\n", "*MPC\nBEAM, 201, 202\n"), (True, False)):
+        deck = (nodes + mesh + sets + "*RIGID BODY, REF NODE=201, PIN NSET=ALLTOP\n" + dist.format("ALLTOP" if whole else "PART")
+                + link + step)
+        body, conv, rep = convert_str(deck)
+        ends, least, _ = _ccx_cascade(_ccx_mpcs(body), 400)         # (a term of the body a sweep)
+        assert ends is not None and least > 1e-4, (link, whole, ends, least)
+        assert not conv.reduced_physics and "CalculiX stops" not in rep.text()
+        # the face is rigid, no more and no less: 3 x 49 DOFs less the six of a body
+        rows = _constraints_on([{(q, d): c for q, d, c in eq} for eq in _ccx_mpcs(body)], set(top))
+        assert len(rows) == 3 * 49 - 6
+        u = {q: [a + b for a, b in zip((1., 2., -3.), _cross((0.3, -0.2, 0.5), x))] for q, x in xyz.items()}
+        assert max(abs(sum(c * u[q][d - 1] for (q, d), c in r.items())) for r in rows) < 1e-8
+
+
+def test_kinematic_coupling_of_rotations_between_reference_nodes():
+    # *KINEMATIC on DOFs 4-6 (or one of them) whose coupled node is another coupling's reference
+    # node was left out as "nodes without rotations ... Exact": the two turned apart
+    mesh = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n100, 0.4, 0.7, -0.3\n101, 0.6, 0.2, 1.4\n*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+            "*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n")
+    face = ("*SURFACE, TYPE=NODE, NAME=S{0}\n{1}\n*COUPLING, CONSTRAINT NAME=C{0}, REF NODE={2}, SURFACE=S{0}\n"
+            "*DISTRIBUTING\n")
+    both = face.format(1, "1,\n2,\n3,\n4,", 100) + face.format(2, "5,\n6,\n7,\n8,", 101)
+    step = "*STEP{}\n*STATIC\n*BOUNDARY\n1, 1, 3\n2, 2, 3\n4, 3\n*CLOAD\n7, 1, 2.\n*END STEP\n"
+    new = "*SURFACE, TYPE=NODE, NAME=T\n101,\n*COUPLING, CONSTRAINT NAME=T, REF NODE=100, SURFACE=T{}\n*KINEMATIC\n{}\n"
+    old = "*KINEMATIC COUPLING, REF NODE=100{}\n101, {}\n"
+    eq = lambda dofs: "".join(f"*EQUATION\n2\n101, {d}, 1., 100, {d}, -1.\n" for d in dofs)
+    cube = set(range(1, 9))
+
+    def same(a, b):
+        full = len(_constraints_on(a, cube))
+        return full == len(_constraints_on(b, cube)) == len(_constraints_on(a + b, cube))
+    for card, (line, dofs) in itertools.product((new, old), (("4, 6", (4, 5, 6)), ("5, 5", (5,)), ("4, 5", (4, 5)))):
+        body, conv, rep = convert_str(mesh + both + card.format("", line) + step.format(""))
+        want = convert_str(mesh + both + eq(dofs) + step.format(""))[0]
+        assert same(_ccx_constraints(body), _ccx_constraints(want)), (card, line)
+        assert len(_constraints_on(_ccx_constraints(body), cube)) == len(dofs)
+        text = re.sub(r"\s+", " ", rep.text())
+        assert "nothing to couple" not in text and "carry the rotation of another coupling" in text
+        assert not conv.reduced_physics and "[WARN" not in text
+    # along the axes of an ORIENTATION: rotation 1 of it, not of the global axes
+    for card in (new, old):
+        body, conv, rep = convert_str(mesh + both + card.format(", ORIENTATION=O", "4, 4") + step.format(""))
+        want = convert_str(mesh + both + "*EQUATION\n4\n101, 4, 0.6, 101, 6, 0.8, 100, 4, -0.6, 100, 6, -0.8\n" + step.format(""))[0]
+        assert same(_ccx_constraints(body), _ccx_constraints(want)) and not conv.reduced_physics
+    # NLGEOM: Abaqus turns those axes with the reference node, equations do not
+    body, conv, rep = convert_str(mesh + both + new.format(", ORIENTATION=O", "4, 4") + step.format(", NLGEOM"))
+    assert "rotations of a kinematic coupling between reference nodes not tied" in conv.reduced_physics
+    # a node of solids has no rotation: the coupling holds nothing, as before
+    body, conv, rep = convert_str(mesh + both + new.format("", "4, 6").replace("\n101,\n", "\n7,\n") + step.format(""))
+    assert not _constraints_on(_ccx_constraints(body), cube) and "nothing to couple" in re.sub(r"\s+", " ", rep.text())
 
 
 def test_strong_groups_split_near_and_solve_for():
