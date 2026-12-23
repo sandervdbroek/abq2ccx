@@ -39185,7 +39185,8 @@ def test_kinematic_couplings_of_different_dofs_on_one_reference_node():
 def _ccx_cascade(eqs, sweeps=60):
     """ccx's cascade.c on *EQUATIONs [(node, DOF, coefficient), ...], the first term eliminated: each
     sweep puts, into each equation, the equation of the first other term that one eliminates, as
-    that stands, and drops coefficients below 1e-10.  (sweeps it took or None, the smallest
+    that stands, in the place of that term, adds up the terms of a DOF at the first of them and
+    drops coefficients below 1e-10.  (sweeps it took or None, the smallest
     coefficient left on an eliminated DOF, the most terms of an equation)"""
     rows = [{(n, d): c for n, d, c in eq} for eq in eqs]
     own = [eq[0][:2] for eq in eqs]
@@ -39199,11 +39200,11 @@ def _ccx_cascade(eqs, sweeps=60):
             if q is None:
                 continue
             busy = True
-            c, by = r.pop(q), rows[of[q]]
-            for k, v in by.items():
-                if k != q:
-                    r[k] = r.get(k, 0.0) - c * v / by[q]
-            rows[i] = r = {k: v for k, v in r.items() if abs(v) >= 1e-10}
+            c, by, new = r[q], rows[of[q]], {}
+            for k, v in r.items():
+                for k2, v2 in ((k, v),) if k != q else [(k2, -c * v2 / by[q]) for k2, v2 in by.items() if k2 != q]:
+                    new[k2] = new.get(k2, 0.0) + v2
+            rows[i] = r = {k: v for k, v in new.items() if abs(v) >= 1e-10}
             least, most = min(least, abs(r.get(own[i], 0.0))), max(most, len(r))
             if own[i] not in r:         # 'zero coefficient on the dependent side'
                 return None, 0.0, most
@@ -39283,7 +39284,7 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
             mpcs = _ccx_mpcs(body)
             assert any(eq[0][:2] == ((9001 if "9001, 9002" in link else 9002), 1) for eq in mpcs)
             ends, least, most = _ccx_cascade(mpcs)
-            assert ends is not None and least > 1e-4, (n, link, ends, least)
+            assert ends is not None and least > 1e-3, (n, link, ends, least)
             assert not conv.reduced_physics and "[WARN" not in rep.text()
     # the same constraints as the two couplings' own: on 25 nodes a surface, written out here
     for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
@@ -39316,7 +39317,7 @@ def test_large_surface_constraints_through_group_nodes():
 def test_circle_through_a_rigid_body_under_nlgeom_is_flagged():
     # the body's link goes into the equations linear in its rotation: exact for small ones only
     deck, _ = _facing_plates(5, "*MPC\nBEAM, 9002, 9001\n")
-    old, A.cascade_ends = A.cascade_ends, lambda eqs: False
+    old, A.cascade_ends = A.cascade_ends, lambda *a: False
     try:
         _, conv, rep = convert_str(deck.replace("*STEP\n", "*STEP, NLGEOM\n"), approximate=True)
         _, flat, _ = convert_str(deck)
@@ -39368,7 +39369,22 @@ def test_cascade_ends_follows_ccx():
     rows = {k: [(*p, v) for p, v in eq] for k, eq in zip("abc", (a, b, c))}
     for order in itertools.permutations("abc"):
         ends, least, _ = _ccx_cascade([rows[k] for k in order])
-        assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-4)
+        assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-3)
+
+
+def test_equation_is_eliminated_by_a_sound_dof():
+    # the first equation leaves 1e-4 of node 2's coefficient in the second one: eliminated by that
+    # DOF, the third node's would be 1e4 times its motion and go squared into the stiffness
+    mesh = ("*NODE\n" + "".join(f"{i + 1}, {i & 1}., {i >> 1 & 1}., {i >> 2}.\n" for i in range(8)) +
+            "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 4, 3, 5, 6, 8, 7\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n")
+    step = "*STEP\n*STATIC\n*CLOAD\n8, 1, 2.\n*END STEP\n"
+    pair = "*EQUATION\n2\n1, 1, 1., 2, 1, -1.\n"
+    body = convert_str(mesh + pair + "*EQUATION\n3\n1, 1, 1., 2, 1, -0.9999, 3, 1, -1.\n" + step)[0]
+    assert [e[0][:2] for e in _equation_terms(body)] == [(1, 1), (3, 1)]
+    # an equation that no other one reduces stays as written
+    body = convert_str(mesh + "*EQUATION\n3\n4, 1, 0.0001, 2, 1, -0.9999, 3, 1, -1.\n" + step)[0]
+    assert _equation_terms(body) == [[(4, 1, 0.0001), (2, 1, -0.9999), (3, 1, -1.)]]
 
 
 def test_equations_in_a_circle_through_a_rigid_body():
@@ -39393,7 +39409,7 @@ def test_equations_in_a_circle_through_a_rigid_body():
                 + link + step)
         body, conv, rep = convert_str(deck)
         ends, least, _ = _ccx_cascade(_ccx_mpcs(body), 400)         # (a term of the body a sweep)
-        assert ends is not None and least > 1e-4, (link, whole, ends, least)
+        assert ends is not None and least > 1e-3, (link, whole, ends, least)
         assert not conv.reduced_physics and "CalculiX stops" not in rep.text()
         # the face is rigid, no more and no less: 3 x 49 DOFs less the six of a body
         rows = _constraints_on([{(q, d): c for q, d, c in eq} for eq in _ccx_mpcs(body)], set(top))

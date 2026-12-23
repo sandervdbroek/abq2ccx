@@ -1272,15 +1272,16 @@ class SolvedEquations:
         return {q: v for q, v in res.items() if abs(v) > 1e-9 * size[q]}
 
 
-def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]]) -> bool:
+def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> bool:
     """Whether ccx's cascade.c gets through ``eqs``: equations as (DOF, coefficient) terms, the
     eliminated DOF first, in the order of the deck, with all equations theirs lead to.  Its
     substitution is followed on the eliminated DOFs alone (the others have no say in it): each
     sweep replaces, in each equation, the first term another one eliminates by that equation as
     it then stands, adds up the terms of a DOF at the first of them and drops what is below
-    1e-10.  False where the coefficient left on an eliminated DOF falls below 1e-4, or below 1e-4
-    of what was written there - the terms of 1e-10 dropped beside it are then no longer small
-    - or where the sweeps do not end."""
+    1e-10.  False where the coefficient left on an eliminated DOF falls below ``small``, or below
+    ``small`` of what was written there where that is above 1 - the terms of 1e-10 dropped beside
+    it are then no longer small (probed: 8e-5 left, results 1.5e-6 off) - or where the sweeps do
+    not end."""
     of = {eq[0][0]: i for i, eq in enumerate(eqs)}
 
     def collect(terms: List[Tuple[Tuple[int, int], float]]) -> List[Tuple[Tuple[int, int], float]]:
@@ -1290,7 +1291,7 @@ def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]]) -> bool:
         own = terms[0][0]
         return [(q, c) for q, c in tot.items() if q == own or abs(c) >= 1e-10]
     rows = [collect([t for t in eq if t[0] in of]) for eq in eqs]
-    least = [1e-4 * min(max(1.0, abs(eq[0][1])), abs(eq[0][1]) * 1e4) for eq in eqs]
+    least = [small * max(1.0, abs(eq[0][1])) for eq in eqs]
     spent = 0
     todo = [i for i, row in enumerate(rows) if len(row) > 1]
     while todo:
@@ -57388,7 +57389,7 @@ class _PostPasses:
                 return [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and q in index]
             return [((n, d), pf(c)) for n, d, c in final[e] if (n, d) in index]
 
-        def ends(group: Sequence[int]) -> bool:
+        def ends(group: Sequence[int], small: float = 1e-3) -> bool:
             seen, todo = set(group), list(group)
             rows = {}
             while todo:
@@ -57400,7 +57401,7 @@ class _PostPasses:
                 seen |= new
                 todo += new
             return cascade_ends([rows[e] for e in sorted(rows, key=lambda e: fixed[own[e]][0] if e in own else
-                                                         (at[e], e, 0))])
+                                                         (at[e], e, 0))], small)
         cyclic = strong_groups({e: [index[q] for q, _ in terms(e)[1:]] for e in [*dep_of, *own]})
         done: List[List[Tuple[int, int]]] = []
         stay: List[Tuple[int, int]] = []
@@ -57423,9 +57424,11 @@ class _PostPasses:
                     return done, stay
             if any(v > 1 for row in rows.values() for v in Counter(
                     m for m, d in row if d <= 3 and m in transformed).values()):
+                if ends(group, 1e-4):
+                    continue
                 for k in deps:
                     final[by_dep[k]] = [(n, d, f"{pf(c) / solved.left[k]:.13g}") for n, d, c in final[by_dep[k]]]
-                stay += [] if ends(group) else deps
+                stay += [] if ends(group, 1e-4) else deps
                 continue
             for k in deps:
                 final[by_dep[k]] = [(k[0], k[1], "1.")] + \

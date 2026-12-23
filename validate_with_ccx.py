@@ -952,8 +952,11 @@ def linked_couplings_decks():
              "EQUATION": (equation(6), same(101, 100, range(1, 7))), "EQUATION 1-5": (equation(5), same(101, 100, range(1, 6))),
              "KINEMATIC": ("*SURFACE, TYPE=NODE, NAME=K@\n101,\n*COUPLING, CONSTRAINT NAME=K@, REF NODE=100, SURFACE=K@\n"
                            "*KINEMATIC\n", rigid)}
+    turn = "*SURFACE, TYPE=NODE, NAME=K@\n101,\n*COUPLING, CONSTRAINT NAME=K@, REF NODE=100, SURFACE=K@\n*KINEMATIC\n"
+    links.update({"KINEMATIC 4-6": (turn + "4, 6\n", same(101, 100, (4, 5, 6))), "KINEMATIC 5": (turn + "5, 5\n", same(101, 100, (5,)))})
     todo = [(name, k, "", "") for name in links for k in ("DD", "KD", "KK", "RR")]
-    todo += [(name, k, t, "") for name in ("MPC BEAM", "MPC TIE", "WELD", "HINGE") for k in ("DD", "KK")
+    todo += [(name, k, t, "") for k in ("DD", "KK")
+             for name in ("MPC BEAM", "MPC TIE", "WELD", "HINGE", "KINEMATIC 4-6", "KINEMATIC 5")
              for t in ("100,", "100, 101")]
     todo += [("one node", k, "", d) for k, d in (("DD", ""), ("KK", "1, 1/2, 3"), ("KK", "1, 2/1, 6"))]
     todo += [("MPC BEAM", "KK", "", "1, 1/2, 3")]
@@ -1039,6 +1042,73 @@ def facing_plates_deck(n, link):
     return (text + "*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n*STEP\n*STATIC\n*BOUNDARY\nFIX, 1, 3\n*CLOAD\n"
             f"{node(1, 1, 0, 0)}, 3, 60.\n{node(1, 1, n, n)}, 1, 40.\n{node(1, 1, 0, n)}, 2, -30.\n"
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"), faces, weights
+
+
+def joined_couplings_decks(n, faces, kinds, link):
+    """(Abaqus deck, reference deck): a block of n[0] x n[1] x n[2] elements on springs, or two such
+    blocks one above the other (``faces`` "facing"), with a coupling on each of two sets of its nodes:
+    the opposite, the adjacent, the same faces, a face and a part of it, two parts of one that share a
+    node line, or that overlap.  ``kinds``: D (*DISTRIBUTING) and R (*RIGID BODY); ``link``: the card
+    that joins the reference nodes 90001 and 90002.  Forces off the middle, and a moment on node
+    90001.  The reference deck has the constraints written out as equations on the nodes of the two
+    sets, and the moment as the forces it puts on the first one (its rotation is their mean motion)."""
+    m, size = [k + 1 for k in n], (3., 2., 1.2)
+    label = lambda b, i, j, k: 20000 * b + m[0] * (m[1] * k + j) + i + 1                           # noqa: E731
+    xyz, on = {}, ({}, {})
+    x0, x1 = n[0] // 3, n[0] - n[0] // 3
+    take = {"facing": (lambda b, i, j, k: not b and k == n[2], lambda b, i, j, k: b and not k),
+            "opposite": (lambda b, i, j, k: not k, lambda b, i, j, k: k == n[2]),
+            "adjacent": (lambda b, i, j, k: not k, lambda b, i, j, k: not j),
+            "same": (lambda b, i, j, k: not k, lambda b, i, j, k: not k),
+            "part": (lambda b, i, j, k: not k, lambda b, i, j, k: not k and 2 * i >= n[0]),
+            "halves": (lambda b, i, j, k: not k and i <= m[0] // 2, lambda b, i, j, k: not k and i >= m[0] // 2),
+            "overlap": (lambda b, i, j, k: not k and i <= x1, lambda b, i, j, k: not k and i >= x0)}[faces]
+    blocks = (0, 1) if faces == "facing" else (0,)
+    for b, k, j, i in itertools.product(blocks, *map(range, m[::-1])):
+        q = label(b, i, j, k)
+        xyz[q] = (size[0] * i / n[0], size[1] * j / n[1], size[2] * k / n[2] + 2. * b)
+        for members, inside in zip(on, take):
+            if inside(b, i, j, k):
+                members[q] = xyz[q]
+    refs = {90001: (1.1, 0.9, 1.5 if faces == "facing" else -0.6),
+            90002: {"facing": (1.7, 1.2, 1.8), "opposite": (1.2, 0.9, 1.7), "adjacent": (1.7, -0.4, 0.5)}.get(faces, (2.1, 0.7, -0.4))}
+    head = "*NODE, NSET=NALL\n" + "".join(f"{q}, {x[0]:.12g}, {x[1]:.12g}, {x[2]:.12g}\n" for q, x in xyz.items())
+    head += "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "".join(
+        f"{label(b, i, j, k)}, " + ", ".join(str(label(b, i + p, j + q, k + r)) for r in (0, 1)
+                                             for p, q in ((0, 0), (1, 0), (1, 1), (0, 1))) + "\n"
+        for b, k, j, i in itertools.product(blocks, *map(range, n[::-1])))
+    ends = [label(b, i, j, n[2] if b == blocks[-1] else 0) for b in blocks for i, j in ((n[0], n[1]), (0, n[1]), (n[0], 0))]
+    for d in (1, 2, 3):
+        head += (f"*ELEMENT, TYPE=SPRING1, ELSET=G{d}\n" + "".join(f"{50000 + 1000 * d + e}, {q}\n" for e, q in enumerate(ends))
+                 + f"*SPRING, ELSET=G{d}\n{d}\n{3. + d}\n")
+    head += "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+    cards, rows = "*NODE\n" + "".join(f"{q}, {x[0]}, {x[1]}, {x[2]}\n" for q, x in refs.items()), []
+    unit = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+    for c, (kind, (r, x), members) in enumerate(zip(kinds, refs.items(), on)):
+        cards += f"*NSET, NSET=F{c}\n" + "".join(f"{q},\n" for q in members)
+        cards += f"*RIGID BODY, REF NODE={r}, PIN NSET=F{c}\n" if kind == "R" else \
+            (f"*SURFACE, TYPE=NODE, NAME=S{c}\nF{c}, 1.\n*COUPLING, CONSTRAINT NAME=C{c}, REF NODE={r}, SURFACE=S{c}\n"
+             "*DISTRIBUTING\n")
+        rows += follow_rows(r, x, members, unit) if kind == "R" else \
+            distributing_rows(r, x, members, dict.fromkeys(members, 1.0))
+    moment = {4: 2., 5: -1.5, 6: 3.}
+    pull = {}
+    for d, v in moment.items():                 # (rows 4-6 of the first coupling: its rotation)
+        for q, c in rows[d - 1].items():
+            if q[0] != 90001:
+                pull[q] = pull.get(q, 0.0) + v * c
+    rows += follow_rows(90001, refs[90001], {90002: refs[90002]}, unit, True)
+    step = "*STEP\n*STATIC\n*CLOAD\n" + "".join(f"{q}, {d}, {v}\n" for q, d, v in zip(ends[-3:], (1, 2, 3), (2., -3., 4.)))
+    end = "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
+    return (head + cards + link + step + "".join(f"90001, {d}, {v}\n" for d, v in moment.items()) + end,
+            head + equations_on(rows, set(on[0]) | set(on[1])) + step
+            + "".join(f"{q}, {d}, {v:.12g}\n" for (q, d), v in pull.items() if v) + end)
+
+
+# (elements, the two node sets, their couplings, whether *MPC BEAM names node 90002 first): sizes at
+# which the equations' circle through the *RIGID BODY broke ccx's substitution
+JOINED_COUPLINGS = (((5, 5, 1), "opposite", "DD", True), ((4, 4, 4), "adjacent", "DD", True), ((9, 4, 1), "halves", "DD", False),
+                    ((6, 5, 1), "overlap", "DD", True), ((5, 5, 1), "same", "DR", True), ((5, 5, 1), "part", "DR", False))
 
 
 def truss_below_beams_deck(truss_first, step):
@@ -16059,7 +16129,7 @@ def check_linked_couplings(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
-@check("large_shared_coupling", "two *DISTRIBUTING couplings of 121 and 441 nodes on shared or joined reference nodes")
+@check("large_shared_coupling", "two *DISTRIBUTING couplings of 36 to 441 nodes on shared or joined reference nodes")
 def check_large_shared_coupling(ccx, env, tmp, shared):
     # --- large distributing couplings on shared or joined reference nodes --------------------
     # Their equations hold each other's eliminated DOFs; ccx substitutes them one term at a time
@@ -16067,10 +16137,15 @@ def check_large_shared_coupling(ccx, env, tmp, shared):
     # warned of a 'zero coefficient on the dependent side' without end, or solved another model
     # (4 % off at 121 nodes).  121 nodes a surface against the constraints written out as
     # equations on the surfaces' nodes; 441 nodes, where those would need gigabytes in ccx: both
-    # surfaces' mean motions (distributing_relations) agree at the reference nodes.
+    # surfaces' mean motions (distributing_relations) agree at the reference nodes.  36 and 81
+    # nodes, joined, with a moment on a reference node: the circle through the link's *RIGID BODY
+    # left nothing of a coefficient (100 % and 63 % off, exit code 0).
     out, ok = [], True
-    for n, link in ((10, ""), (10, "*MPC\nBEAM, 90002, 90001\n"), (20, ""), (20, "*MPC\nBEAM, 90002, 90001\n")):
+    for n, link in ((10, ""), (20, ""), *((k, "*MPC\nBEAM, 90002, 90001\n") for k in (5, 8, 10, 20))):
         text, faces, weights = facing_plates_deck(n, link)
+        moment = 500. if n < 10 else 0.
+        if moment:
+            text = text.replace("*CLOAD\n", f"*CLOAD\n90001, 5, {moment}\n")
         refs = (90001, (5., 5., 4.)), (90002, (5., 5., 5.)) if link else (90001, (5., 5., 4.))
         rel = [distributing_relations(faces[b], {q: weights[q] for q in faces[b]}, refs[b][1])[0] for b in (0, 1)]
         name = f"large_shared_{(n + 1) ** 2}{'_link' if link else ''}"
@@ -16090,13 +16165,16 @@ def check_large_shared_coupling(ccx, env, tmp, shared):
         if link:                        # node 90002 on a rigid arm of (0, 0, 1) from 90001
             u0 = [a + b for a, b in zip(u0, _cross(t0, (0., 0., 1.)))]
         err = max(max(abs(a - b) for a, b in zip(u0, u1)), 5. * max(abs(a - b) for a, b in zip(t0, t1))) / top
-        if n == 10:
+        if n <= 10:
             rows = [r for b in (0, 1) for r in distributing_rows(*refs[b], faces[b], {q: weights[q] for q in faces[b]})]
             rows += follow_rows(90001, refs[0][1], {90002: refs[1][1]}, ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)),
                                 True) if link else []
             hand = re.sub(r"(?s)\*COUPLING.*?\*DISTRIBUTING\n", "", text.replace(link, "") if link else text)
             hand = re.sub(r"(?m)^9000\d, .*\n", "", hand)
             hand = hand.replace("*MATERIAL,", equations_on(rows, set(weights)) + "*MATERIAL,")
+            if moment:                  # (the forces it puts on the first surface: rows[4], its rotation)
+                hand = hand.replace("*CLOAD\n", "*CLOAD\n" + "".join(
+                    f"{q}, {d}, {moment * c:.12g}\n" for (q, d), c in rows[4].items() if q != 90001 and c))
             with open(inp, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(hand)
             d, status, _ = run_ccx(ccx, env, inp)
@@ -16107,6 +16185,40 @@ def check_large_shared_coupling(ccx, env, tmp, shared):
         out.append(f"{(n + 1) ** 2} nodes {'joined' if link else 'shared'} {err:.1e}")
     print(f"{'PASS' if ok else 'FAIL'}  large_shared_coupling (two distributing couplings on one reference node, or on two "
           f"joined by *MPC BEAM): largest difference, of the largest displacement: " + ", ".join(out))
+    return 0 if ok else 1
+
+
+@check("joined_couplings", "couplings with joined reference nodes whose equations lead through a *RIGID BODY to themselves")
+def check_joined_couplings(ccx, env, tmp, shared):
+    # --- equations that lead to themselves through the MPCs ccx makes for a *RIGID BODY ------
+    # An *MPC BEAM between two reference nodes becomes a *RIGID BODY, whose MPCs ccx substitutes
+    # together with the couplings' equations.  In a circle through both, the coefficient left on
+    # an eliminated DOF cancelled: exit code 0 with results 20 to 170 % off, often without a
+    # word from ccx, or no end.  Each against the constraints written out on the surface nodes.
+    back, forth = "*MPC\nBEAM, 90001, 90002\n", "*MPC\nBEAM, 90002, 90001\n"
+    out, ok = [], True
+    for n, faces, kinds, link in JOINED_COUPLINGS:
+        res = []
+        for tag, text in zip(("src", "ref"), joined_couplings_decks(n, faces, kinds, forth if link else back)):
+            name = f"joined_{faces}_{kinds}_{n[0]}_{n[1]}_{tag}"
+            path = os.path.join(tmp, name + ".inp")
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            if tag == "src":
+                _, conv = convert(path, path[:-7] + "now.inp")
+                path = path[:-7] + "now.inp"
+            d, status, _ = run_ccx(ccx, env, path)
+            res.append(dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {})
+            shutil.rmtree(d, ignore_errors=True)
+        err = math.inf
+        if all(res):
+            top = max(abs(x) for v in res[1].values() for x in v)
+            err = max(abs(x - y) for q in res[1] for x, y in zip(res[0][q], res[1][q])) / top
+        good = err < 1e-6 and not conv.reduced_physics
+        ok = ok and good
+        out.append(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]} {err:.1e}" + ("" if good else " (off)"))
+    print(f"{'PASS' if ok else 'FAIL'}  joined_couplings (against the constraints written out, largest difference, of the "
+          f"largest displacement): " + ", ".join(out))
     return 0 if ok else 1
 
 
