@@ -14079,10 +14079,11 @@ def tie_nearest_gap(X, face, p):
     return d, at(s, t)[1]
 
 
-def tie_nearest_check(src_text, conv_text, u):
+def tie_nearest_check(src_text, conv_text, u, whole=False):
     """For each tie line of the source deck written as equations: (slave nodes within the
     converter's tolerance of their nearest master point (tie_nearest_gap), tied, tied beyond it,
-    untied within it, max |u_slave - u(nearest point)| / max |u|)."""
+    untied within it, max |u_slave - u(nearest point)| / max |u|).  ``whole``: the nodes of slave faces
+    of which half or more lies over the master too (Abaqus 2026, tie_overhang_s2s), by 8 x 8 points of each."""
     X, E, SU, TI = tie_deck_parts(src_text)
     tols = [float(t) for t in re.findall(r"tied by \*EQUATIONs, position tolerance ([0-9.eE+-]+)", conv_text)]
     terms = set()
@@ -14115,6 +14116,24 @@ def tie_nearest_check(src_text, conv_text, u):
             within.add(n)
             um = [sum(w * u[m][k] for w, m in zip(got[1], got[2])) for k in range(3)]
             err = max(err, math.dist(um, u[n]) / scale)
+        for e, f in SU[sl][1] if whole and SU[sl][0] != "NODE" else ():
+            sf = [E[e][1][i] for i in _HEX_FACES[f]]
+            if not 0 < len(within.intersection(sf)) < 4:
+                continue
+            P, over = [X[n] for n in sf], 0
+            a, b = ([P[i][k] - P[0][k] for k in range(3)] for i in (1, 3))
+            nrm = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+            nn = math.sqrt(sum(x * x for x in nrm))
+            for i, j in itertools.product(range(8), repeat=2):
+                q, t = (2 * i + 1) / 16, (2 * j + 1) / 16
+                p = [sum(w * x[k] for w, x in zip([(1 - q) * (1 - t), q * (1 - t), q * t, (1 - q) * t], P)) for k in range(3)]
+                near = [mf for mf in faces if min(math.dist(p, X[m]) for m in mf) <= tol + max(math.dist(X[mf[0]], X[m]) for m in mf)]
+                d, w, mf = min((tie_nearest_gap(X, mf, p) + (mf,) for mf in near), default=(math.inf, (), ()), key=lambda g: g[0])
+                foot = [sum(x * X[m][k] for x, m in zip(w, mf)) for k in range(3)]
+                off = abs(sum((foot[k] - p[k]) * nrm[k] for k in range(3))) / nn
+                over += d <= tol and d * d - off * off < 1e-6 * nn       # (straight over the master, not beside it)
+            if over >= 32:
+                within.update(n for n in sf if n not in mn)
         tied = {n for n in sn if n in terms and n not in mn}
         out.append((len(within), len(tied), len((tied - within) - band), len((within - tied) - band), err))
     return out
@@ -14220,7 +14239,9 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
                mapped_tie("wedge", adeg=70.0, tip=True).replace("PLATE, S2\n1, S6\n", "PLATE, S2\nPLATE, S6\n")))
     # (the nearest-point rows are node to surface: TYPE=NODE TO SURFACE; the default,
     # surface-to-surface weights on these linear faces, ties the same nodes, the answer within
-    # 1e-3 of it — no conforming reference exists for these shapes: tie_s2s_weights has them)
+    # 1e-3 of it — no conforming reference exists for these shapes: tie_s2s_weights has them —, and
+    # where the overhang's outer faces lie on the master by half, their outer nodes too, as Abaqus
+    # does: a longer joint, whose answer abaqus_tie_overhang compares with Abaqus')
     for what, deck0 in shapes:
       # (the master block held at its whole base: overhang_tie holds one edge, a mechanism whose
       # answers two weightings cannot be compared by)
@@ -14239,19 +14260,21 @@ def check_tie_equations_nearest(ccx, env, tmp, shared):
             continue
         with open(os.path.join(tmp, f"{tag}.inp"), encoding="utf-8") as fh:
             conv = fh.read()
-        got = tie_nearest_check(deck, conv, u)
+        got = tie_nearest_check(deck, conv, u, whole=form == "s2s")
         if form == "n2s":
-            n2s_u = u
+            n2s_u, n2s_tied = u, [t for _w, t, _b, _m, _e in got]
             ok = bool(got) and all(w == t and b == 0 and m == 0 and e < 1e-6 for w, t, b, m, e in got)
             off = ""
         else:
             sc = max(math.sqrt(sum(x * x for x in v)) for v in n2s_u.values()) or 1.0
             apart = max(math.dist(u[n], n2s_u[n]) for n in u if n in n2s_u) / sc
-            ok = bool(got) and all(w == t and b == 0 and m == 0 for w, t, b, m, e in got) and apart < 1e-3
-            off = f"; surface-to-surface weights {apart:.1e} from node to surface"
+            more = sum(t for _w, t, _b, _m, _e in got) - sum(n2s_tied)
+            ok = bool(got) and all(w == t and b == 0 and m == 0 for w, t, b, m, e in got) and (apart < 1e-3 or more > 0)
+            off = f"; surface-to-surface weights {apart:.1e} from node to surface" + (
+                f", {more} more node(s) tied, of faces half on the master" if more else "")
         ok = ok and not any(ln.startswith("*TIE") for ln in conv.splitlines())
         print(f"{'PASS' if ok else 'FAIL'}  tie_equations_nearest ({what}, {form}): " + "; ".join(
-            f"{t} of {w} within the tolerance tied, {b} beyond it tied, {m} within it untied" +
+            f"{t} of {w} within the tolerance{'' if form == 'n2s' else ' or on a face half on the master'} tied, {b} beyond it tied, {m} within it untied" +
             (f", nearest-point difference {e:.1e}" if form == "n2s" else "") for w, t, b, m, e in got) + off)
         failures += 0 if ok else 1
     # a shell master: the blocks tied to its sides through rigid offsets; the soft shell's shear

@@ -15893,6 +15893,8 @@ def test_attribute_owners():
                          "mass's (_Mesh) and the explicit mass scaling's (_mass_scaled_material)",
         "_rf_lost": "the nodes a helper node's spring force reaches through an equation, which no "
                     "RF print can add up: the springs' (_Mesh) and the connectors' (_Constraints)",
+        "_ignored": "the *BOUNDARY conditions dropped as Abaqus drops them, by constraint, which one warning "
+                    "lists: the couplings' (_Constraints) and the other constraints' (_Output)",
     }
     import ast
     with open(A.__file__, encoding="utf-8") as fh:
@@ -36154,14 +36156,51 @@ def test_one_master_node_with_rounded_coordinates():
         text = " ".join(rep.text().split())
         assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s)" in text and not conv.reduced_physics, (digits, text)
         assert len([ln for ln in _bc_lines(body) if ln.endswith("0.02")]) == 1, digits
-        ws = conv.summary().tie_equations[0]["rows"]
-        assert sum(len(rw) == 2 for rw in ws) == 16 * 3, digits             # (16 of the 49 on master nodes)
+        ws = [[(m, -c) for m, _d, c in rw[1:]] for rw in conv.summary().tie_equations[0]["rows"]]
+        assert sum(A.Converter._one_master(w) is not None for w in ws) == 16 * 3, digits    # (16 of the 49 on master nodes)
+        # (the rows keep the weights of rounding, but none is eliminated by one: ccx would divide by it)
+        assert max(abs(c / rw[0][2]) for rw in _eq_rows(body) for _n, _d, c in rw) < 1.001, digits
     # a hundredth of a face off: several masters (the reach of the rule)
     text = " ".join(convert_str(_nested_blocks(8, off=0.005))[2].text().split())
     assert "*BOUNDARY dropped on 3 DOF(s) of 3 node(s)" in text, text
     one = A.Converter._one_master
     assert one([(1, 0.9995), (2, 5e-4)]) == 1 and one([(1, 0.995), (2, 5e-3)]) is None and one([]) is None
     assert one([(1, 0.6), (1, 0.4), (2, -9e-4)]) == 1 and one([(1, 0.5), (2, 0.5)]) is None
+
+
+def test_skewed_slave_faces_keep_their_small_weights():
+    # a skewed slave face with a corner on a master corner: the fit gives that node true weights of 2e-4 on others,
+    # which the patch test needs (2.4e-5 off in ccx without them, 2e-7 with them: tie_s2s_weights)
+    import validate_with_ccx as V
+    text, xyz = V.s2s_deck("patch", "z", skew=0.2)
+    rows = [rw for rw in convert_str(text)[1].summary().tie_equations[0]["rows"]]
+    small = 0
+    for rw in rows:
+        for k in (0, 1):                        # (a linear field: exact, every weight kept)
+            assert abs(sum(c * xyz[n][k] for n, _d, c in rw)) < 1e-8, rw
+        others = [abs(c) for _n, _d, c in rw[1:]]
+        small += 1e-6 < max(sorted(others)[:-1], default=0.0) < 1e-3
+    assert small, "no node on a master corner with small weights beside it: the test shows nothing"
+
+
+def test_slave_face_partly_on_two_layers_of_the_master():
+    # a tongue between two plates, its faces a quarter over them; the master has both faces of both plates, so two
+    # layers of it face each side of the tongue: counted twice, the quarter was half a face, "tied whole", and the
+    # adjusted nodes turned the elements over (ccx: nonpositive jacobian).  Nearest-point rows, as for a face that
+    # lies on the master twice as a whole; the outer nodes stay free
+    import validate_with_ccx as V
+    body, conv, rep = convert_str(V.mapped_tie("slot"))
+    text = " ".join(rep.text().split())
+    assert "24 slave node(s) tied" in text and "half or more" not in text, text
+    # in plane strain: two parallel master edges 0.05 apart below a slave edge a quarter on them
+    c = A.Converter.__new__(A.Converter)
+    c.geom = type("Geom", (), {})()
+    c.geom.nodes = {1: (0.0, 0.0, 0.0), 2: (1.0, 0.0, 0.0), 3: (0.0, -0.05, 0.0), 4: (1.0, -0.05, 0.0),
+                    11: (0.75, 0.02, 0.0), 12: (1.75, 0.02, 0.0)}
+    two = c._averaged_edge_weights([[11, 12]], [[1, 2], [3, 4]], 0.2, False)
+    assert two[0] == {} and two[1] == set(), two
+    one = c._averaged_edge_weights([[11, 12]], [[1, 2]], 0.2, False)
+    assert one[1] == set() and 12 in one[3], one
 
 
 def _quadratic_blocks(ns, typ="C3D20"):

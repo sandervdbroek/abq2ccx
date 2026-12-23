@@ -40622,7 +40622,6 @@ class _Constraints:
                         match[n] = m0
                 N = _shape("area", len(fn), a, c)[0]
                 near = [(fn[j], N[j]) for j in range(len(fn)) if abs(N[j]) > 1e-9]
-                near = [x for x in near if x[0] == self._one_master(near)] or near
                 s = sum(w for _, w in near)
                 if at is not None:
                     # (the row's point: within a quarter of the tolerance of the master, or where a face
@@ -40637,11 +40636,6 @@ class _Constraints:
                         diff[m] = diff.get(m, 0.0) + w
                     plain = plain and max(map(abs, diff.values())) < 1e-6
                 fit = fit or [(m, w / s, off) for m, w in near]
-            one = self._one_master([(m, w) for m, w, _o in fit])
-            if one is not None and len(fit) > 1:    # (a node on a master node but for rounded coordinates)
-                t = sum(w for m, w, _o in fit if m == one)
-                fit = [(m, w / t, o) for m, w, o in fit if m == one]
-                at = tuple(sum(w * (xyz[m][k] + o[k]) for m, w, o in fit) for k in range(3))
             arm: Vec = (0.0, 0.0, 0.0)
             if n in flat and d > flat[n] and (reach or not adjust):
                 # (off the face: tied through a rigid offset, at a knot)
@@ -40868,7 +40862,6 @@ class _Constraints:
             else:
                 dist[n] = (False, d)
                 ws = [(m, w) for m, w in zip(fn, N) if abs(w) > 1e-9]
-                ws = [x for x in ws if x[0] == self._one_master(ws)] or ws
                 s = sum(w for _, w in ws)
                 ties[n] = {m: w / s for m, w in ws}
                 near_pt = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
@@ -40877,9 +40870,6 @@ class _Constraints:
                     fit, off_master = {}, off_master + 1
                 fell += s2s and not fit
                 ties[n] = fit or ties[n]
-            one = self._one_master(list(ties[n].items()))
-            if one is not None:                     # (a node on a master node but for rounded coordinates)
-                ties[n] = {one: 1.0}
             q = tuple(sum(w * xyz[m][k] for m, w in ties[n].items()) for k in range(3))
             if math.dist(q, xyz[n]) > 1e-9 * tol:
                 if not adjust and self._nl_any:
@@ -40918,7 +40908,8 @@ class _Constraints:
         possibly more than once) follows, or None where it follows several.  The one rule for every
         decision that hangs on it (nodal identities, a slave's *BOUNDARY handed on or ignored, ties left
         to ccx's *TIE): the other nodes' weights are below TIE_ONE_NODE, as those of a point that far, in
-        face sizes, from the node are."""
+        face sizes, from the node are.  The rows keep them: a skewed slave face on a like corner has true
+        weights of 2e-4, which the patch test needs."""
         sums: Dict[int, float] = {}
         for m, w in ws:
             sums[m] = sums.get(m, 0.0) + w
@@ -41039,7 +41030,7 @@ class _Constraints:
         -> ({node: [(master node, weight, the master face's offset)]}; the nodes of the faces so tied;
         those of them on faces that reach beyond the master; the slave faces that took part; the nodes of
         faces with less than half on the master).  A node
-        without a face that counts, or with one that lies on the master twice or is degenerate, gets no
+        without a face that counts, or with one that lies on the master twice (in part too) or is degenerate, gets no
         weights here: its node-to-surface row stays."""
         xyz = self.geom.nodes
         parts: Dict[int, List[Tuple[float, float, Dict[Tuple[int, Vec], float]]]] = {}
@@ -41102,8 +41093,11 @@ class _Constraints:
             if not on:
                 continue
             covered = sum(w for _x, w, _j in pts)
-            if covered > (1.0 + 1e-9) * area:
-                bad.update(sf)                      # (on the master twice)
+            rest = [S[:kc]] if covered < (1.0 - 1e-9) * area else []    # (the part beyond the master)
+            for o in on if rest else ():
+                rest = [q for r in rest for q in clip_outside(r, o[1]) if polygon_area(q) > 1e-12 * area]
+            if covered + sum(map(polygon_area, rest)) > (1.0 + (1e-6 if rest else 1e-9)) * area:
+                bad.update(sf)                      # (on the master twice, all of it or a part)
                 continue
             at = [(face_shape(len(faces[on[o][0]][0]), *on[o][2](x)), x, w, o) for x, w, o in pts]
             steep = any(vdot(mn[o[0]], ns) > -math.cos(math.radians(30.0)) for o in on)
@@ -41119,11 +41113,8 @@ class _Constraints:
                     if steep or share < self.TIE_FACE_COUNTS - self.TIE_ONE_NODE:
                         continue
                 wide.update(sf)
-                rest = [S[:kc]]                     # (beyond the master: its nearest face, extended)
                 straight: Dict[int, Callable] = {}
-                for _j, poly, _nat, _h in on:
-                    rest = [q for r in rest for q in clip_outside(r, poly) if polygon_area(q) > 1e-12 * area]
-                for q in rest:
+                for q in rest:                      # (beyond the master: its nearest face, extended)
                     mids = [((q[i][0] + q[(i + 1) % len(q)][0]) / 2, (q[i][1] + q[(i + 1) % len(q)][1]) / 2)
                             for i in range(len(q))]
                     m = (sum(x[0] for x in q) / len(q), sum(x[1] for x in q) / len(q))
@@ -41227,8 +41218,8 @@ class _Constraints:
                 continue
             spans.sort()
             covered = sum(hi - lo for lo, hi, _o in spans)
-            if covered > (1.0 + 1e-9) * size:
-                bad.update(se)                      # (on the master twice)
+            if any(b[0] < a[1] - 1e-6 * size for a, b in zip(spans, spans[1:])) or covered > (1.0 + 1e-9) * size:
+                bad.update(se)                      # (on the master twice, all of it or a part)
                 continue
 
             def points(lo: float, hi: float) -> List[Tuple[float, float]]:
@@ -41345,15 +41336,17 @@ class _Constraints:
                 f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
                 f"within the position tolerance of their nearest master point" +
                 (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
-                 f"master averaged over each node's slave faces; " +
-                 (f"measured on Abaqus 2026 on such faces, reference case {plan['case']})" if plan["case"] else
-                  "by analogy with the faces measured on Abaqus 2026, not measured for these)") +
+                 f"master averaged over each node's slave faces" +
+                 (")" if not plan["s2s_nodes"] else
+                  f"; measured on Abaqus 2026 on such faces, reference case {plan['case']})" if plan["case"] else
+                  "; by analogy with the faces measured on Abaqus 2026, not measured for these)") +
                  (f", {plan['over']} of them beyond the master's edge or the tolerance, on slave faces of "
                   f"which half or more lies within it (Abaqus: 'a significant portion'; measured on Abaqus 2026 on "
                   f"C3D8 faces, reference case tie_overhang_s2s)" if plan["over"] else "") +
                  (f", {plan['fell']} node to surface (u = sum N_i u_i at its nearest point: {plan['off_master']} whose "
                   f"averaged point lies farther than a quarter of the position tolerance from the master, a slave "
-                  f"coarser than its curved master; the others on slave faces of which less than {self.TIE_FACE_COUNTS:g} lies on it)"
+                  f"coarser than its curved master; the others on slave faces of which less than {self.TIE_FACE_COUNTS:g} lies on it, or that "
+                  f"lie on two layers of it)"
                   if plan["fell"] else "")
                  if plan["s2s"] else f" (u = sum N_i u_i of that face, Abaqus' node-to-surface rule"
                  f"{': ' + plan['why_n2s'] if plan['why_n2s'] else ''})") +
@@ -52226,7 +52219,8 @@ class _Output:
                             for d in dofs:
                                 self._inactive_bcs.setdefault((n, d), "a *TIE (a slave node with several master nodes)")
                         elif not any(m in self._transformed for m in (n, *ws)):
-                            self._tied_to_one.update({(n, d): (m, d) for m in ws for d in dofs})
+                            m = self._one_master(list(ws.items()))
+                            self._tied_to_one.update({(n, d): (m, d) for d in dofs})
         for mode, arg in self._mpc_plan.values():
             if mode in ("pin", "tie"):
                 for dep, ind in arg:
@@ -55987,13 +55981,19 @@ class _PostPasses:
                 return g
             return None
         cands: List[List[Tuple[int, int]]] = []
+
+        def least(k: Tuple[int, int]) -> float:
+            """The least size, of the largest, of a coefficient to eliminate by in an equation whose first DOF is
+            ``k``: a tie slave's condition goes to the one master node it follows (_one_master), not to
+            one with a weight of rounding (1e-7: ccx would solve with its inverse)."""
+            return self.TIE_ONE_NODE if k in self._tied_to_one else 1e-9
         for _, terms in eqs:
             dofs = [(n, d) for n, d, _ in terms]
             try:
                 big = max(abs(pf(c)) for _, _, c in terms)
                 twice = repeated(dofs)
                 cands.append([(n, d) for n, d, c in terms if (n, d) not in taken and
-                              (n, d) not in twice and abs(pf(c)) > 1e-9 * big])
+                              (n, d) not in twice and abs(pf(c)) > least(dofs[0]) * big])
             except ValueError:
                 cands.append([])
         assign = self._match_dependents(eqs, cands, transformed)
@@ -56093,7 +56093,7 @@ class _PostPasses:
             order = ([assign[e]] if e in assign else []) + \
                 sorted(dofs, key=lambda k: k[1] <= 3 and k[0] in transformed)
             dep = next((k for k in order if k not in taken and k not in accepted and
-                        k not in twice and abs(coef[k]) > tol and
+                        k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
                         (res is None or abs(res.get(k, 0.0)) > tol) and
                         ccx_pick(k, coef) is not None), None)
             if dep is not None:

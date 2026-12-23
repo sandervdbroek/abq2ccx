@@ -388,7 +388,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   position tolerance of two masters is warned of: by its manual, Abaqus/Standard enforces one of two ties
   whose rows share a master node, not saying which, and stops with an error otherwise. Not measured.
   A row of five `C3D8` on two masters that meet under one of them, the slave face's displacement beside
-  the joint: 2.17e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
+  the joint: 2.19e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
 
 * **A shell or beam held by its tied edge or end alone is named.** A tie to solids carries translations
   only (by its manual Abaqus ties rotations where both surfaces have them; not measured for an edge), so a
@@ -431,8 +431,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     "numerical singularity" and goes on, measured on models that are free to move, not on this case.
   * A slave node counts as following one master node when it lies within a thousandth of a master face of
     it, so coordinates written with 6 to 8 digits, or moved by an instance, do not cost it its condition
-    (each of its other master nodes has a weight under 1e-3). The same limit decides which ties are
-    written as nodal identities, u = u_m (1e-4 before). Where Abaqus draws this line is not measured.
+    (each of its other master nodes has a weight under 1e-3; the equation keeps those weights). The same
+    limit decides which ties are written as nodal identities, u = u_m (1e-4 before). Where Abaqus draws
+    this line is not measured.
   * A step whose only load is such a condition has none, in Abaqus too: warned, no longer flagged as
     reduced physics.
   * Reference cases against Abaqus 2026, before and now, on ccx 2.23 and 2.24: `bc_on_dependent`,
