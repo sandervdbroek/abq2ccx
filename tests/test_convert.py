@@ -16012,7 +16012,8 @@ def test_no_planner_reads_a_fact_only_a_later_planner_writes():
     # (_rotation_users calls _coupling_groups without live=True, the only branch reading them)
     known |= {("_plan_pretension_cuts", a) for a in ("_kin_dyn", "_kin_twist_eq", "_linear_rigid",
                                                       "_plane_only", "_kin_linked")}
-    known |= {("_plan_shared_ref_couplings", a) for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked")}
+    known |= {(m, a) for m in ("_plan_shared_ref_couplings", "_plan_rotation_couplings")
+              for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked")}
     # (likewise; and _tie_equation_plan returns its dry run before it reads the last two)
     known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked",
                                                        "_held_moves", "_tie_elim")}
