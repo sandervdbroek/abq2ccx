@@ -26043,14 +26043,18 @@ def check_buckle_springs(ccx, env, tmp, shared):
 
 def abaqus_axi_deck(line, step="Static", typ="CAX4", rho=1.0, nl=""):
     """A stiff ring (r 1 to 2, 1 high, nu 0) held in its two lower nodes by the springs or dashpots of ``line``;
-    1 on each of them along the axis."""
+    1 on each of them along the axis.  In a *DYNAMIC deck also a CAX4 far off with all its nodes held: of one-point
+    elements (CAX4R) alone ccx 2.24 reads past its arrays there (allocation.f sizes them for one point, the mass is
+    integrated at eight): a wrong number or a crash now and then, on every run with guarded memory; not with it."""
     card = {"Static": ["*STATIC", "1., 1."], "Frequency": ["*FREQUENCY", "1"],
             "Dynamic": ["*DYNAMIC, DIRECT", "0.01, 1."]}[step]
+    far = ["*NODE, NSET=FAR", "21, 50., 50.", "22, 51., 50.", "23, 51., 51.", "24, 50., 51.", "*ELEMENT, TYPE=CAX4, ELSET=EFAR",
+           "21, 21, 22, 23, 24", "*SOLID SECTION, ELSET=EFAR, MATERIAL=M"] if step == "Dynamic" else []
     return "\n".join([
         "*NODE, NSET=NALL", "1, 1., 0.", "2, 2., 0.", "3, 1., 1.", "4, 2., 1.", "*NODE, NSET=GR", "11, 1., -1.",
-        "12, 2., -1.", f"*ELEMENT, TYPE={typ}, ELSET=EALL", "1, 1, 2, 4, 3", *line, "*MATERIAL, NAME=M", "*ELASTIC",
+        "12, 2., -1.", f"*ELEMENT, TYPE={typ}, ELSET=EALL", "1, 1, 2, 4, 3", *far, *line, "*MATERIAL, NAME=M", "*ELASTIC",
         "100000000., 0.", "*DENSITY", f"{rho}", "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*NSET, NSET=LOW", "1, 2",
-        "*AMPLITUDE, NAME=ON", "0., 1., 9., 1.", "*BOUNDARY", "GR, 1, 2", *(["LOW, 1, 1"] if step != "Static" else []),
+        "*AMPLITUDE, NAME=ON", "0., 1., 9., 1.", "*BOUNDARY", "GR, 1, 2", *(["LOW, 1, 1"] if step != "Static" else []), *(["FAR, 1, 2"] if far else []),
         f"*STEP, INC=200{nl}", *card, *([] if step == "Frequency" else [
             "*CLOAD" + (", AMPLITUDE=ON" if step == "Dynamic" else ""), "LOW, 2, 1.",
             "*NODE PRINT, NSET=LOW, FREQUENCY=100", "U"]), "*END STEP", ""])
@@ -26062,7 +26066,7 @@ def abaqus_axi_deck(line, step="Static", typ="CAX4", rho=1.0, nl=""):
        "of Abaqus' two displacements")
 def check_abaqus_axi_spring(ccx, env, tmp, shared):
     # the tolerances are the printed digits of ccx, and 2e-3 for the time integration of the dynamic steps; the
-    # ring is a CAX4R there, whose mass ccx has right in *DYNAMIC (a CAX4's is half)
+    # ring is a CAX4R there, whose mass ccx has right in *DYNAMIC (a CAX4's is half; abaqus_axi_deck: the held CAX4)
     def two(kind, card, *data):
         one = kind in ("SPRING1", "DASHPOT1")
         return [f"*ELEMENT, TYPE={kind}, ELSET=S", "2, 1" + ("" if one else ", 11"), "3, 2" + ("" if one else ", 12"),
