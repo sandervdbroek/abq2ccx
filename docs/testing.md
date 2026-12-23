@@ -548,10 +548,10 @@ its version, as `--run` converts), for 2.23 without one: the manifest's flags ar
 
 **Results on ccx 2.23** (conda-forge's build 2; on ccx 2.24, built from its sources, every
 gated deck gives the same outcome, `tools/corpus_census.py` at 1.8.0): all 1052 decks convert with no dangling
-reference. 246 are gated `expect_solve`: **181 solve the deck's own physics**; 14 are
+reference. 246 are gated `expect_solve`: **180 solve the deck's own physics**; 14 are
 `source_unloaded`, two are `solver_differs` (a snap-fit insert that only contact holds drifts
 out of its buckle; a plate pushed about 1240 times past its buckling load, whose lowest factors
-ccx's `*BUCKLE` does not return) and 58 (8 of them also unloaded, 1 also `solver_differs`) are `reduced_physics` — concrete damaged
+ccx's `*BUCKLE` does not return) and 59 (8 of them also unloaded, 1 also `solver_differs`) are `reduced_physics` — concrete damaged
 plasticity (2), UHARD / VUHARD hardening (2), field-dependent elasticity set by USDFLD or a
 user field (3), Chaboche back-stresses (3), `HOURGLASS=ENHANCED` (1), `CPE4H` (2),
 `CPS6M`/`CPE6M` (4), `C3D10M`/`C3D10HS` (2), `STRI3` (2), linear circular-section beams run as
@@ -561,7 +561,7 @@ through hourglass stiffness (13), `CPS4R` elements five times as wide as their t
 hourglass stiffness that thin depth inflates (1), `CPE4` / `CAX4` / `C3D8` of a plastic or
 nearly incompressible material, which lock (7), `S3R` shells, which ccx runs as one locking
 `C3D6` wedge (3), plastic shell sections, which ccx integrates at 2 Gauss points through the
-thickness (2). 221 mesh-only
+thickness (2), a `*FREQUENCY` step after a pressure step, where ccx counts the pressure's load stiffness twice (1). 221 mesh-only
 decks are accepted. The other 585 stop first on, or (the last row) run without, what they need:
 
 | Decks | First blocker |

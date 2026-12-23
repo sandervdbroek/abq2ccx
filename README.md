@@ -119,8 +119,8 @@ checks, `--only` runs some of them, and [testing](https://github.com/sandervdbro
 A **corpus of 1052 genuine Abaqus decks** — 1022 from about 180 public repositories (CAE
 exports, UMAT and UEL decks, explicit and coupled models, …) and 30 NAFEMS benchmark decks of
 the Abaqus 2017 documentation — is fetched on demand and run through convert → integrity check
-→ ccx. On ccx 2.23 all 1052 convert with no dangling reference; **181 solve the deck's own
-physics**; 65 more solve but stay out of that count — 14 load nothing in the source deck, 58
+→ ccx. On ccx 2.23 all 1052 convert with no dangling reference; **180 solve the deck's own
+physics**; 66 more solve but stay out of that count — 14 load nothing in the source deck, 59
 (8 of them also unloaded) solve a model with reduced physics, and two (one also reduced) converge to solutions
 that are not the deck's (a part that only contact holds drifts away in ccx; a plate pushed far past
 its buckling load, whose lowest factors ccx's `*BUCKLE` does not return) — and 221 mesh-only

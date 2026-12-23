@@ -315,6 +315,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   (section axes, free reference nodes, distributing couplings, connector helper nodes, ...), and
   the unit tests read those instead of private attributes.
 
+* **Corpus.** `marcello_gori_with_prestress` is recorded as `reduced_physics`: its `*FREQUENCY` step
+  follows a pressure step, where ccx counts the pressure's load stiffness twice on the faces that are
+  not square to a global axis (flagged since the frequency warning above). Its converted cards are
+  unchanged. The corpus now has 180 decks that solve the deck's own physics and 59 that solve with
+  reduced physics.
+
 ## 1.8.1 (November 2026)
 
 ### Overview
