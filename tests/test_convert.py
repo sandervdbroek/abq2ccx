@@ -36092,6 +36092,27 @@ def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 
             "*Boundary\n1, 1, 2\n*Step\n*Static\n*End Step\n"), low
 
 
+def test_the_seam_of_two_master_blocks_is_not_decided_by_rounding():
+    # one master surface of two blocks that meet below a slave face: overlapping by 1e-7 they lay "on the master
+    # twice" and the face's nodes fell back to nearest-point weights (ccx: 5 % off), a gap of 1e-7 did not
+    def rows(over, flat):
+        text, _low = _row_on_two("*Surface, name=SAB\nMA, S5\nMB, S5\n*Tie, name=T\nSS, SAB\n".replace("S5", "S3" if flat else "S5"),
+                                 masters=((0.0, 1.05), (1.05 - over, 2.0)), flat=flat)
+        _body, conv, rep = convert_str(text)
+        eqs = conv.summary().tie_equations[0]["rows"]
+        return {rw[0][:2]: {(n, d): c for n, d, c in rw[1:]} for rw in eqs}, " ".join(rep.text().split())
+    for flat in (False, True):
+        want, words = rows(0.0, flat)
+        n = 6 if flat else 12
+        assert f"{n} with surface-to-surface weights" in words
+        for over in (1e-7, -1e-7, 1e-5, 2e-4):                  # (2e-4: half a thousandth of a slave face)
+            got, words = rows(over, flat)
+            assert f"{n} with surface-to-surface weights" in words, (over, words)
+            assert got.keys() == want.keys()
+            assert max(abs(got[k].get(m, 0.0) - want[k].get(m, 0.0)) for k in want for m in {**got[k], **want[k]}) < 5 * abs(over) + 1e-9
+        assert f"{n} with surface-to-surface weights" not in rows(0.02, flat)[1]        # (two layers there)
+
+
 def test_a_slave_node_is_tied_once():
     # one slave surface tied to two masters: the slave face over the joint lies mostly on A, so the overhang rule would
     # tie its far nodes to A as well as to B, on which they lie.  Abaqus/Standard enforces one tie on a node: here the

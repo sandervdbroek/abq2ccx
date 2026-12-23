@@ -41131,8 +41131,9 @@ class _Constraints:
             rest = [S[:kc]] if covered < (1.0 - 1e-9) * area else []    # (the part beyond the master)
             for o in on if rest else ():
                 rest = [q for r in rest for q in clip_outside(r, o[1]) if polygon_area(q) > 1e-12 * area]
-            if covered + sum(map(polygon_area, rest)) > (1.0 + (1e-6 if rest else 1e-9)) * area:
-                bad.update(sf)                      # (on the master twice, all of it or a part)
+            if covered + sum(map(polygon_area, rest)) > (1.0 + self.TIE_ONE_NODE) * area:
+                bad.update(sf)                      # (on the master twice, all of it or a part; not a seam of two
+                #                                     blocks that overlap by the digits of their coordinates)
                 continue
             at = [(face_shape(len(faces[on[o][0]][0]), *on[o][2](x)), x, w, o) for x, w, o in pts]
             steep = any(vdot(mn[o[0]], ns) > -math.cos(math.radians(30.0)) for o in on)
@@ -41253,7 +41254,8 @@ class _Constraints:
                 continue
             spans.sort()
             covered = sum(hi - lo for lo, hi, _o in spans)
-            if any(b[0] < a[1] - 1e-6 * size for a, b in zip(spans, spans[1:])) or covered > (1.0 + 1e-9) * size:
+            if any(b[0] < a[1] - self.TIE_ONE_NODE * size for a, b in zip(spans, spans[1:])) or \
+                    covered > (1.0 + self.TIE_ONE_NODE) * size:
                 bad.update(se)                      # (on the master twice, all of it or a part)
                 continue
 

@@ -378,8 +378,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   up to 0.5 and free from 0.6 on, as now. A face less than half on the master ties no node, but Abaqus still
   counts it in the average of its nodes on the master when 0.4 of it lies there, and no longer at 0.2; the
   converter counts it from 0.3 on, a choice. The node beside the edge is then at most 0.017 off Abaqus' in the
-  eight runs. Plane and quadratic faces go by analogy; the note counts the free nodes of such faces apart. New
-  check `abaqus_tie_overhang`.
+  eight runs. Plane and quadratic faces go by analogy; the note counts the free nodes of such faces apart. Two
+  master blocks in one surface that meet below a slave face may overlap by up to a thousandth of it, so the
+  last digits of their coordinates do not decide (nearest-point weights before where they overlapped by
+  1e-7, 5 and 10 % off in two probes; a gap of 1e-7 gave the averaged ones). New check `abaqus_tie_overhang`.
 
 * **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
   edge, could tie a node twice, which also tied the two masters to each other there. The nearest master
