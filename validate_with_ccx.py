@@ -2576,7 +2576,10 @@ def sheet_sphere_deck(typ, n=16, t=0.01, p=1.0, load="P", offset=None, nlgeom=Fa
     lines += ["*Material, name=M", "*Elastic", f"100000., {nu:g}", sec, f"{t:g}"]
     lines += [] if load == "P" else ["*Surface, name=INNER", f"SPHERE, {load}"]
     lines += ["*Step" + (", nlgeom, inc=100" if nlgeom else ""), "*Static"] + (["0.1, 1."] if nlgeom else [])
-    lines += ["*Boundary", "SYM1, 1, 1", "SYM2, 2, 2", "SYM3, 3, 3"]
+    # (with an OFFSET the rotations too: held along the plane only, at the reference surface, the membrane force
+    # of the midsurface turns the edge, in Abaqus and in bricks held on that face: 2.2 times the displacement)
+    lines += ["*Boundary"] + (["SYM1, XSYMM", "SYM2, YSYMM", "SYM3, ZSYMM"] if offset else
+                              ["SYM1, 1, 1", "SYM2, 2, 2", "SYM3, 3, 3"])
     lines += ["*Dload"] + [f"{s}, P, {p:g}" for s in (["SPHERE"] if sets == 1 else ["SPH1", "SPH2"])] \
         if load == "P" else \
         ["*Dsload", f"INNER, P, {-p if load == 'SPOS' else p:g}"]
@@ -22946,7 +22949,13 @@ def check_t123(ccx, env, tmp, shared):
     # a gradient on OFFSET shells: ccx gave the mid-thickness nodes the reference surface's
     # temperature (the mean 2/3 g e t off: U1 -3.33e-3 for -1e-2 at T 0); the converter writes
     # T - 2/3 g e t.  Against the same solid as a mid-surface shell (nodes at z = -0.05, T 5),
-    # unloaded (a load on the reference surface would bend the offset shell)
+    # unloaded (a load on the reference surface would bend the offset shell).  The offset one is held at
+    # its reference surface: where it turns by 0.05 (alpha g / 2 over the unit length between the
+    # supports) its midsurface, which ccx prints, moves along x and y by 0.05 x t / 2 = 0.0025.
+    # ccx's shell is a solid, whose half thickness grows by alpha 5 t / 2 = 0.00025 between nodes 1 and 3,
+    # held at the reference surface, and the midsurface; node 9, held along the normal only, is held at the
+    # midsurface.  So the plate tilts by that over its width 1 (0.25 % of U3; no stress; in Abaqus a shell's
+    # normal displacement is one value through the thickness)
     for typ in ("S8R", "S8"):
         runs = [review_run(gradient_plate_deck("0.", gradient_step(f"*TEMPERATURE\nNALL, {t}, 100.\n", 0.0),
                                                typ, off, z), f"offset_gradient_{typ.lower()}{k}",
@@ -22956,11 +22965,14 @@ def check_t123(ccx, env, tmp, shared):
         if ok:
             # (the corners: the S8R strip's midside nodes 4 and 12 swing sideways in a mode its
             # reduced integration leaves nearly free, 2.1e-3 in both decks, 1.8e-5 apart)
-            err, moved = same_u(runs, [1, 3, 5, 9, 11, 13])
-            ok = err <= 1e-7 * moved and moved > 1e-3
+            twin = {n: [runs[1][n][0] + 0.0025, runs[1][n][1] + 0.0025 + 0.00025 * 0.05,
+                        runs[1][n][2] - 0.00025 * (1 - y)] for n, y in ((5, 0), (11, 1), (13, 1))}
+            err, moved = same_u([runs[0], twin], [5, 11, 13])
+            ok = err <= 1e-6 * moved and moved > 1e-3
             print(f"{'PASS' if ok else 'FAIL'}  offset_gradient_{typ.lower()} ({typ} plate, OFFSET=0.5, "
-                  f"(10, 100)): corners as its mid-surface twin at (5, 100) ({err:.1e} apart; U1 "
-                  f"{runs[0][5][0]:.7g} = alpha T_mid x, U3 {runs[0][5][2]:.7g}; before U1 0.01667)")
+                  f"(10, 100)): corners as its mid-surface twin at (5, 100), moved as its supports at "
+                  f"the reference surface turn ({err:.1e} apart; U1 {runs[0][5][0]:.7g} = alpha T_mid x "
+                  f"+ 0.0025, U3 {runs[0][5][2]:.7g})")
         failures += 0 if ok else 1
 
     # a point mass on a node of no other element: ccx never moved it in *DYNAMIC (u = 0); the
