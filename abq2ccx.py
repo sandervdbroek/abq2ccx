@@ -11980,7 +11980,8 @@ class _Mesh:
                          f"solid 0.2-2.6 % off, a solid face on a shell master 4 %, a shell T joint "
                          f"20-24 %.", once=True)
         cure = ("Merge the meshes there, or join each slave node to the master node at its place by *MPC, BEAM: "
-                "that holds the rotation, as Abaqus' tie does.")
+                "that holds the rotation, as Abaqus' tie does (S8R shells that lie apart: the corner nodes only, "
+                "since ccx's answer is far too stiff with the midside nodes joined as well).")
         if joint == "hinge":
             self.report.warn(f"{what}: this joint turns freely in ccx. The slave nodes ({slave}) lie in one row, and "
                              f"ccx ties their displacements only, so the row is a hinge; Abaqus ties the rotations "
@@ -41952,7 +41953,7 @@ class _Constraints:
         for n in sorted((tied & plain) - set(need)):
             if turns(n, (1, 2, 3), states or [{}]):
                 need[n] = "connection"
-        at_node, by_face = self._shell_tie_points(blocks, plain)
+        at_node, at_mid, by_face = self._shell_tie_points(blocks, plain)
         for n in sorted(at_node - set(need)):
             if turns(n, (1, 2, 3), states or [{}]):
                 need[n] = "connection"
@@ -41988,6 +41989,17 @@ class _Constraints:
                         f"(*CONTACT PAIR, TYPE=SURFACE TO SURFACE) ccx loses such a condition on a knot after the first "
                         f"iteration, and stops or gives a wrong answer (probed). Write the contact pairs as TYPE=NODE "
                         f"TO SURFACE: then these nodes get the knots.")
+        kept = sorted(at_mid & set(need))
+        if kept:
+            self.report.warn(f"{len(kept)} tied node(s) of conventional shells with a section OFFSET (e.g. node {kept[0]}, "
+                             f"OFFSET={short_real(offset[kept[0]], 4)}) carry a support, a force or a connection along "
+                             f"the shell: in Abaqus it acts at the node, on the shell's reference surface, in ccx at the "
+                             f"midsurface. The knot beam that would put it at the node was not added: ccx ties the "
+                             f"midsurface of the nodes beside it, and an area tied at two heights cannot bend. Support "
+                             f"or load other nodes than the tied ones, or join the shells by *MPC, BEAM.", once=True)
+            self._reduces("supports, loads or connections on tied nodes of shells with an OFFSET (ccx takes them at "
+                          "the midsurface)")
+            need = {n: k for n, k in need.items() if n not in at_mid}
         kept = sorted(by_face & set(need))
         if kept:
             self.report.warn(f"{len(kept)} node(s) of conventional shells with a section OFFSET (e.g. node {kept[0]}, "
@@ -42192,10 +42204,11 @@ class _Constraints:
                          f"TYPE=NODE TO SURFACE, or merge the shell's nodes with the solid's.", once=True)
         self._reduces("tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)")
 
-    def _shell_tie_points(self, blocks: List[Block], plain: set) -> Tuple[set, set]:
+    def _shell_tie_points(self, blocks: List[Block], plain: set) -> Tuple[set, set, set]:
         """The nodes ``plain`` (of conventional shells with a section OFFSET, no knots yet) that a *TIE /
         TIED *CONTACT PAIR line on shells ties in ccx's own way (_shell_tie_slave): (those tied as nodes
-        that need a knot, those tied by the faces of their expanded shells).
+        that need a knot, those tied as nodes that must have none, those tied by the faces of their
+        expanded shells).
 
         ccx ties a plain node of a node surface at its midsurface, a knot at the node.  Where the
         slave nodes lie in one row the tie is a hinge (ccx ties no rotations), and with the hinge at
@@ -42205,10 +42218,14 @@ class _Constraints:
         of an area where they lie nearer the master's face than the midsurface does, since ccx's tie
         has no lever arm for a gap (strips lapped with their reference surfaces together: 0.2-1.4 % off
         strips joined by *MPC BEAM, 7e-4 against 8.7e-4 of the other sign without; a thickness
-        apart: 5 % without, 10 % with).  A slave face's node that is a knot is skipped by ccx's tie
+        apart: 5 % without, 10 % with).  All nodes of an area joined by the slave's shells or none
+        (those that are knots already decide): tied at the node here and at the midsurface there, the
+        area cannot bend (a thickness apart, pulled, a force of 1e-6 on one tied node: 1.25e-3 for
+        4.14e-3; probed on 2.23 and 2.24).  A slave face's node that is a knot is skipped by ccx's tie
         (its expanded nodes are the knot's dependents; a lap with supports along its sides came
         loose, a mode at 0 Hz): such nodes stay as they are."""
         at_node: set = set()
+        at_mid: set = set()
         by_face: set = set()
         els, sec, pts, types = self.geom.elements, self._shell_sec, self.geom.nodes, {}
         for b in blocks if sec else ():
@@ -42245,13 +42262,14 @@ class _Constraints:
                     continue
                 if not any(e in sec for e, _fn, _c in mf):
                     continue                        # (solid faces: _plan_offset_tie_knots)
-                row = self._in_one_row(tied)
-                at = self._elements_at(plain.intersection(tied))
-                for n, es in at.items():
-                    i = gaps[n][1]
-                    es = [e for e in es if e in sec and sec[e][1]]
-                    if row or i is None or not es:
-                        at_node |= {n} if row else set()
+                if self._in_one_row(tied):
+                    at_node |= plain.intersection(tied)
+                    continue
+                at = self._elements_at(set(tied))
+                nearer: Dict[int, float] = {}   # node -> how much nearer the master's face it lies than the midsurface
+                for n in plain.intersection(at):
+                    i, es = gaps[n][1], [e for e in at[n] if e in sec and sec[e][1]]
+                    if i is None or not es:
                         continue
                     em, fm, side = mf[i][0], mf[i][1], sides[i]
                     q = min((m for m in fm if m in pts), key=lambda m: math.dist(pts[m], pts[n]))
@@ -42260,9 +42278,20 @@ class _Constraints:
                         continue
                     h = vdot(vsub(pts[n], pts[q]), nm) - (side - sec[em][1]) * sec[em][0]
                     mid = h - sec[es[0]][1] * sec[es[0]][0] * vdot(ns, nm)
-                    if abs(h) < abs(mid):
-                        at_node.add(n)
-        return at_node, by_face
+                    nearer[n] = abs(mid) - abs(h)
+                left = set(at)
+                while left:                         # (each area of slave shells for itself)
+                    area, new = set(), {min(left)}
+                    while new:
+                        area |= new
+                        new = {m for n in new for e in at[n] if e in sec for m in els[e][1] if m in left} - area
+                    left -= area
+                    gain = sum(nearer.get(n, 0.0) for n in area)
+                    if area & set(self._knots) or gain > 1e-9 * sum(abs(nearer.get(n, 0.0)) for n in area):
+                        at_node |= area & plain
+                    elif area & set(nearer):
+                        at_mid |= area & plain
+        return at_node, at_mid - at_node, by_face
 
     def _in_one_row(self, nodes: Sequence[int]) -> bool:
         """Whether ``nodes`` lie on one straight line (within 1e-3 of its length), or are one node."""

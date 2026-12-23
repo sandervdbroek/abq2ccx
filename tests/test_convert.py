@@ -39217,15 +39217,15 @@ def test_reactions_and_stresses_beside_abaqus():
 
 def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra="", nodal=False, out=False, typ="S4"):
     # two S4 strips along x with an OFFSET, A (1, 2) from its CLAMP and B (3, 4) to its TIP, B on A's end: lapped by an
-    # element, end to end or as a T; the knots, the converter and its report
-    x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
+    # element ("gap": a thickness off), end to end or as a T; the knots, the converter and its report
+    x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "gap": ([1.0, 2.0, 3.0], [0.1] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
     nodes = "".join(f"{i + 1}, {i}., 0., 0.\n{i + 11}, {i}., 1., 0.\n" for i in range(3))
     nodes += "".join(f"{i + 21}, {x[i]}, 0., {z[i]}\n{i + 31}, {x[i]}, 1., {z[i]}\n" for i in range(3))
     slave = {"nodes": ", type=NODE\nSN", "face": "\n3, SNEG", "edge": "\n3, E4"}[form]
     body, conv, rep = convert_str(
         f"*Node\n{nodes}90, 9., 0., 0.\n*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n2, 2, 3, 13, 12\n"
         f"*Element, type={typ}, elset=B\n3, 21, 22, 32, 31\n4, 22, 23, 33, 32\n*Nset, nset=CLAMP\n1, 11\n*Nset, nset=TIP\n23, 33\n"
-        f"*Nset, nset=SN\n21, 31{', 22, 32' if joint == 'lap' else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
+        f"*Nset, nset=SN\n21, 31{', 22, 32' if joint in ('lap', 'gap') else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
         f"*Shell Section, elset=B, material=M, offset=SPOS{', nodal thickness' if nodal else ''}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
         f"*Surface, name=SS{slave}\n*Surface, name=MS\nA, SPOS\n" + (tie or "*Tie, name=T1, adjust=NO\nSS, MS\n")
         + f"*Boundary\n{bc}\n" + _deck_step(step, load, head))
@@ -39256,6 +39256,12 @@ def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
     knots, conv, text = _offset_strips(form="face", bc="CLAMP, 1, 6\n21, 2, 2")
     assert not knots and "the joint comes loose" in text and mid.format("tied nodes of ") in conv.reduced_physics
     assert _offset_strips(form="face", load=pull)[0] == [23, 33]
+    # an area tied as nodes a thickness off: no knots at the tied nodes, whatever acts on one of them (a knot
+    # beside plain nodes ties the area at two heights, and it cannot bend: 1.25e-3 for 4.14e-3)
+    for more in ("", "22, 1, 1.e-6\n"):
+        knots, conv, text = _offset_strips(load=pull + more, joint="gap")
+        assert knots == [23, 33] and ("tied at two heights" in text) == bool(more)
+        assert (mid.format("tied nodes of ") in conv.reduced_physics) == bool(more)
 
 
 def test_offset_knots_in_steps_ccx_iterates():

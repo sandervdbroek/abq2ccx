@@ -214,12 +214,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section.
-* **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in one row
-  or nearer the master's face than the midsurface does, so that the joint and the load act in one surface: strips lapped and pulled -7.815e-4,
-  joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). Nodes tied by a face or an edge get none, since ccx's tie
-  leaves such nodes out (a supported one is warned of, reduced physics). A row of nodes tied to a shell is a
-  hinge in ccx, which ties no rotations: a load that turns it gives displacements without bound. The report now
-  says so in plain words, as it says when a tied edge holds the rotation. New check `offset_shell_ties`.
+* **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in
+  one row or nearer the master's face than the midsurface does, so that the joint and the load act in one
+  surface: strips lapped and pulled -7.815e-4, joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). A tied area
+  gets them at all its nodes or at none; one that gets none leaves a load or support on its tied nodes at the
+  midsurface (warned, reduced physics). Nodes tied by a face or an edge get none, since ccx's tie leaves such
+  nodes out (a supported one is warned of, reduced physics). A row of nodes tied to a shell is a hinge in ccx,
+  which ties no rotations: a load that turns it gives displacements without bound. The report now says so in
+  plain words, as it says when a tied edge holds the rotation. New check `offset_shell_ties`.
 * **`*SPRING` and `*DASHPOT` in axisymmetric models divided by 180.** ccx divides `*CLOAD` and `*MASS`
   by 180 where the model has `CAX` elements, not these two cards. Measured on Abaqus 2026: a
   `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and

@@ -26386,9 +26386,18 @@ def check_offset_shell_ties(ccx, env, tmp, shared):
     got = shared["review_run"](hinge, "offset_tie_hinge", lambda dat: [abs(u[2]) for u in dat_displacements(dat).values()])
     if not (flagged and got and got[0] < 3e-3):
         bad.append(f"butt nodes: {got}, " + ("flagged" if flagged else "not flagged"))
+    # a lap a thickness apart, face on face: ccx ties the midsurface of its nodes, all of them, also where a force acts
+    # on one (a knot beside plain nodes ties the area at two heights: -1.25e-3 for -4.14e-3)
+    apart = re.sub(r"(?m)^(1\d{3}, \S+, \S+), 0\.0$", r"\1, 0.1", offset_joint_deck("lap nodes", "along")).replace("SNEG", "SPOS")
+    pair = [shared["review_run"](apart.replace("*CLOAD\n", "*CLOAD\n" + more), f"offset_tie_apart_{len(more)}",
+                                 lambda dat: [u[2] for u in dat_displacements(dat).values()]) for more in ("", "1103, 1, 1.E-6\n")]
+    if not all(pair) or "0.1\n" not in apart or abs(ccx_ratio(pair[1][0], pair[0][0]) - 1) > 1e-3:
+        bad.append(f"lap apart: {pair[1]} with a force of 1e-6 on a tied node, {pair[0]} without")
     print(f"{'FAIL' if bad else 'PASS'}  offset_shell_ties (strips with an OFFSET tied by nodes, faces and edges against "
           f"*MPC, BEAM): {len(runs) - len(bad)} of {len(runs)} within their tolerance, at most {worst[1]:.2f} of it off "
-          f"({worst[0]}); one row of nodes, a hinge in ccx: flagged" + (f"; {'; '.join(bad)}" if bad else ""))
+          f"({worst[0]}); one row of nodes, a hinge in ccx: flagged; a lap a thickness apart "
+          f"{pair[0][0] if pair[0] else math.nan:.5g}, a force of 1e-6 on one tied node changes nothing"
+          + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
 
