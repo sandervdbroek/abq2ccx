@@ -36125,7 +36125,7 @@ def test_a_slave_node_is_tied_once():
             first = [rw[0][:2] for rw in _eq_rows(body)]
             assert len(set(first)) == len(first) == len(low) * (2 if flat else 3), (flat, len(first), len(low))
             words = " ".join(rep.text().split())
-            assert f"{len(low) // 6} tied by another line, to a nearer master, and not here too" in words, words
+            assert f"{len(low) // 6} tied by another line and not here too (a slave node is tied once: to the nearest master, at equal distances by the first line)" in words, words
             assert "of the master itself not tied" not in words and "Each is tied once" not in words
             assert not conv.reduced_physics
             xyz = conv.geom.nodes

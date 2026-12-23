@@ -40442,7 +40442,7 @@ class _Constraints:
             pairs = dedup([i for ks in both.values() for i in ks])
             self.report.warn(f"{len(both)} slave node(s) (e.g. node {next(iter(both))}) lie within the position tolerance of two "
                              f"ties' masters: {'; '.join(name(i) for i in sorted(pairs)[:4])}{'; ...' if len(pairs) > 4 else ''}. "
-                             f"Each is tied once, to the nearest master (the first line's at equal distances). Abaqus/Standard's manual "
+                             f"Each is tied once, to the nearest master (at equal distances the first line's: there the order of the cards decides). Abaqus/Standard's manual "
                              f"('Overconstrained slave nodes'): it enforces one of the ties, not saying which, where they "
                              f"weigh a master node in common, and stops with an error otherwise; not measured. If the parts are "
                              f"meant to be joined there too, tie the masters to each other or list them as one surface.")
@@ -41401,8 +41401,8 @@ class _Constraints:
                 f", as in Abaqus ({plan['less']} of them on slave faces with less than half within it: Abaqus ties all "
                 f"nodes of a face from half on; measured on Abaqus 2026 on C3D8 faces, reference case tie_overhang_s2s)") +
                 (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
-                (f", {plan['elsewhere']} tied by another line, to a nearer master, and not here too (a slave node is "
-                 f"tied once)" if plan.get("elsewhere") else "") +
+                (f", {plan['elsewhere']} tied by another line and not here too (a slave node is tied once: to the nearest "
+                 f"master, at equal distances by the first line)" if plan.get("elsewhere") else "") +
                 " — the converter's choice, not ccx's master search.")
         if plan.get("coarse") and not whole:
             self.report.note(f"{label}: the slave surface {slave} is coarser than its master {master} (its "

@@ -386,8 +386,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
   edge, could tie a node twice, which also tied the two masters to each other there. The nearest master
   now takes the node (the first line's at equal distances), one on which it lies before one that only
-  reaches it by a slave face beyond its edge; the order of the cards no longer matters. A node within the
-  position tolerance of two masters is warned of: by its manual, Abaqus/Standard enforces one of two ties
+  reaches it by a slave face beyond its edge. The order of the cards decides only for a node as near to both,
+  such as one on the joint of two blocks: swapping them changed the displacements there by up to 3.4e-3 of
+  0.011 (list the blocks as one surface instead). A node within the position tolerance of two masters is
+  warned of: by its manual, Abaqus/Standard enforces one of two ties
   whose rows share a master node, not saying which, and stops with an error otherwise. Not measured.
   A row of five `C3D8` on two masters that meet under one of them, the slave face's displacement beside
   the joint: 2.19e-3, with one surface of both masters 1.99e-3, tied twice 2.56e-3.
