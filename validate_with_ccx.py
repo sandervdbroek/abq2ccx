@@ -25717,6 +25717,83 @@ def check_abaqus_shell_offset(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+def abaqus_clearance_deck(card="*CLEARANCE, MASTER=SM, SLAVE=SS, VALUE=0.01", gap=0.0, n=1, typ="C3D8", nl="", pair=", SMALL SLIDING",
+                          steps=(-0.03,)):
+    """Two blocks 1 high (E 1e4, nu 0; the upper one n x n, the lower one n + 1 x n + 1 elements; reference case
+    contact_clearance has one each), ``gap`` apart, their contact pair with ``card``; the top moved to each of ``steps``."""
+    flat, q = typ == "CPS4", 2 if typ == "C3D20R" else 1
+    deck, up = [], 3 if not flat else 2
+    for name, base, m, z0 in (("LO", 0, n + (n > 1), 0.0), ("UP", 20000, n, 1.0 + gap)):
+        at = lambda a, b, c, o=base: o + a + 1 + 50 * b + 2500 * c
+        deck.append(f"*NODE, NSET=N{name}")
+        for a, b, c in itertools.product(range(q * m + 1), range(1 if flat else q * m + 1), range(q + 1)):
+            if q == 1 or a % 2 + b % 2 + c % 2 < 2:
+                xyz = [a / q / m] + ([] if flat else [b / q / m]) + [z0 + c / q]
+                deck.append(", ".join(map(str, [at(a, b, c)] + xyz)))
+        deck.append(f"*ELEMENT, TYPE={typ}, ELSET={name}")
+        for a, b in itertools.product(range(m), range(1 if flat else m)):
+            ring = [(0, 0), (1, 0), (1, 1), (0, 1)]
+            pts = [(a + i, 0, j) for i, j in ring] if flat else [(q * (a + i), q * (b + j), q * k) for k in (0, 1) for i, j in ring]
+            if q == 2:
+                pts += [tuple((x + y) // 2 for x, y in zip(pts[i], pts[j])) for i, j in (
+                    (0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+            ids = [str(base + 100 * a + b + 1)] + [str(at(*p)) for p in pts]
+            deck += [", ".join(ids[:12]) + ("," if len(ids) > 12 else "")] + ([", ".join(ids[12:])] if len(ids) > 12 else [])
+        deck.append(f"*SOLID SECTION, ELSET={name}, MATERIAL=M\n1.")
+        deck.append(f"*NSET, NSET={name}E")
+        row = [str(at(a, b, 0 if name == "LO" else q)) for a in range(q * m + 1) for b in range(1 if flat else q * m + 1)
+               if q == 1 or a % 2 + b % 2 < 2]
+        deck += [", ".join(row[i:i + 12]) for i in range(0, len(row), 12)]
+    deck += ["*MATERIAL, NAME=M", "*ELASTIC", "10000., 0.", f"*SURFACE, NAME=SM\nLO, {'S3' if flat else 'S2'}",
+             "*SURFACE, NAME=SS\nUP, S1", "*SURFACE INTERACTION, NAME=INT\n1.",
+             f"*CONTACT PAIR, INTERACTION=INT{pair}", "SS, SM", "*BOUNDARY", f"NLO, 1, {up - 1}", f"NUP, 1, {up - 1}",
+             f"LOE, {up}, {up}"] + ([card] if card else [])
+    for u in steps:
+        deck += [f"*STEP, INC=200{nl}", "*STATIC", "0.1, 1.", "*BOUNDARY", f"UPE, {up}, {up}, {u}",
+                 "*NODE PRINT, NSET=LOE, TOTALS=ONLY, FREQUENCY=999", "RF", "*END STEP"]
+    return "\n".join(deck + [""])
+
+
+@check("abaqus_clearance", "*CLEARANCE on a contact pair without TYPE, which ccx applies in face-to-face contact only: "
+       "the two pressed blocks of reference case contact_clearance against Abaqus 2026's 100; gaps, an overclosure, uneven "
+       "and quadratic meshes, NLGEOM and closing again against the closed form")
+def check_abaqus_clearance(ccx, env, tmp, shared):
+    # hard contact: E A / 2 (push - value).  ccx's contact is a spring of 50 E per area, in series with the blocks:
+    # 1 / 1.01 of it, hence the tolerance of 1.2 % against Abaqus and 2e-3 against the closed form with that spring
+    card = "*CLEARANCE, MASTER=SM, SLAVE=SS, VALUE={0}".format
+    press = lambda push, value: 5000.0 / 1.01 * max(push - value, 0.0)
+    three = press(0.03, 0.01)
+
+    def ends(dat):                                      # the force at the end of each step (a period of 1)
+        with open(dat, encoding="utf-8") as fh:
+            when = [float(m) for m in re.findall(r"total force.* time +(\S+)", fh.read())]
+        return [max(f, key=abs) for t, f in zip(when, dat_totals(dat)) if abs(t - round(t)) < 1e-6]
+    runs = [("as given", {}, [three]), ("value 0.004", dict(card=card(0.004)), [press(0.03, 0.004)]),
+            ("gap 0.02", dict(gap=0.02), [three]), ("value 0 over a gap of 0.02", dict(gap=0.02, card=card(0)), [press(0.03, 0)]),
+            ("overclosure 0.01", dict(card=card(-0.01)), [press(0.03, -0.01)]),
+            ("uneven meshes", dict(n=3), [three]), ("CPS4", dict(n=3, typ="CPS4"), [three]),
+            ("CPSET", dict(card="*CLEARANCE, CPSET=C, VALUE=0.01", pair=", SMALL SLIDING, CPSET=C"), [three]),
+            ("TABULAR", dict(card="*CLEARANCE, MASTER=SM, SLAVE=SS, TABULAR\nNUP, 0.01"), [three]),
+            ("closing, opening, closing", dict(n=2, steps=(-0.03, 0.01, -0.02)), [three, 0.0, press(0.02, 0.01)])]
+    if ccx_since(ccx, env, "2.24"):
+        runs.append(("C3D20R", dict(n=1, typ="C3D20R"), [three]))       # (2.23: wrong face-to-face, left and warned)
+    bad, worst, first = [], ("", 0.0), None
+    for name, how, want in runs:
+        got = shared["review_run"](abaqus_clearance_deck(**how), "clear_" + re.sub(r"\W+", "_", name),
+                                   ends) or []
+        first = got[0] if first is None and got else first
+        err = max([abs(g - w) / three for g, w in zip(got, want)] or [math.inf]) if len(got) == len(want) else math.inf
+        worst = max(worst, (name, err), key=lambda t: t[1])
+        if not err < 2e-3:
+            bad.append(f"{name} {got} for {want}")
+    ok = not bad and abs(first / 100.0 - 1) < 0.012
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_clearance (two blocks that touch, VALUE=0.01, pushed 0.03): "
+          f"{first if first is None else format(first, '.5g')}, Abaqus 2026 100, reference case contact_clearance (148.5 where "
+          f"ccx ignores the card); {len(runs) - len(bad)} of {len(runs)} forms on the closed form with ccx's contact "
+          f"stiffness, at most {worst[1]:.1e} off ({worst[0]})" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -84,6 +84,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
   makes them act at the nodes, also for springs, equations, couplings, point masses and surface
   tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again.
+* **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
+  pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
+  without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
+  the pairs of such a deck as surface to surface. Where that is not possible it leaves the card out and says
+  so.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -92,6 +97,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **`*CLEARANCE` on node-to-surface pairs.** Measured on Abaqus 2026: two blocks that touch, `VALUE=0.01`,
+  pushed 0.03 together, 100; ccx gave 148.5, the force without the card, and now gives 99.0 on 2.23 and
+  2.24 (1 % is ccx's contact stiffness). All pairs of the deck become `TYPE=SURFACE TO SURFACE`, as ccx
+  takes one type for all. A value of zero on faces that touch changes nothing. The card is left out, with a
+  warning and reduced physics, where a slave surface is node-based, a pressure-overclosure curve needs
+  node-to-surface contact, general contact or an explicit step is present, or, for ccx 2.23, the faces have
+  midside nodes. `CPSET` (ccx stopped) and `TABULAR` (ccx took 0 without a message) are read. New check
+  `abaqus_clearance`.
 * **Knot beams on supported, loaded and connected nodes of shells with an `OFFSET`.** Measured on Abaqus
   2026: a pinned `S4` strip under a pressure, `OFFSET=SPOS`, deflects 0.0062139; ccx gave 0.015565 and now
   gives 0.0062134, on 2.23 and 2.24. A force-free knot beam on the node makes ccx take the node itself, with

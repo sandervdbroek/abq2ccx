@@ -14468,6 +14468,8 @@ class _Mesh:
             return ["** abq2ccx: *CONTACT PAIR " + (b.param("INTERACTION") or "") + ": its slave "
                     "nodes are members of the rigid body of its master surface"] + comments
         n2s = id(b) in self._n2s_pairs or id(b) in self._node_slave_pairs
+        if id(b) in self._s2s_pairs:                    # (_plan_clearances)
+            nb = Block(nb.keyword, OrderedDict(nb.params, TYPE="SURFACE TO SURFACE"), nb.data)
         if id(b) not in self._pair_changes:
             return self._contact_pair_lines(nb, n2s, self._pair_roles.get(id(b))) + comments
         used, changes = self._pair_changes[id(b)]      # (_plan_contact_pairs)
@@ -16100,8 +16102,9 @@ class _Mesh:
     def _ccx_f2f(self, b: Block) -> bool:
         """Whether ccx gets *CONTACT PAIR card ``b`` as face-to-face contact: TYPE=SURFACE TO
         SURFACE, unless _plan_table_pairs or _plan_contact_pairs (a node-based slave) writes it
-        node-to-surface."""
-        return id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
+        node-to-surface; or _plan_clearances writes it so."""
+        return id(b) in self._s2s_pairs or \
+            id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
             b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE"
 
     def _is_node_surface(self, name: str) -> bool:
@@ -16415,6 +16418,24 @@ class _Mesh:
         self._n2s_pairs = set()
         if not self._approx:
             return
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
+                 any(x.strip() for x in b.data) and self._ccx_f2f(b)]
+        hit = sorted({b.uparam("INTERACTION") for b in pairs} & self._f2f_lossy_laws(blocks))
+        if not hit or any(id(b) in self._self_approx for b in pairs):
+            return
+        self._n2s_pairs = {id(b) for b in pairs}
+        self.report.warn(f"[APPROX] *CONTACT PAIR, TYPE=SURFACE TO SURFACE written as NODE TO "
+                         f"SURFACE (interaction {', '.join(hit)}: ccx's face-to-face contact reads "
+                         f"no TABULAR pressure-overclosure table and not Abaqus' EXPONENTIAL curve, "
+                         f"its node-to-surface contact reads both; ccx takes one TYPE for all "
+                         f"pairs, so every face-to-face pair is written so): node-to-surface "
+                         f"contact acts at the slave nodes, Abaqus' surface-to-surface over the "
+                         f"slave faces.", once=True)
+
+    def _f2f_lossy_laws(self, blocks: List[Block]) -> set:
+        """The interactions whose pressure-overclosure law ccx's face-to-face contact cannot read
+        and its node-to-surface contact can (_plan_table_pairs): an EXPONENTIAL one, a TABULAR one
+        that is no line through the origin."""
         lossy, si = set(), None
         for b in blocks:
             if b.keyword == "STEP":
@@ -16432,19 +16453,143 @@ class _Mesh:
                         min(recs[0]) > 0.0 and not b.has("NO SEPARATION") and \
                         not has_field_dependence(b):
                     lossy.add(si)
-        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
-                 any(x.strip() for x in b.data) and self._ccx_f2f(b)]
-        hit = sorted({b.uparam("INTERACTION") for b in pairs} & lossy)
-        if not hit or any(id(b) in self._self_approx for b in pairs):
+        return lossy
+
+    def _plan_clearances(self, blocks: List[Block]) -> None:
+        """*CLEARANCE: the gap of a small-sliding pair is the value given, whatever the coordinates
+        say.  ccx applies it in face-to-face contact only (its manual; clearini shifts the slave
+        faces), and ignores it without a message on a node-to-surface pair, which a pair without
+        TYPE is.  Measured on Abaqus 2026 (reference case contact_clearance: two blocks that touch,
+        pushed 0.03 together, VALUE=0.01): 100; ccx 148.5, the force without the card, and 99.0 as
+        SURFACE TO SURFACE (1 % is ccx's contact stiffness); so with gaps, an overclosure (a negative
+        value), uneven meshes, 2-D and quadratic faces (closed form; probed on 2.23 and 2.24).  So
+        every pair of the deck is written SURFACE TO SURFACE (``_s2s_pairs``; ccx takes one TYPE for
+        all, the last card's), where ccx would run node-to-surface and
+        * the value matters: not where it and the gaps of the slave nodes are zero within 1e-6 of the
+          model's span (the 1e-7 that keeps a crack's faces from touching);
+        * every pair can be: no node-based slave, no pressure-overclosure law face-to-face contact
+          cannot read, no pair of a general contact, no explicit step, on ccx 2.23 no faces with
+          midside nodes (_warn_223_f2f_quadratic).  Else the card is left out: warned, reduced physics.
+        ccx reads VALUE and no other form (``_clearances``: the cards written): CPSET= names the pairs;
+        a TABULAR list is its value where it gives every slave node the same, else it is left out,
+        warned (ccx took 0 without a message); the contact directions of BOLT and TABULAR are dropped,
+        warned."""
+        self._s2s_pairs, self._clearances = set(), {}
+        cards = [b for b in blocks if b.keyword == "CLEARANCE"]
+        if not cards:
             return
-        self._n2s_pairs = {id(b) for b in pairs}
-        self.report.warn(f"[APPROX] *CONTACT PAIR, TYPE=SURFACE TO SURFACE written as NODE TO "
-                         f"SURFACE (interaction {', '.join(hit)}: ccx's face-to-face contact reads "
-                         f"no TABULAR pressure-overclosure table and not Abaqus' EXPONENTIAL curve, "
-                         f"its node-to-surface contact reads both; ccx takes one TYPE for all "
-                         f"pairs, so every face-to-face pair is written so): node-to-surface "
-                         f"contact acts at the slave nodes, Abaqus' surface-to-surface over the "
-                         f"slave faces.", once=True)
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
+                 any(x.strip() for x in b.data) and not (self._explicit_deck and b.uparam("OP") == "DELETE")]
+        if not pairs:
+            return
+        lines = [(b, r[0], r[1]) for b in pairs for r in
+                 ([x.strip() for x in rec if x.strip()] for rec in merged_data_records(b)) if len(r) > 1]
+        types: Dict[str, str] = {}
+
+        def facets(surf: str) -> List[Tuple[int, List[int], int]]:
+            return [(e, *self._facet(e, face, types)) for tok, face in
+                    (self.surfaces.get(surf.upper()) or ("", ()))[1] for e in self._resolve_elements(tok)
+                    if e in self.geom.elements]
+
+        def idle(value: float, slave: str, master: str) -> bool:
+            """Whether ``value`` is the gap the coordinates give: both zero."""
+            tol = 1e-6 * self._model_span()
+            own, other = facets(slave), facets(master)
+            if abs(value) > tol or not own or not other or any(
+                    ccx_type(self.geom.elements[e][0]) in SHELL_TYPES for e, _n, _c in own + other):
+                return False
+            reach = max(vnorm(vsub(self.geom.nodes[f[i]], self.geom.nodes[f[0]])) for _e, f, _c in own
+                        for i in range(len(f)))
+            gaps = self._surface_gaps(sorted({n for _e, f, _c in own for n in f}), other, reach)
+            near = [d for d, _i in gaps.values() if d < math.inf]
+            return bool(near) and max(near) <= tol
+        lost: List[Tuple[Block, str, str]] = []             # cards ccx would ignore
+        for c in cards:
+            slave, master = (c.param("SLAVE") or "").strip(), (c.param("MASTER") or "").strip()
+            named = [(s, m) for b, s, m in lines if b.uparam("CPSET") == c.uparam("CPSET")] if c.has("CPSET") else \
+                [(s, m) for _b, s, m in lines if (s.upper(), m.upper()) == (slave.upper(), master.upper())]
+            if not named:
+                continue                                    # (ccx stops: 'no such contact pair')
+            rows = [[x.strip() for x in r] for r in merged_data_records(c)]
+            if c.has("BOLT"):
+                rows = rows[1:]                             # (its first line: the thread)
+            if c.has("BOLT") or any(any(x for x in r[2:]) for r in rows):
+                with self.report.about(c):
+                    self.report.warn("*CLEARANCE: the contact directions of BOLT or the data lines dropped (ccx has "
+                                     "none): contact acts along the normals of the master faces.", once=True)
+                self._reduces("contact directions of *CLEARANCE")
+            out: List[str] = []
+            for s, m in named:
+                value, why = None, ""
+                if c.has("TABULAR"):
+                    given: Dict[int, float] = {}
+                    try:
+                        for r in rows:
+                            for n in [int(r[0])] if r[0].isdigit() else self.geom.nset(r[0]):
+                                given[n] = pf(r[1] or "0")
+                    except (IndexError, ValueError):
+                        given = {}
+                    vals = {given.get(n) for _e, f, _c in facets(s) for n in f}
+                    if len(vals) == 1 and None not in vals:
+                        value = vals.pop()
+                    else:
+                        why = "ccx takes one value for all slave nodes of a pair, the TABULAR list gives several"
+                else:
+                    try:
+                        value = pf(c.param("VALUE") or "")
+                    except ValueError:
+                        break                               # (ccx's to judge)
+                if value is None:
+                    with self.report.about(c):
+                        out += self._comment_out(
+                            f"*CLEARANCE, TABULAR on {s} / {m} left out: {why}. ccx uses the gaps of the coordinates "
+                            f"there. Move the slave nodes to the gaps wanted.", [emit_keyword("CLEARANCE", c.params)] +
+                            list(c.data), "*CLEARANCE, TABULAR with several values (ccx takes one per pair)")
+                    continue
+                out.append(f"*CLEARANCE, SLAVE={s}, MASTER={m}, VALUE={short_real(value, 10)}")
+                if not idle(value, s, m):
+                    lost.append((c, s, m))
+            else:
+                if c.has("CPSET") or c.has("TABULAR") or c.has("BOLT") or c.data:
+                    self._clearances[id(c)] = out
+        if not lost or self._ccx_f2f(pairs[-1]):
+            return
+        surfs = sorted({x for _b, s, m in lines for x in (s, m)})
+        quad = [n for n in surfs if any(self._QUADRATIC_FACES.fullmatch(ccx_type(self.geom.elements[e][0]))
+                                        for e in self._surface_elements(n))]
+        laws = sorted({b.uparam("INTERACTION") for b in pairs} & self._f2f_lossy_laws(blocks))
+        nodal = [s for _b, s, _m in lines if self._is_node_surface(s)]
+        stop = "the deck has an explicit step" if self._explicit_deck else \
+            "general contact becomes node-to-surface pairs" if any(id(b) in self._gc_pairs for b in pairs) else \
+            f"slave surface {nodal[0]} is node-based" if nodal else \
+            f"interaction {laws[0]} has a pressure-overclosure curve that face-to-face contact does not read" \
+            if laws else f"ccx 2.23 gets face-to-face contact wrong on faces with midside nodes ({quad[0]}; right " \
+            f"from ccx 2.24 on, --ccx-version 2.24)" if quad and not self.ccx_at_least("2.24") else ""
+        if stop:
+            for c in list({id(c): c for c, _s, _m in lost}.values()):
+                s, m = next((s, m) for x, s, m in lost if x is c)
+                with self.report.about(c):
+                    self._clearances[id(c)] = self._comment_out(
+                        f"*CLEARANCE on contact pair {s} / {m} has no effect in ccx and was left out: ccx applies it "
+                        f"in face-to-face (SURFACE TO SURFACE) contact only, takes one type for all pairs, and here "
+                        f"{stop}. ccx uses the gap of the coordinates, so the contact closes at another "
+                        f"displacement. Move the slave nodes to the clearance wanted.",
+                        [emit_keyword("CLEARANCE", c.params)] + list(c.data),
+                        "*CLEARANCE on a node-to-surface pair (ccx ignores it)",
+                        "*CLEARANCE: ccx ignores it on node-to-surface pairs; left out")
+            return
+        self._s2s_pairs = {id(b) for b in pairs}
+        c, s, m = lost[0]
+        with self.report.about(c):
+            self.report.note(f"*CLEARANCE on contact pair {s} / {m}: the deck's contact pairs written TYPE=SURFACE TO "
+                             f"SURFACE. ccx applies the card in face-to-face contact only and ignores it without a "
+                             f"message in node-to-surface contact (two blocks: 148.5 for 100, measured on Abaqus "
+                             f"2026; now 99.0, validate_with_ccx.py abaqus_clearance); it takes one type for all "
+                             f"pairs.", once=True)
+
+    def handle_clearance(self, b: Block) -> List[str]:
+        """*CLEARANCE in the form ccx reads (_plan_clearances)."""
+        return self._clearances[id(b)] if id(b) in self._clearances else self.passthrough(b)
 
     def _plan_surface_behavior(self, blocks: List[Block]) -> None:
         """The interactions with no *SURFACE BEHAVIOR (``_si_missing_behavior``): Abaqus'
@@ -56801,6 +56946,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
         self._si_pairs: Dict[str, List[Tuple[str, str]]] = {}   # -> (N2F / F2F, slave)
         self._n2s_pairs: set = set()        # face-to-face pairs written node-to-surface (_plan_table_pairs)
+        self._s2s_pairs: set = set()        # node-to-surface pairs written face-to-face (_plan_clearances)
+        self._clearances: Dict[int, List[str]] = {}         # id of a *CLEARANCE -> ccx's cards
         # _plan_contact_pairs: ids of face-to-face cards whose slaves are node-based (written
         # node-to-surface); id(card) -> {record_key(line): its slave, master line} in an
         # Abaqus/Explicit deck; id(card) -> (record keys of its lines written as *MODEL CHANGE,
@@ -57264,6 +57411,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         "FRICTION": "handle_friction",
         "SURFACE BEHAVIOR": "handle_surface_behavior",
         "GAP CONDUCTANCE": "handle_gap_conductance",
+        "CLEARANCE": "handle_clearance",
         "CONTACT PAIR": "handle_contact_pair",
         "RIGID BODY": "handle_rigid_body",
         "ROTARY INERTIA": "handle_rotary_inertia",
@@ -57758,7 +57906,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_circ_explicit_increment(blocks)
         self._plan_contact_pairs(blocks)        # after _plan_rigid: rigid surfaces; before:
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
-        self._warn_mixed_contact_types(blocks)  # after both: the TYPEs ccx gets
+        self._plan_clearances(blocks)           # after both: the TYPE ccx runs
+        self._warn_mixed_contact_types(blocks)  # after them: the TYPEs ccx gets
         # (a penalty contact pair in the deck: ccx 2.24 then writes accelerations in *DYNAMIC)
         # (ccx takes one contact type for the run, the last pair card's: with a MORTAR one last,
         # 2.24 only warns about A; PR 66's review)

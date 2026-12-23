@@ -38310,6 +38310,57 @@ def test_supports_loads_and_connections_of_offset_shells_act_at_the_nodes():
     assert not run(clamp, "*Dload\n2, EDNOR2, 1.\n", off="")[1].reduced_physics
 
 
+def test_clearance_on_a_node_to_surface_pair_makes_the_pairs_face_to_face():
+    # ccx applies *CLEARANCE in face-to-face contact only and says nothing elsewhere (Abaqus 2026,
+    # reference case contact_clearance: 100, ccx 148.5 as node-to-surface, 99.0 as face-to-face)
+    def run(card="*Clearance, slave=T, master=S, value=0.01\n", gap=0.0, tp="", more="", typ="C3D8", law="",
+            slave="*Surface, name=T\nUP2, S1\n", step="Static", **kw):
+        cube = lambda n0, z: "".join(f"{n0 + i}, {x}., {y}., {z + dz}\n" for i, (x, y, dz) in enumerate(
+            [(x, y, dz) for dz in (0., 1.) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]))
+        body, conv, rep = convert_str(
+            f"*Node\n{cube(1, 0.)}{cube(11, 1. + gap)}{cube(21, 3. + gap)}*Element, type={typ}, elset=LO\n1, 1,2,3,4,5,6,7,8\n"
+            f"*Element, type={typ}, elset=UP\n2, 11,12,13,14,15,16,17,18\n3, 21,22,23,24,25,26,27,28\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.\n*Density\n1e-6\n*Solid Section, elset=LO, material=M\n*Solid Section, "
+            f"elset=UP, material=M\n*Surface, name=S\nLO, S2\n*Elset, elset=UP2\n2\n{slave}*Surface, name=V\n2, S2\n"
+            f"*Surface, name=W\n3, S1\n*Nset, nset=TN\n11, 12, 13, 14\n*Surface Interaction, name=I\n1.\n{law}"
+            f"*Contact Pair, interaction=I, small sliding{tp}\nT, S\n{more}*Boundary\n1, 1, 3\n{card}"
+            + _deck_step(step, "*Boundary\n15, 3, 3, -0.03\n"), **kw)
+        pairs = [ln for ln in body.splitlines() if ln.startswith("*CONTACT PAIR")]
+        return body, pairs, conv, " ".join(rep.text().split())
+    f2f, second = "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE", "*Contact Pair, interaction=I\nW, V\n"
+    # every pair of the deck changes (ccx takes one type for all), also from a gap or an overclosure
+    for kw in ({}, {"more": second}, {"card": "*Clearance, slave=T, master=S, value=-0.01\n"}, {"gap": 0.02},
+               {"tp": ", type=NODE TO SURFACE"}, {"card": "*Clearance, slave=T, master=S, value=1e-7\n", "gap": 0.01}):
+        body, pairs, conv, text = run(**kw)
+        assert pairs == [f2f] * (1 + ("more" in kw)) and not conv.reduced_physics, (kw, pairs)
+        assert "*CLEARANCE, " in body and "written TYPE=SURFACE TO SURFACE" in text
+    # not without the card, nor for one that says what the coordinates do
+    n2s = "*CONTACT PAIR, INTERACTION=I, SMALL SLIDING, TYPE=NODE TO SURFACE"
+    for card in ("", "*Clearance, slave=T, master=S, value=1e-7\n"):
+        body, pairs, conv, text = run(card)
+        assert pairs == [n2s] and not conv.reduced_physics and "written TYPE=SURFACE TO SURFACE" not in text
+    assert "written TYPE" not in run(tp=", type=SURFACE TO SURFACE")[3]
+    # where the pairs have to stay node-to-surface the card is left out, warned
+    for kw, why in (({"slave": "*Surface, name=T, type=NODE\nTN, 1.\n"}, "slave surface T is node-based"),
+                    ({"law": "*Surface Behavior, pressure-overclosure=EXPONENTIAL\n0.001, 10.\n"}, "interaction I has a"),
+                    ({"step": "Dynamic, Explicit\n, 1e-4", "typ": "C3D8R"}, "the deck has an explicit step")):
+        body, pairs, conv, text = run(**kw)
+        assert "\n*CLEARANCE" not in body and "\n** *CLEARANCE, SLAVE=T, MASTER=S, VALUE=0.01\n" in body, kw
+        assert "SURFACE TO SURFACE" not in "".join(pairs) and why in text, (kw, pairs)
+        assert "*CLEARANCE on a node-to-surface pair (ccx ignores it)" in conv.reduced_physics
+    # the forms ccx does not read: CPSET, a TABULAR list (one value for all slave nodes, or not)
+    want = "*CLEARANCE, SLAVE=T, MASTER=S, VALUE=0.01\n"
+    assert want in run("*Clearance, cpset=C, value=0.01\n", tp=", cpset=C")[0]
+    body, _, conv, _ = run("*Clearance, slave=T, master=S, tabular\nTN, 0.01\n")
+    assert want in body and not conv.reduced_physics
+    for rows in ("TN, 0.01\n12, 0.02\n", "11, 0.01\n12, 0.01\n"):
+        body, pairs, conv, text = run("*Clearance, slave=T, master=S, tabular\n" + rows)
+        assert "\n*CLEARANCE" not in body and "Move the slave nodes to the gaps wanted" in text
+        assert conv.reduced_physics == ["*CLEARANCE, TABULAR with several values (ccx takes one per pair)"]
+    body, _, conv, _ = run("*Clearance, slave=T, master=S, tabular\nTN, 0.01, 0., 1., 1.\n")
+    assert want in body and conv.reduced_physics == ["contact directions of *CLEARANCE"]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

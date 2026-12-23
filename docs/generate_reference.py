@@ -674,6 +674,10 @@ TRANSLATED = {
         "ccx 2.23's face-to-face contact reads no TABULAR table: a line through the origin becomes "
         "`LINEAR`, other curves are reduced physics. On node-to-surface pairs a curve with pressure "
         "at a clearance beyond ccx's springs (1e-3 √A, A a slave node's area) is reduced physics.",
+    "*CLEARANCE": "kept for ccx's surface-to-surface contact; node-to-surface pairs, on which ccx ignores "
+                  "it, are written `TYPE=SURFACE TO SURFACE` with all pairs of the deck, or the card is left out, "
+                  "warned ([compatibility](compatibility.md#clearance)); `CPSET` and a `TABULAR` list with one value "
+                  "become `VALUE`",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card.",
