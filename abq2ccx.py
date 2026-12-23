@@ -33079,8 +33079,9 @@ class _Constraints:
         so a solid's '1, 6' matches a solid's '1, 3'; probed: such cards apart 22 % off one
         coupling) in the same axes, they become one: the first *COUPLING card (its *KINEMATIC
         lines those DOFs) on a node surface of all their nodes (each card's own, _coupling_nodes: within its INFLUENCE
-        RADIUS; a legacy card's lines), the other cards left out — exact.  Otherwise warned,
-        reduced physics."""
+        RADIUS; a legacy card's lines), the other cards left out — exact.  Otherwise
+        ``_kin_split``: without NLGEOM linear equations on one ROT NODE (_plan_rotation_links),
+        else warned, reduced physics."""
         pairs = [(i, b) for i, b in enumerate(blocks) if b.keyword == "COUPLING" and
                  i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC" or
                  b.keyword == "KINEMATIC COUPLING" and
@@ -33210,8 +33211,7 @@ class _Constraints:
             blocks.insert(i, surf)
         if gone:
             blocks[:] = [x for x in blocks if id(x) not in gone]
-        if mixed:
-            self._warn_split_couplings(mixed[0], len(mixed))
+        self._kin_split = mixed                     # (warned of where they stay so: _plan_kinematic_rot_nodes)
 
     @staticmethod
     def _kinematic_runs(b: Block) -> List[Tuple[int, int]]:
@@ -36018,7 +36018,8 @@ class _Constraints:
         an equation can hold them as further terms only and never tie two of them ('*ERROR in
         cascade: ... two different MPC's'), and in equations ccx does not turn DOFs 4-6 by the
         *TRANSFORM; _plan_kinematic_rot_nodes writes such couplings with a ROT NODE instead,
-        whose DOFs 1-3 are free to be tied."""
+        whose DOFs 1-3 are free to be tied.  Also those of couplings of different translations
+        on one node."""
         own = set(self._shell_nodes) | set(self._beam_nodes)        # (knots: their BCs move, _rotation_ties)
         kin = self._kinematic_refs(blocks) - own
         self._kin_linked = set()
@@ -36046,6 +36047,21 @@ class _Constraints:
                        if n in parent)
         self._kin_linked = {n for n in kin if n in parent and (
             met[root(n)] > 1 or turn[root(n)] > 1 and isinstance(self._mpc_frame(n), tuple))}
+        # couplings of different translations on one reference node, which ccx turns apart, and
+        # one with a *TRANSFORM that another coupling or a body shares
+        joined: Dict[int, Dict[int, set]] = {}          # reference node -> member -> its (DOF, axes)
+        for i, b in enumerate(blocks):
+            cg = self._coupling_groups(blocks, i)
+            for ns, ds in cg[1] if cg is not None else ():
+                ori = (b.param("ORIENTATION") or "").strip().upper()
+                for n in ns:
+                    joined.setdefault(cg[0], {}).setdefault(n, set()).update(
+                        (d, ori) for d in ds if d <= (2 if n in self._plane_only else 3))
+        sets = {ref: {frozenset(v) if len({d for d, _ in v}) < 3 else 0 for v in per.values() if v}
+                for ref, per in joined.items()}
+        shared = {self._ref_node(b) for b in blocks if b.keyword == "RIGID BODY" or id(b) in self._distributing_ids}
+        self._kin_linked |= {n for n in kin if len(sets.get(n, ())) > 1 or n in self._kin_split or
+                             n in shared and isinstance(self._mpc_frame(n), tuple)}
 
     def _plan_linked_rot_nodes(self, blocks: List[Block]) -> None:
         """A ROT NODE for each node without rotations of its own that a constraint ties in
@@ -37302,6 +37318,11 @@ class _Constraints:
                 self._kin_rb[c] = rot           # (None: every one left out, no ROT NODE)
                 self._kin_dyn.add(c)
         self._plan_twists_written(blocks)
+        split = [ref for ref in self._kin_split if any(
+            (self._coupling_groups(blocks, i) or (None,))[0] == ref and id(b) not in self._kin_rb
+            for i, b in enumerate(blocks))]
+        if split:
+            self._warn_split_couplings(split[0], len(split))
         if n_transformed:
             self.report.note(f"{n_transformed} kinematic coupling(s) with a *TRANSFORM on the "
                              f"reference node written as *RIGID BODY with a ROT NODE in the node's "
@@ -58408,6 +58429,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # left out); id(*COUPLING / *KINEMATIC COUPLING)
         self._kin_dyn: set = set()
         self._kin_linked: set = set()           # (_plan_rotation_links)
+        self._kin_split: List[int] = []         # reference nodes of couplings of different DOFs
         self._kin_carriers: set = set()         # _kinematic_refs, once the couplings' forms are known
         # *RIGID BODY reference nodes that a kinematic coupling (ccx's own) shares: the body's ROT
         # NODE follows the node's DOFs 4-6 (_plan_rigid_couplings)

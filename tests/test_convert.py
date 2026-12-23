@@ -6036,7 +6036,7 @@ def test_kinematic_coupling_keeps_every_line():
     # face's centre it is about (1, 1, 2), which the linear equations hold: test_kinematic_twist_forms)
     body, _, _ = convert_str(HEX + "*Node\n100,0.,0.,2.\n*Nset,nset=TOP\n5,6\n"
                              "*Kinematic Coupling, ref node=100\nTOP, 1, 1\n7, 3, 3\n")
-    assert body.count("*COUPLING") == 2 and "*KINEMATIC\n1, 1" in body and "*KINEMATIC\n3, 3" in body
+    assert [eq[0][:2] for eq in _equation_terms(body)] == [(5, 1), (6, 1), (7, 3)] and "*COUPLING" not in body
     body, _, rep = convert_str(HEX + "*Node\n100,0.5,0.5,2.\n*Nset,nset=TOP\n5,6\n"
                                "*Kinematic Coupling, ref node=100\nTOP\n7\n")
     assert body.count("*COUPLING") == 1 and "*KINEMATIC\n1, 3" in body   # all DOFs, solid nodes
@@ -15296,15 +15296,19 @@ def test_kinematic_reference_node_with_a_transform_becomes_a_rigid_body():
     assert sorted(_equation_terms(body)[0]) == [(1, 1, -1.), (conv.summary().rotation_nodes[9], 3, 1.)]
     # two couplings of the same DOFs on the reference node: one coupling of all their nodes
     # (_plan_shared_ref_couplings), one rigid body; with one of them coupling some
-    # translations only, neither (that one cannot be a *RIGID BODY), warned
+    # translations only, that one as linear equations on the body's ROT NODE; under NLGEOM two
+    # couplings, warned
     two = KIN9 + ("*Nset, nset=BOTN\n1, 2, 3, 4\n*Surface, type=NODE, name=BOTS\nBOTN\n"
                   "*Coupling, constraint name=C2, ref node=RP, surface=BOTS\n*Kinematic\n1, 6\n")
     body, conv, _ = convert_str(_transformed(two + KIN9_STEP.replace("1, 1, 3\n2, 1, 3\n3, 1, 3\n"
                                                                      "4, 1, 3\n", ""), "9", YX))
     rot = conv.summary().rotation_nodes[9]
     assert body.count(f"REF NODE=9, ROT NODE={rot}") == 1 and "*COUPLING" not in body
-    body, conv, rep = convert_str(_transformed(two.replace("*Kinematic\n1, 6\n*Nset", "*Kinematic\n"
-                                                           "1, 2\n*Nset") + KIN9_STEP, "9", YX))
+    some = _transformed(two.replace("*Kinematic\n1, 6\n*Nset", "*Kinematic\n1, 2\n*Nset") + KIN9_STEP, "9", YX)
+    body, conv, rep = convert_str(some)
+    assert "\n*COUPLING" not in body and f"REF NODE=9, ROT NODE={conv.summary().rotation_nodes[9]}" in body
+    assert "different DOFs" not in rep.text()
+    body, conv, rep = convert_str(some.replace("*Step", "*Step, nlgeom"))
     assert body.count("*COUPLING") == 2 and 9 not in conv.summary().rotation_nodes and conv.summary().rotation_forms[9] == "global"
     assert "Kinematic couplings of different DOFs (or axes) on one reference node" in rep.text()
     # all three rotations held at zero (the same in any axes) uses no axes: still a coupling
@@ -16066,7 +16070,8 @@ def test_bc_off_a_plane_edge_coupling_is_no_overconstraint():
 def test_legacy_kinematic_coupling_lines_of_one_set_are_one_coupling():
     # *KINEMATIC COUPLING lines of one node set on two DOF ranges became two *COUPLING cards on
     # the same nodes, and ccx 2.23 exits 255; two couplings of other nodes on one reference
-    # node do not turn as one body (probed).  One coupling per set of coupled DOFs: exact
+    # node do not turn as one body (probed).  One coupling per set of coupled DOFs: exact; other
+    # sets on other nodes: linear equations on one ROT NODE
     nodes = "".join(f"{n}, {x}, {y}, {z}\n" for n, (x, y, z) in enumerate(
         [(i, j, k) for k in (0., 1.) for j in (0., 1.) for i in (0., 1., 2.)], 1))
     head = ("*Node\n" + nodes + "100, 2.5, .5, .5\n*Element, type=C3D8, elset=E\n1, 1, 2, 5, 4, 7, 8, 11, 10\n"
@@ -16074,14 +16079,17 @@ def test_legacy_kinematic_coupling_lines_of_one_set_are_one_coupling():
             "*Material, name=M\n*Elastic\n1000., 0.3\n*Solid Section, elset=E, material=M\n")
     tail = "*Boundary\n1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n*Step\n*Static\n*Cload\n100, 2, 1.\n*End Step\n"
     for lines, members in (("RIGHT, 1, 2\nRIGHT, 3\n", ["RIGHT"]), ("RIGHT, 1, 1\nRIGHT, 2, 3\n", ["RIGHT"]),
-                           ("R3, 1, 3\n12, 1, 2\n12, 3\n", ["R3", "12"]),
-                           ("RIGHT, 1, 2\n12, 3\n", ["3", "6", "9"])):
+                           ("R3, 1, 3\n12, 1, 2\n12, 3\n", ["R3", "12"])):
         body, _, _ = convert_str(head + "*Kinematic Coupling, ref node=100\n" + lines + tail)
-        assert body.count("*COUPLING") == 1 + (lines.startswith("RIGHT, 1, 2\n1")), lines
+        assert body.count("*COUPLING") == 1, lines
         i = body.index("*SURFACE, TYPE=NODE, NAME=ABQ2CCX_KC1_1\n")
         got = body[i:].split("\n")[1:]
         assert got[:len(members) + 2] == members + ["*COUPLING, CONSTRAINT NAME=ABQ2CCX_KC1_1, REF NODE=100, "
                                                     "SURFACE=ABQ2CCX_KC1_1", "*KINEMATIC"], lines
+    body, conv, _ = convert_str(head + "*Kinematic Coupling, ref node=100\nRIGHT, 1, 2\n12, 3\n" + tail)
+    assert "\n*COUPLING" not in body and not conv.reduced_physics
+    assert [eq[0][:2] for eq in _equation_terms(body)] == [(n, d) for n in (3, 6, 9) for d in (1, 2)] + [
+        (12, 1), (12, 2), (12, 3)]
 
 
 def test_truss_below_beams_at_a_node_ends_at_a_copy():
@@ -25313,7 +25321,6 @@ def test_legacy_kinematic_couplings_on_one_reference_node_become_one():
     assert body.count("*COUPLING,") == 1 and "SURFACE=ABQ2CCX_REF100_COUPLED" in body
     assert "*SURFACE, NAME=ABQ2CCX_REF100_COUPLED, TYPE=NODE\n5\n6\n7\n8\n" in body
     assert "2 kinematic coupling cards on reference node 100" in rep.text() and not conv.reduced_physics
-    # other DOFs on the second card: warned, reduced physics
     # CAE's per-DOF lines ('5, 1, 1' ... '5, 6, 6') beside a *COUPLING; one card of '1, 3' lines and
     # one of '1, 6' lines on solid nodes, which have no rotations: one coupling each (35 % off)
     perdof = "".join(f"{n}, {d}, {d}\n" for n in (5, 6) for d in range(1, 7))
@@ -25329,8 +25336,12 @@ def test_legacy_kinematic_couplings_on_one_reference_node_become_one():
     body, conv, _ = convert_str(SHELL_SOLID_KC.format(cards="*KINEMATIC COUPLING, REF NODE=100\n" + "".join(
         f"{n}, 1, 6\n" for n in (5, 6, 7, 8, 11, 14))))
     assert body.count("*COUPLING,") == 1 and not conv.reduced_physics
-    other = two.replace("7, 1, 6\n8, 1, 6", "7, 1, 2\n8, 1, 2")
-    _, conv, rep = convert_str(TWO_KC.format(cards=other))
+    # other DOFs on the second card: a rigid body and linear equations on its ROT NODE, under
+    # NLGEOM two couplings, warned
+    other = TWO_KC.format(cards=two.replace("7, 1, 6\n8, 1, 6", "7, 1, 2\n8, 1, 2"))
+    body, conv, rep = convert_str(other)
+    assert not conv.reduced_physics and "\n*COUPLING" not in body and len(_equation_terms(body)) == 4
+    _, conv, rep = convert_str(other.replace("*STEP", "*STEP, NLGEOM"))
     assert any("kinematic couplings of different DOFs" in r for r in conv.reduced_physics)
 
 
@@ -25357,10 +25368,10 @@ def test_coupling_members_grouped_by_the_translations_they_couple():
              "*COUPLING, CONSTRAINT NAME=CB, REF NODE=100, SURFACE=SB\n*KINEMATIC\n1, 6\n")
     body, conv, rep = convert_str(SHELL_SOLID_KC.format(cards=cards))
     assert body.count("*COUPLING,") == 1 and "SURFACE=ABQ2CCX_REF100_COUPLED" in body and not conv.reduced_physics
-    # couplings of other translations stay apart, warned without the "1-2 %" those were
+    # couplings of other translations stay apart under NLGEOM, warned without the "1-2 %" those were
     two = ("*KINEMATIC COUPLING, REF NODE=100\n5, 1, 6\n6, 1, 6\n*KINEMATIC COUPLING, REF NODE=100\n"
            "7, 1, 2\n8, 1, 2\n")
-    _, conv, rep = convert_str(TWO_KC.format(cards=two))
+    _, conv, rep = convert_str(TWO_KC.format(cards=two).replace("*STEP", "*STEP, NLGEOM"))
     line = next(x for x in rep.text().splitlines() if "Kinematic couplings of different DOFs" in x)
     assert "1-2 %" not in line and conv.reduced_physics
     # a connector's directions kept fixed under NLGEOM: the warning names the steps that leave
@@ -28990,16 +29001,22 @@ def test_couplings_on_one_reference_node_become_one():
     assert body.count("*COUPLING") == 1 and "SURFACE=ABQ2CCX_REF100_COUPLED" in body
     assert "*SURFACE, NAME=ABQ2CCX_REF100_COUPLED, TYPE=NODE\n5\n6\n7\n8\n" in body
     assert "one coupling of all their nodes" in rep.text() and not conv.reduced_physics
-    # other DOFs: two couplings, warned
-    body, conv, rep = convert_str(bar.format("1, 3\n", "1, 2\n"))
-    assert body.count("*COUPLING") == 2
-    assert "kinematic couplings of different DOFs on one reference node (ccx turns them apart)" \
-        in conv.reduced_physics
-    # a legacy card whose members couple other DOF sets: likewise
-    _, conv, _ = convert_str(HEX + HEX_SEC + "*Node\n100, 0.5, 0.5, 2.\n*Kinematic Coupling, ref node=100\n"
-                             "5, 1, 3\n6, 1, 2\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
-                             "*Step\n*Static\n*Cload\n100, 1, 1.\n*End Step\n")
-    assert any("different DOFs on one reference node" in r for r in conv.reduced_physics)
+    # other DOFs, also of a legacy card's members: the coupling of all translations a *RIGID BODY,
+    # the other linear equations on its ROT NODE (probed: 48 % to 190 % off as two couplings);
+    # under NLGEOM two couplings, warned
+    legacy = (HEX + HEX_SEC + "*Node\n100, 0.5, 0.5, 2.\n*Kinematic Coupling, ref node=100\n"
+              "5, 1, 3\n6, 1, 2\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
+              "*Step\n*Static\n*Cload\n100, 1, 1.\n*End Step\n")
+    for deck, n in ((bar.format("1, 3\n", "1, 2\n"), 4), (legacy, 2)):
+        body, conv, rep = convert_str(deck)
+        rot = conv.summary().rotation_nodes[100]
+        eqs = _equation_terms(body)
+        assert len(eqs) == n and all(eq[1][:2] == (100, eq[0][1]) and {t[0] for t in eq[2:]} <= {rot} for eq in eqs)
+        assert f"REF NODE=100, ROT NODE={rot}" in body and "\n*COUPLING" not in body
+        assert not conv.reduced_physics and "different DOFs" not in rep.text()
+        body, conv, rep = convert_str(deck.replace("*Step", "*Step, nlgeom"))
+        assert body.count("*COUPLING") == 2 and "kinematic couplings of different DOFs on one " \
+            "reference node (ccx turns them apart)" in conv.reduced_physics
 
 
 def test_plane_edge_coupling_on_a_beam_node_held_in_its_plane():
@@ -37379,8 +37396,14 @@ def test_legacy_kinematic_coupling_beside_a_coupling_merges_per_member():
         "*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 6\n")
     _, conv, _ = convert_str(other)
     assert not conv.reduced_physics, conv.reduced_physics
-    # other translations: still two couplings, warned
-    _, conv, _ = convert_str(LEGACY_BESIDE_COUPLING_DECK.replace("*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 2\n"))
+    # other translations: linear equations on the ROT NODE of the rigid body of the others, which
+    # turns the shell members 11, 14 of '1, 6' too; under NLGEOM two couplings, warned
+    split = LEGACY_BESIDE_COUPLING_DECK.replace("*KINEMATIC\n1, 3\n", "*KINEMATIC\n1, 2\n")
+    body, conv, _ = convert_str(split)
+    rot = conv.summary().rotation_nodes[100]
+    assert not conv.reduced_physics and "\n*COUPLING" not in body
+    assert {n for eq in _equation_terms(body) if eq[0][1] >= 4 and eq[1][0] == rot for n in [eq[0][0]]} == {11, 14}
+    _, conv, _ = convert_str(split.replace("*STEP", "*STEP, NLGEOM"))
     assert conv.reduced_physics
 
 
