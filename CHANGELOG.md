@@ -207,8 +207,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
   1.61e-3 for 1.76e-3, or ccx stopped). What remains is a fault of ccx with surface-to-surface contact: after the first
   iteration it loses an equation, a tie or a turned support that acts on such a node. Those nodes stay at the
-  midsurface, warned, reduced physics; with `TYPE=NODE TO SURFACE` they are right. So do held nodes of shells with a
-  `NODAL THICKNESS`, a `*NORMAL` or a `*MODEL CHANGE`. A strip pushed along its supports can snap through, which a
+  midsurface, warned, reduced physics; with `TYPE=NODE TO SURFACE` they are right. So do held nodes of shells
+  that a `*MODEL CHANGE` names; those with a `NODAL THICKNESS` or a `*NORMAL` get the beams too. A strip pushed along its supports can snap through, which a
   `*STATIC` step cannot follow (bricks stop there too): the note says so and what helps. New check
   `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at

@@ -39311,11 +39311,17 @@ def test_offset_knots_in_steps_ccx_iterates():
     assert 23 in run("CLAMP, 1, 6", extra="*Equation\n2\n90, 1, 1., 23, 1, -1.\n" + face)[0]
     knots, flagged, _, conv = run(extra=face)
     assert knots == [23, 33] and not flagged and conv._knot_balance
-    # where the converter cannot weigh the shells: held nodes get none, flagged; loaded ones do
-    for extra in ("*Nodal Thickness\n21, 0.1\n22, 0.1\n23, 0.2\n31, 0.1\n32, 0.1\n33, 0.2\n", "*Normal, type=ELEMENT\n4, 23, 0., 0., 1.\n"):
+    # weighed by the thickness at the node, and along the normal the deck gives (ccx: the others within 0.5 degrees
+    # of it with it, each other one alone)
+    (_, way, shift), = run(extra="*Nodal Thickness\n21, 0.1\n22, 0.1\n23, 0.2\n31, 0.1\n32, 0.1\n33, 0.2\n", nodal=True)[3]._knot_balance
+    assert way == "0., 0., -1." and abs(4 * float(shift) * conv._knot_a - 0.1) < 1e-9
+    knots, flagged, _, turned = run(extra="*Normal\n4, 23, 0.6, 0., 0.8\n4, 33, 0.6, 0., 0.8\n")
+    assert knots == [23, 33] and not flagged and turned._knot_balance[0][1:] == ("-0.6, 0., -0.8", conv._knot_balance[0][2])
+    # held nodes whose shells it cannot weigh get none, flagged; loaded ones do
+    for extra in ("*Nodal Thickness\n21, 0.1\n22, 0.1\n31, 0.1\n32, 0.1\n", "*Normal\n4, 23, 0., 0., 0.\n4, 33, 0., 0., 0.\n"):
         thick = extra.startswith("*Nodal")
         knots, flagged, text, _ = run(extra=extra, nodal=thick)
-        assert not knots and flagged and "a NODAL THICKNESS, a *NORMAL or a *MODEL CHANGE" in text, extra
+        assert not knots and flagged and "knows the thickness and the normals of the node's shells" in text, extra
         assert run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", extra, nodal=thick)[0] == [23, 33], extra
     # an offset skin tied to a solid at its reference surface: right, but beside face-to-face contact
     said = "tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)"

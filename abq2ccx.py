@@ -41875,7 +41875,7 @@ class _Constraints:
         In a deck with a step ccx iterates (NLGEOM, contact, plasticity) the knots need a counterweight
         (_plan_offset_knot_balance).  Two kinds of nodes get no knot there (at the midsurface as without
         an offset, warned, reduced physics): held or eliminated ones whose section the converter cannot
-        weigh (_knot_levers: *NODAL THICKNESS, *NORMAL, *MODEL CHANGE); and, with face-to-face contact in
+        weigh (_knot_levers: *MODEL CHANGE); and, with face-to-face contact in
         the deck, the shells' nodes that an equation, a tie or a turned support eliminates: ccx expands
         MPCs that depend on others in an increment's first iteration only there (nonlingeo.c: mortar 1
         skips remastruct), and loses them in the next (exit 255, or a wrong answer without a message).
@@ -41976,9 +41976,9 @@ class _Constraints:
             weighed = self._knot_levers(set(need), blocks)
             without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
                     "a step ccx iterates (NLGEOM, contact, plasticity) gives a right answer with them only where the "
-                    "converter knows the thickness and the normals of the node's shells, and these have a NODAL "
-                    "THICKNESS, a *NORMAL or a *MODEL CHANGE. Give the shells one thickness, or model them at their "
-                    "midsurface.")
+                    "converter knows the thickness and the normals of the node's shells, and it cannot read these "
+                    "(*MODEL CHANGE, SHELL THICKNESS from a *DISTRIBUTION, or a *NODAL THICKNESS or *NORMAL line without a value). "
+                    "Give the shells one thickness, or model them at their midsurface.")
             # (the shells of such a node stay plain with all their nodes, so that loads and supports act in one surface)
             tied = {n for b in blocks if b.keyword == "TIE" or (b.keyword == "CONTACT PAIR" and b.has("TIED"))
                     for f in merged_data_records(b) for x in f[:2] for n in self._surface_member_nodes(x.strip())}
@@ -42054,32 +42054,53 @@ class _Constraints:
     def _knot_levers(self, nodes: set, blocks: List[Block]) -> Dict[int, Optional[Vec]]:
         """For each of ``nodes`` the sum of the arms from it to the points at which ccx averages the shells
         there (map3dto1d2d_v: each shell once, at its midsurface); None where the converter cannot tell.
-        ccx expands the shells of one thickness and offset whose normals lie within 20 deg of the
-        lowest-numbered one's along their mean normal (gen3dnor), and leaves out those a *MODEL CHANGE has
-        removed."""
+        ccx (gen3dnor) expands the shells of one thickness and offset whose normals lie within 20 deg of the
+        lowest-numbered one's along their mean normal, those with a *NORMAL first, along that one and with
+        the others within 0.5 deg of it; it takes a *NODAL THICKNESS at the node, and leaves out the shells
+        a *MODEL CHANGE has removed."""
         sections, at = self._shell_thicknesses(blocks), self._elements_at(nodes)
         switched = {e for b in blocks if b.keyword == "MODEL CHANGE" for r in merged_data_records(b)
                     for x in r if x.strip() for e in self._resolve_elements(x.strip())}
+        nodal: Dict[int, Optional[float]] = {}
+        given: Dict[Tuple[int, int], Optional[Vec]] = {}    # (element, node) -> its *NORMAL
+
+        def number(x: str) -> Optional[float]:
+            try:
+                return pf(x) if x.strip() else 0.0
+            except ValueError:
+                return None
+        for b in blocks:
+            for r in merged_data_records(b) if b.keyword == "NODAL THICKNESS" else ():
+                for n in nodes.intersection(self._resolve_nodes(r[0].strip()) if r and r[0].strip() else ()):
+                    nodal[n] = number(r[1]) if len(r) > 1 else None
+            for e, n, comp in self._normal_lines(b) if b.keyword == "NORMAL" and b.uparam("TYPE") in ("", "ELEMENT") else ():
+                if n in nodes:
+                    way = tuple(number(x) for x in (comp + ["", "", ""])[:3])
+                    given[e, n] = None if None in way or vnorm(way) == 0.0 else vunit(way)
+        distributed = {e for b in blocks if b.has("SHELL THICKNESS")
+                       for e in self.geom.elset((b.param("ELSET") or "").strip())}
 
         def lever(n: int) -> Optional[Vec]:
-            if self._has_normal or n in self._node_normals:
-                return None
-            rest: List[Tuple[Tuple[float, float], Vec]] = []
+            rest: List[Tuple[bool, float, float, Vec]] = []
             for e in sorted(at.get(n, ())):
                 if e in self._qmem or ccx_type(self.geom.elements[e][0]) not in SHEET_SHELLS:
                     continue
-                normal = self._shell_node_normal(e, n)
-                if e in switched or e in self._shell_tie_unbounded or e not in sections or normal is None:
+                normal = given[e, n] if (e, n) in given else self._node_normals.get(n) or self._shell_node_normal(e, n)
+                t, off = sections.get(e, (None, 0.0))
+                if e in self._shell_tie_unbounded:
+                    t = nodal.get(n)
+                if e in switched or e in distributed or t is None or normal is None:
                     return None
-                rest.append((sections[e], normal))
+                rest.append(((e, n) in given or n in self._node_normals, t, off, normal))
             out: Vec = (0.0, 0.0, 0.0)
             while rest:
-                (t, off), first = rest[0]
-                like = [i == 0 or (vdot(v, first) > 0.939693 and max(abs(t2 - t), abs(o2 - off)) < 1e-10)
-                        for i, ((t2, o2), v) in enumerate(rest)]
-                group = [v for (_sec, v), same in zip(rest, like) if same]
+                fixed, t, off, first = next((r for r in rest if r[0]), rest[0])
+                like = [r[3] is first or (vdot(r[3], first) > (0.999962 if fixed else 0.939693) and
+                                          max(abs(r[1] - t), abs(r[2] - off)) < 1e-10) for r in rest]
+                group = [r[3] for r, same in zip(rest, like) if same]
                 rest = [r for r, same in zip(rest, like) if not same]
-                mean = vunit((sum(v[0] for v in group), sum(v[1] for v in group), sum(v[2] for v in group)))
+                mean = first if fixed else vunit(
+                    (sum(v[0] for v in group), sum(v[1] for v in group), sum(v[2] for v in group)))
                 out = vsub(out, vscale(mean, len(group) * off * t))
             return out
         return {n: lever(n) for n in nodes}
