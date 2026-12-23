@@ -186,7 +186,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and
   2.24. The stiffness, the coefficient or the forces of a `NONLINEAR` table are scaled, for
   `SPRING1`, `SPRING2`, `SPRINGA`, `DASHPOT1`, `DASHPOT2`, `DASHPOTA`, connectors and joints alike; static,
-  frequency and dynamic steps match the closed forms. New check `abaqus_axi_spring`.
+  frequency and dynamic steps match the closed forms. Under a pressure Abaqus moves the two sides of that
+  one-element ring apart (0.0419, 0.0524), ccx both by the mean, 0.0471: Abaqus' `CAX4` averages the hoop strain, so a
+  section of one element rolls freely. New check `abaqus_axi_spring`.
 * **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
   the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
   * *Rigid bodies and couplings.* On a tie of solids (a `*TIE` or a tied `*CONTACT PAIR`), the

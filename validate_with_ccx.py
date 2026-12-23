@@ -25610,7 +25610,8 @@ def abaqus_axi_deck(line, step="Static", typ="CAX4", rho=1.0, nl=""):
 
 @check("abaqus_axi_spring", "springs and dashpots of an axisymmetric model carry the whole ring's stiffness and damping: "
        "the ring on two springs of reference case axi_spring against Abaqus 2026's 0.01, the other spring, table, "
-       "connector and dashpot forms, a *FREQUENCY and *DYNAMIC steps against the closed form")
+       "connector and dashpot forms, a *FREQUENCY and *DYNAMIC steps against the closed form; under a pressure the mean "
+       "of Abaqus' two displacements")
 def check_abaqus_axi_spring(ccx, env, tmp, shared):
     # the tolerances are the printed digits of ccx, and 2e-3 for the time integration of the dynamic steps; the
     # ring is a CAX4R there, whose mass ccx has right in *DYNAMIC (a CAX4's is half)
@@ -25646,9 +25647,19 @@ def check_abaqus_axi_spring(ccx, env, tmp, shared):
         worst = max(worst, (name, err / tol), key=lambda t: t[1])
         if not err < tol:
             bad.append(f"{name} {got[0] if got else None} for {want:.6g}")
+    # the case's second step, a pressure of 1 on the lower face: 0.041888 and 0.052360 in Abaqus, each node its own
+    # share of the load over its spring.  Its CAX4 averages the hoop strain over the element, so a section of
+    # one element rolls freely (two elements each way do not: 0.0471239 at both nodes, by an own calculation that
+    # gives Abaqus' digits on one); ccx's full integration keeps the ring from rolling.  2e-4: its 2 degree sector
+    press = abaqus_axi_deck(spring1).replace("*CLOAD\nLOW, 2, 1.", "*DLOAD\nEALL, P1, 1.")
+    got = shared["review_run"](press, "axi_pressure", lambda dat: [u[1] for u in dat_displacements(dat).values()])
+    mean = (0.041887902 + 0.0523598775) / 2
+    if not got or "P1, 1." not in press or max(abs(ccx_ratio(u, mean) - 1) for u in got) > 3e-4:
+        bad.append(f"pressure: {got} for {mean:.6g}")
     print(f"{'FAIL' if bad else 'PASS'}  abaqus_axi_spring (a ring on two springs of 100 under a ring load of 2: Abaqus "
           f"2026 0.01, reference case axi_spring): {len(runs) - len(bad)} of {len(runs)} spring, connector and dashpot "
-          f"forms right, at most {worst[1]:.2f} of their tolerance off ({worst[0]})" + (f"; {'; '.join(bad)}" if bad else ""))
+          f"forms right, at most {worst[1]:.2f} of their tolerance off ({worst[0]}); under a pressure "
+          f"{got[0] if got else math.nan:.6g}, the mean of Abaqus' {mean:.6g}" + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
 
