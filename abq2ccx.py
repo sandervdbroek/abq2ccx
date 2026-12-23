@@ -42063,8 +42063,8 @@ class _Constraints:
                             "node. If ccx stops with too many cutbacks where the shell is compressed, look for a snap-"
                             "through: a strip held off its midsurface bends one way under a push along it, a load may "
                             "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
-                            "(solids held on the same face may stop there too). A *DYNAMIC, APPLICATION=QUASI-STATIC "
-                            "step in place of the deck's first *STATIC step follows it." if self._offset_knots_turn() else
+                            "(solids held on the same face may stop there too). With elastic materials a *DYNAMIC, "
+                            "APPLICATION=QUASI-STATIC step in place of the deck's first *STATIC step follows it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
                             "section, not the support's own value: they differ along the shell where it turns.")
                          + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
@@ -42186,9 +42186,11 @@ class _Constraints:
         nodes of shells with an OFFSET run wherever the deck runs without them: a list of allowed decks, each kind
         run on ccx 2.23 or 2.24 beside bricks held on the same face.  Empty: the deck is one of them.
 
-        Inside: general steps that are *STATIC or implicit *DYNAMIC, of the cards in _OFFSET_KNOT_STEP_CARDS, with
-        elastic, hyperelastic and isotropically hardening materials, contact of both types, NLGEOM; one step, or
-        several where nothing below applies.  Outside ccx stopped in some deck of the kind, or none was tried.
+        Inside: general steps of the cards in _OFFSET_KNOT_STEP_CARDS that are *STATIC, with elastic, hyperelastic
+        and isotropically hardening materials, or implicit *DYNAMIC, with elastic ones and with NLGEOM only as
+        APPLICATION=QUASI-STATIC, which ramps the loads; contact of both types, NLGEOM; one step, or several where nothing below applies.  Outside ccx stopped in some deck of the kind, or
+        none was tried.  (A yielding shell in a *DYNAMIC step: many cutbacks, right where it ends, but an S8R strip
+        under several times the load at which it starts to yield got stuck, where solids and the plain form ran.)
         Two kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
         (a snap-through: the note's), and S4R shells pulled to about their full yield load.
         Three causes in ccx, which the cards of a deck cannot take away:
@@ -42198,8 +42200,9 @@ class _Constraints:
           nonhomogeneous term is one (nonlinmpc.f): the turned section jumps by its whole turn.  An elastic shell
           recovers in the next iteration, one that yields does not.
         * without contact nonlingeo.c does not weigh the forces again after it has turned the knots (icascade 0),
-          so a knot that turns far in one iteration does not converge: a load applied at once, a support that a
-          later step takes away.  Cutbacks do not help: the change does not shrink with the increment.
+          so a knot that turns far in one iteration does not converge: a load applied at once (as *DYNAMIC steps
+          do), a support that a later step takes away.  Cutbacks do not help: the change does not shrink with the
+          increment.
         * at the start of a *DYNAMIC step resultsini.c puts (fixed value - value) / (beta dt^2), with dt 1e-20,
           into the accelerations of nodes an MPC eliminates, and with contact they stay there."""
         steps = [st for st in self.steps if not st.perturbation]
@@ -42223,11 +42226,15 @@ class _Constraints:
             out.append("a nonlinear material and contact that starts overclosed")
         if nonlinear and any(st.proc == "STATIC" for st in steps[1:]):
             out.append("a nonlinear material and a *STATIC step after another step")
+        if nonlinear and any(st.proc == "DYNAMIC" for st in steps):
+            out.append("a nonlinear material and a *DYNAMIC step")
         if contact and any(st.proc == "DYNAMIC" for st in steps[1:]):
             out.append("contact and a *DYNAMIC step after another step")
         if not (nonlinear or self._nl_any):
             return out
         what = "NLGEOM" if self._nl_any else "a nonlinear material"
+        if self._nl_any and any(st.proc == "DYNAMIC" and not self._quasi_static(st) for st in steps):
+            out.append("NLGEOM and a *DYNAMIC step without APPLICATION=QUASI-STATIC")
         if self._nl_any and any(b.keyword == "TEMPERATURE" for st in steps for b in st.cards):
             out.append("NLGEOM and a *TEMPERATURE")
         if len(steps) > 1:
@@ -42242,13 +42249,17 @@ class _Constraints:
                 break
         return out
 
+    @staticmethod
+    def _quasi_static(st: "Step") -> bool:
+        return st.proc_card is not None and st.proc_card.uparam("APPLICATION").startswith("QUASI")
+
     def _sudden(self, st: "Step", first: bool) -> str:
         """What in general step ``st`` (``first``: the deck's first) may change the loads or supports at once,
         whatever the increment, or keeps ccx from cutting its increments back; "" if nothing."""
         card = st.proc_card
         if card is not None and (card.has("DIRECT") or card.has("RIKS")):
             return f"*{card.keyword}, {'DIRECT' if card.has('DIRECT') else 'RIKS'}"
-        if st.proc != "STATIC":
+        if st.proc != "STATIC" and not self._quasi_static(st):
             return ""
         if st.ccx_amp == "STEP":
             return "*STEP, AMPLITUDE=STEP"
@@ -42262,7 +42273,7 @@ class _Constraints:
         for name in dedup(b.uparam("AMPLITUDE") for b in st.cards[1:] if b.has("AMPLITUDE")):
             curve = self._amp_curves.get(name)
             if not first:
-                return "an *AMPLITUDE in a *STATIC step after another step"
+                return f"an *AMPLITUDE in a *{st.proc} step after another step"
             if curve is None or not curve.breaks or curve.panel or curve.total or curve.value(0.0) != 0.0:
                 return f"loads or supports with *AMPLITUDE {name}, which is not known to start at zero"
             at = sorted({0.0, *curve.breaks})
@@ -42977,6 +42988,17 @@ class _Loads:
                                  "nonlinearity by default; ccx does not).", once=True)
         if proc == "MODAL DYNAMIC":
             self._modal_increments(proc_block, cur.ccx_period, params)
+        if self._knot_balance and proc in ("STATIC", "DYNAMIC") and not cur.perturbation and not explicit:
+            # the turning knots of offset shells (_plan_offset_knot_balance) cost cutbacks: a yielding strip that
+            # took 4 increments takes 16 to 115 with them, and ran on to the right value past INC (probed)
+            try:
+                inc = int(float(params.get("INC") or 100))
+            except ValueError:
+                inc = 100
+            params["INC"] = str(max(1000, 10 * inc))
+            self.report.note("*STEP: INC= raised to ten times the deck's limit, at least 1000: with knot beams on "
+                             "shells with an OFFSET ccx may cut its increments back more often, and it stops at INC "
+                             "(default 100). It is a limit only, and changes no result.", once=True)
         if proc == "VISCO":                         # (handle_visco writes the capped card)
             self._visco_capped = (proc_block, self._creep_visco(proc_block, params))
         if proc == "DYNAMIC" and proc_block is not None and "AMPLITUDE" not in params and \

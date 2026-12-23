@@ -204,19 +204,21 @@ entries. The GitHub release notes use the same section. A version with many chan
   cutbacks"), and a shell that yields stopped or came out wrong. In these decks each such node gets a second
   force-free beam on the other side, sized so that the mean is the node itself. A pinned strip beside two bodies in
   contact now gives 0.0062134, as `C3D8I` bricks do; one that yields 0.05446 for 0.05446; clamped at one end and
-  pinned at the other, `NLGEOM`, 0.005102 for 0.005102. So do strips beside rigid bodies, with supports along the axes
-  of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
-  1.61e-3 for 1.76e-3, or ccx stopped). So do shells with a `NODAL THICKNESS` or a `*NORMAL`.
-  ccx has faults of its own with such nodes, so the beams are written only in the kinds of decks known to run with
-  them. In the others the nodes stay at the midsurface, warned, reduced physics, and the warning names what the deck
-  has: a `*STATIC` step after another step and a material that is not elastic; supports that differ between the steps,
+  pinned at the other, `NLGEOM`, 0.005102 for 0.005102. So do strips beside rigid bodies, with supports along the
+  axes of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
+  1.61e-3 for 1.76e-3, or ccx stopped). So do shells with a `NODAL THICKNESS` or a `*NORMAL`. ccx has faults of its
+  own with such nodes, so the beams are written only in the kinds of decks known to run with them. In the others the
+  nodes stay at the midsurface, warned, reduced physics, and the warning names what the deck has: a material that is
+  not elastic with a `*DYNAMIC` step or a `*STATIC` step after another step; supports that differ between the steps,
   or loads that act at once (`AMPLITUDE=STEP`, `DIRECT`, an amplitude that does not start at zero), with `NLGEOM` or
-  such a material; a `*DYNAMIC` step after another step, with contact; a `*TEMPERATURE` under `NLGEOM`; a step after a
-  `*BUCKLE` step; `*VISCO` steps, creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With
-  surface-to-surface contact ccx also loses, after the first iteration, an equation, a tie or a turned support that
-  acts on such a node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip
-  pushed along its supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the
-  note says so and what helps. New check `offset_knots_iterated`.
+  such a material; a `*DYNAMIC` step after another step, with contact; a `*DYNAMIC` step under `NLGEOM`, unless it
+  has `APPLICATION=QUASI-STATIC`; a `*TEMPERATURE` under `NLGEOM`; a step after a `*BUCKLE` step; `*VISCO` steps,
+  creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With surface-to-surface contact ccx also loses,
+  after the first iteration, an equation, a tie or a turned support that acts on such a node: those nodes stay at
+  the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip pushed along its supports can snap
+  through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and what helps. ccx
+  cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the converter raises such a
+  deck's limit, `INC`, to ten times its value, at least 1000. New check `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the

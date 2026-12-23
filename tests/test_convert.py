@@ -39350,12 +39350,13 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
         out = 23 not in knots                   # (the clamped nodes, whose rotations an OP=NEW removes, are knots as before)
         assert (mid in conv.reduced_physics) == out == ("ccx may then stop with too many cutbacks" in text) and not (out and conv._knot_balance)
         return re.search(r"and this one has (.*?)\. ccx may then", text)[1] if out else ""
+    quasi = "Dynamic, application=QUASI-STATIC"
     nl, more, free = ", nlgeom", "*Dload\nB, P, 2.\n", "*Boundary, op=NEW\nCLAMP, 1, 6\nTIP, 3, 3\n"
     amp = "*Amplitude, name=RAMP\n0., 0., 1., 1.\n*Amplitude, name=JUMP\n0., 0., 0.001, 1., 1., 1.\n*Amplitude, name=FULL\n0., 1., 1., 1.\n"
     on = press.replace("*Dload", "*Dload, amplitude={}").format
     for how in (dict(head=nl), dict(extra=plastic), dict(extra=pair), dict(head=nl, extra=plastic + pair),
-                dict(head=nl, then=more), dict(extra=pair, then=more), dict(extra=pair, then=free), dict(head=nl, then=more, proc="Dynamic"),
-                dict(extra=plastic, then=more, proc="Dynamic"), dict(head=nl, extra=pair, step="Dynamic\n0.1, 1."),
+                dict(head=nl, then=more), dict(extra=pair, then=more), dict(extra=pair, then=free), dict(head=nl, then=more, proc=quasi),
+                dict(extra=pair, step="Dynamic\n0.1, 1."), dict(head=nl, extra=pair, step=quasi + "\n0.1, 1."),
                 dict(extra=pair, head=", amplitude=STEP"), dict(head=nl, extra=amp, load=on("RAMP")),
                 dict(extra=near.format("0.1")), dict(extra="*Plastic, hardening=ISOTROPIC\n1e3, 0.\n")):
         assert run(**how) == "", how
@@ -39363,6 +39364,10 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
     for want, how in ((f"{yields} and {later}", dict(extra=plastic, then=more)),
                       (f"{yields} and contact that starts overclosed", dict(extra=near.format("-0.1"))),
                       ("contact and a *DYNAMIC step after another step", dict(extra=pair, then=more, proc="Dynamic")),
+                      (f"{yields} and a *DYNAMIC step", dict(extra=plastic, then=more, proc="Dynamic")),
+                      (f"{yields} and a *DYNAMIC step", dict(extra=plastic, step=quasi + "\n0.1, 1.")),
+                      ("NLGEOM and a *DYNAMIC step without APPLICATION=QUASI-STATIC", dict(head=nl, then=more, proc="Dynamic")),
+                      ("NLGEOM and *DYNAMIC, DIRECT", dict(head=nl, step=quasi + ", direct\n0.1, 1.")),
                       ("NLGEOM and supports that differ between the steps", dict(head=nl, then=free)),
                       (f"{yields} and supports that differ between the steps", dict(extra=plastic, then=free, proc="Dynamic")),
                       ("NLGEOM and *STEP, AMPLITUDE=STEP", dict(head=nl + ", amplitude=STEP")),
@@ -39385,6 +39390,16 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
         assert ("a step after a *BUCKLE step" in run(head=nl, load=press + between, then=more)) == out, between
     # in a deck of linear steps nothing of it matters
     assert run(then=free) == ""
+
+
+def test_increment_limit_raised_where_the_knots_of_offset_shells_turn():
+    # yielding strips took 16 to 115 increments with the knots for 4 without, and stopped at INC
+    both = "CLAMP, 1, 6\nTIP, 1, 3"
+    for head, extra, want in ((", nlgeom", "", "1000"), (", nlgeom, inc=500", "", "5000"), (", inc=20", "*Plastic\n1e3, 0.\n", "1000"),
+                              (", inc=20", "", "20"), (", nlgeom, inc=20, amplitude=STEP", "", "20")):
+        body = _offset_strips("** apart\n", both, head=head, extra=extra, joint="gap", out=True)
+        step = next(l for l in body.splitlines() if l.startswith("*STEP"))
+        assert re.search(r"INC=(\d+)", step)[1] == want, (head, extra, step)
 
 
 def test_knot_beams_of_both_kinds_all_get_a_section():
