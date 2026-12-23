@@ -21,9 +21,17 @@ entries. The GitHub release notes use the same section. A version with many chan
   now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
   and followed a turning body only linearly when it was the master. The warning that printed
   reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
-* **Rigid bodies given by an element set no longer crash CalculiX at random.** With element numbers
-  that form a regular series, CalculiX could read memory that was not its own and stop as the job
-  started, most often on Windows. The converter now writes such a set in a form it reads correctly.
+* **Element and node sets reach every CalculiX feature whole.** The converter writes a set whose
+  numbers form a regular series as a range, a form that a few CalculiX features do not read
+  correctly. Removing or adding the elements of such a set with `*MODEL CHANGE` changed only the
+  first and the last element, without a message; a set of nodes kept in a plane or on a straight
+  line, and design variables or responses of plane and shell models, lost most of their nodes; a
+  submodel stopped; and a rigid body given by an element set could crash CalculiX at random, most
+  often on Windows. The converter now lists the members of the sets these features use.
+  Two more faults of the same cards are cured: an element that `*MODEL CHANGE` removes twice (it is
+  in two of the sets named, or was removed in an earlier step) came back, and CalculiX crashed
+  on a set of nodes kept in a plane whose first three nodes lie on one line. Results of earlier
+  conversions with `*MODEL CHANGE` on a set are worth checking again.
 * **Buckling under pressure is flagged, and CalculiX is asked for accurate buckling factors.**
   Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
   does not, and no CalculiX input adds the effect, so the factors can be far off (a closed ring
@@ -119,13 +127,48 @@ entries. The GitHub release notes use the same section. A version with many chan
   equations, one node held and then released: 8.9e-2 off the merged mesh before, 7e-15 now, on ccx
   2.23 and 2.24.
 
-* **`*RIGID BODY, ELSET=` on a set written as a range.** ccx keeps an `*ELSET, GENERATE` range as
-  first, last, -increment, and its reader of `*RIGID BODY` takes each of the three as an element, so
-  it reads memory before its arrays (`rigidbodys.f`, 2.23 and 2.24): the run goes on, or crashes as the
-  job starts without a message, by what lies there. The converter writes any set of regularly spaced
-  numbers as a range; the sets a `*RIGID BODY` names are now listed member by member. With that memory
-  guarded, ccx crashed on every deck with the range and on none with the list. Node sets and all other
-  cards read ranges correctly and are unchanged.
+* **Sets written as a range, on the cards whose ccx reader does not expand it.** The converter writes
+  any set of regularly spaced numbers as a `GENERATE` range, also one the deck lists. ccx keeps it as
+  first, last, -increment, and most of its readers expand that. Seven take each of the three as a
+  member (sources of 2.23 and 2.24, the same in both); the sets their cards name are now listed
+  member by member, all others stay ranges. Each was run on both versions, the range against the
+  list:
+  * `*MODEL CHANGE, TYPE=ELEMENT` (`modelchanges.f`): only the first and the last element were
+    removed or added, and a word of memory before an array was overwritten. A bar with 8 of its 16
+    elements removed: 0.072 for 0.136 at the tip, the first frequency 2.80 for 3.12.
+  * `*MPC` of type `PLANE` or `STRAIGHT` (`mpcs.f`): the first and the last node and a stray one were
+    constrained (0.3 of the displacements off), or ccx crashed.
+  * `*DESIGN VARIABLES` and the node sets of a `*DESIGN RESPONSE` on plane elements and shells
+    (`getdesiinfo2d.f`): the nodes between were left out of the sensitivities.
+  * `*CYCLIC SYMMETRY MODEL, ELSET=` beside a `*TIE, MULTISTAGE` (`multistages.f`): the stages' numbers
+    of sectors were not found: frequencies 0.5 off, a crash, or no end.
+  * `*SUBMODEL, GLOBAL ELSET=` (`submodels.f`): ccx stopped; its manual does not allow a
+    range there.
+  * `*RIGID BODY, ELSET=` (`rigidbodys.f`): memory before the arrays was read, and by what lay there the
+    run went on, or crashed as the job started without a message.
+
+  A listed set costs 7 bytes a member (100,000 elements: 0.7 MB of an 8.8 MB deck, no measurable
+  conversion time). New check `sets_read_by_entry`.
+* **An element named twice by `*MODEL CHANGE` is written once.** ccx switches an element over each
+  time a card names it, whatever its state, for `REMOVE` and `ADD` alike (`modelchanges.f`; probed
+  on 2.23 and 2.24): an element in two sets of one card, or removed again by a second card of the
+  step or in a later step, came back without a message, and an `ADD` took an active element out. In
+  Abaqus a removed element stays out until it is reactivated. The converter now follows each
+  element's state through the steps and names only those a card changes (a set whose elements all
+  change stays a set); a card left without elements becomes a comment. Two overlapping sets removed
+  from a bar: the tip 7e-2 off before, now equal to the deck that names each element once.
+* **`*MPC, PLANE`: three nodes far apart are written first.** `PLANE` is an MPC type of ccx, not of
+  Abaqus. ccx takes the plane through the first three nodes and holds the others to it
+  (`planempc.f`). With the three on a line, as on any face numbered row by row, it crashes without
+  a message (exit 255); with the three close together in a long set its iteration diverges; and
+  with one of the three named again it never ends. In these cases the converter writes the nodes by
+  number, the first one, the farthest from it and the farthest from their line in front. The order
+  of the others makes no difference (identical results), another three in front only within ccx's
+  convergence (6e-5, with tight controls 3e-8). Nodes that all lie on one line give no plane: this
+  is warned of, with `STRAIGHT` as the type to use. A `PLANE` or `STRAIGHT` line that Abaqus-style
+  continuation lines make longer than 16 entries, at which ccx stops, is now continued too.
+* **Names with blanks.** The sets above are also found where the card and the set write a name with
+  different blanks (`my set` and `MYSET`), which Abaqus and ccx read as one name.
 * **`*BUCKLE` with follower loads warned, reduced physics** (issue 78). Abaqus includes the load
   stiffness of pressures (P, HP, pipe pressures), follower tractions and edge loads, `*CLOAD,
   FOLLOWER` and centrifugal loads in an eigenvalue buckling step, those of the step and of its

@@ -13105,6 +13105,126 @@ def check_ply_model_change(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def entry_reader_deck(case, members):
+    """A deck with a card whose ccx reader takes a set's stored entries one by one (the converter's
+    _ENTRY_READERS); ``members(ids)`` gives the data lines of the set it names."""
+    def grid(nx, ny, nz, dx=1.0, x0=0.0):       # a block of C3D8, elements in rows along x
+        node = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)
+        return ("*NODE, NSET=ALL\n" + "".join(f"{node(i, j, k)}, {x0 + dx * i}, {j}, {k}\n" for k in range(nz + 1)
+                                              for j in range(ny + 1) for i in range(nx + 1)) +
+                "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "".join(
+                    f"{1 + i + nx * (j + ny * k)}, " + ", ".join(str(node(i + a, j + b, k + c)) for a, b, c in (
+                        (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))) + "\n"
+                    for k in range(nz) for j in range(ny) for i in range(nx)))
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+    out = "*NODE PRINT, NSET=ALL\nU\n*END STEP\n"
+    if case == "model_change":                  # a bar of 10 x 2 elements, every other one of the upper row out
+        return (grid(10, 1, 2) + "*ELSET, ELSET=S\n" + members(range(12, 20, 2)) + mat + "*BOUNDARY\n1, 1, 3\n12, 1, 3\n"
+                "23, 1, 3\n34, 1, 3\n*STEP\n*STATIC\n*MODEL CHANGE, REMOVE\nS,\n*CLOAD\n11, 3, 1.\n" + out)
+    if case == "model_change_twice":            # the same elements in two sets of a card, one set again in a later step
+        return (entry_reader_deck("model_change", lambda ids: members(ids[:3]) + "*ELSET, ELSET=T\n" + members(ids[1:]))
+                .replace("REMOVE\nS,\n", "REMOVE\nS, T\n") + "*STEP\n*STATIC\n*MODEL CHANGE, REMOVE\nT,\n" + out)
+    if case == "mpc_plane_rows":                # a face numbered row by row: its first three nodes lie on a line
+        return (grid(2, 2, 1) + "*NSET, NSET=S\n" + members(range(10, 19)) + "*MPC\nPLANE, S\n" + mat + "*BOUNDARY\n" +
+                "".join(f"{n}, 1, 3\n" for n in range(1, 10)) + "*STEP\n*STATIC\n*CLOAD\n14, 3, 5.\n12, 1, 5.\n" + out)
+    if case.startswith("mpc"):                  # the top of a block kept plane, or one of its edges straight
+        ids = range(21, 31) if case == "mpc_plane" else range(21, 31, 2)
+        return (grid(1, 4, 2) + "*NSET, NSET=S\n" + members(ids) + f"*MPC\n{case[4:]}, S\n" + mat + "*BOUNDARY\n" +
+                "".join(f"{n}, 1, 3\n" for n in range(1, 11)) + "*STEP\n*STATIC\n*CLOAD\n25, 3, 5.\n24, 1, 5.\n" + out)
+    if case == "submodel_global":               # the model the submodel's ends follow, a bent bar
+        return (grid(4, 1, 1) + mat + "*BOUNDARY\n1, 1, 3\n6, 1, 3\n11, 1, 3\n16, 1, 3\n*STEP\n*STATIC\n*CLOAD\n"
+                "5, 1, 10.\n10, 2, 1.\n*NODE FILE\nU\n*END STEP\n")
+    if case == "submodel":
+        return (grid(4, 1, 1, 0.5, 1.0) + "*ELSET, ELSET=S\n" + members(range(1, 5)) + "*NSET, NSET=ENDS\n"
+                "1, 5, 6, 10, 11, 15, 16, 20\n*SUBMODEL, TYPE=NODE, INPUT=glob.frd, GLOBAL ELSET=S\nENDS\n" + mat +
+                "*STEP\n*STATIC\n*BOUNDARY, SUBMODEL, STEP=1\nENDS, 1, 3\n" + out)
+    if case.startswith("design"):               # a plane strain cantilever, 4 x 2 elements
+        top, low = range(11, 16), range(2, 6)
+        des, obj = (members(top), "2, 4, 3, 5\n") if case == "design_variables" else ("11, 13, 12, 14, 15\n", members(low))
+        return ("*NODE, NSET=ALL\n" + "".join(f"{1 + i + 5 * j}, {i}, {j}\n" for j in range(3) for i in range(5)) +
+                "*ELEMENT, TYPE=CPE4, ELSET=EALL\n" + "".join(
+                    f"{1 + i + 4 * j}, {1 + i + 5 * j}, {2 + i + 5 * j}, {7 + i + 5 * j}, {6 + i + 5 * j}\n"
+                    for j in range(2) for i in range(4)) + "*NSET, NSET=S\n" + des + "*NSET, NSET=OBJ\n" + obj +
+                "*DESIGN VARIABLES, TYPE=COORDINATE\nS\n" + mat + "*BOUNDARY\n1, 1, 2\n6, 1, 2\n11, 1, 2\n"
+                "*STEP\n*STATIC\n*CLOAD\n15, 2, -1.\n" + out + "*STEP\n*SENSITIVITY\n*DESIGN RESPONSE, NAME=R1\n"
+                "ALL-DISP, OBJ\n*NODE FILE\nSEN\n*END STEP\n")
+    # a ring in two stages: 18 sectors of 20 degrees, 12 of 30, elements of 5 degrees, their interface at x = 2
+    nodes, elements, sets, base = "", "", "", 0
+    for stage, (x0, n) in enumerate(((0, 4), (2, 6)), 1):
+        node = lambda i, j, k: 100 * stage + 1 + j + (n + 1) * (i + 3 * k)
+        for i, j, k in itertools.product(range(3), range(n + 1), range(2)):
+            a, r = math.radians(5 * j), 50 + 2 * k
+            nodes += f"{node(i, j, k)}, {x0 + i}, {r * math.cos(a):.9g}, {r * math.sin(a):.9g}\n"
+        for i, j in itertools.product(range(2), range(n)):
+            elements += f"{base + 1 + j + n * i}, " + ", ".join(str(node(i + a, j + b, c)) for a, b, c in (
+                (0, 0, 0), (0, 1, 0), (1, 1, 0), (1, 0, 0), (0, 0, 1), (0, 1, 1), (1, 1, 1), (1, 0, 1))) + "\n"
+        along = range(3) if stage == 1 else range(1, 3)     # (stage 2's interface nodes are the dependent ones)
+        sides = {"L": [(i, n, k) for i in along for k in range(2)], "R": [(i, 0, k) for i in along for k in range(2)],
+                 "I": [(2 if stage == 1 else 0, j, k) for j in range(n + stage - 1) for k in range(2)]}
+        for side, at in sides.items():
+            sets += f"*NSET, NSET=N{side}{stage}\n" + "".join(f"{node(*x)},\n" for x in at) + \
+                f"*SURFACE, NAME=S{side}{stage}, TYPE=NODE\nN{side}{stage}\n"
+        sets += f"*ELSET, ELSET=E{stage}\n" + members(range(base + 1, base + 1 + 2 * n))
+        base += 2 * n
+        sets += (f"*TIE, NAME=T{stage}, CYCLIC SYMMETRY\nSL{stage}, SR{stage}\n*CYCLIC SYMMETRY MODEL, N={360 // (5 * n)}, "
+                 f"TIE=T{stage}, ELSET=E{stage}, NGRAPH=1\n0., 0., 0., 1., 0., 0.\n")
+    return ("*NODE, NSET=ALL\n" + nodes + "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + elements + sets +
+            "*TIE, NAME=T3, MULTISTAGE\nSI1, SI2\n" + mat + "*BOUNDARY\n" +
+            "".join(f"{101 + j + 15 * k}, 1, 3\n" for j in range(4) for k in range(2)) +
+            "*STEP\n*FREQUENCY\n8\n*SELECT CYCLIC SYMMETRY MODES, NMIN=1, NMAX=1\n*END STEP\n")
+
+
+@check("sets_read_by_entry", "sets of regularly spaced members on the cards whose ccx reader does not expand a GENERATE "
+       "range, vs the members out of order; elements a *MODEL CHANGE names twice; a PLANE whose first nodes lie on "
+       "a line (not *RIGID BODY, ELSET=, whose crash on a range is random)")
+def check_sets_read_by_entry(ccx, env, tmp, shared):
+    # ccx keeps a range as first, last, -increment.  These readers take each as a label: as ranges,
+    # *MODEL CHANGE removed two elements of four, PLANE and STRAIGHT held two nodes and a stray one,
+    # *SUBMODEL stopped, the design cards on plane elements missed nodes, a multistage model crashed.
+    # The same members out of order make no range, so the converter always listed them.  ccx also
+    # switches an element over each time a *MODEL CHANGE names it, and crashes on a PLANE whose
+    # first three nodes lie on a line.  A *RIGID BODY's range made ccx read past its arrays: it
+    # crashed in some runs only, so no case of it is here (a unit test has it).
+    def run(case, members, tag):
+        d = tempfile.mkdtemp(prefix="entry_", dir=tmp)
+        src = os.path.join(d, "src.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(entry_reader_deck(case, members))
+        convert(src, os.path.join(d, "job.inp"))
+        if case == "submodel":
+            shutil.copy(global_frd, os.path.join(d, "glob.frd"))
+        r = ccx_job(ccx, env, d, 60)
+        status = r.status(os.path.join(d, "job"))
+        if status != "solved":
+            print(f"      {case} ({tag}): {status} " + " ".join(ln for ln in r.stdout.splitlines() if "*ERROR" in ln)[:200])
+            return d, None
+        if case == "multistage":
+            rows = dat_tables(os.path.join(d, "job.dat"), "E I G E N V A L U E   O U T P U T")[0]
+            return d, {int(r[1]): [r[4]] for r in rows if len(r) == 6}      # (nodal diameter, mode, ..., cycles/time)
+        if case.startswith("design"):
+            name = next(n for _, _, n, _ in A.frd_index(os.path.join(d, "job.frd")) if n.startswith("SEN"))
+            return d, frd_last(os.path.join(d, "job.frd"), name)
+        return d, dat_displacements(os.path.join(d, "job.dat"))
+
+    in_order = lambda ids: "".join(f"{n},\n" for n in ids)
+    mixed = lambda ids: in_order([ids[1], ids[0], *ids[2:]])
+    apart = lambda ids: in_order([ids[0], ids[-1], *ids[1:-1]])     # (the first three not on a line)
+    failures = 0
+    global_frd = os.path.join(run("submodel_global", in_order, "global model")[0], "job.frd")
+    for case in ("model_change", "model_change_twice", "mpc_plane", "mpc_plane_rows", "mpc_straight", "submodel",
+                 "design_variables", "design_response", "multistage"):
+        got, ref = (run(deck, members, tag)[1] for deck, members, tag in (
+            (case, in_order, "in order"),
+            (case.replace("_twice", ""), apart if case == "mpc_plane_rows" else mixed, "out of order")))
+        top = max((abs(x) for v in (ref or {}).values() for x in v), default=0)
+        err = max(abs(x - y) for n, v in ref.items() for x, y in zip(got.get(n, [math.inf] * len(v)), v)) / top \
+            if got and top else math.inf
+        ok = err < (1e-4 if case == "mpc_plane_rows" else 1e-5)    # (another three first: to ccx's convergence)
+        print(f"{'PASS' if ok else 'FAIL'}  sets_read_by_entry ({case}): members in order vs out of order {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("shell_pressure_sides",
        "shell pressure on SPOS / SNEG faces and element-based P, against Navier")
 def check_shell_pressure_sides(ccx, env, tmp, shared):
