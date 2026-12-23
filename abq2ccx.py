@@ -6984,6 +6984,16 @@ def polygon_distance(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -
     return 0.0 if inside else best
 
 
+def polygon_nearest(P: Sequence[Tuple[float, float]], x: Tuple[float, float]) -> Tuple[float, float]:
+    """The point of the outline of 2-D polygon ``P`` nearest to ``x``."""
+    ends = []
+    for (x0, y0), (x1, y1) in zip(P, [*P[1:], P[0]]):
+        dx, dy = x1 - x0, y1 - y0
+        t = min(1.0, max(0.0, ((x[0] - x0) * dx + (x[1] - y0) * dy) / ((dx * dx + dy * dy) or 1.0)))
+        ends.append((x0 + t * dx, y0 + t * dy))
+    return min(ends, key=lambda q: math.dist(q, x))
+
+
 def polygon_area(P: Sequence[Tuple[float, float]]) -> float:
     """The signed area of 2-D polygon ``P`` (positive counterclockwise)."""
     return 0.5 * sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
@@ -40978,8 +40988,12 @@ class _Constraints:
         A slave face that reaches beyond the master: where more than TIE_FACE_SHARE of it lies within
         ``reach`` of master faces less than 30 degrees off, Abaqus ties every node of it ("over a
         significant portion", Mesh tie constraints) and extends the nearest master face's functions
-        over the rest (tie_overhang: a node 0.3 of a face beyond the edge follows the master's slope to
-        1.3, its neighbour gets 0.148; here 1.3 and 0.153).  A face covered less takes no part.
+        over the rest (tie_overhang, C3D8: a node 0.3 of a face beyond the edge follows the master's slope to
+        1.3, its neighbour gets 0.148; here 1.3 and 0.153).  A face covered less takes no part.  A quadratic
+        master face is extended from its own value at the edge by its corners' functions, a choice, not
+        measured: its own functions grow with the square of the distance in face sizes (a C3D20R slave face
+        0.6 on a master 8 times finer: weights of 25, here 2.2; the edge under load 0.0064 and 0.0057, a fine
+        mesh 0.0046, a free one 0.028).
 
         -> ({node: [(master node, weight, the master face's offset)]}; the nodes of the faces so tied;
         those of them on faces that reach beyond the master; the slave faces that took part).  A node
@@ -41061,6 +41075,7 @@ class _Constraints:
                     continue
                 wide.update(sf)
                 rest = [S[:kc]]                     # (beyond the master: its nearest face, extended)
+                straight: Dict[int, Callable] = {}
                 for _j, poly, _nat, _h in on:
                     rest = [q for r in rest for q in clip_outside(r, poly) if polygon_area(q) > 1e-12 * area]
                 for q in rest:
@@ -41070,7 +41085,18 @@ class _Constraints:
                     for i in range(len(q)):         # (small pieces: the nearest face changes along them)
                         for x, w in polygon_points([m, mids[i - 1], q[i], mids[i]], _TRI_RULE6):
                             o = min(range(len(on)), key=lambda i: (polygon_distance(on[i][1], x), i))
-                            at.append((face_shape(len(faces[on[o][0]][0]), *on[o][2](x)), x, w, o))
+                            j, poly, nat, _h = on[o]
+                            k_m, k_c = len(faces[j][0]), corners_of(faces[j][0])
+                            if k_m == k_c:
+                                N = face_shape(k_m, *nat(x))
+                            else:               # (from the face's own value at its edge, by its corners' functions)
+                                if o not in straight:
+                                    straight[o] = face_natural_any([flat(p) for p in faces[j][1][:k_c]])
+                                edge = polygon_nearest(poly, x)
+                                N = [a + b - c for a, b, c in itertools.zip_longest(
+                                    face_shape(k_m, *nat(edge)), face_shape(k_c, *straight[o](x)),
+                                    face_shape(k_c, *straight[o](edge)), fillvalue=0.0)]
+                            at.append((N, x, w, o))
             if tied:
                 bound.update(sf)
             M = [[0.0] * k_s for _ in range(k_s)]
@@ -41176,11 +41202,19 @@ class _Constraints:
             if tied:
                 bound.update(se)
             own = natural([vdot(vsub(xyz[m], A), e) for m in se])
+
+            def shape_on(o: int, x: float) -> List[float]:
+                """The functions of master edge ``on[o]`` at ``x``; beyond a quadratic edge's end its corners'"""
+                lo, hi, nat, k_m = on[o][1], on[o][2], on[o][3], len(on[o][4])
+                if k_m == 2 or lo <= x <= hi:
+                    return _shape("line", k_m, nat(x))[0]
+                a, b = _shape("line", 2, nat(lo if x < lo else hi) * (1.0 + 2.0 * max(lo - x, x - hi) / (hi - lo)))[0]
+                return [a, b, 0.0]
             M = [[0.0] * k_s for _ in range(k_s)]
             D = [0.0] * k_s
             R = [[[0.0] * len(edges[o[0]]) for _ in range(k_s)] for o in on]
             for x, w, o in at:
-                ph, N = _shape("line", k_s, own(x))[0], _shape("line", len(on[o][4]), on[o][3](x))[0]
+                ph, N = _shape("line", k_s, own(x))[0], shape_on(o, x)
                 if axi:
                     w *= max(A[0] + e[0] * x, 0.0)
                 for i in range(k_s):

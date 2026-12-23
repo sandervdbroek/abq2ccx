@@ -362,8 +362,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   extended; `ADJUST` moves such a node onto that face's plane instead of leaving it. Abaqus 2026, a
   slave moved 0.3 of a face past the edge: 0.5751, 0.1484 and 1.3 at its nodes; before 0.5740, 0.3 and a
   free node, now 0.5740, 0.1530 and 1.3, on ccx 2.23 and 2.24. 60 variations (element types, corners, gaps,
-  tilts) reproduce a linear field to 1e-11 with no weight over 2.6. Faces half on the master or less
-  are as before. New check `abaqus_tie_overhang`.
+  tilts) reproduce a linear field to 1e-11. A quadratic master face goes on from its value at the edge by
+  its corners' functions, a choice, not measured: its own functions grow with the square of the distance,
+  to weights of 91 where a slave face lies on ten masters, now 6.1 at most (`C3D8` 4.5). Under load, a
+  slave face 0.6 on `C3D20R` masters eight times finer: its edge moves 0.0057, a fine mesh 0.0046, with the
+  nodes left free 0.028. Faces half on the master or less are as before. New check `abaqus_tie_overhang`.
 
 * **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
   edge, could tie a node twice, which also tied the two masters to each other there. The nearest master

@@ -35869,6 +35869,56 @@ def test_condition_on_a_tied_slave_node():
     assert "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 21 DOF 1): a *TIE whose master node has" in rep.text()
 
 
+def test_quadratic_masters_are_extended_by_their_corner_functions():
+    # beyond a quadratic master face's edge its own functions grow with the square of the distance (a slave face over
+    # ten masters: weights of 90); from its value at the edge on the corners' functions go on, straight.  A CPE4 edge 0..L
+    # on one CPE8 edge 0..1, by hand: the fit's value at the slave's ends, (2 / L) int f (2 - 3 x / L) dx and
+    # (2 / L) int f (3 x / L - 1) dx, f the master node's function, x or 1 - x beyond 1 (0 for the midside node)
+    L = 1.25
+    text = ("*Node\n1, 0., -1.\n2, 1., -1.\n3, 1., 0.\n4, 0., 0.\n5, .5, -1.\n6, 1., -.5\n7, .5, 0.\n8, 0., -.5\n"
+            f"11, 0., 0.\n12, {L}, 0.\n13, {L}, .5\n14, 0., .5\n*Element, type=CPE8, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*Element, type=CPE4, elset=E\n2, 11, 12, 13, 14\n*Solid Section, elset=E, material=M\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Surface, name=MA\n1, S3\n*Surface, name=SL\n2, S1\n*Tie, name=T\nSL, MA\n"
+            "*Boundary\n1, 1, 2\n2, 2\n*Step\n*Static\n*End Step\n")
+    f = {4: lambda x: (1 - x) * (1 - 2 * x) if x < 1 else 1 - x, 7: lambda x: 4 * x * (1 - x) if x < 1 else 0.0,
+         3: lambda x: x * (2 * x - 1) if x < 1 else x}
+    ends = {11: lambda x: 2 - 3 * x / L, 12: lambda x: 3 * x / L - 1}
+
+    def simpson(g):                                     # (exact: cubics on 0..1 and 1..L)
+        return sum((b - a) / 6 * (g(a) + 4 * g((a + b) / 2) + g(b)) for a, b in ((0.0, 1.0), (1.0, L)))
+    rows = {rw[0][0]: {n: -c for n, _d, c in rw[1:]} for rw in _eq_rows(convert_str(text)[0]) if rw[0][1] == 1}
+    assert set(rows) == {11, 12}
+    for n, e in ends.items():
+        for m, g in f.items():
+            assert abs(rows[n].get(m, 0.0) - 2 / L * simpson(lambda x: g(x) * e(x))) < 1e-9, (n, m, rows[n])
+    # faces: a C3D8 face 0.6 on C3D20 masters eight times finer: 46 with their own functions; a linear field stays exact
+    ids, xyz = {}, []
+
+    def node(p):
+        if p not in ids:
+            ids[p] = len(ids) + 101
+            xyz.append(f"{ids[p]}, {p[0] / 16 * 0.2:.12g}, {p[1] / 2}, {-1 + p[2] / 2}")
+        return ids[p]
+    els = []
+    for i in range(8):
+        cor = [(2 * i + a, b, c) for c in (0, 2) for a, b in ((0, 0), (2, 0), (2, 2), (0, 2))]
+        mid = [tuple((u + v) // 2 for u, v in zip(cor[a], cor[b])) for a, b in
+               ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+        conn = [node(p) for p in cor + mid]
+        els.append(f"{i + 1}, " + ", ".join(map(str, conn[:15])) + ",\n" + ", ".join(map(str, conn[15:])))
+    text = ("*Node\n" + "\n".join(xyz) + "\n1, 0., 0., 0.\n2, .33, 0., 0.\n3, .33, 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, .33, 0., 1.\n"
+            "7, .33, 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D20, elset=MAS\n" + "\n".join(els) + "\n*Element, type=C3D8, elset=SL\n"
+            "9, 1, 2, 3, 4, 5, 6, 7, 8\n*Elset, elset=E\nMAS, SL\n*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n"
+            "1000., 0.3\n*Surface, name=MA\nMAS, S2\n*Surface, name=SS\nSL, S1\n*Tie, name=T\nSS, MA\n*Boundary\n101, 1, 3\n"
+            "*Step\n*Static\n*End Step\n")
+    body, conv, _ = convert_str(text)
+    at = conv.geom.nodes
+    rows = _eq_rows(body)
+    assert len(rows) == 12
+    for rw in rows:
+        assert abs(sum(c * (1 + 2 * at[n][0] - at[n][1]) for n, _d, c in rw)) < 1e-9 and max(abs(c) for _n, _d, c in rw) < 7, rw
+
+
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
     """A row of slave bricks (``flat``: CPE4), its nodes at ``slave`` along x, on two master blocks with nodes of their own;
     ``ties``: the *TIE cards on surfaces SA, SB (the masters) and SS (the slaves; ``split``: SS and ST, from that brick on)"""
