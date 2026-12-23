@@ -434,8 +434,7 @@ entries. The GitHub release notes use the same section. A version with many chan
     numbers to 6e-7 or better. New check `abaqus_inactive_bc`; `tie_held_slaves`, `review1_couplings_beams`,
     `step_rules`, `t155` and `connector_elements` now expect Abaqus' answer.
   * Of the 1052 corpus decks three change their cards. One, a bracket whose clamp shares 38 nodes with a
-    coupling, stopped ccx and solves now on 2.23 and 2.24; the other two keep their results. 181 decks
-    now solve the deck's own physics.
+    coupling, stopped ccx and solves now on 2.23 and 2.24; the other two keep their results.
 
 ## 1.8.1 (November 2026)
 

@@ -552,7 +552,7 @@ its version, as `--run` converts), for 2.23 without one: the manifest's flags ar
 
 **Results on ccx 2.23** (conda-forge's build 2; on ccx 2.24, built from its sources, every
 gated deck gives the same outcome, `tools/corpus_census.py` at 1.8.0): all 1052 decks convert with no dangling
-reference. 247 are gated `expect_solve`: **181 solve the deck's own physics**; 14 are
+reference. 246 are gated `expect_solve`: **180 solve the deck's own physics**; 14 are
 `source_unloaded`, two are `solver_differs` (a snap-fit insert that only contact holds drifts
 out of its buckle; a plate pushed about 1240 times past its buckling load, whose lowest factors
 ccx's `*BUCKLE` does not return) and 59 (8 of them also unloaded, 1 also `solver_differs`) are `reduced_physics` — concrete damaged
@@ -566,7 +566,7 @@ hourglass stiffness that thin depth inflates (1), `CPE4` / `CAX4` / `C3D8` of a 
 nearly incompressible material, which lock (7), `S3R` shells, which ccx runs as one locking
 `C3D6` wedge (3), plastic shell sections, which ccx integrates at 2 Gauss points through the
 thickness (2), a `*FREQUENCY` step after a pressure step, where ccx counts the pressure's load stiffness twice (1). 221 mesh-only
-decks are accepted. The other 584 stop first on, or (the last row) run without, what they need:
+decks are accepted. The other 585 stop first on, or (the last row) run without, what they need:
 
 | Decks | First blocker |
 | ---: | --- |
@@ -576,7 +576,7 @@ decks are accepted. The other 584 stop first on, or (the last row) run without, 
 | 28 | an explicit coupled temperature–displacement step |
 | 29 | no convergence or divergence (19), or more than the gate's 300 s (10) |
 | 16 | NLGEOM follower tractions (they convert with `--approximate`) |
-| 12 | other ccx errors, one or a few decks each |
+| 13 | other ccx errors, one or a few decks each |
 | 26 | an element type, beam section, user subroutine or physics ccx lacks (piezoelectric, thermal-electrical, Eulerian and infinite elements; I and general beam sections where ccx's `U1` beam cannot carry them; cohesive, acoustic, pore-pressure, Holzapfel fibre models) |
 | 13 | Abaqus general contact (8), an XFEM crack (1), Hashin damage of composite plies (2) or the only path of the load, kinematic couplings of some translations in an explicit NLGEOM step (2): ccx has none of them, and the converted deck runs without it — not the deck's physics, so not gated |
 
