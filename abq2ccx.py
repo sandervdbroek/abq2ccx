@@ -41540,6 +41540,8 @@ class _Constraints:
                              f"Model the shell at its midsurface, or its parts as solids.", once=True)
             self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)")
             return
+        coarse = sorted({t for t in (ccx_type(self.geom.elements[e][0]) for e in shells
+                                     if not need.keys().isdisjoint(self.geom.elements[e][1])) if t in ("S3", "S4R")})
         self._add_knot_beams(sorted(need), blocks)
         self._offset_knots |= set(need)
         self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
@@ -41554,7 +41556,10 @@ class _Constraints:
                             "(solids held on the same face stop there too). A *DYNAMIC, APPLICATION=QUASI-STATIC step "
                             "follows it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
-                            "section, not the support's own value: they differ along the shell where it turns."), once=True)
+                            "section, not the support's own value: they differ along the shell where it turns.")
+                         + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
+                            f"warning). With the support or load at the right height that error stands alone: change "
+                            f"the element before you compare with a conversion that had both." if coarse else ""), once=True)
 
     def _knot_levers(self, nodes: set, blocks: List[Block]) -> Dict[int, Optional[Vec]]:
         """For each of ``nodes`` the sum of the arms from it to the points at which ccx averages the shells
