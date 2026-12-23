@@ -14741,7 +14741,8 @@ def abaqus_tie_overhang_deck(typ="C3D8", shift=0.3, tie=""):
 
 
 @check("abaqus_tie_overhang", "a slave face that reaches beyond the master's edge is tied whole, the master's face extended: "
-       "Abaqus 2026's displacements of reference case tie_overhang, also on CPE4 edges; less than half on it: not")
+       "Abaqus 2026's displacements of reference case tie_overhang (C3D8, 0.7 of the face on the master); CPE4 edges by "
+       "analogy; less than half on it: not, the converter's choice")
 def check_abaqus_tie_overhang(ccx, env, tmp, shared):
     # the slave nodes at x = 0.3, 1.3, 2.3 on a master that ends at 2: Abaqus gives them 0.575061, 0.148351, 1.3 (the
     # last by the slope of the master's last face; free before, 1.27 off).  5e-3: Abaqus' own integration of the cut
@@ -14793,8 +14794,8 @@ def tie_skin_offset_deck(brick, mx, my, gap=0.0, step="static"):
     return "\n".join(out + ["*END STEP"]) + "\n"
 
 
-@check("abaqus_tie_shell_side", "a shell half its thickness off the solid it is tied to: the shell's side is tied, its rotation "
-       "with it: Abaqus 2026's numbers of reference cases tie_rows_shell and tie_shell_rotation, and skins on unlike meshes or "
+@check("abaqus_tie_shell_side", "a shell half its thickness off the solid it is tied to: the shell's side is tied, so its rotation "
+       "moves the joint: Abaqus 2026's numbers of reference cases tie_rows_shell and tie_shell_rotation, and skins on unlike meshes or "
        "across a gap against the same skin of bricks")
 def check_abaqus_tie_shell_side(ccx, env, tmp, shared):
     # Abaqus ties u + theta x (half the thickness): tie_shell_rotation's root moves along the strip by 0.05 times its
@@ -14935,7 +14936,8 @@ def check_abaqus_inactive_bc(ccx, env, tmp, shared):
 
 
 @check("tie_unlike_shared_nodes", "a tie across unlike meshes whose slave nodes a shell or membrane shares or that have a "
-       "*TRANSFORM has the plain tie's weights: Abaqus 2026's of reference case tie_rows_3on2")
+       "*TRANSFORM has the plain tie's weights (Abaqus 2026's of reference case tie_rows_3on2), by analogy: that case has "
+       "no such nodes")
 def check_tie_unlike_shared_nodes(ccx, env, tmp, shared):
     # (Abaqus' manual makes no exception for such nodes; the case that ran has none of them: by analogy)
     failures = 0

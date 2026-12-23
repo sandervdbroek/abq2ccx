@@ -40552,9 +40552,9 @@ class _Constraints:
         # surface-to-surface weights (_averaged_weights) where Abaqus uses that formulation: an
         # Abaqus/Standard deck, element-based slave and master surfaces, a *TIE without TYPE=NODE TO
         # SURFACE (a tied contact pair: TYPE=SURFACE TO SURFACE, its default being node to surface).
-        # Measured on Abaqus 2026 on C3D8, S4, CPE4 and C3D10 faces (the pack's tie_rows_* cases); on
-        # membranes, shell masters, solid faces that share nodes with shells or membranes and nodes with
-        # a *TRANSFORM, which the manual treats alike, by analogy
+        # Measured on Abaqus 2026 on C3D8, S4, CPE4 and C3D10 faces and C3D20 faces that halve the master's
+        # (_tie_case); by analogy on the others: faces of other shapes or that do not nest, membranes, shell
+        # masters, solid faces that share nodes with shells or membranes and nodes with a *TRANSFORM
         form = (b.param("TYPE") or "").replace(" ", "").upper()
         why_n2s = ("a node-based slave" if node_based else
                    "an Abaqus/Explicit deck (its default)" if self._explicit_deck else
@@ -40570,10 +40570,12 @@ class _Constraints:
                         why_n2s = "shell edges" if corners == 2 else "faces of other shapes"
                     sfaces.append((fs, corners))
         s2s = bool(sfaces) and not why_n2s
-        mortar, bound, wide, used = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, set(), set(), [])
+        mortar, bound, wide, used, less = self._averaged_weights(sfaces, faces, grid, cell, rad) if s2s else ({}, set(), set(), [], set())
         shared = len([n for n in nodes if n in mnodes])
         elsewhere = len(nodes) - shared - len(keep)         # (tied by another line)
         fell = off_master = over = offset = 0
+        plain = True                                # (the averaged weights are the nearest points')
+        axes = False                                # (a node of the rows has a *TRANSFORM)
         face_tie = True
         coarse = None                               # (slave facets this many times the master's)
         # a node-matching interface: every tied slave node on a master node (within TIE_ONE_NODE of the
@@ -40629,6 +40631,11 @@ class _Constraints:
                     if math.dist(at, near_pt) > 0.25 * tol and (n not in wide or d <= 0.25 * tol) or math.dist(at, p) > rad:
                         fit, off_master = None, off_master + 1
                 fell += s2s and not fit
+                if fit and s2s:
+                    diff: Dict[int, float] = {m: -w / s for m, w in near}
+                    for m, w, _o in fit:
+                        diff[m] = diff.get(m, 0.0) + w
+                    plain = plain and max(map(abs, diff.values())) < 1e-6
                 fit = fit or [(m, w / s, off) for m, w in near]
             one = self._one_master([(m, w) for m, w, _o in fit])
             if one is not None and len(fit) > 1:    # (a node on a master node but for rounded coordinates)
@@ -40668,6 +40675,7 @@ class _Constraints:
                 hung.update({self._tie_elim[m] for m, _ in ws if m in rigid})
             mech = () if by_body else tuple(k for k in dofs if k <= 3)
             turned = [m for m in [n] + [m for m, _ in ws] if m in self._transformed]
+            axes = axes or bool(turned)
             if turned and (half or flat or rigid and any(m in rigid for m in [n] + [m for m, _ in ws]) or
                            any(isinstance(self._mpc_frame(m), str) for m in turned)):
                 return None                         # (not probed, or axes undefined: ccx's tie)
@@ -40747,7 +40755,24 @@ class _Constraints:
                 "moved": len(moved), "shared": shared, "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
                 "fell": fell, "over": over, "why_n2s": why_n2s, "off_master": off_master,
                 "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset, "elsewhere": elsewhere, "weights": rest,
+                "less": len([n for n in keep if n in less and n not in ties]),
+                "case": self._tie_case(slave, keep, {len(f) for f, _c in sfaces}, {len(fc[0]) for fc in faces}, plain)
+                if s2s and not axes and not half else "",
                 "knots": sorted(n for n in knots if n not in self._knots)}
+
+    def _tie_case(self, slave: str, nodes: Sequence[int], own: set, others: set, plain: bool) -> str:
+        """The reference case (run on Abaqus 2026) that measured a surface-to-surface tie's weights on faces
+        like those of ``slave`` (``own`` nodes each, its ``nodes``) and its master (``others`` nodes each); ""
+        where they are written by analogy: other shapes, membranes, nodes shared with elements of another
+        kind, 8-node faces whose averaged weights are not the nearest points' (``plain``)."""
+        els = self.geom.elements
+        kind = lambda e: "S" if ccx_type(els[e][0]) in SHEET_SHELLS else ccx_type(els[e][0])[:3]      # noqa: E731
+        kinds = {kind(e) for e in self._surface_elements(slave)}
+        if len(own) != 1 or own != others or len(kinds) != 1 or \
+                any(kind(e) not in kinds for n in nodes for e in self._node_elems().get(n, ())):
+            return ""
+        return {("C3D", 4): "tie_rows_3on2", ("C3D", 6): "tie_rows_tet10", ("C3D", 8): "tie_rows_quad" if plain else "",
+                ("S", 4): "tie_rows_shell", ("CPE", 2): "tie_rows_plane"}.get((kinds.pop(), own.pop()), "")
 
     def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set, taken: Optional[set] = None,
                         probe: bool = False) -> Optional[dict]:
@@ -40819,8 +40844,8 @@ class _Constraints:
         sedges = [] if why_n2s else [self._facet(e, face, types)[0] for token, face in sd[1]
                                      for e in self._resolve_elements(token)]
         s2s = bool(sedges) and all(len(e) in (2, 3) for e in sedges)
-        fits, bound, wide = self._averaged_edge_weights(sedges, edges, tol, any(
-            els[e][0].upper().startswith("CAX") for e in self._surface_elements(master))) if s2s else ({}, set(), set())
+        fits, bound, wide, less = self._averaged_edge_weights(sedges, edges, tol, any(
+            els[e][0].upper().startswith("CAX") for e in self._surface_elements(master))) if s2s else ({}, set(), set(), set())
         fell = off_master = over = 0
         ties: Dict[int, Dict[int, float]] = {}
         moved: Dict[int, Vec] = {}
@@ -40877,7 +40902,9 @@ class _Constraints:
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
-                "coarse": None, "shell": False, "offset": 0, "knots": [], "weights": ties}
+                "coarse": None, "shell": False, "offset": 0, "knots": [], "weights": ties,
+                "less": len([n for n in keep if n in less and n not in ties]),
+                "case": self._tie_case(slave, keep, {len(e) for e in sedges}, {len(e) for e in edges}, True) if s2s else ""}
 
     # (_one_master) how near a slave node is to a master node, in master face sizes, to follow that node
     # alone: coordinates written with 6 to 8 digits, or moved by an instance's translation, are off by less
@@ -40969,7 +40996,7 @@ class _Constraints:
     TIE_FACE_SHARE = 0.5
 
     def _averaged_weights(self, sfaces: List[Tuple[List[int], int]], faces: list, grid: dict, cell: float,
-                          reach: float) -> Tuple[Dict[int, List[Tuple[int, float, Vec]]], set, set, List[List[int]]]:
+                          reach: float) -> Tuple[Dict[int, List[Tuple[int, float, Vec]]], set, set, List[List[int]], set]:
         """The weights of Abaqus' surface-to-surface tie for the slave nodes of the slave faces ``sfaces``
         ((nodes, corners): 3, 4, 6 or 8 nodes) on the master ``faces`` (_tie_equation_plan's, found
         through ``grid``, within ``reach``): on each slave face the master's displacement is fitted by
@@ -41001,7 +41028,8 @@ class _Constraints:
         mesh 0.0046, a free one 0.028).
 
         -> ({node: [(master node, weight, the master face's offset)]}; the nodes of the faces so tied;
-        those of them on faces that reach beyond the master; the slave faces that took part).  A node
+        those of them on faces that reach beyond the master; the slave faces that took part; the nodes of
+        faces with half or less on the master).  A node
         without such a face, or with one that lies on the master twice or is degenerate, gets no
         weights here: its node-to-surface row stays."""
         xyz = self.geom.nodes
@@ -41009,6 +41037,7 @@ class _Constraints:
         bound: set = set()
         bad: set = set()
         wide: set = set()
+        less: set = set()
         used: List[List[int]] = []
 
         def corners_of(fn: Sequence[int]) -> int:
@@ -41077,6 +41106,7 @@ class _Constraints:
             tied = share > self.TIE_FACE_SHARE + 1e-9 and not steep
             if covered < (1.0 - 1e-9) * area:
                 if not tied:
+                    less.update(sf)
                     continue
                 wide.update(sf)
                 rest = [S[:kc]]                     # (beyond the master: its nearest face, extended)
@@ -41130,21 +41160,23 @@ class _Constraints:
                         fit[m, off] = fit.get((m, off), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
                 parts.setdefault(n, []).append((D[i], area, fit))
         out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
-        return out, bound - bad, wide, used
+        return out, bound - bad, wide, used, less
 
     def _averaged_edge_weights(self, sedges: List[List[int]], edges: List[List[int]], reach: float, axi: bool
-                               ) -> Tuple[Dict[int, List[Tuple[int, float]]], set, set]:
+                               ) -> Tuple[Dict[int, List[Tuple[int, float]]], set, set, set]:
         """_averaged_weights for the slave edges ``sedges`` (2 nodes, or 3 with the midside node last) of
         plane or, ``axi``, axisymmetric elements on the master ``edges``: the fit along each slave edge
         (tie_rows_plane, CPE4: Abaqus' rows to 5.2e-4), weighed by the radius on axisymmetric ones
         (an equal pressure stays equal; by analogy: not measured).
-        -> (weights, the nodes of the edges so tied, those on edges that reach beyond the master)."""
+        -> (weights, the nodes of the edges so tied, those on edges that reach beyond the master, those of
+        edges with half or less on it)."""
         xyz = self.geom.nodes
         near = self._edge_finder(edges, reach)
         parts: Dict[int, List[Tuple[float, float, Dict[tuple, float]]]] = {}
         bound: set = set()
         bad: set = set()
         wide: set = set()
+        less: set = set()
 
         def natural(q: List[float]) -> Callable[[float], float]:    # position along the edge -> its coordinate
             a, b = q[0], q[1]
@@ -41197,6 +41229,7 @@ class _Constraints:
             tied = share > self.TIE_FACE_SHARE + 1e-9 and all(o[5] >= math.cos(math.radians(30.0)) for o in on)
             if covered < (1.0 - 1e-9) * size:
                 if not tied:
+                    less.update(se)
                     continue
                 wide.update(se)
                 cuts = [0.0] + [x for lo, hi, _o in spans for x in (lo, hi)] + [size]
@@ -41239,7 +41272,7 @@ class _Constraints:
                         fit[m,] = fit.get((m,), 0.0) + sum(inv[i][r] * Ro[r][k] for r in range(k_s))
                 parts.setdefault(n, []).append((D[i], sum(D), fit))
         out = {n: ws for n, ps in parts.items() if n not in bad for ws in [self._averaged_row(ps)] if ws}
-        return out, bound - bad, wide
+        return out, bound - bad, wide, less
 
     def _edge_finder(self, edges: List[List[int]], reach: float) -> Callable[[List[int]], List[int]]:
         """edge (its nodes) -> the indices of ``edges`` whose boxes come within ``reach`` of its box."""
@@ -41300,9 +41333,12 @@ class _Constraints:
                 f"{label}: slave {slave} / master {master} -> *EQUATIONs: {plan['tied']} slave node(s) tied "
                 f"within the position tolerance of their nearest master point" +
                 (f", {plan['s2s_nodes']} with surface-to-surface weights (Abaqus/Standard's default: the "
-                 f"master averaged over each node's slave faces, as measured on Abaqus 2026)" +
+                 f"master averaged over each node's slave faces; " +
+                 (f"measured on Abaqus 2026 on such faces, reference case {plan['case']})" if plan["case"] else
+                  "by analogy with the faces measured on Abaqus 2026, not measured for these)") +
                  (f", {plan['over']} of them beyond the master's edge or the tolerance, on slave faces of "
-                  f"which more than half lies within it (Abaqus: 'a significant portion'; measured at 0.7)" if plan["over"] else "") +
+                  f"which more than half lies within it (Abaqus: 'a significant portion'; measured with 0.7 of a C3D8 "
+                  f"face, reference case tie_overhang)" if plan["over"] else "") +
                  (f", {plan['fell']} node to surface (u = sum N_i u_i at its nearest point: {plan['off_master']} whose "
                   f"averaged point lies farther than a quarter of the position tolerance from the master, a slave "
                   f"coarser than its curved master; the others on slave faces less than half on the master)"
@@ -41312,13 +41348,16 @@ class _Constraints:
                 plan["apart"] +
                 (f", {plan['offset']} of them at the side of their shell, half its thickness off, by a rigid offset "
                  f"(knot beams give those nodes the rotations it turns with; the rotations themselves are not tied, a "
-                 f"solid master having none, as measured on Abaqus 2026)" if plan["offset"] else
+                 f"solid master having none; measured on Abaqus 2026 on S4 shells, reference case tie_shell_rotation)"
+                 if plan["offset"] else
                  ", in the shell nodes' translations (a solid master has no rotations to tie them to)"
                  if plan.get("shell") else "") +
                 (f", {plan['by_body']} of them by the rigid constraint both sides belong to, without equations of "
                  f"their displacements" if plan["by_body"] else "") +
                 f"{', each moved onto it' if plan['moved'] else ''}, {plan['free']} farther than the "
-                f"position tolerance {tol} left free, as in Abaqus" +
+                f"position tolerance {tol} left free" + (", as in Abaqus" if not plan["less"] else
+                f" ({plan['less']} of them on slave faces with half or less within it: Abaqus ties all nodes of a face "
+                f"that lies there over 'a significant portion', a share it does not give; half is the converter's choice)") +
                 (f", {plan['shared']} node(s) of the master itself not tied" if plan['shared'] else "") +
                 (f", {plan['elsewhere']} tied by another line, to a nearer master, and not here too (a slave node is "
                  f"tied once)" if plan.get("elsewhere") else "") +
@@ -52284,8 +52323,7 @@ class _Output:
         named = lambda ds: " and ".join(filter(None, [", ".join(map(str, ds[:-1])), str(ds[-1])]))      # noqa: E731
         for what, ks in self._ignored.items():
             nodes = len({n for n, _ in ks})
-            seen = {"an *MPC (its first node)": "measured on Abaqus 2026 for an *EQUATION, by analogy here",
-                    "a kinematic coupling or *MPC BEAM": "measured on Abaqus 2026 for a coupling"}.get(what, "measured on Abaqus 2026")
+            seen = self._ignored_evidence(what, ks)
             mine = [x for x in lost if x["keys"].intersection(ks)]
             only = after = ""
             if mine:
@@ -52316,6 +52354,26 @@ class _Output:
                    "put it on the reference node, or take the node out of the coupling."
                    if what.startswith("a kin") else
                    "put it on the master's nodes, or make this surface the master."), once=True)
+
+    def _ignored_evidence(self, what: str, ks: Sequence[Tuple[int, int]]) -> str:
+        """Which reference case, run on Abaqus 2026, shows that a condition on DOFs that constraint ``what``
+        eliminates is ignored, and for which of the (node, DOF)s ``ks`` that is by analogy only."""
+        case = {"an *EQ": "bc_on_dependent", "a kine": "coupling_axis_bc"}.get(what[:6])
+        if what.startswith("an *MPC"):
+            return "measured on Abaqus 2026 for an *EQUATION, reference case bc_on_dependent, by analogy here"
+        if what.startswith("a *TIE whose"):
+            return "its manual: 'the nonoverlapping boundary conditions will be transferred' to the master node; not measured"
+        ne, els = self._node_elems(), self.geom.elements
+        kinds = {("temperatures" if d == 11 else "rotations" if 4 <= d <= 6 and case == "bc_on_dependent" else
+                  "nodes with a *TRANSFORM" if n in self._transformed else
+                  "shell nodes" if case is None and any(ccx_type(els[e][0]) in SHEET_SHELLS for e in ne.get(n, ())) else "")
+                 for n, d in ks}
+        if case == "coupling_axis_bc":
+            kinds |= {"*MPC BEAM", "several oblique axes"} - {""}
+        named = " and ".join(sorted(kinds - {""}))
+        case = case or "tie_held_slave_many"
+        return (f"measured on Abaqus 2026, reference case {case}" + (f"; by analogy for {named}" if named else "")
+                if "" in kinds else f"measured on Abaqus 2026 in reference case {case}, by analogy for {named}")
 
     # (_lost_supports) procedures without inertia: a part free to move has no unique solution
     _NO_INERTIA = ("STATIC", "VISCO", "BUCKLE", "COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT")
@@ -52580,7 +52638,8 @@ class _Output:
                     (" In a static step nothing then decides how far the part turns: ccx ends without an error, its "
                      "displacements arbitrary and, where a load pushes that way, huge." if static else "") +
                     " If the joint is meant to be clamped, Abaqus' *SHELL TO SOLID COUPLING does that (not converted); in both "
-                    "solvers a strip of the shell's area tied to the solid holds the rotation (measured on Abaqus 2026).")
+                    "solvers a strip of the shell's area tied to the solid holds the rotation (measured on Abaqus 2026, reference "
+                    "case tie_shell_rotation).")
                 if static:
                     self._reduces("a shell or beam held only by its tie to a solid along one line: free to turn about it")
 
@@ -52670,7 +52729,7 @@ class _Output:
                          + (f"; {len(whole)} of them are held in all three, so not tied at all"
                             if whole else "") +
                          ". Abaqus moves the boundary condition of a slave node that follows one "
-                         "master node onto that node (measured on Abaqus 2026). Hold the master surface's nodes instead (or swap the roles).",
+                         "master node onto that node (measured on Abaqus 2026, reference case tie_held_slave_one). Hold the master surface's nodes instead (or swap the roles).",
                          once=True)
         self._reduces(f"{label}: slave nodes held by a *BOUNDARY")
 

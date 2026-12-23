@@ -35959,6 +35959,39 @@ def test_a_shell_tied_by_its_edge_alone_is_named_as_a_hinge():
         assert said(text)[:2] == (False, False), text
 
 
+def test_messages_claim_a_measurement_only_where_a_case_ran():
+    # "measured on Abaqus 2026" with the reference case for faces like those it had, "by analogy" for the rest
+    def said(text):
+        return " ".join(convert_str(text)[2].text().split())
+    two = ("*Tie, name=T1\nSS, SA\n",)
+    whole = {"masters": ((0.0, 2.0),), "slave": (0.0, 0.7, 1.4, 2.0)}
+
+    def row(flat=False, **kw):
+        return _row_on_two(two[0], **{**whole, **kw}, flat=flat)[0].replace("*Surface, name=SB\nMB, S5\n", "").replace(
+            "*Surface, name=SB\nMB, S3\n", "").replace("MA, MB, S", "MA, S")
+    measured = "measured on Abaqus 2026 on such faces, reference case "
+    analogy = "by analogy with the faces measured on Abaqus 2026, not measured for these"
+    assert measured + "tie_rows_3on2" in said(row()) and "left free, as in Abaqus" in said(row())
+    plane = row(flat=True)
+    assert measured + "tie_rows_plane" in said(plane)
+    for other in (plane.replace("CPE4", "CPS4"), plane.replace("CPE4", "CAX4"), row(flat=False) .replace(
+            "*Step\n", "*Nset, nset=TR\n" + str(_row_on_two(two[0], **whole)[1][1]) + "\n*Transform, nset=TR\n1., 1., 0., -1., 1., 0.\n*Step\n", 1)):
+        words = said(other)
+        assert analogy in words and measured not in words, words
+    # a face half or less on the master stays free: the converter's choice, not Abaqus' (0.7 is what ran)
+    words = said(row(slave=(0.0, 1.0, 1.7, 2.4)))                 # (0.43 of the last face)
+    assert "left free (2 of them on slave faces with half or less within it" in words and "left free, as in Abaqus" not in words
+    words = said(row(slave=(0.0, 1.0, 1.7, 2.2)))                 # (0.6)
+    assert "2 of them beyond the master's edge" in words and "measured with 0.7 of a C3D8 face, reference case tie_overhang" in words
+    # conditions on eliminated DOFs: the *EQUATION ran, an *MPC and rotations did not
+    base = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 3, 4\n"
+            "*Beam Section, elset=B, material=M, section=RECT\n0.1, 0.1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n"
+            "{}*Boundary\n1, 1, 6\n4, 1, 6\n{}*Step\n*Static\n*End Step\n")
+    assert "measured on Abaqus 2026, reference case bc_on_dependent)" in said(base.format("*Equation\n2\n2, 1, 1., 3, 1, -1.\n", "2, 1\n"))
+    assert "in reference case bc_on_dependent, by analogy for rotations)" in said(base.format("*Equation\n2\n2, 5, 1., 3, 5, -1.\n", "2, 5\n"))
+    assert "for an *EQUATION, reference case bc_on_dependent, by analogy here)" in said(base.format("*MPC\nPIN, 2, 3\n", "2, 1\n"))
+
+
 def _row_on_two(ties, masters=((0.0, 1.05), (1.05, 2.0)), slave=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0), flat=False, split=None):
     """A row of slave bricks (``flat``: CPE4), its nodes at ``slave`` along x, on two master blocks with nodes of their own;
     ``ties``: the *TIE cards on surfaces SA, SB (the masters) and SS (the slaves; ``split``: SS and ST, from that brick on)"""

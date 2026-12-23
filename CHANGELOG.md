@@ -80,8 +80,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   says the same as before, and no converted card changes.
 * **Ties across unlike meshes now have the weights measured on Abaqus 2026.** Abaqus joins two
   meshes that do not match by averaging the coarser side over each slave face; its manual does not
-  say how. The rule was read from Abaqus runs, and the converter now writes it for every kind of
-  tie it writes as equations. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
+  say how. The rule was read from Abaqus runs with `C3D8`, `C3D10`, `C3D20`, `S4` and `CPE4` elements,
+  and the converter now writes it for every kind of tie it writes as equations, for the others by
+  analogy; the note on each tie says which. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
   axisymmetric elements, of membranes, and of parts that share the tied nodes with a shell or have a
   local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
   to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
@@ -101,7 +102,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   the same direction and mentions it only as a warning. The converter kept most of these conditions,
   which made the model stiffer than Abaqus' (a prescribed displacement of 0.001 was applied, Abaqus
   gave 0), and CalculiX stopped on those of coupled nodes. They are now left out, as in test runs
-  of Abaqus 2026, and the warning says which ones and how to write them so that they hold. A tied
+  of Abaqus 2026 (some kinds by analogy with these), and the warning says which ones and how to write them so that they hold. A tied
   node that follows a single node of the other part keeps its condition, as in Abaqus.
 
 ### Details
@@ -123,19 +124,20 @@ entries. The GitHub release notes use the same section. A version with many chan
     and flagged too. New check `tie_rigid_members`.
   * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
     degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
-    (up to 0.4 off); the tie now stays, and the condition where the node has one master node (Abaqus
-    ignores it on the others, below). New check `tie_transformed_nodes`.
+    (up to 0.4 off); the tie now stays, and the condition where the node has one master node (on the
+    others it is left out, by analogy with what Abaqus does without a `*TRANSFORM`, below). New check `tie_transformed_nodes`.
   * *Membranes, shared nodes, plane and axisymmetric elements.* A slave surface of membranes on
     solid faces, one of solid faces whose nodes shells or membranes share (or of both), and `CPS`,
     `CPE` and `CAX` elements tied to each other are equations, in Abaqus/Standard decks without a
     temperature step. With a boundary condition on slave nodes ccx's tie was 0.01 to 12 times the
     displacements off; on matching meshes the equations equal the merged mesh (plane stress: 2e-2, as
-    ccx's merged nodes share the expanded thickness), on others the condition is left out, as in Abaqus
-    (below). Without one the answers are as before, but for slave
+    ccx's merged nodes share the expanded thickness), on others the condition is left out, by analogy
+    with Abaqus' `C3D8` ties (below). Without one the answers are as before, but for slave
     nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
     before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
     the merged answer to 1e-9 in axisymmetric models too.
-  * *Weights.* On unlike meshes these ties have the weights measured on Abaqus 2026 (below).
+  * *Weights.* On unlike meshes these ties have Abaqus' averaged weights (below), by analogy but for
+    `CPE4`.
   * *Reaction forces.* The warning that ccx's `RF` is short at the held master nodes of a `*TIE`
     counts only the master nodes a slave node is tied to, not the whole surface.
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
@@ -346,9 +348,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   * `CPE4` edges, 3 on 2: 0.084, now 5.2e-4.
   * `C3D20` faces that halve the master's, node to surface, and two tied cubes: to 7e-5, unchanged.
 
-  By analogy, since the manual makes no exception and no run decides: membranes, solid faces that
-  share nodes with shells or membranes, nodes with a `*TRANSFORM`, axisymmetric edges (weighed by the
-  radius), 8-node faces that do not nest. A uniform pull across 24 pairs of element types and meshes
+  By analogy, since the manual makes no exception and no run decides: 3-node faces, faces of unlike
+  shapes, 8-node faces that do not nest, membranes, solid faces that share nodes with shells or membranes,
+  nodes with a `*TRANSFORM`, plane stress and axisymmetric edges (weighed by the radius) and quadratic
+  ones. The note on a tie names the case that measured its kind of faces, or says that none did. A uniform pull across 24 pairs of element types and meshes
   is exact (0.9 to 9 % off before with quadratic faces, 0.5 to 4.8 % on plane edges). Nodal
   identities, u = u_m, are kept only where the two surfaces have the same faces: `C3D4` and `C3D6` on
   the nodes of `C3D8` faces are averaged (against the merged mesh, which is itself 7.6 % and 11 % off
@@ -366,7 +369,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   its corners' functions, a choice, not measured: its own functions grow with the square of the distance,
   to weights of 91 where a slave face lies on ten masters, now 6.1 at most (`C3D8` 4.5). Under load, a
   slave face 0.6 on `C3D20R` masters eight times finer: its edge moves 0.0057, a fine mesh 0.0046, with the
-  nodes left free 0.028. Faces half on the master or less are as before. New check `abaqus_tie_overhang`.
+  nodes left free 0.028. Abaqus was run with 0.7 of a `C3D8` face on the master: that half is the limit is
+  the converter's choice, plane and quadratic faces go by analogy. Faces half on the master or less are as
+  before; the note counts their free nodes apart. New check `abaqus_tie_overhang`.
 
 * **A slave node is tied once.** A slave surface tied to two masters, or two slave surfaces that share an
   edge, could tie a node twice, which also tied the two masters to each other there. The nearest master
