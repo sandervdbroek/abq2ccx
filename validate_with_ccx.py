@@ -5204,8 +5204,9 @@ def rotary_members_deck(n=10, length=100.0):
 
 def equation_steps_deck(case):
     """A C3D8 cube (E 1000, nu 0.3) clamped at z = 0, with *EQUATION u2(7) = u2(6) between two top
-    corners, in two static steps.  ``case`` "crossed": step 1 holds u2(7) at 0 alone, step 2 (OP=NEW)
-    u2(6) alone, a corner pulled along x; "crossed_ref": both held in both steps, no equation;
+    corners, in two static steps.  ``case`` "crossed": step 1 holds u2(7), the first term, at 0 alone (ignored,
+    as in Abaqus), step 2 (OP=NEW) u2(6) alone, a corner pulled along x; "crossed_ref": step 1 with the
+    equation and no BC on them, step 2 with both held too;
     "nonzero": step 1 holds both at 0.1, step 2 frees them and pulls the tied DOFs along y;
     "nonzero_r1" / "nonzero_r2": step 1 without the equation / step 2 alone."""
     head = ("*NODE\n1, 0.,0.,0.\n2, 1.,0.,0.\n3, 1.,1.,0.\n4, 0.,1.,0.\n5, 0.,0.,1.\n6, 1.,0.,1.\n"
@@ -5213,11 +5214,11 @@ def equation_steps_deck(case):
             "*NSET, NSET=ALL\n1, 2, 3, 4, 5, 6, 7, 8\n"
             "*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
             "*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n")
-    eq = "" if case in ("crossed_ref", "nonzero_r1") else "*EQUATION\n2\n7, 2, 1., 6, 2, -1.\n"
+    eq = "" if case == "nonzero_r1" else "*EQUATION\n2\n7, 2, 1., 6, 2, -1.\n"
     pr, new = "*NODE PRINT, NSET=ALL\nU\n", "*BOUNDARY, OP=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
     if case.startswith("crossed"):
         both = case == "crossed_ref"
-        return (head + eq + "*STEP\n*STATIC\n*BOUNDARY\n7, 2, 2\n" + ("6, 2, 2\n" if both else "") +
+        return (head + eq + "*STEP\n*STATIC\n" + ("" if both else "*BOUNDARY\n7, 2, 2\n") +
                 "*CLOAD\n7, 1, 1.\n" + pr + "*END STEP\n*STEP\n*STATIC\n" + new + "6, 2, 2\n" +
                 ("7, 2, 2\n" if both else "") + "*CLOAD\n7, 1, 2.\n" + pr + "*END STEP\n")
     one = "*STEP\n*STATIC\n*BOUNDARY\n7, 2, 2, 0.1\n6, 2, 2, 0.1\n*CLOAD\n7, 1, 1.\n" + pr + "*END STEP\n"
@@ -11300,14 +11301,14 @@ def check_connector_elements(ccx, env, tmp, shared):
         failures += 0 if ok else 1
     else:
         failures += 1
-    # an *EQUATION whose first DOF has a BC: the terms are swapped, the duplicate dropped;
-    # a loop of ties loses its closing equation (ccx would hold the loop at zero)
-    u = solve("equation_overconstraint", nodes=(2, 3, 6, 7))
+    # an *EQUATION whose first DOF has a BC: the BC goes, as Abaqus ignores it, the duplicate equation
+    # too; a loop of ties loses its closing equation (ccx would hold the loop at zero)
+    u = solve("equation_overconstraint", nodes=(1, 2, 3, 6, 7))
     if u:
         loop = [u[n][0] for n in (3, 6, 7)]
-        ok = abs(u[2][0]) < 1e-12 and min(loop) > 0.01 and max(loop) - min(loop) < 1e-12
+        ok = u[2][0] > 0.01 and abs(u[1][0] - u[2][0]) < 1e-9 * u[2][0] and min(loop) > 0.01 and max(loop) - min(loop) < 1e-12
         print(f"{'PASS' if ok else 'FAIL'}  equation_overconstraint: solves (ccx rejects the deck "
-              f"as written); tied node u_x = {u[2][0]:+.1e}, loop u_x = {loop[0]:+.4f} "
+              f"as written); the clamped node and the one it is tied to move together, u_x = {u[2][0]:+.4f}, loop u_x = {loop[0]:+.4f} "
               f"({loop[1]:+.4f}, {loop[2]:+.4f})")
         failures += 0 if ok else 1
     else:
@@ -14824,7 +14825,7 @@ def check_abaqus_tie_shell_side(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_shell_side (reference case tie_shell_rotation): the strip's tip {tip:.6g}, Abaqus "
           f"2026 0.00352490, {err:.1e} apart (a clamped root: 0.0033)")
     failures += 0 if ok else 1
-    for what, mx, my, gap, before in (("2 faces on 3", 5, 1, 0.0, "5.4e-3, 3.4e-2"), ("across a gap of 0.05", 8, 2, 0.05, "3.8e-2, 1.7e-2")):
+    for what, mx, my, gap, before in (("2 faces on 3", 5, 1, 0.0, "5.4e-3, 1.7e-2"), ("across a gap of 0.05", 8, 2, 0.05, "3.8e-2, 8.3e-3")):
         errs = []
         for step in ("static", "frequency"):
             read = (lambda p: dat_eigen_table(p, "E I G E N V A L U E   O U T P U T")) if step == "frequency" else dat_displacements
@@ -14840,6 +14841,95 @@ def check_abaqus_tie_shell_side(ccx, env, tmp, shared):
         ok = max(errs) < 2e-3
         print(f"{'PASS' if ok else 'FAIL'}  abaqus_tie_shell_side (a skin on a cantilever, {what}): static {errs[0]:.1e}, "
               f"frequency {errs[1]:.1e} off the skin of bricks (ccx's *TIE, before: {before})")
+        failures += 0 if ok else 1
+    return failures
+
+
+def inactive_bc_deck(case, held=True):
+    """A *BOUNDARY on DOFs a constraint eliminates (``held``; else the deck without it).  The models of the reference
+    pack's cases bc_on_dependent (an *EQUATION's first term), coupling_axis_bc (a coupling along an axis turned 30
+    degrees), tie_held_slave_many and tie_held_slave_one (slave nodes on several master nodes, on one), and by analogy
+    two blocks joined by an *MPC PIN ("pin") or BEAM ("beam"), an *EQUATION in *TRANSFORM axes ("transform") and a tie
+    of unlike meshes in heat transfer ("heat")."""
+    if case == "bc_on_dependent":
+        return ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 0., 2., 0.\n4, 1., 2., 0.\n*ELEMENT, TYPE=T3D2, "
+                "ELSET=EALL\n1, 1, 2\n2, 3, 4\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n"
+                "1000., 0.\n*BOUNDARY\n1, 1, 1\n3, 1, 1\nNALL, 2, 3\n*EQUATION\n2\n2, 1, 1., 4, 1, -1.\n*STEP\n*STATIC\n"
+                + ("*BOUNDARY\n2, 1, 1, 0.001\n" if held else "") + "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+    unlike = case in ("tie_held_slave_many", "heat")
+    out = []
+    for name, m, z, n0 in (("A", 2 if unlike else 1, 0, 0), ("B", 3 if unlike else 1, 1, 100)):
+        if case == "coupling_axis_bc" and name == "B":
+            continue
+        z += 0.5 * (case == "beam" and name == "B")
+        nid = lambda i, j, k: n0 + 1 + i + (m + 1) * (j + (m + 1) * k)
+        out += [f"*NODE, NSET=N{name}"] + [f"{nid(i, j, k)}, {i / m:.12g}, {j / m:.12g}, {z + k:g}"
+                                           for k in (0, 1) for j in range(m + 1) for i in range(m + 1)]
+        out += [f"*ELEMENT, TYPE=C3D8, ELSET={name}"] + [
+            ", ".join(map(str, [n0 + 1 + i + m * j] + [nid(i + a, j + b, k) for k in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]))
+            for j in range(m) for i in range(m)]
+        out += [f"*SOLID SECTION, ELSET={name}, MATERIAL=M"]
+    nt, nb = (9, 16) if unlike else (4, 4)
+    out += ["*NSET, NSET=BOT, GENERATE", f"1, {nt}"] + ["*NSET, NSET=TOP, GENERATE", f"{101 + nb}, {100 + 2 * nb}"] * (case != "coupling_axis_bc")
+    out += ["*MATERIAL, NAME=M", "*ELASTIC", f"1000., {0. if case == 'coupling_axis_bc' else 0.3}", "*CONDUCTIVITY", "10."]
+    if case == "coupling_axis_bc":
+        return "\n".join(out + ["*NODE", "9, 0.5, 0.5, 1.", "*ORIENTATION, NAME=OR", "0.8660254038, 0.5, 0., -0.5, 0.8660254038, 0.",
+                                "*SURFACE, NAME=ST, TYPE=ELEMENT", "A, S2", "*COUPLING, CONSTRAINT NAME=CP, REF NODE=9, SURFACE=ST, "
+                                "ORIENTATION=OR", "*KINEMATIC", "1, 1", "*BOUNDARY", "BOT, 1, 3", "9, 2, 6"] + ["5, 1, 1"] * held +
+                         ["*STEP", "*STATIC", "*BOUNDARY", "9, 1, 1, 0.01", "*NODE PRINT, NSET=NA", "U", "*END STEP"]) + "\n"
+    bc, load = [], ["*BOUNDARY", "TOP, 1, 1, 0.01", "TOP, 2, 3"]
+    if case.startswith("tie") or case == "heat":
+        out += ["*SURFACE, NAME=SM", "A, S2", "*SURFACE, NAME=SS", "B, S1", "*TIE, NAME=T1", "SS, SM"]
+        bc = [f"{n}, 1, 1" for n in ((102, 106, 110, 114) if case == "tie_held_slave_many" else (102,))]
+    if case == "heat":
+        bc, load = ["106, 11, 11, 5."], ["*BOUNDARY", "TOP, 11, 11, 1."]
+    if case == "transform":
+        out += ["*NSET, NSET=TR", "5, 6, 7, 8, 101, 102, 103, 104", "*TRANSFORM, NSET=TR", "0.8, 0.6, 0., -0.6, 0.8, 0."]
+    if case in ("pin", "transform"):
+        bc = ["102, 1, 1, 0.01", "103, 2, 2"]
+        out += ["*MPC"] + [f"PIN, {101 + i}, {5 + i}" for i in range(4)] if case == "pin" else \
+            ["*EQUATION"] + [f"2\n{101 + i}, {d}, 1., {5 + i}, {d}, -1." for i in range(4) for d in (1, 2, 3)]
+    if case == "beam":
+        bc = ["102, 1, 1, 0.01", "103, 2, 2"]
+        out += ["*NODE", "900, 0.5, 0.5, 1.2", "*MPC"] + [f"BEAM, {101 + i}, 900" for i in range(4)]
+        load = ["*BOUNDARY", "900, 1, 1, 0.02", "900, 2, 4", "900, 5, 5, 0.01", "900, 6, 6", "*CLOAD", "TOP, 2, 1."]
+    heat = case == "heat"
+    return "\n".join(out + ["*BOUNDARY", "BOT, 11, 11" if heat else "BOT, 1, 3", "*STEP", "*HEAT TRANSFER, STEADY STATE" if heat else "*STATIC"] +
+                     load + (["*BOUNDARY"] + bc if held else []) + ["*NODE PRINT, NSET=NB, GLOBAL=YES", "NT" if heat else "U", "*END STEP"]) + "\n"
+
+
+@check("abaqus_inactive_bc", "a *BOUNDARY on a DOF that an *EQUATION, a kinematic coupling or a *TIE eliminates is ignored: Abaqus "
+       "2026's displacements of reference cases bc_on_dependent, coupling_axis_bc, tie_held_slave_many and tie_held_slave_one; "
+       "*MPC, *TRANSFORM and heat transfer by analogy")
+def check_abaqus_inactive_bc(ccx, env, tmp, shared):
+    # Abaqus warns 'Boundary conditions are specified on inactive dof' and solves without them; only a tied node with a
+    # single master node hands its condition on.  What is left of the difference is the element: Abaqus' C3D8 averages the
+    # volume change over the element, ccx's does not.  An own finite element model of the same decks gives ccx's numbers
+    # with the full integration and Abaqus' with the averaged one, to 5e-12 (coupling) and 6e-7 (tie, several masters)
+    review_run = shared["review_run"]
+    failures = 0
+    many = {102: (5.01696403e-3, -2.72145e-5, 7.040594e-4), 106: (4.98639255e-3, -9.0715e-6, 7.038673e-4),
+            110: (4.98639255e-3, 9.0715e-6, 7.038673e-4), 114: (5.01696403e-3, 2.72145e-5, 7.040594e-4)}
+    axis = {5: (7.80870699e-3, 3.79543083e-3, 6.65187708e-3), 6: (7.31376051e-3, 4.65270328e-3, -1.96166995e-3)}
+    for case, want, tol, before in (
+            ("bc_on_dependent", {2: (0., 0., 0.), 4: (0., 0., 0.)}, 1e-15, "1e-3"),
+            ("coupling_axis_bc", axis, 8e-4, "1.4e-2"), ("tie_held_slave_many", many, 5e-5, "5e-3"),
+            ("tie_held_slave_one", {102: (0., -1.85804971e-3, -2.8125e-3)}, 9e-4, "the same")):
+        got = review_run(inactive_bc_deck(case), "abaqus_inactive_" + case, dat_displacements) or {}
+        err = max(abs(p - q) for n, w in want.items() for p, q in zip(got.get(n, [math.inf] * 3), w))
+        held = case != "tie_held_slave_one" or abs(got.get(102, [math.inf])[0]) < 1e-15
+        ok = err < tol and held
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_inactive_bc (reference case {case}): {err:.1e} off Abaqus 2026's displacements "
+              f"at most (tolerance {tol:g}{': the C3D8 element' if tol > 1e-12 else ''}; before: {before})")
+        failures += 0 if ok else 1
+    for case in ("pin", "beam", "transform", "heat"):
+        read = (lambda p: {n: [t] for n, t in dat_last_temperatures(p).items()}) if case == "heat" else dat_displacements
+        got, ref = [review_run(inactive_bc_deck(case, h), f"abaqus_inactive_{case}{'' if h else '_ref'}", read) or {} for h in (True, False)]
+        size = max((abs(x) for v in ref.values() for x in v), default=0.0)
+        err = max((abs(p - q) for n, v in ref.items() for p, q in zip(got.get(n, [math.inf] * 3), v)), default=math.inf)
+        ok = {101, 102, 103, 104} <= set(ref) and size > 1e-3 and err < 1e-9 * size
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_inactive_bc ({case}, by analogy): {err:.1e} off the deck without the condition "
+              f"(of {size:.2g})")
         failures += 0 if ok else 1
     return failures
 
@@ -14885,12 +14975,15 @@ def tie_web_deck(typ, merged, held):
        "membrane, and of plane / axisymmetric parts, vs merged")
 def check_tie_held_slaves(ccx, env, tmp, shared):
     # ccx's own tie makes no equation in a slave DOF that a *BOUNDARY holds: it left the master
-    # free there (0.01 to 10 off); Abaqus keeps both.  As equations the BC and the tie both act:
-    # the merged mesh's answer
+    # free there (0.01 to 10 off).  Abaqus hands the BC of a slave node with one master node on to
+    # that node (measured on Abaqus 2026, abaqus_inactive_bc): the merged mesh's answer.  Triangles on
+    # quadrilaterals give their nodes several master nodes, and Abaqus ignores a BC there: the merged
+    # mesh without it, but for the averaged weights' own difference (1.1e-3)
     review_run = shared["review_run"]
     failures = 0
-    cases = [(f"M3D{3 if tri else 4} skin, {step}", lambda merged, tri=tri, step=step:
-              tie_skin_deck(merged, step, tri=tri, membrane=True), step == "frequency", lambda n: n < 10001)
+    cases = [(f"M3D{3 if tri else 4} skin, {step}{', the BC ignored' if tri else ''}", lambda merged, tri=tri, step=step:
+              tie_skin_deck(merged, "static" if tri and merged else step, tri=tri, membrane=True),
+              step == "frequency", lambda n: n < 10001)
              for tri, step in ((False, "static_bc"), (True, "static_bc"), (False, "frequency"))]
     cases += [(f"{typ} web on the tied block's nodes{', two of them held, then released' if held else ''}",
                lambda merged, typ=typ, held=held: tie_web_deck(typ, merged, held), False, lambda n: n >= 110)
@@ -14909,7 +15002,7 @@ def check_tie_held_slaves(ccx, env, tmp, shared):
         else:
             err = max(ccx_ratio(max(abs(p - q) for n in b if own(n) for p, q in zip(a.get(n, [math.inf] * 3), b[n])),
                                 max(abs(q) for n in b if own(n) for q in b[n])) for a, b in zip(got, ref))
-        ok = rows and err < 1e-6
+        ok = rows and err < (2e-3 if "M3D3" in what else 1e-6)
         print(f"{'PASS' if ok else 'FAIL'}  tie_held_slaves ({what}): tied {'by equations' if rows else 'NOT by equations'} "
               f"vs merged, largest difference {err:.1e}")
         failures += 0 if ok else 1
@@ -17091,7 +17184,7 @@ def check_review1(ccx, env, tmp, shared):
         elif u:
             print(f"FAIL  {tag}: the reference did not solve")
         failures += 0 if ok else 1
-    for deg, proc, extra, bcs in ((60., "static", "", ["10, 1, 1, 0.01"]), (30., "dynamic", "", ["10, 1, 1, 0.01"]),
+    for deg, proc, extra, bcs in ((60., "static", "", ["10, 1, 1, 0.01"]), (30., "dynamic", "", ["10, 2, 2, 0.01"]),
                                   (60., "static", "*EQUATION\n2\n10, 2, 1., 11, 3, -1.", [])):
         tag = "coupling_orientation_" + ("equation_static" if extra else f"member_bc_across_{proc}")
         u = review_run(oriented_coupling_deck(deg, bcs=bcs, proc=proc, extra=extra), tag, dat_displacements)
@@ -17102,45 +17195,45 @@ def check_review1(ccx, env, tmp, shared):
             scale = max(math.hypot(*v) for v in u.values())
             rel = {n: [u[n][k] - u[100][k] for k in range(3)] for n in range(10, 19)}
             tie = ccx_ratio(max(abs(_dot(e1, rel[n])) for n in rel), scale)
-            held = ccx_ratio(abs(u[10][1] - u[11][2] if extra else u[10][0] - 0.01), scale)
+            held = ccx_ratio(abs(u[10][1] - u[11][2] if extra else u[10][0 if deg == 60. else 1] - 0.01), scale)
             free = ccx_ratio(max(abs(_dot(e2, rel[n])) for n in rel), scale)
             ok = tie < 1e-5 and held < 1e-5 and free > 0.01       # (the .dat's 7 digits: 2e-7)
             print(f"{'PASS' if ok else 'FAIL'}  {tag} (a block's top face coupled along local axis 1 of "
                   f"an *ORIENTATION turned {deg:g} degrees about z, to a node moving over a slow {proc} "
                   f"step" + (", an *EQUATION u10,y = u11,z on the DOF ccx eliminates" if extra else
-                             ", a corner's BC on global x, which the coupling does not hold") +
+                             f", a corner's BC on global {'x' if deg == 60. else 'y'}, which it does not eliminate") +
                   f"): coupling residual {tie:.0e} of max |u|, " +
                   (f"equation residual {held:.0e} (before: ccx stopped)" if extra else
                    f"the BC holds to {held:.0e} (before: taken off, 0.1-0.2 of max |u| off)") +
                   f"; the members moved {free:.2f} of it across the coupled axis")
         failures += 0 if ok else 1
-    # ... and a member's BC on the global DOF ccx's coupling eliminates (ccx stopped): the
-    # coupling's linear equations, about z (one axis) and an oblique ORIENTATION (two axes)
+    # ... and a member's BC on the global DOF the coupling eliminates, the largest component of an axis
+    # (ccx stopped): ignored, as in Abaqus 2026 (abaqus_inactive_bc), about z (one axis) and, by
+    # analogy, an oblique ORIENTATION (two axes)
     for tag, deg, dofs, frame, bc in (("one_axis", 60., "1, 1", None, 2),
                                       ("two_axes", 60., "1, 2", ROT_FRAME, 2)):
-        tag = f"coupling_orientation_member_bc_stop_{tag}"
-        deck = oriented_coupling_deck(deg, dofs=dofs, bcs=[f"10, {bc}, {bc}, 0.01"])
+        tag = f"coupling_orientation_member_bc_ignored_{tag}"
+        decks = [oriented_coupling_deck(deg, dofs=dofs, bcs=bcs) for bcs in ([f"10, {bc}, {bc}, 0.01"], [])]
         if frame:
-            deck = re.sub(r"\*ORIENTATION, NAME=OR1\n.*\n", "*ORIENTATION, NAME=OR1\n" + ", ".join(
-                f"{x:g}" for x in frame[0] + frame[1]) + "\n", deck)
+            decks = [re.sub(r"\*ORIENTATION, NAME=OR1\n.*\n", "*ORIENTATION, NAME=OR1\n" + ", ".join(
+                f"{x:g}" for x in frame[0] + frame[1]) + "\n", deck) for deck in decks]
         c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
         axes = frame or ((c, s_, 0.), (-s_, c, 0.), (0., 0., 1.))
         coupled = [axes[j] for j in range(int(dofs[0]) - 1, int(dofs[-1]))]
-        u = review_run(deck, tag, dat_displacements)
-        ok = bool(u) and {100, *range(10, 19)} <= set(u)
+        u, ref = [review_run(deck, tag + t, dat_displacements) for deck, t in zip(decks, ("", "_ref"))]
+        ok = bool(u) and bool(ref) and {100, *range(10, 19)} <= set(u)
         if ok:
             scale = max(math.hypot(*v) for v in u.values())
             rel = {n: [u[n][k] - u[100][k] for k in range(3)] for n in range(10, 19)}
             tie = ccx_ratio(max(abs(_dot(e, rel[n])) for n in rel for e in coupled), scale)
-            held = ccx_ratio(abs(u[10][bc - 1] - 0.01), scale)
-            free = ccx_ratio(max(abs(_dot(axes[2 if len(coupled) == 2 else 1], rel[n])) for n in rel), scale)
-            ok = tie < 1e-5 and held < 1e-5 and free > 0.01       # (the .dat's 7 digits)
+            err = ccx_ratio(max(math.dist(u.get(n, (math.inf,) * 3), ref[n]) for n in ref), scale)
+            away = ccx_ratio(abs(u[10][bc - 1] - 0.01), scale)
+            ok = tie < 1e-5 and err < 1e-9 and away > 0.01       # (the .dat's 7 digits)
             print(f"{'PASS' if ok else 'FAIL'}  {tag} (a block's top face coupled along "
                   f"{'one axis' if len(coupled) == 1 else 'two axes'} of an *ORIENTATION, a corner's BC on "
-                  f"global {bc}, the DOF ccx's own coupling "
-                  f"eliminates; a static step): coupling residual {tie:.0e} of max |u|, the BC holds to "
-                  f"{held:.0e}; the members moved {free:.2f} of it across the coupled axes (before: ccx "
-                  f"stopped)")
+                  f"global {bc}, the DOF the coupling eliminates; a static step): {err:.1e} of max |u| off the "
+                  f"deck without the BC, coupling residual {tie:.0e}; the corner {away:.2f} of it off the BC's "
+                  f"value (before: ccx stopped)")
         failures += 0 if ok else 1
     # *COUPLING REF NODE= a node set of two nodes, each coupled to the nodes within its own
     # INFLUENCE RADIUS (the converter coupled the first only), against two couplings of one
@@ -20902,8 +20995,9 @@ def check_step_rules(ccx, env, tmp, shared):
         print(f"FAIL  between_steps: {len(runs[0])} and {len(runs[1])} printed blocks")
     failures += 0 if ok else 1
 
-    # an *EQUATION whose DOFs other steps hold ("crossed"), or held at nonzero values it
-    # satisfies (ccx stopped: a BC on its dependent DOF, '*ERROR in cascade')
+    # an *EQUATION whose DOFs other steps hold ("crossed"), or held at nonzero values it satisfies (ccx
+    # stopped: a BC on its dependent DOF, '*ERROR in cascade').  The BC on its first term is one Abaqus
+    # ignores (abaqus_inactive_bc): held in step 1 alone, the pair moves freely there
     runs = {c: review_run(equation_steps_deck(c), "equation_" + c, dat_node_blocks)
             for c in ("crossed", "crossed_ref", "nonzero", "nonzero_r1", "nonzero_r2")}
     ok = all(runs.values()) and len(runs["crossed"]) == len(runs["nonzero"]) == 2
@@ -20914,8 +21008,8 @@ def check_step_rules(ccx, env, tmp, shared):
         tie = abs(runs["nonzero"][1].get(7, [0.0, math.inf])[1] - runs["nonzero"][1].get(6, [0.0, math.nan])[1])
         ok = max(e1, e2, e3, tie) < 1e-9 * moved and moved > 1e-3
         print(f"{'PASS' if ok else 'FAIL'}  equation_crossed / _nonzero (*EQUATION u2(7) = u2(6) on a "
-              f"cube, held by BCs on one DOF per step, or on both at 0.1): solved as without the "
-              f"equation where the BCs hold it ({e1:.1e}, {e2:.1e} apart) and as the tied step alone "
+              f"cube, held by BCs on one DOF per step, or on both at 0.1): solved as without the BC "
+              f"on its first term ({e1:.1e} apart), as without the equation where both are held ({e2:.1e} apart) and as the tied step alone "
               f"({e3:.1e} apart; tied DOFs {tie:.1e} apart; moved {moved:.3g})")
     elif all(runs.values()):
         print(f"FAIL  equation_crossed / _nonzero: {len(runs['crossed'])}, {len(runs['nonzero'])} tables")
@@ -22906,26 +23000,25 @@ def check_t145(ccx, env, tmp, shared):
 def check_t155(ccx, env, tmp, shared):
     # --- task 155: unprobed suspects ---
     # a kinematic coupling whose reference node has a *TRANSFORM, and a BC on a coupled beam
-    # node's rotation the reference node does not impose: warned as without the *TRANSFORM, and
-    # under --approximate taken off as Abaqus does (it eliminates the coupled DOFs), the twin's
-    # answer (before: kept silently, the body followed it: 0.13 of 0.155 off)
+    # node's rotation the reference node does not impose: taken off, as Abaqus ignores it (it
+    # eliminates the coupled DOFs; abaqus_inactive_bc), and warned as without the *TRANSFORM: the
+    # twin's answer (before: kept silently, the body followed it: 0.13 of 0.155 off)
     review_run = shared["review_run"]
     same = shared["same"]
     failures = 0
     runs = [review_run(t155_coupling_deck(tr), "t155_coupling_transform" + ("" if tr else "_ref"),
-                       dat_node_blocks, approximate=True) for tr in (True, False)]
+                       dat_node_blocks) for tr in (True, False)]
     rep, _ = convert(os.path.join(tmp, "t155_coupling_transform_src.inp"),
                      os.path.join(tmp, "t155_coupling_transform_flag.inp"))
     ok = all(runs)
     if ok:
         err, moved = same(runs)
-        warned = "Possible overconstraint: node 5 DOF 6" in rep.text()
+        warned = "*BOUNDARY dropped on 1 DOF(s) of 1 node(s) (e.g. node 5 DOF 6)" in rep.text()
         ok = err <= 1e-9 * moved and moved > 1e-2 and warned
         print(f"{'PASS' if ok else 'FAIL'}  t155_coupling_transform (a B31 cantilever's nodes 4-5 "
               f"kinematically coupled to a reference node with a *TRANSFORM, node 5's rotation "
-              f"prescribed): --approximate {err:.1e} apart from the untransformed twin (|u| "
-              f"{moved:.5g}), {'warned' if warned else 'NOT warned'} without it (before: kept "
-              f"silently, 0.13 off)")
+              f"prescribed): {err:.1e} apart from the untransformed twin (|u| {moved:.5g}), "
+              f"{'warned' if warned else 'NOT warned'} (before: kept silently, 0.13 off)")
     failures += 0 if ok else 1
     # a *STEP, PERTURBATION, NLGEOM=NO over an NLGEOM base state: Abaqus keeps NLGEOM ('active
     # during all subsequent steps', *STEP) and linearizes about the stretched string (stress

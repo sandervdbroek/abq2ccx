@@ -167,9 +167,9 @@ a different model without saying so. With it, these reframings are made, each wi
   without that mass;
 * `ROTARYI` on an axisymmetric rigid body in a deck with a dynamic or frequency step →
   dropped;
-* a `*BOUNDARY` on DOFs that a kinematic coupling or `*MPC` eliminates → dropped, as
-  Abaqus/Standard ignores it; identical BCs on `*RIGID BODY` nodes → moved to the reference
-  node even where that holds the body more than the BCs did;
+* identical BCs on `*RIGID BODY` nodes → moved to the reference node even where that holds the
+  body more than the BCs did; in an Abaqus/Explicit deck, a `*BOUNDARY` on DOFs that a kinematic
+  coupling or `*MPC` eliminates → dropped, as Abaqus/Standard ignores it (dropped by default there);
 * a connector under NLGEOM whose linear form is not exact (a hinge between two moving
   bodies), and connector springs, dashpots, motions and loads on rotation components or turning
   local directions under NLGEOM → written in their linear form;
@@ -364,6 +364,7 @@ that card. A message is given once, with every place it applies to. A clean conv
 | `Analytical rigid surface … not converted` | it would only be facets (or has no rigid body): it, its rigid body and its contact pairs and ties are commented out; `--approximate` meshes it |
 | `*KEYWORD … emitted as a comment` | no equivalent; the original is kept as `**` comments for you to edit |
 | `Step N is loaded in the Abaqus deck …, but no load survives the conversion` | every load of that step was commented out; ccx would solve it with no load — see the step's other warnings |
+| `*BOUNDARY dropped on N DOF(s) …` | a constraint (`*EQUATION`, `*MPC`, `*TIE`, kinematic coupling) decides how these nodes move, and Abaqus/Standard ignores a condition there. The converted deck does the same. If the condition is meant to hold, the message says how to write it |
 | `Possible overconstraint: node N DOF d …` | a `*BOUNDARY` on a DOF that an `*EQUATION`, `*MPC` or rigid body eliminates, which the converter could not resolve exactly; ccx will stop. The message says what Abaqus does and whether `--approximate` resolves it |
 | `*BOUNDARY taken off …` / `… moved to the reference node … Exact.` | BCs on rigid-constraint members resolved the way Abaqus does; nothing to do |
 | `*BOUNDARY, TYPE=VELOCITY … start of the step is unknown` | the DOF was free before the step, so its displacement there is unknown: a zero velocity became `*BOUNDARY, FIXED`, anything else was commented out — prescribe a displacement, or constrain the DOF in the earlier step |

@@ -17,7 +17,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
   on nodes with a local coordinate system. A boundary condition on a slave node used to drop the
-  tie there; now both hold. A solid part tied to the nodes of a rigid body or a kinematic coupling
+  tie there; now the tie stays, and the condition too unless Abaqus itself ignores it (below). A
+  solid part tied to the nodes of a rigid body or a kinematic coupling
   now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
   and followed a turning body only linearly when it was the master. The warning that printed
   reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
@@ -95,6 +96,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   side, not its middle: the shell's rotation moves the joint. The converter now writes that tie
   itself, with the averaged weights, where CalculiX's own tie was 0.5 to 12 % off (a coarse skin, a
   small gap). On matching meshes CalculiX's tie was already right and stays.
+* **Boundary conditions that Abaqus ignores are now left out, with a warning.** Where an equation, a
+  coupling or a tie already decides how a node moves, Abaqus drops a boundary condition given for
+  the same direction and mentions it only as a warning. The converter kept most of these conditions,
+  which made the model stiffer than Abaqus' (a prescribed displacement of 0.001 was applied, Abaqus
+  gave 0), and CalculiX stopped on those of coupled nodes. They are now left out, as in test runs
+  of Abaqus 2026, and the warning says which ones and how to write them so that they hold. A tied
+  node that follows a single node of the other part keeps its condition, as in Abaqus.
 
 ### Details
 
@@ -115,13 +123,15 @@ entries. The GitHub release notes use the same section. A version with many chan
     and flagged too. New check `tie_rigid_members`.
   * *`*TRANSFORM`.* The equations of a tied node with a `*TRANSFORM` are written in the local
     degrees of freedom ccx reads there. A boundary condition on such a slave node lost the tie
-    (up to 0.4 off); it is exact now. New check `tie_transformed_nodes`.
+    (up to 0.4 off); the tie now stays, and the condition where the node has one master node (Abaqus
+    ignores it on the others, below). New check `tie_transformed_nodes`.
   * *Membranes, shared nodes, plane and axisymmetric elements.* A slave surface of membranes on
     solid faces, one of solid faces whose nodes shells or membranes share (or of both), and `CPS`,
     `CPE` and `CAX` elements tied to each other are equations, in Abaqus/Standard decks without a
     temperature step. With a boundary condition on slave nodes ccx's tie was 0.01 to 12 times the
-    displacements off; the equations equal the merged mesh (plane stress: 2e-2, as ccx's merged
-    nodes share the expanded thickness). Without one the answers are as before, but for slave
+    displacements off; on matching meshes the equations equal the merged mesh (plane stress: 2e-2, as
+    ccx's merged nodes share the expanded thickness), on others the condition is left out, as in Abaqus
+    (below). Without one the answers are as before, but for slave
     nodes that `ADJUST` moves on plane elements: their elements now follow (2e-3 to 7e-3 off
     before, flagged; 5e-4 at most now). New check `tie_held_slaves`; `tie_2d_faces` now asks for
     the merged answer to 1e-9 in axisymmetric models too.
@@ -131,13 +141,6 @@ entries. The GitHub release notes use the same section. A version with many chan
   * Left as they were: shells tied to shells, a `TIED NSET`, `ADJUST=NO` with a gap under
     `NLGEOM`, membranes and plane elements in heat-transfer, coupled or explicit steps, cohesive and
     generalized plane strain elements.
-
-* **Boundary conditions on a transformed node that the deck's own `*EQUATION`s eliminate in all
-  three directions, released by a later `*BOUNDARY, OP=NEW`** (no tie needed). Such conditions go
-  to a helper node, so that their release does not loosen the equations (as since 1.8.0 for a node
-  with a direction to spare); this case was left as written and flagged. Two blocks joined by
-  equations, one node held and then released: 8.9e-2 off the merged mesh before, 7e-15 now, on ccx
-  2.23 and 2.24.
 
 * **Sets written as a range, on the cards whose ccx reader does not expand it.** The converter writes
   any set of regularly spaced numbers as a `GENERATE` range, also one the deck lists. ccx keeps it as
@@ -367,13 +370,39 @@ entries. The GitHub release notes use the same section. A version with many chan
   else (the root of a tied strip moves by 0.05 times its rotation, to all digits). The converter writes
   these as equations at knot beams. The weights of an `S4` surface, 3 on 2: 0.12 off Abaqus' before,
   1.3e-3 now. A skin on a cantilever against a tied layer of bricks (static, frequency, buckling):
-  2 faces on 3 5.4e-3 / 3.4e-2 / 0.12 before, 2.2e-4 / 3.6e-4 / 1.8e-3 now; across a gap 3.8e-2 /
-  1.7e-2 / 4.2e-2 and 3.9e-4 / 5.7e-4 / 4.5e-4, on ccx 2.23 and 2.24. ccx's `*TIE` of the shell's face
+  2 faces on 3 5.4e-3 / 1.7e-2 / 0.12 before, 2.2e-4 / 1.8e-4 / 1.8e-3 now; across a gap 3.8e-2 /
+  8.3e-3 / 4.2e-2 and 3.9e-4 / 2.9e-4 / 4.5e-4, on ccx 2.23 and 2.24. ccx's `*TIE` of the shell's face
   stays where it is that same tie to the printed digits (the side touches the master, like meshes: a
   strip tied at its root 2.9e-3 off Abaqus, ccx's `S4` being stiffer in shear), and, flagged as
   before, where ccx mishandles knots: under `NLGEOM`, in explicit decks, before a `*MODAL DYNAMIC` step
   or a `*DYNAMIC` step after another, and for more than 5000 nodes. New check
   `abaqus_tie_shell_side`.
+* **Conditions on eliminated degrees of freedom** (Abaqus/Standard decks). Abaqus 2026 solves without a
+  `*BOUNDARY` on the first term of an `*EQUATION`, on the translations of a `*TIE`'s slave node with
+  several master nodes, and on the degree of freedom a kinematic coupling eliminates ("Boundary
+  conditions are specified on inactive dof"); a slave node with one master node hands its condition on
+  to it. The manual says instead that Abaqus stops on slave nodes whose conditions differ.
+  * The converter now drops such conditions by default, from each step's cards, with one warning per
+    kind of constraint. For kinematic couplings and `*MPC BEAM` this needed `--approximate`; without it
+    ccx stopped (`*ERROR in cascade`), or the coupling was rewritten to keep the condition.
+  * Along an `ORIENTATION` axis the eliminated degree of freedom is the global one of the axis's
+    largest component (measured for one axis turned 30°); a condition on another one stays, as both hold.
+  * By analogy, not measured: `*MPC` `PIN` and `TIE` (their first node) and `BEAM`, the temperature of
+    a tied slave node, nodes with a `*TRANSFORM`, shells tied by their side.
+  * Kept as before: conditions on nodes of a distributing coupling, on `*RIGID BODY` nodes (moved to
+    the reference node) and in Abaqus/Explicit decks; a slave node's with one master node, unless the
+    master node has one of its own on that degree of freedom.
+  * A step whose only load is such a condition has none, in Abaqus too: warned, no longer flagged as
+    reduced physics.
+  * Reference cases against Abaqus 2026, before and now, on ccx 2.23 and 2.24: `bc_on_dependent` 1.0e-3
+    and 0; `coupling_axis_bc` 1.4e-2 and 7.4e-4; `tie_held_slave_many` 5.0e-3 and 3.7e-5;
+    `tie_held_slave_one` 8.1e-4, unchanged. What is left is the element: Abaqus' `C3D8` averages the
+    volume change, ccx's does not; an own finite element model with the averaged one gives Abaqus'
+    numbers to 6e-7 or better. New check `abaqus_inactive_bc`; `tie_held_slaves`, `review1_couplings_beams`,
+    `step_rules`, `t155` and `connector_elements` now expect Abaqus' answer.
+  * Of the 1052 corpus decks three change their cards. One, a bracket whose clamp shares 38 nodes with a
+    coupling, stopped ccx and solves now on 2.23 and 2.24; the other two keep their results. 181 decks
+    now solve the deck's own physics.
 
 ## 1.8.1 (November 2026)
 

@@ -11,9 +11,10 @@ causes and fixes. [Compatibility](compatibility.md) has the evidence behind each
 **`*ERROR in cascade: … detected on the dependent side of a MPC and a SPC`** (or "… of two
 different MPC's"). A DOF is eliminated by an `*EQUATION`, `*MPC`, tie or rigid coupling and
 also has a `*BOUNDARY`; ccx cannot have both, Abaqus resolves it itself. The converter
-resolves what it can exactly — it reorders equation terms, drops redundant equations, takes
-off member BCs that a rigid body's reference node already imposes, and moves identical BCs
-on `*RIGID BODY` nodes to the reference node — and warns about the rest ("Possible
+does the same: it leaves out, with a warning, the conditions Abaqus/Standard ignores
+([compatibility](compatibility.md#inactive-bcs)), reorders equation terms, drops redundant
+equations, takes off member BCs that a rigid body's reference node already imposes, and moves
+identical BCs on `*RIGID BODY` nodes to the reference node — and warns about the rest ("Possible
 overconstraint: node N DOF d …"). The warning says what Abaqus does there and whether
 `--approximate` does the same; otherwise remove the BC or the constraint on that DOF. A
 closed loop of ties doesn't stop ccx — it holds the loop at zero — so the converter drops the

@@ -35418,7 +35418,7 @@ class _Constraints:
             self._kin_twist_bc[ref] = always
             if ref in terms:
                 self._kin_twist_refused[ref] = (basis, "an *EQUATION term is on its rotations")
-            elif self._dynamic_deck or self._linear_rigid or ref in self._kin_eq_refs:
+            elif self._dynamic_deck or self._linear_rigid:
                 self._kin_twist_wait[ref] = basis        # (the forms of those decks)
             elif own:
                 self._kin_twist[ref] = (self._kin_rb[ids[0]], rows)
@@ -36649,7 +36649,6 @@ class _Constraints:
             if typ in m3d and e not in self._qmem:
                 structural.update(conn)
         dynamic = self._dynamic_deck
-        self._kin_eq_refs = self._oriented_stops(blocks)
         cands: "OrderedDict[int, List[Tuple[int, bool]]]" = OrderedDict()  # ref -> (id, tied)
         convertible: set = set()             # couplings of all translations, 3-D members
         # ref -> (id, its members are plain, it constrains anything: a ROT NODE is needed)
@@ -36661,7 +36660,7 @@ class _Constraints:
             frame = self._coupling_frame(b)
             plain = bool(members) and ref not in refused and (
                 (dynamic and not any(n in structural or n in self._plane_only for n in members)) or
-                ((self._linear_rigid or ref in self._kin_eq_refs or ref in self._kin_twist_eq) and
+                ((self._linear_rigid or ref in self._kin_twist_eq) and
                  all(self._kin_line_form(ref, ns, ds, frame) in ("eq", "ties") for ns, ds in groups)) or
                 self._kin_ties_only(ref, groups, frame))
             dyn.setdefault(ref, []).append((id(b), plain, plain and any(
@@ -36675,7 +36674,7 @@ class _Constraints:
             if not groups:                     # a card handle_coupling comments out
                 continue
             members = [n for ns, _ in groups for n in ns]
-            if dynamic or self._linear_rigid or ref in self._kin_eq_refs or ref in ties:
+            if dynamic or self._linear_rigid or ref in ties:
                 add_dyn(b, ref, groups, members)
             if b.keyword == "KINEMATIC COUPLING" or ref not in self._transformed or \
                     ref in self._rb_rot or isinstance(self._local_axes(ref), str):
@@ -36725,33 +36724,6 @@ class _Constraints:
                              f"in the local axes. They are moved to the ROT NODE's DOFs 1-3 "
                              f"(probed on 2.23: exact, linear and NLGEOM).")
         return next_id
-
-    def _oriented_stops(self, blocks: List[Block]) -> set:
-        """Reference nodes of the kinematic couplings of some translations along a rectangular
-        ORIENTATION in a deck without NLGEOM (or a *DYNAMIC step, whose couplings are written
-        as equations anyway) where a member has a *BOUNDARY on a global DOF the coupling only
-        partly covers and ccx's own coupling eliminates (_ccx_coupled_translations): ccx stops
-        on that ('dependent side of a MPC and a SPC', probed).  Their couplings become the
-        linear *EQUATIONs Abaqus solves there (_kin_form 'eq', _kin_rows_along), which keep the
-        BC (_settle_dependents eliminates another DOF)."""
-        if self._nl_any or self._dynamic_deck or self._linear_rigid or not self._mechanical:
-            return set()
-        bcs: Optional[set] = None
-        out: set = set()
-        for i, b in enumerate(blocks):
-            frame = self._coupling_frame(b) if b.keyword in ("COUPLING", "KINEMATIC COUPLING") else None
-            cg = self._coupling_groups(blocks, i) if isinstance(frame, tuple) else None
-            if not cg or cg[0] not in self.geom.nodes:
-                continue
-            for ns, ds in cg[1]:
-                if not ds & {1, 2, 3} or self._kin_all_translations(ns, ds) or \
-                        all(n in self._plane_only for n in ns):
-                    continue
-                picks = self._ccx_coupled_translations(frame, ds) & self._coupled_span(frame, ds)[1]
-                bcs = self._boundary_dofs(blocks) if bcs is None else bcs
-                if any((n, d) in bcs for n in ns for d in picks):
-                    out.add(cg[0])
-        return out
 
     def _rotation_used(self, n: int, blocks: List[Block]) -> bool:
         """Whether the deck uses the rotation of node ``n`` in a way that depends on its axes: a
@@ -38264,14 +38236,16 @@ class _Constraints:
         BCs go where Abaqus/Standard puts them, onto the reference node
         (_plan_rigid_body_move); so do those of a body of rigid connectors (exact only: a
         connector is an element, whose nodes' BCs Abaqus applies as they are).  The rest is
-        warned (_warn_coupled_clashes), or dropped where Abaqus drops it — a kinematic coupling
-        and an MPC eliminate the constrained DOFs of their nodes, so Abaqus/Standard does not
-        apply a BC there: by default where the constraint is written as linear *EQUATIONs (emit
-        'eq', _rigid_constraints; ccx would reorder them and keep the BC), else with
-        --approximate.  A BC on a global translation that a coupling's ORIENTATION axes only
-        touch ('across') stays, warned: the coupling does not hold that DOF, and which one
-        Abaqus eliminates is not documented.  Rigid constraints: *RIGID BODY, kinematic
-        couplings and the rigid bodies of *MPC BEAM lines and rigid connectors (_plan_mpcs)."""
+        warned (_warn_coupled_clashes), or dropped where Abaqus drops it: a kinematic coupling
+        and an MPC eliminate the constrained DOFs of their nodes, and Abaqus/Standard ignores a
+        BC there (measured on Abaqus 2026 on a coupling: coupling_axis_bc; *MPC BEAM by analogy).
+        Of the global translations a coupling's ORIENTATION axes only touch ('across') those go
+        that _ccx_coupled_translations names, per coupled axis the one of its largest component
+        (measured for one axis at 30 degrees: Abaqus drops the BC on global DOF 1); a BC on
+        another one stays, as both hold.  An Abaqus/Explicit deck eliminates no DOFs: dropped
+        there where the constraint is written as linear *EQUATIONs or with --approximate, as
+        before.  Rigid constraints: *RIGID BODY, kinematic couplings and the rigid bodies of
+        *MPC BEAM lines and rigid connectors (_plan_mpcs)."""
         cons = self._rigid_constraints(blocks)
         if not cons:
             return
@@ -38300,22 +38274,21 @@ class _Constraints:
         for c in cons:
             if c["kind"] in ("rb", "conn"):
                 moved |= self._plan_rigid_body_move(c, cards, verdict, owner)
-        implied, planar3, approx, abaqus = [], 0, [], []
+        implied, planar3, abaqus = [], 0, []
         eq_only = True                   # every implied BC is on a constraint of linear equations
         for (m, d), ok in verdict.items():
             if (m, d) in moved:
                 continue
             c = owner[(m, d)]
-            # (a BC across the coupled axes of an ORIENTATION: Abaqus' handling is not known)
-            across = d in c.get("across", {}).get(m, ())
+            # (across the coupled axes of an ORIENTATION: the DOF that Abaqus and ccx eliminate, or not)
+            across = d in c.get("across", {}).get(m, ()) and d not in c["elim"].get(m, ())
             loose = not ok and not across and c["kind"] not in ("rb", "conn") and \
-                (self._approx or c["emit"] == "eq")
+                (not self._explicit_deck or self._approx or c["emit"] == "eq")
             if not ok and not loose:
                 # a *RIGID BODY's tied rotation that _plan_rigid_body_move left: _settle_dependents
                 # reorders the tie so the body follows the member's BC, as Abaqus moves it to
                 # the reference node — warned where the BCs differ or contradict its own
-                why = ("across-stop" if d in c["stops"].get(m, ()) else "across") if across else \
-                    c.get("why", {}).get(d, "")
+                why = "across" if across else c.get("why", {}).get(d, "")
                 if not (d > 3 and c["kind"] in ("rb", "conn") and not why):
                     self._coupled_clash.append((c["kind"], c["emit"], m, d, c["ref"], why))
                     self._clash_dofs.add((m, d))
@@ -38326,7 +38299,7 @@ class _Constraints:
             for card in cards[(m, d)]:
                 self._bc_drop.setdefault(card, set()).add((m, d))
             if loose:
-                (abaqus if c["emit"] == "eq" else approx).append((m, d))
+                abaqus.append((m, d))
             else:
                 if d == 3 and c["planar"]:
                     planar3 += 1
@@ -38350,27 +38323,15 @@ class _Constraints:
                              "DOF and no rotation about the other two axes"
                              + (" (and DOF 3 of 2-D nodes, which has no meaning there)"
                                 if planar3 else "") + ". Exact.", once=True)
-        if approx:
-            nodes = {m for m, _ in approx}
-            self.report.warn(f"[APPROX] *BOUNDARY taken off {len(approx)} DOF(s) of {len(nodes)} "
-                             f"node(s) that a kinematic coupling or *MPC also constrains (e.g. node "
-                             f"{approx[0][0]} DOF {approx[0][1]}), although the reference node's "
-                             f"BCs do not impose them: the nodes follow the constraint, as in "
-                             f"Abaqus/Standard, which eliminates the constrained DOFs at those "
-                             f"nodes and does not apply a BC there (it warns that the BC 'may not "
-                             f"be applied'). Check the model: the BC region probably overlaps the "
-                             f"constraint by mistake.", once=True)
         if abaqus:
             nodes = {m for m, _ in abaqus}
-            self.report.warn(f"*BOUNDARY taken off {len(abaqus)} DOF(s) of {len(nodes)} node(s) that "
-                             f"a kinematic coupling or *MPC BEAM, written as linear *EQUATIONs here, "
-                             f"also constrains (e.g. node {abaqus[0][0]} DOF {abaqus[0][1]}), although "
-                             f"the reference node's BCs do not impose them: Abaqus/Standard "
-                             f"eliminates the constrained DOFs at those nodes and does not apply a BC "
-                             f"there (it warns that the BC 'may not be applied'), so the nodes follow "
-                             f"the constraint (ccx would keep the BC and move the constraint with it). "
-                             f"Check the model: the BC region probably overlaps the constraint by "
-                             f"mistake.", once=True)
+            self.report.warn(f"*BOUNDARY dropped on {len(abaqus)} DOF(s) of {len(nodes)} node(s) (e.g. node "
+                             f"{abaqus[0][0]} DOF {abaqus[0][1]}): a kinematic coupling or *MPC BEAM eliminates them, "
+                             f"and Abaqus/Standard ignores a condition there ('Boundary conditions are "
+                             f"specified on inactive dof'; measured on Abaqus 2026 for a coupling). The nodes follow the "
+                             f"constraint: no reaction acts there (Abaqus prints RF = 0, ccx the force the constraint "
+                             f"carries). If the condition is meant to hold, put it on the "
+                             f"reference node, or take the node out of the coupling.", once=True)
 
     def _rigid_constraints(self, blocks: List[Block]) -> List[dict]:
         """The rigid constraints as the converter emits them: per constraint its Abaqus kind
@@ -38383,8 +38344,7 @@ class _Constraints:
         ('rots').  A coupling of some
         translations along an ORIENTATION's axes: 'trans' the global ones it holds or touches
         (_coupled_span), 'across' per member those it only touches — never imposed by the
-        reference node's BCs — with 'stops' those of them ccx eliminates (its own coupling,
-        _ccx_coupled_translations).  'elim': per member the global translations ccx
+        reference node's BCs.  'elim': per member the global translations ccx
         eliminates (an equation's dependent term must avoid them): 'trans', but along an
         ORIENTATION those of _ccx_coupled_translations.  'rframe': the local axes of a reference
         node with a *TRANSFORM whose members' rotations are tied to a ROT NODE that has them
@@ -38468,18 +38428,15 @@ class _Constraints:
                                 n not in self._transformed:
                             rots.setdefault(n, set()).update(r_add)
                 across: Dict[int, set] = {}
-                stops: Dict[int, set] = {}
                 for n, ds in along.items():
                     full, part = (set(), {1, 2, 3}) if isinstance(frame, str) else \
                         self._coupled_span(frame, ds)
                     across[n] = {d for d in part if d <= top} - trans[n]   # (less another line's)
                     trans[n] |= {d for d in full | part if d <= top}
-                    if emit == "kin":
-                        stops[n] = across[n] & self._ccx_coupled_translations(frame, ds)
                 if frame is not None:     # some rotations about an ORIENTATION's axes: no tie
                     rots = {n: ds for n, ds in rots.items() if len(ds) in (0, 3)}   # per DOF
                 out.append(dict(kind=kind, emit=emit, ref=ref, rot=rot, planar=planar,
-                                trans=trans, rots=rots, across=across, stops=stops, elim=elim,
+                                trans=trans, rots=rots, across=across, elim=elim,
                                 rframe=rframe))
         # the rigid bodies of *MPC BEAM lines and rigid connectors ('conn': rigid connectors
         # alone, whose member BCs are a *RIGID BODY's), emitted as *RIGID BODY with a ROT NODE:
@@ -39047,15 +39004,14 @@ class _Constraints:
         linear equations being exact for small rotations only: 7 % off at 0.36 rad), nor has a
         coupling of no translation ('none').  Linear equations need terms ccx reads
         (_rigid_eq_refused), and for some translations the axes of the coupling's ORIENTATION
-        (``frame``, _coupling_frame).  In a deck without NLGEOM a reference node of
-        _oriented_stops has 'eq' too (exact there)."""
+        (``frame``, _coupling_frame)."""
         trans = dofs & {1, 2, 3}
         if not trans:
             return "none"
         local = self._rigid_eq_refused(ref, members, dofs) is not None
         if isinstance(frame, str) and not self._kin_all_translations(members, dofs):
             return "drop"
-        if (self._linear_rigid or ref in self._kin_eq_refs or ref in self._kin_twist_eq) and not local:
+        if (self._linear_rigid or ref in self._kin_twist_eq) and not local:
             return "eq"
         if trans == {1, 2, 3}:
             return "rb"
@@ -39490,14 +39446,6 @@ class _Constraints:
                              "theta on DOFs 1-3 of a ROT NODE (where the reference node's rotational "
                              "BCs, moments and equation terms go), which holds that rotation (exact).",
                              once=True)
-        elif out and ref in self._kin_eq_refs:
-            self.report.note("Kinematic coupling of some translations along an ORIENTATION with a "
-                             "*BOUNDARY on a member DOF ccx's own coupling would eliminate (it then "
-                             "stops: 'dependent side of a MPC and a SPC') -> the linear *EQUATIONs "
-                             "Abaqus solves without NLGEOM, e . (u(node) - u(ref) - theta x d) = 0 "
-                             "along each coupled axis e, theta on DOFs 1-3 of a ROT NODE (where the "
-                             "reference node's rotational BCs, moments and equation terms go), with "
-                             "another DOF eliminated (exact).", once=True)
         elif out and self._dynamic_deck:
             self.report.note("Kinematic coupling in a deck with a *DYNAMIC step: ccx 2.23 solves no "
                              "*DYNAMIC step of a model whose *COUPLING + *KINEMATIC chain no MPCs "
@@ -39741,20 +39689,15 @@ class _Constraints:
             where = (f"node {m} DOF {d} follows reference node {ref} through {what[kind]} and also "
                      f"has a *BOUNDARY that the reference node's BCs do not impose ({len(items)} "
                      f"such DOF(s) on {nodes} node(s))")
-            if why.startswith("across"):
+            if why == "across":
                 where = (f"node {m} has a *BOUNDARY on global DOF {d}, which the local axes that "
                          f"{what[kind]} with an ORIENTATION couples to reference node {ref} only "
                          f"partly cover ({len(items)} such DOF(s) on {nodes} node(s))")
-                effect = ("; ccx stops: '*ERROR in cascade ... dependent side of a MPC and a SPC' (it "
-                          "eliminates, per coupled axis, the global DOF along which that axis has "
-                          "its largest component; probed). " if why == "across-stop" else
-                          "; ccx holds both, the BC and the coupling. ")
-                self.report.warn("Possible overconstraint: " + where + effect +
-                                 "Abaqus/Standard applies no other displacement constraint to a node "
-                                 "of a kinematic coupling, and which global DOF it eliminates along a "
-                                 "turned axis is not documented: the BC is kept as written (also "
-                                 "with --approximate). Take the node out of the BC, or verify.",
-                                 once=True)
+                self.report.warn("Two constraints: " + where + "; ccx holds both, the BC and the coupling. "
+                                 "Abaqus/Standard ignores the BC on the global DOF it eliminates along a "
+                                 "turned axis (measured on Abaqus 2026 for one axis: the DOF of its largest "
+                                 "component), which this one is not. Take the node out of the BC if it is "
+                                 "not meant to hold too.", once=True)
                 continue
             if trans and emit == "eq":
                 effect = ("; ccx keeps the BC as written, unlike Abaqus. The body's linear *EQUATIONs "
@@ -39776,10 +39719,10 @@ class _Constraints:
                        "that is the same constraint: put the BCs on one node of the connected "
                        "nodes, or verify.")
             elif kind != "rb":
-                fix = ("Abaqus/Standard eliminates the constrained DOFs at these nodes and does not "
-                       "apply a BC there, so the node follows the constraint: take the node out of "
-                       "the BC (or the constraint), or rerun with --approximate to drop such BCs as "
-                       "Abaqus does.")
+                # (an Abaqus/Explicit deck: elsewhere _plan_coupled_bcs drops it)
+                fix = ("Abaqus/Standard ignores a BC on a DOF such a constraint eliminates; how "
+                       "Abaqus/Explicit resolves the two is not known here: take the node out of the "
+                       "BC (or the constraint), or rerun with --approximate to drop such BCs.")
             elif why.startswith("approx:"):
                 fix = (move + "; here that holds the body more than these BCs do ("
                        + "; ".join(RB_MOVE_INEXACT[k] for k in why[7:].split(",")) +
@@ -40725,7 +40668,7 @@ class _Constraints:
                 "masters": {m for ws in rest.values() for m in ws}, "rows": rows, "tied": len(ties), "free": len(keep) - len(ties), "tol": tol,
                 "moved": len(moved), "shared": len(nodes) - len(keep), "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0,
                 "fell": fell, "over": over, "why_n2s": why_n2s, "off_master": off_master,
-                "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset,
+                "coarse": coarse, "shell": bool(flat), "apart": "", "offset": offset, "weights": rest,
                 "knots": sorted(n for n in knots if n not in self._knots)}
 
     def _plane_tie_plan(self, slave: str, master: str, b: Block, pair: bool, rigid: set) -> Optional[dict]:
@@ -40846,7 +40789,7 @@ class _Constraints:
                     "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
-                "coarse": None, "shell": False, "offset": 0, "knots": []}
+                "coarse": None, "shell": False, "offset": 0, "knots": [], "weights": ties}
 
     # (_skin_knots_fit) the most nodes of a shell skin that get knot beams for a tie's rigid offset: ccx
     # expands each into nonlinear MPCs (probed: 10,000 tied nodes with a knot on either side 3 GB, 20,000
@@ -49542,7 +49485,7 @@ class _Loads:
     def _rot_node_why(self, refs: Sequence[int] = ()) -> str:
         """Why the rotational BCs and moments of reference nodes ``refs`` go to their ROT NODEs."""
         return "the body's rotation is carried there" if self._linear_rigid or \
-            any(n in self._kin_eq_refs or n in self._kin_twist_eq for n in refs) else \
+            any(n in self._kin_twist_eq for n in refs) else \
             "ccx ignores DOFs 4-6 of the REF NODE"
 
     # ======================================================================
@@ -51951,7 +51894,7 @@ class _Output:
             # (node, DOF) a *BOUNDARY holds: a constraint carries force to a held node only in a
             # DOF it constrains there, and nothing where all its (node, DOF) terms are held
             fixed = {(n, d) for b in blocks if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2
-                     for ns, ds, _m in self._bc_records(b) for n in ns for d in ds}
+                     for ns, ds, _m in self._bc_records(b) for n in ns for d in ds} - set(self._inactive_bcs)
             for what, terms, lose in cons:
                 if not terms <= fixed:
                     for n in sorted({n for n, d in lose & fixed} & carried):
@@ -51976,9 +51919,8 @@ class _Output:
         -2) applied across the constraint, the total RF printed over the held face): a *TIE's
         master nodes a slave node is tied to (_ccx_tie_masters; 0 where held; a held slave node
         is not tied at all: _warn_held_tie_slave),
-        an *EQUATION's terms (0 where the held face is the independent one, and the dependent
-        one, which _settle_dependents makes independent), an *MPC line's nodes (PIN: 0 either
-        way).  A *TIE that the rigid-tie planner took, and cyclic-symmetry / multistage ties, are
+        an *EQUATION's terms (0 where the held face is the independent one, or the dependent one of a
+        deck whose conditions there stay: _plan_inactive_bcs), an *MPC line's nodes (PIN: alike).  A *TIE that the rigid-tie planner took, and cyclic-symmetry / multistage ties, are
         not among them."""
         out: List[Tuple[str, set, set]] = []
 
@@ -52060,10 +52002,195 @@ class _Output:
                 out.update(m for m, w in zip(fn, _shape("area", len(fn), u, v)[0]) if abs(w) > 1e-6)
         return out
 
+    def _plan_inactive_bcs(self, blocks: List[Block]) -> None:
+        """The DOFs whose *BOUNDARY Abaqus/Standard ignores because a constraint eliminates them
+        (_inactive_bcs; _drop_inactive_bcs takes the conditions off).  Measured on Abaqus 2026
+        ('Boundary conditions are specified on inactive dof ...'; the node then moves as the
+        constraint says, its reaction 0):
+        * the first term of an *EQUATION (bc_on_dependent);
+        * the translations of a *TIE's slave node with several master nodes (tie_held_slave_many);
+          one with a single master node hands its condition on to it, unless the master has one of
+          its own on that DOF ('the nonoverlapping boundary conditions will be transferred',
+          tie_held_slave_one): the equation u_s = u_m with the condition left on the slave is the
+          same model (_settle_dependents eliminates the master's DOF), so only an overlapping one
+          goes (_tied_to_one);
+        * the coupled DOFs of a kinematic coupling (coupling_axis_bc): _plan_coupled_bcs.
+        By analogy, not measured: the first node of an *MPC PIN or TIE pair, a tied slave's temperature,
+        local DOFs of nodes with a *TRANSFORM, a shell tied by its side.  Not in an Abaqus/Explicit deck
+        (it eliminates no DOFs), nor for a TIED *CONTACT PAIR (contact, no tie constraint), nor on
+        DOF 3 of a constraint of plane or axisymmetric nodes (Abaqus has none there; ccx needs it held)."""
+        self._inactive_bcs, self._tied_to_one = {}, {}
+        if self._explicit_deck:
+            return
+        for b in blocks:
+            if b.keyword == "EQUATION":
+                for eq in self._expanded_equations(b)[0]:
+                    d = dof_number(eq[0][1])
+                    try:
+                        total = sum(pf(c) for n, e, c in eq if n == eq[0][0] and dof_number(e) == d)
+                    except ValueError:
+                        continue
+                    if d and total and not (d == 3 and any(int(t[0]) in self._plane_only for t in eq)):
+                        n = int(eq[0][0])
+                        key = (self._rb_rot[n], d - 3) if 4 <= d <= 6 and n in self._rb_rot else (n, d)
+                        self._inactive_bcs.setdefault(key, "an *EQUATION (its first term)")
+            elif b.keyword == "TIE":
+                for r in merged_data_records(b):
+                    plan = self._tie_eq.get(self._tie_eq_key(b, [x for x in r if x.strip()]))
+                    for n, ws in plan["weights"].items() if plan is not None else ():
+                        dofs = ((1, 2, 3) if self._mechanical else ()) + ((11,) if self._mpc_thermal else ())
+                        if len(ws) > 1:
+                            for d in dofs:
+                                self._inactive_bcs.setdefault((n, d), "a *TIE (a slave node with several master nodes)")
+                        elif not any(m in self._transformed for m in (n, *ws)):
+                            self._tied_to_one.update({(n, d): (m, d) for m in ws for d in dofs})
+        for mode, arg in self._mpc_plan.values():
+            if mode in ("pin", "tie"):
+                for dep, ind in arg:
+                    both = all(n in self._knots and n in self._rot_nodes for n in (dep, ind))
+                    dofs = {1, 2, 3} if self._mechanical else set()
+                    if mode == "tie":
+                        dofs |= ({4, 5, 6} if both and self._tie_rotations else set()) | \
+                            ({11} if self._mpc_thermal else set())
+                    for d in dofs - ({3} if self._plane_only & {dep, ind} else set()) if dep != ind else ():
+                        self._inactive_bcs.setdefault((dep, d), "an *MPC (its first node)")
+
+    def _drop_inactive_bcs(self, deck: EmittedDeck) -> EmittedDeck:
+        """Take the *BOUNDARY conditions off the DOFs of _plan_inactive_bcs whose constraint is in the
+        written deck (a card commented out constrains nothing), with those the converter gave the
+        nodes it put between such a node and its neighbour (_between), and warn as Abaqus does.
+        ccx stops on a condition on an eliminated DOF; _settle_dependents would eliminate another
+        DOF and keep it, a stiffer model than Abaqus'."""
+        if not self._inactive_bcs and not self._tied_to_one:
+            return deck
+        sets = self._mesh_sets.read(deck)
+        isint = re.compile(r"[-+]?\d+").fullmatch
+
+        def nodes_of(tok: str) -> List[int]:
+            ids = sets.members("NSET", tok)
+            return ids if ids is not None else self.geom.nset(tok)
+        eqs = [terms for _ci, terms in self._emitted_equations(deck) if terms]
+        terms_on = {(n, d) for terms in eqs for n, d, _c in terms}
+        used = {n for n, _d in terms_on}
+        # (the rows of a node with a *TRANSFORM may stand on others of its DOFs)
+        why = {k: w for k, w in self._inactive_bcs.items()
+               if k in terms_on or k[0] in used and k[0] in self._transformed or k[0] in self._held_on_tie}
+        rows: List[Tuple[int, List[str], List[int], range]] = []       # (line, fields, nodes, DOFs)
+        cards: List[Block] = []                 # *STEP, *END STEP and *BOUNDARY, for StepModel.states
+        given: Dict[int, List[Tuple[Tuple[int, int], bool]]] = {}
+        first: Optional[EmittedCard] = None     # (where new node sets go)
+        for card in deck.cards:
+            if card.keyword in ("STEP", "END STEP", "BOUNDARY"):
+                cards.append(Block(card.keyword, card.params))
+                first = first if first is not None or card.keyword == "END STEP" else card
+            if card.keyword != "BOUNDARY":
+                continue
+            entries = given[id(cards[-1])] = []
+            for j in card.rows:
+                f = trimmed_fields(deck.lines[j].split(","))
+                if len(f) < 2 or not isint(f[1]):
+                    continue
+                d1 = int(f[1])
+                d2 = int(f[2]) if len(f) > 2 and isint(f[2]) else d1
+                rows.append((j, f, nodes_of(f[0]), range(min(d1, d2), max(d1, d2) + 1)))
+                entries += [((n, d), True) for n in rows[-1][2] for d in rows[-1][3]]
+        over: set = set()                       # (single master nodes' own conditions go first)
+        if self._tied_to_one:
+            states = [set(st) for st in self.steps.states(lambda b: given[id(b)], blocks=cards)]
+            for k, m in self._tied_to_one.items():
+                on = [st for st in states if k in st]
+                if on and k[0] in used and all(m in st for st in on):
+                    over.add(k)
+        gone = {(n, d) for _j, _f, ns, ds in rows for n in ns for d in ds if (n, d) in why or (n, d) in over}
+        gone -= self._first_of_redundant(eqs, gone)
+        if not gone:
+            return deck
+        self._bcs_ignored |= gone
+        mids = {(m, d): (x, d) for a, c, m, _s in self._between() for x in (a, c) for d in range(1, 12) if (x, d) in gone}
+        new_sets: Dict[Tuple[int, ...], str] = {}
+        for j, f, ns, ds in rows:
+            hit = [(n, d) for n in ns for d in ds if (n, d) in gone or (n, d) in mids]
+            if not hit:
+                continue
+            off, lines = set(hit), []
+            runs: List[Tuple[int, int, List[int]]] = []     # (first DOF, last DOF, the nodes left)
+            for d in ds:
+                keep = [n for n in ns if (n, d) not in off]
+                if runs and runs[-1][1] == d - 1 and runs[-1][2] == keep:
+                    runs[-1] = (runs[-1][0], d, keep)
+                else:
+                    runs.append((d, d, keep))
+            for a, c, keep in runs:
+                toks = [f[0]] if len(keep) == len(ns) else [str(n) for n in keep]
+                if len(toks) > 8:
+                    key = tuple(keep)
+                    if key not in new_sets:
+                        k = len(new_sets) + 1
+                        while f"ABQ2CCX_ACT{k}" in self.geom.nsets or f"ABQ2CCX_ACT{k}" in new_sets.values():
+                            k += 1
+                        new_sets[key] = f"ABQ2CCX_ACT{k}"
+                    toks = [new_sets[key]]
+                lines += [", ".join([t, str(a), str(c)] + f[3:]) for t in toks]
+            n, d = hit[0]
+            deck.swap(j, [f"** abq2ccx: no condition on node {n} DOF {d}{' ...' if len(hit) > 1 else ''}: a "
+                          f"constraint eliminates it (Abaqus ignores the condition too)"] + lines)
+        if new_sets and first is not None:
+            deck.insert_before(first, ["** abq2ccx: the nodes of *BOUNDARY lines without those a constraint eliminates"] +
+                               [x for ids, name in new_sets.items()
+                                for x in [f"*NSET, NSET={name}"] + reflow([str(n) for n in ids])])
+        by: "OrderedDict[str, List[Tuple[int, int]]]" = OrderedDict()
+        for k in sorted(gone):
+            by.setdefault(why.get(k, "a *TIE whose master node has a condition of its own there"), []).append(k)
+        for what, ks in by.items():
+            nodes = len({n for n, _ in ks})
+            seen = "measured on Abaqus 2026" + (" for an *EQUATION" if what.startswith("an *MPC") else "")
+            self.report.warn(f"*BOUNDARY dropped on {len(ks)} DOF(s) of {nodes} node(s) (e.g. node {ks[0][0]} DOF "
+                             f"{ks[0][1]}): {what} eliminates them, and Abaqus/Standard ignores a condition there "
+                             f"('Boundary conditions are specified on inactive dof'; {seen}). The "
+                             f"nodes follow the constraint: no reaction acts there (Abaqus prints RF = 0, ccx the "
+                             f"force the constraint carries). If the condition is meant to hold, "
+                             + ("list another node first in the equation, or put the condition on the other nodes."
+                                if what.startswith("an *EQ") else
+                                "swap the nodes of the line, or put the condition on the other node."
+                                if what.startswith("an *MPC") else
+                                "put it on the master's nodes, or make this surface the master."), once=True)
+        return deck.edited()
+
+    @staticmethod
+    def _first_of_redundant(eqs: Sequence[Sequence[Tuple[int, int, str]]], held: set) -> set:
+        """Those of the ``held`` DOFs that stand first only in equations following from the ones before
+        them (one closing a loop of ties): Abaqus removes such an equation, so nothing eliminates the
+        DOF.  Each held equation's terms are replaced by those of the earlier equations they lead."""
+        rows: Dict[Tuple[int, int], Sequence[Tuple[int, int, str]]] = {}
+        loose, real = set(), set()
+        for terms in eqs:
+            first = terms[0][:2]
+            if first in held and first not in real:
+                try:
+                    left: Dict[Tuple[int, int], float] = {}
+                    for n, d, c in terms:
+                        left[(n, d)] = left.get((n, d), 0.0) + pf(c)
+                    big = max(map(abs, left.values()))
+                    for _ in range(1000):
+                        k = next((k for k, c in left.items() if k in rows and abs(c) > 1e-10 * big), None)
+                        if k is None:
+                            break
+                        c, row = left.pop(k), rows[k]
+                        lead = sum(pf(x) for n, d, x in row if (n, d) == k)
+                        for n, d, x in row:
+                            if (n, d) != k:
+                                left[(n, d)] = left.get((n, d), 0.0) - c * pf(x) / lead
+                    (real if any(abs(c) > 1e-10 * big for c in left.values()) else loose).add(first)
+                except (ValueError, ZeroDivisionError):
+                    real.add(first)
+            rows.setdefault(first, terms)
+        return loose - real
+
     def _plan_held_tie_slaves(self, blocks: List[Block]) -> None:
         """The translations (DOFs 1-3) a *BOUNDARY holds at each node in some step
         (Converter._held_moves), for handle_tie's _warn_held_tie_slave."""
         self._held_moves = {}
+        self._held_on_tie = set()
         for b in blocks:
             if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
                 for ns, ds, _m in self._bc_records(b):
@@ -52080,10 +52207,11 @@ class _Output:
         gentiedmpc.f) — that DOF alone, the node's others stay tied —, so in that direction the
         slave side is held and the master side free there; held in all three, the slave node is
         not tied at all.  Abaqus (2017 "Overconstraint checks", tie constraints and boundary
-        conditions) moves the boundary condition of a tie-dependent node onto its independent
-        node where there is one, and where there are several stops unless they all have the
-        same boundary conditions ("nodes on the slave surface should not be used to apply
-        boundary conditions", "Mesh tie constraints").  Probed on 2.23 and 2.24: an S4 skin tied
+        conditions") moves the boundary condition of a tie-dependent node onto its independent
+        node where there is one, and where there are several ignores it (measured on Abaqus 2026:
+        tie_held_slave_one, tie_held_slave_many; the manual says it stops unless they all have the
+        same conditions): these are taken off here (_inactive_bcs, _drop_inactive_bcs), so ccx ties
+        those nodes whole, by analogy for shell slaves.  Probed on 2.23 and 2.24: an S4 skin tied
         as slave to a C3D8 and held at its nodes, and a C3D8 tied as slave to another and held
         on its tied face (both on coincident nodes: Abaqus holds the master), left the loaded
         block unsupported (|u| 3e14); a held slave node beyond the tolerance is tied by neither
@@ -52096,6 +52224,13 @@ class _Output:
         nodes = [n for n in dedup(self._surface_member_nodes(slave)) if n in held and n not in own and
                  n in self.geom.nodes and (only is None or n in only)]
         hit = self._ccx_tied_nodes(nodes, master, tol)
+        if hit and not self._explicit_deck:
+            # (several master nodes: Abaqus drops the condition, and ccx then ties every DOF)
+            several = self._several_tie_masters(hit, master)
+            self._held_on_tie |= several
+            self._inactive_bcs.update({(n, d): "a *TIE (a slave node with several master nodes)"
+                                       for n in several for d in (1, 2, 3)})
+            hit = [n for n in hit if n not in several]
         if not hit:
             return
         whole = [n for n in hit if held[n] >= {1, 2, 3}]
@@ -52106,12 +52241,28 @@ class _Output:
                          f"the master side is not tied there"
                          + (f"; {len(whole)} of them are held in all three, so not tied at all"
                             if whole else "") +
-                         ". Abaqus moves the boundary condition onto the master node where the slave "
-                         "node follows one, and stops where it follows several whose boundary "
-                         "conditions differ (its documentation: slave nodes should not carry boundary "
-                         "conditions). Hold the master surface's nodes instead (or swap the roles).",
+                         ". Abaqus moves the boundary condition of a slave node that follows one "
+                         "master node onto that node (measured on Abaqus 2026). Hold the master surface's nodes instead (or swap the roles).",
                          once=True)
         self._reduces(f"{label}: slave nodes held by a *BOUNDARY")
+
+    def _several_tie_masters(self, nodes: Sequence[int], master: str) -> set:
+        """Those of tied slave ``nodes`` whose nearest point of surface ``master`` lies on no node of
+        it (within 1e-3 of the face's functions): tied to several master nodes."""
+        facets, _solid, _skins, why = self._tie_master_facets(self.surfaces[master.upper()])
+        if why or not facets or any(len(fc[0]) not in (3, 4, 6, 8) for fc in facets):
+            return set()
+        xyz = self.geom.nodes
+        size = self._mean_diagonal([[xyz[m] for m in fc[0]] for fc in facets])
+        near_of = self._facet_finder(facets, size)
+        out = set()
+        for n in nodes:
+            at = [(face_nearest([xyz[m] for m in facets[j][0]], xyz[n]), len(facets[j][0])) for j in near_of(xyz[n])]
+            if at:
+                (_d, u, v), k = min(at, key=lambda a: a[0][0])
+                if max(map(abs, _shape("area", k, u, v)[0])) < 1.0 - 1e-3:
+                    out.add(n)
+        return out
 
     def _ccx_tied_nodes(self, nodes: List[int], master: str, tol: Optional[float]) -> List[int]:
         """The ones of slave ``nodes`` of a written tie to surface ``master`` that ccx's search
@@ -55040,6 +55191,12 @@ class _PostPasses:
                 procs.append(next((k for k in cur if k in PROC_KW), None))
                 step_cards.append(card)
                 cur = None
+        for i in self._steps_of_ignored_bcs(blocks) & set(self.unloaded_steps) if self.unloaded_steps else ():
+            if all(s.startswith("*BOUNDARY") for s in src[i - 1]):
+                self.unloaded_steps.remove(i)
+                self.report.warn(f"Step {i}: every value the Abaqus deck prescribes ({'; '.join(src[i - 1][:3])}) is on "
+                                 f"DOFs a constraint eliminates, where Abaqus/Standard ignores it: the step has no "
+                                 f"load, in ccx as in Abaqus.", at=step_cards[i - 1] if i <= len(step_cards) else None)
         for i in self.unloaded_steps:
             lost = src[i - 1]
             self.report.warn(f"Step {i} is loaded in the Abaqus deck ({'; '.join(lost[:3])}"
@@ -55054,6 +55211,23 @@ class _PostPasses:
             self.report.note("The Abaqus deck applies no load, prescribed displacement or "
                              "initial velocity in any step, so its solution is zero — in ccx "
                              "as in Abaqus.", once=True)
+
+    def _steps_of_ignored_bcs(self, blocks: List[Block]) -> set:
+        """The steps (1-based) whose *BOUNDARY cards prescribe values other than 0 only on DOFs whose
+        condition Abaqus ignores (_drop_inactive_bcs, _plan_coupled_bcs), and on at least one."""
+        out: set = set()
+        ignored = self._bcs_ignored.union(*self._bc_drop.values())
+        i, moving, stays = 0, False, False
+        for b in blocks:
+            if b.keyword == "STEP":
+                i, moving, stays = i + 1, False, False
+            elif b.keyword == "BOUNDARY" and i:
+                for nodes, dofs, moves in self._boundary_records(b):
+                    keys = {(n, d) for n in nodes for d in dofs} if moves else set()
+                    moving, stays = moving or bool(keys), stays or bool(keys - ignored)
+            elif b.keyword == "END STEP" and moving and not stays:
+                out.add(i)
+        return out
 
     # -- dependent DOFs of the converted deck ------------------------------------
     def _drop_zero_terms(self, deck: EmittedDeck) -> EmittedDeck:
@@ -55093,7 +55267,9 @@ class _PostPasses:
         ccx eliminates an equation's first DOF and stops when that DOF also has a *BOUNDARY
         ('*ERROR in cascade: the DOF ... is detected on the dependent side of a MPC and a
         SPC') or is eliminated by another constraint ('... on the dependent side of two
-        different MPC's'); Abaqus resolves such overconstraints itself.  The terms of an
+        different MPC's').  Abaqus/Standard ignores such a condition (_drop_inactive_bcs has taken
+        it off); those left are a tie slave's that has one master node, an Abaqus/Explicit deck's
+        and those on the converter's own equations.  The terms of an
         equation can be listed in any order, so a clashing first term is swapped for one
         whose DOF is free: the same equation, which ccx then accepts.  The DOFs ccx
         eliminates itself are taken first — the coupled translations of *RIGID BODY and
@@ -56877,9 +57053,6 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # element sets of those left out (_plan_kdyn_surfaces)
         self._kdyn_surfaces: Dict[str, List[Block]] = {}
         self._kdyn_elsets: set = set()
-        # reference nodes whose couplings are written so in a deck without NLGEOM because one
-        # has a member BC on a DOF ccx's ORIENTATION coupling eliminates (_plan_kinematic_rot_nodes)
-        self._kin_eq_refs: set = set()
         # deck BCs / moments on DOFs 4-6 of a transformed shell/beam node or kinematic
         # reference node (_plan_transformed_rotations): node -> "keep" / "global" / "refuse",
         # and per (id(card), node) the lines that replace them (or why they are left out)
@@ -56895,6 +57068,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._tie_masters: Dict[str, set] = {}     # tie slave surface -> its masters (_plan_tie_masters)
         self._tie_eq: Dict[Tuple[int, Tuple[str, ...]], dict] = {}     # tie lines as *EQUATIONs (_plan_tie_equations)
         self._tie_row_dofs: set = set()         # their rows' DOFs (_settle_dependents may leave them out)
+        self._held_on_tie: set = set()          # slave nodes of lines kept as *TIE, conditions dropped
+        # DOFs whose *BOUNDARY Abaqus drops: (node, DOF) -> the constraint that eliminates it
+        # (_plan_inactive_bcs); of slave nodes with one master node -> that node's DOF
+        self._inactive_bcs: Dict[Tuple[int, int], str] = {}
+        self._tied_to_one: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        self._bcs_ignored: set = set()          # ... the (node, DOF)s whose conditions went (_drop_inactive_bcs)
         # tie line -> the slave nodes a rigid body or coupling ties (_plan_rigid_tie_members)
         self._tie_joined: Dict[Tuple[object, Tuple[str, ...]], set] = {}
         # ... those on a rigid face that covers part of the master: (its slave nodes on master
@@ -57903,6 +58082,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_held_tie_slaves(blocks)      # before it: the slave DOFs under a BC
         self._plan_tie_equations(blocks)        # after the knot planners; before it (its pooled lines)
         self._plan_tie_masters(blocks)
+        self._plan_inactive_bcs(blocks)         # after the tie rows; before _plan_output's RF warnings
         self._plan_op_new_rotations(blocks)     # after the planar BCs, which OP=NEW removes too
         self._plan_transformed_rotations(blocks)    # after every other planner adding knot beams
         self._plan_transformed_corners(blocks)      # after it: its 'keep' nodes
@@ -57978,6 +58158,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         assert len(deck.steps) == len(self.emit.written) and \
             all(st.end is not None for st in deck.steps), "a step written inside another"
         deck = self._drop_zero_terms(deck)      # before every pass that reads the equations
+        deck = self._drop_inactive_bcs(deck)    # before every pass that reads the BCs
         self._plan_fixed_helpers(blocks, deck)  # before the restore, which asks _fixed_holds
         deck = self._settle_dependents(deck)
         deck = self._hold_tied_masses(deck)     # after it: the equations as written
