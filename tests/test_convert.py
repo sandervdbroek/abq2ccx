@@ -39329,6 +39329,46 @@ def test_strong_groups_split_near_and_solve_for():
     assert max(abs(v) for r in new for v in r) <= 8.0
 
 
+def test_held_rotation_of_a_joined_reference_node():
+    # Abaqus/Standard ignores a condition on a DOF that an *MPC (its first node) or a kinematic
+    # coupling eliminates (measured for translations): so on the rotations of a reference node
+    # that is one, too, with the warning that beam and shell nodes already got.  One on the other
+    # node, or on a node of a *RIGID BODY, holds the joined parts
+    links, held = _reference_links(), "*BOUNDARY\n{}, 5, 5\n{}, 6, 6\n"
+    for name, node, goes in (("MPC BEAM", 101, True), ("MPC BEAM", 100, False), ("MPC TIE", 101, True),
+                             ("MPC TIE", 100, False), ("a kinematic coupling", 101, True),
+                             ("RIGID BODY, TIE NSET", 101, False), ("RIGID BODY, TIE NSET", 100, False)):
+        for kinds in ("DD", "KK", "DK"):
+            body, conv, rep = convert_str(_linked_deck(kinds, links[name][0], held.format(node, node)))
+            assert ("inactive dof" in rep.text()) == goes, (name, node, kinds)
+            assert ("(e.g. node 101 DOF 5)" in rep.text()) == goes, (name, node, kinds)
+            on = [l for l in _bc_lines(body) if int(l.split(",")[0]) > 100]
+            assert (on == []) == goes, (name, node, kinds, on)
+            assert not conv.reduced_physics
+
+
+def test_only_real_rotations_join_couplings():
+    # a condition on DOFs 4-6 of the coupled nodes of a solid, which have no rotations, or on
+    # their temperature (DOF 11) does not make a kinematic coupling a joined one: ccx's own card stays
+    deck = _cubes(((0., 0., 0.),), "*NODE\n100, 0.4, 0.7, 1.3\n*SURFACE, TYPE=NODE, NAME=S\n5\n6\n7\n8\n*COUPLING, "
+                  "CONSTRAINT NAME=C, REF NODE=100, SURFACE=S\n*KINEMATIC\n{}*STEP\n*STATIC\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n"
+                  "3, 1, 3\n*CLOAD\n100, 1, 1.\n*END STEP\n")
+    plain = convert_str(deck.format(""))[0]
+    for extra in ("5, 4, 6\n6, 4, 6\n", "5, 11, 11, 20.\n", "100, 4, 6\n"):
+        body = convert_str(deck.format("*BOUNDARY\n" + extra))[0]
+        assert ("*KINEMATIC" in body) == ("*KINEMATIC" in plain) and "*RIGID BODY" not in body.replace(
+            "*RIGID BODY", "", plain.count("*RIGID BODY")), extra
+    # an *MPC BEAM to a node on the axis of an axisymmetric part whose set is held in DOF 6: the
+    # solid's nodes have no rotation, so nothing is written there (ccx 2.23 crashes on it)
+    deck = ("*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n9, 0., 2.\n*ELEMENT, TYPE=CAX4R, ELSET=E\n1, 1, 2, 3, 4\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1e-9\n*SOLID SECTION, ELSET=E, MATERIAL=M\n*NSET, NSET=AXIS\n"
+            "1, 4\n*NSET, NSET=TOP\n3, 4\n*MPC\nBEAM, TOP, 9\n*BOUNDARY\nAXIS, 1, 1\nAXIS, 6, 6\n9, 1, 1\n9, 6, 6\n1, 2, 2\n"
+            "*STEP\n{}\n*CLOAD\n9, 2, 1.\n*END STEP\n")
+    for step in ("*STATIC", "*DYNAMIC, EXPLICIT\n, 1e-5"):
+        body, conv, rep = convert_str(deck.format(step))
+        assert not any(re.match(r"(AXIS|1|4),[456]", l) for l in _bc_lines(body)), (step, _bc_lines(body))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
