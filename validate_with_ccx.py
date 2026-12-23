@@ -26021,6 +26021,85 @@ def check_abaqus_hydro_level(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("abaqus_printed_values", "reactions and stresses that ccx prints otherwise than Abaqus 2026 for the same solution, as the "
+       "output reference and the --run digest say: reference cases rf_loaded_support (4, 2, 2, 2) and "
+       "stress_after_rotation (S11, S22 swapped with an *ORIENTATION), and the .dat's 2 degree sector")
+def check_abaqus_printed_values(ccx, env, tmp, shared):
+    failures = 0
+    # a unit cube of weight 8 on its four bottom nodes, one of them (1) also loaded by 2: a node carries an
+    # eighth of the weight. ccx prints the elements' forces; Abaqus those minus the loads on the node (1e-5, ccx's digits)
+    node = "*NODE, NSET=N\n" + "".join(f"{n}, {x}., {y}., {z}.\n" for n, (z, y, x) in
+                                       enumerate(itertools.product((0, 1), repeat=3), 1))
+    body = "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+    deck = (node + "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 4, 3, 5, 6, 8, 7\n" + body + "*NSET, NSET=BOT\n1, 2, 3, 4\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n1., 1.\n*DLOAD\nE, BZ, -8.\n*CLOAD\n1, 3, -2.\n"
+            "*NODE PRINT, NSET=BOT\nRF\n*END STEP\n")
+    inp = os.path.join(tmp, "printed_rf.inp")
+    src = os.path.join(tmp, "printed_rf_abaqus.inp")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(deck)
+    rep, conv = convert(src, inp)
+    d, status, _out = run_ccx(ccx, env, inp)
+    rows = [b for b in A.dat_blocks(os.path.join(d, "job.dat")) if b[1] == "forces"] if status == "solved" else []
+    dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels, None,
+                              conv.loaded_supports) if rows else []
+    shutil.rmtree(d, ignore_errors=True)
+    rf = {int(r[0]): r[3] for r in rows[-1][4]} if rows else {}
+    want = {1: 4.0, 2: 2.0, 3: 2.0, 4: 2.0}                             # (Abaqus 2026's RF3)
+    ok = sorted(rf) == sorted(want) and all(abs(rf[n] + 1.0 + (2.0 if n == 1 else 0.0) - want[n]) < 1e-5 for n in want) \
+        and bool(dg) and "rf_note" in dg[0] and abs(sum(dg[0]["rf"][0]["rf"]) - 4.0) < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a cube of weight 8 on four nodes, one with a force of 2): ccx's RF "
+          f"{', '.join(f'{v:.4g}' for v in rf.values())}, plus the loads on the nodes (1 each, 2 on the first) Abaqus 2026's "
+          f"4, 2, 2, 2, reference case rf_loaded_support; the digest says so")
+    failures += 0 if ok else 1
+
+    # a cube stretched by 10 % along x and turned by 90 degrees about z, without and with an *ORIENTATION: every DOF is
+    # given at the end only, so the stress is that of the end (1e-5 of Abaqus' 6 digits)
+    c = "".join(f"{n}, 1, 1, {-y - x}\n{n}, 2, 2, {1.1 * x - y:g}\n{n}, 3, 3\n" for n, (z, y, x) in
+                enumerate(itertools.product((0, 1), repeat=3), 1))
+
+    def last_stress(dat):                       # (the rows of an oriented element end with the orientation's name)
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            rows = [ln.split() for ln in fh]
+        return [[float(x) for x in f[2:5]] for f in rows if len(f) >= 8 and f[0] == "1" and f[1] == "1"][-1:]
+    got = {}
+    for tag, sec, ori in (("plain", "", ""), ("oriented", ", ORIENTATION=OR",
+                                              "*ORIENTATION, NAME=OR\n1., 0., 0., 0., 1., 0.\n3, 0.\n")):
+        got[tag] = shared["review_run"](
+            node + "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 4, 3, 5, 6, 8, 7\n*SOLID SECTION, ELSET=E, MATERIAL=M" + sec +
+            "\n" + ori + "*MATERIAL, NAME=M\n*HYPERELASTIC, NEO HOOKE\n100., 0.001\n*STEP, NLGEOM\n*STATIC\n0.1, 1.\n*BOUNDARY\n" + c +
+            "*EL PRINT, ELSET=E, FREQUENCY=999\nS\n*END STEP\n", f"printed_axes_{tag}",
+            last_stress)
+        if not got[tag]:
+            return failures + 1
+    ref = (188.056263, 223.887474, 188.056263)                          # (Abaqus 2026, without the orientation)
+    err = max(abs(a / b - 1) for s in got.values() for a, b in zip(s[0], ref))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a cube stretched along x, turned by 90 degrees): S11, S22 "
+          f"{got['plain'][0][0]:.6g}, {got['plain'][0][1]:.6g} without an *ORIENTATION, Abaqus 2026 188.056, 223.887 ({err:.0e}); "
+          f"with one {got['oriented'][0][0]:.6g}, {got['oriented'][0][1]:.6g}, Abaqus 223.885, 188.059, whose axes turn; "
+          f"reference case stress_after_rotation")
+    failures += 0 if ok else 1
+
+    # a ring pulled by 10: the .dat holds 1/180 of the reaction, the digest the whole
+    ring = ("*NODE\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n*ELEMENT, TYPE=CAX4, ELSET=E\n1, 1, 2, 3, 4\n" + body +
+            "*NSET, NSET=BOT\n1, 2\n*BOUNDARY\nBOT, 2, 2\n*STEP\n*STATIC\n1., 1.\n*CLOAD\n3, 2, 5.\n4, 2, 5.\n"
+            "*NODE PRINT, NSET=BOT\nRF\n*END STEP\n")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(ring)
+    rep, conv = convert(src, inp)
+    d, status, _out = run_ccx(ccx, env, inp)
+    rows = [b for b in A.dat_blocks(os.path.join(d, "job.dat")) if b[1] == "forces"] if status == "solved" else []
+    dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if rows else []
+    shutil.rmtree(d, ignore_errors=True)
+    dat = sum(r[2] for r in rows[-1][4]) if rows else float("nan")
+    whole = dg[0]["rf"][0]["rf"][1] if dg and dg[0].get("rf") else float("nan")
+    ok = abs(180 * dat + 10) < 1e-4 and abs(whole + 10) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a ring pulled by 10): RF {dat:.6g} in the .dat, times 180 "
+          f"{180 * dat:.6g}; the digest {whole:.6g}")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

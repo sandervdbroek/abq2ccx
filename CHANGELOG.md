@@ -101,6 +101,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*FIXED MASS SCALING` card on a part of the model made the converter drop all mass scaling. Parts that
   the later card does not name now keep their scaled mass, as in Abaqus, and masses that change from step to
   step are switched on and off with extra point masses.
+* **Comparing reactions and stresses with Abaqus.** ccx prints some of them differently: reactions without the
+  loads on the supports themselves, stress components in axes that do not turn with the material. The report and the
+  `--run` digest now say so where it applies, and the digest gives the reactions of the whole ring in axisymmetric
+  models.
 * **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
   used to be left out. It is now converted, with the same forces as in Abaqus.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
@@ -111,6 +115,14 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Reactions and stresses set beside Abaqus'** (new section of `docs/output-reference.md`). Measured on Abaqus 2026:
+  its printed RF contains the loads that act on the held nodes themselves (a bar's supports sum to 10, its whole
+  load), ccx's leaves them out (4). A note says it where RF is asked for and such loads act; the `--run` digest says it
+  beside its sums (`rf_note` in `--json`), whose documentation claimed the two were the same. Under NLGEOM Abaqus gives
+  the stresses of a solid with an `*ORIENTATION` in axes that turn with the material (S11 223.885, S22 188.059 after a
+  90 degree turn), ccx in the undeformed ones (188.056, 223.887): noted on `*EL PRINT`. The digest's reactions of an
+  axisymmetric model were 1/180 of Abaqus' wherever the deck prints RF to the `.dat` (ccx's 2 degree sector): now times
+  180, and a note on such prints. New check `abaqus_printed_values`.
 * **Hydrostatic pressures (`HP`) whose zero level cuts element faces** become nodal forces too; the whole load line
   was left out, warned. Abaqus takes the pressure at the face's integration points and sets it to zero at those
   above the level (measured on Abaqus 2026: a unit face cut in the middle bears 0.288675, nodes 0.113835 and

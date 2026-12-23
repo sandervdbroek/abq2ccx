@@ -165,8 +165,15 @@ converter comments `*TEMPERATURE` out there.
 * **Rotary inertia became point masses (`ABQ2CCX_STAR*`).** ccx 2.23 has no `ROTARYI`; a
   rigid body's inertia comes from six point masses on its principal axes and a negative
   `*MASS` that keeps the body's mass and centre of mass.
-* **Axisymmetric reactions are 180 times too small.** ccx prints them per 2° sector;
-  multiply by 180 for Abaqus' whole-circumference value.
+* **Axisymmetric reactions are 180 times too small.** ccx prints them per 2° sector in the
+  `.dat` (RFL in the `.frd` too); multiply by 180 for Abaqus' whole-circumference value. The
+  `--run` digest does.
+* **Reactions sum to less than the loads.** ccx's RF leaves out the loads that act on the held
+  nodes themselves, Abaqus' contains them. The
+  [output reference](output-reference.md#reactions-and-stresses-beside-abaqus) has the numbers.
+* **S11 and S22 are swapped where the model turns.** Under NLGEOM Abaqus' components follow the
+  material (with an `*ORIENTATION`, and in shells), ccx's keep the undeformed axes. Compare
+  Mises or principal stresses.
 * **An explicit run of a plane or axisymmetric model bounces off a rigid tool.** ccx 2.23
   leaves that contact out of its stable increment; the converter caps the step's maximum
   increment (a NOTE gives the value). Keep a hand-set maximum or `DIRECT` increment below it.

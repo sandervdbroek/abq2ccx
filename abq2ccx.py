@@ -5386,6 +5386,9 @@ CCX_THERMAL_PROCS = {"HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
 TEMPERATURE_DOF_PROCS = {"HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
                          "UNCOUPLED TEMPERATURE-DISPLACEMENT", "COUPLED THERMAL-ELECTRICAL",
                          "DYNAMIC TEMPERATURE-DISPLACEMENT"}
+# ccx's procedures that solve for displacements step by step, with reactions to its loads
+REACTION_PROCS = {"STATIC", "VISCO", "DYNAMIC", "COUPLED TEMPERATURE-DISPLACEMENT",
+                  "UNCOUPLED TEMPERATURE-DISPLACEMENT"}
 
 # Step (history) data: valid only between *STEP and *END STEP.  Outside a step Abaqus
 # rejects these, ccx stops with "*CLOAD should only be used within a STEP" — and ccx 2.23
@@ -51451,6 +51454,19 @@ class _Output:
     # the whole ring)
     _AXI_TOTALS = ("ccx's energies and volumes of axisymmetric elements are those of the 2-degree "
                    "sector ccx models them by: 1/180 of Abaqus' (the full ring).")
+    # (probed: a CAX4 ring pulled by 10: *NODE PRINT gives RF -0.0555556, the .frd -10; the
+    # reference node of a rigid punch likewise. A DCAX4's RFL is the sector's in both files)
+    _AXI_REACTIONS = ("Reactions of an axisymmetric model are those of ccx's 2-degree sector in the .dat (RF, "
+                      "RFL), and RFL in the .frd too: times 180 they are Abaqus' (the full ring). RF in the .frd "
+                      "is the ring's.")
+    # (measured on Abaqus 2026, reference case stress_after_rotation: a cube stretched 10 % along x
+    # and turned by 90 degrees. Without an *ORIENTATION both programs print S11 188.056, S22 223.887;
+    # with one Abaqus prints 223.885, 188.059, ccx as before. ccx keeps a shell's undeformed axes too)
+    _TURNING_AXES = ("Stresses and strains of elements with an *ORIENTATION, and of shells and membranes, under NLGEOM: "
+                     "Abaqus gives their components in axes that turn with the material, ccx's *EL PRINT in the "
+                     "undeformed axes (measured on Abaqus 2026: turned by 90 degrees, S11 and S22 are swapped). Where "
+                     "elements turn, compare invariants (Mises, principal values) or transform them. Without an "
+                     "*ORIENTATION both give a solid's in global axes.")
 
     def _join_frd_sets(self, steps: List[Tuple[int, dict, List[dict]]]) -> None:
         """The .frd node sets of each step's *NODE FILE requests (``frd_sets``): one node
@@ -51980,7 +51996,13 @@ class _Output:
                               "orientation's (or a shell's local) axes, so compare invariants or "
                               "transform them. ccx's *EL FILE, GLOBAL=NO gives local components, "
                               "right only where one orientation holds for every element at a node "
-                              "and the model does not rotate.")
+                              "and the model does not rotate." + (
+                                  " Under NLGEOM Abaqus' axes turn with the material." if self._nl_any else ""))
+        elif cc == "EL PRINT" and labels and set(labels) & {"S", "E", "ME"} and self._out_axes and self._nl_any:
+            r["notes"].append(self._TURNING_AXES)
+        if labels and self._out_contact["axi"] and \
+                set(labels) & ({"RF", "RFL"} if cc == "NODE PRINT" else {"RFL"} if cc == "NODE FILE" else set()):
+            r["notes"].append(self._AXI_REACTIONS)
         rot, why = self._rot_node_request(b, cc, params, ctl, default)
         if rot is not None:
             r["twins"].append(rot)
@@ -52443,6 +52465,104 @@ class _Output:
                              f"A *NODE PRINT of RF over a node set prints the tied nodes too where "
                              f"they are tied to the set alone (its total is then the deck's). The "
                              f"solution is not affected.", once=True)
+
+    def _note_loaded_supports(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Loads that act on held nodes themselves: ccx's RF is the force of a node's elements,
+        without them; Abaqus' RF contains them (measured on Abaqus 2026, reference case
+        rf_loaded_support: a held bar's four nodes sum to 10, its whole load, for ccx's 4).
+        Fills ``loaded_supports``, a step's number -> such a load (the --run digest says it
+        beside its sums), and notes it where an output card of the deck names RF.  A load counts
+        where it has a component along a DOF 1-3 that a *BOUNDARY holds at a node of the element or face it
+        acts on."""
+        kws = ("CLOAD", "DLOAD", "DSLOAD")
+        if not any(c.keyword in kws for st in deck.steps for c in st.cards):
+            return
+        held = [{(n, d) for n, d in step if d <= 3} for step in self._held_dofs(deck)[1]]
+        ever = set().union(*held)
+        at = {n for n, _d in ever}
+        sets = self._mesh_sets.read(deck)
+        turned = {n for c in deck.model if c.keyword == "TRANSFORM"
+                  for n in sets.members("NSET", c.uparam("NSET")) or []}
+        reach: Dict[tuple, set] = {}                    # a load -> the held (node, DOF)s it acts on
+
+        def facet(eid: int, label: str) -> Tuple[Sequence[int], Optional[Vec]]:
+            """The nodes a load on an element (or its face Pk / Sk) acts on, and the face's normal."""
+            typ, conn = self.geom.elements.get(eid, ("", ()))
+            m = re.fullmatch(r"[PS]([1-6])?", label)
+            if not m or at.isdisjoint(conn):
+                return conn, None
+            k, solid = int(m.group(1) or 0), ccx_type(typ).startswith("C3D")
+            if k and not solid and ccx_type(typ) not in SHELL_TYPES:
+                on = plane_edge(conn, k)
+            else:
+                on = (self._ccx_face_nodes(typ, conn, k) if solid and k else None) or []
+            p = [self.geom.nodes.get(n) for n in (on or conn)]
+            if None in p or len(p) < 2 or (solid and not on):
+                return on or conn, None
+            if on and not solid:
+                t = vsub(p[1], p[0])
+                return on, (t[1], -t[0], 0.0)
+            quad = len(p) in (4, 8)                     # (corners first)
+            return on or conn, vcross(vsub(p[2], p[0]), vsub(p[3 if quad else 1], p[1 if quad else 0]))
+
+        def acts_on(kw: str, rec: List[str]) -> set:
+            label = rec[1].strip().upper() if len(rec) > 1 else ""
+            if kw == "CLOAD":
+                return {(n, int(label)) for n in sets.members("NSET", rec[0]) or []} & ever if label.isdigit() else set()
+            way: Optional[Vec] = {"BX": (1.0, 0.0, 0.0), "BY": (0.0, 1.0, 0.0), "BZ": (0.0, 0.0, 1.0)}.get(label)
+            if label == "GRAV":
+                try:
+                    way = tuple(fields_at(rec[3:6], 3))
+                except ValueError:                      # (any direction)
+                    pass
+            out: set = set()
+            if kw == "DSLOAD":
+                card = sets.surfaces.get(rec[0].upper())
+                faces = [(r[0], r[1].upper()) for r in card.records() if len(r) > 1] if card else []
+            else:
+                faces = [(rec[0], label)]
+            for token, face in faces:
+                for e in sets.members("ELSET", token) or []:
+                    on, normal = facet(e, face)
+                    d = way or normal
+                    big = vnorm(d) if d else 0.0
+                    out.update((n, i) for n in on if n in at for i in (1, 2, 3)
+                               if d is None or n in turned or abs(d[i - 1]) > 1e-6 * big)
+            return out & ever
+        state: Dict[tuple, bool] = {}                   # the loads in force: (card, target, label)
+        for st, now in zip(deck.steps, held):
+            for kw in kws:
+                if st.acting(kw) is not None:
+                    state = {k: v for k, v in state.items() if k[0] != kw}
+            for c in st.cards:
+                for rec in c.records() if c.keyword in kws else ():
+                    if len(rec) < 2 or not rec[0]:
+                        continue
+                    key = (c.keyword, rec[0].upper(), rec[1].strip().upper())
+                    try:
+                        state[key] = len(rec) > 2 and pf(rec[2]) != 0.0
+                    except ValueError:
+                        state[key] = True
+                    if state[key] and key not in reach:
+                        reach[key] = acts_on(c.keyword, rec)
+            if st.proc is None or st.proc.keyword not in REACTION_PROCS:
+                continue
+            for key, on in state.items():
+                hit = reach.get(key, set()) & now if on else ()
+                if hit:
+                    what = f"*{key[0]}" + ("" if key[0] == "CLOAD" else f" {key[2]}")
+                    self.loaded_supports[st.number] = f"{what} at node {min(hit)[0]}"
+                    break
+        if self.loaded_supports and any(
+                b.keyword in ("NODE PRINT", "NODE FILE", "NODE OUTPUT") and
+                any(re.fullmatch(r"RF[123]?|RT", x.strip().upper()) for r in merged_data_records(b) for x in r)
+                for b in blocks):
+            s, what = next(iter(self.loaded_supports.items()))
+            self.report.note(f"RF at supports that carry loads themselves (step {s}: {what}): ccx's RF is the "
+                             f"force of the node's elements, without the loads on the node; Abaqus' RF contains "
+                             f"them (measured on Abaqus 2026: 10, the whole load, for ccx's 4). So ccx's reactions "
+                             f"sum to less than the loads; Abaqus' value is ccx's minus the load on the node. "
+                             f"The solution is the same.", once=True)
 
     def _rot_node_request(self, b: Block, cc: str, params: "OrderedDict[str, Optional[str]]",
                           ctl: tuple, default: bool) -> Tuple[Optional[dict], str]:
@@ -56957,6 +57077,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._rf_lost: Dict[int, str] = {}
         self._rf_sets: Dict[str, Tuple[Optional[str], List[str], List[str]]] = {}   # (_rf_print_set)
         self._rf_asked = False                     # an output request of RF (_note_tied_reactions)
+        # a step's number -> a load on nodes it holds, which ccx's RF leaves out (_note_loaded_supports)
+        self.loaded_supports: Dict[int, str] = {}
         # quadratic membranes written as solids (_plan_quadratic_membranes): element -> (solid
         # type, its nodes); the sections that become *SOLID SECTION; the *EQUATION lines that
         # hold the solids' nodes at the membrane nodes
@@ -58189,6 +58311,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)
         deck = self._ring_springs(deck)         # after every pass that writes springs or dashpots
+        self._note_loaded_supports(blocks, deck)    # (the loads and BCs as written)
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
@@ -62621,7 +62744,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     written as linear equations, _linear_rigid_lines), at each node (``held``) and per target node set or node
     (``targets``: {node: DOFs}); the nodes with a *TRANSFORM, set members and the highest
     node label; ``rows``, the .dat rows per element that hold its integration points where
-    ccx prints more (B32R_PRINT_ROWS).  None if the deck cannot be read."""
+    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  None if the deck
+    cannot be read."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -62629,6 +62753,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     sets: Dict[str, list] = {}
     elsets: Dict[str, list] = {}
     b32r: set = set()
+    axi = False                                      # an element of an axisymmetric model
     beam_sections: List[Tuple[str, str]] = []
     procedures: List[Optional[str]] = []             # per *STEP
     bc_cards: List[Block] = []                       # *STEP, *END STEP, *BOUNDARY: bc_steps
@@ -62653,6 +62778,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                 ename = (params.get("ELSET") or "").strip().upper()
                 ecur = elsets.setdefault(ename, []) if kw in ("ELSET", "ELEMENT") and ename else None
                 etype = (params.get("TYPE") or "").strip().upper() if kw == "ELEMENT" else ""
+                axi = axi or etype.startswith("CAX")
                 need = 0
                 if kw in ("STEP", "END STEP", "BOUNDARY"):
                     bc_cards.append(Block(kw, params))
@@ -62720,7 +62846,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                     held.setdefault(n, set()).update(dofs)
         steps.append({"procedure": proc, "held": held, "targets": targets})
     return {"steps": steps, "max_node": max_node, "members": members,
-            "transformed": {n for s in transforms for n in members(s)}, "rows": rows}
+            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi}
 
 
 def _deck_nearest(path: str, points: Dict[int, List[float]],
@@ -62829,16 +62955,18 @@ def _digest_step(entry: dict, frd: str, blocks, final, info: Optional[dict], dec
         vec.update((n, v[:3]) for n, v in frd_rows(frd, last["FORC"]) if n in held)
     printed: "OrderedDict[str, List[int]]" = OrderedDict()
     totals = {}
+    ring = Converter.AXI_SECTORS if deck["axi"] else 1.0    # (the .dat's are a sector's, the .frd's the ring's)
     for b in final:
         if b[1] == "forces":
             for r in b[4]:
                 if len(r) == 4:
-                    vec[int(r[0])] = r[1:]
+                    vec[int(r[0])] = [ring * x for x in r[1:]]
                     printed.setdefault(b[2], []).append(int(r[0]))
         elif b[1] == "total force" and b[4] and len(b[4][0]) == 3:
-            totals[b[2]] = b[4][0]
+            totals[b[2]] = [ring * x for x in b[4][0]]
     # a BC's reaction is RF over the DOFs it holds; a set printed with RF sums them over the
-    # DOFs any BC holds, as Abaqus' RF there.  The converter's own planar / slab holds and
+    # DOFs any BC holds, as Abaqus' RF there (but for the loads on those nodes themselves,
+    # Converter._note_loaded_supports).  The converter's own planar / slab holds and
     # nodes (keep) are no Abaqus BCs.
     groups = [(k, v) for k, v in info["targets"].items() if k not in (PLANAR_NODES_SET, SLAB_NODES_SET)]
     groups += [(k, {n: held[n] for n in nodes if n in held}) for k, nodes in printed.items()
@@ -62909,7 +63037,8 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
 
 def ccx_results_digest(job: str, instances: Sequence[dict] = (),
                        model: Optional[Tuple[int, int]] = None,
-                       expanded: Optional[Dict[int, int]] = None) -> List[dict]:
+                       expanded: Optional[Dict[int, int]] = None,
+                       loaded: Optional[Dict[int, str]] = None) -> List[dict]:
     """A digest of each step of a solved ccx job (its path without the extension), from what
     ``job.frd`` and ``job.dat`` hold, to compare with the Abaqus results:
 
@@ -62920,9 +63049,12 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
       ``max_u`` and ``max_mises``, the largest |U| and von Mises stress and their node,
       from the .frd, else from the .dat prints (with the ``set``; an ``element`` for a
       stress); ``rf``, for each *BOUNDARY target and each set printed with RF, the sum of
-      RF over the DOFs 1-3 that the step's *BOUNDARY cards hold there, which is what
-      Abaqus' RF sums to (ccx's RF also holds the applied loads, so a sum over all nodes
-      is zero) — from the .dat print, else from the .frd if it lists every node.
+      RF over the DOFs 1-3 that the step's *BOUNDARY cards hold there (ccx's RF at the
+      other nodes is the applied loads, so a sum over all nodes is zero) — from the .dat
+      print (times 180 in an axisymmetric model, whose .dat is of a 2 degree sector), else
+      from the .frd if it lists every node.  Abaqus' RF sums to the same but for the loads
+      on the held nodes themselves, which ccx leaves out: ``rf_note`` says it at the steps of
+      ``loaded`` (Converter.loaded_supports: step -> such a load).
 
     ``job.inp`` gives the procedures and the BCs.  A .frd node above the deck's nodes, one
     ccx added expanding a shell or beam, gets ``near``, the nearest node of the deck.
@@ -62977,6 +63109,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         elif proc not in ("COMPLEX FREQUENCY", "STEADY STATE DYNAMICS"):
             _digest_step(entry, frd, [b for b in index if b[0] == s], final.get(s, []), info, deck,
                          keep, keep_element)
+            if "rf" in entry and s in (loaded or {}):
+                entry["rf_note"] = (f"ccx's RF leaves out the loads on the held nodes themselves "
+                                    f"({loaded[s]}); Abaqus' RF contains them")
         if len(entry) > 1 + ("procedure" in entry):
             digest.append(entry)
     far = [x for e in digest for x in (e.get("max_u"), e.get("max_mises"))
@@ -63042,6 +63177,8 @@ def format_results_digest(digest: Sequence[dict], sums: int = 3, values: int = 8
         if sums_txt:
             lines.append("    sum of RF: " + "; ".join(sums_txt)
                          + (f"; +{len(rf) - sums} more" if len(rf) > sums else ""))
+            if "rf_note" in e:
+                lines.append(f"      {e['rf_note']}")
     return lines
 
 
@@ -63208,7 +63345,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
             instances: Sequence[dict] = (), model: Optional[Tuple[int, int]] = None,
             expanded: Optional[Dict[int, int]] = None, timeout: Optional[float] = None,
             holds: Optional[Dict[int, tuple]] = None, target: Optional[str] = None,
-            needs: Sequence[str] = ()) -> dict:
+            needs: Sequence[str] = (), loaded: Optional[Dict[int, str]] = None) -> dict:
     """Run CalculiX on a converted deck (converted for ccx ``target``; ``needs``: its cards that
     need ccx 2.24, Report.needs_224).  Returns ``{"code", "ccx", "ccx_version", "status",
     "log", "results"}``: ``code`` 0 if the analysis solves with finite results (or ccx accepts
@@ -63216,7 +63353,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     matrices), else 1; ``status`` as CcxRun.status (None
     if no ccx ran); ``log`` the file ccx's output streams to, <job>.ccx.log (run_ccx_job:
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
-    solved run's ccx_results_digest (``instances``, ``model``), which is also printed unless
+    solved run's ccx_results_digest (``instances``, ``model``, ``loaded``), also printed unless
     ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING lines end the report unless
     ``quiet``.  Warns once per executable when its version is not one the converter targets,
     and when it is not ``target``.
@@ -63333,7 +63470,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     else:
         run["code"] = 1 if free else 0
         try:
-            run["results"] = ccx_results_digest(job, instances, model, expanded)
+            run["results"] = ccx_results_digest(job, instances, model, expanded, loaded)
         except Exception as exc:    # a convenience: never let it fail a solved run
             sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
         if digest and not quiet and run["results"] is not None:
@@ -63919,7 +64056,8 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         sys.stderr.write(f"abq2ccx: ccx not run on {out_path}: --strict findings (exit 3).\n")
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224_effects) \
+                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224_effects,
+                  loaded=conv.loaded_supports) \
         if args.run and wrote and not strict and not empty else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
     code = 1 if empty else 3 if strict else 5 if run and run["code"] else 0

@@ -38470,6 +38470,66 @@ def test_explicit_mass_scaling_that_changes():
     assert "*FIXED MASS SCALING, FACTOR (ccx runs the true mass)" in conv.reduced_physics
 
 
+def test_reactions_and_stresses_beside_abaqus():
+    # what ccx prints otherwise than Abaqus 2026 for the same solution (reference cases
+    # rf_loaded_support: 10 for ccx's 4; stress_after_rotation): noted where it applies, and
+    # said by the --run digest beside its sums
+    col = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n9, 0., 0., 2.\n10, 1., 0., 2.\n11, 1., 1., 2.\n12, 0., 1., 2.\n"
+           "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+           "*SOLID SECTION, ELSET=E, MATERIAL=M{ori}\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+           "*NSET, NSET=BOT\n1, 2, 3, 4\n*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n")
+    step = "*STEP{nl}\n*STATIC\n1., 1.\n{load}*NODE PRINT, NSET=BOT\nRF\n*END STEP\n"
+    say = "ccx's RF is the force of the node's elements"
+    for load, first in (
+            ("*DLOAD\nE, GRAV, 9.81, 0., 0., -1.\n", "*DLOAD GRAV at node 1"),
+            ("*CLOAD\n2, 3, -2.\n", "*CLOAD at node 2"), ("*CLOAD\n2, 2, -2.\n", "*CLOAD at node 2"),
+            ("*DLOAD\n1, P1, 1.\n", "*DLOAD P1 at node 1"),
+            # (no load along a DOF held at a node it acts on: a free node or direction, a face away
+            # from the support or beside held DOFs, no load at all)
+            ("*CLOAD\n5, 3, -2.\n", None), ("*CLOAD\n3, 1, -2.\n", None), ("*DLOAD\n2, P2, 1.\n", None),
+            ("*DLOAD\n2, GRAV, 9.81, 0., 0., -1.\n", None), ("*DLOAD\n1, P4, 1.\n", None),
+            ("*CLOAD\n2, 3, 0.\n5, 3, 1.\n", None)):
+        _, conv, rep = convert_str(col.format(ori="") + step.format(nl="", load=load))
+        assert conv.loaded_supports == ({1: first} if first else {}), (load, conv.loaded_supports)
+        assert (say in " ".join(rep.text().split())) == bool(first) and not conv.reduced_physics, load
+    # carried over, removed by OP=NEW; no note where no output card names RF (the digest's line stays)
+    two = step.format(nl="", load="*CLOAD\n2, 3, -2.\n") + step.format(nl="", load="") + \
+        step.format(nl="", load="*CLOAD, OP=NEW\n9, 3, -2.\n")
+    _, conv, rep = convert_str(col.format(ori="") + two)
+    assert sorted(conv.loaded_supports) == [1, 2]
+    _, conv, rep = convert_str(col.format(ori="") + two.replace("*NODE PRINT, NSET=BOT\nRF\n", "*NODE PRINT, NSET=BOT\nU\n"))
+    assert conv.loaded_supports and say not in " ".join(rep.text().split())
+    # tensors: in axes that turn with the material in Abaqus only with an *ORIENTATION, under NLGEOM
+    ori, el = "\n*ORIENTATION, NAME=OR\n1., 0., 0., 0., 1., 0.\n3, 0.", "*EL PRINT, ELSET=E\nS\n*NODE PRINT"
+    for o, nl, noted in ((True, ", NLGEOM", True), (True, "", False), (False, ", NLGEOM", False)):
+        deck = col.format(ori=", ORIENTATION=OR" + ori if o else "") + \
+            step.format(nl=nl, load="*CLOAD\n9, 3, 1.\n").replace("*NODE PRINT", el)
+        text = " ".join(convert_str(deck)[2].text().split())
+        assert ("axes that turn with the material, ccx's *EL PRINT" in text) == noted, (o, nl)
+    # an axisymmetric model's .dat holds a 2 degree sector's reactions
+    ring = ("*NODE\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n*ELEMENT, TYPE={t}, ELSET=E\n1, 1, 2, 3, 4\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*NSET, NSET=BOT\n1, 2\n"
+            "*BOUNDARY\nBOT, 2\n1, 1\n") + step.format(nl="", load="*CLOAD\n3, 2, 1.\n")
+    for typ in ("CAX4", "CPE4"):
+        assert ("2-degree sector in the .dat" in " ".join(convert_str(ring.format(t=typ))[2].text().split())) == (typ == "CAX4")
+    # the digest: the note in the step it is for, and the ring's reactions from the .dat
+    d = A.ccx_results_digest(DIGEST_JOB, model=(12, 2), loaded={1: "*CLOAD at node 1", 2: "x"})
+    assert [("rf_note" in e) for e in d] == [True, False, False, False]
+    text = A.format_results_digest(d)
+    assert text[2] == ("      ccx's RF leaves out the loads on the held nodes themselves (*CLOAD at node 1); "
+                       "Abaqus' RF contains them") and text[1].startswith("    sum of RF: ")
+    with tempfile.TemporaryDirectory() as tmp:
+        for ext in (".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+        with open(os.path.join(tmp, "job.inp"), "w", encoding="utf-8") as fh:
+            fh.write(deck + "*ELEMENT, TYPE=CAX4\n")
+        ring_rf = {r["set"]: r["rf"][2] for r in A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))[0]["rf"]}
+    assert ring_rf == {"RP": -4320.0, "CORNER": -540.0, "BOT": -12.0, "TOP": 12.0}      # (BOT, TOP: the .frd's)
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
