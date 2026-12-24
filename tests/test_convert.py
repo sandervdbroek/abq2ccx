@@ -39591,6 +39591,70 @@ def test_rotation_tie_without_a_free_dof_is_flagged():
     assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
 
 
+def _hinged_block(kinds, a, b, turned, bcs):
+    """(deck, its constraints as rows, the coupled nodes): two couplings of _joined_block that share an
+    edge, a HINGE from reference node ``a`` to ``b`` and the conditions ``bcs`` on their (local) DOFs."""
+    step = (f"*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=H\n9001, {a}, {b}\n"
+            "*CONNECTOR SECTION, ELSET=H\nHINGE,\nORI,\n*STEP\n*STATIC\n*BOUNDARY\n" +
+            "".join(f"{n}, {d}\n" for n, d in bcs) + "*CLOAD\n1, 1, 2.\n*END STEP\n")
+    deck, rows, coupled = _joined_block((2, 2, 1), (BLOCK_BOTTOM, BLOCK_SIDE), kinds, [], turned, step)
+    at = {901: (1.1, 0.9, -0.6), 902: (2.1, 0.7, -0.4)}
+    arm = [q - p for p, q in zip(at[a], at[b])]
+    for d in range(3):                                      # u(b) = u(a) + theta(a) x arm
+        j, k = (d + 1) % 3, (d + 2) % 3
+        rows.append({(b, d + 1): 1.0, (a, d + 1): -1.0, (a, j + 4): -arm[k], (a, k + 4): arm[j]})
+    rows += [{(n, d + 4): s * c for n, s in ((b, 1.0), (a, -1.0)) for d, c in enumerate(v) if c}
+             for v in ((0., 1., 0.), (-0.8, 0., 0.6))]
+    local = _transform_axes("R", (-0.36, 0.48, 0.8), (0.8, 0.6, 0.), (0., 0., 0.))
+    for n, d in bcs:
+        v, off = (local if n in turned else UNIT3)[(d - 1) % 3], 1 if d <= 3 else 4
+        rows.append({(n, q + off): c for q, c in enumerate(v) if c})
+    return deck.replace("*KINEMATIC\n1, 3", "*KINEMATIC\n1, 6"), rows, coupled
+
+
+def _held_rows(body):
+    """The *BOUNDARY conditions of a converted deck as rows in global axes."""
+    turned, lines, rows, on = _emitted_transforms(body), _live(body), [], False
+    for ln in lines:
+        if ln.startswith("*"):
+            on = ln.startswith("*BOUNDARY")
+        elif on:
+            n, d, *e = [int(x) for x in ln.split(",")[:3] if x.strip()]
+            for k in range(d, (e or [d])[0] + 1):
+                typ, v = turned.get(n, ("R", None))
+                ax = _transform_axes(typ, v[:3], v[3:], (0., 0., 0.)) if v and k <= 3 else UNIT3
+                rows.append({(n, q + 1 + (0 if k <= 3 else 3)): c for q, c in enumerate(ax[(k - 1) % 3]) if c})
+    return rows
+
+
+def test_rotations_held_through_a_hinge_are_tied():
+    # two hinged nodes held in translation hold a rotation too: the kinematic coupling that follows
+    # one of them gets a ROT NODE, as ccx lets no equation eliminate its own rotations
+    step = ("*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=H\n9001, 901, 903\n"
+            "*CONNECTOR SECTION, ELSET=H\nHINGE,\nORI,\n*STEP\n*STATIC\n*BOUNDARY\n901, 1, 2\n903, 2\n"
+            "*CLOAD\n1, 1, 2.\n*END STEP\n")
+    body, conv, _ = convert_str(_joined_block((2, 2, 1), (BLOCK_BOTTOM, BLOCK_SIDE), "DK", [("BEAM", 902, 901)], (), step)[0])
+    assert not conv.reduced_physics and not any(ln.startswith("*KINEMATIC") for ln in _live(body))
+
+
+def test_local_translations_of_transformed_nodes_on_nodes_of_their_own():
+    # a frame with a level axis: its other two axes are parallel in two global directions, where ccx
+    # eliminates a DOF for an equation and one for a condition on the node, and divides by zero.
+    # The first four were flagged (up to 53 % off), the last three stopped ccx or lost a rotation
+    for kinds, a, b, turned, bcs in (("DK", 902, 901, (901,), ((901, 3), (902, 1), (902, 4))),
+                                     ("KD", 902, 901, (901, 902), ((901, 2), (901, 3), (902, 1))),
+                                     ("DD", 901, 902, (901, 902), ((901, 3), (902, 1), (902, 4))),
+                                     ("KK", 901, 902, (902,), ((901, 1), (902, 1))),
+                                     ("KD", 901, 902, (901,), ((901, 1), (901, 5), (902, 5))),
+                                     ("KK", 902, 901, (902,), ((901, 6), (902, 5), (902, 6))),
+                                     ("KK", 902, 901, (901,), ((901, 5), (902, 5), (902, 6)))):
+        deck, want, coupled = _hinged_block(kinds, a, b, turned, bcs)
+        body, conv, rep = convert_str(deck)
+        assert not conv.reduced_physics and "Possible overconstraint" not in rep.text(), (kinds, a, bcs)
+        got, ref = (_constraints_on(rows, coupled) for rows in (_ccx_constraints(body) + _held_rows(body), want))
+        assert len(got) == len(ref) == len(_constraints_on(got + ref, coupled)), (kinds, a, bcs)
+
+
 def test_equation_is_eliminated_by_a_sound_dof():
     # the first equation leaves 1e-4 of node 2's coefficient in the second one: eliminated by that
     # DOF, the third node's would be 1e4 times its motion and go squared into the stiffness

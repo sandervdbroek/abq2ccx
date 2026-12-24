@@ -36247,7 +36247,8 @@ class _Constraints:
 
     def _plan_rotation_links(self, blocks: List[Block]) -> None:
         """The reference nodes of kinematic couplings that a constraint ties in rotation to
-        another such node, or to one whose rotation a *BOUNDARY holds (_rotation_links, an
+        another such node, or to one whose rotation a *BOUNDARY holds, or two of them hold by
+        their translations (_rotation_links, an
         *EQUATION's rotation terms, a connector), or that have a *TRANSFORM and are tied to a
         node some other constraint or a moment turns: ``_kin_linked``.  ccx's coupling eliminates
         its reference node's DOFs 4-6 itself, so an equation can hold them as further terms only
@@ -36276,13 +36277,17 @@ class _Constraints:
                 parent[root(n)] = root(g[0])
         # (a coupled node of a solid has no rotation to hold or tie, one in a second constraint has)
         elsewhere = self._turned_elsewhere(blocks)
-        held = {n for n, d in self._boundary_dofs(blocks) if 4 <= d <= 6 and n in parent and n not in own}
+        bcs = [(n, d) for n, d in self._boundary_dofs(blocks) if n in parent and n not in own]
+        held = {n for n, d in bcs if 4 <= d <= 6}
         met = Counter(root(n) for n in kin | held - (self._rotationless() - elsewhere) if n in parent)
         loaded = {n for n, us in self._rotation_users(blocks).items() if any(k in ("load", "spring") for k, _ in us)}
         turn = Counter(root(n) for n in (elsewhere | loaded | {n for g in rows for n in g}) - own
                        if n in parent)
+        # (two nodes of linked bodies that conditions hold in translation hold their rotation too)
+        fixed = Counter(root(n) for n in {n for n, d in bcs if d <= 3} - self._rotationless())
         self._kin_linked = {n for n in kin if n in parent and (
-            met[root(n)] > 1 or turn[root(n)] > 1 and isinstance(self._mpc_frame(n), tuple))}
+            met[root(n)] > 1 or fixed[root(n)] > 1 or
+            turn[root(n)] > 1 and isinstance(self._mpc_frame(n), tuple))}
         # couplings of different translations on one reference node, which ccx turns apart, and
         # one with a *TRANSFORM that another coupling or a body shares
         joined: Dict[int, Dict[int, set]] = {}          # reference node -> member -> its (DOF, axes)
@@ -56755,8 +56760,102 @@ class _PostPasses:
                              f"or holds its first DOF at 0).")
         return self._with_equations(deck, eqs, final)
 
-    def _settle_dependents(self, deck: EmittedDeck, prefer: Optional[set] = None, worst: Optional[float] = None
-                           ) -> EmittedDeck:
+    def _settle_dependents(self, deck: EmittedDeck) -> EmittedDeck:
+        """The deck with the eliminated term of each *EQUATION chosen (_settled_dependents).  Where ccx
+        would not get through equations on nodes with a *TRANSFORM, on the deck with those nodes' local
+        translations on nodes of their own (_with_local_nodes), if it gets through that one."""
+        out = self._settled_dependents(deck)
+        if isinstance(out, dict):
+            local = self._with_local_nodes(deck, out)
+            again = out if local is None else self._settled_dependents(local)
+            out = self._settled_dependents(deck, True) if isinstance(again, dict) else again
+        assert isinstance(out, EmittedDeck)
+        return out
+
+    def _with_local_nodes(self, deck: EmittedDeck, nodes: Dict[int, Tuple[Vec, Vec, Vec]]) -> Optional[EmittedDeck]:
+        """``deck`` with the translations of ``nodes`` (their *TRANSFORM's axes) on nodes of their own: DOFs
+        1 to 3 of a new node at the same place are the local ones, by an equation each that
+        eliminates the node, and the terms of the other equations and the *BOUNDARY lines go there.
+        None of them is then more than one DOF for ccx.  ccx eliminates a global DOF for each
+        local one, the largest share for a condition and the first one for an equation, and two
+        local axes can be parallel in two global directions (any frame with a level axis): it
+        divides by zero there (probed: a hinge between two couplings' reference nodes, one with a
+        *TRANSFORM and a condition, 33 % off).  None: a card that does not read."""
+        deck = EmittedDeck(deck.lines, deck.opaque_upto)
+        eqs = self._emitted_equations(deck)
+        sets = self._mesh_sets.read(deck)
+        isint = re.compile(r"[-+]?\d+").fullmatch
+        top = self._emitted_top_node(deck)
+        new = {n: top + 1 + i for i, n in enumerate(sorted(nodes))}
+        used = {(n, d) for _, terms in eqs for n, d, _ in terms if n in new and d <= 3}
+        swap: Dict[int, List[str]] = {}
+        moved = 0
+        for card in deck.cards:
+            if card.keyword != "BOUNDARY":
+                continue
+            for j in card.rows:
+                f = trimmed_fields(deck.lines[j].split(","))
+                ids = sets.members("NSET", f[0])
+                ids = ids if ids is not None else self.geom.nset(f[0])
+                if not any(n in new for n in ids):
+                    continue
+                if len(f) < 2 or not isint(f[1]) or not card.params.keys() <= {"OP", "AMPLITUDE", "FIXED", "TIME DELAY"}:
+                    return None
+                a = int(f[1])
+                b = int(f[2]) if len(f) > 2 and isint(f[2]) else a
+                a, b, tail = min(a, b), max(a, b), "".join(", " + x for x in f[3:])
+                swap[j] = []
+                for n in dict.fromkeys(ids):
+                    at = min(b, 3) if n in new else 0       # (its translations up to there)
+                    if a <= at:
+                        swap[j].append(f"{new[n]}, {a}, {at}{tail}")
+                        used.update((n, d) for d in range(a, at + 1))
+                        moved += 1
+                    if max(a, at + 1) <= b:
+                        swap[j].append(f"{n}, {max(a, at + 1)}, {b}{tail}")
+
+        def order(n: int) -> Sequence[int]:
+            """The order of the equations of ``n`` in which ccx divides by the largest share."""
+            best: Tuple[float, Sequence[int]] = (-1.0, ())
+            for dofs in itertools.permutations(d for d in (1, 2, 3) if (n, d) in used):
+                heads: List[int] = []
+                for d in dofs:
+                    heads += [g for g in (d, d % 3 + 1, (d + 1) % 3 + 1)
+                              if g not in heads and abs(nodes[n][d - 1][g - 1]) >= 1e-5][:1]
+                if len(heads) == len(dofs):
+                    best = max(best, (cascade_left([[((n, g), nodes[n][d - 1][g - 1]) for g in [h] + [
+                        x for x in heads if x != h]] for d, h in zip(dofs, heads)], 1e-9), dofs))
+            return best[1]
+        final: List[Optional[List[Tuple[int, int, str]]]] = [
+            [(new[n], d, c) if n in new and d <= 3 else (n, d, c) for n, d, c in terms] for _, terms in eqs]
+        self._local_ties = {frozenset((new[n], d) if n in new and d <= 3 else (n, d) for n, d in tie)
+                            for tie in self._gen_ties if any(n in new for n, _ in tie)}
+        for n, m in new.items():
+            self.geom.add_node(m, self.geom.nodes[n])
+        deck.insert_before(deck.cards[min(ci for ci, _ in eqs)], [
+            "** abq2ccx: nodes whose DOFs 1 to 3 are the local ones of a node with a *TRANSFORM, which follows"
+            " them", "*NODE"] + [
+            f"{m}, " + ", ".join(short_real(x, 12) for x in self.geom.nodes[m]) for m in new.values()] + ["*EQUATION"] + [
+            x for n, m in new.items() for d in order(n)
+            for x in ("2", f"{n}, {d}, 1., {m}, {d}, -1.")])
+        self.report.note(f"*TRANSFORM on {len(new)} node(s) of equations (e.g. node {sorted(new)[0]}): the "
+                         f"equations' terms on their translations"
+                         + (f" and {moved} *BOUNDARY line(s)" if moved else "") +
+                         " go to new nodes whose DOFs 1 to 3 are the local ones, which they follow: ccx "
+                         "eliminates a global DOF for each local one and divides by zero where two are "
+                         "parallel in it (probed)." + (" ccx prints the reactions there." if moved else ""), once=True)
+        return self._with_equations(deck, eqs, final, swap)
+
+    def _settled_dependents(self, deck: EmittedDeck, last: bool = False) -> Union[EmittedDeck, Dict[int, Tuple[Vec, Vec, Vec]]]:
+        """_chosen_dependents, again where that asks for another choice (once, then the better one)."""
+        out = self._chosen_dependents(deck, last)
+        while isinstance(out, tuple):
+            out = self._chosen_dependents(deck, last, *out)
+        return out
+
+    def _chosen_dependents(self, deck: EmittedDeck, last: bool, prefer: Optional[set] = None,
+                           worst: Optional[Tuple[int, float]] = None
+                           ) -> Union[EmittedDeck, Tuple[Optional[set], Tuple[int, float]], Dict[int, Tuple[Vec, Vec, Vec]]]:
         """Choose the eliminated (first) term of every *EQUATION of the converted deck.
 
         ccx eliminates an equation's first DOF and stops when that DOF also has a *BOUNDARY
@@ -56780,12 +56879,15 @@ class _PostPasses:
         some steps only, by BCs on all its DOFs; probed on 2.23).  Otherwise it stays as it
         is, with a warning, except the converter's own rotation ties, which are dropped (the
         *BOUNDARY then governs that rotation).
-        The choice above follows the equations as they come.  Where all of them put into each other then
-        hold a free DOF with a large coefficient (LARGE_TERM), it is made again, for the DOFs ``prefer``
-        that keep it small (SolvedEquations.exchange); that one is taken if it is better than
-        ``worst``, the first one's.  Not always the DOFs with the largest coefficients: those are the
-        reference nodes', and each node that follows one then holds all of the terms it is put in
-        terms of (probed: 300 coupled nodes with 100 terms each, 26 s for 0.5 s in ccx)."""
+        The choice above follows the equations as they come.  Where all of them put into each other
+        then hold a free DOF with a large coefficient (LARGE_TERM), it is made again for the DOFs
+        ``prefer`` that keep it small (SolvedEquations.exchange; these and ``worst``, the equations left
+        out and the largest coefficient of the first choice, are returned for that); the second one is
+        taken if it is better.  Not always the DOFs with the largest coefficients: those are the
+        reference nodes', and each node that follows one then holds all of the terms it is put in terms
+        of (probed: 300 coupled nodes with 100 terms each, 26 s for 0.5 s in ccx).
+        Without ``last``, the nodes with a *TRANSFORM that _with_local_nodes can take out are returned
+        where ccx does not get through the equations (_solve_cycles) or one is left without a DOF."""
         cards, out = deck.cards, deck.lines
         isint = re.compile(r"[-+]?\d+").fullmatch
 
@@ -57122,7 +57224,7 @@ class _PostPasses:
             gsrc = inside.reduce(row)
             if gsrc and abs(gsrc.get(k, 0.0)) > 1e-9:
                 inside.accept(k, gsrc)
-        final: List[Optional[List[Tuple[int, int, str]]]] = []
+        final: List[Optional[List[Tuple[int, int, str]]]] = [None] * len(eqs)
         by_dep: Dict[Tuple[int, int], int] = {}         # an accepted DOF -> its equation in final
         # the DOFs ccx eliminates by the equations (global ones: ccx_pick), and those whose equation no
         # other one reduced
@@ -57186,6 +57288,7 @@ class _PostPasses:
         tie_lost: List[List[Tuple[int, int]]] = []      # (the tie rows left out: their DOFs)
         stuck: List[Tuple[int, int]] = []
         untied: List[List[Tuple[int, int]]] = []        # (the converter's rotation ties left out)
+        lost = 0                                        # the equations left without a free DOF
         for e, (ci, terms) in enumerate(eqs):
             flush(ci)
             dofs = [(n, d) for n, d, _ in terms]
@@ -57195,7 +57298,7 @@ class _PostPasses:
                 for n, d, c in terms:
                     coef[(n, d)] = coef.get((n, d), 0.0) + pf(c)
             except ValueError:
-                final.append(terms)
+                final[e] = terms
                 continue
             tol = 1e-9 * max(abs(c) for c in coef.values())
             res = reduce(coef)
@@ -57205,7 +57308,7 @@ class _PostPasses:
                 res = {q: v for q, v in res.items() if v}       # (a DOF whose terms cancel)
                 rtol = 1e-9 * max((abs(v) for v in res.values()), default=0.0)
             if res is not None and all(q in held for q in res):
-                final.append(None)                 # 0 = 0 in every step
+                # (0 = 0 in every step)
                 redundant += 1
                 continue
             glob = inside.reduce(expand(coef)) if inside is not None else None
@@ -57232,12 +57335,12 @@ class _PostPasses:
                 bodily.update([dep] if rigid else [])
                 mine.add((dep[0], pick or dep[1]))
                 alone.update([(dep[0], pick or dep[1])] if not any(q in done.rows for q in coef if q != dep) else [])
-                by_dep[dep] = len(final)
+                by_dep[dep] = e
                 if dep != dofs[0]:
                     k = dofs.index(dep)
                     terms = [terms[k]] + terms[:k] + terms[k + 1:]
                     moved += 1
-                final.append(terms)
+                final[e] = terms
                 continue
             able, form = [k for k in (res or {}) if k not in taken and k not in accepted and abs(res[k]) > rtol], res
             if alt is None and res is not None and not several:
@@ -57260,9 +57363,9 @@ class _PostPasses:
                 mine.add((alt[0], pick or alt[1]))
                 bodily.update([alt] if rigid else [])
                 linear += rigid and form is res
-                by_dep[alt] = len(final)
-                final.append(one_each([(alt[0], alt[1], f"{form[alt]:.12g}")] +
-                                      [(q[0], q[1], f"{c:.12g}") for q, c in form.items() if q != alt]))
+                by_dep[alt] = e
+                final[e] = one_each([(alt[0], alt[1], f"{form[alt]:.12g}")] +
+                                    [(q[0], q[1], f"{c:.12g}") for q, c in form.items() if q != alt])
                 rewritten += 1
             elif rel is not None:
                 # every DOF of it has a BC, but the steps that hold ``rel`` hold the others at
@@ -57271,28 +57374,34 @@ class _PostPasses:
                 # steps that free it keep the tie
                 released[rel] = release_to(rel, res)
                 taken.add(released[rel])
+                if rel in held:                     # (its BCs hold that one now)
+                    held = held | {released[rel]}
                 accept(rel, 0, res, glob)
                 bodily.update([rel] if rigid else [])
-                by_dep[rel] = len(final)
+                by_dep[rel] = e
                 if rel in dofs:
                     k = dofs.index(rel)
-                    final.append([terms[k]] + terms[:k] + terms[k + 1:])
+                    final[e] = [terms[k]] + terms[:k] + terms[k + 1:]
                 else:
-                    final.append(one_each([(rel[0], rel[1], f"{res[rel]:.12g}")] +
-                                          [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel]))
-            elif frozenset(dofs) in self._gen_ties and len(terms) == 2:
-                final.append(None)
+                    final[e] = one_each([(rel[0], rel[1], f"{res[rel]:.12g}")] +
+                                        [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel])
+            elif len(terms) == 2 and (frozenset(dofs) in self._gen_ties or frozenset(dofs) in self._local_ties):
                 if any(k in spc for k in dofs):
                     dropped += 1
                 else:
                     untied.append(dofs)
-            elif frozenset(dofs) in self._tie_row_dofs:
-                final.append(None)                  # (_plan_tie_equations' rows)
+                    lost += 1
+            elif any(present <= tie for ties in (self._gen_ties, self._local_ties) for tie in ties):
+                # (or what _drop_zero_terms left of one)
+                untied.append(dofs)
+                lost += 1
+            elif frozenset(dofs) in self._tie_row_dofs:     # (_plan_tie_equations' rows)
                 tie_dropped += 1
                 tie_lost.append(dofs)
             else:
-                final.append(terms)
+                final[e] = terms
                 stuck.append(dofs[0])
+                lost += 1
         # the largest coefficient of a free DOF, and the choice that would keep it small, in the DOFs ccx
         # eliminates
         real = done if inside is None else inside
@@ -57309,13 +57418,19 @@ class _PostPasses:
             return abs(c) * (span if k[1] > 3 or k[0] in arms else 1.0) / (span if q[1] > 3 or q[0] in arms else 1.0)
         large, better = real.exchange(given_up, size, lambda q: q not in busy and q not in taken_too and (
             q[0] in transformed or q not in taken), self.LARGE_TERM)
-        if worst is None and large > self.LARGE_TERM and better != set(given_up) and not (
-                self._explicit_deck or bodily and self._nl_any):
-            return self._settle_dependents(deck, better, large)
-        if worst is not None and prefer and large >= worst:
-            return self._settle_dependents(deck, None, worst)
+        if worst is None and large > self.LARGE_TERM and better != set(given_up) and \
+                not self._explicit_deck and not (bodily and self._nl_any):
+            return better, (lost, large)
+        if worst is not None and prefer and (lost, large) >= worst:
+            return None, worst
         groups, stay = self._solve_cycles(final, by_dep, done, work, [ci for ci, _ in eqs], seen, bc_ev, taxes,
                                           one_each, twins)
+        if (stay or lost) and not last:
+            kept = {n for n, _ in self._tied_to_one} | {n for row in self._tie_row_dofs for n, _ in row}
+            frames = {n: taxes[n] for n, d in eq_dofs if d <= 3 and n in taxes and n not in kept and
+                      not any((n, g) in busy or (n, g) in taken_too for g in (1, 2, 3))}
+            if frames:
+                return frames
         used = {n for terms in final if terms for n, _, _ in terms}
         twins = OrderedDict((k, m) for k, m in twins.items() if m in used)
         solved = sum(map(len, groups))
@@ -57388,10 +57503,10 @@ class _PostPasses:
                              "DOF that is SPC'd and dependent in an MPC) — the BC governs it.",
                              once=True)
         if untied:
-            (n, d), (m, e) = untied[0]
+            of = " to ".join(f"node {n} DOF {d}" for n, d in untied[0])
             self.report.warn(f"{len(untied)} rotation(s) that a coupling, rigid body or link ties to another "
-                             f"node's are left free of it (the first: the tie of node {n} DOF {d} to node "
-                             f"{m} DOF {e}): every DOF that its equation leads to has a *BOUNDARY or is "
+                             f"node's are left free of it (the first: the tie of {of}): every DOF that "
+                             f"its equation leads to has a *BOUNDARY or is "
                              f"eliminated by another constraint, and ccx stops on such an equation. Take a "
                              f"*BOUNDARY off the coupled nodes, or couple more of them.", once=True)
             self._reduces("coupled rotations without a free DOF to tie them by")
@@ -59111,6 +59226,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # those whose nodes it all embeds): no part of general contact's all-inclusive surface
         self._embedded_elems: set = set()
         self._gen_ties: set = set()                # the rotation ties the converter writes
+        self._local_ties: set = set()              # ... those on the nodes of _with_local_nodes
         # id(*PRE-TENSION SECTION of a truss / beam cut) -> {elem, node (its last node), copy
         # (that node's copy, the element's end now), pt (pre-tension node), normal, line}
         self._pt_cuts: Dict[int, dict] = {}
