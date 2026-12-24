@@ -10,12 +10,15 @@ load/section reference resolves) plus a handful of conversion-specific
 expectations.
 """
 
+import builtins
 import contextlib
 import dataclasses
+import functools
 import gc
 import io
 import itertools
 import math
+import operator
 import os
 import random
 import re
@@ -39356,6 +39359,82 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
         body, conv, rep = convert_str(deck)
         assert _ccx_cascade(_equation_terms(body))[0] is not None
         assert len(_constraints_on(_ccx_constraints(body), set(surface))) == 6
+
+
+def _sum_with_carry(values, start=0):
+    """sum() as Python 3.12 and later add floats: what each addition rounds off is carried along (Neumaier)."""
+    total, carry = start, 0.0
+    for x in values:
+        t = total + x
+        if isinstance(t, float) and isinstance(x, float):
+            carry += (total - t) + x if abs(total) >= abs(x) else (x - t) + total
+        total = t
+    return total + carry if carry and math.isfinite(carry) else total
+
+
+def _sum_one_off(values, start=0):
+    """sum() with a last digit too much or too little here and there: another platform's rounding."""
+    total = functools.reduce(operator.add, values, start)
+    if isinstance(total, float) and math.isfinite(total):
+        total += (int(math.frexp(total)[0] * 2 ** 53) % 5 - 2) * abs(total) * 2 ** -52
+    return total
+
+
+@contextlib.contextmanager
+def _adding_by(how, module):
+    """``module``'s sum() replaced by ``how``."""
+    old, module.sum = module.sum, how
+    try:
+        yield
+    finally:
+        module.sum = old
+
+
+def test_cards_do_not_hang_on_the_rounding_of_sums():
+    # equal shares and coefficients (every symmetric surface has them) were told apart by their last digit: which DOF
+    # an equation eliminates, which nodes stand in a group, which of two forms is written.  sum() adds floats another
+    # way from Python 3.12 on, and the same deck became another one there (up to 115 terms in an equation for 25)
+    s2 = "0.707106781187"
+    turned = f"*NSET, NSET=T1\n9001,\n*TRANSFORM, NSET=T1\n{s2}, {s2}, 0., -{s2}, {s2}, 0.\n"
+    skew = "*NSET, NSET=T1\n9002,\n*TRANSFORM, NSET=T1\n0.6, 0.64, 0.48, -0.8, 0.48, 0.36\n"
+    beam, weld = "*MPC\nBEAM, 9002, 9001\n", "*ELEMENT, TYPE=CONN3D2, ELSET=EW\n99001, 9001, 9002\n*CONNECTOR SECTION, ELSET=EW\nWELD,\n"
+    held = "*BOUNDARY\n9001, 1, 6\n"
+    decks = {"one node": _facing_plates(10, "", True)[0], "a beam": _facing_plates(10, beam)[0],
+             "turned": _facing_plates(5, beam + turned)[0], "skew, held": _facing_plates(5, beam + skew + held)[0],
+             "a connector": _facing_plates(6, weld)[0], "small": _facing_plates(2, beam)[0],
+             "a rigid body": _facing_plates(8, "*NSET, NSET=J\n9002,\n*RIGID BODY, REF NODE=9001, TIE NSET=J\n")[0],
+             "kinematic": _facing_plates(6, beam)[0].replace("*DISTRIBUTING\n", "*KINEMATIC\n1, 6\n", 1)}
+
+    def forms(deck):
+        return [[(n, d) for n, d, c in eq if abs(c) > 1e-10 * max(abs(t[2]) for t in eq)]
+                for eq in _equation_terms(convert_str(deck)[0])]
+    for name, deck in decks.items():
+        body, _, _ = convert_str(deck)
+        eqs, form = _equation_terms(body), forms(deck)
+        assert len(eqs) > 5, name
+        for how in (_sum_with_carry, _sum_one_off):
+            with _adding_by(how, A):
+                assert forms(deck) == form, (name, how.__name__)
+                again = _equation_terms(convert_str(deck)[0])
+            for one, two in zip(eqs, again):            # (the same coefficients, too)
+                top, now = max(abs(c) for _n, _d, c in one), {t[:2]: t[2] for t in two}
+                assert all(abs(c - now.get((n, d), 0.0)) < 1e-9 * top for n, d, c in one), (name, one[0])
+        # the converter adds floats itself, the same way on every Python: the same deck to the last digit
+        with _adding_by(_sum_with_carry, builtins):
+            assert convert_str(deck)[0] == body, name
+    # sizes that differ by rounding are equal ones, taken in the order given
+    third = 0.1 + 0.2
+    assert third != 0.3 and A.largest([0.2, 0.3, third], abs) == 0.3 and A.largest([0.2, third, 0.3], abs) == third
+    assert A.ranked([0.3, 1.0, third, 0.2], abs) == [1.0, 0.3, third, 0.2]
+    assert A.ranked([1e-17, 1.0, 3e-17, 2e-17], abs) == [1.0, 1e-17, 3e-17, 2e-17]
+    for near in ((0.3, third), (third, 0.3)):
+        assert A.split_near([0, 1, 2, 3], [(x, 0., 0.) for x in (1.0, *near, 0.0)], 2) == [[3, 1], [2, 0]]
+    # coupling nodes at one place turn nothing, whatever rounding leaves of their distance from their mean
+    for n in (3, 7, 11):
+        with _adding_by(_sum_one_off, A):
+            mats, free = A.distributing_matrices({i: (0.1, 0.7, 1.3) for i in range(n)},
+                                                 {i: 0.1 * (i + 1) for i in range(n)}, (0.3, 0.7, 2.0))
+        assert len(free) == 3 and all(abs(c) < 1.0 for m in mats.values() for part in m for row in part for c in row)
 
 
 def test_large_surface_constraints_through_group_nodes():

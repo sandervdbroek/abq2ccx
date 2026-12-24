@@ -73,6 +73,15 @@ from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, Na
 
 __version__ = "1.8.2.dev0"
 
+
+def sum(values: Iterable[Any], start: Any = 0) -> Any:
+    """The builtin sum as Python 3.11 and earlier have it: one after the other.  From 3.12 on it carries
+    what each addition of floats rounds off along, and a deck converted there would differ from the same
+    deck converted here in the last digits of its numbers.  (Choices between equal numbers do not hang on
+    those digits: ranked, largest, in_order.)"""
+    return functools.reduce(operator.add, values, start)
+
+
 # ---------------------------------------------------------------------------
 # Element reference data
 # ---------------------------------------------------------------------------
@@ -1215,9 +1224,49 @@ def size_key(x: float) -> float:
     return float(f"{abs(x):.10g}")
 
 
+Item = TypeVar("Item")
+SAME_SIZE = 1e-9            # sizes this close, of the larger one, are the same but for round-off
+
+
+def in_order(items: Iterable[Item], place: Callable[[Item], float], same: Callable[[float, float], float]
+             ) -> List[Item]:
+    """``items`` by ``place``, the lowest first; those whose places follow each other within ``same``(the one,
+    the next) in their given order.  Numbers that are equal but for round-off (a symmetric surface has
+    many) must not decide: they differ between platforms, and between versions of Python (from 3.12 on
+    sum() adds floats another way), and the deck would be another one there."""
+    every = [(place(x), i, x) for i, x in enumerate(items)]
+    every.sort(key=lambda t: t[:2])
+    out: List[Item] = []
+    run: List[Tuple[int, Item]] = []
+    last = 0.0
+    for v, i, x in every:
+        if run and v - last > same(last, v):
+            out += [y for _, y in sorted(run, key=lambda t: t[0])]
+            run = []
+        run.append((i, x))
+        last = v
+    return out + [y for _, y in sorted(run, key=lambda t: t[0])]
+
+
+def ranked(items: Iterable[Item], size: Callable[[Item], float]) -> List[Item]:
+    """``items`` by ``size`` (0 or more), the largest first, equal ones but for round-off in their given
+    order (in_order): within SAME_SIZE of each other, or 1e-12 of the largest one (what is left of larger
+    ones that cancel)."""
+    every = [(size(x), x) for x in items]
+    floor = 1e-12 * max((v for v, _ in every), default=0.0)
+    return [x for _, x in in_order(every, lambda t: -t[0], lambda a, _b: max(floor, -SAME_SIZE * a))]
+
+
+def largest(items: Iterable[Item], size: Callable[[Item], float]) -> Item:
+    """The first of ``items`` whose ``size`` (0 or more) is the largest one but for round-off (in_order)."""
+    every = [(size(x), x) for x in items]
+    top = max(v for v, _ in every) * (1.0 - SAME_SIZE)
+    return next(x for v, x in every if v >= top)
+
+
 def by_size(terms: Sequence[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
-    """Equation terms (node, DOF, coefficient), the largest coefficient first (size_key)."""
-    return sorted(terms, key=lambda t: -size_key(t[2]))
+    """Equation terms (node, DOF, coefficient), the largest coefficient first (ranked)."""
+    return ranked(terms, lambda t: abs(t[2]))
 
 
 class SolvedEquations:
@@ -1254,14 +1303,16 @@ class SolvedEquations:
         its 1.  Of an equation that the others imply, the rounding of their coefficients can stay
         above that (probed; ccx stopped, or solved another model): nothing is left where every term
         is below 1e-9 of its largest one (coefficients read from a deck can be off by 1e-10
-        themselves), or below 1e-7 and within twice what the rounding can make of it."""
+        themselves), or below 1e-7 and within twice what the rounding can make of it.  A term of 1e-14
+        of the largest one is left out: rounding, there on one platform and not on another."""
         rank = self.rank
-        res, size = dict(coef), {q: abs(v) for q, v in coef.items()}
+        most = max(map(abs, coef.values()), default=0.0)
+        res = {q: v for q, v in coef.items() if abs(v) > 1e-14 * most}
+        size = {q: abs(v) for q, v in res.items()}
         off = self.last = {q: 1e-12 * v for q, v in size.items()}
-        queue = [rank[q] for q in coef if q in rank]
+        queue = [rank[q] for q in res if q in rank]
         if not queue:
             return res
-        most = max(size.values())
         heapq.heapify(queue)
         while queue:
             k = self.order[heapq.heappop(queue)]
@@ -1288,7 +1339,7 @@ class SolvedEquations:
                abs(v) <= 1e-7 * most and abs(v) <= 2.0 * off[q] for q, v in res.items()):
             return {}
         return {q: v for q, v in res.items() if (abs(v) > 1e-9 * size[q] or abs(v) > 4.0 * off[q]) and
-                (abs(v) > 1e-7 * most or abs(v) > 2.0 * off[q])}
+                (abs(v) > 1e-7 * most or abs(v) > 2.0 * off[q]) and abs(v) > 1e-14 * most}
 
     @staticmethod
     def add(row: Dict[Tuple[int, int], float], other: Dict[Tuple[int, int], float], f: float) -> None:
@@ -1317,16 +1368,17 @@ class SolvedEquations:
             if self.work[0] < 0:
                 return 0.0, set(rows)
 
-        def largest(k: Tuple[int, int]) -> float:
+        def most(k: Tuple[int, int]) -> float:
             return max((size(k, q, c) for q, c in rows[k].items()), default=0.0)
-        top = {k: largest(k) for k in rows}
+        top = {k: most(k) for k in rows}
         first = max(top.values(), default=0.0)
         while top and self.work[0] > 0:
-            k = max(top, key=top.__getitem__)
+            k = largest(top, top.__getitem__)
             if top.pop(k) <= limit:
                 break
-            v, q = max(((size(k, q, c), q) for q, c in rows[k].items() if free(q)), default=(0.0, k))
-            if v <= 2.0:
+            can = {q: size(k, q, c) for q, c in rows[k].items() if free(q)}
+            q = largest(can, can.__getitem__) if can else k
+            if can.get(q, 0.0) <= 2.0 + SAME_SIZE:
                 continue
             row = rows.pop(k)
             c = row.pop(q)
@@ -1337,9 +1389,9 @@ class SolvedEquations:
                 if a:
                     self.work[0] -= len(new)
                     self.add(other, new, a)
-                    top[i] = largest(i)
+                    top[i] = most(i)
             rows[q] = new
-            top[q] = largest(q)
+            top[q] = most(q)
         return first, set(rows)
 
 
@@ -1418,8 +1470,9 @@ def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
 
 
 def by_magnitude(row: Dict[Tuple[int, int], float]) -> List[Tuple[Tuple[int, int], float]]:
-    """The (DOF, coefficient) items of an equation, the largest coefficient first (size_key)."""
-    return sorted(row.items(), key=lambda t: -size_key(t[1]))
+    """The (DOF, coefficient) items of an equation, the largest coefficient first (ranked), equal ones by
+    DOF: the order they have in ``row`` can hang on which of them cancelled on the way."""
+    return ranked(sorted(row.items()), lambda t: abs(t[1]))
 
 
 def strong_groups(graph: Dict[int, List[int]]) -> List[List[int]]:
@@ -4843,7 +4896,8 @@ def distributing_matrices(xyz: Dict[int, Vec], weights: Dict[int, float], ref: V
           for j in range(3)] for i in range(3)]
     vals, vecs = sym3_eigen(t)
     top = max([abs(x) for x in vals] + [0.0])
-    keep = [k for k in range(3) if top > 0.0 and vals[k] > 1e-9 * top]
+    span = 1e-12 * max((abs(x) for n in w for x in xyz[n]), default=0.0)       # (r_n of nodes at one place: rounding)
+    keep = [k for k in range(3) if top > span * span and vals[k] > 1e-9 * top]
     tinv = [[sum(vecs[k][i] * vecs[k][j] / vals[k] for k in keep) for j in range(3)] for i in range(3)]
 
     def skew(v: Vec) -> List[List[float]]:
@@ -4861,15 +4915,17 @@ def distributing_matrices(xyz: Dict[int, Vec], weights: Dict[int, float], ref: V
 
 def split_near(ids: List[int], xyz: Sequence[Vec], most: int) -> List[List[int]]:
     """``ids`` (indices into ``xyz``) in groups of at most ``most`` that lie together: halved at
-    the median along their longest side until they fit."""
+    the median along their longest side until they fit, positions that are equal but for round-off
+    in their given order."""
     out, todo = [], [ids]
     while todo:
         g = todo.pop()
         if len(g) <= most:
             out.append(g)
             continue
-        ax = max(range(3), key=lambda k: max(xyz[i][k] for i in g) - min(xyz[i][k] for i in g))
-        g = sorted(g, key=lambda i: xyz[i][ax])
+        side = [max(xyz[i][k] for i in g) - min(xyz[i][k] for i in g) for k in range(3)]
+        ax = largest(range(3), side.__getitem__)
+        g = in_order(g, lambda i: xyz[i][ax], lambda _a, _b: SAME_SIZE * side[ax])
         todo += [g[len(g) // 2:], g[:len(g) // 2]]
     return out
 
@@ -4882,7 +4938,7 @@ def row_basis(m: List[List[float]]) -> Tuple[List[List[float]], List[List[float]
     basis: List[List[float]] = []
     left = set(range(len(m)))
     while left:
-        i = max(left, key=lambda k: sum(v * v for v in work[k]))
+        i = largest(sorted(left), lambda k: sum(v * v for v in work[k]))
         left.discard(i)
         r = work[i]
         for q in basis:
@@ -4911,6 +4967,7 @@ def solve_for(rows: List[List[float]], child: Sequence[int], free: Sequence[bool
     that ccx multiplies with each other stay small."""
     out: List[int] = []
     used: List[int] = []
+    more = 1.0 + SAME_SIZE                  # (equal ones but for round-off: the first)
 
     def take(k: int, j: int) -> None:
         piv = rows[k][j]
@@ -4924,12 +4981,12 @@ def solve_for(rows: List[List[float]], child: Sequence[int], free: Sequence[bool
         best: Dict[int, Tuple[float, int, int]] = {}
         for i in range(k, len(rows)):
             for j, v in enumerate(rows[i]):
-                if free[j] and abs(v) > best.get(child[j], (0.0, 0, 0))[0]:
+                if free[j] and abs(v) > best.get(child[j], (0.0, 0, 0))[0] * more:
                     best[child[j]] = (abs(v), i, j)
         if not best:
             break
-        top = max(best.values())
-        v, i, j = next((best[c] for c in used if c in best and best[c][0] >= near * top[0]), top)
+        top = largest(best.values(), operator.itemgetter(0))
+        v, i, j = next((best[c] for c in used if c in best and best[c][0] * more >= near * top[0]), top)
         if v <= 1e-9:
             break
         if child[j] not in used:
@@ -4938,9 +4995,9 @@ def solve_for(rows: List[List[float]], child: Sequence[int], free: Sequence[bool
         take(k, j)
         out.append(j)
     while out:
-        v, k, j = max((abs(rows[k][j]) / (within if child[j] in used else across), k, j)
-                      for k in range(len(out)) for j in range(len(free)) if free[j])
-        if v <= 1.0:
+        v, k, j = largest(((abs(rows[k][j]) / (within if child[j] in used else across), k, j)
+                           for k in range(len(out)) for j in range(len(free)) if free[j]), operator.itemgetter(0))
+        if v <= more:
             break
         used = dedup(used + [child[j]])
         take(k, j)
@@ -33619,8 +33676,8 @@ class _Constraints:
                         self.geom.add_node(z, self.geom.nodes[n])
                         ax = self._local_axes(n)
                         # (a condition on a coupled node, the first term, is ignored; one on the reference node holds)
-                        rows.append([[(n, j + 4, -1.0)][:n != ref] + sorted(
-                            ((z, k + 4, ax[j][k]) for k in range(3) if abs(ax[j][k]) > 1e-12), key=lambda t: -abs(t[2])) +
+                        rows.append([[(n, j + 4, -1.0)][:n != ref] + by_size(
+                            [(z, k + 4, ax[j][k]) for k in range(3) if abs(ax[j][k]) > 1e-12]) +
                             [(n, j + 4, -1.0)][:n == ref] for j in ((2,) if flat else (0, 1, 2))])
                 if ref in meshed and ref not in self._rot_nodes:
                     self._turned_solids.add(ref)        # (the reference node of a coupling: it has rotations)
@@ -33630,7 +33687,7 @@ class _Constraints:
                         if d not in per[n]:
                             continue
                         a = frame[d - 4] if isinstance(frame, tuple) and per[n] != {4, 5, 6} else unit[d - 4]
-                        on = [(k + 4, a[k]) for k in sorted(range(3), key=lambda k: -abs(a[k])) if abs(a[k]) > 1e-12]
+                        on = [(k + 4, a[k]) for k in ranked(range(3), lambda k: abs(a[k])) if abs(a[k]) > 1e-12]
                         card.append([(copies.get(n, n), k, c) for k, c in on] + [(copies.get(ref, ref), k, -c) for k, c in on])
                     if card:
                         rows.append(card)
@@ -35399,9 +35456,9 @@ class _Constraints:
                 piv = solve_for(eqs, child + [-1] * len(new),
                                 [(n, d) not in held for n, d in dofs] + [False] * len(new), *self.TREE_NEAR)
                 for k, r in enumerate(eqs):
-                    p = piv[k] if k < len(piv) else max(range(len(dofs), len(every)), key=lambda j: abs(r[j]))
+                    p = piv[k] if k < len(piv) else largest(range(len(dofs), len(every)), lambda j: abs(r[j]))
                     rows.append([(*every[p], r[p])] +
-                                by_size([(*every[j], v) for j, v in enumerate(r) if j != p and abs(v) > 1e-14]))
+                                by_size([(*every[j], v) for j, v in enumerate(r) if j != p and abs(v) > 1e-11]))
                 up[0].append(new)
                 up[1].append(part)
                 up[2].append(x)
@@ -35438,9 +35495,9 @@ class _Constraints:
             rows.append([v / top for v in r])
         piv = solve_for(rows, child + [-1] * len(own), [i < len(last) for i in range(len(dofs))], *self.TREE_NEAR)
         for k, r in enumerate(rows):
-            p = piv[k] if k < len(piv) else max(range(len(last), len(dofs)), key=lambda j: abs(r[j]))
+            p = piv[k] if k < len(piv) else largest(range(len(last), len(dofs)), lambda j: abs(r[j]))
             steps.append([(*dofs[p], r[p])] +
-                         by_size([(*dofs[j], v) for j, v in enumerate(r) if j != p and abs(v) > 1e-14]))
+                         by_size([(*dofs[j], v) for j, v in enumerate(r) if j != p and abs(v) > 1e-11]))
         return steps
 
     def _distributing_lines(self, b: Block, plan: dict) -> List[str]:
@@ -58219,7 +58276,7 @@ class _PostPasses:
                     row = {q: row.get(q, 0.0) - f * r.get(q, 0.0) for q in {**row, **r}}
             row = {q: c for q, c in row.items() if abs(c) > 1e-9 * size}
             if row:
-                k = max(row, key=lambda q: abs(row[q]))
+                k = largest(row, lambda q: abs(row[q]))
                 new = {q: c / row[k] for q, c in row.items()}
                 rows = [(h, {q: c for q, c in ((q, r.get(q, 0.0) - r.get(k, 0.0) * new.get(q, 0.0)) for q in {**r, **new})
                              if abs(c) > 1e-12}) for h, r in rows] + [(k, new)]
@@ -58278,7 +58335,8 @@ class _PostPasses:
             left = into.reduce(row) or {}
             if left:
                 big = max(map(abs, left.values()))
-                into.accept(max(left, key=lambda q: (q[0] in taxes and abs(left[q]) > 1e-3 * big, abs(left[q]))), left)
+                own = [q for q in left if q[0] in taxes and abs(left[q]) > 1e-3 * big]
+                into.accept(largest(own or left, lambda q: abs(left[q])), left)
             return left
 
         def condition(k: Tuple[int, int], ax: Optional[Tuple[Vec, Vec, Vec]]) -> Dict[Tuple[int, int], float]:
@@ -58292,7 +58350,7 @@ class _PostPasses:
                     found.append({q: c / big for q, c in left.items() if abs(c) > 1e-5 * big})
         if not found or min(level.work[0], exact.work[0]) < 0:
             return []
-        n, d = max(found[0], key=lambda q: abs(found[0][q]))
+        n, d = largest(found[0], lambda q: abs(found[0][q]))
         what = f"{len(found)} motion(s) of the joined nodes (the first: node {n} DOF {d})"
         if spc != held or any(q[0] in taxes and q[1] <= 3 for row in found for q in row):
             self.report.warn(f"*TRANSFORM: an axis less than 1e-5 off a global one, with conditions that not every "
@@ -58326,10 +58384,12 @@ class _PostPasses:
         xyz, probes = self.geom.nodes, []
         for body, nodes in pairs:
             nodes = [n for n in nodes if n in xyz]
-            a = nodes[0] if nodes else 0
-            b = max(nodes, key=lambda n: math.dist(xyz[n], xyz[a]), default=0)
-            c = max(nodes, key=lambda n: math.dist(xyz[n], xyz[a]) + math.dist(xyz[n], xyz[b]), default=0)
-            for n in dedup([a, b, c]) if nodes else ():
+            if not nodes:
+                continue
+            a = nodes[0]
+            b = largest(nodes, lambda n: math.dist(xyz[n], xyz[a]))
+            c = largest(nodes, lambda n: math.dist(xyz[n], xyz[a]) + math.dist(xyz[n], xyz[b]))
+            for n in dedup([a, b, c]):
                 rows = self._ccx_rows([(n, 1)], {n: body}, busy, taxes, transformed)
                 probes += [(n, body[1], follows[n][1], row) for (m, d), (_at, row, _whole) in rows.items()
                            if m == n and (d < 3 or not self._in_plane())]
@@ -58343,7 +58403,7 @@ class _PostPasses:
         for row in (*(row for _at, row, _whole in rows.values()), *eqs):
             left = held.reduce(row)
             if left:
-                held.accept(max(left, key=lambda q: abs(left[q])), left)
+                held.accept(largest(left, lambda q: abs(left[q])), left)
         for n, one, other, row in probes:
             left = held.reduce(row)
             if left and sum(map(abs, left.values())) > 1e-3:        # (rounding: 4e-7 with three large couplings)
@@ -58401,7 +58461,7 @@ class _PostPasses:
             """The local DOFs of ``n`` in the order of their equations that leaves ccx the most of the
             global DOF it eliminates for each, and the coefficients that put 1 on that one: it can
             be a share of 1e-5."""
-            best: Tuple[float, List[Tuple[int, float]]] = (-1.0, [])
+            can: List[Tuple[float, List[Tuple[int, float]]]] = []
             for dofs in itertools.permutations(d for d in (1, 2, 3) if (n, d) in used):
                 heads: List[int] = []
                 for d in dofs:
@@ -58409,9 +58469,9 @@ class _PostPasses:
                               if g not in heads and abs(nodes[n][d - 1][g - 1]) >= 1e-5][:1]
                 if len(heads) == len(dofs):
                     by = [(d, 1.0 / nodes[n][d - 1][h - 1]) for d, h in zip(dofs, heads)]
-                    best = max(best, (cascade_left([[((n, g), c * nodes[n][d - 1][g - 1]) for g in [h] + [
+                    can.append((cascade_left([[((n, g), c * nodes[n][d - 1][g - 1]) for g in [h] + [
                         x for x in heads if x != h]] for (d, c), h in zip(by, heads)], 1e-9), by))
-            return best[1]
+            return largest(can, operator.itemgetter(0))[1] if can else []
         final: List[Optional[List[Tuple[int, int, str]]]] = [
             [(new[n], d, c) if n in new and d <= 3 else (n, d, c) for n, d, c in terms] for _, terms in eqs]
         self._local_ties = {frozenset((new[n], d) if n in new and d <= 3 else (n, d) for n, d in tie)
@@ -58887,7 +58947,7 @@ class _PostPasses:
             def share(k: Tuple[int, int]) -> float:         # (weight)
                 return min(abs(form.get(k, 0.0)) / top for form, top in zip((coef, res or coef), tops))
             if best and res:
-                able = sorted(able, key=lambda k: (k[1] <= 3 and k[0] in shy, -share(k)))
+                able = sorted(ranked(able, share), key=lambda k: k[1] <= 3 and k[0] in shy)
             return next((k for k in able if share(k) >= floor and stays(k, ccx_pick(k, coef), glob)), None)
         # (the local translations of transformed nodes written on nodes of their own: one_each)
         twins: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
@@ -58923,7 +58983,7 @@ class _PostPasses:
                 if any(v > 1 for v in Counter(m for m, d in new if d <= 3 and m in transformed).values()):
                     continue
                 # (not by a coefficient of rounding in ``new``: probed, -1.6e-15 written there, 57 % off)
-                for k in sorted((k for k in row if weight(k, new, res) > 1e-6), key=lambda k: -weight(k, new, res)):
+                for k in ranked((k for k in row if weight(k, new, res) > 1e-6), lambda k: weight(k, new, res)):
                     if k not in taken and k not in accepted and stays(k, ccx_pick(k, new), glob):
                         return k, new
             return None, res
@@ -59072,7 +59132,7 @@ class _PostPasses:
         if worst is None and large > self.LARGE_TERM and better != set(given_up) and \
                 not self._explicit_deck and not (bodily and self._nl_any):
             return better, (lost, large)
-        if worst is not None and prefer and (lost, large) >= worst:
+        if worst is not None and prefer and (lost, large) >= (worst[0], worst[1] * (1.0 - SAME_SIZE)):
             return None, worst
         groups, stay = self._solve_cycles(final, by_dep, done, work, [ci for ci, _ in eqs], seen, bc_ev, taxes,
                                           one_each, twins)
@@ -59303,8 +59363,10 @@ class _PostPasses:
             if axes is frame:                       # (solved for the translations ccx eliminates)
                 own = [(m, d) for d in (1, 2, 3) if (m, d) in busy]
                 for j, k in enumerate(own):
-                    i = max(range(j, len(rows)), key=lambda i: abs(rows[i].get(k, 0.0)), default=j)
-                    if j >= len(rows) or abs(rows[i].get(k, 0.0)) < 1e-9:
+                    if j >= len(rows):
+                        break
+                    i = largest(range(j, len(rows)), lambda i: abs(rows[i].get(k, 0.0)))
+                    if abs(rows[i].get(k, 0.0)) < 1e-9:
                         break
                     rows[j], rows[i] = rows[i], rows[j]
                     rows[j] = {q: c / rows[j][k] for q, c in rows[j].items()}
@@ -59445,7 +59507,8 @@ class _PostPasses:
                         v = c * a
                         row[q] = row.get(q, 0.0) + v
                         size[q] = max(size.get(q, 0.0), abs(v))
-                new[k] = {q: v for q, v in row.items() if abs(v) > 1e-9 * size[q]}
+                least = 1e-13 * max(map(abs, row.values()), default=0.0)
+                new[k] = {q: v for q, v in row.items() if abs(v) > max(1e-9 * size[q], least)}
                 if work[0] < 0:
                     return False
             for k in deps:
@@ -59482,7 +59545,7 @@ class _PostPasses:
                         final[e] = form[e]
                     rows, index = model()
                     size = left(rows, index, [i for i, (e, _) in enumerate(rows) if e in es], 0.0)
-                    if size > best:
+                    if size > best * (1.0 + SAME_SIZE) or best < 0.0:       # (equal ones: the first form)
                         best, k = size, i
                 small = [e for e, c in faint.items() if c and not any(e in g for g in groups)] if best < 1e-4 else []
                 if small:                       # (once more, as they were, beside those scaled to 1)

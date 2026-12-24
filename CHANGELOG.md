@@ -567,6 +567,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*EQUATION` in DOF 3. The converter now warns of
   these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed).
   New check `plane_spring_nodes`.
+* **The same deck on every version of Python.** From Python 3.12 on, the built-in `sum()` adds floating-point
+  numbers with less round-off, so a model converted there could differ in the last digits of its tie weights,
+  coupling equations and positions (20 of about 7,000 test decks). The converter now adds the
+  same way everywhere. Where it chooses between numbers that are equal but for round-off (the degree of
+  freedom an equation eliminates, the nodes that share a group node, the order of an equation's terms), it takes
+  the first one in a fixed order, no longer the one whose last digit is larger. Coupling nodes that all lie at one
+  place carry no moment, whatever round-off leaves of the distance between them.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
