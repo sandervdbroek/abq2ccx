@@ -42273,8 +42273,8 @@ class _Constraints:
             least = pf(rec[2]) if len(rec) > 2 and rec[2].strip() else 0.0
         except ValueError:
             least = 0.0
-        if least > 0.01 * (st.period or 1.0):
-            return "a smallest increment above 1/100 of the step"
+        if least > 0.001 * (st.period or 1.0) * (1 + 1e-9):     # (0.005 of a step: a yielding strip stopped)
+            return "a smallest increment above 1/1000 of the step"
         for name in dedup(b.uparam("AMPLITUDE") for b in st.cards[1:] if b.has("AMPLITUDE")):
             curve = self._amp_curves.get(name)
             if not first:
@@ -42283,7 +42283,8 @@ class _Constraints:
                 return f"loads or supports with *AMPLITUDE {name}, which is not known to start at zero"
             at = sorted({0.0, *curve.breaks})
             top = max(abs(curve.value(t)) for t in at)
-            if any(abs(curve.value(b) - curve.value(a)) * (st.period or 1.0) > 100.0 * top * (b - a)
+            # (all of the load in 0.01 of a step stopped a strip under NLGEOM, in 0.02 of it ran)
+            if any(abs(curve.value(b) - curve.value(a)) * (st.period or 1.0) > 20.0 * top * (b - a) * (1 + 1e-9)
                    for a, b in zip(at, at[1:])):
                 return f"loads or supports with *AMPLITUDE {name}, which jumps"
         return ""

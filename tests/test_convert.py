@@ -39352,12 +39352,13 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
         return re.search(r"and this one has (.*?)\. ccx may then", text)[1] if out else ""
     quasi = "Dynamic, application=QUASI-STATIC"
     nl, more, free = ", nlgeom", "*Dload\nB, P, 2.\n", "*Boundary, op=NEW\nCLAMP, 1, 6\nTIP, 3, 3\n"
-    amp = "*Amplitude, name=RAMP\n0., 0., 1., 1.\n*Amplitude, name=JUMP\n0., 0., 0.001, 1., 1., 1.\n*Amplitude, name=FULL\n0., 1., 1., 1.\n"
+    amp = "*Amplitude, name=RAMP\n0., 0., 1., 1.\n*Amplitude, name=JUMP\n0., 0., 0.049, 1., 1., 1.\n*Amplitude, name=FAST\n0., 0., 0.05, 1., 1., 1.\n*Amplitude, name=FULL\n0., 1., 1., 1.\n"
     on = press.replace("*Dload", "*Dload, amplitude={}").format
     for how in (dict(head=nl), dict(extra=plastic), dict(extra=pair), dict(head=nl, extra=plastic + pair),
                 dict(head=nl, then=more), dict(extra=pair, then=more), dict(extra=pair, then=free), dict(head=nl, then=more, proc=quasi),
                 dict(extra=pair, step="Dynamic\n0.1, 1."), dict(head=nl, extra=pair, step=quasi + "\n0.1, 1."),
                 dict(extra=pair, head=", amplitude=STEP"), dict(head=nl, extra=amp, load=on("RAMP")),
+                dict(head=nl, extra=amp, load=on("FAST")), dict(extra=plastic, step="Static\n0.1, 3., 0.003"),
                 dict(extra=near.format("0.1")), dict(extra="*Plastic, hardening=ISOTROPIC\n1e3, 0.\n")):
         assert run(**how) == "", how
     yields, later = "a nonlinear material", "a *STATIC step after another step"
@@ -39374,7 +39375,7 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
                       (f"{yields} and supports that differ between the steps", dict(extra=plastic, then=free, proc="Dynamic")),
                       ("NLGEOM and *STEP, AMPLITUDE=STEP", dict(head=nl + ", amplitude=STEP")),
                       (f"{yields} and *STATIC, DIRECT", dict(extra=plastic, step="Static, direct\n1., 1.")),
-                      ("NLGEOM and a smallest increment above 1/100 of the step", dict(head=nl, step="Static\n1., 1., 0.5")),
+                      ("NLGEOM and a smallest increment above 1/1000 of the step", dict(head=nl, step="Static\n0.1, 3., 0.0031")),
                       ("NLGEOM and loads or supports with *AMPLITUDE FULL, which is not known to start at zero",
                        dict(head=nl, extra=amp, load=on("FULL"))),
                       ("NLGEOM and loads or supports with *AMPLITUDE JUMP, which jumps", dict(head=nl, extra=amp, load=on("JUMP"))),
