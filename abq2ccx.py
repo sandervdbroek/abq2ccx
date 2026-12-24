@@ -12932,6 +12932,8 @@ class _Mesh:
                            if self._explicit_deck else
                            "the knot beams that would make it the reference point stop ccx in a model with U1 "
                            "beams" if self._u1 else
+                           "--offset-at-midsurface leaves out the knot beams that would make it the reference point"
+                           if self._no_offset_knots() else
                            "the converter adds no knot beams for a TIED NSET slave" if
                            (not pair and (b.param("TIED NSET") or "").strip()) else
                            "the converter added no knot beams there") + ")")
@@ -40270,7 +40272,7 @@ class _Constraints:
         NLGEOM, frequencies and *DYNAMIC; S8R 7e-4 off a C3D20R layer).  Its rotation about
         the normal is held (_hold_knot_drilling).  Not in a deck with an explicit step (the
         massless knot beams stop ccx's explicit solver) or U1 beams (ccx stops on any B31
-        there): warned, reduced physics."""
+        there), nor with --offset-at-midsurface: warned, reduced physics."""
         if not self._mechanical or getattr(self.opt, "solid_dof", False):
             return
         offset: Dict[int, float] = {}
@@ -40294,9 +40296,8 @@ class _Constraints:
                 f"joins the solid to the shell's reference surface, ccx 2.23 to the midsurface of a "
                 f"shell node that is no knot (probed: a skin merged with a block's face 11-12 % off "
                 f"in bending)")
-        if self._explicit_deck or self._u1:
-            why = ("they stop ccx's explicit solver" if self._explicit_deck else
-                   "ccx stops on them in a model with U1 beams")
+        why = self._no_offset_knots()
+        if why:
             self.report.warn(f"{what}. The knot beams that join it at the node were not added: "
                              f"{why} — verify.", once=True)
             self._reduces("shell OFFSET at nodes shared with solids (ccx joins the midsurface)")
@@ -41839,9 +41840,9 @@ class _Constraints:
         deflection, nothing in a second step; the SPOS mirror 0.5-10 % off).  Each gets a force-free knot beam
         (_add_knot_beams): the node is the reference point, the section rigid about it — the
         offset skin merged with the solid, knotted (_plan_offset_solid_knots).  Not in a deck
-        with an explicit step or U1 beams: _shell_tie_slave warns there."""
-        if not self._mechanical or getattr(self.opt, "solid_dof", False) or not self._shell_sec or \
-                self._explicit_deck or self._u1:
+        with an explicit step or U1 beams, nor with --offset-at-midsurface: _shell_tie_slave
+        warns there."""
+        if not self._mechanical or getattr(self.opt, "solid_dof", False) or not self._shell_sec or self._no_offset_knots():
             return
         need: List[int] = []
         for b in blocks:
@@ -41859,6 +41860,12 @@ class _Constraints:
         if need:
             self._add_knot_beams(need, blocks)
             self._offset_knots |= set(need)
+
+    def _no_offset_knots(self) -> str:
+        """Why no shell with a section OFFSET gets knot beams on its nodes; "" where they may have them."""
+        return "they stop ccx's explicit solver" if self._explicit_deck else \
+            "ccx stops on them in a model with U1 beams" if self._u1 else \
+            "--offset-at-midsurface leaves them out" if getattr(self.opt, "offset_at_midsurface", False) else ""
 
     def _plan_offset_dof_knots(self, blocks: List[Block]) -> None:
         """Supports, loads and connections on the nodes of conventional shells with a section OFFSET.
@@ -41894,7 +41901,8 @@ class _Constraints:
         the next (a strip on an inclined roller stops or is 2 % off, one held by *MPC, PIN stops with exit
         255; node-to-surface both are right).
         Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
-        beams (ccx stops on any B31 there): warned, reduced physics."""
+        beams (ccx stops on any B31 there), nor with --offset-at-midsurface, the user's way past a stop
+        that _offset_knots_outside does not foresee: warned, reduced physics."""
         if not self._mechanical or getattr(self.opt, "solid_dof", False):
             return
         offset: Dict[int, float] = {}           # node -> the OFFSET of a shell there
@@ -41985,14 +41993,14 @@ class _Constraints:
                               "midsurface)")
                 for n in left:
                     del need[n]
-        none = self._explicit_deck or self._u1      # (no knots at all: said below, with the reason)
+        none = self._no_offset_knots()              # (no knots at all: said below, with the reason)
         outside = self._offset_knots_outside(blocks) if need and self._offset_knots_turn() and not none else []
         if outside:
             without(set(need), f"with NLGEOM, contact or a material that yields such a deck is known to run with them "
                                f"only where its steps are plain, and this one has {'; '.join(outside)}. ccx may then stop "
                                f"with too many cutbacks where the deck runs without them. Load and support the shells "
                                f"in one *STATIC step that ramps, or model them at their midsurface.")
-        if need and self._offset_knots_turn():
+        if need and self._offset_knots_turn() and not none:
             eliminated = self._first_equation_nodes(blocks)
             weighed = self._knot_levers(set(need), blocks)
             without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
@@ -42044,10 +42052,8 @@ class _Constraints:
                 f"it acts at the node, on the shell's reference surface, in ccx at the midsurface of a plain "
                 f"shell node, as without an offset (a strip pinned at its ends: 0.0156 for 0.0062, measured on "
                 f"Abaqus 2026)")
-        if self._explicit_deck or self._u1:
-            why = "they stop ccx's explicit solver" if self._explicit_deck else \
-                "ccx stops on them in a model with U1 beams"
-            self.report.warn(f"{what}. The knot beams that would put it at the node were not added: {why}. "
+        if none:
+            self.report.warn(f"{what}. The knot beams that would put it at the node were not added: {none}. "
                              f"Model the shell at its midsurface, or its parts as solids.", once=True)
             self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)")
             return
@@ -42065,7 +42071,9 @@ class _Constraints:
                             "through: a strip held off its midsurface bends one way under a push along it, a load may "
                             "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
                             "(solids held on the same face may stop there too). With elastic materials a *DYNAMIC, "
-                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step." if self._offset_knots_turn() else
+                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step."
+                            " If ccx stops in a step all the same, convert again with --offset-at-midsurface: these nodes then "
+                            "act at the midsurface, as without the beams, and the report flags it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
                             "section, not the support's own value: they differ along the shell where it turns.")
                          + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
@@ -63572,13 +63580,15 @@ class Options:
 
     def __init__(self, solid_dof: bool = False, approximate: bool = False,
                  abaqus_umat: bool = False, ccx_version: Optional[str] = None,
-                 max_ply_elements: int = PLY_SPLIT_LIMIT, brief: bool = False) -> None:
+                 max_ply_elements: int = PLY_SPLIT_LIMIT, brief: bool = False,
+                 offset_at_midsurface: bool = False) -> None:
         self.solid_dof = solid_dof
         self.approximate = approximate
         self.abaqus_umat = abaqus_umat
         self.ccx_version = ccx_version      # the ccx the deck is for (CCX_VERSIONS; None: the default)
         self.max_ply_elements = max_ply_elements     # (0: no limit)
         self.brief = brief          # Report.console() gives each message's first sentence only
+        self.offset_at_midsurface = offset_at_midsurface     # (no knot beams on shells with an OFFSET)
 
 
 class Result:
@@ -63614,25 +63624,25 @@ def _result(blocks: List[Block], report: Report, options: Options) -> Result:
 
 def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
                  abaqus_umat: bool = False, ccx_version: Optional[str] = None,
-                 max_ply_elements: int = PLY_SPLIT_LIMIT) -> Result:
+                 max_ply_elements: int = PLY_SPLIT_LIMIT, offset_at_midsurface: bool = False) -> Result:
     """One-call module API: convert an Abaqus deck file to CalculiX text (for ccx
     ``ccx_version``, one of CCX_VERSIONS; None: CCX_TARGET_DEFAULT)."""
     report = Report()
     blocks = read_blocks(path, report)
     return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
-                                           max_ply_elements))
+                                           max_ply_elements, offset_at_midsurface=offset_at_midsurface))
 
 
 def convert_text(text: str, solid_dof: bool = False, base_dir: str = ".",
                  approximate: bool = False, abaqus_umat: bool = False,
                  ccx_version: Optional[str] = None, max_ply_elements: int = PLY_SPLIT_LIMIT,
-                 name: str = "<text>") -> Result:
+                 name: str = "<text>", offset_at_midsurface: bool = False) -> Result:
     """Convert Abaqus deck text (for ccx ``ccx_version``, as convert_file); ``*INCLUDE`` paths
     resolve relative to ``base_dir``, and the report names the text ``name``.  Writes no file."""
     report = Report()
     blocks = read_blocks(name, report, text=text, base_dir=base_dir)
     return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
-                                           max_ply_elements))
+                                           max_ply_elements, offset_at_midsurface=offset_at_midsurface))
 
 
 def _newest_first(paths: List[str]) -> List[str]:
@@ -66030,6 +66040,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--max-ply-elements", type=int, default=PLY_SPLIT_LIMIT, metavar="N",
                     help="largest number of solids a composite continuum-shell model may be split "
                          "into, one per ply (default %(default)s; 0: no limit)")
+    ap.add_argument("--offset-at-midsurface", action="store_true",
+                    help="hold, load and join shells with an OFFSET at their midsurface, as ccx does by "
+                         "itself, not at their nodes as Abaqus does (flagged as reduced physics): for decks "
+                         "in which ccx stops on the knot beams that put them at the nodes")
     ap.add_argument("--check", action="store_true",
                     help="dry run: parse + convert + report, write nothing")
     ap.add_argument("--strict", action="store_true",

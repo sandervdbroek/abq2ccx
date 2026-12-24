@@ -79,16 +79,17 @@ entries. The GitHub release notes use the same section. A version with many chan
   too stiff, without a message. The converter now scales them. This was found by running the same
   small decks in Abaqus 2026 and in CalculiX. Results of earlier conversions of axisymmetric
   models with springs, dashpots or connectors are worth checking again.
-* **Supports and loads on shells with an offset act at the nodes.** With a section `OFFSET`, Abaqus
-  puts the nodes on a surface beside the middle of the shell, and a support or a force along the
-  shell acts there, so it also bends the shell. CalculiX took them at the middle: a strip pinned at
-  both ends bent 2.5 times too far, as if it had no offset, without a message. The converter now
-  makes them act at the nodes, also for springs, equations, couplings, point masses and surface
-  tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking again. In some models
-  this is not possible or not enough. In models with large deformation, contact or yielding, the supports and loads
-  stay at the middle where CalculiX could stop otherwise: mostly models with later steps, or with loads applied all
-  at once, and equations, ties or turned supports beside surface-to-surface contact. And two shells tied to each
-  other may have a joint that turns freely in CalculiX. The report says so and what helps.
+* **Supports and loads on shells with an offset act at the nodes.** With a section `OFFSET`, Abaqus puts the nodes
+  on a surface beside the middle of the shell, and a support or a force along the shell acts there, so it also bends
+  the shell. CalculiX took them at the middle: a strip pinned at both ends bent 2.5 times too far, as if it had no
+  offset, without a message. The converter now makes them act at the nodes, also for springs, equations, couplings,
+  point masses and surface tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking
+  again. In some models this is not possible or not enough. In models with large deformation, contact or yielding,
+  the supports and loads stay at the middle where CalculiX could stop otherwise: mostly models with later steps, or
+  with loads applied all at once, and equations, ties or turned supports beside surface-to-surface contact. And two
+  shells tied to each other may have a joint that turns freely in CalculiX. The report says so and what helps. If
+  CalculiX stops in a model whose supports do act at the nodes, the new option `--offset-at-midsurface` converts it
+  the old way, marked as such.
 * **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
   pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
@@ -220,7 +221,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and
   what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
   converter raises such a deck's limit, `INC`: every value up to 100 to 1000, a larger one to ten times itself, but
-  not in steps with `DIRECT`. New check `offset_knots_iterated`.
+  not in steps with `DIRECT`. Should ccx stop on the beams all the same, the new option `--offset-at-midsurface`
+  converts the deck without them, flagged as reduced physics; the note names it. New check `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the

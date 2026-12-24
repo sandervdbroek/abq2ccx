@@ -39444,6 +39444,45 @@ def test_drilling_rotation_held_where_shells_numbered_both_ways_meet():
     assert held("0.") and not held("0.05") and not held("1.")
 
 
+def test_offset_at_midsurface_leaves_out_the_knots_of_offset_shells():
+    # the way past a stop on such knots: as without them, warned and flagged, in every deck
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    both, plastic = "CLAMP, 1, 6\nTIP, 1, 3", "*Plastic\n1e3, 0.\n"
+    for how in (dict(), dict(head=", nlgeom"), dict(extra=plastic), dict(load="*Cload\nTIP, 1, 1.\n", bc="CLAMP, 1, 6"),
+                dict(step="Dynamic, explicit\n, 1e-4", typ="S4R")):
+        how = {"bc": both, "joint": "gap", **how}
+        knots, conv, text = _offset_strips("** apart\n", **how, offset_at_midsurface=True)
+        assert knots == [] and not conv._knot_balance and mid in conv.reduced_physics, how
+        assert ("--offset-at-midsurface leaves them out" in text) == ("explicit" not in how.get("step", "")), how
+        assert ("convert again with --offset-at-midsurface" in _offset_strips("** apart\n", **how)[2]) == (
+            "head" in how or "extra" in how), how
+    # a skin on a solid, merged with it or tied to it, and shells without an OFFSET
+    skin = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n15, 0., 0., 1.\n16, 1., 0., 1.\n17, 1., 1., 1.\n18, 0., 1., 1.\n*Element, type=C3D8, elset=B\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*Element, type=S4, elset=K\n2, {}\n*Solid Section, elset=B, material=M\n*Shell Section, "
+            "elset=K, material=M{}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{}*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
+            + _deck_step("Static", "*Dload\nK, P, 1.\n", ", nlgeom"))
+    tie = "*Surface, name=SK, type=NODE\n15\n16\n17\n18\n*Surface, name=SB\nB, S2\n*Tie, name=T1, adjust=NO\nSK, SB\n"
+    for nodes, extra, flag in (("5, 6, 7, 8", "", "shell OFFSET at nodes shared with solids (ccx joins the midsurface)"),
+                               ("15, 16, 17, 18", tie, None)):
+        deck = skin.format(nodes, ", offset=SPOS", extra)
+        assert convert_str(deck)[1].summary().knot_beams
+        _, conv, rep = convert_str(deck, offset_at_midsurface=True)
+        assert not conv.summary().knot_beams and "--offset-at-midsurface leaves " in " ".join(rep.text().split())
+        assert conv.reduced_physics and (flag is None or flag in conv.reduced_physics), conv.reduced_physics
+        plain = skin.format(nodes, "", extra)
+        assert convert_str(plain)[0] == convert_str(plain, offset_at_midsurface=True)[0]
+    # the options of the module and the command line
+    deck = skin.format("5, 6, 7, 8", ", offset=SPOS", "")
+    assert A.convert_text(deck, offset_at_midsurface=True).text != A.convert_text(deck).text
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "skin.inp")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        code, err, _ = _cli([path, "--check", "--offset-at-midsurface"])
+        assert code == 0 and "--offset-at-midsurface leaves them out" in " ".join(err.split())
+
+
 def test_drilling_rotation_held_beside_springs_and_masses():
     # ccx's springs and masses act on no rotation: a strip with a *MASS or a SPRING1 on its held nodes stopped
     # under NLGEOM and yielding.  What acts on the turn itself is an equation, and leaves it free

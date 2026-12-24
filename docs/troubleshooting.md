@@ -93,6 +93,15 @@ temperature. It does not do so for `*TEMPERATURE, FILE=`: ccx reads `FILE=` as a
 heat-transfer or coupled step, prescribe temperatures with `*BOUNDARY` on DOF 11; the
 converter comments `*TEMPERATURE` out there.
 
+**"Too many cutbacks" in a model with shells that have an `OFFSET`.** Supports, loads and
+connections on such shells act at the nodes, as in Abaqus, through small extra beams
+(`ABQ2CCX_KNOT`). ccx has faults of its own with them, so the converter writes them only in kinds
+of decks that ran with them; yours may still be one that does not. Convert again with
+`--offset-at-midsurface`: the nodes then act at the shell's middle, which ccx does by itself, and
+the report flags the result, since a support or a force along the shell no longer bends it. A
+strip pushed along its supports can also snap through, which stops solids too
+([compatibility](compatibility.md#offset-knots-iterated)).
+
 **"Job killed" without an error.** Usually out of memory (forum rule of thumb: ~32 GB for
 ~1 M equations).
 
