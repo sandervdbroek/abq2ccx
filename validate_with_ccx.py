@@ -26136,8 +26136,8 @@ def check_abaqus_axi_spring(ccx, env, tmp, shared):
     if not got or "P1, 1." not in press or max(abs(ccx_ratio(u, mean) - 1) for u in got) > 3e-4:
         bad.append(f"pressure: {got} for {mean:.6g}")
     print(f"{'FAIL' if bad else 'PASS'}  abaqus_axi_spring (a ring on two springs of 100 under a ring load of 2: Abaqus "
-          f"2026 0.01, reference case axi_spring): {len(runs) - len(bad)} of {len(runs)} spring, connector and dashpot "
-          f"forms right, at most {worst[1]:.2f} of their tolerance off ({worst[0]}); under a pressure "
+          f"2026 0.01, reference case axi_spring): {len(runs) + 1 - len(bad)} of {len(runs) + 1} right (the spring, connector "
+          f"and dashpot forms, and a pressure), at most {worst[1]:.2f} of their tolerance off ({worst[0]}); under a pressure "
           f"{got[0] if got else math.nan:.6g}, the mean of Abaqus' {mean:.6g}" + (f"; {'; '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
