@@ -16306,6 +16306,23 @@ def check_joined_couplings(ccx, env, tmp, shared):
         good = err < least and not conv.reduced_physics
         ok = ok and good
         out.append(f"{label} {err:.1e}" + ("" if good else " (off)"))
+    # a section held by springs on the joined node alone: that node moves by force / stiffness, whatever the body.
+    # Its reference node's motions out of the plane, held by nothing, stopped ccx (exit 201, 255)
+    for typ, dofs in (("CPS4", {1: 0.04, 2: -0.01}), ("CAX4", {2: -0.01})):      # (a ring resists radially itself)
+        text = joined_plane_couplings_decks(typ)[0].replace("*BOUNDARY\n5, 1, 2\n2, 1\n", "").replace("*STEP\n", "".join(
+            f"*ELEMENT, TYPE=SPRING1, ELSET=G{d}\n70{d}, 101\n*SPRING, ELSET=G{d}\n{d}\n{k}\n"
+            for d, k in ((1, "50."), (2, "100."), (6, "300."))) + "*NSET, NSET=NJ\n101\n*STEP\n").replace(
+            "NODE PRINT, NSET=NALL", "NODE PRINT, NSET=NJ")
+        path = os.path.join(tmp, f"joined_{typ}_on_springs.inp")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        _, conv = convert(path, path[:-4] + "_now.inp")
+        d, status, _ = run_ccx(ccx, env, path[:-4] + "_now.inp")
+        u = dat_displacements(os.path.join(d, "job.dat")).get(101) if status == "solved" else None
+        shutil.rmtree(d, ignore_errors=True)
+        good = u is not None and not conv.reduced_physics and all(abs(u[q - 1] / x - 1) < 1e-4 for q, x in dofs.items())
+        ok = ok and good
+        out.append(f"{typ} on springs {status if u is None else f'{u[1]:.5g}'} (-0.01)" + ("" if good else " (off)"))
     print(f"{'PASS' if ok else 'FAIL'}  joined_couplings (against the constraints written out, largest difference, of the "
           f"largest displacement): " + ", ".join(out))
     return 0 if ok else 1

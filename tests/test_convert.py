@@ -39592,6 +39592,26 @@ def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
                 assert turned == {True: 3, False: 1}["MPC" in link] + (3 if "*KINEMATIC" in kinds else 0)
 
 
+def test_joined_reference_nodes_of_a_plane_model_stay_in_its_plane():
+    # free, their motions out of the plane left a spring at the other node of the rigid link without stiffness
+    # there: ccx stopped (exit 255)
+    import validate_with_ccx as V
+    held = lambda body: {(r[0][0], r[0][1]) for r in _equation_terms(body) if len(r) == 1}  # noqa: E731
+    spring = "*ELEMENT, TYPE=SPRING1, ELSET=G\n701, 101\n*SPRING, ELSET=G\n2\n100.\n"
+    beam = "*MPC\nBEAM, 101, 100\n"
+    for typ in ("CPS4", "CAX4"):
+        deck = V.joined_plane_couplings_decks(typ)[0]
+        body, conv, rep = convert_str(deck.replace("*STEP\n", spring + "*STEP\n"))
+        (rot,) = {int(r) for r in re.findall(r"REF NODE=100, ROT NODE=(\d+)", body)}
+        assert {(100, 3), (rot, 1), (rot, 2)} <= held(body) and not conv.reduced_physics and "Plane model" not in rep.text(), typ
+        # a kinematic coupling between the two carries these motions itself: no condition is left without a DOF
+        body, conv, rep = convert_str(deck.replace(beam, "*SURFACE, TYPE=NODE, NAME=T\n101,\n*COUPLING, CONSTRAINT NAME=T, "
+                                                   "REF NODE=100, SURFACE=T\n*KINEMATIC\n"))
+        assert (100, 3) in held(body) and not conv.reduced_physics and "[WARN" not in rep.text(), typ
+        # nothing but loads and supports on the reference nodes: no such condition
+        assert not {n for n, d in held(convert_str(deck.replace(beam, ""))[0]) if d == 3}, typ
+
+
 def test_rotation_tie_without_a_free_dof_is_flagged():
     # three of the four nodes of a coupling held along z: ccx's kinematic card eliminates the
     # rotations of its reference node, and no DOF is left to tie the second one by.  The tie was

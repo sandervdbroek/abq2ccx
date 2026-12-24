@@ -35302,6 +35302,17 @@ class _Constraints:
             rows = self._ccx_dependent_order(rows, fr)
         if plan.get("tree"):
             rows = []
+        # a 2-D model's reference node stays in the plane.  Only a rigid body it belongs to, or an equation, can
+        # ask for its other motions: free, they leave a spring at the body's other nodes without stiffness there
+        # (probed: a ring joined by an *MPC BEAM to a node on springs, exit 255)
+        flat = plan["two_d"] and bool(plan["others"] - {"distributing", "bc", "load"})
+
+        def level(n: int, e: Vec) -> List[Tuple[int, int, float]]:
+            row = self._dir_terms(n, e, plan=True)
+            self._flat_holds.add(frozenset((q, d) for q, d, _c in row))
+            return row
+        if flat:
+            rows.append(level(ref, unit[2]))
         if not plan["rots"]:
             return rows or self._tree_rows(plan, None, [])
         if plan["carrier"] == "rot":
@@ -35321,6 +35332,8 @@ class _Constraints:
             rot_rows.append(by_size(head) + members(c, 1))
         if isinstance(own, tuple) and plan["axes"] is None:
             rot_rows = self._ccx_dependent_order(rot_rows, own)
+        if flat and not off:
+            rot_rows += [level(tgt, e) for e in unit[:2]]
         return rows + rot_rows
 
     # (_coupling_tree) the coupling nodes of a cluster and the clusters of the next one up, and
@@ -56151,12 +56164,13 @@ class _PostPasses:
         and 2 of the ROT NODE are held; the reference node of a *KINEMATIC coupling, unless its
         DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, the deck's own) unless those that
         share a free DOF 3 are as many as those DOFs.  Not on a *TIE, nor on a distributing coupling
-        (no equation in DOF 3 in a plane model).  Holding DOFs 3 to 5 of the reference node, or DOF 3
-        of a node of the equation, solves each."""
+        (its equations hold its reference node in the plane, and a body on that: _distributing_rows).
+        Holding DOFs 3 to 5 of the reference node, or DOF 3 of a node of the equation, solves each."""
         if not nodes:
             return
         held, by_step = self._held_dofs(deck)
         held = set.intersection(*by_step) if by_step else held
+        level = held | {terms[0][:2] for terms in eqs if len(terms) == 1}
         found: Dict[Tuple[str, str], List[int]] = {}    # (what is wrong, the cure) -> nodes
         push = "a *CLOAD acts on it out of the plane", "hold its DOF 3"
         found[push] = [n for n in sorted(loaded & nodes) if (n, off[n]) not in held]
@@ -56174,7 +56188,7 @@ class _PostPasses:
                 turn = {(r, 3)} | ({(int(rot), 1), (int(rot), 2)} if rot.isdigit() else set())
                 case = ("it lies on a *RIGID BODY or *MPC BEAM",
                         "hold DOFs 3 to 5 of the body's reference node (of the *MPC BEAM's second node)")
-            if turn - held:
+            if turn - level:
                 found.setdefault(case, []).extend(sorted(on & nodes))
         # (each equation's DOFs out of the plane, a helper node's any: a coupling's rotations)
         flat = [{(n, d) for n, d, _c in terms if d == off.get(n, 3) or n not in self._deck_ids[0]}
@@ -58826,9 +58840,10 @@ class _PostPasses:
             # (without what rounding leaves, as of an axis that is level but for its last digit: the
             # condition on the first DOF went to the one of such a term, which it held then)
             core = {q: v for q, v in (res or {}).items() if abs(v) > rtol}
+            flat = frozenset(dofs) in self._flat_holds      # (_distributing_rows: that may be left out)
             if res is not None and all(q in held for q in core):
                 # (0 = 0 in every step)
-                redundant += 1
+                redundant += not flat
                 continue
             glob = inside.reduce(expand(coef)) if inside is not None else None
             rigid = any(q in fixed or q in bodily for q in coef)
@@ -58870,7 +58885,7 @@ class _PostPasses:
                 if alt is None:                         # (with nodes for them: one_each; or by a small one)
                     alt = choose(able, res, res, glob, True, 1e-6 if several else 0.0)
             # (a DOF whose BCs can just go first, then one whose BCs move)
-            rel = None if alt is not None or res is None else \
+            rel = None if alt is not None or res is None or flat else \
                 next((k for move in (False, True) for k in order + [q for q in res if q not in present]
                       if k in core and release_to(k, core, move) is not None and
                       (k not in present or k not in twice and abs(coef[k]) > tol)),
@@ -58882,7 +58897,7 @@ class _PostPasses:
                 accept(alt, pick, res, glob)
                 mine.add((alt[0], pick or alt[1]))
                 bodily.update([alt] if rigid else [])
-                linear += rigid and form is res
+                linear += rigid and form is res and not flat
                 by_dep[alt] = e
                 final[e] = one_each([(alt[0], alt[1], f"{form[alt]:.12g}")] +
                                     [(q[0], q[1], f"{c:.12g}") for q, c in form.items() if q != alt])
@@ -58905,6 +58920,8 @@ class _PostPasses:
                 else:
                     final[e] = one_each([(rel[0], rel[1], f"{res[rel]:.12g}")] +
                                         [(q[0], q[1], f"{c:.12g}") for q, c in res.items() if q != rel])
+            elif flat:
+                pass
             elif len(terms) == 2 and (frozenset(dofs) in self._gen_ties or frozenset(dofs) in self._local_ties):
                 if any(k in spc for k in dofs):
                     dropped += 1
@@ -60730,6 +60747,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._shy_knots: set = set()    # knots no equation should eliminate (_settle_dependents)
         self._bare_knots: set = set()   # nodes that get none of those (_convert_with_knots)
         self._lost_knots: set = set()   # those of _offset_dof_knots that an equation eliminates
+        self._flat_holds: set = set()   # equations that only keep a 2-D reference node in its plane (their DOFs)
         self._dense_nodes: set = set()  # distributing couplings of these not through groups of nodes (likewise)
         # the counterweight beams' (elset, section direction 1, OFFSET1) (_plan_offset_knot_balance)
         self._knot_balance: List[Tuple[str, str, str]] = []

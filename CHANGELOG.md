@@ -205,6 +205,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     and z, which do not exist there, stopped ccx in two cases: a coupling joined to another one or to a
     rigid body ("dependent side of a MPC and a SPC"), and a spring on the reference node (exit 255).
     Both now give the result of the constraints written out, to ccx's own accuracy on such elements.
+    Where a rigid link, a tie or equations join the reference node to others, those motions are set to
+    zero, in plane models too: left free, a spring at the other node stopped ccx (exit 255). A body that
+    such a spring alone holds now moves by force / stiffness. ccx can still stop on a spring at the reference
+    node of a rigid body or a kinematic coupling in a 2-D model: warned, with what to hold.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
