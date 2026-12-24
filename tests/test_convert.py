@@ -39683,6 +39683,25 @@ def test_transform_axes_given_with_few_digits():
                    for i in range(3) for j in range(3))
 
 
+def test_nodes_in_two_rigid_constraints():
+    # ccx lets a node follow the first body it is in: the second one came loose there, without a message.
+    # Joined reference nodes make its rows hold anyway
+    flag, beam = "nodes in two rigid constraints that follow one of them only", lambda a, b: ("BEAM", 900 + a, 900 + b)
+    for kinds, links, loose in (("KK", [], 5), ("RK", [], 5), ("KK", [beam(2, 1)], 0), ("KR", [beam(1, 2)], 0),
+                                ("KKK", [beam(2, 1)], 5), ("KKK", [beam(2, 1), beam(3, 1)], 0), ("KDK", [], 0)):
+        faces = (BLOCK_BOTTOM, BLOCK_SIDE, lambda i, j, k: k == 2)[:len(kinds)]
+        for turned in ((), (902,)):
+            deck, want, coupled = _joined_block((3, 2, 2), faces, kinds, links, turned)
+            body, conv, rep = convert_str(deck)
+            short = len(_constraints_on(want, coupled)) - len(_constraints_on(_ccx_constraints(body), coupled))
+            assert short == loose and (flag in conv.reduced_physics) == bool(loose), (kinds, links, short)
+            assert ("nothing else joins these" in rep.text()) == bool(loose)
+    # both held: nothing is lost
+    held = "*BOUNDARY\n901, 1, 6\n902, 1, 6\n"
+    deck = _joined_block((3, 2, 2), (BLOCK_BOTTOM, BLOCK_SIDE), "KK", [], (), "*STEP\n*STATIC\n" + held + "*END STEP\n")[0]
+    assert flag not in convert_str(deck)[1].reduced_physics
+
+
 def test_redundant_equation_with_rounded_coefficients_leaves_nothing():
     # the third equation is the sum of the first two but for coefficients off by 1e-10: its rest is no
     # equation for DOF 4 of node 1; a true term beside larger ones stays

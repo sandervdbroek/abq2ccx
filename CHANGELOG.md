@@ -186,6 +186,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     reference node belongs to solid elements and a `*BOUNDARY` or a moment acts on its rotation; some rotations
     in such axes under `NLGEOM`, which Abaqus turns with the reference node, are warned of and flagged
     instead.
+  * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
+    the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
+    Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
+    warns and sets the reduced-physics flag. Abaqus/Standard does not allow such decks.
   * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
     ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 

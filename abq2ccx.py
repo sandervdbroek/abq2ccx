@@ -56800,7 +56800,56 @@ class _PostPasses:
             again = out if local is None else self._settled_dependents(local)
             out = self._settled_dependents(deck, True) if isinstance(again, dict) else again
         assert isinstance(out, EmittedDeck)
+        self._warn_shared_members(out)
         return out
+
+    # the members of two of the deck's *RIGID BODY / *KINEMATIC cards, and what tells how they are held
+    _shared_members: Optional[Tuple[List[Tuple[tuple, List[int]]], Dict[int, tuple], Dict[Tuple[int, int], str],
+                                    Dict[int, Tuple[Vec, Vec, Vec]], set, set]] = None
+
+    def _warn_shared_members(self, deck: EmittedDeck) -> None:
+        """Warn of nodes in two rigid bodies or kinematic couplings that nothing else holds together.
+
+        rigidmpc.f leaves out a member that another constraint has eliminated already: the node follows the
+        first body, and the second one is not attached there (probed: a block with two kinematic couplings
+        that share a line of nodes 1.6 % off; at most a '*WARNING reading *RIGID BODY' from ccx).  The rows
+        ccx leaves out hold anyway where the reference nodes are joined: they are put in terms of the
+        deck's equations, conditions and other bodies, for three members not on one line."""
+        if self._shared_members is None:
+            return
+        pairs, follows, busy, taxes, transformed, spc = self._shared_members
+        eqs = [{(n, d): pf(c) for n, d, c in terms} for _ci, terms in self._emitted_equations(deck)]
+        xyz, probes = self.geom.nodes, []
+        for body, nodes in pairs:
+            nodes = [n for n in nodes if n in xyz]
+            a = nodes[0] if nodes else 0
+            b = max(nodes, key=lambda n: math.dist(xyz[n], xyz[a]), default=0)
+            c = max(nodes, key=lambda n: math.dist(xyz[n], xyz[a]) + math.dist(xyz[n], xyz[b]), default=0)
+            for n in dedup([a, b, c]) if nodes else ():
+                rows = self._ccx_rows([(n, 1)], {n: body}, busy, taxes, transformed)
+                probes += [(n, body[1], follows[n][1], row) for (m, d), (_at, row, _whole) in rows.items()
+                           if m == n and (d < 3 or not self._in_plane())]
+        if not probes:
+            return
+        held = SolvedEquations([self.EQUATION_WORK])
+        for k in sorted(spc):
+            held.last = {}
+            held.accept(k, {k: 1.0})
+        rows = self._ccx_rows(dedup([q for row in (*eqs, *(p[3] for p in probes)) for q in row]), follows, busy, taxes, transformed)
+        for row in (*(row for _at, row, _whole in rows.values()), *eqs):
+            left = held.reduce(row)
+            if left:
+                held.accept(max(left, key=lambda q: abs(left[q])), left)
+        for n, one, other, row in probes:
+            left = held.reduce(row)
+            if left and max(map(abs, left.values())) > 1e-7:
+                self.report.warn(f"Node {n} is in two rigid constraints (*RIGID BODY, *KINEMATIC coupling), of the "
+                                 f"reference nodes {other} and {one}, and nothing else joins these: ccx lets "
+                                 f"such a node follow the first one only, and the second one is not attached "
+                                 f"there. Abaqus/Standard does not allow a coupling node in two of them. Join "
+                                 f"the reference nodes by an *MPC BEAM, or put all the nodes in one of the two.", once=True)
+                self._reduces("nodes in two rigid constraints that follow one of them only")
+                return
 
     def _with_local_nodes(self, deck: EmittedDeck, nodes: Dict[int, Tuple[Vec, Vec, Vec]]) -> Optional[EmittedDeck]:
         """``deck`` with the translations of ``nodes`` (their *TRANSFORM's axes) on nodes of their own: DOFs
@@ -56962,6 +57011,15 @@ class _PostPasses:
         # ... and the constraints on a member: (the card's place in the deck, reference node, node and
         # offset of the DOFs of its rotation, the coupled translations and their axes)
         follows: Dict[int, Tuple[int, int, int, int, set, Union[None, str, Tuple[Vec, Vec, Vec]]]] = {}
+        shared: "OrderedDict[Tuple[int, int], Tuple[tuple, List[int]]]" = OrderedDict()
+
+        def follow(m: int, body: Tuple[int, int, int, int, set, Union[None, str, Tuple[Vec, Vec, Vec]]]) -> None:
+            """Member ``m`` follows the first ``body`` ccx reads that holds it; ``shared``: (that one,
+            another one) -> (the other one, the members both hold in all translations)."""
+            a, b = sorted((follows.get(m, body), body), key=lambda t: t[0])
+            follows[m] = a
+            if a[1:4] != b[1:4] and len(a[4]) == len(b[4]) == 3:
+                shared.setdefault((a[0], b[0]), (b, []))[1].append(m)
         for ci, card in enumerate(cards):
             kw, params = card.keyword, card.params
             if kw in ("STEP", "END STEP"):
@@ -57015,7 +57073,7 @@ class _PostPasses:
                     if str(m) not in (ref, rot):
                         busy.update({(m, d): "*RIGID BODY" for d in (1, 2, 3)})
                         if isint(ref) and isint(rot):
-                            follows.setdefault(m, (ci, int(ref), int(rot), 0, {1, 2, 3}, None))
+                            follow(m, (ci, int(ref), int(rot), 0, {1, 2, 3}, None))
             elif kw == "COUPLING" and ci + 1 < len(cards) and \
                     cards[ci + 1].keyword in ("KINEMATIC", "DISTRIBUTING"):
                 ref = (params.get("REF NODE") or "").strip()
@@ -57040,7 +57098,7 @@ class _PostPasses:
                     if m != int(ref):
                         busy.update({(m, d): "*KINEMATIC coupling" for d in elim})
                         # (readinput.c: ccx reads the *COUPLING cards before the rest of the deck)
-                        follows.setdefault(m, (ci - len(cards), int(ref), int(ref), 3, dofs & {1, 2, 3}, frame))
+                        follow(m, (ci - len(cards), int(ref), int(ref), 3, dofs & {1, 2, 3}, frame))
             elif kw == "MPC":
                 for j in card.rows:
                     f = fields(j)
@@ -57066,15 +57124,16 @@ class _PostPasses:
                              once=True)
         self._ccx_eliminated = set(busy) | taken_too
         eqs = self._emitted_equations(deck)
-        if not eqs:
-            self._warn_explicit_mpcs([], set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
-            return deck
         # the local axes of the transformed nodes (ccx reads any TYPE but C as rectangular)
         taxes: Dict[int, Tuple[Vec, Vec, Vec]] = {}
         for n, tc in tcard.items():
             ax = self._transform_axes(n, *tc) if tc and n in self.geom.nodes else "?"
             if not isinstance(ax, str):
                 taxes[n] = ax
+        self._shared_members = (list(shared.values()), follows, busy, taxes, transformed, spc) if shared else None
+        if not eqs:
+            self._warn_explicit_mpcs([], set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
+            return deck
         taken = spc | set(busy) | taken_too
         # a local DOF of a transformed node mixes its global DOFs: none of them can be
         # eliminated here where ccx's own constraints eliminate one of those, or the axes are
