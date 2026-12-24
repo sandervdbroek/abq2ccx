@@ -42994,17 +42994,22 @@ class _Loads:
                                  "nonlinearity by default; ccx does not).", once=True)
         if proc == "MODAL DYNAMIC":
             self._modal_increments(proc_block, cur.ccx_period, params)
-        if self._knot_balance and proc in ("STATIC", "DYNAMIC") and not cur.perturbation and not explicit:
+        if self._knot_balance and proc in ("STATIC", "DYNAMIC") and not cur.perturbation and not explicit and \
+                not (proc_block is not None and proc_block.has("DIRECT")):      # (DIRECT: no cutbacks)
             # the turning knots of offset shells (_plan_offset_knot_balance) cost cutbacks: a yielding strip that
             # took 4 increments takes 16 to 115 with them, and ran on to the right value past INC (probed)
             try:
                 inc = int(float(params.get("INC") or 100))
             except ValueError:
                 inc = 100
-            params["INC"] = str(max(1000, 10 * inc))
-            self.report.note("*STEP: INC= raised to ten times the deck's limit, at least 1000: with knot beams on "
-                             "shells with an OFFSET ccx may cut its increments back more often, and it stops at INC "
-                             "(default 100). It is a limit only, and changes no result.", once=True)
+            most = max(inc, min(max(1000, 10 * inc), 2147483647))       # (ccx reads a 4-byte integer)
+            if most > inc:
+                params["INC"] = str(most)
+                self.report.note(f"*STEP: INC={most} written for the deck's limit of {inc}: with knot beams on shells "
+                                 f"with an OFFSET ccx may cut its increments back more often, and it stops at INC. Every "
+                                 f"limit up to 100, ccx's default, becomes 1000, a larger one ten times itself; not in steps with "
+                                 f"DIRECT. It changes no result, but a step that would have ended at a small INC on purpose "
+                                 f"runs on.", once=True)
         if proc == "VISCO":                         # (handle_visco writes the capped card)
             self._visco_capped = (proc_block, self._creep_visco(proc_block, params))
         if proc == "DYNAMIC" and proc_block is not None and "AMPLITUDE" not in params and \

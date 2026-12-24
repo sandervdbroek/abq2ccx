@@ -219,8 +219,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip pushed along its
   supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and
   what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
-  converter raises such a deck's limit, `INC`, to ten times its value, at least 1000. New check
-  `offset_knots_iterated`.
+  converter raises such a deck's limit, `INC`: every value up to 100 to 1000, a larger one to ten times itself, but
+  not in steps with `DIRECT`. New check `offset_knots_iterated`.
 * **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
   such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
   stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the

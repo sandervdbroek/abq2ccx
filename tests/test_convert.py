@@ -39399,10 +39399,18 @@ def test_increment_limit_raised_where_the_knots_of_offset_shells_turn():
     # yielding strips took 16 to 115 increments with the knots for 4 without, and stopped at INC
     both = "CLAMP, 1, 6\nTIP, 1, 3"
     for head, extra, want in ((", nlgeom", "", "1000"), (", nlgeom, inc=500", "", "5000"), (", inc=20", "*Plastic\n1e3, 0.\n", "1000"),
-                              (", inc=20", "", "20"), (", nlgeom, inc=20, amplitude=STEP", "", "20")):
+                              (", inc=20", "", "20"), (", nlgeom, inc=20, amplitude=STEP", "", "20"),
+                              # ccx reads INC into four bytes; a larger one of the deck's stays as it is
+                              (", nlgeom, inc=999999999", "", "2147483647"), (", nlgeom, inc=3000000000", "", "3000000000")):
         body = _offset_strips("** apart\n", both, head=head, extra=extra, joint="gap", out=True)
         step = next(l for l in body.splitlines() if l.startswith("*STEP"))
         assert re.search(r"INC=(\d+)", step)[1] == want, (head, extra, step)
+    # fixed increments are not cut back (contact: DIRECT leaves the deck its knots there)
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nC1, C2\n")
+    for step, want in (("Static, direct\n0.1, 1.", "20"), ("Static\n0.1, 1.", "1000")):
+        body = _offset_strips("** apart\n", both, step=step, head=", inc=20", extra=pair, joint="gap", out=True)
+        assert "ABQ2CCX_KNOT_B1" in body and f"INC={want}\n" in body.replace(", ", "\n"), step
 
 
 def test_knot_beams_of_both_kinds_all_get_a_section():
