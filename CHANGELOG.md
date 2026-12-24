@@ -175,8 +175,8 @@ entries. The GitHub release notes use the same section. A version with many chan
     without a degree of freedom moves there too. Axes a few 1e-6 to 1e-3 off a global one, or
     given with few digits, are used as ccx has them: it leaves shares below 1e-5 out. In 9,600
     arrangements of two hinged couplings with held rotations and axes of many kinds the converted deck
-    holds the motions that the written-out constraints hold, or is flagged (13, of which CalculiX
-    solves all but one to 2e-5).
+    holds the motions that the written-out constraints hold (6 of them carry the warning on large
+    coefficients as well).
   * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
     common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
     joined ones); under `NLGEOM` they stay flagged.
