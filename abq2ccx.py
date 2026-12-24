@@ -38731,6 +38731,12 @@ class _Constraints:
                                      "it ('add_sm_ei: coefficient should be 0', probed); it changes nothing.",
                                      once=True)
             it["bcs"], it["eqs"], it["live"] = bcs, eqs, live
+            if it["a"] in self._transformed or it["b"] in self._transformed:
+                at = {n: carrier(n) or (n, 4) for n in (it["a"], it["b"]) if n is not None}
+                self._conn_whole_rows += [{(n, d) if d <= 3 else (at[n][0], at[n][1] + d - 4): v
+                                           for (n, d), v in rw.items()} for rw in rows_of(it, a_turns)]
+                self._conn_whole_for.update(frozenset(t[:2] for t in eq) for eq in eqs)
+                self._conn_whole_for.update(frozenset([k]) for k in bcs if k not in self._conn_bc_dofs)
             it["local"] = reduced or any(is_local(k) for k in bcs)
 
     # -- rigid couplings on shell / beam nodes ---------------------------------
@@ -56914,7 +56920,12 @@ class _PostPasses:
         """The deck with the eliminated term of each *EQUATION chosen (_settled_dependents).  Where ccx
         would not get through equations on nodes with a *TRANSFORM, on the deck with those nodes' local
         translations on nodes of their own (_with_local_nodes), if it gets through that one."""
+        self._tilts_held = False
         out = self._settled_dependents(deck)
+        if isinstance(out, list):               # (what a slightly tilted axis holds: _held_by_tilts)
+            deck.insert_before(deck.steps[0].head, ["*EQUATION"] + out)
+            deck = deck.edited()
+            out = self._settled_dependents(deck)
         if isinstance(out, dict):
             local = self._with_local_nodes(deck, out)
             again = out if local is None else self._settled_dependents(local)
@@ -56922,6 +56933,56 @@ class _PostPasses:
         assert isinstance(out, EmittedDeck)
         self._warn_shared_members(out)
         return out
+
+    _tilts_held = False         # _held_by_tilts has looked at the deck
+
+    def _held_by_tilts(self, axes: Dict[Tuple[int, int], Tuple[Vec, Vec, Vec]], taxes: Dict[int, Tuple[Vec, Vec, Vec]],
+                       spc: set, held: set, rows: List[Dict[Tuple[int, int], float]]) -> List[str]:
+        """The lines of equations for the motions that the deck's constraints hold only by a *TRANSFORM axis
+        a little off a global one (``axes``: the deck's, of the conditions on nodes where level_frame changed
+        them).
+
+        ccx has shares below 1e-5 in its conditions and not in its equations.  Two conditions and a
+        hinge that hold one rotation three times with level axes hold a second one with an axis
+        1e-6 off: the equation it takes was left out as one the others imply, and the parts turned
+        freely (probed: 1e11 for 0.01).  The conditions ``spc`` (``held``: at zero in every step) and the
+        equations ``rows`` (in global DOFs) are reduced with the level axes and with the deck's: what is
+        nothing with the former only is an equation."""
+        level, exact = SolvedEquations([self.EQUATION_WORK]), SolvedEquations([self.EQUATION_WORK])
+        found: List[Dict[Tuple[int, int], float]] = []
+
+        def put(into: SolvedEquations, row: Dict[Tuple[int, int], float]) -> Dict[Tuple[int, int], float]:
+            left = into.reduce(row) or {}
+            if left:
+                big = max(map(abs, left.values()))
+                into.accept(max(left, key=lambda q: (q[0] in taxes and abs(left[q]) > 1e-3 * big, abs(left[q]))), left)
+            return left
+
+        def condition(k: Tuple[int, int], ax: Optional[Tuple[Vec, Vec, Vec]]) -> Dict[Tuple[int, int], float]:
+            return {(k[0], g + 1): c for g, c in enumerate(ax[k[1] - 1]) if c} if ax and k[1] <= 3 else {k: 1.0}
+        for one, other in [(condition(k, taxes.get(k[0])), condition(k, axes.get(k, taxes.get(k[0]))))
+                           for k in sorted(spc)] + [(r, r) for r in rows]:
+            left = put(exact, other)
+            if not put(level, one) and left:
+                big = max(map(abs, left.values()))
+                if big > 1e-8 * max(map(abs, other.values())):
+                    found.append({q: c / big for q, c in left.items() if abs(c) > 1e-5 * big})
+        if not found or min(level.work[0], exact.work[0]) < 0:
+            return []
+        n, d = max(found[0], key=lambda q: abs(found[0][q]))
+        what = f"{len(found)} motion(s) of the joined nodes (the first: node {n} DOF {d})"
+        if spc != held or any(q[0] in taxes and q[1] <= 3 for row in found for q in row):
+            self.report.warn(f"*TRANSFORM: an axis less than 1e-5 off a global one, with conditions that not every "
+                             f"step holds at zero, is all that holds {what}. ccx leaves such a share out of its "
+                             f"equations, and nothing holds that motion there. Give the axes exactly, or hold the "
+                             f"motion by a condition of its own.", once=True)
+            self._reduces("motions held only by a slightly tilted *TRANSFORM axis")
+            return []
+        self.report.warn(f"*TRANSFORM: an axis less than 1e-5 off a global one is all that holds {what}: conditions "
+                         f"and constraints that would hold one motion twice with exact axes. Held by "
+                         f"{'an equation' if len(found) == 1 else 'equations'} here, as the deck has it. If "
+                         f"that tilt is rounding, give the axes exactly: the motion is free then.", once=True)
+        return [x for row in found for x in equation_rows([(q[0], q[1], f"{c:.9g}") for q, c in by_magnitude(row)])]
 
     # the members of two of the deck's *RIGID BODY / *KINEMATIC cards, and what tells how they are held
     _shared_members: Optional[Tuple[List[Tuple[tuple, List[int]]], Dict[int, tuple], Dict[Tuple[int, int], str],
@@ -57048,7 +57109,8 @@ class _PostPasses:
                          "parallel in it (probed)." + (" ccx prints the reactions there." if moved else ""), once=True)
         return self._with_equations(deck, eqs, final, swap)
 
-    def _settled_dependents(self, deck: EmittedDeck, last: bool = False) -> Union[EmittedDeck, Dict[int, Tuple[Vec, Vec, Vec]]]:
+    def _settled_dependents(self, deck: EmittedDeck, last: bool = False
+                            ) -> Union[EmittedDeck, List[str], Dict[int, Tuple[Vec, Vec, Vec]]]:
         """_chosen_dependents, again where that asks for another choice (once, then the better one)."""
         out = self._chosen_dependents(deck, last)
         while isinstance(out, tuple):
@@ -57057,7 +57119,8 @@ class _PostPasses:
 
     def _chosen_dependents(self, deck: EmittedDeck, last: bool, prefer: Optional[set] = None,
                            worst: Optional[Tuple[int, float]] = None
-                           ) -> Union[EmittedDeck, Tuple[Optional[set], Tuple[int, float]], Dict[int, Tuple[Vec, Vec, Vec]]]:
+                           ) -> Union[EmittedDeck, List[str], Tuple[Optional[set], Tuple[int, float]],
+                                      Dict[int, Tuple[Vec, Vec, Vec]]]:
         """Choose the eliminated (first) term of every *EQUATION of the converted deck.
 
         ccx eliminates an equation's first DOF and stops when that DOF also has a *BOUNDARY
@@ -57088,6 +57151,7 @@ class _PostPasses:
         taken if it is better.  Not always the DOFs with the largest coefficients: those are the
         reference nodes', and each node that follows one then holds all of the terms it is put in terms
         of (probed: 300 coupled nodes with 100 terms each, 26 s for 0.5 s in ccx).
+        Lines of equations that the deck needs beside its own are returned first (_held_by_tilts).
         Without ``last``, the nodes with a *TRANSFORM that _with_local_nodes can take out are returned
         where ccx does not get through the equations (_solve_cycles) or one is left without a DOF."""
         cards, out = deck.cards, deck.lines
@@ -57251,7 +57315,7 @@ class _PostPasses:
             if not isinstance(ax, str):
                 taxes[n] = ax
         self._shared_members = (list(shared.values()), follows, busy, taxes, transformed, spc) if shared else None
-        if not eqs:
+        if not eqs and (self._tilts_held or not self._conn_whole_rows):
             self._warn_explicit_mpcs([], set(busy), turners, {n for n, d in spc if n in transformed and d <= 3})
             return deck
         taken = spc | set(busy) | taken_too
@@ -57355,6 +57419,36 @@ class _PostPasses:
         for active in self.steps.states(lambda b: valued[id(b)], blocks=bc_cards):
             steps.append({k: va for k, va in active.items() if k in eq_dofs})
         held = held or set()
+        if not self._tilts_held:
+            self._tilts_held = True
+            # (a rotation node's *TRANSFORM is written with the level axes of its reference node)
+            refs = {rot: ref for ref, rot in self._rb_rot.items() if ref in self._transformed}
+            axes = {}
+            for n in sorted({n for n, d in spc if d <= 3 and n in taxes}):
+                tc = self._transformed[refs[n]] if n in refs else tcard[n]
+                ax = "?" if tc is None or isinstance(tc, str) else self._deck_axes(refs.get(n, n), *tc)
+                if not isinstance(ax, str) and level_frame(ax) != ax:
+                    axes[n] = ax
+            if axes:
+                near = eq_dofs.union({(n, d) for n in axes for d in (1, 2, 3)}, *self._conn_whole_rows)
+                own = {k for k in spc if k[0] in axes and ((refs[k[0]], k[1] + 3) if k[0] in refs else k)
+                       in self._conn_bc_dofs}           # (the deck's: not those the converter wrote)
+                rows = [row for _at, row, _whole in self._ccx_rows(near, follows, busy, {}, set()).values()]
+                for _, terms in eqs:
+                    row: Dict[Tuple[int, int], float] = {}
+                    if frozenset(t[:2] for t in terms) in self._conn_whole_for:
+                        continue            # (written without the DOFs held: its whole rows instead)
+                    for n, d, c in terms:
+                        for g in (1, 2, 3) if n in taxes and d <= 3 else (0,):
+                            row[(n, g or d)] = row.get((n, g or d), 0.0) + pf(c) * (taxes[n][d - 1][g - 1] if g else 1.0)
+                    rows.append({q: c for q, c in row.items() if c})
+                kept = {k for k in spc if frozenset([k]) not in self._conn_whole_for}
+                more = self._held_by_tilts({k: axes[k[0]] for k in own}, taxes, kept, kept & held,
+                                           rows + self._conn_whole_rows)
+                if more:
+                    return more
+            if not eqs:
+                return self._chosen_dependents(deck, last)
         released: Dict[Tuple[int, int], Tuple[int, int]] = {}    # DOF -> itself, or where its BC went
 
         def release_to(k: Tuple[int, int], res: Dict[Tuple[int, int], float], move: bool = True
@@ -57966,8 +58060,9 @@ class _PostPasses:
         there, and the substitution never ends or ends in another model (probed: two distributing
         couplings on one node, 121 nodes a surface 4 % off, 441 without end).  A group that ccx gets
         through stays as written: cascade_left, on all constraints it leads to, as ccx has them
-        (_ccx_mpcs; ``at``: the equations' cards).  An equation it leads to that begins with a small
-        coefficient, beside which ccx's 1e-10 is not small, is scaled to 1 there first.  ``one_each``
+        (_ccx_mpcs; ``at``: the equations' cards).  Where neither form does, the equations it leads to
+        that begin with a small coefficient, beside which ccx's 1e-10 is not small, are scaled to 1
+        and it is tried again.  ``one_each``
         takes the terms of a solved equation and gives all but one local translation of a node with a
         *TRANSFORM to a node of their own: ``twins``, (node, DOF) -> that one, by an equation each
         before the others.  A group that ccx does not get
@@ -58044,12 +58139,7 @@ class _PostPasses:
                 es = frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)
                 if not tried.issuperset(es) and es not in through and not left(rows, index, group):
                     bad.append(es)
-            for e, c in [(e, c) for e, c in faint.items() if c]:    # (first those as they are, scaled to 1)
-                final[e] = [(n, d, f"{pf(v) / c:.13g}") for n, d, v in final[e] or ()]
-                solved.left[dep_of[e]] = solved.left.get(dep_of[e], c) / c
-                faint[e] = 0.0
-                news.add(e)
-            for es in bad if not news else ():
+            for es in bad:
                 if not any(es <= g for g in groups):
                     more = es.union(*[g for g in groups if g & es])
                     if not solve(more):
@@ -58067,6 +58157,21 @@ class _PostPasses:
                     size = left(rows, index, [i for i, (e, _) in enumerate(rows) if e in es], 0.0)
                     if size > best:
                         best, k = size, i
+                small = [e for e, c in faint.items() if c and not any(e in g for g in groups)] if best < 1e-4 else []
+                if small:                       # (once more, as they were, beside those scaled to 1)
+                    for g in [g for g in groups if g & es]:
+                        del groups[g]
+                        news |= g
+                        tried -= g
+                        stay = [k for k in stay if by_dep[k] not in g]
+                        for e in g:
+                            final[e] = before.pop(e, final[e])
+                    for e in small:
+                        final[e] = [(n, d, f"{pf(v) / faint[e]:.13g}") for n, d, v in final[e] or ()]
+                        solved.left[dep_of[e]] = solved.left.get(dep_of[e], faint[e]) / faint[e]
+                        faint[e] = 0.0
+                    news.update(small)
+                    break
                 for e in es:
                     final[e] = forms[k][e]
                 tried |= es
@@ -59650,6 +59755,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._conn_motion_cards: List[Block] = []
         self._conn_dropped_cards: set = set()      # ids of those left with no line (_drop_untied_actuation)
         self._conn_bc_every: set = set()           # (node, DOF) with a BC in every step
+        # the rows of connectors at nodes with a *TRANSFORM, in global DOFs, held ones too (_held_by_tilts)
+        self._conn_whole_rows: List[Dict[Tuple[int, int], float]] = []
+        self._conn_whole_for: set = set()           # ... and the DOFs of each equation and BC written for them
         self._conn_fixed: Dict[int, set] = {}
         self._conn_fixed_cards: Dict[int, set] = {}     # id(model-data *CONNECTOR MOTION) -> elements
         self._conn_sets: "OrderedDict[Tuple[str, float], str]" = OrderedDict()

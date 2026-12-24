@@ -201,6 +201,11 @@ entries. The GitHub release notes use the same section. A version with many chan
     couplings release, or a node of which a hinge and an equation hold two rotations, left ccx a
     rotation without stiffness: it stopped without a message (exit 255), where Abaqus solves around the
     zero pivot. That rotation is now left out; a moment about such an axis still stops ccx.
+  * *Axes a little off a global one.* A `*TRANSFORM` axis tilted by less than 1e-5 can be all that holds
+    a motion, where a hinge and two conditions would hold one rotation twice with exact axes. ccx leaves
+    such a share out of its equations, and that motion was free (1e10 times the displacements). It now
+    gets an equation of its own, with a warning; where a condition ends with a step or prescribes a
+    value, it is flagged instead.
   * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
     ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 

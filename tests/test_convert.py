@@ -39683,6 +39683,28 @@ def test_transform_axes_given_with_few_digits():
                    for i in range(3) for j in range(3))
 
 
+def test_motions_held_by_a_slightly_tilted_axis():
+    # an axis 1e-6 off a global one: the conditions and the HINGE hold one rotation three times but for that
+    # tilt, which holds a second one.  ccx's equations have no share that small: it was lost, silently
+    says = "axis less than 1e-5 off a global one"
+    for kinds, a, b, turned, bcs, frame in (
+            ("KD", 902, 901, (902,), ((901, 3), (901, 5), (902, 4)), "0., 1., 1.E-6, 1., 0., 0."),
+            ("KD", 901, 902, (902,), ((901, 6), (902, 5), (902, 6)), "1., 0., -1.E-6, 0., 1., 0."),
+            ("KK", 902, 901, (902,), ((901, 6), (902, 2), (902, 6)), "1., 0., 0., 0., 1., 1.E-6"),
+            ("KK", 901, 902, (901,), ((901, 2), (901, 5), (902, 4)), "-1.E-6, 1., 0., 1., 1.E-6, 0."),
+            ("DD", 902, 901, (902,), ((901, 5), (902, 1), (902, 4)), "0., 1., 1.E-6, 0., -1.E-6, 1.")):
+        deck, want, coupled = _hinged_block(kinds, a, b, turned, bcs, frame)
+        body, conv, rep = convert_str(deck)
+        got, ref = (_constraints_on(rows, coupled) for rows in (_ccx_constraints(body) + _held_rows(body), want))
+        assert len(got) == len(ref) and not conv.reduced_physics and says in rep.text(), (kinds, bcs, len(got), len(ref))
+        # a condition that ends with the first step: no equation can hold that motion in one step only
+        body, conv, rep = convert_str(deck + "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\n901, 1\n*END STEP\n")
+        assert says in rep.text() and "motions held only by a slightly tilted *TRANSFORM axis" in conv.reduced_physics
+        # exact axes: nothing to hold
+        level = frame.replace("-1.E-6", "0.").replace("1.E-6", "0.")
+        assert says not in convert_str(_hinged_block(kinds, a, b, turned, bcs, level)[0])[2].text(), (kinds, bcs)
+
+
 def test_nodes_in_two_rigid_constraints():
     # ccx lets a node follow the first body it is in: the second one came loose there, without a message.
     # Joined reference nodes make its rows hold anyway
