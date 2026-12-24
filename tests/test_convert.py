@@ -39507,6 +39507,13 @@ def test_offset_note_says_what_a_snap_through_and_s4r_do():
     assert snap not in text and "ccx bends the" not in text
     assert snap in _offset_strips("** apart\n", "TIP, 1, 3", head=", nlgeom")[2]
     assert wrong.format("S4R") in _offset_strips("** apart\n", "TIP, 1, 3", typ="S4R")[2]
+    # and what an S8R strip did under a pressure that changes its sign from step to step
+    import validate_with_ccx as V
+    more = "*STEP, NLGEOM\n*STATIC\n*DLOAD\nEALL, P, -1.\n*END STEP\n" * 2
+    for typ, then, want in (("S8R", more, True), ("S8R", "", False), ("S4", more, False)):
+        deck = V.abaqus_offset_strip(["LEFT, 1, 3", "RIGHT, 1, 3"], ["0.1, 1.", "*DLOAD", "EALL, P, 1."], typ, nl=", NLGEOM")
+        text = " ".join(convert_str(deck + then)[2].text().split())
+        assert ("stopped in the fourth of its *STATIC steps" in text) == want, (typ, then)
     # only where such an element has one of the nodes
     assert "ccx bends the" not in _offset_strips("** apart\n", "3, 1, 3\n13, 1, 3", typ="S4R")[2]
 

@@ -42059,6 +42059,9 @@ class _Constraints:
             return
         coarse = sorted({t for t in (ccx_type(self.geom.elements[e][0]) for e in shells
                                      if not need.keys().isdisjoint(self.geom.elements[e][1])) if t in ("S3", "S4R")})
+        reversals = " Not explained: an S8R strip under NLGEOM stopped in the fourth of its *STATIC steps, in which the " \
+            "pressure changed its sign from step to step." if self._nl_any and len(self.steps.steps) > 2 and any(
+                ccx_type(self.geom.elements[e][0]) == "S8R" for e in shells) else ""
         self._add_knot_beams(sorted(need), blocks)
         self._offset_knots |= set(need)
         self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
@@ -42071,7 +42074,7 @@ class _Constraints:
                             "through: a strip held off its midsurface bends one way under a push along it, a load may "
                             "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
                             "(solids held on the same face may stop there too). With elastic materials a *DYNAMIC, "
-                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step."
+                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step." + reversals +
                             " If ccx stops in a step all the same, convert again with --offset-at-midsurface: these nodes then "
                             "act at the midsurface, as without the beams, and the report flags it." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
@@ -42202,8 +42205,10 @@ class _Constraints:
         (A yielding shell in a *DYNAMIC step: many cutbacks, right where it ends, but an S8R strip under several
         times the load at which it starts to yield got stuck, where solids and the plain form ran; so did an
         elastic one under NLGEOM whose load a plain *DYNAMIC step applied at once. Neither is explained.)
-        Two kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
-        (a snap-through: the note's), and S4R shells pulled to about their full yield load.
+        Three kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
+        (a snap-through: the note's), S4R shells pulled to about their full yield load, and an S8R strip under
+        NLGEOM in the fourth step of a pressure of changing sign (the last two are not explained).
+        --offset-at-midsurface is the user's way past any stop.
         Three causes in ccx, which the cards of a deck cannot take away:
 
         * at the first increment of a *STATIC step after another general step nonlingeo.c passes once over the
