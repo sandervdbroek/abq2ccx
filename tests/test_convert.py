@@ -38947,8 +38947,9 @@ def test_springs_in_a_buckle_step_beside_doubled_loads():
 
 def _ccx_constraints(body):
     """The linear constraints ccx makes of a converted deck, as rows {(node, DOF): coefficient} in
-    global axes: *EQUATIONs, *RIGID BODY (the members follow the REF NODE and the ROT NODE's DOFs
-    1-3) and *COUPLING / *KINEMATIC (they follow the reference node's DOFs 1-6)."""
+    global axes: *EQUATIONs (without the shares below 1e-5 of a local DOF: equations.f), *RIGID BODY
+    (the members follow the REF NODE and the ROT NODE's DOFs 1-3) and *COUPLING / *KINEMATIC (they
+    follow the reference node's DOFs 1-6)."""
     geom, tr, lines = reparse(body), _emitted_transforms(body), _live(body)
     at = lambda n: [float(x) for x in geom.nodes[n]]
     axes = {n: _transform_axes(typ, d[:3], d[3:], at(n)) for n, (typ, d) in tr.items()}
@@ -38957,14 +38958,18 @@ def _ccx_constraints(body):
         row = {}
         for n, d, c in eq:
             for g, e in enumerate(axes[n][d - 1]) if n in axes and d <= 3 else ((d - 1, 1.0),):
-                row[n, g + 1] = row.get((n, g + 1), 0.0) + c * e
+                if abs(e) >= 1e-5:
+                    row[n, g + 1] = row.get((n, g + 1), 0.0) + c * e
         rows.append(row)
+
+    taken = set()                               # (a node of two bodies follows the first: rigidmpc.f)
 
     def follows(members, ref, rot, dofs):       # rot: the DOFs that carry the rotation
         for n in members:
             if n != ref:
                 r = [a - b for a, b in zip(at(n), at(ref))]
-                for d in dofs:
+                for d in [d for d in dofs if (n, d) not in taken]:
+                    taken.add((n, d))
                     j, k = d % 3, (d + 1) % 3
                     rows.append({(n, d): 1.0, (ref, d): -1.0, rot[j]: -r[k], rot[k]: r[j]})
 
@@ -39591,7 +39596,7 @@ def test_rotation_tie_without_a_free_dof_is_flagged():
     assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
 
 
-def _hinged_block(kinds, a, b, turned, bcs):
+def _hinged_block(kinds, a, b, turned, bcs, frame="-0.36, 0.48, 0.8, 0.8, 0.6, 0."):
     """(deck, its constraints as rows, the coupled nodes): two couplings of _joined_block that share an
     edge, a HINGE from reference node ``a`` to ``b`` and the conditions ``bcs`` on their (local) DOFs."""
     step = (f"*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=H\n9001, {a}, {b}\n"
@@ -39605,11 +39610,13 @@ def _hinged_block(kinds, a, b, turned, bcs):
         rows.append({(b, d + 1): 1.0, (a, d + 1): -1.0, (a, j + 4): -arm[k], (a, k + 4): arm[j]})
     rows += [{(n, d + 4): s * c for n, s in ((b, 1.0), (a, -1.0)) for d, c in enumerate(v) if c}
              for v in ((0., 1., 0.), (-0.8, 0., 0.6))]
-    local = _transform_axes("R", (-0.36, 0.48, 0.8), (0.8, 0.6, 0.), (0., 0., 0.))
+    points = [float(x) for x in frame.split(",")]
+    local = _transform_axes("R", points[:3], points[3:], (0., 0., 0.))
     for n, d in bcs:
         v, off = (local if n in turned else UNIT3)[(d - 1) % 3], 1 if d <= 3 else 4
         rows.append({(n, q + off): c for q, c in enumerate(v) if c})
-    return deck.replace("*KINEMATIC\n1, 3", "*KINEMATIC\n1, 6"), rows, coupled
+    return (deck.replace("*KINEMATIC\n1, 3", "*KINEMATIC\n1, 6")
+            .replace("-0.36, 0.48, 0.8, 0.8, 0.6, 0.", frame)), rows, coupled
 
 
 def _held_rows(body):
@@ -39653,6 +39660,27 @@ def test_local_translations_of_transformed_nodes_on_nodes_of_their_own():
         assert not conv.reduced_physics and "Possible overconstraint" not in rep.text(), (kinds, a, bcs)
         got, ref = (_constraints_on(rows, coupled) for rows in (_ccx_constraints(body) + _held_rows(body), want))
         assert len(got) == len(ref) == len(_constraints_on(got + ref, coupled)), (kinds, a, bcs)
+
+
+def test_transform_axes_given_with_few_digits():
+    # axes a few 1e-10 to 1e-3 off a global one: what rounding leaves is no DOF of an equation, and ccx
+    # leaves shares below 1e-5 out.  Each held one motion too many, or lost two, without a warning
+    for kinds, a, b, turned, bcs, frame in (
+            ("KK", 902, 901, (901,), ((901, 3), (901, 4), (901, 6)),
+             "-0.037276898, -0.999270556, -0.008293862, 0.217182645, 0., -0.976130984"),
+            ("KK", 901, 902, (901,), ((901, 2), (902, 1), (902, 2)),
+             "-0.503244517, -0.353590814, 0.788491276, -0.86414406, 0.205917794, -0.459187223"),
+            ("KK", 901, 902, (901,), ((901, 5), (902, 1), (902, 3)), "1., 0., -1.E-6, 0., 1., 0."),
+            ("KK", 901, 902, (902,), ((902, 6),), "0., 0., 1., 0.9999995, 0.001, 0.")):
+        deck, want, coupled = _hinged_block(kinds, a, b, turned, bcs, frame)
+        body, conv, _ = convert_str(deck)
+        got, ref = (_constraints_on(rows, coupled) for rows in (_ccx_constraints(body) + _held_rows(body), want))
+        assert not conv.reduced_physics and len(got) == len(ref), (frame, len(got), len(ref))
+    for axes in ((1., 0., -1e-6, 0., 1., 0.), (0.8, 0.6, 3e-6, -0.6, 0.8, 0.), (0., 1., 4e-10, 5e-6, 0., 1.)):
+        turned = A.level_frame(_transform_axes("R", axes[:3], axes[3:], (0., 0., 0.)))
+        assert not any(0. < abs(x) < 1e-5 for v in turned for x in v)
+        assert all(abs(sum(p * q for p, q in zip(turned[i], turned[j])) - (i == j)) < 1e-14
+                   for i in range(3) for j in range(3))
 
 
 def test_equation_is_eliminated_by_a_sound_dof():

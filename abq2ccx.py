@@ -1247,7 +1247,9 @@ class SolvedEquations:
     def reduce(self, coef: Dict[Tuple[int, int], float]) -> Optional[Dict[Tuple[int, int], float]]:
         """``coef`` with the accepted DOFs substituted, or None past the work limit.  Each step
         brings in later accepted DOFs only (their equations are kept reduced), so it ends.  A
-        term is gone where it cancels to 1e-9 of what went into it, not where it is small
+        term is gone where it cancels to 1e-9 of what went into it, and to the rounding (left out, a
+        true one of 5e-10, as of an axis given with 9 digits, came back as an equation of its own),
+        not where it is small
         beside the others: a rotation's row holds 1 / (nodes x lever) beside its 1.  Of an equation
         that the others imply, the rounding of their coefficients can stay above that, up to 1e-9 of its
         largest one in a deck of 35 equations (probed; ccx stopped, or solved another model): nothing is
@@ -1266,7 +1268,7 @@ class SolvedEquations:
             if k not in res:                    # (queued twice)
                 continue
             c, top, mine = res.pop(k), size.pop(k), off.pop(k)
-            if abs(c) <= 1e-9 * top:
+            if abs(c) <= 1e-9 * top and abs(c) <= 4.0 * mine:
                 continue
             row, more = self.rows[k], self.off[k]
             self.work[0] -= len(row)
@@ -1282,10 +1284,11 @@ class SolvedEquations:
                     res[q], size[q], off[q] = c * a, full * abs(a), full * more[q] + mine * abs(a)
                     if q in rank:
                         heapq.heappush(queue, rank[q])
-        res = {q: v for q, v in res.items() if abs(v) > 1e-9 * size[q]}
-        if all(abs(v) <= 1e-10 * most or abs(v) <= 1e-7 * most and abs(v) <= 2.0 * off[q] for q, v in res.items()):
+        if all(abs(v) <= 1e-9 * size[q] or abs(v) <= 1e-10 * most or
+               abs(v) <= 1e-7 * most and abs(v) <= 2.0 * off[q] for q, v in res.items()):
             return {}
-        return res
+        return {q: v for q, v in res.items() if (abs(v) > 1e-9 * size[q] or abs(v) > 4.0 * off[q]) and
+                (abs(v) > 1e-7 * most or abs(v) > 2.0 * off[q])}
 
     @staticmethod
     def add(row: Dict[Tuple[int, int], float], other: Dict[Tuple[int, int], float], f: float) -> None:
@@ -1338,6 +1341,28 @@ class SolvedEquations:
             rows[q] = new
             top[q] = largest(q)
         return first, set(rows)
+
+
+def level_frame(axes: Tuple[Vec, Vec, Vec]) -> Tuple[Vec, Vec, Vec]:
+    """The orthonormal ``axes`` turned by the few 1e-6 that put every share (component) below 1e-5 at zero.
+    ccx's equations.f leaves those shares of a local DOF out: with them, equations that the others
+    imply differ from what ccx has by that much, and turn into constraints of their own (probed:
+    a frame given with 6 digits, 1e-6 off a global axis)."""
+    for _ in range(9):
+        small = [(i, g) for i in range(3) for g in range(3) if 0.0 < abs(axes[i][g]) < 1e-5]
+        if not small:
+            break
+        for i, g in small:                  # turned about axis i x g, until that share is gone
+            s, e = axes[i][g], axes[i]
+            if abs(s) < 1e-15:
+                axes = tuple(tuple(0.0 if (j, h) == (i, g) else x for h, x in enumerate(v))
+                             for j, v in enumerate(axes))
+                continue
+            c, unit = math.sqrt(1.0 - s * s), [float(h == g) for h in range(3)]
+            w = vunit(vcross(e, unit))
+            axes = tuple(vunit(vsub(vadd(vscale(v, c), vscale(w, vdot(w, v) * (1.0 - c))), vscale(vcross(w, v), s)))
+                         for v in axes)
+    return axes
 
 
 def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> float:
@@ -30584,6 +30609,12 @@ class _Dofs:
         return self._transform_axes(n, *d)
 
     def _transform_axes(self, n: int, typ: str, a: Vec, b: Vec) -> Union[Tuple[Vec, Vec, Vec], str]:
+        """The local axes 1, 2, 3 of node ``n`` under a *TRANSFORM (_deck_axes), as ccx has them in its
+        equations: level_frame."""
+        axes = self._deck_axes(n, typ, a, b)
+        return axes if isinstance(axes, str) else level_frame(axes)
+
+    def _deck_axes(self, n: int, typ: str, a: Vec, b: Vec) -> Union[Tuple[Vec, Vec, Vec], str]:
         """The local axes 1, 2, 3 of node ``n`` under a *TRANSFORM of type ``typ`` with points
         ``a`` and ``b``, or why they are undefined.  Probed on 2.23 (solid, shell, membrane,
         beam, plane and axisymmetric nodes): rectangular — 1 along a, 2 towards b in the plane
@@ -56814,17 +56845,20 @@ class _PostPasses:
                     if max(a, at + 1) <= b:
                         swap[j].append(f"{n}, {max(a, at + 1)}, {b}{tail}")
 
-        def order(n: int) -> Sequence[int]:
-            """The order of the equations of ``n`` in which ccx divides by the largest share."""
-            best: Tuple[float, Sequence[int]] = (-1.0, ())
+        def follow(n: int) -> List[Tuple[int, float]]:
+            """The local DOFs of ``n`` in the order of their equations that leaves ccx the most of the
+            global DOF it eliminates for each, and the coefficients that put 1 on that one: it can
+            be a share of 1e-5."""
+            best: Tuple[float, List[Tuple[int, float]]] = (-1.0, [])
             for dofs in itertools.permutations(d for d in (1, 2, 3) if (n, d) in used):
                 heads: List[int] = []
                 for d in dofs:
                     heads += [g for g in (d, d % 3 + 1, (d + 1) % 3 + 1)
                               if g not in heads and abs(nodes[n][d - 1][g - 1]) >= 1e-5][:1]
                 if len(heads) == len(dofs):
-                    best = max(best, (cascade_left([[((n, g), nodes[n][d - 1][g - 1]) for g in [h] + [
-                        x for x in heads if x != h]] for d, h in zip(dofs, heads)], 1e-9), dofs))
+                    by = [(d, 1.0 / nodes[n][d - 1][h - 1]) for d, h in zip(dofs, heads)]
+                    best = max(best, (cascade_left([[((n, g), c * nodes[n][d - 1][g - 1]) for g in [h] + [
+                        x for x in heads if x != h]] for (d, c), h in zip(by, heads)], 1e-9), by))
             return best[1]
         final: List[Optional[List[Tuple[int, int, str]]]] = [
             [(new[n], d, c) if n in new and d <= 3 else (n, d, c) for n, d, c in terms] for _, terms in eqs]
@@ -56836,8 +56870,8 @@ class _PostPasses:
             "** abq2ccx: nodes whose DOFs 1 to 3 are the local ones of a node with a *TRANSFORM, which follows"
             " them", "*NODE"] + [
             f"{m}, " + ", ".join(short_real(x, 12) for x in self.geom.nodes[m]) for m in new.values()] + ["*EQUATION"] + [
-            x for n, m in new.items() for d in order(n)
-            for x in ("2", f"{n}, {d}, 1., {m}, {d}, -1.")])
+            x for n, m in new.items() for d, c in follow(n)
+            for x in ("2", f"{n}, {d}, {c:.12g}, {m}, {d}, {-c:.12g}")])
         self.report.note(f"*TRANSFORM on {len(new)} node(s) of equations (e.g. node {sorted(new)[0]}): the "
                          f"equations' terms on their translations"
                          + (f" and {moved} *BOUNDARY line(s)" if moved else "") +
@@ -57081,7 +57115,7 @@ class _PostPasses:
             events = bc_at.get(n, [])
             for _, i in events[bisect.bisect_left(events, (pos[0],)):]:
                 g = bc_pick(n, i, tk)
-                if g is None:
+                if g is None or abs(taxes[n][i - 1][g - 1]) < 1e-5:      # (rounding of a level axis)
                     return False
                 tk.add(g)
             return True
@@ -57110,11 +57144,21 @@ class _PostPasses:
             ``k``: a tie slave's condition goes to the one master node it follows (_one_master), not to
             one with a weight of rounding (1e-7: ccx would solve with its inverse)."""
             return self.TIE_ONE_NODE if k in self._tied_to_one else 1e-9
+
+        def faint(coef: Dict[Tuple[int, int], float]) -> set:
+            """The DOFs that an equation holds with next to nothing of what it holds of the same node's
+            other DOFs (an axis 1e-6 off a global one): solved for such a DOF it multiplies rounding by
+            the inverse, and an equation that the others imply is no longer seen as one (probed)."""
+            big: Dict[Tuple[int, bool], float] = {}
+            for (n, d), c in coef.items():
+                if (n, d) not in taken:
+                    big[(n, d > 3)] = max(big.get((n, d > 3), 0.0), abs(c))
+            return {(n, d) for (n, d), c in coef.items() if abs(c) < 1e-4 * big.get((n, d > 3), 0.0)}
         for _, terms in eqs:
             dofs = [(n, d) for n, d, _ in terms]
             try:
                 big = max(abs(pf(c)) for _, _, c in terms)
-                twice = repeated(dofs)
+                twice = repeated(dofs) | faint({(n, d): pf(c) for n, d, c in terms})
                 cands.append([(n, d) for n, d, c in terms if (n, d) not in taken and
                               (n, d) not in twice and abs(pf(c)) > least(dofs[0]) * big])
             except ValueError:
@@ -57239,12 +57283,16 @@ class _PostPasses:
 
         def choose(able: List[Tuple[int, int]], coef: Dict[Tuple[int, int], float],
                    res: Optional[Dict[Tuple[int, int], float]], glob: Optional[Dict[Tuple[int, int], float]],
-                   best: bool = False) -> Optional[Tuple[int, int]]:
-            """The first DOF of ``able`` that ccx can eliminate the equation ``coef`` by, or with ``best`` the
-            one it is eliminated best by (weight)."""
+                   best: bool = False, floor: float = 1e-6) -> Optional[Tuple[int, int]]:
+            """The first DOF of ``able`` that ccx can eliminate the equation ``coef`` by and that it holds
+            with a ``weight`` of ``floor`` or more, or with ``best`` the one it is eliminated best by."""
+            tops = [max(map(abs, form.values()), default=1.0) for form in (coef, res or coef)]
+
+            def share(k: Tuple[int, int]) -> float:         # (weight)
+                return min(abs(form.get(k, 0.0)) / top for form, top in zip((coef, res or coef), tops))
             if best and res:
-                able = sorted(able, key=lambda k: -weight(k, coef, res))
-            return next((k for k in able if stays(k, ccx_pick(k, coef), glob)), None)
+                able = sorted(able, key=lambda k: -share(k))
+            return next((k for k in able if share(k) >= floor and stays(k, ccx_pick(k, coef), glob)), None)
         # (the local translations of transformed nodes written on nodes of their own: one_each)
         twins: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
         twin_of: Dict[int, int] = {}
@@ -57307,14 +57355,18 @@ class _PostPasses:
             else:
                 res = {q: v for q, v in res.items() if v}       # (a DOF whose terms cancel)
                 rtol = 1e-9 * max((abs(v) for v in res.values()), default=0.0)
-            if res is not None and all(q in held for q in res):
+            # (without what rounding leaves, as of an axis that is level but for its last digit: the
+            # condition on the first DOF went to the one of such a term, which it held then)
+            core = {q: v for q, v in (res or {}).items() if abs(v) > rtol}
+            if res is not None and all(q in held for q in core):
                 # (0 = 0 in every step)
                 redundant += 1
                 continue
             glob = inside.reduce(expand(coef)) if inside is not None else None
             rigid = any(q in fixed or q in bodily for q in coef)
+            low = faint(coef)
             order = ([assign[e]] if e in assign else []) + \
-                sorted(dofs, key=lambda k: k[1] <= 3 and k[0] in transformed)
+                sorted(dofs, key=lambda k: (k in low, k[1] <= 3 and k[0] in transformed))
             able = [k for k in order if k not in taken and k not in accepted and
                     k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
                     (res is None or abs(res.get(k, 0.0)) > rtol)]
@@ -57347,12 +57399,12 @@ class _PostPasses:
                 alt = choose(able, res, res, glob)
             if alt is None and res is not None:
                 alt, form = through(coef, res, glob)
-                if alt is None and several:             # (with nodes for them: one_each)
-                    alt = choose(able, res, res, glob, True)
+                if alt is None:                         # (with nodes for them: one_each; or by a small one)
+                    alt = choose(able, res, res, glob, True, 1e-6 if several else 0.0)
             # (a DOF whose BCs can just go first, then one whose BCs move)
             rel = None if alt is not None or res is None else \
                 next((k for move in (False, True) for k in order + [q for q in res if q not in present]
-                      if abs(res.get(k, 0.0)) > rtol and release_to(k, res, move) is not None and
+                      if k in core and release_to(k, core, move) is not None and
                       (k not in present or k not in twice and abs(coef[k]) > tol)),
                      None)
             if alt is not None:
@@ -57372,7 +57424,7 @@ class _PostPasses:
                 # values the equation satisfies (or at zero but one, which holds ``rel``'s BC
                 # instead): its BCs go and the equation holds it there (the same state); the
                 # steps that free it keep the tie
-                released[rel] = release_to(rel, res)
+                released[rel] = release_to(rel, core)
                 taken.add(released[rel])
                 if rel in held:                     # (its BCs hold that one now)
                     held = held | {released[rel]}
@@ -57704,7 +57756,7 @@ class _PostPasses:
                 return [((n, d), c)]
             ax = taxes[n][d - 1]
             return [((n, i), c * ax[i - 1]) for i in (g, g % 3 + 1, (g + 1) % 3 + 1)
-                    if abs(ax[i - 1]) >= 1e-5 and (n, i) in used]
+                    if (abs(ax[i - 1]) >= 1e-5 or i == g) and (n, i) in used]
         out: List[Tuple[int, List[Tuple[Tuple[int, int], float]]]] = []
         for (_, e, k), head in zip(order, heads):
             if e >= 0:
