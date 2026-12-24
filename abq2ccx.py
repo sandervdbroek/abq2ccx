@@ -33110,9 +33110,11 @@ class _Constraints:
         meshed = {n for typ, conn in self.geom.elements.values() if not typ.upper().startswith(
             ("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "DCOUP")) for n in conn}
 
-        def turns(n: int, card: int) -> bool:
+        def turns(n: int, card: int, solid: bool = False) -> bool:
+            """Whether anything but ``card`` turns or holds node ``n``; ``solid``: a node of solids too
+            (a coupling's reference node has rotations there, a coupled node none)."""
             return n in self._rot_nodes or n in joined or bool(refs.get(n, set()) - {card}) or \
-                n not in meshed and any(key != card for _, key in users.get(n, ()))
+                (solid or n not in meshed) and any(key != card for _, key in users.get(n, ()))
         flat = self._in_plane()                 # (a 2-D model: about z)
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         copies: Dict[int, int] = {}
@@ -33130,7 +33132,7 @@ class _Constraints:
                 continue
             frame = self._coupling_frame(b)
             some = any(per[n] != {4, 5, 6} for n in mine) and not flat
-            if len(per) == 1 and not turns(ref, id(b)):
+            if len(per) == 1 and not turns(ref, id(b), True):
                 continue                        # (one node tied to one that nothing else turns)
             why = next((f"node {n} has a *TRANSFORM whose axes are not known" for n in [ref] + mine
                         if n in self._transformed and isinstance(self._local_axes(n), str)), None)
@@ -33157,6 +33159,8 @@ class _Constraints:
                         ax = self._local_axes(n)
                         rows.append([[(n, j + 4, -1.0)] + [(z, k + 4, ax[j][k]) for k in range(3) if abs(ax[j][k]) > 1e-12]
                                      for j in ((2,) if flat else (0, 1, 2))])
+                if ref in meshed and ref not in self._rot_nodes:
+                    self._turned_solids.add(ref)        # (the reference node of a coupling: it has rotations)
                 for n in mine:
                     card = []
                     for d in (6,) if flat else sorted(per[n]):
@@ -36156,11 +36160,12 @@ class _Constraints:
         return out
 
     def _rotationless(self) -> set:
-        """The nodes of elements (not point ones) that no *MPC BEAM or the like gives a rotation:
+        """The nodes of elements (not point ones) that no *MPC BEAM or the like (nor a coupling of
+        rotations only that they are the reference node of: _turned_solids) gives a rotation:
         on solids, membranes and trusses they have none (shell and beam nodes: the caller)."""
         beams = {n for bodies in self._mpc_bodies.values() for body in bodies for n in [body["ref"], *body["members"]]}
         return {n for typ, conn in self.geom.elements.values()
-                if not typ.upper().startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "DCOUP")) for n in conn} - beams
+                if not typ.upper().startswith(("MASS", "ROTARYI", "SPRING", "DASHPOT", "CONN", "DCOUP")) for n in conn} - beams - self._turned_solids
 
     def _plan_rotation_links(self, blocks: List[Block]) -> None:
         """The reference nodes of kinematic couplings that a constraint ties in rotation to
@@ -36222,7 +36227,8 @@ class _Constraints:
         constraint, a *BOUNDARY, a moment, an *EQUATION term, a spring.  They act there
         (_active_dof_lines, handle_cload), and _rotation_ties ties it to the constraint's.  Not
         for those on a node of a solid, membrane or truss that only a *RIGID BODY, a coupling or
-        an *MPC TIE moves: these give it no rotations, an *MPC BEAM and a connector do.  Also
+        an *MPC TIE moves: these give it no rotations, an *MPC BEAM and a connector do, and so
+        does a coupling of rotations only that it is the reference node of (_turned_solids).  Also
         for a node without elements that an *EQUATION's rotation terms tie."""
         if not self._mechanical:
             return
@@ -36235,7 +36241,8 @@ class _Constraints:
         if not todo:
             return
         users = self._rotation_users(blocks)
-        rotationless, gone = self._rotationless(), self._eliminated_turns(blocks)
+        rotationless = self._rotationless()
+        gone = set(self._eliminated_turns(blocks)) - self._turned_solids
         meshed = {n for _typ, conn in self.geom.elements.values() for n in conn}
         for n in todo:
             if n in self._free_refs and links[n] == 1:
@@ -58762,6 +58769,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._ref_nodes: set = set()
         self._rb_rot: Dict[int, int] = {}          # rigid-body REF NODE -> ROT NODE
         self._rb_rot_synth: Dict[int, int] = {}    # ... where the converter created the ROT NODE
+        self._turned_solids: set = set()        # (_plan_rotation_couplings: nodes of solids that carry a rotation)
         self._ply_named: set = set()                # orientations composite solid layers keep naming
         # a per-element orientation the converter wrote -> its system's (a, b, system, (axis, 0))
         # (_plan_point_orientations; _stack_axis)
