@@ -39049,6 +39049,7 @@ def _ccx_constraints(body):
     for eq in _equation_terms(body):
         row = {}
         for n, d, c in eq:
+            assert not (n in axes and d in (5, 6)), f"node {n} DOF {d}: ccx reads past the end of the axes (equations.f)"
             for g, e in enumerate(axes[n][d - 1]) if n in axes and d <= 3 else ((d - 1, 1.0),):
                 if abs(e) >= 1e-5:
                     row[n, g + 1] = row.get((n, g + 1), 0.0) + c * e
@@ -39731,6 +39732,43 @@ def test_exchange_keeps_the_coefficients_of_the_free_dofs_small():
     assert solved.exchange([b, a], size, lambda q: q != f, 300.0)[1] in ({a, g}, {b, g})
     assert solved.exchange([b, a], size, lambda q: False, 300.0) == (1001.0, {a, b})
     assert solved.exchange([b, a], size, lambda q: True, 2000.0) == (1001.0, {a, b})
+
+
+def test_kinematic_coupling_on_a_transformed_node_shares_its_nodes_with_another_constraint():
+    # solved for each other, the equations held the rotation of its reference node; ccx reads DOFs 5 and 6 of a
+    # node with a *TRANSFORM past the end of its axes: up to 25 % off without a warning, and exit code 0
+    side, front = (lambda i, j, k: not i), (lambda i, j, k: not j)
+    beam = lambda a, b: ("BEAM", 900 + a, 900 + b)
+    cases = {
+        "two linked ones": ((2, 2, 2), (BLOCK_BOTTOM, front, side), "DKD", [beam(3, 1)], (902,)),
+        "one whose nodes are among its own": ((3, 4, 1), (BLOCK_FROM(2), BLOCK_FROM(1), BLOCK_FROM(2)), "KKD", [beam(3, 2)], (901, 902)),
+    }
+    for name, case in cases.items():
+        deck, want, coupled = _joined_block(*case)
+        body, conv, rep = convert_str(deck)
+        assert _same_constraints(body, want, coupled)[0] and not conv.reduced_physics, (name, rep.text())
+        ends_at, least, _ = _ccx_cascade(_ccx_mpcs(body), 400)
+        assert ends_at is not None and least > 1e-6, (name, ends_at, least)
+    # ... an *EQUATION on its nodes, also of an old card
+    deck, want, coupled = _joined_block((2, 2, 2), (BLOCK_BOTTOM,), "K", [], (901,))
+    card = "*COUPLING, CONSTRAINT NAME=C901, REF NODE=901, SURFACE=S901\n*KINEMATIC\n1, 3\n"
+    eq = {(5, 3): 1., (1, 2): -1., (2, 1): .3, (3, 3): 1.}
+    text = f"*EQUATION\n{len(eq)}\n" + ", ".join(f"{n}, {d}, {c}" for (n, d), c in eq.items()) + "\n"
+    assert card in deck
+    for other in (card, "*KINEMATIC COUPLING, REF NODE=901\nF901, 1, 3\n"):
+        body, conv, _ = convert_str(deck.replace(card, other + text))
+        assert _same_constraints(body, want + [eq], coupled)[0] and not conv.reduced_physics, other
+        assert "*RIGID BODY" in body and "*KINEMATIC" not in body, other
+    # nothing else on its nodes, and one of some translations: ccx's own coupling
+    for other in (card, card.replace("1, 3", "1, 2") + text):
+        body, conv, _ = convert_str(deck.replace(card, other))
+        assert "*KINEMATIC" in body and not conv.reduced_physics
+    # one of some translations whose rotation the equations do hold: warned of and flagged
+    skew = "*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n" + card.replace("S901\n", "S901, ORIENTATION=O\n").replace("1, 3", "1, 2")
+    deck, _, _ = _joined_block((2, 2, 3), (BLOCK_BOTTOM, side, lambda i, j, k: k == 2), "KDD", [beam(3, 2)], (901,))
+    _, conv, rep = convert_str(deck.replace(card, skew))
+    assert "past the end of the node's axes" in rep.text()
+    assert "equations on DOFs 5 and 6 of a node with a *TRANSFORM (ccx misreads them)" in conv.reduced_physics
 
 
 def test_joined_couplings_are_eliminated_by_dofs_with_small_coefficients():

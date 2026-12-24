@@ -1071,7 +1071,7 @@ def facing_plates_deck(n, link):
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"), faces, weights
 
 
-def joined_couplings_decks(n, faces, kinds, link, turned=(), length=1., reach=1., hinge=()):
+def joined_couplings_decks(n, faces, kinds, link, turned=(), length=1., reach=1., hinge=(), alone=()):
     """(Abaqus deck, reference deck): a block of n[0] x n[1] x n[2] elements on springs, or two such
     blocks one above the other (``faces`` "facing"), with a coupling on each of two sets of its nodes:
     the opposite, the adjacent, the same faces, a face and a part of it, two parts of one that share a
@@ -1082,7 +1082,8 @@ def joined_couplings_decks(n, faces, kinds, link, turned=(), length=1., reach=1.
     out as equations on the nodes of the sets, and the moment as the forces it puts on that
     coupling's (its rotation is their mean motion).  ``length``: how many of the length units make one of
     those above (1000: a model in m, written in mm); ``reach``: how much farther out the reference nodes lie.
-    ``hinge``: the DOFs of 90001 held, which a HINGE joins to a node 90009 that is first on an *MPC BEAM to 90002."""
+    ``hinge``: the DOFs of 90001 held, which a HINGE joins to a node 90009 that is first on an *MPC BEAM to 90002;
+    ``alone``: the reference nodes that ``link`` does not join."""
     m, size = [k + 1 for k in n], [length * a for a in (3., 2., 1.2)]
     label = lambda b, i, j, k: 20000 * b + m[0] * (m[1] * k + j) + i + 1                           # noqa: E731
     xyz, on = {}, ({}, {}, {})[:len(kinds)]
@@ -1141,7 +1142,7 @@ def joined_couplings_decks(n, faces, kinds, link, turned=(), length=1., reach=1.
         rows += [{(q, e + 4): s * c for q, s in ((90009, 1.), (90001, -1.)) for e, c in enumerate(v) if c}
                  for v in ((0., 1., 0.), (-0.8, 0., 0.6))] + [{(90001, d): 1.} for d in hinge]
     else:
-        rows += follow_rows(90001, refs[90001], {r: x for r, x in refs.items() if r != 90001}, unit, True)
+        rows += follow_rows(90001, refs[90001], {r: x for r, x in refs.items() if r != 90001 and r not in alone}, unit, True)
     if turned:                                  # (the moment along those axes, where its node has them)
         a, b = (-0.36, 0.48, 0.8), (0.8, 0.6, 0.)
         link += "*NSET, NSET=NT\n" + "".join(f"{q},\n" for q in turned) + "*TRANSFORM, NSET=NT\n-0.36, 0.48, 0.8, 0.8, 0.6, 0.\n"
@@ -16305,13 +16306,18 @@ def check_joined_couplings(ccx, env, tmp, shared):
     runs += [(f"{faces} {kinds} in mm" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
         (4, 3, 1), faces, kinds, "*MPC\nBEAM, 90002, 90001\n*MPC\nBEAM, 90003, 90001\n", [90000 + q for q in turned], 1000., reach), 1e-6)
         for faces, kinds, turned, reach in (("opposite", "DDD", (), 10.), ("adjacent", "DKD", (1, 2), 30.))]
+    # (a kinematic coupling joined by its nodes alone, which the others share, its reference node with a *TRANSFORM:
+    # solved, the equations held that node's rotation, whose DOFs 5 and 6 ccx reads past the end of its axes)
+    runs += [(f"{faces} {kinds}, the kinematic one joined by its nodes" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
+        n, faces, kinds, link, [90000 + q for q in turned], alone=(90002,)), 1e-6) for n, faces, kinds, link, turned in (
+        ((2, 2, 2), "adjacent", "DKD", "*MPC\nBEAM, 90003, 90001\n", (2,)), ((3, 3, 1), "same", "DKD", "*MPC\nBEAM, 90003, 90001\n", (2,)))]
     runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     # (two nodes joined by an *MPC PIN: each section free to turn on its own, and out of the plane, which stopped ccx)
     runs += [(typ + " PIN", joined_plane_couplings_decks(typ, "PIN"), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     for label, decks, least in runs:
         res = []
         for tag, text in zip(("src", "ref"), decks):
-            name = f"joined_{label.replace(' ', '_')}_{tag}"
+            name = f"joined_{label.replace(' ', '_').replace(',', '')}_{tag}"
             path = os.path.join(tmp, name + ".inp")
             with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)

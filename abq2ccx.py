@@ -36989,9 +36989,12 @@ class _Constraints:
         node some other constraint or a moment turns: ``_kin_linked``.  ccx's coupling eliminates
         its reference node's DOFs 4-6 itself, so an equation can hold them as further terms only
         and never tie two of them ('*ERROR in cascade: ... two different MPC's'), and in equations
-        ccx does not turn DOFs 4-6 by the *TRANSFORM; _plan_kinematic_rot_nodes writes such
-        couplings with a ROT NODE instead, whose DOFs 1-3 are free to be tied.  Also those of
-        couplings of different translations on one node."""
+        ccx reads DOFs 5 and 6 of a node with a *TRANSFORM past the end of its axes (equations.f);
+        _plan_kinematic_rot_nodes writes such couplings with a ROT NODE instead, whose DOFs 1-3 are free
+        to be tied.  Also those of couplings of different translations on one node, and of couplings of
+        all translations on a node with a *TRANSFORM whose coupled nodes are in equations, a distributing coupling's
+        for one (one of some translations keeps ccx's form: the ROT NODE's local axes would bring in rotations it gives
+        no stiffness, and ccx stops, exit code 255; warned of where its rotation is misread)."""
         own = set(self._shell_nodes) | set(self._beam_nodes)        # (knots: their BCs move, _rotation_ties)
         kin = self._kinematic_refs(blocks) - own
         self._kin_linked = set()
@@ -37039,6 +37042,14 @@ class _Constraints:
         shared = {self._ref_node(b) for b in blocks if b.keyword == "RIGID BODY" or id(b) in self._distributing_ids}
         self._kin_linked |= {n for n in kin if len(sets.get(n, ())) > 1 or n in self._kin_split or
                              n in shared and isinstance(self._mpc_frame(n), tuple)}
+        # ... and one of all translations, with a *TRANSFORM, some of whose coupled nodes are in equations too: solved
+        # for each other (_settle_dependents), these are written on the reference node's rotation
+        turned = [n for n in kin - self._kin_linked if isinstance(self._mpc_frame(n), tuple) and sets.get(n) == {0}]
+        if turned:
+            rigid = {id(b) for i, b in enumerate(blocks)
+                     if b.keyword == "RIGID BODY" or self._coupling_groups(blocks, i) is not None}
+            tied = self._constraint_nodes(blocks, rigid)
+            self._kin_linked |= {n for n in turned if not tied.isdisjoint(joined[n])}
 
     def _plan_linked_rot_nodes(self, blocks: List[Block]) -> None:
         """A ROT NODE for each node without rotations of its own that a constraint ties in
@@ -59342,6 +59353,15 @@ class _PostPasses:
                              f"in, linear in the rotation, as ccx cannot substitute such a loop: exact "
                              f"for small rotations only, in a deck with NLGEOM.", once=True)
             self._reduces("equations in a loop with a rigid body linear in its rotation")
+        misread = sorted({n for terms in final if terms for n, d, _ in terms if d in (5, 6) and n in transformed})
+        if misread:
+            self.report.warn(f"*EQUATION: the equations of this deck hold the rotation of a node with a "
+                             f"*TRANSFORM (e.g. node {misread[0]}, the reference node of a kinematic coupling "
+                             f"whose nodes another constraint takes as well), and ccx reads their terms on "
+                             f"DOFs 5 and 6 past the end of the node's axes, with whatever coefficients it finds "
+                             f"there. Remove the *TRANSFORM from that node, or let the coupling couple all "
+                             f"translations.", once=True)
+            self._reduces("equations on DOFs 5 and 6 of a node with a *TRANSFORM (ccx misreads them)")
         if large > self.FAR_TERM:
             self.report.warn(f"*EQUATION: put into each other, the equations of this deck hold a free DOF with "
                              f"{large:.1g} times the coefficient of the one ccx eliminates. That goes squared "

@@ -223,8 +223,12 @@ entries. The GitHub release notes use the same section. A version with many chan
     without a degree of freedom moves there too. Axes a few 1e-6 to 1e-3 off a global one, or
     given with few digits, are used as ccx has them: it leaves shares below 1e-5 out. In 9,600
     arrangements of two hinged couplings with held rotations and axes of many kinds the converted deck
-    holds the motions that the written-out constraints hold (8 of them carry the warning on large
-    coefficients as well).
+    holds the motions that the written-out constraints hold (9 of them carry the warning on large
+    coefficients as well), but for one that only a tilt of 1e-6 decides, which is warned of. A kinematic
+    coupling on such a node that shares coupled nodes with a distributing coupling or an `*EQUATION` is written as a
+    `*RIGID BODY` now: the solved equations hold its rotation, and ccx reads degrees of freedom 5 and 6 of a
+    node with a `*TRANSFORM` past the end of its axes (the parts were joined wrongly, 0.4 to 19 % off, or ccx
+    stopped). Where only some translations are coupled and the equations need that rotation: warned of and flagged.
   * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
     common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
     joined ones); under `NLGEOM` they stay flagged.
