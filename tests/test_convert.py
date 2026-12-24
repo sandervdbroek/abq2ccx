@@ -39516,6 +39516,37 @@ def test_cascade_left_returns_the_smallest_coefficient_of_the_eliminated_dofs():
     assert A.cascade_left([[(a, 1.0), (a, -1.0), (free, 1.0)], [(b, 1.0), (a, -1.0)]]) == 0.0
 
 
+def test_exchange_keeps_the_coefficients_of_the_free_dofs_small():
+    # a = 1000 f - g and b = a + f: f is eliminated instead of a; not where it cannot be, then g
+    a, b, f, g = (1, 1), (2, 1), (3, 1), (4, 1)
+    solved = A.SolvedEquations([10 ** 6])
+    for k, row in ((b, {b: 1.0, a: -1.0, f: -1.0}), (a, {a: 1.0, f: -1000.0, g: 5.0})):
+        solved.accept(k, solved.reduce(row))
+    size = lambda k, q, c: abs(c)
+    assert solved.exchange([b, a], size, lambda q: True, 300.0) in ((1001.0, {a, f}), (1001.0, {b, f}))
+    assert solved.exchange([b, a], size, lambda q: q != f, 300.0)[1] in ({a, g}, {b, g})
+    assert solved.exchange([b, a], size, lambda q: False, 300.0) == (1001.0, {a, b})
+    assert solved.exchange([b, a], size, lambda q: True, 2000.0) == (1001.0, {a, b})
+
+
+def test_joined_couplings_are_eliminated_by_dofs_with_small_coefficients():
+    # the DOFs taken as the equations come leave a free one with 2e4 and 3e11 times the coefficient of
+    # the eliminated one, which goes squared into ccx's stiffness (5.6e3: 1.5e-6 off, 3.4e4: 1e-3)
+    beam = lambda a, b: ("BEAM", 900 + a, 900 + b)
+    for n, sets, links in (((5, 4, 1), (BLOCK_FROM(1), BLOCK_UP_TO(4)), [beam(2, 1)]),
+                           ((4, 3, 1), (BLOCK_UP_TO(3), BLOCK_BOTTOM, BLOCK_FROM(1)), [beam(2, 1), beam(3, 1)])):
+        deck, want, coupled = _joined_block(n, sets, "D" * len(sets), links, (901, 902))
+        body, conv, _ = convert_str(deck)
+        assert _same_constraints(body, want, coupled)[0] and not conv.reduced_physics
+        solved = A.SolvedEquations([10 ** 9])
+        for row in _ccx_mpcs(body):
+            coef = {}
+            for q, d, c in row:
+                coef[(q, d)] = coef.get((q, d), 0.0) + c
+            solved.accept(row[0][:2], solved.reduce(coef))
+        assert solved.exchange(solved.order, lambda k, q, c: abs(c), lambda q: False, 1e9)[0] < 300.0
+
+
 def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
     # a CAX node has no motion around the axis (DOF 3) and no rotation about r and z: ccx holds
     # DOF 3 itself and stops on an equation that eliminates it, as the rows of DOFs 3-5 did
