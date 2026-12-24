@@ -73,6 +73,46 @@ entries. The GitHub release notes use the same section. A version with many chan
   only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
   CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
   coupling or an equation moves such a node, it warns before the run and names what to hold.
+* **Springs and dashpots in axisymmetric models have their right stiffness.** In Abaqus the
+  stiffness of a spring in such a model is that of the whole ring. CalculiX models a slice of two
+  degrees and scales loads and masses to it, but not springs and dashpots, so they were 180 times
+  too stiff, without a message. The converter now scales them. This was found by running the same
+  small decks in Abaqus 2026 and in CalculiX. Results of earlier conversions of axisymmetric
+  models with springs, dashpots or connectors are worth checking again.
+* **Supports and loads on shells with an offset act at the nodes.** With a section `OFFSET`, Abaqus puts the nodes
+  on a surface beside the middle of the shell, and a support or a force along the shell acts there, so it also bends
+  the shell. CalculiX took them at the middle: a strip pinned at both ends bent 2.5 times too far, as if it had no
+  offset, without a message. The converter now makes them act at the nodes, also for springs, equations, couplings,
+  point masses and surface tractions. Results of earlier conversions of shells with an `OFFSET` are worth checking
+  again. In some models this is not possible or not enough. In models with large deformation, contact or yielding,
+  the supports and loads stay at the middle where CalculiX could stop otherwise: mostly models with later steps, or
+  with loads applied all at once, and equations, ties or turned supports beside surface-to-surface contact. And two
+  shells tied to each other may have a joint that turns freely in CalculiX. The report says so and what helps. If
+  CalculiX stops in a model whose supports do act at the nodes, the new option `--offset-at-midsurface` converts it
+  the old way, marked as such.
+* **An initial clearance between contact surfaces is respected.** `*CLEARANCE` sets the gap of a contact
+  pair, whatever the coordinates say. CalculiX applies it in surface-to-surface contact only and ignored it
+  without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
+  the pairs of such a deck as surface to surface. Where that is not possible it leaves the card out and says
+  so.
+* **Beams generated with `*ELGEN` keep their section's direction.** An extra node on a beam's element
+  line says which way its section points. The converter also raised that node's number from element to
+  element, as Abaqus does only with `ALL NODES`, so generated beams could bend about the wrong axis, or lose
+  the direction with a warning.
+* **Dashpots in static steps are reported.** In Abaqus a dashpot also slows down a static step, for which it
+  is often used. CalculiX ignores dashpots there without a message, so an unstable model may behave
+  differently and a slowly loaded one move too far. The converter now warns and names a way to get them:
+  a slow dynamic step with hardly any mass.
+* **Mass scaling that changes during an Abaqus/Explicit analysis is converted.** Before, one later
+  `*FIXED MASS SCALING` card on a part of the model made the converter drop all mass scaling. Parts that
+  the later card does not name now keep their scaled mass, as in Abaqus, and masses that change from step to
+  step are switched on and off with extra point masses.
+* **Comparing reactions and stresses with Abaqus.** ccx prints some of them differently: reactions without the
+  loads on the supports themselves, stress components in axes that do not turn with the material. The report and the
+  `--run` digest now say so where it applies, and the digest gives the reactions of the whole ring in axisymmetric
+  models.
+* **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
+  used to be left out. It is now converted, on hexahedra with the same forces as in Abaqus.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
@@ -107,6 +147,104 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Reactions and stresses set beside Abaqus'** (new section of `docs/output-reference.md`). Measured on Abaqus 2026:
+  its printed RF contains the loads that act on the held nodes themselves (a bar's supports sum to 10, its whole
+  load), ccx's leaves them out (4). A note says it where RF is asked for and such loads act, and names the load; the
+  `--run` digest says it beside its sums (`rf_note` in `--json`), whose documentation claimed the two were the
+  same. Under NLGEOM Abaqus gives
+  the stresses of a solid with an `*ORIENTATION` in axes that turn with the material (S11 223.885, S22 188.059 after a
+  90 degree turn), ccx in the undeformed ones (188.056, 223.887): noted on `*EL PRINT`. The digest's reactions of an
+  axisymmetric model were 1/180 of Abaqus' wherever the deck prints RF to the `.dat` (ccx's 2 degree sector): now times
+  180, and a note on such prints. New check `abaqus_printed_values`.
+* **Hydrostatic pressures (`HP`) whose zero level cuts element faces** become nodal forces too; the whole load line
+  was left out, warned. Abaqus takes the pressure at the face's integration points and sets it to zero at those
+  above the level (measured on Abaqus 2026: a unit face cut in the middle bears 0.288675, nodes 0.113835 and
+  0.0305021; not the 0.25 under the kinked pressure); ccx 0 before, now the same digits on 2.23 and 2.24. The
+  points are 2 a direction on linear and 3 on quadratic elements (Abaqus' documented full integration of
+  distributed loads; measured on `C3D8` only); on triangular faces they are not known, which a note says. New
+  check `abaqus_hydro_level`.
+* **`*FIXED MASS SCALING` over several steps.** An element that no card of a later step names keeps its scaled
+  mass; the converter returned it to the true mass, found that the factor changed, and wrote the true mass
+  throughout. Measured on Abaqus (a factor 4 on two free blocks, then 9 on one of them): velocities 0.361111
+  and 0.5 on R2017x, 0.350539 and 0.489428 on 2026; ccx gave 2 and 2, now 0.361111 and 0.5 on 2.23 and 2.24.
+  Factors that change between steps, or differ within a section: the smallest goes into the density, the
+  rest into point masses with ccx's own lumping for explicit steps, which `*MODEL CHANGE` takes out and in
+  (`*MASS` elements and linear solids of one density). Where that does not go, the warning now says what the
+  true mass means, and the deck counts as reduced physics. New check `abaqus_mass_scaling_steps`.
+* **Dashpots and connector damping in `*STATIC`, `*VISCO` and `*GEOSTATIC` steps: warned, reduced physics.**
+  Measured on Abaqus 2026: a rod of stiffness 1000 with a `DASHPOT1` of 1000 under a load ramped to 1 moves
+  3.697e-4 (velocity = displacement increment / time increment); ccx gives 1e-3, as without the dashpot.
+  `*DYNAMIC, APPLICATION=QUASI-STATIC` with a density of 1e-6 gives 3.679e-4 on 2.23 and 2.24. The converter
+  does not write it by itself: a load that jumps goes wrong there, and gravity and frequency steps need the
+  real density. The documentation said ccx's dashpots act as Abaqus' do. New check `abaqus_static_dashpot`.
+* **`*ELGEN` raises a beam's direction node with `ALL NODES` only.** Measured on Abaqus 2026: a cantilever of
+  three `B31`, 0.2 x 0.4, whose master element names one direction node, 0.00843; the conversion gave 0.0153
+  where the raised node numbers existed and now gives 0.00828, as with the elements written out. `*ELCOPY` still
+  shifts that node, as documented. New check `abaqus_elgen_direction`.
+* **`*CLEARANCE` on node-to-surface pairs.** Measured on Abaqus 2026: two blocks that touch, `VALUE=0.01`,
+  pushed 0.03 together, 100; ccx gave 148.5, the force without the card, and now gives 99.0 on 2.23 and
+  2.24 (1 % is ccx's contact stiffness). All pairs of the deck become `TYPE=SURFACE TO SURFACE`, as ccx
+  takes one type for all. A value of zero on faces that touch changes nothing. The card is left out, with a
+  warning and reduced physics, where a slave surface is node-based, a pressure-overclosure curve needs
+  node-to-surface contact, general contact or an explicit step is present, or, for ccx 2.23, the faces have
+  midside nodes. `CPSET` (ccx stopped) and `TABULAR` (ccx took 0 without a message) are read. Friction holds at every
+  contact point; its sum along the global axes can be a few percent below µN after a large shear, because ccx turns the
+  contact directions with the deformed faces without `NLGEOM` too (0.287 for 0.3 at a shear of 5 % of the height, 0.2987
+  at 0.5 %); the documentation says so. New check `abaqus_clearance`.
+* **Knot beams on supported, loaded and connected nodes of shells with an `OFFSET`.** Measured on Abaqus
+  2026: a pinned `S4` strip under a pressure, `OFFSET=SPOS`, deflects 0.0062139; ccx gave 0.015565 and now
+  gives 0.0062134, on 2.23 and 2.24. A force-free knot beam on the node makes ccx take the node itself, with
+  the shell's section rigid about it. The results equal those of `C3D8I` bricks held and loaded on the same
+  face, in static, frequency, `NLGEOM` and `*DYNAMIC` steps. Nodes whose support or load gives the same result
+  at the midsurface (along the normal, or with the rotation held) get none. Where knot beams stop ccx (a
+  deck with an explicit step or `U1` beams), and for `EDNOR` edge loads, the converter warns and reports reduced
+  physics. New check `abaqus_shell_offset`.
+* **Such knot beams in steps ccx iterates** (`NLGEOM`, contact, plasticity). There ccx writes the mean of the
+  shell's section over the displacement of every held node. At a node off the midsurface that is another point, and
+  ccx's next solution moves the section by the difference: with contact anywhere in the model it stopped ("too many
+  cutbacks"), and a shell that yields stopped or came out wrong. In these decks each such node gets a second
+  force-free beam on the other side, sized so that the mean is the node itself. A pinned strip beside two bodies in
+  contact now gives 0.0062134, as `C3D8I` bricks do; one that yields 0.05446 for 0.05446; clamped at one end and
+  pinned at the other, `NLGEOM`, 0.005102 for 0.005102. So do strips beside rigid bodies, with supports along the
+  axes of a `*TRANSFORM` or pulled by equations. An offset shell tied to a solid is right in such steps too (before,
+  1.61e-3 for 1.76e-3, or ccx stopped). So do shells with a `NODAL THICKNESS` or a `*NORMAL`. ccx has faults of its
+  own with such nodes, so the beams are written only in the kinds of decks known to run with them. In the others the
+  nodes stay at the midsurface, warned, reduced physics, and the warning names what the deck has: a material that is
+  not elastic with a `*DYNAMIC` step or a `*STATIC` step after another step; supports that differ between the steps,
+  or loads that act at once (`AMPLITUDE=STEP`, `DIRECT`, a smallest increment above 1/1000 of the step, an amplitude
+  that does not start at zero or rises in less than 1/20 of the step), with `NLGEOM` or such a material; a `*STATIC`
+  step after a `*DYNAMIC` step; a `*DYNAMIC` step after another step, with contact; a `*DYNAMIC` step under
+  `NLGEOM`, unless it has `APPLICATION=QUASI-STATIC`; a `*TEMPERATURE` under `NLGEOM`; a step after a `*BUCKLE`
+  step; `*VISCO` steps, creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With surface-to-surface
+  contact ccx also loses, after the first iteration, an equation, a tie or a turned support that acts on such a
+  node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip pushed along its
+  supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and
+  what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
+  converter raises such a deck's limit, `INC`: every value up to 100 to 1000, a larger one to ten times itself, but
+  not in steps with `DIRECT`. Should ccx stop on the beams all the same, the new option `--offset-at-midsurface`
+  converts the deck without them, flagged as reduced physics; the note names it. New check `offset_knots_iterated`.
+* **Knot beams where shells of two sections meet in one plane.** The rotation about the normal has no stiffness at
+  such a node, and ccx's answer depended on round-off: a pinned strip of two thicknesses, held where they meet,
+  stopped. That rotation is now held, as on shells of one section, also where half of the shells are numbered the
+  other way round, so that their normals are opposite, and beside springs, connectors and point masses, which act on
+  no rotation in ccx (a strip with a `*MASS` or a `SPRING1` on its supported nodes stopped under `NLGEOM` or when it
+  yielded).
+* **Ties between shells with an `OFFSET`.** Slave nodes tied as nodes get knot beams as well where they lie in
+  one row or nearer the master's face than the midsurface does, so that the joint and the load act in one
+  surface: strips lapped and pulled -7.815e-4, joined by `*MPC, BEAM` -7.80e-4 (before -1.63e-3). A tied area
+  gets them at all its nodes or at none; one that gets none leaves a load or support on its tied nodes at the
+  midsurface (warned, reduced physics). Nodes tied by a face or an edge get none, since ccx's tie leaves such
+  nodes out (a supported one is warned of, reduced physics). A row of nodes tied to a shell is a hinge in ccx,
+  which ties no rotations: a load that turns it gives displacements without bound. The report now says so in
+  plain words, as it says when a tied edge holds the rotation. New check `offset_shell_ties`.
+* **`*SPRING` and `*DASHPOT` in axisymmetric models divided by 180.** ccx divides `*CLOAD` and `*MASS`
+  by 180 where the model has `CAX` elements, not these two cards. Measured on Abaqus 2026: a
+  `SPRING1` of 100 under a ring load of 1 moves 0.01; ccx gave 5.6e-5 and now gives 0.01, on 2.23 and
+  2.24. The stiffness, the coefficient or the forces of a `NONLINEAR` table are scaled, for
+  `SPRING1`, `SPRING2`, `SPRINGA`, `DASHPOT1`, `DASHPOT2`, `DASHPOTA`, connectors and joints alike; static,
+  frequency and dynamic steps match the closed forms. Under a pressure Abaqus moves the two sides of that
+  one-element ring apart (0.0419, 0.0524), ccx both by the mean, 0.0471: Abaqus' `CAX4` averages the hoop strain, so a
+  section of one element rolls freely. New check `abaqus_axi_spring`.
 * **Ties on constrained, transformed and held nodes** (all measured on ccx 2.23 and 2.24 against
   the mesh with merged nodes, in static, frequency, `NLGEOM` and `*BOUNDARY, OP=NEW` steps):
   * *Rigid bodies and couplings.* On a tie of solids (a `*TIE` or a tied `*CONTACT PAIR`), the

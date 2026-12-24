@@ -162,6 +162,30 @@ def find_ccx():
 TARGET = None
 
 
+SECTION_CARDS = ("SOLID SECTION", "SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION", "MEMBRANE SECTION",
+                 "FLUID SECTION", "USER SECTION", "SPRING", "DASHPOT", "GAP", "MASS", "DISTRIBUTING COUPLING")
+
+
+def without_section(lines):
+    """The elements of the converted deck ``lines`` that no section card (SECTION_CARDS) names: ccx stops on
+    one at once ('first thickness in node 1 of element ... is zero'), as it did on converter knot beams added
+    after the set that carries their section."""
+    deck = A.EmittedDeck(lines)
+    sets, elements, named = A.EmittedSets().read(deck), {}, set()
+    for c in deck.cards:
+        if c.keyword == "ELEMENT":
+            size = 1 + (A.element_node_count(c.uparam("TYPE")) or 0)
+            numbers = [int(x) for r in c.records() for x in r if x]     # (a long element's nodes go on in the next line)
+            ids = numbers[::size] if size > 1 else [int(r[0]) for r in c.records()]
+            elements.update((e, c.uparam("TYPE")) for e in ids)
+            if c.uparam("ELSET"):
+                sets.defs.setdefault(("ELSET", c.uparam("ELSET")), []).append(ids)
+    for c in deck.cards:
+        if c.keyword in SECTION_CARDS:
+            named.update(sets.members("ELSET", c.uparam("ELSET")) or ())
+    return {e: t for e, t in elements.items() if e not in named}
+
+
 def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx_version=None):
     """Convert ``path`` to ``out_inp`` (for ccx ``ccx_version``; None: TARGET, the running
     ccx's); returns the report and the converter (``setup``: called with the converter before
@@ -177,6 +201,9 @@ def convert(path, out_inp, approximate=False, abaqus_umat=False, setup=None, ccx
     text = "\n".join(rep.header_comment_lines() + body) + "\n"
     with open(out_inp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
+    bare = without_section(body)
+    if bare:
+        raise AssertionError(f"{len(bare)} element(s) without a section, e.g. {list(bare.items())[:3]}")
     return rep, conv
 
 
@@ -2576,7 +2603,10 @@ def sheet_sphere_deck(typ, n=16, t=0.01, p=1.0, load="P", offset=None, nlgeom=Fa
     lines += ["*Material, name=M", "*Elastic", f"100000., {nu:g}", sec, f"{t:g}"]
     lines += [] if load == "P" else ["*Surface, name=INNER", f"SPHERE, {load}"]
     lines += ["*Step" + (", nlgeom, inc=100" if nlgeom else ""), "*Static"] + (["0.1, 1."] if nlgeom else [])
-    lines += ["*Boundary", "SYM1, 1, 1", "SYM2, 2, 2", "SYM3, 3, 3"]
+    # (with an OFFSET the rotations too: held along the plane only, at the reference surface, the membrane force
+    # of the midsurface turns the edge, in Abaqus and in bricks held on that face: 2.2 times the displacement)
+    lines += ["*Boundary"] + (["SYM1, XSYMM", "SYM2, YSYMM", "SYM3, ZSYMM"] if offset else
+                              ["SYM1, 1, 1", "SYM2, 2, 2", "SYM3, 3, 3"])
     lines += ["*Dload"] + [f"{s}, P, {p:g}" for s in (["SPHERE"] if sets == 1 else ["SPH1", "SPH2"])] \
         if load == "P" else \
         ["*Dsload", f"INNER, P, {-p if load == 'SPOS' else p:g}"]
@@ -23394,7 +23424,13 @@ def check_t123(ccx, env, tmp, shared):
     # a gradient on OFFSET shells: ccx gave the mid-thickness nodes the reference surface's
     # temperature (the mean 2/3 g e t off: U1 -3.33e-3 for -1e-2 at T 0); the converter writes
     # T - 2/3 g e t.  Against the same solid as a mid-surface shell (nodes at z = -0.05, T 5),
-    # unloaded (a load on the reference surface would bend the offset shell)
+    # unloaded (a load on the reference surface would bend the offset shell).  The offset one is held at
+    # its reference surface: where it turns by 0.05 (alpha g / 2 over the unit length between the
+    # supports) its midsurface, which ccx prints, moves along x and y by 0.05 x t / 2 = 0.0025.
+    # ccx's shell is a solid, whose half thickness grows by alpha 5 t / 2 = 0.00025 between nodes 1 and 3,
+    # held at the reference surface, and the midsurface; node 9, held along the normal only, is held at the
+    # midsurface.  So the plate tilts by that over its width 1 (0.25 % of U3; no stress; in Abaqus a shell's
+    # normal displacement is one value through the thickness)
     for typ in ("S8R", "S8"):
         runs = [review_run(gradient_plate_deck("0.", gradient_step(f"*TEMPERATURE\nNALL, {t}, 100.\n", 0.0),
                                                typ, off, z), f"offset_gradient_{typ.lower()}{k}",
@@ -23404,11 +23440,14 @@ def check_t123(ccx, env, tmp, shared):
         if ok:
             # (the corners: the S8R strip's midside nodes 4 and 12 swing sideways in a mode its
             # reduced integration leaves nearly free, 2.1e-3 in both decks, 1.8e-5 apart)
-            err, moved = same_u(runs, [1, 3, 5, 9, 11, 13])
-            ok = err <= 1e-7 * moved and moved > 1e-3
+            twin = {n: [runs[1][n][0] + 0.0025, runs[1][n][1] + 0.0025 + 0.00025 * 0.05,
+                        runs[1][n][2] - 0.00025 * (1 - y)] for n, y in ((5, 0), (11, 1), (13, 1))}
+            err, moved = same_u([runs[0], twin], [5, 11, 13])
+            ok = err <= 1e-6 * moved and moved > 1e-3
             print(f"{'PASS' if ok else 'FAIL'}  offset_gradient_{typ.lower()} ({typ} plate, OFFSET=0.5, "
-                  f"(10, 100)): corners as its mid-surface twin at (5, 100) ({err:.1e} apart; U1 "
-                  f"{runs[0][5][0]:.7g} = alpha T_mid x, U3 {runs[0][5][2]:.7g}; before U1 0.01667)")
+                  f"(10, 100)): corners as its mid-surface twin at (5, 100), moved as its supports at "
+                  f"the reference surface turn ({err:.1e} apart; U1 {runs[0][5][0]:.7g} = alpha T_mid x "
+                  f"+ 0.0025, U3 {runs[0][5][2]:.7g})")
         failures += 0 if ok else 1
 
     # a point mass on a node of no other element: ccx never moved it in *DYNAMIC (u = 0); the
@@ -26027,6 +26066,793 @@ def check_buckle_springs(ccx, env, tmp, shared):
           f"{soft_half:.5g} for {closed(5.5):.5g}; propping a pin-ended SPRINGA strut under the same load {prop:.5g} "
           f"for {truth:.4g} (tan z = 2 z)")
     return 0 if ok else 1
+
+
+def abaqus_axi_deck(line, step="Static", typ="CAX4", rho=1.0, nl=""):
+    """A stiff ring (r 1 to 2, 1 high, nu 0) held in its two lower nodes by the springs or dashpots of ``line``;
+    1 on each of them along the axis.  In a *DYNAMIC deck also a CAX4 far off with all its nodes held: of one-point
+    elements (CAX4R) alone ccx 2.24 reads past its arrays there (allocation.f sizes them for one point, the mass is
+    integrated at eight): a wrong number or a crash now and then, on every run with guarded memory; not with it."""
+    card = {"Static": ["*STATIC", "1., 1."], "Frequency": ["*FREQUENCY", "1"],
+            "Dynamic": ["*DYNAMIC, DIRECT", "0.01, 1."]}[step]
+    far = ["*NODE, NSET=FAR", "21, 50., 50.", "22, 51., 50.", "23, 51., 51.", "24, 50., 51.", "*ELEMENT, TYPE=CAX4, ELSET=EFAR",
+           "21, 21, 22, 23, 24", "*SOLID SECTION, ELSET=EFAR, MATERIAL=M"] if step == "Dynamic" else []
+    return "\n".join([
+        "*NODE, NSET=NALL", "1, 1., 0.", "2, 2., 0.", "3, 1., 1.", "4, 2., 1.", "*NODE, NSET=GR", "11, 1., -1.",
+        "12, 2., -1.", f"*ELEMENT, TYPE={typ}, ELSET=EALL", "1, 1, 2, 4, 3", *far, *line, "*MATERIAL, NAME=M", "*ELASTIC",
+        "100000000., 0.", "*DENSITY", f"{rho}", "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*NSET, NSET=LOW", "1, 2",
+        "*AMPLITUDE, NAME=ON", "0., 1., 9., 1.", "*BOUNDARY", "GR, 1, 2", *(["LOW, 1, 1"] if step != "Static" else []), *(["FAR, 1, 2"] if far else []),
+        f"*STEP, INC=200{nl}", *card, *([] if step == "Frequency" else [
+            "*CLOAD" + (", AMPLITUDE=ON" if step == "Dynamic" else ""), "LOW, 2, 1.",
+            "*NODE PRINT, NSET=LOW, FREQUENCY=100", "U"]), "*END STEP", ""])
+
+
+@check("abaqus_axi_spring", "springs and dashpots of an axisymmetric model carry the whole ring's stiffness and damping: "
+       "the ring on two springs of reference case axi_spring against Abaqus 2026's 0.01, the other spring, table, "
+       "connector and dashpot forms, a *FREQUENCY and *DYNAMIC steps against the closed form; under a pressure the mean "
+       "of Abaqus' two displacements")
+def check_abaqus_axi_spring(ccx, env, tmp, shared):
+    # the tolerances are the printed digits of ccx, and 2e-3 for the time integration of the dynamic steps; the
+    # ring is a CAX4R there, whose mass ccx has right in *DYNAMIC (a CAX4's is half; abaqus_axi_deck: the held CAX4)
+    def two(kind, card, *data):
+        one = kind in ("SPRING1", "DASHPOT1")
+        return [f"*ELEMENT, TYPE={kind}, ELSET=S", "2, 1" + ("" if one else ", 11"), "3, 2" + ("" if one else ", 12"),
+                f"*{card}, ELSET=S" + (", NONLINEAR" if len(data) > 2 else ""), *data]
+    spring1 = two("SPRING1", "SPRING", "2", "100.")
+    table = ["-2., -0.04", "0., 0.", "0.5, 0.01", "4., 0.06"]       # (a load of 1: 0.01 + 0.5 / 70)
+    mass, bend = 3 * math.pi, 0.01 + 0.5 / 70
+    w = math.sqrt(200 / mass)
+    slow = 0.1 * (1 - mass / 20 * (1 - math.exp(-20 / mass)))       # (20 of damping, 2 of load)
+    conn = ["*ELEMENT, TYPE=CONN2D2, ELSET=S", "2, 1, 11", "3, 2, 12", "*CONNECTOR SECTION, ELSET=S, BEHAVIOR=B",
+            "AXIAL,", "*CONNECTOR BEHAVIOR, NAME=B", "*CONNECTOR ELASTICITY, COMPONENT=1", "100."]
+    runs = [("SPRING1", spring1, "Static", "", 0.00999999998, 1e-5),            # (Abaqus' number)
+            ("SPRING2", two("SPRING2", "SPRING", "2, 2", "100."), "Static", "", 0.01, 1e-5),
+            ("SPRINGA", two("SPRINGA", "SPRING", "", "100."), "Static", ", NLGEOM", 0.01, 1e-5),
+            ("SPRING1 table", two("SPRING1", "SPRING", "2", *table), "Static", ", NLGEOM", bend, 1e-3),
+            ("SPRINGA table", two("SPRINGA", "SPRING", "", *table), "Static", ", NLGEOM", bend, 1e-3),
+            ("connector", conn, "Static", "", 0.01, 1e-5),
+            ("SPRING1 in *DYNAMIC", spring1, "Dynamic", "", 0.01 * (1 - math.cos(w)), 2e-3),
+            ("DASHPOT1", two("DASHPOT1", "DASHPOT", "2", "10."), "Dynamic", "", slow, 2e-3),
+            ("DASHPOT2", two("DASHPOT2", "DASHPOT", "2, 2", "10."), "Dynamic", "", slow, 2e-3),
+            ("DASHPOTA", two("DASHPOTA", "DASHPOT", "", "10."), "Dynamic", "", slow, 2e-3),
+            ("SPRING1 in *FREQUENCY", spring1, "Frequency", "", w / 2 / math.pi, 1e-3)]
+    bad, worst = [], ("", 0.0)
+    for name, line, step, nl, want, tol in runs:
+        read = (lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")) if step == "Frequency" else \
+            (lambda dat: [u[1] for _, u in sorted(dat_displacements(dat).items())])
+        got = shared["review_run"](abaqus_axi_deck(line, step, "CAX4" if step == "Static" else "CAX4R", nl=nl),
+                                   "axi_" + re.sub(r"\W+", "_", name), read)
+        err = abs(ccx_ratio(got[0], want) - 1) if got else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name} {got[0] if got else None} for {want:.6g}")
+    # the case's second step, a pressure of 1 on the lower face: 0.041888 and 0.052360 in Abaqus, each node its own
+    # share of the load over its spring.  Its CAX4 averages the hoop strain over the element, so a section of
+    # one element rolls freely (two elements each way do not: 0.0471239 at both nodes, by an own calculation that
+    # gives Abaqus' digits on one); ccx's full integration keeps the ring from rolling.  2e-4: its 2 degree sector
+    press = abaqus_axi_deck(spring1).replace("*CLOAD\nLOW, 2, 1.", "*DLOAD\nEALL, P1, 1.")
+    got = shared["review_run"](press, "axi_pressure", lambda dat: [u[1] for u in dat_displacements(dat).values()])
+    mean = (0.041887902 + 0.0523598775) / 2
+    if not got or "P1, 1." not in press or max(abs(ccx_ratio(u, mean) - 1) for u in got) > 3e-4:
+        bad.append(f"pressure: {got} for {mean:.6g}")
+    print(f"{'FAIL' if bad else 'PASS'}  abaqus_axi_spring (a ring on two springs of 100 under a ring load of 2: Abaqus "
+          f"2026 0.01, reference case axi_spring): {len(runs) + 1 - len(bad)} of {len(runs) + 1} right (the spring, connector "
+          f"and dashpot forms, and a pressure), at most {worst[1]:.2f} of their tolerance off ({worst[0]}); under a pressure "
+          f"{got[0] if got else math.nan:.6g}, the mean of Abaqus' {mean:.6g}" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+def abaqus_offset_strip(bc, load, typ="S4", offset="SPOS", step="Static", nl="", line=()):
+    """A strip 10 x 1 x 0.1 along x (E 1e6, nu 0, 20 x 2 elements) whose nodes lie on its upper face with
+    OFFSET=SPOS; C3D8I: bricks with those nodes on their upper face, the strip as it is."""
+    brick, f = typ == "C3D8I", 2 if typ == "S8R" else 1
+    deck = ["*NODE, NSET=NALL"]
+    for k in range(2 if brick else 1):
+        deck += [f"{100000 * k + 1000 * j + i + 1}, {i / (2 * f)}, {j / (2 * f)}, {-0.1 * k}"
+                 for j in range(2 * f + 1) for i in range(20 * f + 1) if not (f == 2 and i % 2 and j % 2)]
+    deck.append(f"*ELEMENT, TYPE={typ}, ELSET=EALL")
+    for e in range(40):
+        i, j = f * (e % 20), f * (e // 20)
+        at = [(i, j), (i + f, j), (i + f, j + f), (i, j + f)]
+        at += [(i + 1, j), (i + 2, j + 1), (i + 1, j + 2), (i, j + 1)] if f == 2 else []
+        deck.append(", ".join(map(str, [e + 1] + [100000 * k + 1000 * b + a + 1 for k in ((1, 0) if brick else (0,))
+                                                  for a, b in at])))
+    left, right = ([1000 * j + i + 1 for j in range(2 * f + 1)] for i in (0, 20 * f))
+    deck += ["*NSET, NSET=LEFT", ", ".join(map(str, left)), "*NSET, NSET=RIGHT", ", ".join(map(str, right)),
+             "*NSET, NSET=MID", f"{1000 * f + 10 * f + 1}, {1000 * f + 20 * f + 1}",
+             "*SOLID SECTION, ELSET=EALL, MATERIAL=M" if brick else
+             f"*SHELL SECTION, ELSET=EALL, MATERIAL=M, OFFSET={offset}\n0.1", "*SURFACE, NAME=TOP",
+             "EALL, " + ("S2" if brick else "SPOS"), "*MATERIAL, NAME=M", "*ELASTIC", "1000000., 0.", "*DENSITY",
+             "0.001", *line, "*BOUNDARY", *bc, f"*STEP, INC=200{nl}"]
+    return "\n".join(deck + (["*FREQUENCY", "1"] if step == "Frequency" else [
+        "*STATIC", *load, "*NODE PRINT, NSET=MID, FREQUENCY=100", "U"]) + ["*END STEP", ""])
+
+
+@check("abaqus_shell_offset", "supports, loads and connections of shells with a section OFFSET act at the nodes, on the "
+       "reference surface: the pinned strip of reference case shell_offset_pinned against Abaqus 2026's 0.006214, "
+       "others against beam theory, a *FREQUENCY and an NLGEOM step against bricks")
+def check_abaqus_shell_offset(ccx, env, tmp, shared):
+    # tolerances: the S4 deck solves as Abaqus' S4 does (1e-3); 20 S4 along the strip are 0.5 % off beam theory where a
+    # pressure bends them (as without an offset), S8R 0.1 %; the shell is its own expansion in bricks (1e-3)
+    pinned, clamped = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
+    press, pull = ["*DLOAD", "EALL, P, 0.01"], ["*CLOAD", "RIGHT, 1, 1."]
+    ei, arm, length = 1e6 / 12e3, 0.05, 10.0
+    def pin(a):                             # the ends' force N acts at a off the midsurface
+        turn = 0.01 * length ** 3 / 24 / ei
+        n = 2 * a * turn / (length / 1e5 + a * a * length / ei)
+        return 5 * 0.01 * length ** 4 / 384 / ei - n * a * length ** 2 / 8 / ei
+    # a spring of k at the tip along the strip: its force F at the arm too
+    give = length / 1e5 + arm ** 2 * length / ei
+    spring = (3 - 300 * 3 * give / (1 + 300 * give)) * arm * length ** 2 / 2 / ei
+    springs = ["*ELEMENT, TYPE=SPRING1, ELSET=SP", "8001, 21", "8002, 1021", "8003, 2021", "*SPRING, ELSET=SP", "1", "100."]
+    runs = [("pinned S4", "mid", 6.21393938e-3, 1e-3, dict(bc=pinned, load=press)),             # (Abaqus' number)
+            ("pinned S8R", "mid", pin(arm), 1e-3, dict(bc=pinned, load=press, typ="S8R")),
+            ("pinned, OFFSET=SNEG", "mid", pin(arm), 7e-3, dict(bc=pinned, load=press, offset="SNEG")),
+            ("pinned, OFFSET=0.25", "mid", pin(arm / 2), 7e-3, dict(bc=pinned, load=press, offset="0.25")),
+            ("tip force", "tip", -3 * arm * length ** 2 / 2 / ei, 1e-3, dict(bc=clamped, load=pull)),
+            ("traction", "tip", -0.3 * arm * length ** 3 / 3 / ei, 1e-3,
+             dict(bc=clamped, load=["*DSLOAD", "TOP, TRVEC, 0.3, 1., 0., 0."])),
+            ("tip force and springs", "tip", -spring, 1e-3, dict(bc=clamped, load=pull, line=springs)),
+            ("clamped", "mid", 0.01 * length ** 4 / 384 / ei * 17, 7e-3, dict(bc=clamped, load=press)),
+            ("pinned, NLGEOM", "mid", None, 1e-3, dict(bc=pinned, load=press, nl=", NLGEOM")),
+            ("pinned, *FREQUENCY", "hz", None, 1e-3, dict(bc=pinned, load=[], step="Frequency"))]
+    bad, worst, first = [], ("", 0.0), None
+    for name, what, want, tol, how in runs:
+        read = (lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")) if what == "hz" else \
+            (lambda dat, k=what: [u[2] for _, u in sorted(dat_displacements(dat).items())][{"mid": 0, "tip": 1}[k]:][:1])
+        tag = "offset_" + re.sub(r"\W+", "_", name)
+        if want is None:
+            twin = shared["review_run"](abaqus_offset_strip(**{**how, "typ": "C3D8I", "load": [
+                "*DSLOAD", "TOP, P, -0.01"] if how["load"] else []}), tag + "_bricks", read)
+            want = twin[0] if twin else math.nan
+        got = shared["review_run"](abaqus_offset_strip(**how), tag, read)
+        first = got[0] if first is None and got else first
+        err = abs(ccx_ratio(got[0], want) - 1) if got else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name} {got[0] if got else None} for {want:.6g}")
+    print(f"{'FAIL' if bad else 'PASS'}  abaqus_shell_offset (a strip pinned at its ends under a pressure, OFFSET=SPOS: "
+          f"{first if first is None else format(first, '.5g')}, Abaqus 2026 0.0062139, reference case "
+          f"shell_offset_pinned; {pin(0.0):.5g} at the midsurface): {len(runs) - len(bad)} of {len(runs)} supports, "
+          f"loads and steps right, at most {worst[1]:.2f} of their tolerance off ({worst[0]})"
+          + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+def abaqus_clearance_deck(card="*CLEARANCE, MASTER=SM, SLAVE=SS, VALUE=0.01", gap=0.0, n=1, typ="C3D8", nl="", pair=", SMALL SLIDING",
+                          steps=(-0.03,)):
+    """Two blocks 1 high (E 1e4, nu 0; the upper one n x n, the lower one n + 1 x n + 1 elements; reference case
+    contact_clearance has one each), ``gap`` apart, their contact pair with ``card``; the top moved to each of ``steps``."""
+    flat, q = typ == "CPS4", 2 if typ == "C3D20R" else 1
+    deck, up = [], 3 if not flat else 2
+    for name, base, m, z0 in (("LO", 0, n + (n > 1), 0.0), ("UP", 20000, n, 1.0 + gap)):
+        at = lambda a, b, c, o=base: o + a + 1 + 50 * b + 2500 * c
+        deck.append(f"*NODE, NSET=N{name}")
+        for a, b, c in itertools.product(range(q * m + 1), range(1 if flat else q * m + 1), range(q + 1)):
+            if q == 1 or a % 2 + b % 2 + c % 2 < 2:
+                xyz = [a / q / m] + ([] if flat else [b / q / m]) + [z0 + c / q]
+                deck.append(", ".join(map(str, [at(a, b, c)] + xyz)))
+        deck.append(f"*ELEMENT, TYPE={typ}, ELSET={name}")
+        for a, b in itertools.product(range(m), range(1 if flat else m)):
+            ring = [(0, 0), (1, 0), (1, 1), (0, 1)]
+            pts = [(a + i, 0, j) for i, j in ring] if flat else [(q * (a + i), q * (b + j), q * k) for k in (0, 1) for i, j in ring]
+            if q == 2:
+                pts += [tuple((x + y) // 2 for x, y in zip(pts[i], pts[j])) for i, j in (
+                    (0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))]
+            ids = [str(base + 100 * a + b + 1)] + [str(at(*p)) for p in pts]
+            deck += [", ".join(ids[:12]) + ("," if len(ids) > 12 else "")] + ([", ".join(ids[12:])] if len(ids) > 12 else [])
+        deck.append(f"*SOLID SECTION, ELSET={name}, MATERIAL=M\n1.")
+        deck.append(f"*NSET, NSET={name}E")
+        row = [str(at(a, b, 0 if name == "LO" else q)) for a in range(q * m + 1) for b in range(1 if flat else q * m + 1)
+               if q == 1 or a % 2 + b % 2 < 2]
+        deck += [", ".join(row[i:i + 12]) for i in range(0, len(row), 12)]
+    deck += ["*MATERIAL, NAME=M", "*ELASTIC", "10000., 0.", f"*SURFACE, NAME=SM\nLO, {'S3' if flat else 'S2'}",
+             "*SURFACE, NAME=SS\nUP, S1", "*SURFACE INTERACTION, NAME=INT\n1.",
+             f"*CONTACT PAIR, INTERACTION=INT{pair}", "SS, SM", "*BOUNDARY", f"NLO, 1, {up - 1}", f"NUP, 1, {up - 1}",
+             f"LOE, {up}, {up}"] + ([card] if card else [])
+    for u in steps:
+        deck += [f"*STEP, INC=200{nl}", "*STATIC", "0.1, 1.", "*BOUNDARY", f"UPE, {up}, {up}, {u}",
+                 "*NODE PRINT, NSET=LOE, TOTALS=ONLY, FREQUENCY=999", "RF", "*END STEP"]
+    return "\n".join(deck + [""])
+
+
+@check("abaqus_clearance", "*CLEARANCE on a contact pair without TYPE, which ccx applies in face-to-face contact only: "
+       "the two pressed blocks of reference case contact_clearance against Abaqus 2026's 100; gaps, an overclosure, uneven "
+       "and quadratic meshes, NLGEOM and closing again against the closed form; sheared with friction")
+def check_abaqus_clearance(ccx, env, tmp, shared):
+    # hard contact: E A / 2 (push - value).  ccx's contact is a spring of 50 E per area, in series with the blocks:
+    # 1 / 1.01 of it, hence the tolerance of 1.2 % against Abaqus and 2e-3 against the closed form with that spring
+    card = "*CLEARANCE, MASTER=SM, SLAVE=SS, VALUE={0}".format
+    press = lambda push, value: 5000.0 / 1.01 * max(push - value, 0.0)
+    three = press(0.03, 0.01)
+
+    def ends(dat):                                      # the force at the end of each step (a period of 1)
+        with open(dat, encoding="utf-8") as fh:
+            when = [float(m) for m in re.findall(r"total force.* time +(\S+)", fh.read())]
+        return [max(f, key=abs) for t, f in zip(when, dat_totals(dat)) if abs(t - round(t)) < 1e-6]
+    runs = [("as given", {}, [three]), ("value 0.004", dict(card=card(0.004)), [press(0.03, 0.004)]),
+            ("gap 0.02", dict(gap=0.02), [three]), ("value 0 over a gap of 0.02", dict(gap=0.02, card=card(0)), [press(0.03, 0)]),
+            ("overclosure 0.01", dict(card=card(-0.01)), [press(0.03, -0.01)]),
+            ("uneven meshes", dict(n=3), [three]), ("CPS4", dict(n=3, typ="CPS4"), [three]),
+            ("CPSET", dict(card="*CLEARANCE, CPSET=C, VALUE=0.01", pair=", SMALL SLIDING, CPSET=C"), [three]),
+            ("TABULAR", dict(card="*CLEARANCE, MASTER=SM, SLAVE=SS, TABULAR\nNUP, 0.01"), [three]),
+            ("closing, opening, closing", dict(n=2, steps=(-0.03, 0.01, -0.02)), [three, 0.0, press(0.02, 0.01)])]
+    if ccx_since(ccx, env, "2.24"):
+        runs.append(("C3D20R", dict(n=1, typ="C3D20R"), [three]))       # (2.23: wrong face-to-face, left and warned)
+    bad, worst, first = [], ("", 0.0), None
+    for name, how, want in runs:
+        got = shared["review_run"](abaqus_clearance_deck(**how), "clear_" + re.sub(r"\W+", "_", name),
+                                   ends) or []
+        first = got[0] if first is None and got else first
+        err = max([abs(g - w) / three for g, w in zip(got, want)] or [math.inf]) if len(got) == len(want) else math.inf
+        worst = max(worst, (name, err), key=lambda t: t[1])
+        if not err < 2e-3:
+            bad.append(f"{name} {got} for {want}")
+    # pressed, then sheared until it slips, friction 0.3: Coulomb's law at each contact point, but ccx turns the
+    # contact directions with the deformed faces in steps without NLGEOM too (and under SMALL SLIDING): the
+    # totals along the global axes are at tan(atan 0.3 - tilt), 0.287 for a shear of 0.05, 0.2987 for a tenth
+    slips = []
+    for part in (1.0, 0.1):
+        deck = abaqus_clearance_deck(card=card(0.01 * part), steps=(-0.03 * part, -0.03 * part))
+        for a, b in (("NLO, 1, 2", "LOE, 1, 2"), ("NUP, 1, 2", "UPE, 1, 2"), ("NAME=INT\n1.", "NAME=INT\n1.\n*FRICTION\n0.3")):
+            deck = deck.replace(a, b)
+        head, last = deck.rsplit("*NODE PRINT", 1)
+        deck = f"{head}UPE, 1, 1, {0.05 * part}\n*NODE PRINT, NSET=NLO, FREQUENCY=999\nU\n*NODE PRINT{last}"
+        got = shared["review_run"](deck, f"clear_slip_{part}", lambda dat: (dat_totals(dat)[-1], dat_displacements(dat)))
+        if not got or not got[0][2]:
+            bad.append(f"friction: {got}")
+            continue
+        force, u = got
+        slope = (u[2502][2] + u[2552][2] - u[2501][2] - u[2551][2]) / 2
+        slips.append(abs(force[0] / force[2]))
+        if abs(slips[-1] - math.tan(math.atan(0.3) - abs(slope))) > 5e-4:
+            bad.append(f"friction: shear / normal force {slips[-1]:.5f}, faces tilted by {slope:.5f}")
+    if len(slips) == 2 and not abs(slips[1] - 0.3) < 2e-3:
+        bad.append(f"friction, small shear: {slips[1]:.5f} for 0.3")
+    ok = not bad and abs(first / 100.0 - 1) < 0.012
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_clearance (two blocks that touch, VALUE=0.01, pushed 0.03): "
+          f"{first if first is None else format(first, '.5g')}, Abaqus 2026 100, reference case contact_clearance (148.5 where "
+          f"ccx ignores the card); {len(runs) - len(bad)} of {len(runs)} forms on the closed form with ccx's contact "
+          f"stiffness, at most {worst[1]:.1e} off ({worst[0]}); slipping with friction 0.3, shear / normal force "
+          f"{' and '.join(format(s, '.4f') for s in slips)} at a shear of 0.05 and 0.005: 0.3 on the tilted faces"
+          + (f"; {'; '.join(bad)}" if bad else ""))
+    return 0 if ok else 1
+
+
+@check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
+       "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
+def check_abaqus_elgen_direction(ccx, env, tmp, shared):
+    # tolerance: 2.5 % against Abaqus (three B31 of either program bend within 2 % of beam theory, 27 F / 3 E I =
+    # 0.00844; about the wrong axis 0.0153); the generated elements equal the written ones to the printed digits
+    def deck(first, gen):
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "3, 2., 0., 0.", "4, 3., 0., 0.", "100, 0., 10., 0.",
+            "101, 1., 0., 10.", "102, 2., 0., 10.", "*ELEMENT, TYPE=B31, ELSET=EALL", *first, *gen, "*NSET, NSET=TIP", "4",
+            "*BEAM SECTION, ELSET=EALL, MATERIAL=M, SECTION=RECT", ".2, .4", "*MATERIAL, NAME=M", "*ELASTIC",
+            "1000000., 0.", "*BOUNDARY", "1, 1, 6", "*STEP", "*STATIC", "*CLOAD", "4, 3, 1.", "*NODE PRINT, NSET=TIP",
+            "U", "*END STEP", ""])
+    row, line = ["1, 1, 2, 100"], "1, 3, 1, 1"
+    runs = {"elgen": (row, ["*ELGEN, ELSET=EALL", line]), "all_nodes": (row, ["*ELGEN, ELSET=EALL, ALL NODES", line]),
+            "written": (row + ["2, 2, 3, 100", "3, 3, 4, 100"], []), "raised": (row + ["2, 2, 3, 101", "3, 3, 4, 102"], [])}
+    u = {}
+    for tag, (first, gen) in runs.items():
+        got = shared["review_run"](deck(first, gen), f"elgen_{tag}", dat_displacements)
+        if not got:
+            return 1
+        u[tag] = got[4][2]
+    ok = u["elgen"] == u["written"] and u["all_nodes"] == u["raised"] and abs(u["elgen"] / 0.00842922794 - 1) < 0.025
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_elgen_direction (a B31 cantilever of 0.2 x 0.4 by *ELGEN, one direction node): "
+          f"{u['elgen']:.5g}, Abaqus 2026 0.0084292, reference case elgen_orientation_node; as written out "
+          f"{u['written']:.5g}; with ALL NODES, which turns two sections, {u['all_nodes']:.5g}, as written {u['raised']:.5g}")
+    return 0 if ok else 1
+
+
+def offset_joint_deck(joint, load="", twin=False, step="Static", sides=False):
+    """Two S4 strips 1 wide and 0.1 thick (E 1e7, nu 0), A (OFFSET=SPOS) along x from its clamped end to x = 5, B lapped
+    on its last four elements (OFFSET=SNEG: face on face), on its end (butt) or upright on it at x = 4 (T; both
+    OFFSET=SPOS), joined by a *TIE of B's nodes, face or edge (the second word of ``joint``), or as ``twin`` by *MPC,
+    BEAM node by node."""
+    form, kind = joint.split()[1], joint.split()[0]
+    n = 14 if kind == "lap" else 10
+    at = {"lap": lambda i: (3 + i / 2, 0.0), "butt": lambda i: (5 + i / 2, 0.0), "T": lambda i: (4.0, i / 2)}[kind]
+    deck = ["*NODE"] + [f"{100 * j + i + 1}, {i / 2}, {j / 2}, 0." for j in range(3) for i in range(11)]
+    deck += [f"{1000 + 100 * j + i + 1}, {at(i)[0]}, {j / 2}, {at(i)[1]}" for j in range(3) for i in range(n + 1)]
+    for name, o, m in (("A", 0, 10), ("B", 1000, n)):
+        deck.append(f"*ELEMENT, TYPE=S4, ELSET={name}")
+        deck += [", ".join(map(str, [o + 100 * j + i + 1] + [o + 100 * b + a + 1 for a, b in (
+            (i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))])) for j in range(2) for i in range(m)]
+        deck += [f"*SHELL SECTION, ELSET={name}, MATERIAL=M, OFFSET={'SNEG' if o and kind == 'lap' else 'SPOS'}", "0.1"]
+    lapped = range(5) if kind == "lap" else range(1)
+    slave = [1000 + 100 * j + i + 1 for i in lapped for j in range(3)]
+    if twin:
+        shift = {"lap": 6, "butt": 10, "T": 8}[kind]
+        deck += ["*MPC"] + [f"BEAM, {s}, {s - 1000 + shift}" for s in slave]
+    else:
+        deck += {"nodes": ["*SURFACE, NAME=SS, TYPE=NODE"] + [f"{s}, 1." for s in slave],
+                 "face": ["*SURFACE, NAME=SS"] + [f"{1000 + 100 * j + i + 1}, SNEG" for j in range(2) for i in range(4)],
+                 "edge": ["*SURFACE, NAME=SS", "1001, E4", "1101, E4"]}[form]
+        deck += ["*SURFACE, NAME=MS"] + (["10, E2", "110, E2"] if joint == "butt edge" else ["A, SPOS"])
+        deck += ["*TIE, NAME=T1, ADJUST=NO, POSITION TOLERANCE=0.12", "SS, MS"]
+    tip = [1000 + 100 * j + n + 1 for j in range(3)]
+    deck += ["*NSET, NSET=TIP", f"{tip[1]}", "*MATERIAL, NAME=M", "*ELASTIC", "10000000., 0.", "*DENSITY", "0.001",
+             "*BOUNDARY", "1, 1, 6", "101, 1, 6", "201, 1, 6"]
+    if sides:
+        held = [o + 200 * j + i + 1 for o, m in ((0, 10), (1000, n)) for j in range(2) for i in range(m + 1) if o or i]
+        deck += [f"{x}, 2, 2" for x in held if not (twin and x in slave)]
+    dof = {"along": 3 if kind == "T" else 1, "across": 1 if kind == "T" else 3}.get(load)
+    return "\n".join(deck + ["*STEP"] + (["*FREQUENCY", "1"] if step == "Frequency" else [
+        "*STATIC", "*CLOAD", f"{tip[0]}, {dof}, 0.25", f"{tip[1]}, {dof}, 0.5", f"{tip[2]}, {dof}, 0.25",
+        "*NODE PRINT, NSET=TIP", "U"]) + ["*END STEP", ""])
+
+
+@check("offset_shell_ties", "shells with a section OFFSET tied to each other: lap, T and butt joints with the load along and "
+       "across the shells, sides held and in a *FREQUENCY step, against the strips joined node by node by *MPC, BEAM; a "
+       "joint that is a hinge in ccx is warned of and flagged")
+def check_offset_shell_ties(ccx, env, tmp, shared):
+    # tolerances: what ccx's tie leaves of the joint (it ties no rotations, and the two faces of an edge)
+    runs = [("lap nodes", "along", 3e-3, {}), ("lap nodes", "across", 1.2e-2, {}), ("lap face", "along", 3e-3, {}),
+            ("lap face", "along", 3e-3, {"sides": True}), ("T edge", "along", 1e-3, {}), ("T edge", "across", 2e-2, {}),
+            ("butt edge", "along", 1e-3, {}), ("butt edge", "across", 1e-3, {}), ("butt edge", "along", 1e-3, {"sides": True}),
+            ("lap nodes", "", 5e-3, {"step": "Frequency"}), ("lap face", "", 5e-3, {"step": "Frequency", "sides": True}),
+            ("T edge", "", 5e-3, {"step": "Frequency"})]
+    bad, worst = [], ("", 0.0)
+    for joint, load, tol, how in runs:
+        def read(dat, col=0 if joint[0] == "T" else 2):
+            if how.get("step"):
+                return dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")
+            return [u[col] for u in dat_displacements(dat).values()]
+        name = " ".join([joint, load or "*FREQUENCY"] + (["with its sides held"] if how.get("sides") else []))
+        tag = "offset_tie_" + re.sub(r"\W+", "_", name)
+        got, want = (shared["review_run"](offset_joint_deck(joint, load, twin, **how), tag + "_twin" * twin, read)
+                     for twin in (False, True))
+        err = abs(ccx_ratio(got[0], want[0]) - 1) if got and want else math.inf
+        worst = max(worst, (name, err / tol), key=lambda t: t[1])
+        if not err < tol:
+            bad.append(f"{name}: {got and got[0]} for {want and want[0]}")
+    # one row of nodes: ccx's tie is a hinge; the pull no longer turns it (1.8e6 with the hinge at the midsurface)
+    hinge = offset_joint_deck("butt nodes", "along")
+    said = A.convert_text(hinge, ccx_version=TARGET)
+    flagged = "this joint turns freely in ccx" in " ".join(said.report.text().split()) and \
+        any("turns freely" in r for r in said.reduced_physics)
+    got = shared["review_run"](hinge, "offset_tie_hinge", lambda dat: [abs(u[2]) for u in dat_displacements(dat).values()])
+    if not (flagged and got and got[0] < 3e-3):
+        bad.append(f"butt nodes: {got}, " + ("flagged" if flagged else "not flagged"))
+    # a lap a thickness apart, face on face: ccx ties the midsurface of its nodes, all of them, also where a force acts
+    # on one (a knot beside plain nodes ties the area at two heights: -1.25e-3 for -4.14e-3)
+    apart = re.sub(r"(?m)^(1\d{3}, \S+, \S+), 0\.0$", r"\1, 0.1", offset_joint_deck("lap nodes", "along")).replace("SNEG", "SPOS")
+    pair = [shared["review_run"](apart.replace("*CLOAD\n", "*CLOAD\n" + more), f"offset_tie_apart_{len(more)}",
+                                 lambda dat: [u[2] for u in dat_displacements(dat).values()]) for more in ("", "1103, 1, 1.E-6\n")]
+    if not all(pair) or "0.1\n" not in apart or abs(ccx_ratio(pair[1][0], pair[0][0]) - 1) > 1e-3:
+        bad.append(f"lap apart: {pair[1]} with a force of 1e-6 on a tied node, {pair[0]} without")
+    print(f"{'FAIL' if bad else 'PASS'}  offset_shell_ties (strips with an OFFSET tied by nodes, faces and edges against "
+          f"*MPC, BEAM): {len(runs) - len(bad)} of {len(runs)} within their tolerance, at most {worst[1]:.2f} of it off "
+          f"({worst[0]}); one row of nodes, a hinge in ccx: flagged; a lap a thickness apart "
+          f"{pair[0][0] if pair[0] else math.nan:.5g}, a force of 1e-6 on one tied node changes nothing"
+          + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+@check("offset_knots_iterated", "supports and loads of shells with a section OFFSET in steps ccx iterates: a pinned strip under "
+       "NLGEOM, beside two bodies in contact and yielding, beside a clamped strip and a rigid body, with a turned support, pulled "
+       "by equations, of two sections, against bricks, some with a second step; with face-to-face contact and equations, and with "
+       "later or sudden steps in which ccx stops on the turned nodes, the midsurface, flagged")
+def check_offset_knots_iterated(ccx, env, tmp, shared):
+    # an S4 strip is its own expansion in bricks (tolerance 1e-3; 1e-4 against another strip's deck).  ccx writes the
+    # mean of the section over a held node's displacement; without the counterweight beams the decks with contact and
+    # with yielding stop on 2.23 and 2.24.  The flagged kinds of steps stop on both with the knots
+    # (_offset_knots_outside)
+    def beside(tail=()):                    # a second strip, on plain nodes
+        return ["*NODE"] + [f"{8001 + 100 * j + i}, {i / 2}, {5 + j}, 0." for j in range(2) for i in range(3)] + [
+            "9000, 2., 5.5, 0.", "*ELEMENT, TYPE=S4, ELSET=EB", "8001, 8001, 8002, 8102, 8101", "8002, 8002, 8003, 8103, 8102",
+            "*SHELL SECTION, ELSET=EB, MATERIAL=M", "0.1", "*BOUNDARY", "8001, 1, 6", "8101, 1, 6", *tail]
+
+    def touching(form):                     # two cubes, pushed together
+        out = [x for b, z in ((7000, 0), (7100, 1)) for x in ["*NODE"] + [
+            f"{b + 4 * k + m + 1}, {20 + x}, {y}, {z + k}" for k in (0, 1) for m, (x, y) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))] + [
+            f"*ELEMENT, TYPE=C3D8, ELSET=Q{b}", ", ".join(str(x) for x in [b] + [b + m + 1 for m in range(8)]),
+            f"*SOLID SECTION, ELSET=Q{b}, MATERIAL=M", "*NSET, NSET=NQ", f"{b + 1}, {b + 2}, {b + 3}, {b + 4}, {b + 5}, {b + 6}, {b + 7}, {b + 8}"]]
+        return out + ["*SURFACE, NAME=CM", "7000, S2", "*SURFACE, NAME=CS", "7100, S1", "*SURFACE INTERACTION, NAME=I",
+                      "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1e7", f"*CONTACT PAIR, INTERACTION=I, TYPE={form}", "CS, CM",
+                      "*BOUNDARY", "NQ, 1, 2", "7001, 3, 3", "7002, 3, 3", "7003, 3, 3", "7004, 3, 3"]
+    push = ["*BOUNDARY"] + [f"710{m}, 3, 3, -0.001" for m in (5, 6, 7, 8)]
+    rigid = ["*NSET, NSET=NB", "8003, 8103", "*RIGID BODY, REF NODE=9000, PIN NSET=NB"]
+    press, brick = ["*DLOAD", "EALL, P, 0.01"], ["*DSLOAD", "TOP, P, -0.01"]
+    pins, clamp = ["LEFT, 1, 3", "RIGHT, 1, 3"], ["LEFT, 1, 6"]
+    root = [f"{100000 * k + 1000 * j + 1}, 1, 3" for k in range(2) for j in range(3)]
+    turned = ["*TRANSFORM, NSET=RIGHT", "0.8, 0.6, 0., -0.6, 0.8, 0."]
+    equation = ["*NODE", "9000, 12., 0., 0."] + [t for n in (21, 1021, 2021) for t in ("*EQUATION", "2", f"{n}, 1, 1., 9000, 1, -1.")]
+    soft = ["*PLASTIC", "25., 0.", "1025., 0.1"]
+    thick = ["*ELSET, ELSET=EHALF, GENERATE", "11, 20, 1", "31, 40, 1", "*SHELL SECTION, ELSET=EHALF, MATERIAL=M, OFFSET=-0.25", "0.2"]
+    face, node = touching("SURFACE TO SURFACE"), touching("NODE TO SURFACE")
+    mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
+    bad: list = []
+
+    def run(name, bc, load, line=(), nl=", NLGEOM", flag=False, then=(), edit=lambda deck: deck, **how):
+        deck = edit(abaqus_offset_strip(bc, ["0.1, 1.", *load], nl=nl, line=line, **how))
+        if then:
+            deck += "\n".join([f"*STEP, INC=200{nl}", *then, "*NODE PRINT, NSET=MID, FREQUENCY=100", "U", "*END STEP", ""])
+        got = shared["review_run"](deck, "offset_it_" + re.sub(r"\W+", "_", name), mid)
+        flags = [r for r in A.convert_text(deck, ccx_version=TARGET).reduced_physics if "with an OFFSET (ccx takes them at the midsurface)" in r]
+        if bool(flags) != flag:
+            bad.append(f"{name} {'not ' if flag else ''}flagged")
+        return got or [math.nan] * 2
+    pull = ["*CLOAD", "9000, 1, 3."]
+    pinned = run("pinned", pins, press)
+    want = {k: run("bricks " + k, bc, brick, line, nl, typ="C3D8I") for k, bc, line, nl in (
+        ("pinned", pins, (), ", NLGEOM"), ("clamped", root + pins[1:], (), ", NLGEOM"), ("linear", pins, (), ""), ("yielding", pins, soft, ""))}
+    drawn = run("bricks pulled", root, pull, equation + ["*BOUNDARY", "9000, 2, 3"], typ="C3D8I")
+    runs = [("pinned", pinned[0], want["pinned"][0], 1e-3),
+            ("clamped and pinned", run("clamped and pinned", clamp + pins[1:], press)[0], want["clamped"][0], 1e-3),
+            ("beside contact", run("beside contact", pins, push + press, face, "")[0], want["linear"][0], 1e-3),
+            ("beside node-to-face contact", run("beside node-to-face contact", pins, push + press, node, "")[0], want["linear"][0], 1e-3),
+            ("beside contact, NLGEOM", run("beside contact, NLGEOM", pins, push + press, face)[0], pinned[0], 1e-3),
+            ("yielding", run("yielding", pins, press, soft, "")[0], want["yielding"][0], 2e-3),
+            ("beside a clamped strip", run("beside a clamped strip", pins, press, beside())[0], pinned[0], 1e-4),
+            ("beside a rigid body", run("beside a rigid body", pins, press, beside(rigid))[0], pinned[0], 1e-4),
+            ("turned support", run("turned support", pins, press, turned)[0], pinned[0], 1e-4),
+            ("pulled by equations", run("pulled by equations", clamp, pull, equation + ["*BOUNDARY", "9000, 2, 3"])[1], drawn[1], 1e-3),
+            ("equations, node-to-face contact", run("equations, node-to-face contact", clamp, push + pull, equation + [
+                "*BOUNDARY", "9000, 2, 3"] + node)[1], drawn[1], 1e-3),
+            ("equations, face-to-face contact", run("equations, face-to-face contact", clamp, push + pull, equation + [
+                "*BOUNDARY", "9000, 2, 3"] + face, flag=True)[1], None, 1e-9)]
+    # two sections that meet on one plane, held there too: the turn about the normal has no stiffness
+    halves = [run("two sections" + x, pins + ["NMEET, 1, 3"], press, ["*NSET, NSET=NMEET", "11, 1011, 2011"] + thick, nl, typ="S8R" if x else "S4")
+              for x, nl in (("", ", NLGEOM"), (" S8R", ", NLGEOM"))]
+    if any(not abs(u) < math.inf for h in halves for u in h):
+        bad.append("two sections stopped")
+    # a second step, and what else a deck may have beside the knots
+    static, slide = ["*STATIC", "0.1, 1."], ["*BOUNDARY, OP=NEW", "LEFT, 1, 3", "RIGHT, 2, 3"]
+    still = ["NQ, 1, 2", "7001, 3, 3", "7002, 3, 3", "7003, 3, 3", "7004, 3, 3"] + push[1:]
+    roller = [*slide, *still]
+    frame = ["*NODE", "9101, 30., 0., 0.", "9102, 31., 0., 0.", "*ELEMENT, TYPE=B31, ELSET=EF", "9101, 9101, 9102", "*BEAM SECTION, "
+             "ELSET=EF, MATERIAL=M, SECTION=RECT", "0.1, 0.1", "0., 1., 0.", "*NSET, NSET=NF", "9101", "*TRANSFORM, NSET=NF", turned[1]]
+
+    def nodal(deck):                        # the same thickness, given at the nodes
+        return deck.replace("*SHELL SECTION, ELSET=EALL,", "*NODAL THICKNESS\nNALL, 0.1\n*SHELL SECTION, NODAL THICKNESS, ELSET=EALL,")
+
+    def mixed(deck):                        # the right half's elements numbered the other way round, the nodes on the same face
+        rows, on = [], False
+        for ln in deck.split("\n"):
+            f = [x.strip() for x in ln.split(",")]
+            on = ln.startswith("*ELEMENT, TYPE=S4, ELSET=EALL") if ln.startswith("*") else on
+            rows.append(", ".join([f[0], f[1], f[4], f[3], f[2]]) if on and f[0].isdigit() and int(f[0]) % 20 in (*range(11, 20), 0) else ln)
+        # (the sets of the two halves stand before their sections)
+        return "\n".join(rows).replace("\n" + "\n".join(middle[2:]), "").replace("*SHELL SECTION, ELSET=EALL, MATERIAL=M, OFFSET=SPOS\n0.1", "\n".join(
+            [*middle[2:], "*SHELL SECTION, ELSET=E1, MATERIAL=M, OFFSET=SPOS", "0.1", "*SHELL SECTION, ELSET=E2, MATERIAL=M, OFFSET=SNEG", "0.1"]))
+    middle = ["*NSET, NSET=NMEET", "11, 1011, 2011", "*ELSET, ELSET=E1, GENERATE", "1, 10, 1", "21, 30, 1", "*ELSET, ELSET=E2, GENERATE",
+              "11, 20, 1", "31, 40, 1"]
+    roll, tenfold = ["LEFT, 1, 3", "RIGHT, 2, 3"], ["*DLOAD", "EALL, P, 0.1"]
+    mass, spring = (["*ELEMENT, TYPE=" + t, "8801, 21", "8802, 1021", "8803, 2021", *card] for t, card in (
+        ("MASS, ELSET=SP", ["*MASS, ELSET=SP", "0.001"]), ("SPRING1, ELSET=SP", ["*SPRING, ELSET=SP", "1", "2000."])))
+    quarter = lambda deck: deck.replace("*NSET, NSET=MID\n1011,", "*NSET, NSET=MID\n1006,").replace("1000000., 0.", "1000000., 0.3")
+    more, bmore = ["*DLOAD", "EALL, P, 0.015"], ["*DSLOAD", "TOP, P, -0.015"]
+    first = {k: run("bricks " + k, bc, brick, line, nl, then=[*static, *cards], typ="C3D8I") for k, bc, line, nl, cards in (
+        ("more", pins, (), ", NLGEOM", bmore), ("released", pins, (), "", slide))}
+    sprung = run("bricks on a spring", roll, brick, soft + spring, "", typ="C3D8I")[0]
+    met = run("numbered one way", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, -0.3"], middle, edit=quarter)
+    runs += [("more load in step 2", run("more load in step 2", pins, press, then=[*static, *more])[0], first["more"][0], 1e-3),
+             ("released in step 2, contact", run("released in step 2, contact", pins, push + press, face, "", then=[*static, *roller])[0],
+              first["released"][0], 1e-3),
+             ("beside a beam on turned axes", run("beside a beam on turned axes", pins + ["9101, 1, 6"], press, frame)[0], pinned[0], 1e-4),
+             ("nodal thickness", run("nodal thickness", pins, press, edit=nodal)[0], pinned[0], 1e-4),
+             ("a mass on the support", run("a mass on the support", roll, tenfold, mass)[0], run("on a roller", roll, tenfold)[0], 1e-4),
+             ("a spring on the support", run("a spring on the support", roll, press, soft + spring, "")[0],
+              sprung, 2e-3),
+             ("numbered both ways", run("numbered both ways", pins + ["NMEET, 1, 3"], ["*DLOAD", "E1, P, 0.3", "E2, P, 0.3"],
+                                       middle, edit=lambda d: quarter(mixed(d)))[0],
+              met[0], 1e-4)]
+    # flagged, at the midsurface: the kinds in which ccx stops with the nodes on the shell's face
+    dynamic = ["*DYNAMIC", "1e-3, 1e-2", "*DLOAD", "EALL, P, 0.005"]
+    aside = {name: run(name, pins, load, line, nl, True, then) for name, load, line, nl, then in (
+        ("yielding, then more", press, soft, "", [*static, *more]),
+        ("yielding, then released", press, soft, "", [*static, *slide]),
+        ("yielding beside node-to-face contact, then more", push + press, soft + node, "", [*static, *more]),
+        ("NLGEOM, then released", press, (), ", NLGEOM", [*static, *slide]),
+        ("contact, then *DYNAMIC", push + press, face, "", dynamic),
+        ("yielding, then *DYNAMIC", press, soft, "", dynamic),
+        ("*DYNAMIC, then *STATIC", press, (), "", [*dynamic, "*END STEP", "*STEP, INC=200", *static, *more]),
+        ("NLGEOM, then *DYNAMIC", press, (), ", NLGEOM", dynamic),
+        ("NLGEOM, loaded at once", press, (), ", NLGEOM, AMPLITUDE=STEP", ()))}
+    bad += [f"{name} stopped" for name, u in aside.items() if any(not abs(x) < math.inf for x in u)]
+    for name, got, right, tol in runs:
+        err = abs(got) if right is None else abs(ccx_ratio(got, right) - 1)
+        if not err < tol:
+            bad.append(f"{name} {got} for {right}")
+    by = {r[0]: r[1] for r in runs}
+    print(f"{'FAIL' if bad else 'PASS'}  offset_knots_iterated (a strip with OFFSET=SPOS, bricks in brackets): NLGEOM pinned "
+          f"{pinned[0]:.5g} ({want['pinned'][0]:.5g}), clamped and pinned {by['clamped and pinned']:.5g} ({want['clamped'][0]:.5g}); beside "
+          f"contact {by['beside contact']:.5g} ({want['linear'][0]:.5g}); yielding {by['yielding']:.5g} ({want['yielding'][0]:.5g}); pulled by "
+          f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged; "
+          f"a second step: more load {by['more load in step 2']:.5g} ({first['more'][0]:.5g}), a support released beside contact "
+          f"{by['released in step 2, contact']:.5g} ({first['released'][0]:.5g}); a spring on the support "
+          f"{by['a spring on the support']:.5g} ({sprung:.5g}); {len(aside)} kinds of steps flagged"
+          + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+@check("abaqus_static_dashpot", "a dashpot in a *STATIC step, where ccx has none (flagged): reference case dashpot_static against "
+       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density")
+def check_abaqus_static_dashpot(ccx, env, tmp, shared):
+    # tolerance 0.6 % against Abaqus, whose backward difference in 100 increments is 0.5 % above the exact
+    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that
+    def deck(proc, line="DASHPOT1"):
+        dash = ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "2, 2", "*DASHPOT, ELSET=D", "1", "1000."] if line == "DASHPOT1" else [
+            "*ELEMENT, TYPE=CONN3D2, ELSET=D", "2, 2, 9", "*CONNECTOR SECTION, ELSET=D, BEHAVIOR=B", "AXIAL,",
+            "*CONNECTOR BEHAVIOR, NAME=B", "*CONNECTOR DAMPING, COMPONENT=1", "1000."]
+        return "\n".join(["*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "9, 2., 0., 0.", "*ELEMENT, TYPE=T3D2, ELSET=E", "1, 1, 2",
+                          "*SOLID SECTION, ELSET=E, MATERIAL=M", "1.", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.", "*DENSITY",
+                          "1e-6", *dash, "*NSET, NSET=TIP", "2", "*BOUNDARY", "1, 1, 3", "9, 1, 3", "2, 2, 3",
+                          "*STEP, INC=200", f"*{proc}, DIRECT", "0.01, 1.", "*CLOAD", "2, 1, 1.",
+                          "*NODE PRINT, NSET=TIP, FREQUENCY=100", "U", "*END STEP", ""])
+    # each static deck is warned of, with the stand-in, and flagged as reduced physics; the stand-in is not
+    u, unsaid = {}, []
+    for tag, args in {"static": ("STATIC",), "static connector": ("STATIC", "CONN"), "dynamic": (
+            "DYNAMIC, APPLICATION=QUASI-STATIC",), "connector": ("DYNAMIC, APPLICATION=QUASI-STATIC", "CONN")}.items():
+        said = A.convert_text(deck(*args), ccx_version=TARGET)
+        text = " ".join(said.report.text().split())
+        signs = ("dashpots in quasi-static steps (ccx has them in dynamic steps only)" in said.reduced_physics,
+                 "do nothing in quasi-static step(s) 1" in text and "*DYNAMIC, APPLICATION=QUASI-STATIC with a *DENSITY" in text)
+        if signs != (args[0] == "STATIC",) * 2:
+            unsaid.append(tag)
+        got = shared["review_run"](deck(*args), f"static_dashpot_{tag.replace(' ', '_')}", dat_displacements)
+        if not got:
+            return 1
+        u[tag] = got[2][0]
+    want, exact = 3.69711e-4, math.exp(-1) / 1000
+    ok = not unsaid and all(abs(u[k] / exact - 1) < 1e-4 and abs(u[k] / want - 1) < 6e-3 for k in ("dynamic", "connector"))
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_static_dashpot (a rod of stiffness 1000 with a dashpot of 1000 under a load ramped "
+          f"to 1): Abaqus 2026 3.697e-4, reference case dashpot_static; ccx's *STATIC {u['static']:.4g}, without the "
+          f"dashpot's force ({'not warned of and flagged as it should be: ' + ', '.join(unsaid) if unsaid else 'warned of, flagged'}); a quasi-static *DYNAMIC step of a density of 1e-6 {u['dynamic']:.5g}, with a "
+          f"connector's damping {u['connector']:.5g} (exact {exact:.5g})")
+    return 0 if ok else 1
+
+
+@check("abaqus_mass_scaling_steps", "mass scaling factors that change between steps or within a section, as point masses that "
+       "*MODEL CHANGE switches: reference case explicit_scaling_later (Abaqus 2026 and R2017x), a brick on its own "
+       "stiffness against the closed form, a distorted bar against its twin with the masses in the densities")
+def check_abaqus_mass_scaling_steps(ccx, env, tmp, shared):
+    # tolerances: 1e-5 against 1/4 + 1/9 and 1/2, which R2017x prints to six digits; 3 % against Abaqus 2026,
+    # whose own first step comes out 4 % short of the load's impulse under a body force; the oscillator's
+    # error must be below 0.6 % of the amplitude and halve with the increment (ccx starts a step with the
+    # acceleration of the one before, so of the old mass, for half an increment: 0.47 and 0.23 %; no
+    # error of this kind where no mass changes)
+    failures = 0
+    fms = "*FIXED MASS SCALING, FACTOR={:g}".format
+    keep = ["*NODE PRINT, NSET=TIP, FREQUENCY=100000", "U, V", "*END STEP"]
+    cube = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+
+    def ends(dat):
+        """{node: {0: displacements, 1: velocities}} of the last tables of the .dat file ``dat``."""
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        out = {}
+        for k, what in enumerate(("displacements", "velocities")):
+            for m in re.finditer(rf"^ *{what} .*\n\n((?: +\d+ .*\n?)+)", text, re.M):
+                for line in m.group(1).splitlines():
+                    f = line.split()
+                    out.setdefault(int(f[0]), {})[k] = [float(x) for x in f[1:4]]
+        return out
+
+    def two_blocks(first, later):
+        o = ["*NODE"] + [f"{8 * b + i + 1}, {x + 2 * b}, {y}, {z}" for b in (0, 1) for i, (x, y, z) in enumerate(cube)]
+        o += ["*ELEMENT, TYPE=C3D8R, ELSET=EALL", "1, 1, 2, 3, 4, 5, 6, 7, 8", "2, 9, 10, 11, 12, 13, 14, 15, 16",
+              "*ELSET, ELSET=ONE", "1", "*SOLID SECTION, ELSET=EALL, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC",
+              "1000., 0.", "*DENSITY", "1.", "*NSET, NSET=TIP", "5, 13"]
+        for k, card in enumerate((first, later)):
+            o += ["*STEP", "*DYNAMIC, EXPLICIT", ", 1.", card] + (["*DLOAD", "EALL, BZ, 1."] if not k else []) + keep
+        return "\n".join(o) + "\n"
+    got = shared["review_run"](two_blocks(fms(4), fms(9) + ", ELSET=ONE"), "mass_scaling_later", ends)
+    if not got:
+        return 1
+    v = [got[n][1][2] for n in (5, 13)]
+    ok = all(abs(a / b - 1) < 1e-5 for a, b in zip(v, (1 / 4 + 1 / 9, 0.5))) and \
+        all(abs(a / b - 1) < 0.035 for a, b in zip(v, (0.350539, 0.489428)))
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (factor 4 on all, then 9 on one of two free blocks): "
+          f"velocities {v[0]:.6f} and {v[1]:.6f}; Abaqus R2017x 0.361111 and 0.5, 2026 0.350539 and 0.489428, "
+          f"reference case explicit_scaling_later (it was 2 and 2)")
+    failures += not ok
+
+    # one brick, clamped, its four top nodes free along z: a mass f / 2 on a spring of 100 under 0.01
+    factors, t = (4.0, 9.0, 9.0, 1.0, 2.0), 0.35
+    errs = []
+    for dt in (0.00025, 0.000125):
+        o = ["*NODE"] + [f"{i + 1}, {x}, {y}, {z}" for i, (x, y, z) in enumerate(cube)]
+        o += ["*ELEMENT, TYPE=C3D8, ELSET=E", "1, 1, 2, 3, 4, 5, 6, 7, 8", "*SOLID SECTION, ELSET=E, MATERIAL=M",
+              "*MATERIAL, NAME=M", "*ELASTIC", "100., 0.", "*DENSITY", "1.", "*NSET, NSET=TIP", "5, 6, 7, 8", "*BOUNDARY",
+              "1, 1, 3", "2, 1, 3", "3, 1, 3", "4, 1, 3", "TIP, 1, 2", "*AMPLITUDE, NAME=ON", "0., 1., 100., 1."]
+        u, w, exact = 0.0, 0.0, []
+        for k, f in enumerate(factors):
+            o += ["*STEP, NLGEOM=NO", "*DYNAMIC, EXPLICIT, DIRECT USER CONTROL", f"{dt}, {t}"] + \
+                ([] if k == 2 else ["*FIXED MASS SCALING"] if f == 1 else [fms(f)]) + \
+                (["*CLOAD, AMPLITUDE=ON", "TIP, 3, 0.0025"] if not k else []) + keep
+            om = math.sqrt(200.0 / f)
+            a, b = u - 1e-4, w / om
+            u, w = 1e-4 + a * math.cos(om * t) + b * math.sin(om * t), om * (b * math.cos(om * t) - a * math.sin(om * t))
+            exact.append((u, w))
+        got = shared["review_run"]("\n".join(o) + "\n", f"mass_scaling_oscillator_{len(errs)}", ends)
+        if not got:
+            return failures + 1
+        (ue, we), (uc, wc) = exact[-1], (got[5][0][2], got[5][1][2])
+        errs.append(max(abs(uc - ue) / max(abs(x) for x, _ in exact), abs(wc - we) / max(abs(x) for _, x in exact)))
+    ok = errs[0] < 6e-3 and 0.45 < errs[1] / errs[0] < 0.55
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (a clamped brick swinging through factors 4, 9, 9, 1, 2 in "
+          f"five steps): u {uc:.5g}, v {wc:.5g} at the end, closed form {ue:.5g}, {we:.5g}: {100 * errs[1]:.2f} % of the "
+          f"largest, {100 * errs[0]:.2f} % at twice the increment")
+    failures += not ok
+
+    # the lumps on distorted elements: two factors in one section (point masses) against two sections (densities)
+    worst = {}
+    for typ in ("C3D8R", "C3D8", "C3D6", "C3D4"):
+        nid = lambda i, j, k: 1 + i + 4 * (j + 2 * k)  # noqa: E731
+        nodes = {nid(i, j, k): [c + 0.12 * math.sin(7.0 * nid(i, j, k) + 2.0 * q) for q, c in enumerate((i, j, k))] for k in (0, 1) for j in (0, 1) for i in range(4)}
+        cells = {"C3D8R": [range(8)], "C3D8": [range(8)], "C3D6": [(0, 1, 2, 4, 5, 6), (0, 2, 3, 4, 6, 7)],
+                 "C3D4": [(0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)]}[typ]
+        tips = []
+        for secs in (["EALL"], ["A", "B"]):
+            o = ["*NODE"] + [f"{n}, " + ", ".join(f"{c:.6f}" for c in p) for n, p in nodes.items()]
+            e = 0
+            for i in range(3):
+                h = [nid(i, 0, 0), nid(i + 1, 0, 0), nid(i + 1, 1, 0), nid(i, 1, 0), nid(i, 0, 1), nid(i + 1, 0, 1), nid(i + 1, 1, 1), nid(i, 1, 1)]
+                o.append(f"*ELEMENT, TYPE={typ}, ELSET={'A' if i < 1 else 'B'}")
+                for c in cells:
+                    e += 1
+                    o.append(f"{e}, " + ", ".join(str(h[q]) for q in c))
+            o += ["*ELSET, ELSET=EALL", "A, B"] + [f"*SOLID SECTION, ELSET={x}, MATERIAL=M" for x in secs]
+            o += ["*MATERIAL, NAME=M", "*ELASTIC", "100., 0.3", "*DENSITY", "1.", "*NSET, NSET=TIP", ", ".join(str(nid(3, j, k)) for j in (0, 1) for k in (0, 1)),
+                  "*STEP", "*DYNAMIC, EXPLICIT, DIRECT USER CONTROL", "0.002, 0.5", fms(4), fms(9) + ", ELSET=B", "*BOUNDARY"]
+            o += [f"{nid(0, j, k)}, 1, 3" for j in (0, 1) for k in (0, 1)] + ["*CLOAD", "TIP, 1, 0.5", "TIP, 3, 0.05", "*DLOAD", "EALL, GRAV, 0.5, 0., 0., -1."] + keep
+            got = shared["review_run"]("\n".join(o) + "\n", f"mass_scaling_{typ}_{len(secs)}", ends)
+            if not got:
+                return failures + 1
+            tips.append([x for n in sorted(got) for k in (0, 1) for x in got[n][k]])
+        worst[typ] = max(abs(a - b) for a, b in zip(*tips)) / max(map(abs, tips[1]))
+    ok = max(worst.values()) < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (distorted bars under loads and gravity, factors 4 and 9 in "
+          f"one section): as with a section each within {', '.join(f'{x:.0e} ({t})' for t, x in worst.items())}")
+    return failures + (not ok)
+
+
+@check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "
+       "reference case hydro_zero_level (Abaqus 2026: 0.11383545 and 0.030502117) on springs, walls of six element types")
+def check_abaqus_hydro_level(ccx, env, tmp, shared):
+    # tolerance 1e-5 of the forces, which Abaqus prints to 8 digits and ccx' displacements to 7. ccx leaves the loads
+    # on held nodes out of its reactions, and the case holds every node: here the block hangs on springs
+    # of 1000, so that u = f / 1000
+    o = ["*NODE"] + [f"{n}, {x}, {y}, {z}" for n, (x, y, z) in enumerate(itertools.product((0, 1), repeat=3), 1)]
+    o += [f"{n + 100}, -1., {y}, {z}" for n, (y, z) in enumerate(itertools.product((0, 1), repeat=2), 1)]
+    o += ["*ELEMENT, TYPE=C3D8, ELSET=E", "1, 1, 5, 7, 3, 2, 6, 8, 4", "*ELEMENT, TYPE=SPRINGA, ELSET=S"]
+    o += [f"{n + 10}, {n + 100}, {n}" for n in range(1, 5)] + ["*SPRING, ELSET=S", "", "1000."]
+    o += ["*SOLID SECTION, ELSET=E, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC", "1E-3, 0.", "*NSET, NSET=FACE", "1, 2, 3, 4", "*BOUNDARY"]
+    o += [f"{n + 100}, 1, 3" for n in range(1, 5)] + [f"{n}, 2, 3" for n in range(1, 9)]
+    o += ["*STEP", "*STATIC", "1., 1.", "*DLOAD", "E, HP6, 1., 0.5, 0.", "*NODE PRINT, NSET=FACE", "U", "*END STEP", ""]
+    got = shared["review_run"]("\n".join(o), "hydro_level_springs", dat_displacements)
+    if not got:
+        return 1
+    f = [1000 * got[n][0] for n in (1, 2, 3, 4)]                    # (1, 3 at z = 0; 2, 4 at z = 1)
+    err = max(abs(a / b - 1) for a, b in zip(f, (0.11383545, 0.030502117) * 2))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_hydro_level (the pressure 1 at z = 0, 0 at 0.5, on a unit face): nodal forces "
+          f"{f[0]:.6g} and {f[1]:.6g}, sum {sum(f):.6g}; Abaqus 2026 0.113835 and 0.0305021, 0.288675, reference case "
+          f"hydro_zero_level ({err:.0e}; the load was left out)")
+    failures = 0 if ok else 1
+
+    # walls of height 4 in 4 elements under water up to 2.5: the reactions are the sum over 2 (linear)
+    # or 3 (quadratic elements, reduced ones too) points a layer; 1.5 % of the exact 31.25 at most
+    def total(k):
+        pts = {2: ((-3 ** -0.5, 1), (3 ** -0.5, 1)), 3: ((-0.6 ** 0.5, 5 / 9), (0, 8 / 9), (0.6 ** 0.5, 5 / 9))}[k]
+        return sum(w / 2 * max(0.0, 10 * (2.5 - i - (1 + g) / 2)) for i in range(4) for g, w in pts)
+    err, sums = 0.0, []
+    for typ, k in (("C3D8R", 2), ("C3D20R", 3), ("CPE4", 2), ("CPS8R", 3)):
+        solid, quad = typ.startswith("C3D"), k == 3
+        nid = {}
+
+        def at(*p):
+            return nid.setdefault(p, len(nid) + 1)
+        conn = []
+        for i in range(4):
+            c = [(0, 0), (1, 0), (1, 1), (0, 1)]
+            if solid:
+                c = [(x, y, i + z) for z in (0, 1) for x, y in c]
+                edges = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+            else:
+                c, edges = [(x, i + y) for x, y in c], ((0, 1), (1, 2), (2, 3), (3, 0))
+            conn.append([at(*map(float, p)) for p in c + ([tuple((a + b) / 2 for a, b in zip(c[m], c[n])) for m, n in edges] if quad else [])])
+        rows = [f"{i}, " + ", ".join(map(str, c)) for i, c in enumerate(conn, 1)]
+        rows = [r if len(c) < 16 else ", ".join(r.split(", ")[:16]) + ",\n" + ", ".join(r.split(", ")[16:]) for r, c in zip(rows, conn)]
+        hold = [str(n) for p, n in nid.items() if p[0] == 1.0]
+        o = ["*NODE"] + [f"{n}, " + ", ".join(map(str, p)) for p, n in nid.items()] + [f"*ELEMENT, TYPE={typ}, ELSET=E", *rows,
+             "*SOLID SECTION, ELSET=E, MATERIAL=M"] + ([] if solid else ["1."]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1E5, 0.3",
+             "*NSET, NSET=HOLD"] + [", ".join(hold[i:i + 8]) for i in range(0, len(hold), 8)]
+        o += ["*SURFACE, NAME=WET", f"E, S{6 if solid else 4}", "*BOUNDARY", f"HOLD, 1, {3 if solid else 2}", "*STEP", "*STATIC",
+              "*DSLOAD", "WET, HP, 25., 2.5, 0.", "*NODE PRINT, NSET=HOLD, TOTALS=ONLY", "RF", "*END STEP", ""]
+        got = shared["review_run"]("\n".join(o), f"hydro_level_{typ}", dat_totals)
+        if not got:
+            return failures + 1
+        sums.append(f"{typ} {-got[-1][0]:.5g}")
+        err = max(err, abs(-got[-1][0] / total(k) - 1))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_hydro_level (walls 4 high in 4 elements, water up to 2.5): {', '.join(sums)}; "
+          f"{total(2):.5g} by 2 points a layer, {total(3):.5g} by 3 ({err:.0e}), 31.25 the exact integral")
+    return failures + (not ok)
+
+
+@check("abaqus_printed_values", "reactions and stresses that ccx prints otherwise than Abaqus 2026 for the same solution, as the "
+       "output reference and the --run digest say: reference cases rf_loaded_support (4, 2, 2, 2) and "
+       "stress_after_rotation (S11, S22 swapped with an *ORIENTATION), and the .dat's 2 degree sector")
+def check_abaqus_printed_values(ccx, env, tmp, shared):
+    failures = 0
+    # a unit cube of weight 8 on its four bottom nodes, one of them (1) also loaded by 2: a node carries an
+    # eighth of the weight. ccx prints the elements' forces; Abaqus those minus the loads on the node (1e-5, ccx's digits)
+    node = "*NODE, NSET=N\n" + "".join(f"{n}, {x}., {y}., {z}.\n" for n, (z, y, x) in
+                                       enumerate(itertools.product((0, 1), repeat=3), 1))
+    body = "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+    deck = (node + "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 4, 3, 5, 6, 8, 7\n" + body + "*NSET, NSET=BOT\n1, 2, 3, 4\n"
+            "*BOUNDARY\nBOT, 1, 3\n*STEP\n*STATIC\n1., 1.\n*DLOAD\nE, BZ, -8.\n*CLOAD\n1, 3, -2.\n"
+            "*NODE PRINT, NSET=BOT\nRF\n*END STEP\n")
+    inp = os.path.join(tmp, "printed_rf.inp")
+    src = os.path.join(tmp, "printed_rf_abaqus.inp")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(deck)
+    rep, conv = convert(src, inp)
+    d, status, _out = run_ccx(ccx, env, inp)
+    rows = [b for b in A.dat_blocks(os.path.join(d, "job.dat")) if b[1] == "forces"] if status == "solved" else []
+    dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels, None,
+                              conv.loaded_supports) if rows else []
+    shutil.rmtree(d, ignore_errors=True)
+    rf = {int(r[0]): r[3] for r in rows[-1][4]} if rows else {}
+    want = {1: 4.0, 2: 2.0, 3: 2.0, 4: 2.0}                             # (Abaqus 2026's RF3)
+    ok = sorted(rf) == sorted(want) and all(abs(rf[n] + 1.0 + (2.0 if n == 1 else 0.0) - want[n]) < 1e-5 for n in want) \
+        and bool(dg) and "rf_note" in dg[0] and abs(sum(dg[0]["rf"][0]["rf"]) - 4.0) < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a cube of weight 8 on four nodes, one with a force of 2): ccx's RF "
+          f"{', '.join(f'{v:.4g}' for v in rf.values())}, plus the loads on the nodes (1 each, 2 on the first) Abaqus 2026's "
+          f"4, 2, 2, 2, reference case rf_loaded_support; the digest says so")
+    failures += 0 if ok else 1
+
+    # a cube stretched by 10 % along x and turned by 90 degrees about z, without and with an *ORIENTATION: every DOF is
+    # given at the end only, so the stress is that of the end (1e-5 of Abaqus' 6 digits)
+    c = "".join(f"{n}, 1, 1, {-y - x}\n{n}, 2, 2, {1.1 * x - y:g}\n{n}, 3, 3\n" for n, (z, y, x) in
+                enumerate(itertools.product((0, 1), repeat=3), 1))
+
+    def last_stress(dat):                       # (the rows of an oriented element end with the orientation's name)
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            rows = [ln.split() for ln in fh]
+        return [[float(x) for x in f[2:5]] for f in rows if len(f) >= 8 and f[0] == "1" and f[1] == "1"][-1:]
+    got = {}
+    for tag, sec, ori in (("plain", "", ""), ("oriented", ", ORIENTATION=OR",
+                                              "*ORIENTATION, NAME=OR\n1., 0., 0., 0., 1., 0.\n3, 0.\n")):
+        got[tag] = shared["review_run"](
+            node + "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 4, 3, 5, 6, 8, 7\n*SOLID SECTION, ELSET=E, MATERIAL=M" + sec +
+            "\n" + ori + "*MATERIAL, NAME=M\n*HYPERELASTIC, NEO HOOKE\n100., 0.001\n*STEP, NLGEOM\n*STATIC\n0.1, 1.\n*BOUNDARY\n" + c +
+            "*EL PRINT, ELSET=E, FREQUENCY=999\nS\n*END STEP\n", f"printed_axes_{tag}",
+            last_stress)
+        if not got[tag]:
+            return failures + 1
+    ref = (188.056263, 223.887474, 188.056263)                          # (Abaqus 2026, without the orientation)
+    err = max(abs(a / b - 1) for s in got.values() for a, b in zip(s[0], ref))
+    ok = err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a cube stretched along x, turned by 90 degrees): S11, S22 "
+          f"{got['plain'][0][0]:.6g}, {got['plain'][0][1]:.6g} without an *ORIENTATION, Abaqus 2026 188.056, 223.887 ({err:.0e}); "
+          f"with one {got['oriented'][0][0]:.6g}, {got['oriented'][0][1]:.6g}, Abaqus 223.885, 188.059, whose axes turn; "
+          f"reference case stress_after_rotation")
+    failures += 0 if ok else 1
+
+    # a ring pulled by 10: the .dat holds 1/180 of the reaction, the digest the whole
+    ring = ("*NODE\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n*ELEMENT, TYPE=CAX4, ELSET=E\n1, 1, 2, 3, 4\n" + body +
+            "*NSET, NSET=BOT\n1, 2\n*BOUNDARY\nBOT, 2, 2\n*STEP\n*STATIC\n1., 1.\n*CLOAD\n3, 2, 5.\n4, 2, 5.\n"
+            "*NODE PRINT, NSET=BOT\nRF\n*END STEP\n")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(ring)
+    rep, conv = convert(src, inp)
+    d, status, _out = run_ccx(ccx, env, inp)
+    rows = [b for b in A.dat_blocks(os.path.join(d, "job.dat")) if b[1] == "forces"] if status == "solved" else []
+    dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if rows else []
+    shutil.rmtree(d, ignore_errors=True)
+    dat = sum(r[2] for r in rows[-1][4]) if rows else float("nan")
+    whole = dg[0]["rf"][0]["rf"][1] if dg and dg[0].get("rf") else float("nan")
+    ok = abs(180 * dat + 10) < 1e-4 and abs(whole + 10) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a ring pulled by 10): RF {dat:.6g} in the .dat, times 180 "
+          f"{180 * dat:.6g}; the digest {whole:.6g}")
+    return failures + (not ok)
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")

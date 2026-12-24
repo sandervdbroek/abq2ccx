@@ -6739,7 +6739,7 @@ def test_rotated_instance_turns_gaps_dashpots_and_constraint_axes():
     g = conv.geom.elements[3][1][1]                                          # (the ground node)
     assert f"*EQUATION\n2\n{g}, 2, 0.866025403784, {g}, 1, -0.5\n" in body      # u_g . R e2 = 0
     assert "connectors without an orientation of node a have the part's axes" in rep.text()
-    assert conv.reduced_physics == []
+    assert conv.reduced_physics == [STATIC_DASHPOTS]
     # a release the rotation keeps (about z: rotations 4, 5 stay 4, 5) and an unturned hinge
     body, conv, _ = convert_str(_instanced(ROT_PART2, "0., 0., 0., 0., 0., 1., 90.", tail=nl))
     assert "SURFACE=I_TOP\n*DISTRIBUTING\n1, 5\n" in body and "ABQ2CCX_AXES" not in \
@@ -14347,7 +14347,7 @@ def test_connector_damping_rigid_and_axial_components():
     assert len(dash) == 1 and dash[0][0] == h and g.nodes[dash[0][1]][0] < g.nodes[h][0]
     assert [conn for typ, conn in g.elements.values() if typ == "SPRINGA"] == dash
     assert all(f"{dash[0][1]}, {d}, {d}" in body for d in (1, 2, 3))
-    assert re.search(r"\*DASHPOT, ELSET=\S+\n4\.\n", body) and not rep.reduced
+    assert re.search(r"\*DASHPOT, ELSET=\S+\n4\.\n", body) and conv.reduced_physics == [STATIC_DASHPOTS]
     dyn = BUSH.format(typ="Cartesian", beh=beh).replace("*Static\n", "*Dynamic\n0.01, 1.\n")
     body, conv, rep = convert_str(dyn.replace("*Boundary\n", "*Element, type=MASS, elset=M\n20, 2\n*Mass, elset=M\n1.\n*Boundary\n"))
     assert "across their line" not in rep.text()                    # (its line cannot turn)
@@ -14554,7 +14554,7 @@ def test_jointc_springs_and_dashpots_on_beam_nodes():
     assert {(n, d) for n, d, _ in eqs[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
     assert "** abq2ccx: *SPRING option of the *JOINT above: written" in body
     assert "JOINTC" not in "".join(l for l in _live(body) if l.startswith("*ELEMENT"))
-    assert not rep.reduced, rep.text()
+    assert conv.reduced_physics == [STATIC_DASHPOTS], rep.text()
     body, conv, rep = convert_str(JOINTC_BEAMS.format(sec=GEN_SEC))
     assert conv._u1 and not conv.summary().knot_beams and len(_all_equations(body)) == 3
     assert {(n, d) for n, d, _ in _all_equations(body)[1][1:]} <= {(2, 4), (2, 5), (3, 4), (3, 5)}
@@ -18961,7 +18961,8 @@ def test_explicit_mass_scaling_over_steps():
     # the scaled masses carry into the later steps, and a later card scales the original
     # masses again: ccx has one density for all steps, so a factor that changes (also back to
     # the true mass: a card without FACTOR and DT) or starts after the first step is not
-    # converted (ccx runs the true mass, as before); the same factor again is
+    # converted where point masses cannot stand in for the change (two rows of *DENSITY here;
+    # test_explicit_mass_scaling_that_changes); the same factor again is
     fms = "*FIXED MASS SCALING, FACTOR=100.\n"
     for steps, ok in (((fms, ""), True), ((fms, fms), True), ((fms, "*FIXED MASS SCALING\n"), False),
                       (("", fms), False), ((fms, "*FIXED MASS SCALING, FACTOR=10.\n"), False)):
@@ -18969,9 +18970,9 @@ def test_explicit_mass_scaling_over_steps():
         assert (conv.summary().mass_scale == 0.01) == ok, steps
         assert ("7.8e-07, 20." in body) == ok and ("98.1" in body) == ok, steps
         assert ("the factor changes between steps" in rep.text()) != ok, steps
-        assert not conv.reduced_physics
-    assert "factor changes between steps (100 in step 1, 1 in step 2), and ccx has one density" in rep.text() \
-        .replace("10 in step 2", "1 in step 2")
+        assert conv.reduced_physics == ([] if ok else ["*FIXED MASS SCALING, FACTOR (ccx runs the true mass)"]), steps
+    assert "factor changes between steps (element 1: 100 in step 1, 10 in step 2), and ccx has one density" in \
+        " ".join(rep.text().split())
     # outside an explicit step the card is not Abaqus/Explicit's: dropped with the reason
     body, conv, rep = convert_str(EXPLICIT_HEX + fms + _explicit_steps(""))
     assert conv.summary().mass_scale is None and "outside a step" in rep.text()
@@ -19075,8 +19076,8 @@ def test_explicit_mass_scaling_part_of_the_model():
             (two + sets + _explicit_steps(fms), "*SOLID SECTION, ELSET=EALL: its elements have different "
                                                 "factors (1, 4), and a material has one density"),
             (umat + sets + _explicit_steps(fms), "material M of *SOLID SECTION, ELSET=EALL is a user material"),
-            (EXPLICIT_HEX + sets + _explicit_steps(fms, "*FIXED MASS SCALING, FACTOR=4., ELSET=PM\n"),
-             "the factor changes between steps (element 1: 4 in step 1, 1 in step 2)"),
+            (EXPLICIT_HEX + sets + _explicit_steps(fms, "*FIXED MASS SCALING, FACTOR=9., ELSET=SOME\n"),
+             "the factor changes between steps (element 1: 4 in step 1, 9 in step 2)"),
             (EXPLICIT_HEX + sets + _explicit_steps(fms + "*FIXED MASS SCALING, FACTOR=3., ELSET=ALL\n"),
              "the element sets of step 1's *FIXED MASS SCALING cards overlap"),
             (EXPLICIT_HEX + beam + stars + _explicit_steps("*FIXED MASS SCALING, FACTOR=10., ELSET=EM\n"),
@@ -20676,7 +20677,7 @@ def test_json_has_the_instances_and_the_run():
     seen = {}
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
         seen.update(digest=digest, instances=instances, model=model, timeout=timeout, holds=holds,
                     target=target)
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved",
@@ -20721,7 +20722,7 @@ def test_batch_triage_json_lines_and_summary_csv():
     summary = os.path.join(d, "new", "summary.csv")             # (its folder made)
 
     def fake_run(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
         return {"code": 0, "ccx": "ccx", "ccx_version": "2.23", "status": "solved", "log": "x.ccx.log",
                 "results": [{"step": 1, "procedure": "STATIC", "time": 1.0},
                             {"step": 2, "procedure": "FREQUENCY", "frequencies": [1.5, 2.5]}]}
@@ -24101,22 +24102,25 @@ def test_tie_of_shells_with_a_section_offset_knots_their_nodes():
         body, conv, rep = convert_str(_skin(face=", SNEG", off=off))
         assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["2", "3", "6", "5"], off
         assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.141421") == ["SKIN_NODES, TOP"]
-        assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and conv._offset_knots == {2, 3, 5, 6}
+        # (node 1 for its load along the shell, _plan_offset_dof_knots)
+        assert sorted(conv.summary().knot_beams) == [1, 2, 3, 5, 6] and conv._offset_knots == {1, 2, 3, 5, 6}
         assert "ELSET=ABQ2CCX_KNOT" in body and "nodes of shells with a section OFFSET knotted" in rep.text()
         assert not conv.reduced_physics
     # a TIED contact pair too; the master's own node stays out (merged: _plan_offset_solid_knots)
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", tie="*Surface Interaction, name=SI\n*Contact Pair, "
                                                                 "interaction=SI, tied\nSKIN, TOP\n"))
     assert _card_at(body, "*TIE, NAME=ABQ2CCX_TIED1, POSITION TOLERANCE=0.025") == ["SKIN_NODES, TOP"]
-    assert sorted(conv.summary().knot_beams) == [2, 3, 5, 6] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [1, 2, 3, 5, 6] and not conv.reduced_physics
     body, conv, _ = convert_str(_skin(off=", offset=SNEG", n2="15"))
     assert _card_at(body, "*SURFACE, NAME=SKIN_NODES, TYPE=NODE") == ["3", "6", "5"]
-    assert sorted(conv.summary().knot_beams) == [3, 5, 6, 15] and not conv.reduced_physics
+    assert sorted(conv.summary().knot_beams) == [1, 3, 5, 6, 15] and not conv.reduced_physics
     # no knot beams in an explicit deck (they stop its solver): the deck's surface, warned
     body, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SNEG", step=S4_SKIN_STEP.replace(
         "*Static", "*Dynamic, Explicit\n, 1e-4")))
     assert _card_at(body, "*TIE, NAME=T1") == ["SKIN, TOP"] and not conv.summary().knot_beams
     assert conv.reduced_physics == ["explicit mass of C3D8I-based elements (ccx 2.23 lumps 5/32 of it)",       # (task 189 E2: S4 in an explicit step, 2.23)
+                                    "supports, loads or connections on shells with an OFFSET (ccx takes them at "
+                                    "the midsurface)",                    # (node 1's load)
                                     "*TIE on conventional shells: a shell section OFFSET at the master "
                                     "(Abaqus ties the reference surface, ccx's node its midsurface; the "
                                     "knot beams that would make it the reference point stop ccx's "
@@ -24730,7 +24734,7 @@ def test_explicit_contact_pair_op_delete_removes_the_pair():
     deck = EXPLICIT_PAIR.format(line="Surf-master, Surf-slave", params="", **dict(
         EXPLICIT_RIGID, more=step.format(op="", line="Surf-master, Surf-side")))
     body, conv, rep = convert_str(deck.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\n"
-                                                                       "BLOCK, S3\n*SURFACE INTERACTION"))
+                                                                       "BLK, S3\n*SURFACE INTERACTION"))
     assert pair_lines(body) == ["Surf-slave, Surf-master", "Surf-side, Surf-master"]
     assert "Surf-master, Surf-side is first defined in step 2: ccx reads every *CONTACT PAIR before " \
            "the first step" in rep.text()
@@ -25235,7 +25239,7 @@ def test_explicit_contact_roles_stay_consistent_and_weight_under_penalty():
     # nodes passed through it), whatever the colouring of the other pairs
     side = EXPLICIT_PAIR.format(line="Surf-slave, Surf-side\nSurf-master, Surf-slave",
                                 params=", MECHANICAL CONSTRAINT=PENALTY", **EXPLICIT_RIGID)
-    body, _, _ = convert_str(side.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\nBLOCK, S3\n"
+    body, _, _ = convert_str(side.replace("*SURFACE INTERACTION", "*SURFACE, NAME=Surf-side\nBLK, S3\n"
                                                                    "*SURFACE INTERACTION"))
     assert re.search(r"\nSurf-slave, Surf-side\nSurf-slave, Surf-master\n", body)
     # WEIGHT=0 under penalty contact makes an element-based rigid surface named first the slave
@@ -26357,10 +26361,22 @@ def test_hydrostatic_pressure_as_nodal_forces():
     for load, sign in (("*Dload\nSH, HP, 2., 5., 0.\n", ""), ("*Dsload\nTOP, HP, 2., 5., 0.\n", "-")):
         body, conv, _ = convert_str(shell + step.format("", load))
         assert f"1, 3, {sign}0.5\n" in body.split("\n*CLOAD")[1] and conv.reduced_physics == []
-    # left out: under NLGEOM (the pressure follows the deforming faces), a zero-pressure level
-    # that cuts a face (the pressure kinks inside), levels the other way round
+    # a zero-pressure level that cuts a face: the pressure at Abaqus' integration points, zero at those
+    # above it (measured on Abaqus 2026, reference case hydro_zero_level: 0.11383545 and 0.030502117;
+    # the load was left out); a triangle's points are not known: said
+    body, conv, rep = convert_str(HEX + HEX_SEC + step.format("", "*Dload\n1, HP4, 1., 0.5, 0.\n"))
+    cl = dict(((int(f[0]), int(f[1])), float(f[2])) for f in (ln.split(",") for ln in
+              body.split("\n*CLOAD")[1].split("\n*")[0].splitlines()[1:]))
+    assert {k: round(v, 8) for k, v in cl.items()} == {(2, 1): -0.11383545, (3, 1): -0.11383545,
+                                                       (6, 1): -0.03050212, (7, 1): -0.03050212}
+    assert not conv.reduced_physics and "cuts 1 face(s) (e.g. of element 1)" in " ".join(rep.text().split())
+    assert "triangular" not in rep.text()
+    tet = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 0., 1., 0.\n4, 0., 0., 1.\n*Element, type=C3D4, elset=E\n"
+           "1, 1, 2, 3, 4\n") + HEX_SEC.replace("HEX", "E")
+    body, conv, rep = convert_str(tet + step.format("", "*Dload\n1, HP2, 1., 0.5, 0.\n"))
+    assert "\n*CLOAD" in body and "On the triangular ones (e.g. of element 1)" in " ".join(rep.text().split())
+    # left out: under NLGEOM (the pressure follows the deforming faces), levels the other way round
     for nl, line, why in (("nlgeom", "1, HP4, 1., 1., 0.", "under NLGEOM a hydrostatic pressure"),
-                          ("", "1, HP4, 1., 0.5, 0.", "cuts a face of element 1"),
                           ("", "1, HP4, 1., 0., 1.", "does not lie below the zero-pressure level")):
         body, conv, rep = convert_str(HEX + HEX_SEC + step.format(", " + nl if nl else "", "*Dload\n" + line + "\n"))
         assert f"** {line}" in body and why in rep.text() and "*DLOAD HP4 load dropped" in conv.reduced_physics
@@ -27482,7 +27498,7 @@ def test_beam_element_line_extra_node_gives_n1():
     body, conv, _ = convert_str(BEAM_N1.format(nodes="100, 0., 5., 5.\n", o1=", 100", o2=", 100",
                                                n1=""))
     assert "ABQ2CCX_N1" not in body and "0.1, 0.3\n0, 0.707106781, 0.707106781\n" in body
-    # *ELGEN generates the node too; an undefined one is warned and the section's n1 kept
+    # an undefined one is warned and the section's n1 kept; an *ELGEN of the master alone adds none
     body, conv, rep = convert_str(BEAM_N1.format(nodes=nodes, o1=", 100", o2=", 999", n1="")
                                   .replace("*Material", "*Elgen, elset=EB\n1, 1, 1, 10\n*Material"))
     assert conv.geom.onodes == {1: 100, 2: 999} and conv._beam_n1[2] == (0.0, 0.0, -1.0)
@@ -28561,7 +28577,7 @@ def test_imperfection_two_pass_run():
     runs = []
 
     def fake_run(out_path, override, quiet, digest=True, instances=(), model=None, expanded=None,
-                 timeout=None, holds=None, target=None, needs=()):
+                 timeout=None, holds=None, target=None, needs=(), loaded=None):
         runs.append(os.path.basename(out_path))
         if out_path.endswith("_imperfection.inp"):
             text = open(out_path, encoding="utf-8").read()
@@ -29289,7 +29305,7 @@ def test_dashpot_force_where_a_step_starts_with_the_end_moving():
     body, conv, _ = convert_str(DRAGGED_MASS.format("1., 0.") + amps + step.format("Static", bc.format("RAMP")) +
                                 step.format("Dynamic", bc.format("MORE")))
     assert _card_at(_step(body, 2), "*AMPLITUDE, NAME=ABQ2CCX_DASH1") == ["0, 0.5, 2, 0.5"]
-    assert not conv.reduced_physics
+    assert conv.reduced_physics == [STATIC_DASHPOTS]               # (Abaqus' damps in step 1 too)
     body, conv, _ = convert_str(DRAGGED_MASS.format("1., 0.") + amps + step.format("Dynamic", bc.format("RAMP")) +
                                 step.format("Static", "") + step.format("Dynamic", bc.format("MORE")))
     assert "ABQ2CCX_DASH" not in _step(body, 3) and why in conv.reduced_physics
@@ -31654,7 +31670,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
         assert code == 1 and "abq2ccx: converted 1/3 deck(s); 2 failed\n" in err, err
 
         def fail(out_path, override, quiet, digest, instances, model, expanded=None, timeout=None,
-                 holds=None, target=None, needs=()):
+                 holds=None, target=None, needs=(), loaded=None):
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
@@ -38722,7 +38738,8 @@ def test_plane_model_nodes_of_springs_alone_held_in_the_plane():
         body, conv, rep = convert_str(deck(*args, **kw))
         lines = [ln for part in re.findall(r"held in the plane(?: again)?\n\*BOUNDARY\n((?:\d.*\n)+)", body)
                  for ln in part.splitlines()]
-        assert (note in rep.text()) == bool(lines) and not conv.reduced_physics
+        assert (note in rep.text()) == bool(lines)
+        assert all(r == STATIC_DASHPOTS and "*DASHPOT" in body for r in conv.reduced_physics)
         return lines
     for types in ("CPS4", "CPE4", "CAX4", "B21"):
         assert held(types) == ["90, 3, 3"], types
@@ -38908,6 +38925,610 @@ def test_springs_in_a_buckle_step_beside_doubled_loads():
     gone = _deck_step("Static", "*Model Change, type=ELEMENT, remove\nS\n")
     text = run("CPE4", steps=_deck_step("Buckle\n2", load) + gone + _deck_step("Buckle\n2", load))[3]
     assert said.format(1) in text and "(step 1, 3) on CPE4 elements" in text
+
+
+def test_springs_of_an_axisymmetric_model_are_the_rings():
+    # ccx models 1/180 of the ring and divides *CLOAD and *MASS by 180, not *SPRING and *DASHPOT
+    # (Abaqus 2026, reference case axi_spring: 0.01; ccx with the card as it is 5.6e-5)
+    def run(typ, line):
+        body, _, rep = convert_str(
+            "*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n90, 1., -1.\n"
+            f"*Element, type={typ}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.3\n{line}*Boundary\n90, 1, 2\n"
+            + _deck_step("Static", "*Cload\n1, 2, 1.\n"))
+        said = "Axisymmetric model: the values of its *" in " ".join(rep.text().split())
+        return body, said
+    el = "*Element, type={0}, elset=S\n50, 1{1}\n"
+    springs = [
+        (el.format("SPRING1", "") + "*Spring, elset=S\n2\n90.\n", "*SPRING, ELSET=S\n2\n0.5\n"),
+        (el.format("SPRING2", ", 90") + "*Spring, elset=S\n2, 2\n90., , 20.\n180., , 40.\n",
+         "*SPRING, ELSET=S\n2, 2\n0.5, , 20.\n1., , 40.\n"),
+        (el.format("SPRINGA", ", 90") + "*Spring, elset=S\n\n90.\n", "*SPRING, ELSET=S\n0.5\n"),
+        # of a NONLINEAR table the forces, not the displacements
+        (el.format("SPRINGA", ", 90") + "*Spring, elset=S, NONLINEAR\n\n-90., -1.\n0., 0.\n360., 1.\n",
+         "NONLINEAR\n-0.5, -1.\n0., 0.\n2., 1.\n"),
+        (el.format("DASHPOTA", ", 90") + "*Dashpot, elset=S\n\n90.\n", "*DASHPOT, ELSET=S\n0.5\n"),
+        (el.format("DASHPOT1", "") + "*Dashpot, elset=S\n2\n90.\n", "*DASHPOT, ELSET=S\n0.5\n"),
+        # the converter's own, of a connector
+        (el.format("CONN2D2", ", 90") + "*Connector Section, elset=S, behavior=B\nAXIAL,\n*Connector Behavior, "
+         "name=B\n*Connector Elasticity, component=1\n90.\n", "*SPRING, ELSET=ABQ2CCX_CONN_SPRINGA_1\n0.5\n")]
+    for line, want in springs:
+        body, said = run("CAX4", line)
+        assert want in body and said, line
+        body, said = run("CPS4", line)              # a plane model's are its own
+        assert want not in body and not said, line
+    # ccx scales a point mass itself; a zero spring stays one
+    body, said = run("CAX4R", el.format("MASS", "") + "*Mass, elset=S\n90.\n")
+    assert "*MASS, ELSET=S\n90.\n" in body and not said
+    assert not run("CAX4", springs[0][0].replace("90.", "0."))[1]
+
+
+def test_supports_loads_and_connections_of_offset_shells_act_at_the_nodes():
+    # ccx takes a plain shell node for the midsurface whatever the OFFSET (Abaqus 2026, reference
+    # case shell_offset_pinned: a pinned strip 0.00621, ccx 0.0156); a knot is the node itself
+    def run(bc="", load="*Dload\nE, P, 1.\n", off=", offset=SPOS", extra="", step="Static", typ="S4", steps=None):
+        body, conv, rep = convert_str(
+            "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 2., 0., 0.\n6, 2., 1., 0.\n90, 3., 0., 0.\n"
+            f"*Element, type={typ}, elset=E\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n*Nset, nset=L\n1, 4\n*Nset, nset=R\n5, 6\n"
+            f"*Shell Section, elset=E, material=M{off}\n0.1\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-6\n"
+            f"{extra}*Surface, name=TOP\nE, SPOS\n*Boundary\n{bc}\n" + (steps or _deck_step(step, load)))
+        return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
+    clamp = "L, 1, 6"
+    for bc, load, want in [
+            ("L, 1, 3\nR, 1, 3", "", [1, 4, 5, 6]), (clamp, "*Cload\nR, 1, 1.\n", [5, 6]),
+            (clamp, "*Dsload\nTOP, TRVEC, 1., 1., 0., 0.\n", [2, 3, 5, 6]),
+            # no difference: held rotations, a symmetry plane, a support or force along the normal
+            (clamp, "", []), ("L, XSYMM\nR, 3, 3\n1, 2", "", [1]), ("L, 3, 3", "", []),
+            (clamp, "*Cload\nR, 3, 1.\n", []), (clamp, "*Cload\nR, 1, 0.\n", []),
+            (clamp, "*Dsload\nTOP, TRVEC, 1., 0., 0., 1.\n", [])]:
+        knots, conv, text = run(bc, load or "*Dload\nE, P, 1.\n")
+        assert knots == want and not conv.reduced_physics, (bc, load, knots)
+        assert ("on the shell's reference surface" in text) == bool(want)
+        assert run(bc, load, off="")[0] == [], (bc, load)            # no OFFSET: ccx's node is right
+    # a symmetry plane frees one rotation in a later step: its node turns there
+    two = "*Step\n*Static\n*Dload\nE, P, 1.\n*End Step\n*Step\n*Static\n*Boundary, op=NEW\nL, 1, 3\nR, 3, 3\n*End Step\n"
+    assert run("L, XSYMM\nL, 2, 3\nL, 4\nR, 3, 3", steps=two)[0] == [1, 4]
+    # connections: a spring, an equation, a point mass
+    for extra in ("*Element, type=SPRING1, elset=S\n50, 5\n*Spring, elset=S\n1\n9.\n",
+                  "*Equation\n2\n90, 1, 1., 5, 1, -1.\n", "*Element, type=MASS, elset=S\n50, 5\n*Mass, elset=S\n1.\n"):
+        assert run(clamp, extra=extra)[0] == [5], extra
+    # an explicit deck gets no knots (they stop its solver): warned, reduced physics
+    knots, conv, text = run("L, 1, 3\nR, 1, 3", step="Dynamic, Explicit\n, 1e-4", typ="S4R")
+    assert not knots and "were not added: they stop ccx's explicit solver" in text
+    assert "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)" in \
+        conv.reduced_physics
+    # EDNOR presses on ccx's expanded edge, its moment about the midsurface is lost: warned
+    knots, conv, text = run(clamp, "*Dload\n2, EDNOR2, 1.\n")
+    assert not knots and "EDNOR load on shells with a section OFFSET" in text
+    assert conv.reduced_physics == ["EDNOR on shells with an OFFSET (ccx applies it at the midsurface)"]
+    assert not run(clamp, "*Dload\n2, EDNOR2, 1.\n", off="")[1].reduced_physics
+
+
+def test_clearance_on_a_node_to_surface_pair_makes_the_pairs_face_to_face():
+    # ccx applies *CLEARANCE in face-to-face contact only and says nothing elsewhere (Abaqus 2026,
+    # reference case contact_clearance: 100, ccx 148.5 as node-to-surface, 99.0 as face-to-face)
+    def run(card="*Clearance, slave=T, master=S, value=0.01\n", gap=0.0, tp="", more="", typ="C3D8", law="",
+            slave="*Surface, name=T\nUP2, S1\n", step="Static", **kw):
+        cube = lambda n0, z: "".join(f"{n0 + i}, {x}., {y}., {z + dz}\n" for i, (x, y, dz) in enumerate(
+            [(x, y, dz) for dz in (0., 1.) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]))
+        body, conv, rep = convert_str(
+            f"*Node\n{cube(1, 0.)}{cube(11, 1. + gap)}{cube(21, 3. + gap)}*Element, type={typ}, elset=LO\n1, 1,2,3,4,5,6,7,8\n"
+            f"*Element, type={typ}, elset=UP\n2, 11,12,13,14,15,16,17,18\n3, 21,22,23,24,25,26,27,28\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.\n*Density\n1e-6\n*Solid Section, elset=LO, material=M\n*Solid Section, "
+            f"elset=UP, material=M\n*Surface, name=S\nLO, S2\n*Elset, elset=UP2\n2\n{slave}*Surface, name=V\n2, S2\n"
+            f"*Surface, name=W\n3, S1\n*Nset, nset=TN\n11, 12, 13, 14\n*Surface Interaction, name=I\n1.\n{law}"
+            f"*Contact Pair, interaction=I, small sliding{tp}\nT, S\n{more}*Boundary\n1, 1, 3\n{card}"
+            + _deck_step(step, "*Boundary\n15, 3, 3, -0.03\n"), **kw)
+        pairs = [ln for ln in body.splitlines() if ln.startswith("*CONTACT PAIR")]
+        return body, pairs, conv, " ".join(rep.text().split())
+    f2f, second = "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE", "*Contact Pair, interaction=I\nW, V\n"
+    # every pair of the deck changes (ccx takes one type for all), also from a gap or an overclosure
+    for kw in ({}, {"more": second}, {"card": "*Clearance, slave=T, master=S, value=-0.01\n"}, {"gap": 0.02},
+               {"tp": ", type=NODE TO SURFACE"}, {"card": "*Clearance, slave=T, master=S, value=1e-7\n", "gap": 0.01}):
+        body, pairs, conv, text = run(**kw)
+        assert pairs == [f2f] * (1 + ("more" in kw)) and not conv.reduced_physics, (kw, pairs)
+        assert "*CLEARANCE, " in body and "written TYPE=SURFACE TO SURFACE" in text
+    # not without the card, nor for one that says what the coordinates do
+    n2s = "*CONTACT PAIR, INTERACTION=I, SMALL SLIDING, TYPE=NODE TO SURFACE"
+    for card in ("", "*Clearance, slave=T, master=S, value=1e-7\n"):
+        body, pairs, conv, text = run(card)
+        assert pairs == [n2s] and not conv.reduced_physics and "written TYPE=SURFACE TO SURFACE" not in text
+    assert "written TYPE" not in run(tp=", type=SURFACE TO SURFACE")[3]
+    # where the pairs have to stay node-to-surface the card is left out, warned
+    for kw, why in (({"slave": "*Surface, name=T, type=NODE\nTN, 1.\n"}, "slave surface T is node-based"),
+                    ({"law": "*Surface Behavior, pressure-overclosure=EXPONENTIAL\n0.001, 10.\n"}, "interaction I has a"),
+                    ({"step": "Dynamic, Explicit\n, 1e-4", "typ": "C3D8R"}, "the deck has an explicit step")):
+        body, pairs, conv, text = run(**kw)
+        assert "\n*CLEARANCE" not in body and "\n** *CLEARANCE, SLAVE=T, MASTER=S, VALUE=0.01\n" in body, kw
+        assert "SURFACE TO SURFACE" not in "".join(pairs) and why in text, (kw, pairs)
+        assert "*CLEARANCE on a node-to-surface pair (ccx ignores it)" in conv.reduced_physics
+    # the forms ccx does not read: CPSET, a TABULAR list (one value for all slave nodes, or not)
+    want = "*CLEARANCE, SLAVE=T, MASTER=S, VALUE=0.01\n"
+    assert want in run("*Clearance, cpset=C, value=0.01\n", tp=", cpset=C")[0]
+    body, _, conv, _ = run("*Clearance, slave=T, master=S, tabular\nTN, 0.01\n")
+    assert want in body and not conv.reduced_physics
+    for rows in ("TN, 0.01\n12, 0.02\n", "11, 0.01\n12, 0.01\n"):
+        body, pairs, conv, text = run("*Clearance, slave=T, master=S, tabular\n" + rows)
+        assert "\n*CLEARANCE" not in body and "Move the slave nodes to the gaps wanted" in text
+        assert conv.reduced_physics == ["*CLEARANCE, TABULAR with several values (ccx takes one per pair)"]
+    body, _, conv, _ = run("*Clearance, slave=T, master=S, tabular\nTN, 0.01, 0., 1., 1.\n")
+    assert want in body and conv.reduced_physics == ["contact directions of *CLEARANCE"]
+
+
+def test_elgen_keeps_the_beam_direction_node_without_all_nodes():
+    # Abaqus 2017 *ELGEN, ALL NODES: "to increment ... nodes used to define the direction of the first
+    # cross-section axis for beams in space. By default, these node numbers will not be incremented"
+    # (Abaqus 2026, reference case elgen_orientation_node: 0.00843, 0.0153 where they are)
+    nodes = "100, 0., 5., 0.\n101, 1., 0., 5.\n"
+    one = BEAM_N1.format(nodes=nodes, o1=", 100", o2=", 100", n1="").replace("\n2, 2, 3, 100", "")
+    for param, want in (("", {1: 100, 2: 100}), (", all nodes", {1: 100, 2: 101}), (", ALL NODES, ", {1: 100, 2: 101}),
+                        (", AllNodes", {1: 100, 2: 101})):
+        _, conv, rep = convert_str(one.replace("*Material", f"*Elgen{param}, elset=EB\n1, 2, 1, 1\n*Material", 1))
+        assert conv.geom.elements[2][1] == [2, 3] and conv.geom.onodes == want, param
+        assert conv._beam_n1[2] == ((-1.0, 5.0, 0.0) if not param else (0.0, 0.0, 5.0)), param
+        assert "not defined" not in rep.text()
+    # *ELCOPY shifts "each of the node numbers of the existing elements", that node too
+    _, conv, _ = convert_str(one.replace("*Material", "*Elcopy, old set=EB, element shift=1, shift nodes=1, new set=EB\n"
+                                                      "*Material", 1))
+    assert conv.geom.onodes == {1: 100, 2: 101}
+
+
+# what ccx leaves out in the *STATIC steps of the decks with dashpots or connector damping (_warn_dashpot_steps)
+STATIC_DASHPOTS = "dashpots in quasi-static steps (ccx has them in dynamic steps only)"
+
+
+def test_dashpots_in_quasi_static_steps_warned():
+    # Abaqus' dashpots act in *STATIC (velocity = displacement increment / time increment), ccx's in
+    # dynamic steps only (Abaqus 2026, reference case dashpot_static: 3.697e-4, ccx 1e-3)
+    forms = {"DASHPOT1": "*Element, type=DASHPOT1, elset=D\n5, 2\n*Dashpot, elset=D\n1\n9.\n",
+             "DASHPOTA": "*Element, type=DASHPOTA, elset=D\n5, 2, 3\n*Dashpot, elset=D\n\n9.\n",
+             "connector": "*Element, type=CONN3D2, elset=D\n5, 2, 3\n*Connector Section, elset=D, behavior=B\nAXIAL,\n"
+                          "*Connector Behavior, name=B\n*Connector Damping, component=1\n9.\n",
+             "SPRINGA": "*Element, type=SPRINGA, elset=D\n5, 2, 3\n*Spring, elset=D\n\n9.\n"}
+
+    def run(form, *steps):
+        _, conv, rep = convert_str(
+            "*Node, nset=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n"
+            "*Solid Section, elset=E, material=M\n1.\n*Material, name=M\n*Elastic\n1e3, 0.\n*Density\n1e-6\n"
+            f"{forms[form]}*Boundary\n1, 1, 3\n3, 1, 3\n2, 2, 3\n" +
+            "".join(_deck_step(s, "*Cload\n2, 1, 1.\n") for s in steps))
+        return STATIC_DASHPOTS in conv.reduced_physics, " ".join(rep.text().split())
+    for form in ("DASHPOT1", "DASHPOTA", "connector"):
+        hit, text = run(form, "Static")
+        assert hit and "do nothing in quasi-static step(s) 1:" in text and "APPLICATION=QUASI-STATIC" in text, form
+    hit, text = run("DASHPOTA", "Dynamic\n0.01, 1.", "Static", "Visco, cetol=1e-3\n0.01, 1.", "Static, Riks", "Frequency\n1")
+    assert hit and "do nothing in quasi-static step(s) 2, 3:" in text
+    for steps in (("Dynamic, application=QUASI-STATIC\n0.01, 1.",), ("Dynamic\n0.01, 1.", "Frequency\n1")):
+        assert not run("DASHPOTA", *steps)[0], steps
+    assert not run("SPRINGA", "Static")[0]
+
+
+def test_explicit_mass_scaling_that_changes():
+    # an element no card of a later step names keeps its scaled mass (Abaqus 2026 and R2017x, reference
+    # case explicit_scaling_later: 4 on all, then 9 on one set; it went back to the true mass here); a
+    # factor that changes, or differs within a section: the smallest in the density, the rest as point
+    # masses with ccx's explicit lumping, which *MODEL CHANGE takes out and in
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n9, 0., 0., 3.\n10, 1., 0., 3.\n11, 1., 1., 3.\n12, 0., 1., 3.\n"
+            "*ELEMENT, TYPE=C3D8R, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+            "*ELEMENT, TYPE=MASS, ELSET=PM\n3, 9\n*MASS, ELSET=PM\n0.5\n*ELSET, ELSET=TWO\n2\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+            "*BOUNDARY\n1, 1, 3\n")
+    all4, two9 = "*FIXED MASS SCALING, FACTOR=4.\n", "*FIXED MASS SCALING, FACTOR=9., ELSET=TWO\n"
+
+    def run(*steps, extra=""):
+        body, conv, rep = convert_str(deck + extra + _explicit_steps(*steps))
+        masses = {m: sorted(conv.geom.elements[e][1][0] for e in conv.geom.elset(name)) for name, m in
+                  re.findall(r"\*MASS, ELSET=(ABQ2CCX_MASS_LAYER\S*)\n(\S+)\n", body)}
+        switches = [re.findall(r"\*MODEL CHANGE, TYPE=ELEMENT, (\w+)\n(\S+)\n", _step(body, k + 1))
+                    for k in range(len(steps))]
+        return body, conv, masses, switches
+    # 4 on all, then 9 on element 2 (volume 2): the density takes the 4, step 2 has 5 x 2 / 8 a node more
+    body, conv, masses, switches = run(all4, two9)
+    assert conv.summary().mass_scale == 0.25 and _card(body, "*DENSITY") == ["4"] and _card(body, "*MASS, ELSET=PM") == ["2"]
+    assert masses == {"1.25": [5, 6, 7, 8, 9, 10, 11, 12]} and not conv.reduced_physics
+    assert switches == [[("REMOVE", "ABQ2CCX_MASS_LAYER")], [("ADD", "ABQ2CCX_MASS_LAYER")]]
+    # the same factor again, on one set: nothing changes; so do three steps, the last back to the true mass
+    body, conv, masses, switches = run(all4, "*FIXED MASS SCALING, FACTOR=4., ELSET=TWO\n")
+    assert conv.summary().mass_scale == 0.25 and not masses and switches == [[], []]
+    body, conv, masses, switches = run(all4, "", "*FIXED MASS SCALING\n")
+    assert conv.summary().mass_scale is None and _card(body, "*DENSITY") == ["1."]
+    assert masses == {"0.375": [1, 2, 3, 4], "1.125": [5, 6, 7, 8], "0.75": [10, 11, 12], "2.25": [9]}  # (9: 0.75 + 1.5)
+    assert switches == [[], [], [("REMOVE", "ABQ2CCX_MASS_LAYER")]]
+    # two factors in one section (it has one density): there in all steps, never switched
+    body, conv, masses, switches = run(all4 + two9)
+    assert masses == {"1.25": [5, 6, 7, 8, 9, 10, 11, 12]} and switches == [[]] and not conv.reduced_physics
+    # a point mass whose factor changes alone
+    body, conv, masses, switches = run("", "*FIXED MASS SCALING, FACTOR=3., ELSET=PM\n")
+    assert masses == {"1.": [9]} and switches[1] == [("ADD", "ABQ2CCX_MASS_LAYER")]
+    # the lumps of a wedge and a tetrahedron: thirds of the triangles, quarters
+    geom = run(all4, extra="*ELEMENT, TYPE=C3D6, ELSET=E\n4, 1, 2, 3, 5, 6, 7\n*ELEMENT, TYPE=C3D4, ELSET=E\n5, 1, 2, 3, 5\n")[1]
+    assert all(abs(m - 1 / 12) < 1e-12 for _n, m in geom._node_masses(4, 1.0)) and len(geom._node_masses(4, 1.0)) == 6
+    assert [(n, round(m * 24, 9)) for n, m in geom._node_masses(5, 1.0)] == [(1, 1.0), (2, 1.0), (3, 1.0), (5, 1.0)]
+    # not on other elements (C3D8I has masses inside): the true mass, warned, reduced physics
+    body, conv, rep = convert_str(deck.replace("C3D8R", "C3D8I") + _explicit_steps(all4, two9))
+    assert "\n*MODEL CHANGE" not in body and "linear solids of one density only" in " ".join(rep.text().split())
+    assert "*FIXED MASS SCALING, FACTOR (ccx runs the true mass)" in conv.reduced_physics
+
+
+def test_reactions_and_stresses_beside_abaqus():
+    # what ccx prints otherwise than Abaqus 2026 for the same solution (reference cases
+    # rf_loaded_support: 10 for ccx's 4; stress_after_rotation): noted where it applies, and
+    # said by the --run digest beside its sums
+    col = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+           "7, 1., 1., 1.\n8, 0., 1., 1.\n9, 0., 0., 2.\n10, 1., 0., 2.\n11, 1., 1., 2.\n12, 0., 1., 2.\n"
+           "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 5, 6, 7, 8, 9, 10, 11, 12\n"
+           "*SOLID SECTION, ELSET=E, MATERIAL=M{ori}\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.\n"
+           "*NSET, NSET=BOT\n1, 2, 3, 4\n*SURFACE, NAME=SIDE\n1, S3\n*BOUNDARY\nBOT, 3, 3\n1, 1, 2\n2, 2, 2\n")
+    step = "*STEP{nl}\n*STATIC\n1., 1.\n{load}*NODE PRINT, NSET=BOT\nRF\n*END STEP\n"
+    say = "ccx's RF is the force of the node's elements"
+    for load, first in (
+            ("*DLOAD\nE, GRAV, 9.81, 0., 0., -1.\n", "*DLOAD GRAV at node 1"),
+            ("*CLOAD\n2, 3, -2.\n", "*CLOAD at node 2"), ("*CLOAD\n2, 2, -2.\n", "*CLOAD at node 2"),
+            ("*DLOAD\n1, P1, 1.\n", "*DLOAD P1 at node 1"),
+            # (written as nodal forces: the deck's own card is named, not a load the deck has besides)
+            ("*DLOAD\nE, GRAV, 0., 0., 0., -1.\n1, HP3, 1., 0.5, 0.\n", "*DLOAD HP3 at node 1"),
+            ("*DLOAD\n1, HP3, 1., 0.5, 0.\n2, P4, 1.\n", "*DLOAD HP3 at node 1"),
+            ("*DSLOAD\nSIDE, HP, 1., 3., 0.\n", "*DSLOAD HP at node 1"),
+            # (no load along a DOF held at a node it acts on: a free node or direction, a face away
+            # from the support or beside held DOFs, no load at all)
+            ("*CLOAD\n5, 3, -2.\n", None), ("*CLOAD\n3, 1, -2.\n", None), ("*DLOAD\n2, P2, 1.\n", None),
+            ("*DLOAD\n2, GRAV, 9.81, 0., 0., -1.\n", None), ("*DLOAD\n1, P4, 1.\n", None),
+            ("*CLOAD\n2, 3, 0.\n5, 3, 1.\n", None)):
+        _, conv, rep = convert_str(col.format(ori="") + step.format(nl="", load=load))
+        assert conv.loaded_supports == ({1: first} if first else {}), (load, conv.loaded_supports)
+        assert (say in " ".join(rep.text().split())) == bool(first) and not conv.reduced_physics, load
+    # carried over, removed by OP=NEW; no note where no output card names RF (the digest's line stays)
+    two = step.format(nl="", load="*CLOAD\n2, 3, -2.\n") + step.format(nl="", load="") + \
+        step.format(nl="", load="*CLOAD, OP=NEW\n9, 3, -2.\n")
+    _, conv, rep = convert_str(col.format(ori="") + two)
+    assert sorted(conv.loaded_supports) == [1, 2]
+    _, conv, rep = convert_str(col.format(ori="") + two.replace("*NODE PRINT, NSET=BOT\nRF\n", "*NODE PRINT, NSET=BOT\nU\n"))
+    assert conv.loaded_supports and say not in " ".join(rep.text().split())
+    # tensors: in axes that turn with the material in Abaqus only with an *ORIENTATION, under NLGEOM
+    ori, el = "\n*ORIENTATION, NAME=OR\n1., 0., 0., 0., 1., 0.\n3, 0.", "*EL PRINT, ELSET=E\nS\n*NODE PRINT"
+    for o, nl, noted in ((True, ", NLGEOM", True), (True, "", False), (False, ", NLGEOM", False)):
+        deck = col.format(ori=", ORIENTATION=OR" + ori if o else "") + \
+            step.format(nl=nl, load="*CLOAD\n9, 3, 1.\n").replace("*NODE PRINT", el)
+        text = " ".join(convert_str(deck)[2].text().split())
+        assert ("axes that turn with the material, ccx's *EL PRINT" in text) == noted, (o, nl)
+    # an axisymmetric model's .dat holds a 2 degree sector's reactions
+    ring = ("*NODE\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n*ELEMENT, TYPE={t}, ELSET=E\n1, 1, 2, 3, 4\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*NSET, NSET=BOT\n1, 2\n"
+            "*BOUNDARY\nBOT, 2\n1, 1\n") + step.format(nl="", load="*CLOAD\n3, 2, 1.\n")
+    for typ in ("CAX4", "CPE4"):
+        assert ("2-degree sector in the .dat" in " ".join(convert_str(ring.format(t=typ))[2].text().split())) == (typ == "CAX4")
+    # the digest: the note in the step it is for, and the ring's reactions from the .dat
+    d = A.ccx_results_digest(DIGEST_JOB, model=(12, 2), loaded={1: "*CLOAD at node 1", 2: "x"})
+    assert [("rf_note" in e) for e in d] == [True, False, False, False]
+    text = A.format_results_digest(d)
+    assert text[2] == ("      ccx's RF leaves out the loads on the held nodes themselves (*CLOAD at node 1); "
+                       "Abaqus' RF contains them") and text[1].startswith("    sum of RF: ")
+    with tempfile.TemporaryDirectory() as tmp:
+        for ext in (".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+        with open(os.path.join(tmp, "job.inp"), "w", encoding="utf-8") as fh:
+            fh.write(deck + "*ELEMENT, TYPE=CAX4\n")
+        ring_rf = {r["set"]: r["rf"][2] for r in A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))[0]["rf"]}
+    assert ring_rf == {"RP": -4320.0, "CORNER": -540.0, "BOT": -12.0, "TOP": 12.0}      # (BOT, TOP: the .frd's)
+
+
+def _offset_strips(tie="", bc="CLAMP, 1, 6", load="*Dload\nB, P, 1.\n", step="Static", form="nodes", joint="lap", head="", extra="", nodal=False, out=False, typ="S4", **opts):
+    # two S4 strips along x with an OFFSET, A (1, 2) from its CLAMP and B (3, 4) to its TIP, B on A's end: lapped by an
+    # element ("gap": a thickness off), end to end or as a T; the knots, the converter and its report
+    x, z = {"lap": ([1.0, 2.0, 3.0], [0.0] * 3), "gap": ([1.0, 2.0, 3.0], [0.1] * 3), "butt": ([2.0, 3.0, 4.0], [0.0] * 3), "T": ([1.0] * 3, [0.0, 1.0, 2.0])}[joint]
+    nodes = "".join(f"{i + 1}, {i}., 0., 0.\n{i + 11}, {i}., 1., 0.\n" for i in range(3))
+    nodes += "".join(f"{i + 21}, {x[i]}, 0., {z[i]}\n{i + 31}, {x[i]}, 1., {z[i]}\n" for i in range(3))
+    slave = {"nodes": ", type=NODE\nSN", "face": "\n3, SNEG", "edge": "\n3, E4"}[form]
+    body, conv, rep = convert_str(
+        f"*Node\n{nodes}90, 9., 0., 0.\n*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n2, 2, 3, 13, 12\n"
+        f"*Element, type={typ}, elset=B\n3, 21, 22, 32, 31\n4, 22, 23, 33, 32\n*Nset, nset=CLAMP\n1, 11\n*Nset, nset=TIP\n23, 33\n"
+        f"*Nset, nset=SN\n21, 31{', 22, 32' if joint in ('lap', 'gap') else ''}\n*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n"
+        f"*Shell Section, elset=B, material=M, offset=SPOS{', nodal thickness' if nodal else ''}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{extra}"
+        f"*Surface, name=SS{slave}\n*Surface, name=MS\nA, SPOS\n" + (tie or "*Tie, name=T1, adjust=NO\nSS, MS\n")
+        + f"*Boundary\n{bc}\n" + _deck_step(step, load, head), **opts)
+    if out:
+        return body
+    return sorted(conv.summary().knot_beams), conv, " ".join(rep.text().split())
+
+
+def test_ties_between_offset_shells_and_the_knots_at_their_nodes():
+    pull, mid = "*Cload\nTIP, 1, 1.\n", "supports, loads or connections on {}shells with an OFFSET (ccx takes them at the midsurface)"
+    # tied as nodes, the reference surfaces together: the slave nodes are knots too, so that the joint
+    # and the load act in one surface (else the pull turns the joint: 1.8e6 for 3e-3)
+    knots, conv, text = _offset_strips(load=pull)
+    assert knots == [21, 22, 23, 31, 32, 33] and "this joint turns freely" not in text
+    assert mid.format("") not in conv.reduced_physics
+    # one row of nodes: a hinge in ccx whatever the converter writes; said plainly, reduced physics
+    for joint in ("butt", "T"):
+        knots, conv, text = _offset_strips(load=pull if joint == "butt" else "*Cload\nTIP, 3, 1.\n", joint=joint)
+        assert knots == [21, 23, 31, 33] and "*TIE T1: this joint turns freely in ccx. The slave nodes (SS) lie in one row" in text
+        assert any("a joint of shells that turns freely" in r for r in conv.reduced_physics), joint
+    # with NO ROTATION Abaqus' tie is that hinge
+    text = _offset_strips(joint="butt", tie="*Tie, name=T1, adjust=NO, no rotation\nSS, MS\n")[2]
+    assert "turns freely" not in text
+    # tied by an edge: whether it turns depends on the master behind the edge
+    text = _offset_strips(joint="T", form="edge")[2]
+    assert "whether this joint holds the rotation depends on the master" in text and "1.2 to 3 times that of a strip held at both ends" in text
+    # tied by the face: ccx's tie skips a knot's expanded nodes, so a held tied node gets none
+    knots, conv, text = _offset_strips(form="face", bc="CLAMP, 1, 6\n21, 2, 2")
+    assert not knots and "the joint comes loose" in text and mid.format("tied nodes of ") in conv.reduced_physics
+    assert _offset_strips(form="face", load=pull)[0] == [23, 33]
+    # an area tied as nodes a thickness off: no knots at the tied nodes, whatever acts on one of them (a knot
+    # beside plain nodes ties the area at two heights, and it cannot bend: 1.25e-3 for 4.14e-3)
+    for more in ("", "22, 1, 1.e-6\n"):
+        knots, conv, text = _offset_strips(load=pull + more, joint="gap")
+        assert knots == [23, 33] and ("tied at two heights" in text) == bool(more)
+        assert (mid.format("tied nodes of ") in conv.reduced_physics) == bool(more)
+
+
+def test_offset_knots_in_steps_ccx_iterates():
+    # ccx writes the mean of the section over a held node's displacement (map3dto1d2d_v: a shell once, at its
+    # midsurface, a beam four times): a second beam on the other side of the knot keeps the mean at the node
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    pins, both = "TIP, 1, 3", "CLAMP, 1, 6\nTIP, 1, 3"
+
+    def run(bc=both, load="*Dload\nB, P, 1.\n", extra="", head=", nlgeom", tie="** the strips apart\n", **how):
+        knots, conv, text = _offset_strips(tie, bc, load, head=head, extra=extra, **how)
+        return knots, mid in conv.reduced_physics, text, conv
+    knots, flagged, text, conv = run()
+    assert knots == [23, 33] and not flagged and "A second such beam on the other side of the node" in text
+    # the arms sum to zero: 0.05 above the midsurface, one shell at each node
+    (name, way, shift), = conv._knot_balance
+    assert way == "0., 0., -1." and abs(4 * float(shift) * conv._knot_a - 0.05) < 1e-9
+    beams = [conv.geom.elements[e] for e in conv.geom.elset(name)]
+    assert [(t, c[0]) for t, c in beams] == [("B31", 23), ("B31", 33)] and all(
+        conv.geom.nodes[c[1]][2] == 0.0 for _, c in beams)
+    assert set(conv.geom.elset(name)) < set(conv.geom.elset("ABQ2CCX_KNOT"))
+    cards = _offset_strips("** apart\n", both, extra="*Plastic\n1e3, 0.\n", out=True)
+    assert "*BEAM SECTION, ELSET=ABQ2CCX_KNOT_A, MATERIAL=ABQ2CCX_KNOT, SECTION=RECT\n" in cards
+    assert f"*BEAM SECTION, ELSET={name}, MATERIAL=ABQ2CCX_KNOT, SECTION=RECT, OFFSET1={shift}\n" in cards
+    # none in a deck of linear steps
+    assert not run(head="")[3]._knot_balance and "OFFSET1" not in _offset_strips("** apart\n", both, out=True)
+    # beside a rigid body, a coupling, a turned support, an equation: the same knots
+    for body in ("*Rigid Body, ref node=90, pin nset=SN\n", "*MPC\nBEAM, 21, 90\nBEAM, 31, 90\n",
+                 "*Surface, name=S9, type=NODE\nSN\n*Coupling, constraint name=C, ref node=90, surface=S9\n*Kinematic\n"):
+        knots, flagged, text, _ = run("CLAMP, 1, 3\n3, 1, 3\n13, 1, 3", extra=body)
+        assert not flagged and {1, 3, 11, 13} <= set(knots), (body, knots)
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type={}\nC1, C2\n").format
+    face, node = pair("SURFACE TO SURFACE"), pair("NODE TO SURFACE")
+    turned, turn = pins + "\n21, 1, 3\n31, 1, 3\nCLAMP, 1, 6", "*Transform, nset=TIP\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+    # only with face-to-face contact, where ccx loses the condition after an increment's first iteration: none
+    # on their shells, flagged, the real cause named
+    for bc, load, tie, extra, cause in (
+            ("CLAMP, 1, 6", None, None, "*Equation\n2\n23, 1, 1., 90, 1, -1.\n", "an *EQUATION, *MPC, coupling or support along"),
+            ("CLAMP, 1, 6", None, None, "*MPC\nPIN, 23, 90\n", "an *EQUATION, *MPC, coupling or support along"),
+            (turned, None, None, turn, "support along the axes of a *TRANSFORM"),
+            ("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", "", "", "added: a tie acts on nodes of these shells")):
+        how = {k: v for k, v in (("load", load), ("tie", tie)) if v is not None}
+        for contact, want in (("", False), (node, False), (face, True)):
+            knots, flagged, text, _ = run(bc, extra=extra + contact, **how)
+            assert (23 not in knots, flagged, cause in text, "TYPE=NODE TO SURFACE: then" in text) == (want,) * 4, (extra, contact)
+    # written with the other node first the condition is no knot's; a pinned strip beside the pair keeps its own
+    assert 23 in run("CLAMP, 1, 6", extra="*Equation\n2\n90, 1, 1., 23, 1, -1.\n" + face)[0]
+    knots, flagged, _, conv = run(extra=face)
+    assert knots == [23, 33] and not flagged and conv._knot_balance
+    # weighed by the thickness at the node, and along the normal the deck gives (ccx: the others within 0.5 degrees
+    # of it with it, each other one alone)
+    (_, way, shift), = run(extra="*Nodal Thickness\n21, 0.1\n22, 0.1\n23, 0.2\n31, 0.1\n32, 0.1\n33, 0.2\n", nodal=True)[3]._knot_balance
+    assert way == "0., 0., -1." and abs(4 * float(shift) * conv._knot_a - 0.1) < 1e-9
+    knots, flagged, _, turned = run(extra="*Normal\n4, 23, 0.6, 0., 0.8\n4, 33, 0.6, 0., 0.8\n")
+    assert knots == [23, 33] and not flagged and turned._knot_balance[0][1:] == ("-0.6, 0., -0.8", conv._knot_balance[0][2])
+    # held nodes whose shells it cannot weigh get none, flagged; loaded ones do
+    for extra in ("*Nodal Thickness\n21, 0.1\n22, 0.1\n31, 0.1\n32, 0.1\n", "*Normal\n4, 23, 0., 0., 0.\n4, 33, 0., 0., 0.\n"):
+        thick = extra.startswith("*Nodal")
+        knots, flagged, text, _ = run(extra=extra, nodal=thick)
+        assert not knots and flagged and "knows the thickness and the normals of the node's shells" in text, extra
+        assert run("CLAMP, 1, 6", "*Cload\nTIP, 1, 1.\n", extra, nodal=thick)[0] == [23, 33], extra
+    # an offset skin tied to a solid at its reference surface: right, but beside face-to-face contact
+    said = "tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)"
+    nl = S4_SKIN_STEP.replace("*Step", "*Step, nlgeom")
+    for contact, want in (("", False), (node, False), (face, True)):
+        contact = contact[contact.find("*Surface Interaction"):].replace("C1, C2", "S1, S2") if contact else ""
+        _, conv, rep = convert_str(_skin(face=", SNEG", off=", offset=SPOS", step="*Surface, name=S1\nBLK, S3\n*Surface, "
+                                         "name=S2\nBLK, S5\n" + contact + nl))
+        assert (said in conv.reduced_physics) == want == ("ccx loses such a tie" in " ".join(rep.text().split())), contact
+        assert conv._knot_balance
+
+
+def test_offset_knots_only_in_the_kinds_of_decks_that_run():
+    # ccx stops on turned knots in other decks it iterates: there the nodes stay as without the knots, flagged,
+    # and the warning names what puts the deck outside
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    both, press = "CLAMP, 1, 6\nTIP, 1, 3", "*Dload\nB, P, 1.\n"
+    plastic, soft = "*Plastic\n1e3, 0.\n", "*Creep\n1e-18, 4., 0.\n"
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nC1, C2\n")
+    near = plastic + "*Clearance, slave=C1, master=C2, value={}\n" + pair
+
+    def run(extra="", head="", then="", load=press, step="Static", proc="Static"):
+        load += f"*End Step\n*Step{head}\n*{proc}\n0.25, 1.\n{then}" if then else ""
+        knots, conv, text = _offset_strips("** apart\n", both, load, step, head=head, extra=extra, joint="gap")
+        out = 23 not in knots                   # (the clamped nodes, whose rotations an OP=NEW removes, are knots as before)
+        assert (mid in conv.reduced_physics) == out == ("ccx may then stop with too many cutbacks" in text) and not (out and conv._knot_balance)
+        return re.search(r"and this one has (.*?)\. ccx may then", text)[1] if out else ""
+    quasi = "Dynamic, application=QUASI-STATIC"
+    nl, more, free = ", nlgeom", "*Dload\nB, P, 2.\n", "*Boundary, op=NEW\nCLAMP, 1, 6\nTIP, 3, 3\n"
+    amp = "*Amplitude, name=RAMP\n0., 0., 1., 1.\n*Amplitude, name=JUMP\n0., 0., 0.049, 1., 1., 1.\n*Amplitude, name=FAST\n0., 0., 0.05, 1., 1., 1.\n*Amplitude, name=FULL\n0., 1., 1., 1.\n"
+    on = press.replace("*Dload", "*Dload, amplitude={}").format
+    for how in (dict(head=nl), dict(extra=plastic), dict(extra=pair), dict(head=nl, extra=plastic + pair),
+                dict(head=nl, then=more), dict(extra=pair, then=more), dict(extra=pair, then=free), dict(head=nl, then=more, proc=quasi),
+                dict(extra=pair, step="Dynamic\n0.1, 1."), dict(head=nl, extra=pair, step=quasi + "\n0.1, 1."),
+                dict(extra=pair, head=", amplitude=STEP"), dict(head=nl, extra=amp, load=on("RAMP")),
+                dict(head=nl, extra=amp, load=on("FAST")), dict(extra=plastic, step="Static\n0.1, 3., 0.003"),
+                dict(extra=near.format("0.1")), dict(extra="*Plastic, hardening=ISOTROPIC\n1e3, 0.\n")):
+        assert run(**how) == "", how
+    yields, later = "a nonlinear material", "a *STATIC step after another step"
+    for want, how in ((f"{yields} and {later}", dict(extra=plastic, then=more)),
+                      (f"{yields} and contact that starts overclosed", dict(extra=near.format("-0.1"))),
+                      ("a *STATIC step after a *DYNAMIC step", dict(step="Dynamic\n0.1, 1.", then=more)),
+                      ("a *STATIC step after a *DYNAMIC step", dict(head=nl, step=quasi + "\n0.1, 1.", then=more)),
+                      ("contact and a *DYNAMIC step after another step", dict(extra=pair, then=more, proc="Dynamic")),
+                      (f"{yields} and a *DYNAMIC step", dict(extra=plastic, then=more, proc="Dynamic")),
+                      (f"{yields} and a *DYNAMIC step", dict(extra=plastic, step=quasi + "\n0.1, 1.")),
+                      ("NLGEOM and a *DYNAMIC step without APPLICATION=QUASI-STATIC", dict(head=nl, then=more, proc="Dynamic")),
+                      ("NLGEOM and *DYNAMIC, DIRECT", dict(head=nl, step=quasi + ", direct\n0.1, 1.")),
+                      ("NLGEOM and supports that differ between the steps", dict(head=nl, then=free)),
+                      (f"{yields} and supports that differ between the steps", dict(extra=plastic, then=free, proc="Dynamic")),
+                      ("NLGEOM and *STEP, AMPLITUDE=STEP", dict(head=nl + ", amplitude=STEP")),
+                      (f"{yields} and *STATIC, DIRECT", dict(extra=plastic, step="Static, direct\n1., 1.")),
+                      ("NLGEOM and a smallest increment above 1/1000 of the step", dict(head=nl, step="Static\n0.1, 3., 0.0031")),
+                      ("NLGEOM and loads or supports with *AMPLITUDE FULL, which is not known to start at zero",
+                       dict(head=nl, extra=amp, load=on("FULL"))),
+                      ("NLGEOM and loads or supports with *AMPLITUDE JUMP, which jumps", dict(head=nl, extra=amp, load=on("JUMP"))),
+                      ("NLGEOM and an *AMPLITUDE in a *STATIC step after another step",
+                       dict(head=nl, extra=amp, then=on("RAMP"))),
+                      ("NLGEOM and a *TEMPERATURE", dict(head=nl, load="*Temperature\nTIP, 1.\n" + press)),
+                      ("a material with *PLASTIC, HARDENING=KINEMATIC", dict(extra="*Plastic, hardening=KINEMATIC\n1e3, 0.\n2e3, 1.\n")),
+                      ("*VISCO in a step; a material with *CREEP", dict(extra=soft, step="Visco, cetol=1e-3\n0.1, 1.")),
+                      ("*MODEL CHANGE in a step", dict(extra=pair, load="*Model Change, remove\nA\n" + press)),
+                      ("*INITIAL CONDITIONS, TYPE=STRESS", dict(head=nl, extra="*Initial Conditions, type=STRESS\nB, 1., 0., 0., 0.\n"))):
+        assert want in run(**how), (want, run(**how))
+    buckle = "*End Step\n*Step\n*Buckle\n2\n" + press
+    modes = "*End Step\n*Step, perturbation\n*Frequency\n2\n"
+    for between, out in ((buckle, True), (buckle + modes, True), (modes, False)):
+        assert ("a step after a *BUCKLE step" in run(head=nl, load=press + between, then=more)) == out, between
+    # in a deck of linear steps nothing of it matters
+    assert run(then=free) == ""
+
+
+def test_increment_limit_raised_where_the_knots_of_offset_shells_turn():
+    # yielding strips took 16 to 115 increments with the knots for 4 without, and stopped at INC
+    both = "CLAMP, 1, 6\nTIP, 1, 3"
+    for head, extra, want in ((", nlgeom", "", "1000"), (", nlgeom, inc=500", "", "5000"), (", inc=20", "*Plastic\n1e3, 0.\n", "1000"),
+                              (", inc=20", "", "20"), (", nlgeom, inc=20, amplitude=STEP", "", "20"),
+                              # ccx reads INC into four bytes; a larger one of the deck's stays as it is
+                              (", nlgeom, inc=999999999", "", "2147483647"), (", nlgeom, inc=3000000000", "", "3000000000")):
+        body = _offset_strips("** apart\n", both, head=head, extra=extra, joint="gap", out=True)
+        step = next(l for l in body.splitlines() if l.startswith("*STEP"))
+        assert re.search(r"INC=(\d+)", step)[1] == want, (head, extra, step)
+    # fixed increments are not cut back (contact: DIRECT leaves the deck its knots there)
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type=SURFACE TO SURFACE\nC1, C2\n")
+    for step, want in (("Static, direct\n0.1, 1.", "20"), ("Static\n0.1, 1.", "1000")):
+        body = _offset_strips("** apart\n", both, step=step, head=", inc=20", extra=pair, joint="gap", out=True)
+        assert "ABQ2CCX_KNOT_B1" in body and f"INC={want}\n" in body.replace(", ", "\n"), step
+
+
+def test_knot_beams_of_both_kinds_all_get_a_section():
+    # the knots of offset shells have a second beam (_plan_offset_knot_balance), and the first ones' section then
+    # goes by a set of its own: a knot beam that a later planner added (for a beam clamped along the axes of a
+    # *TRANSFORM) was not in it, and ccx stopped at once on its "first thickness"
+    import validate_with_ccx as V
+    beam = ("*Node\n91, 5., 0., 0.\n92, 6., 0., 0.\n*Element, type=B31, elset=BM\n91, 91, 92\n*Beam Section, elset=BM, "
+            "material=M, section=RECT\n0.1, 0.1\n0., 1., 0.\n*Nset, nset=N91\n91\n*Transform, nset=N91\n0.8, 0.6, 0., -0.6, 0.8, 0.\n")
+    body = _offset_strips("** apart\n", "CLAMP, 1, 6\nTIP, 1, 3\n91, 1, 6", head=", nlgeom", extra=beam, out=True)
+    assert "ELSET=ABQ2CCX_KNOT_B1" in body and "\n91, " in body[body.index("ELSET=ABQ2CCX_KNOT"):]
+    assert V.without_section(body.splitlines()) == {}
+    # the check itself, and in every example but those whose section ccx has no form for (commented out, warned)
+    cut = body.replace("*BEAM SECTION, ELSET=BM", "** *BEAM SECTION, ELSET=BM")
+    assert V.without_section(cut.splitlines()) == {91: "B31"}
+    for name in sorted(os.listdir(EXAMPLES)):
+        if name.endswith(".inp") and name not in ("beam_u1_ibeam.inp", "coverage_kitchen_sink.inp"):
+            assert V.without_section(convert(os.path.join(EXAMPLES, name))[0].splitlines()) == {}, name
+
+
+def test_drilling_rotation_held_where_shells_numbered_both_ways_meet():
+    # opposite normals lie on one line: flat, the turn about it has no stiffness there either (a strip held
+    # where the two halves meet stopped ccx under NLGEOM)
+    def held(z, second="3, 2, 12, 13"):
+        body, _, _ = convert_str(
+            f"*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., {z}\n11, 0., 1., 0.\n12, 1., 1., 0.\n13, 2., 1., {z}\n"
+            f"*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n*Element, type=S4, elset=B\n2, {second}\n"
+            "*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n*Shell Section, elset=B, material=M, offset=SNEG\n0.1\n"
+            "*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n11, 1, 3\n2, 1, 3\n12, 1, 3\n" + _deck_step("Static", "*Dload\nA, P, 1.\n", ", nlgeom"))
+        return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
+    assert held("0.") and not held("0.05") and not held("1.")
+
+
+def test_offset_at_midsurface_leaves_out_the_knots_of_offset_shells():
+    # the way past a stop on such knots: as without them, warned and flagged, in every deck
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    both, plastic = "CLAMP, 1, 6\nTIP, 1, 3", "*Plastic\n1e3, 0.\n"
+    for how in (dict(), dict(head=", nlgeom"), dict(extra=plastic), dict(load="*Cload\nTIP, 1, 1.\n", bc="CLAMP, 1, 6"),
+                dict(step="Dynamic, explicit\n, 1e-4", typ="S4R")):
+        how = {"bc": both, "joint": "gap", **how}
+        knots, conv, text = _offset_strips("** apart\n", **how, offset_at_midsurface=True)
+        assert knots == [] and not conv._knot_balance and mid in conv.reduced_physics, how
+        assert ("--offset-at-midsurface leaves them out" in text) == ("explicit" not in how.get("step", "")), how
+        assert ("convert again with --offset-at-midsurface" in _offset_strips("** apart\n", **how)[2]) == (
+            "head" in how or "extra" in how), how
+    # a skin on a solid, merged with it or tied to it, and shells without an OFFSET
+    skin = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n15, 0., 0., 1.\n16, 1., 0., 1.\n17, 1., 1., 1.\n18, 0., 1., 1.\n*Element, type=C3D8, elset=B\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*Element, type=S4, elset=K\n2, {}\n*Solid Section, elset=B, material=M\n*Shell Section, "
+            "elset=K, material=M{}\n0.1\n*Material, name=M\n*Elastic\n1e6, 0.3\n{}*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
+            + _deck_step("Static", "*Dload\nK, P, 1.\n", ", nlgeom"))
+    tie = "*Surface, name=SK, type=NODE\n15\n16\n17\n18\n*Surface, name=SB\nB, S2\n*Tie, name=T1, adjust=NO\nSK, SB\n"
+    for nodes, extra, flag in (("5, 6, 7, 8", "", "shell OFFSET at nodes shared with solids (ccx joins the midsurface)"),
+                               ("15, 16, 17, 18", tie, None)):
+        deck = skin.format(nodes, ", offset=SPOS", extra)
+        assert convert_str(deck)[1].summary().knot_beams
+        _, conv, rep = convert_str(deck, offset_at_midsurface=True)
+        assert not conv.summary().knot_beams and "--offset-at-midsurface leaves " in " ".join(rep.text().split())
+        assert conv.reduced_physics and (flag is None or flag in conv.reduced_physics), conv.reduced_physics
+        plain = skin.format(nodes, "", extra)
+        assert convert_str(plain)[0] == convert_str(plain, offset_at_midsurface=True)[0]
+    # the options of the module and the command line
+    deck = skin.format("5, 6, 7, 8", ", offset=SPOS", "")
+    assert A.convert_text(deck, offset_at_midsurface=True).text != A.convert_text(deck).text
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "skin.inp")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        code, err, _ = _cli([path, "--check", "--offset-at-midsurface"])
+        assert code == 0 and "--offset-at-midsurface leaves them out" in " ".join(err.split())
+
+
+def test_drilling_rotation_held_beside_springs_and_masses():
+    # ccx's springs and masses act on no rotation: a strip with a *MASS or a SPRING1 on its held nodes stopped
+    # under NLGEOM and yielding.  What acts on the turn itself is an equation, and leaves it free
+    both = "CLAMP, 1, 3\nTIP, 2, 3"
+    ends = "*Node\n91, 9., 0., 0.\n92, 9., 1., 0.\n*Boundary\n91, 1, 6\n92, 1, 6\n"
+    spring = "*Element, type=SPRING1, elset=S\n51, 23\n52, 33\n*Spring, elset=S\n{}\n9.\n"
+    conn = ends + "*Element, type=CONN3D2, elset=S\n51, 23, 91\n52, 33, 92\n*Connector Section, elset=S{}\n"
+    axial = "*Connector Behavior, name=B\n*Connector Elasticity, component=1\n9.\n"
+    for extra, want in (("", True), (spring.format(1), True), (spring.format(4), True), (spring.format(6), False),
+                        ("*Element, type=MASS, elset=S\n51, 23\n52, 33\n*Mass, elset=S\n1.\n", True),
+                        (ends + "*Element, type=SPRINGA, elset=S\n51, 23, 91\n52, 33, 92\n*Spring, elset=S\n\n9.\n", True),
+                        (conn.format(", behavior=B") + "AXIAL,\n" + axial, True), (conn.format("") + "ALIGN,\n", False)):
+        for head in (", nlgeom", ""):
+            body = _offset_strips("** apart\n", both, head=head, extra=extra, joint="gap", out=True, approximate=True)
+            hold = body.split("the drilling rotation of knot beams' knots", 1)[1].split("*STEP")[0].splitlines()
+            assert ("23, 6, 6" in hold, "33, 6, 6" in hold) == (want, want), (extra, head)
+
+
+def test_offset_note_says_what_a_snap_through_and_s4r_do():
+    snap, wrong = "look for a snap-through", "ccx bends the {} elements among these shells wrongly"
+    _, _, text = _offset_strips("** apart\n", "TIP, 1, 3")
+    assert snap not in text and "ccx bends the" not in text
+    assert snap in _offset_strips("** apart\n", "TIP, 1, 3", head=", nlgeom")[2]
+    assert wrong.format("S4R") in _offset_strips("** apart\n", "TIP, 1, 3", typ="S4R")[2]
+    # and what an S8R strip did under a pressure that changes its sign from step to step
+    import validate_with_ccx as V
+    more = "*STEP, NLGEOM\n*STATIC\n*DLOAD\nEALL, P, -1.\n*END STEP\n" * 2
+    for typ, then, want in (("S8R", more, True), ("S8R", "", False), ("S4", more, False)):
+        deck = V.abaqus_offset_strip(["LEFT, 1, 3", "RIGHT, 1, 3"], ["0.1, 1.", "*DLOAD", "EALL, P, 1."], typ, nl=", NLGEOM")
+        text = " ".join(convert_str(deck + then)[2].text().split())
+        assert ("stopped in the fourth of its *STATIC steps" in text) == want, (typ, then)
+    # only where such an element has one of the nodes
+    assert "ccx bends the" not in _offset_strips("** apart\n", "3, 1, 3\n13, 1, 3", typ="S4R")[2]
+
+
+def test_drilling_rotation_held_where_shells_of_two_sections_meet():
+    # flat, the arms of both lie on one normal: the turn about it has no stiffness there either
+    def held(z):
+        body, conv, _ = convert_str(
+            f"*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., {z}\n11, 0., 1., 0.\n12, 1., 1., 0.\n13, 2., 1., {z}\n"
+            "*Element, type=S4, elset=A\n1, 1, 2, 12, 11\n*Element, type=S4, elset=B\n2, 2, 3, 13, 12\n"
+            "*Shell Section, elset=A, material=M, offset=SPOS\n0.1\n*Shell Section, elset=B, material=M, offset=SPOS\n0.2\n"
+            "*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n11, 1, 3\n2, 1, 3\n12, 1, 3\n" + _deck_step("Static", "*Dload\nA, P, 1.\n"))
+        assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
+        return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
+    assert held("0.") and not held("0.5")
 
 
 if __name__ == "__main__":

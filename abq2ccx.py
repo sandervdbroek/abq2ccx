@@ -1344,7 +1344,7 @@ KEYWORD_ALIASES = {"AMP": "AMPLITUDE"}
 # The multi-word parameter names the converter reads.  Abaqus (like ccx) ignores blanks in
 # parameter names, so parse_keyword_line maps ``REFNODE=`` / ``POSITIONTOLERANCE=`` to these.
 MULTIWORD_PARAMS = (
-    "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR",
+    "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR", "ALL NODES",
     "ANALYTICAL SURFACE", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
     "CONSTRAINT NAME", "CONTACT ELEMENTS", "CONVERSION CRITERION", "CYCLIC SYMMETRY",
     "DAMPING PROJECTION", "DIRECT USER CONTROL", "DISTORTION CONTROL", "DRILL STIFFNESS",
@@ -5158,8 +5158,12 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
     """``*ELGEN`` -> generate elements from a master element: a row, rows of it and layers of
     rows (Abaqus 2017 Keywords *ELGEN).  Fields by position: the master, then per direction
     the number of elements (rows, layers) including the master one, the node-number increment
-    and the element-number increment; a blank one is 1, as Abaqus defaults them."""
+    and the element-number increment; a blank one is 1, as Abaqus defaults them.  A beam's
+    additional node, which gives its n1 direction, stays the master's without ALL NODES ("By
+    default, these node numbers will not be incremented"; measured on Abaqus 2026, reference
+    case elgen_orientation_node: 0.00843, 0.0153 with the numbers raised)."""
     elset = block.param("ELSET")
+    all_nodes = block.has("ALL NODES")
     created: List[int] = []
     for rec in merged_data_records(block):
         if not rec:
@@ -5175,7 +5179,7 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
             report.warn(f"*ELGEN master element {master} not defined; skipped.")
             continue
         typ, conn = geom.elements[master]
-        onode = geom.onodes.get(master)             # (a beam's n1 node is generated too)
+        onode = geom.onodes.get(master)             # (a beam's n1 node)
         # nested loops over the three generation directions
         ranges = [range(t[0]) for t in triples]
         for k in ranges[2]:
@@ -5189,7 +5193,7 @@ def expand_elgen(block: Block, geom: Geometry, report: Report) -> List[int]:
                         new_conn = [c + noff for c in conn]
                     geom.add_element(eid, typ, new_conn)
                     if onode is not None:
-                        geom.onodes[eid] = onode + noff
+                        geom.onodes[eid] = onode + (noff if all_nodes else 0)
                     created.append(eid)
     if elset:
         geom.add_to_elset(elset, created)
@@ -5382,6 +5386,9 @@ CCX_THERMAL_PROCS = {"HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
 TEMPERATURE_DOF_PROCS = {"HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
                          "UNCOUPLED TEMPERATURE-DISPLACEMENT", "COUPLED THERMAL-ELECTRICAL",
                          "DYNAMIC TEMPERATURE-DISPLACEMENT"}
+# ccx's procedures that solve for displacements step by step, with reactions to its loads
+REACTION_PROCS = {"STATIC", "VISCO", "DYNAMIC", "COUPLED TEMPERATURE-DISPLACEMENT",
+                  "UNCOUPLED TEMPERATURE-DISPLACEMENT"}
 
 # Step (history) data: valid only between *STEP and *END STEP.  Outside a step Abaqus
 # rejects these, ccx stops with "*CLOAD should only be used within a STEP" — and ccx 2.23
@@ -7319,6 +7326,11 @@ TWO_BY_TWO_2D_TYPES = frozenset({"CAX8R", "CPE8R", "CPS8R"})
 HALF_MASS_2D_TYPES = frozenset({"CPE4", "CPS4", "CAX4"}) | TWO_BY_TWO_2D_TYPES
 _GAUSS2_QUAD = tuple((a, b, 1.0) for b in (-0.5773502691896258, 0.5773502691896258)
                      for a in (-0.5773502691896258, 0.5773502691896258))
+# The points at which Abaqus takes a pressure that is cut off inside an edge or face (kind, nodes):
+# its full integration of distributed loads ("Solid (continuum) elements"), 2 points a direction on
+# linear and 3 on quadratic ones (measured on Abaqus 2026 on a C3D8 face, reference case
+# hydro_zero_level).  Not known on triangles.
+FULL_POINTS = {("line", 2): _GAUSS2_LINE, ("line", 3): _GAUSS3, ("area", 4): _GAUSS2_QUAD, ("area", 8): _GAUSS_QUAD}
 
 
 def _q8_rule_tables(rule) -> List[Tuple[List[float], List[float], List[float], float]]:
@@ -11349,6 +11361,18 @@ class _Mesh:
     # connector behaviour have no ccx counterpart (commented out or kept as an indicator), so
     # PERTURBATION brings none in.
 
+    def _contact_lines(self, blocks: List[Block]) -> List[Tuple[Block, str, str]]:
+        """The contact pairs ccx gets, (card, slave, master): not TIED, the lines on no analytical rigid
+        surface left unconverted (_pair_lines comments those out)."""
+        lines: List[Tuple[Block, str, str]] = []
+        for b in blocks:
+            if b.keyword == "CONTACT PAIR" and not b.has("TIED"):
+                for rec in merged_data_records(b):
+                    toks = [x.strip().upper() for x in rec[:2]]
+                    if len(toks) == 2 and all(toks) and not any(t in self._analytic_skipped for t in toks):
+                        lines.append((b, toks[0], toks[1]))
+        return lines
+
     def _contact_overclosed(self, blocks: List[Block], lines: List[Tuple[Block, str, str]]) -> bool:
         """Whether a contact pair line ccx gets ((card, slave, master)) starts overclosed: a
         *CLEARANCE with a negative value, or a slave node behind a face or edge of the master
@@ -11954,7 +11978,7 @@ class _Mesh:
         found the reason)."""
         if not getattr(self, "_shell_kept", None):
             return
-        what, slave, master, why = self._shell_kept
+        what, slave, master, why, joint = self._shell_kept
         self._shell_kept = None
         kept = "the deck's surfaces are kept"
         self.report.warn(f"{what}: slave {slave} / master {master} on conventional shells — Abaqus "
@@ -11967,6 +11991,25 @@ class _Mesh:
                          f"half a thickness off: it ties nothing). Probed on 2.23: a shell face on a "
                          f"solid 0.2-2.6 % off, a solid face on a shell master 4 %, a shell T joint "
                          f"20-24 %.", once=True)
+        cure = ("Merge the meshes there, or join each slave node to the master node at its place by *MPC, BEAM: "
+                "that holds the rotation, as Abaqus' tie does (S8R shells that lie apart: the corner nodes only, "
+                "since ccx's answer is far too stiff with the midside nodes joined as well).")
+        if joint == "hinge":
+            self.report.warn(f"{what}: this joint turns freely in ccx. The slave nodes ({slave}) lie in one row, and "
+                             f"ccx ties their displacements only, so the row is a hinge; Abaqus ties the rotations "
+                             f"too. Parts that nothing else holds swing about it: a force or moment that turns them "
+                             f"gives displacements without bound (probed: 1e6 for 4e-3), *FREQUENCY a mode near "
+                             f"0 Hz; without such a load the joint passes no bending. {cure}", once=True)
+            self._reduces(f"{what}: a joint of shells that turns freely (ccx ties a row of nodes as a hinge)")
+        elif joint == "edge":
+            self.report.warn(f"{what}: whether this joint holds the rotation depends on the master behind the edge "
+                             f"({slave}): ccx ties the edge's two sides, half a thickness off the nodes. A T joint "
+                             f"holds it (1-4 % off, probed). At the master's rim (a corner joint, a thicker edge on a "
+                             f"thinner one) one side finds no face, and the joint turns freely: displacements "
+                             f"without bound under a load that turns it, a mode near 0 Hz. An edge that meets the "
+                             f"master's face in its own plane is wrong either way (a butt joint: a quarter to half of "
+                             f"a cantilever's deflection, 1.2 to 3 times that of a strip held at both ends; edges "
+                             f"on edges of one section are exact). {cure}", once=True)
         self._reduces(f"*TIE on conventional shells: {why}")
 
     # (_tie_ambiguous) a master face within the tolerance more than this many degrees off a slave
@@ -12889,12 +12932,20 @@ class _Mesh:
                            if self._explicit_deck else
                            "the knot beams that would make it the reference point stop ccx in a model with U1 "
                            "beams" if self._u1 else
+                           "--offset-at-midsurface leaves out the knot beams that would make it the reference point"
+                           if self._no_offset_knots() else
                            "the converter adds no knot beams for a TIED NSET slave" if
                            (not pair and (b.param("TIED NSET") or "").strip()) else
                            "the converter added no knot beams there") + ")")
         if plan is not None:
             return None
-        self._shell_kept = (what, slave, master, why)     # (warned by _warn_shell_kept)
+        joint = ""                                  # (a master on shells: whether the joint can turn)
+        if on_master and shells and not b.has("NO ROTATION"):
+            reach = tol + 2.0 * max(sec[e][0] for e in sec)
+            gaps = self._surface_gaps(list(shells), mf, reach)
+            if self._in_one_row([n for n in shells if gaps[n][1] is not None]):
+                joint = "hinge" if sf is None else "edge" if all(c == 2 for _e, _f, c in sf) else ""
+        self._shell_kept = (what, slave, master, why, joint)     # (warned by _warn_shell_kept)
 
         def half(es: Sequence[int]) -> float:      # (how far ccx's expanded faces lie off)
             return max([sec[e][0] * (0.5 + abs(sec[e][1])) for e in es if e in sec] or [0.0])
@@ -14121,6 +14172,9 @@ class _Mesh:
         (_plan_dashpots), the SPRING1 / SPRING2 ones' and their helper nodes (_plan_springs)
         and the anisotropic masses' (_plan_anisotropic_masses)."""
         out: List[str] = [f"*SPRING, ELSET={FREE_MASS_SET}", "0."] if self._free_mass_rows else []
+        if self._mass_layer_cards:
+            out += ["** abq2ccx: *FIXED MASS SCALING: the masses that are not in every step or not in the "
+                    "densities"] + self._mass_layer_cards
         for rows, what in ((self._dashpot_rows, "DASHPOT1 / DASHPOT2 -> DASHPOTA to a new node kept on "
                                                 "the DOF's line"),
                            (self._spring_rows, "SPRING1 / SPRING2 -> SPRINGA to a new node held on the "
@@ -14236,8 +14290,18 @@ class _Mesh:
         return Block(b.keyword, OrderedDict((k, v) for k, v in b.params.items() if k != "NONLINEAR"), out)
 
     def _warn_dashpot_steps(self, blocks: List[Block]) -> None:
-        """DASHPOTA elements in *DYNAMIC steps where ccx 2.23 does not damp as Abaqus does
-        (probed): an explicit step ignores them entirely (a mass on a dashpot to ground under a
+        """DASHPOTA elements (the converter's too: DASHPOT1 / DASHPOT2, connector damping) in steps
+        where ccx does not damp as Abaqus does.  In quasi-static steps (*STATIC, *VISCO, *GEOSTATIC)
+        Abaqus' dashpots act with the velocity displacement increment / time increment ("can be
+        used in any stress analysis procedure", 2017 'Dashpots'); ccx assembles them in its dynamic
+        procedure only (nonlingeo.c, nmethod 4: *DYNAMIC, a transient coupled step) and says
+        nothing.  Measured on Abaqus 2026 (reference case dashpot_static, a rod of stiffness 1000 with
+        a dashpot of 1000 under a load ramped to 1): 3.697e-4; ccx 1e-3, as without it.  *DYNAMIC with
+        a density of 1e-6 gives 3.679e-4, the exact solution (Abaqus' has the error of its
+        backward difference), on loads that ramp; a load that jumps throws the massless model off
+        (-2.8e-3 for 6.3e-4), and gravity, frequencies and other steps need the real density: named in
+        the warning, not written.  A Riks step has no time, a perturbation step no increment.
+        In *DYNAMIC steps (probed): an explicit step ignores them entirely (a mass on a dashpot to ground under a
         constant force moved 2.0, undamped, where the implicit step gives the damped 0.19); a
         small-strain implicit step damps along the current line of the two nodes, where Abaqus
         projects the velocities onto the reference axis without NLGEOM (Abaqus 2017
@@ -14251,6 +14315,17 @@ class _Mesh:
         ends = {e: tuple(conn) for e, (typ, conn) in self.geom.elements.items()
                 if typ.upper() == "DASHPOTA" and len(conn) == 2}
         dyn = [st for st in self.steps if st.proc == "DYNAMIC"]
+        slow = [st for st in self.steps if (st.proc in ("STATIC", "VISCO") or st.motion_proc == "GEOSTATIC") and
+                not st.perturbation and not (st.procedure is not None and st.procedure.has("RIKS"))]
+        if ends and slow:
+            self.report.warn(f"{len(ends)} dashpot(s) (DASHPOTA element {min(ends)}{', ...' if len(ends) > 1 else ''}) "
+                             f"do nothing in quasi-static step(s) {', '.join(str(st.no) for st in slow)}: Abaqus' "
+                             f"dashpots act there too, with the velocity displacement increment / time increment, "
+                             f"ccx's in dynamic steps only (a rod with a dashpot under a ramped load: 3.7e-4, ccx "
+                             f"1e-3, measured on Abaqus 2026). Where their force matters, write the step as "
+                             f"*DYNAMIC, APPLICATION=QUASI-STATIC with a *DENSITY so small that inertia plays no "
+                             f"part (3.68e-4 there). Its loads must ramp: ccx overshoots one that jumps.", once=True)
+            self._reduces("dashpots in quasi-static steps (ccx has them in dynamic steps only)")
         if not ends or not dyn:
             return
         expl = [st.no for st in dyn if st.explicit]
@@ -14610,6 +14685,8 @@ class _Mesh:
             return ["** abq2ccx: *CONTACT PAIR " + (b.param("INTERACTION") or "") + ": its slave "
                     "nodes are members of the rigid body of its master surface"] + comments
         n2s = id(b) in self._n2s_pairs or id(b) in self._node_slave_pairs
+        if id(b) in self._s2s_pairs:                    # (_plan_clearances)
+            nb = Block(nb.keyword, OrderedDict(nb.params, TYPE="SURFACE TO SURFACE"), nb.data)
         if id(b) not in self._pair_changes:
             return self._contact_pair_lines(nb, n2s, self._pair_roles.get(id(b))) + comments
         used, changes = self._pair_changes[id(b)]      # (_plan_contact_pairs)
@@ -16242,7 +16319,11 @@ class _Mesh:
     def _ccx_f2f(self, b: Block) -> bool:
         """Whether ccx gets *CONTACT PAIR card ``b`` as face-to-face contact: TYPE=SURFACE TO
         SURFACE, unless _plan_table_pairs or _plan_contact_pairs (a node-based slave) writes it
-        node-to-surface."""
+        node-to-surface; or _plan_clearances writes it so."""
+        return id(b) in self._s2s_pairs or self._own_f2f(b)
+
+    def _own_f2f(self, b: Block) -> bool:
+        """_ccx_f2f before _plan_clearances: by the card's own TYPE."""
         return id(b) not in self._n2s_pairs and id(b) not in self._node_slave_pairs and \
             b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE"
 
@@ -16557,6 +16638,24 @@ class _Mesh:
         self._n2s_pairs = set()
         if not self._approx:
             return
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
+                 any(x.strip() for x in b.data) and self._own_f2f(b)]
+        hit = sorted({b.uparam("INTERACTION") for b in pairs} & self._f2f_lossy_laws(blocks))
+        if not hit or any(id(b) in self._self_approx for b in pairs):
+            return
+        self._n2s_pairs = {id(b) for b in pairs}
+        self.report.warn(f"[APPROX] *CONTACT PAIR, TYPE=SURFACE TO SURFACE written as NODE TO "
+                         f"SURFACE (interaction {', '.join(hit)}: ccx's face-to-face contact reads "
+                         f"no TABULAR pressure-overclosure table and not Abaqus' EXPONENTIAL curve, "
+                         f"its node-to-surface contact reads both; ccx takes one TYPE for all "
+                         f"pairs, so every face-to-face pair is written so): node-to-surface "
+                         f"contact acts at the slave nodes, Abaqus' surface-to-surface over the "
+                         f"slave faces.", once=True)
+
+    def _f2f_lossy_laws(self, blocks: List[Block]) -> set:
+        """The interactions whose pressure-overclosure law ccx's face-to-face contact cannot read
+        and its node-to-surface contact can (_plan_table_pairs): an EXPONENTIAL one, a TABULAR one
+        that is no line through the origin."""
         lossy, si = set(), None
         for b in blocks:
             if b.keyword == "STEP":
@@ -16574,19 +16673,143 @@ class _Mesh:
                         min(recs[0]) > 0.0 and not b.has("NO SEPARATION") and \
                         not has_field_dependence(b):
                     lossy.add(si)
-        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
-                 any(x.strip() for x in b.data) and self._ccx_f2f(b)]
-        hit = sorted({b.uparam("INTERACTION") for b in pairs} & lossy)
-        if not hit or any(id(b) in self._self_approx for b in pairs):
+        return lossy
+
+    def _plan_clearances(self, blocks: List[Block]) -> None:
+        """*CLEARANCE: the gap of a small-sliding pair is the value given, whatever the coordinates
+        say.  ccx applies it in face-to-face contact only (its manual; clearini shifts the slave
+        faces), and ignores it without a message on a node-to-surface pair, which a pair without
+        TYPE is.  Measured on Abaqus 2026 (reference case contact_clearance: two blocks that touch,
+        pushed 0.03 together, VALUE=0.01): 100; ccx 148.5, the force without the card, and 99.0 as
+        SURFACE TO SURFACE (1 % is ccx's contact stiffness); so with gaps, an overclosure (a negative
+        value), uneven meshes, 2-D and quadratic faces (closed form; probed on 2.23 and 2.24).  So
+        every pair of the deck is written SURFACE TO SURFACE (``_s2s_pairs``; ccx takes one TYPE for
+        all, the last card's), where ccx would run node-to-surface and
+        * the value matters: not where it and the gaps of the slave nodes are zero within 1e-6 of the
+          model's span (the 1e-7 that keeps a crack's faces from touching);
+        * every pair can be: no node-based slave, no pressure-overclosure law face-to-face contact
+          cannot read, no pair of a general contact, no explicit step, on ccx 2.23 no faces with
+          midside nodes (_warn_223_f2f_quadratic).  Else the card is left out: warned, reduced physics.
+        ccx reads VALUE and no other form (``_clearances``: the cards written): CPSET= names the pairs;
+        a TABULAR list is its value where it gives every slave node the same, else it is left out,
+        warned (ccx took 0 without a message); the contact directions of BOLT and TABULAR are dropped,
+        warned."""
+        self._s2s_pairs, self._clearances = set(), {}
+        cards = [b for b in blocks if b.keyword == "CLEARANCE"]
+        if not cards:
             return
-        self._n2s_pairs = {id(b) for b in pairs}
-        self.report.warn(f"[APPROX] *CONTACT PAIR, TYPE=SURFACE TO SURFACE written as NODE TO "
-                         f"SURFACE (interaction {', '.join(hit)}: ccx's face-to-face contact reads "
-                         f"no TABULAR pressure-overclosure table and not Abaqus' EXPONENTIAL curve, "
-                         f"its node-to-surface contact reads both; ccx takes one TYPE for all "
-                         f"pairs, so every face-to-face pair is written so): node-to-surface "
-                         f"contact acts at the slave nodes, Abaqus' surface-to-surface over the "
-                         f"slave faces.", once=True)
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED") and
+                 any(x.strip() for x in b.data) and not (self._explicit_deck and b.uparam("OP") == "DELETE")]
+        if not pairs:
+            return
+        lines = [(b, r[0], r[1]) for b in pairs for r in
+                 ([x.strip() for x in rec if x.strip()] for rec in merged_data_records(b)) if len(r) > 1]
+        types: Dict[str, str] = {}
+
+        def facets(surf: str) -> List[Tuple[int, List[int], int]]:
+            return [(e, *self._facet(e, face, types)) for tok, face in
+                    (self.surfaces.get(surf.upper()) or ("", ()))[1] for e in self._resolve_elements(tok)
+                    if e in self.geom.elements]
+
+        def idle(value: float, slave: str, master: str) -> bool:
+            """Whether ``value`` is the gap the coordinates give: both zero."""
+            tol = 1e-6 * self._model_span()
+            own, other = facets(slave), facets(master)
+            if abs(value) > tol or not own or not other or any(
+                    ccx_type(self.geom.elements[e][0]) in SHELL_TYPES for e, _n, _c in own + other):
+                return False
+            reach = max(vnorm(vsub(self.geom.nodes[f[i]], self.geom.nodes[f[0]])) for _e, f, _c in own
+                        for i in range(len(f)))
+            gaps = self._surface_gaps(sorted({n for _e, f, _c in own for n in f}), other, reach)
+            near = [d for d, _i in gaps.values() if d < math.inf]
+            return bool(near) and max(near) <= tol
+        lost: List[Tuple[Block, str, str]] = []             # cards ccx would ignore
+        for c in cards:
+            slave, master = (c.param("SLAVE") or "").strip(), (c.param("MASTER") or "").strip()
+            named = [(s, m) for b, s, m in lines if b.uparam("CPSET") == c.uparam("CPSET")] if c.has("CPSET") else \
+                [(s, m) for _b, s, m in lines if (s.upper(), m.upper()) == (slave.upper(), master.upper())]
+            if not named:
+                continue                                    # (ccx stops: 'no such contact pair')
+            rows = [[x.strip() for x in r] for r in merged_data_records(c)]
+            if c.has("BOLT"):
+                rows = rows[1:]                             # (its first line: the thread)
+            if c.has("BOLT") or any(any(x for x in r[2:]) for r in rows):
+                with self.report.about(c):
+                    self.report.warn("*CLEARANCE: the contact directions of BOLT or the data lines dropped (ccx has "
+                                     "none): contact acts along the normals of the master faces.", once=True)
+                self._reduces("contact directions of *CLEARANCE")
+            out: List[str] = []
+            for s, m in named:
+                value, why = None, ""
+                if c.has("TABULAR"):
+                    given: Dict[int, float] = {}
+                    try:
+                        for r in rows:
+                            for n in [int(r[0])] if r[0].isdigit() else self.geom.nset(r[0]):
+                                given[n] = pf(r[1] or "0")
+                    except (IndexError, ValueError):
+                        given = {}
+                    vals = {given.get(n) for _e, f, _c in facets(s) for n in f}
+                    if len(vals) == 1 and None not in vals:
+                        value = vals.pop()
+                    else:
+                        why = "ccx takes one value for all slave nodes of a pair, the TABULAR list gives several"
+                else:
+                    try:
+                        value = pf(c.param("VALUE") or "")
+                    except ValueError:
+                        break                               # (ccx's to judge)
+                if value is None:
+                    with self.report.about(c):
+                        out += self._comment_out(
+                            f"*CLEARANCE, TABULAR on {s} / {m} left out: {why}. ccx uses the gaps of the coordinates "
+                            f"there. Move the slave nodes to the gaps wanted.", [emit_keyword("CLEARANCE", c.params)] +
+                            list(c.data), "*CLEARANCE, TABULAR with several values (ccx takes one per pair)")
+                    continue
+                out.append(f"*CLEARANCE, SLAVE={s}, MASTER={m}, VALUE={short_real(value, 10)}")
+                if not idle(value, s, m):
+                    lost.append((c, s, m))
+            else:
+                if c.has("CPSET") or c.has("TABULAR") or c.has("BOLT") or c.data:
+                    self._clearances[id(c)] = out
+        if not lost or self._own_f2f(pairs[-1]):
+            return
+        surfs = sorted({x for _b, s, m in lines for x in (s, m)})
+        quad = [n for n in surfs if any(self._QUADRATIC_FACES.fullmatch(ccx_type(self.geom.elements[e][0]))
+                                        for e in self._surface_elements(n))]
+        laws = sorted({b.uparam("INTERACTION") for b in pairs} & self._f2f_lossy_laws(blocks))
+        nodal = [s for _b, s, _m in lines if self._is_node_surface(s)]
+        stop = "the deck has an explicit step" if self._explicit_deck else \
+            "general contact becomes node-to-surface pairs" if any(id(b) in self._gc_pairs for b in pairs) else \
+            f"slave surface {nodal[0]} is node-based" if nodal else \
+            f"interaction {laws[0]} has a pressure-overclosure curve that face-to-face contact does not read" \
+            if laws else f"ccx 2.23 gets face-to-face contact wrong on faces with midside nodes ({quad[0]}; right " \
+            f"from ccx 2.24 on, --ccx-version 2.24)" if quad and not self.ccx_at_least("2.24") else ""
+        if stop:
+            for c in list({id(c): c for c, _s, _m in lost}.values()):
+                s, m = next((s, m) for x, s, m in lost if x is c)
+                with self.report.about(c):
+                    self._clearances[id(c)] = self._comment_out(
+                        f"*CLEARANCE on contact pair {s} / {m} has no effect in ccx and was left out: ccx applies it "
+                        f"in face-to-face (SURFACE TO SURFACE) contact only, takes one type for all pairs, and here "
+                        f"{stop}. ccx uses the gap of the coordinates, so the contact closes at another "
+                        f"displacement. Move the slave nodes to the clearance wanted.",
+                        [emit_keyword("CLEARANCE", c.params)] + list(c.data),
+                        "*CLEARANCE on a node-to-surface pair (ccx ignores it)",
+                        "*CLEARANCE: ccx ignores it on node-to-surface pairs; left out")
+            return
+        self._s2s_pairs = {id(b) for b in pairs}
+        c, s, m = lost[0]
+        with self.report.about(c):
+            self.report.note(f"*CLEARANCE on contact pair {s} / {m}: the deck's contact pairs written TYPE=SURFACE TO "
+                             f"SURFACE. ccx applies the card in face-to-face contact only and ignores it without a "
+                             f"message in node-to-surface contact (two blocks: 148.5 for 100, measured on Abaqus "
+                             f"2026; now 99.0, validate_with_ccx.py abaqus_clearance); it takes one type for all "
+                             f"pairs.", once=True)
+
+    def handle_clearance(self, b: Block) -> List[str]:
+        """*CLEARANCE in the form ccx reads (_plan_clearances)."""
+        return self._clearances[id(b)] if id(b) in self._clearances else self.passthrough(b)
 
     def _plan_surface_behavior(self, blocks: List[Block]) -> None:
         """The interactions with no *SURFACE BEHAVIOR (``_si_missing_behavior``): Abaqus'
@@ -26483,12 +26706,15 @@ class _Materials:
         element of its ELSET (all elements without one; *MASS, *ROTARY INERTIA and rigid
         elements too, springs and dashpots have none) once at the start of the step that gives
         it.  The scaled masses carry into the later steps; a step's *FIXED MASS SCALING cards
-        scale the original masses again (without FACTOR and DT: back to them), the card with
-        an ELSET overriding the one without on its set (Abaqus 2017 Analysis guide, "Mass
-        scaling": one fixed definition per element set, the sets of a step's definitions do
-        not overlap); an element no card of the step names keeps its original mass.  Gravity
-        loads and the thermal response keep the true mass.  ccx has one density per material
-        for all steps, so each element's factor must be the same in every explicit step.
+        scale the original masses of their elements again (without FACTOR and DT: back to them),
+        the card with an ELSET overriding the one without on its set (Abaqus 2017 Analysis
+        guide, "Mass scaling": one fixed definition per element set, the sets of a step's
+        definitions do not overlap); an element no card of a later step names keeps the mass it
+        has (measured on Abaqus 2026 and R2017x, reference case explicit_scaling_later: a factor 4
+        on all, then 9 on one set; the others go on with 4).  Gravity loads and the thermal
+        response keep the true mass.  ccx has one density per material for all steps: a factor
+        that changes between steps, or within a section, goes into point masses that
+        *MODEL CHANGE takes out and in (_mass_layers_of).
         This reads, per explicit step, the factor of each element with mass (MASS_SECTION_
         CARDS) and the target increment DT, and why either is not converted, into
         ``_ms_plan``, which _plan_explicit_mass_scaling converts and reports.  Where the
@@ -26587,8 +26813,9 @@ class _Materials:
                 why = why or f"step {s.no} has more than one *FIXED MASS SCALING without ELSET"
             if len(var) > 1:
                 dt_why = dt_why or f"step {s.no} has more than one *VARIABLE MASS SCALING"
-            if fixed:                               # the original masses, scaled again
-                default, local = 1.0, {}
+            if fixed:                               # their elements' original masses, scaled again
+                default: Optional[float] = None
+                local: Dict[int, float] = {}
                 for b in fixed:
                     f = factor_of(b)
                     name = (b.param("ELSET") or "").strip()
@@ -26600,7 +26827,7 @@ class _Materials:
                             why = why or (f"the element sets of step {s.no}'s *FIXED MASS SCALING "
                                           f"cards overlap (Abaqus allows one definition per element)")
                         local[e] = f
-                field = (default, local)
+                field = (field[0], {**field[1], **local}) if default is None else (default, local)
                 ts = [t for t in (target(b, s) for b in fixed) if t is not None]
                 dt_mass = max(ts) if ts else None
                 for b in fixed:
@@ -26625,29 +26852,150 @@ class _Materials:
         f = 1.0                                     # the factor of every element with mass
         part: Dict[int, float] = {}                 # else: element -> its factor other than 1
         if steps and not why:
-            if not any(local for _d, local in fields.values()):
-                if len({d for d, _l in fields.values()}) > 1:
-                    why = (f"the factor changes between steps ("
-                           f"{', '.join(f'{fields[n][0]:g} in step {n}' for n in steps)}), and ccx "
-                           f"has one density per material for all steps")
-                else:
-                    f = fields[steps[0]][0]
+            if len({d for d, _l in fields.values()}) == 1 and not any(local for _d, local in fields.values()):
+                f = fields[steps[0]][0]
             else:
                 mass = mass_elements()
-                eff = {n: [local.get(e, d) for e in mass] for n, (d, local) in fields.items()}
-                k = next((i for i in range(len(mass)) if len({eff[n][i] for n in steps}) > 1), None)
-                if k is not None:
-                    why = (f"the factor changes between steps (element {mass[k]}: "
-                           f"{', '.join(f'{eff[n][k]:g} in step {n}' for n in steps)}), and ccx "
-                           f"has one density per material for all steps")
-                elif len(set(eff[steps[0]])) > 1:
-                    part = {e: x for e, x in zip(mass, eff[steps[0]]) if x != 1.0}
+                eff = {e: tuple(fields[n][1].get(e, fields[n][0]) for n in steps) for e in mass}
+                base, layers, why = self._mass_layers_of(blocks, eff, steps)
+                if not why and len(set(base.values())) > 1:
+                    part = {e: x for e, x in base.items() if x != 1.0}
                     why = self._plan_partial_mass_scaling(blocks, part, mass)
-                else:
-                    f = eff[steps[0]][0] if mass else fields[steps[0]][0]
+                elif not why:
+                    f = next(iter(base.values()), fields[steps[0]][0])
+                if not why:
+                    self._mass_layers = layers
         self._ms_plan = dict(cards=cards, why=why, dt_why=dt_why, f=f if not why else 1.0,
                              steps=steps, targets=targets,
                              part=sorted(set(part.values())) if part and not why else [])
+
+    # the elements whose lumped explicit mass _node_masses gives
+    LAYER_TYPES = frozenset({"C3D4", "C3D6", "C3D8", "C3D8R"})
+
+    def _mass_layers_of(self, blocks: List[Block], eff: Dict[int, Tuple[float, ...]], steps: List[int]
+                        ) -> Tuple[Dict[int, float], Dict[Tuple[bool, ...], List[Tuple[int, float]]], str]:
+        """The mass factors ``eff`` (element -> its factor in each explicit step of ``steps``) as
+        (base, layers, why not): base, one factor per section card for all steps, the smallest
+        of its elements', which the densities take; and the rest, per pattern of the steps it is
+        there in, [(element, density or point mass times the factor left)], which
+        _plan_mass_layers puts on the nodes.  An explicit step's mass matrix is the lumped one,
+        so point masses with ccx's own lumping are exact: a factor 4, then 9 on one of two
+        blocks gives 0.361111 and 0.5 on 2.23 and 2.24, as Abaqus R2017x (reference case
+        explicit_scaling_later).  For *MASS elements and linear solids of one density, where all
+        steps are explicit."""
+        base: Dict[int, float] = {}
+        layers: Dict[Tuple[bool, ...], List[Tuple[int, float]]] = {}
+        opts: Optional[Dict[str, List[Block]]] = None
+
+        def number(b: Optional[Block]) -> Optional[float]:
+            """The one value of a *DENSITY or *MASS card; None where it has more, or none."""
+            recs = [trimmed_fields(r) for r in merged_data_records(b)] if b is not None else []
+            if len(recs) != 1 or len(recs[0]) != 1 or b is None or b.has("DISTRIBUTION") or b.uparam("TYPE") == "ANISOTROPIC":
+                return None
+            try:
+                return pf(recs[0][0])
+            except ValueError:
+                return None
+        for b in blocks:
+            if b.keyword not in MASS_SECTION_CARDS or not b.param("ELSET"):
+                continue
+            elset = (b.param("ELSET") or "").strip()
+            es = [e for e in dedup(self.geom.elset(elset) + self._rotaryi_members.get(elset.upper(), [])) if e in eff]
+            if not es:
+                continue
+            low = min(min(eff[e]) for e in es)
+            base.update((e, low) for e in es)
+            odd = next((e for e in es if len(set(eff[e])) > 1), None)
+            if odd is None and len({eff[e] for e in es}) == 1:
+                continue
+            why = (f"the factor changes between steps (element {odd}: "
+                   f"{', '.join(f'{x:g} in step {n}' for x, n in zip(eff[odd], steps))}), and ccx has one "
+                   f"density per material for all steps") if odd is not None else (
+                f"*{b.keyword}, ELSET={elset}: its elements have different factors "
+                f"({', '.join(f'{x:g}' for x in sorted({eff[e][0] for e in es}))}), and "
+                f"{'ccx has one mass per *MASS card' if b.keyword == 'MASS' else 'a material has one density'}")
+            unit = None
+            if b.keyword == "MASS":
+                unit = number(b)
+            elif b.keyword == "SOLID SECTION" and not b.has("COMPOSITE") and id(b) not in self._slab_sections and \
+                    id(b) not in self._ply_sections and all(ccx_type(self.geom.elements[e][0]) in self.LAYER_TYPES
+                                                             for e in es if e in self.geom.elements):
+                opts = opts if opts is not None else self._material_options(blocks)
+                rho = [c for c in opts.get(b.uparam("MATERIAL"), []) if c.keyword == "DENSITY"]
+                unit = number(rho[0]) if len(rho) == 1 else None
+            if unit is None or any(not s.explicit for s in self.steps):
+                return {}, {}, (f"{why} (point masses that *MODEL CHANGE takes out and in stand in for the "
+                                f"difference on *MASS elements and linear solids of one density only, in decks "
+                                f"of explicit steps)")
+            for e in es:
+                if e not in self.geom.elements:
+                    continue
+                left = [x - low for x in eff[e]]
+                below = 0.0
+                for x in sorted({x for x in left if x > 0.0}):
+                    layers.setdefault(tuple(y >= x for y in left), []).append((e, unit * (x - below)))
+                    below = x
+        return base, layers, ""
+
+    def _node_masses(self, e: int, rho: float) -> List[Tuple[int, float]]:
+        """The lumped masses of element ``e`` (LAYER_TYPES or MASS) of density (mass) ``rho`` on its
+        nodes as ccx has them in an explicit step (e_c3d.f): its consistent matrix's diagonal,
+        scaled to the element's mass, both by the element's own integration points; a C3D8R's
+        eight are equal (one point) and its volume is exact (shape8hr.f), as C3D8's points give it."""
+        typ, conn = self.geom.elements[e]
+        ct = ccx_type(typ)
+        if ct not in self.LAYER_TYPES:
+            return [(conn[0], rho)]
+        n, points = CCX_SOLID_IPS["C3D8" if ct == "C3D8R" else ct]
+        xyz = [self.geom.nodes[k] for k in conn[:n]]
+        w = {8: 1.0, 6: 0.5, 4: 1.0 / 6.0}[n]
+        mass, diag = 0.0, [0.0] * n
+        for pt in points:
+            dv = w * _solid_jacobian(xyz, *pt)
+            mass += rho * dv
+            diag = [d + (dv if ct == "C3D8R" else dv * v * v) for d, v in zip(diag, _solid_shape(n, *pt))]
+        return [(k, mass * d / sum(diag)) for k, d in zip(conn, diag)]
+
+    def _plan_mass_layers(self) -> None:
+        """The mass factors the densities cannot take (_mass_layers_of) as MASS elements on the
+        nodes of their elements: per pattern of steps a set, which handle_dynamic removes from the
+        steps without it and adds back (_mass_switches)."""
+        if not self._mass_layers:
+            return
+        nos = self._ms_plan["steps"] if self._ms_plan else []
+        eid = self._next_ids()[1]
+        count, names = 0, []
+        for steps, items in self._mass_layers.items():
+            sums: Dict[int, float] = {}
+            for e, rho in items:
+                for n, m in self._node_masses(e, rho):
+                    sums[n] = sums.get(n, 0.0) + m
+            by: "OrderedDict[str, List[int]]" = OrderedDict()
+            for n in sorted(sums):
+                eid += 1
+                self.geom.add_element(eid, "MASS", [n])
+                by.setdefault(short_real(sums[n], 12), []).append(eid)
+            es = [e for group in by.values() for e in group]
+            count += len(es)
+            name = self._fresh_name("ABQ2CCX_MASS_LAYER")
+            names.append(name)
+            self.geom.add_to_elset(name, es)
+            for m, group in by.items():
+                sub = name if len(by) == 1 else self._fresh_name(f"{name}_1")
+                if sub != name:
+                    self.geom.add_to_elset(sub, group)
+                self._mass_layer_cards += [f"*MASS, ELSET={sub}", m]
+            there = True
+            for no, on in zip(nos, steps):
+                if on != there:
+                    self._mass_switches.setdefault(no, []).append((name, "ADD" if on else "REMOVE"))
+                there = on
+        self.report.note(f"*FIXED MASS SCALING factors that change between steps, or within a section -> the "
+                         f"smallest of each section in its density, the rest as {count} point masses on the "
+                         f"nodes (element set{'s' if len(names) > 1 else ''} {', '.join(names)}), which "
+                         f"*MODEL CHANGE takes out in the steps without them: exact, as ccx lumps the masses "
+                         f"of an explicit step on the nodes. ccx sizes its increments by the densities, so they "
+                         f"are smaller than Abaqus' where the point masses add to them.", once=True)
 
     def _plan_partial_mass_scaling(self, blocks: List[Block], part: Dict[int, float],
                                    massive: Sequence[int]) -> str:
@@ -26819,7 +27167,7 @@ class _Materials:
                       "(--approximate: ccx's selective mass scaling)")
         for b in cards:
             dt = b.param("DT") or b.uparam("TYPE") == "ROLLING"
-            self._mass_scaling_cards[id(b)] = (None if part else f, why or (dt_why if dt else ""))
+            self._mass_scaling_cards[id(b)] = (None if part or self._mass_layers else f, why or (dt_why if dt else ""))
         if f != 1.0:
             if self._mass_scale:                    # (no explicit step in such a deck)
                 for b in cards:
@@ -26865,8 +27213,14 @@ class _Materials:
         if why:
             mass = ("the masses the *FIXED MASS SCALING factors scale per element set" if f is None else
                     f"the masses scaled by FACTOR={f:g}" if f != 1.0 else "the true mass")
+            tail = ""
+            if b.param("FACTOR") and self.steps.steps:      # (the deck's own masses; DT: a numerical control)
+                tail = (" An explicit step moves by its scaled masses (measured on Abaqus 2026: a velocity "
+                        "of 0.35 for the true mass's 2, factors 4 and 9); only a quasi-static result, with "
+                        "little kinetic energy, does not depend on them.")
+                self._reduces("*FIXED MASS SCALING, FACTOR (ccx runs the true mass)")
             return self._commented(b, f"*{kw}: explicit mass scaling (artificial mass) not converted: "
-                                      f"{why}; commented out, so ccx runs {mass}.", reduces=False)
+                                      f"{why}; commented out, so ccx runs {mass}.{tail}", reduces=False)
         done = [x for x, given in (("its FACTOR in the scaled masses", b.param("FACTOR")),
                                    ("its DT as the step's minimum increment (ccx's selective mass "
                                     "scaling)", b.param("DT"))) if given]
@@ -38113,6 +38467,8 @@ class _Constraints:
             self._knots.setdefault(n, nid)
             elems.append(eid)
         self.geom.add_to_elset(KNOT_SET, elems)
+        if self.geom.elset(f"{KNOT_SET}_A"):    # (second beams are there: this set has the section, _knot_section)
+            self.geom.add_to_elset(f"{KNOT_SET}_A", elems)
 
     def _knot_section(self) -> List[str]:
         if not self._knots:
@@ -38120,10 +38476,11 @@ class _Constraints:
         a = fmt_num(self._knot_a)
         thermal = [] if self._knot_k is None else \
             ["*CONDUCTIVITY", fmt_num(self._knot_k), "*SPECIFIC HEAT", "0."]
+        beams = [(f"{KNOT_SET}_A" if self._knot_balance else KNOT_SET, "1., -1., 0.", "")] + [
+            (name, way, f", OFFSET1={shift}") for name, way, shift in self._knot_balance]
         return [f"*MATERIAL, NAME={KNOT_SET}", "*ELASTIC", f"{short_real(self._knot_e, 12)}, 0.",
-                "*DENSITY", "0."] + thermal + [
-                f"*BEAM SECTION, ELSET={KNOT_SET}, MATERIAL={KNOT_SET}, SECTION=RECT",
-                f"{a}, {a}", "1., -1., 0."]
+                "*DENSITY", "0."] + thermal + [x for name, way, shift in beams for x in (
+                    f"*BEAM SECTION, ELSET={name}, MATERIAL={KNOT_SET}, SECTION=RECT{shift}", f"{a}, {a}", way)]
 
     def _rotation_ties(self, members: Sequence[int], target: int, offset: int,
                        dofs: Sequence[int] = (4, 5, 6),
@@ -39915,7 +40272,7 @@ class _Constraints:
         NLGEOM, frequencies and *DYNAMIC; S8R 7e-4 off a C3D20R layer).  Its rotation about
         the normal is held (_hold_knot_drilling).  Not in a deck with an explicit step (the
         massless knot beams stop ccx's explicit solver) or U1 beams (ccx stops on any B31
-        there): warned, reduced physics."""
+        there), nor with --offset-at-midsurface: warned, reduced physics."""
         if not self._mechanical or getattr(self.opt, "solid_dof", False):
             return
         offset: Dict[int, float] = {}
@@ -39939,9 +40296,8 @@ class _Constraints:
                 f"joins the solid to the shell's reference surface, ccx 2.23 to the midsurface of a "
                 f"shell node that is no knot (probed: a skin merged with a block's face 11-12 % off "
                 f"in bending)")
-        if self._explicit_deck or self._u1:
-            why = ("they stop ccx's explicit solver" if self._explicit_deck else
-                   "ccx stops on them in a model with U1 beams")
+        why = self._no_offset_knots()
+        if why:
             self.report.warn(f"{what}. The knot beams that join it at the node were not added: "
                              f"{why} — verify.", once=True)
             self._reduces("shell OFFSET at nodes shared with solids (ccx joins the midsurface)")
@@ -41484,9 +41840,9 @@ class _Constraints:
         deflection, nothing in a second step; the SPOS mirror 0.5-10 % off).  Each gets a force-free knot beam
         (_add_knot_beams): the node is the reference point, the section rigid about it — the
         offset skin merged with the solid, knotted (_plan_offset_solid_knots).  Not in a deck
-        with an explicit step or U1 beams: _shell_tie_slave warns there."""
-        if not self._mechanical or getattr(self.opt, "solid_dof", False) or not self._shell_sec or \
-                self._explicit_deck or self._u1:
+        with an explicit step or U1 beams, nor with --offset-at-midsurface: _shell_tie_slave
+        warns there."""
+        if not self._mechanical or getattr(self.opt, "solid_dof", False) or not self._shell_sec or self._no_offset_knots():
             return
         need: List[int] = []
         for b in blocks:
@@ -41504,6 +41860,641 @@ class _Constraints:
         if need:
             self._add_knot_beams(need, blocks)
             self._offset_knots |= set(need)
+
+    def _no_offset_knots(self) -> str:
+        """Why no shell with a section OFFSET gets knot beams on its nodes; "" where they may have them."""
+        return "they stop ccx's explicit solver" if self._explicit_deck else \
+            "ccx stops on them in a model with U1 beams" if self._u1 else \
+            "--offset-at-midsurface leaves them out" if getattr(self.opt, "offset_at_midsurface", False) else ""
+
+    def _plan_offset_dof_knots(self, blocks: List[Block]) -> None:
+        """Supports, loads and connections on the nodes of conventional shells with a section OFFSET.
+
+        Abaqus' node is a point of the shell's reference surface, OFFSET thicknesses off its
+        midsurface; ccx joins a shell node that is no knot to the mean of its expanded top and
+        bottom nodes, the midsurface, whatever the offset.  So a support along the surface leaves the
+        turn about it free of the axial force it causes, and a force along the surface bends nothing.
+        Measured on Abaqus 2026 (reference case shell_offset_pinned: a strip pinned at both ends under
+        a pressure, OFFSET=SPOS): 0.006214; ccx 0.01557, the answer without an offset.  On a knot ccx
+        takes the node itself as the reference point, with the section rigid about it, so such a node
+        gets a force-free knot beam (_add_knot_beams) as on solids (_plan_offset_solid_knots).
+
+        The displacement along d of the two points differs by offset x theta . (n x d) (n the normal),
+        so a translation is the same for both where d is along the normal, and where the rotation about
+        n x d is held at zero: a clamped edge and a symmetry plane stay as they are, in each step in
+        which the BC acts, a load or connection in every step.  Loads: *CLOAD forces, and tractions
+        (TRVEC, TRSHR), which become forces on the nodes of their shells.  Connections: *EQUATION,
+        *MPC, couplings, connectors, springs, dashpots, gaps and point masses (a mass off the
+        midsurface has a turning inertia).  Not ties (_plan_offset_tie_knots); nor EDNOR, a pressure
+        on ccx's expanded edge face, whose moment is lost (warned, reduced physics; ccx has no other
+        edge load).  Equal to C3D8I bricks held and loaded on the face at the reference surface, to all
+        digits (S4, S8R 6e-4; static, *FREQUENCY; NLGEOM 6e-5, *DYNAMIC 1e-4; probed on 2.23 and 2.24).
+        Ties of shells that stay ccx's *TIE (_shell_tie_points): slave nodes tied as nodes count as a
+        connection, those tied by their shells' faces get no knot (warned, reduced physics).
+        In a deck with a step ccx iterates (NLGEOM, contact, plasticity) the knots need a counterweight
+        (_plan_offset_knot_balance), and there are none (the nodes act at the midsurface as without an
+        offset, warned, reduced physics) but in the kinds of decks known to run with them
+        (_offset_knots_outside); nor, in those, on held or eliminated nodes whose section the converter
+        cannot weigh (_knot_levers), and, with face-to-face contact in the deck, on the shells' nodes that
+        an equation, a tie or a turned support eliminates: ccx expands MPCs that depend on others in an
+        increment's first iteration only there (nonlingeo.c: mortar 1 skips remastruct), and loses them in
+        the next (a strip on an inclined roller stops or is 2 % off, one held by *MPC, PIN stops with exit
+        255; node-to-surface both are right).
+        Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
+        beams (ccx stops on any B31 there), nor with --offset-at-midsurface, the user's way past a stop
+        that _offset_knots_outside does not foresee: warned, reduced physics."""
+        if not self._mechanical or getattr(self.opt, "solid_dof", False):
+            return
+        offset: Dict[int, float] = {}           # node -> the OFFSET of a shell there
+        shells: set = set()
+        for b in blocks:
+            if b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION"):
+                off = offset_fraction(b.param("OFFSET"))
+                for e in self.geom.elset((b.param("ELSET") or "").strip()) if off else ():
+                    if e in self.geom.elements and ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS:
+                        shells.add(e)
+                        for n in self.geom.elements[e][1]:
+                            offset.setdefault(n, off)
+        if not offset:
+            return
+        plain = set(offset) - set(self._knots)
+        at = self._elements_at(plain)
+        unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        states, _ = self._bc_states(blocks, plain, all_dofs=True)
+        need: Dict[int, str] = {}               # node -> what acts on it
+
+        def turns(n: int, ds, steps) -> bool:
+            """Whether the two points of node n differ along one of ``ds`` (a DOF, or a direction)
+            in one of ``steps``."""
+            normal, frame = self._ccx_shell_normal(n, at), self._mpc_frame(n) or unit
+            if normal is None or isinstance(frame, str):
+                return True
+            for d in ds:
+                arm = vcross(normal, frame[d - 1] if isinstance(d, int) else d)
+                if vnorm(arm) < 1e-3:
+                    continue
+                for st in steps:
+                    left = arm
+                    for k in range(3):
+                        e = st.get((n, k + 4))
+                        if e and e[3] == "disp" and e[1] == 0.0:
+                            left = vsub(left, vscale(frame[k], vdot(arm, frame[k])))
+                    if vnorm(left) > 1e-3:
+                        return True
+            return False
+        held: Dict[int, set] = {}               # node -> its translations under a BC in a step
+        for st in states:
+            for n, d in st:
+                if d <= 3:
+                    held.setdefault(n, set()).add(d)
+        for n in sorted(held):
+            if any(turns(n, [d], [st for st in states if (n, d) in st]) for d in sorted(held[n])):
+                need[n] = "support"
+        given: Dict[int, set] = {}
+        for b in blocks:
+            for n, _src, d, v in self._rot_moments(b, plain, (1, 3)) if b.keyword == "CLOAD" else ():
+                if v != 0.0:
+                    given.setdefault(n, set()).add(d)
+        ednor = False
+        for e, label, way in self._shell_line_loads(blocks, shells):
+            ednor = ednor or label == "EDNOR"
+            for n in self.geom.elements[e][1] if label != "EDNOR" else ():
+                if n in plain:
+                    given.setdefault(n, set()).update(unit if way is None else [way])
+        for n in sorted(given):
+            if n not in need and turns(n, sorted(given[n], key=str), states or [{}]):
+                need[n] = "force"
+        if ednor:
+            self.report.warn("EDNOR load on shells with a section OFFSET: Abaqus applies it on the shell's reference "
+                             "surface, ccx over the thickness of the edge, so the bending it causes about the "
+                             "midsurface is lost. Give it as concentrated forces on the edge's nodes (*CLOAD), which "
+                             "the converter puts on the reference surface.", once=True)
+            self._reduces("EDNOR on shells with an OFFSET (ccx applies it at the midsurface)")
+        tied = self._constraint_nodes([b for b in blocks if b.keyword != "TIE" and not (
+            b.keyword == "CONTACT PAIR" and b.has("TIED"))], set())
+        tied |= {n for typ, conn in self.geom.elements.values() if typ.upper().startswith(EDGELESS_TYPES)
+                 for n in conn}
+        for n in sorted((tied & plain) - set(need)):
+            if turns(n, (1, 2, 3), states or [{}]):
+                need[n] = "connection"
+        at_node, at_mid, by_face = self._shell_tie_points(blocks, plain)
+        for n in sorted(at_node - set(need)):
+            if turns(n, (1, 2, 3), states or [{}]):
+                need[n] = "connection"
+        def without(nodes: set, why: str) -> None:
+            left = sorted(nodes & set(need))
+            if left:
+                self.report.warn(f"{len(left)} node(s) of conventional shells with a section OFFSET (e.g. node {left[0]}, "
+                                 f"OFFSET={short_real(offset[left[0]], 4)}) carry a support, a force or a connection "
+                                 f"along the shell: in Abaqus it acts at the node, on the shell's reference surface, "
+                                 f"in ccx at the midsurface. The knot beams that would put it at the node were not "
+                                 f"added: {why}", once=True)
+                self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the "
+                              "midsurface)")
+                for n in left:
+                    del need[n]
+        none = self._no_offset_knots()              # (no knots at all: said below, with the reason)
+        outside = self._offset_knots_outside(blocks) if need and self._offset_knots_turn() and not none else []
+        if outside:
+            without(set(need), f"with NLGEOM, contact or a material that yields such a deck is known to run with them "
+                               f"only where its steps are plain, and this one has {'; '.join(outside)}. ccx may then stop "
+                               f"with too many cutbacks where the deck runs without them. Load and support the shells "
+                               f"in one *STATIC step that ramps, or model them at their midsurface.")
+        if need and self._offset_knots_turn() and not none:
+            eliminated = self._first_equation_nodes(blocks)
+            weighed = self._knot_levers(set(need), blocks)
+            without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
+                    "a step ccx iterates (NLGEOM, contact, plasticity) gives a right answer with them only where the "
+                    "converter knows the thickness and the normals of the node's shells, and it cannot read these "
+                    "(SHELL THICKNESS from a *DISTRIBUTION, or a *NODAL THICKNESS or *NORMAL line without a value). "
+                    "Give the shells one thickness, or model them at their midsurface.")
+            # (the shells of such a node stay plain with all their nodes, so that loads and supports act in one surface)
+            tied = {n for b in blocks if b.keyword == "TIE" or (b.keyword == "CONTACT PAIR" and b.has("TIED"))
+                    for f in merged_data_records(b) for x in f[:2] for n in self._surface_member_nodes(x.strip())}
+            chained = (eliminated | tied) & set(need) if self._face_to_face_deck(blocks) else set()
+            if chained:
+                what = [w for w, ns in (("an *EQUATION, *MPC, coupling or support along the axes of a *TRANSFORM", eliminated),
+                                        ("a tie", tied)) if ns & chained]
+                without(self._joined_nodes(chained),
+                        f"{' and '.join(what)} acts on nodes of these shells, and with face-to-face contact in the deck "
+                        f"(*CONTACT PAIR, TYPE=SURFACE TO SURFACE) ccx loses such a condition on a knot after the first "
+                        f"iteration, and stops or gives a wrong answer (probed). Write the contact pairs as TYPE=NODE "
+                        f"TO SURFACE: then these nodes get the knots.")
+        kept = sorted(at_mid & set(need))
+        if kept:
+            self.report.warn(f"{len(kept)} tied node(s) of conventional shells with a section OFFSET (e.g. node {kept[0]}, "
+                             f"OFFSET={short_real(offset[kept[0]], 4)}) carry a support, a force or a connection along "
+                             f"the shell: in Abaqus it acts at the node, on the shell's reference surface, in ccx at the "
+                             f"midsurface. The knot beam that would put it at the node was not added: ccx ties the "
+                             f"midsurface of the nodes beside it, and an area tied at two heights cannot bend. Support "
+                             f"or load other nodes than the tied ones, or join the shells by *MPC, BEAM.", once=True)
+            self._reduces("supports, loads or connections on tied nodes of shells with an OFFSET (ccx takes them at "
+                          "the midsurface)")
+            need = {n: k for n, k in need.items() if n not in at_mid}
+        kept = sorted(by_face & set(need))
+        if kept:
+            self.report.warn(f"{len(kept)} node(s) of conventional shells with a section OFFSET (e.g. node {kept[0]}, "
+                             f"OFFSET={short_real(offset[kept[0]], 4)}) carry a support, a force or a connection along "
+                             f"the shell and are tied by their shell's faces: in Abaqus it acts at the node, on the "
+                             f"shell's reference surface, in ccx at the midsurface. The knot beam that would put it "
+                             f"at the node was not added: ccx's *TIE skips the faces' nodes there, and the joint "
+                             f"comes loose. Support or load other nodes than the tied ones, or merge the meshes.",
+                             once=True)
+            self._reduces("supports, loads or connections on tied nodes of shells with an OFFSET (ccx takes them at "
+                          "the midsurface)")
+            need = {n: k for n, k in need.items() if n not in by_face}
+        if not need:
+            return
+        first = min(need)
+        kinds = [k for k in ("support", "force", "connection") if k in need.values()]
+        what = (f"{len(need)} node(s) of conventional shells with a section OFFSET (e.g. node {first}, "
+                f"OFFSET={short_real(offset[first], 4)}) carry a {' or a '.join(kinds)} along the shell: in Abaqus "
+                f"it acts at the node, on the shell's reference surface, in ccx at the midsurface of a plain "
+                f"shell node, as without an offset (a strip pinned at its ends: 0.0156 for 0.0062, measured on "
+                f"Abaqus 2026)")
+        if none:
+            self.report.warn(f"{what}. The knot beams that would put it at the node were not added: {none}. "
+                             f"Model the shell at its midsurface, or its parts as solids.", once=True)
+            self._reduces("supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)")
+            return
+        coarse = sorted({t for t in (ccx_type(self.geom.elements[e][0]) for e in shells
+                                     if not need.keys().isdisjoint(self.geom.elements[e][1])) if t in ("S3", "S4R")})
+        reversals = " Not explained: an S8R strip under NLGEOM stopped in the fourth of its *STATIC steps, in which the " \
+            "pressure changed its sign from step to step." if self._nl_any and len(self.steps.steps) > 2 and any(
+                ccx_type(self.geom.elements[e][0]) == "S8R" for e in shells) else ""
+        self._add_knot_beams(sorted(need), blocks)
+        self._offset_knots |= set(need)
+        self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
+                         f"which makes ccx act at the node, with the shell's section rigid about it "
+                         f"(validate_with_ccx.py abaqus_shell_offset). Abaqus prints displacements at the "
+                         f"reference surface, ccx those of the offset shells' other nodes at the midsurface"
+                         + (": they differ along the shell where it turns. A second such beam on the other side of the node "
+                            "keeps ccx's mean over the section, which it writes over a held node's displacement, at the "
+                            "node. If ccx stops with too many cutbacks where the shell is compressed, look for a snap-"
+                            "through: a strip held off its midsurface bends one way under a push along it, a load may "
+                            "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
+                            "(solids held on the same face may stop there too). With elastic materials a *DYNAMIC, "
+                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step." + reversals +
+                            " If ccx stops in a step all the same, convert again with --offset-at-midsurface: these nodes then "
+                            "act at the midsurface, as without the beams, and the report flags it." if self._offset_knots_turn() else
+                            ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
+                            "section, not the support's own value: they differ along the shell where it turns.")
+                         + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
+                            f"warning). With the support or load at the right height that error stands alone: change "
+                            f"the element before you compare with a conversion that had both." if coarse else ""), once=True)
+
+    def _knot_levers(self, nodes: set, blocks: List[Block]) -> Dict[int, Optional[Vec]]:
+        """For each of ``nodes`` the sum of the arms from it to the points at which ccx averages the shells
+        there (map3dto1d2d_v: each shell once, at its midsurface); None where the converter cannot tell.
+        ccx (gen3dnor) expands the shells of one thickness and offset whose normals lie within 20 deg of the
+        lowest-numbered one's along their mean normal, those with a *NORMAL first, along that one and with
+        the others within 0.5 deg of it; it takes a *NODAL THICKNESS at the node, and leaves out the shells
+        a *MODEL CHANGE has removed."""
+        sections, at = self._shell_thicknesses(blocks), self._elements_at(nodes)
+        switched = {e for b in blocks if b.keyword == "MODEL CHANGE" for r in merged_data_records(b)
+                    for x in r if x.strip() for e in self._resolve_elements(x.strip())}
+        nodal: Dict[int, Optional[float]] = {}
+        given: Dict[Tuple[int, int], Optional[Vec]] = {}    # (element, node) -> its *NORMAL
+
+        def number(x: str) -> Optional[float]:
+            try:
+                return pf(x) if x.strip() else 0.0
+            except ValueError:
+                return None
+        for b in blocks:
+            for r in merged_data_records(b) if b.keyword == "NODAL THICKNESS" else ():
+                for n in nodes.intersection(self._resolve_nodes(r[0].strip()) if r and r[0].strip() else ()):
+                    nodal[n] = number(r[1]) if len(r) > 1 else None
+            for e, n, comp in self._normal_lines(b) if b.keyword == "NORMAL" and b.uparam("TYPE") in ("", "ELEMENT") else ():
+                if n in nodes:
+                    way = tuple(number(x) for x in (comp + ["", "", ""])[:3])
+                    given[e, n] = None if None in way or vnorm(way) == 0.0 else vunit(way)
+        distributed = {e for b in blocks if b.has("SHELL THICKNESS")
+                       for e in self.geom.elset((b.param("ELSET") or "").strip())}
+
+        def lever(n: int) -> Optional[Vec]:
+            rest: List[Tuple[bool, float, float, Vec]] = []
+            for e in sorted(at.get(n, ())):
+                if e in self._qmem or ccx_type(self.geom.elements[e][0]) not in SHEET_SHELLS:
+                    continue
+                normal = given[e, n] if (e, n) in given else self._node_normals.get(n) or self._shell_node_normal(e, n)
+                t, off = sections.get(e, (None, 0.0))
+                if e in self._shell_tie_unbounded:
+                    t = nodal.get(n)
+                if e in switched or e in distributed or t is None or normal is None:
+                    return None
+                rest.append(((e, n) in given or n in self._node_normals, t, off, normal))
+            out: Vec = (0.0, 0.0, 0.0)
+            while rest:
+                fixed, t, off, first = next((r for r in rest if r[0]), rest[0])
+                like = [r[3] is first or (vdot(r[3], first) > (0.999962 if fixed else 0.939693) and
+                                          max(abs(r[1] - t), abs(r[2] - off)) < 1e-10) for r in rest]
+                group = [r[3] for r, same in zip(rest, like) if same]
+                rest = [r for r, same in zip(rest, like) if not same]
+                mean = first if fixed else vunit(
+                    (sum(v[0] for v in group), sum(v[1] for v in group), sum(v[2] for v in group)))
+                out = vsub(out, vscale(mean, len(group) * off * t))
+            return out
+        return {n: lever(n) for n in nodes}
+
+    def _plan_offset_knot_balance(self, blocks: List[Block]) -> None:
+        """A counterweight beam at each knot on shells with a section OFFSET (_offset_knots), in a deck with a
+        step ccx iterates: a second force-free beam whose section lies on the other side of the node.
+
+        In every pass over the elements ccx writes the mean of the expanded nodes over the displacement of
+        a shell node that a BC holds or an MPC eliminates (map3dto1d2d_v, called by resultsprint): each shell
+        counts once, at its midsurface, each beam four times, at its section's centre.  At a knot off the
+        midsurface that is not the node's displacement, and ccx's next solution moves the section by the
+        difference (resultsini: the BC's value less the stored one): in the first iteration of every increment
+        after the first, which an elastic shell under NLGEOM recovers from and one that yields does not; and in
+        every iteration once nonlingeo.c passes twice in each, with contact in the deck (ncont) or with
+        nonlinear MPCs that depend on others (icascade), so that it never converges ('too many cutbacks') or
+        converges to a wrong answer.  With the counterweight the mean is the node itself, also as the section
+        turns (its arms sum to zero), and neither happens within a step (what the start of a later one
+        may do: _offset_knots_outside).  Read in ccx 2.23 and 2.24, and run on both: a pinned strip
+        beside bodies in contact, and one that yields, equal bricks held on the same face
+        (validate_with_ccx.py offset_knots_iterated)."""
+        if not self._offset_knots or not self._offset_knots_turn():
+            return
+        groups: "OrderedDict[Tuple[str, str], List[int]]" = OrderedDict()
+        turn: Dict[Tuple[str, str], Vec] = {}
+        for n, lever in sorted(self._knot_levers(self._offset_knots, blocks).items()):
+            if lever is None or vnorm(lever) < 1e-12:
+                continue
+            way = vunit(lever)
+            key = (", ".join(_fmt_unit(x) for x in way), short_real(vnorm(lever) / 4 / self._knot_a, 12))
+            groups.setdefault(key, []).append(n)
+            turn[key] = way
+        nid, eid = self._next_ids()
+        for i, (key, nodes) in enumerate(groups.items(), 1):
+            way = turn[key]
+            axis = min(range(3), key=lambda k: abs(way[k]))
+            along = vunit(vcross(way, tuple(float(k == axis) for k in range(3))))
+            name, elems = f"{KNOT_SET}_B{i}", []
+            for n in nodes:
+                nid, eid = nid + 1, eid + 1
+                self.geom.add_node(nid, vadd(self.geom.nodes[n], vscale(along, self._knot_ell)))
+                self.geom.add_element(eid, "B31", [n, nid])
+                elems.append(eid)
+            self.geom.add_to_elset(name, elems)
+            self._knot_balance.append((name, *key))
+        if groups:
+            self.geom.add_to_elset(f"{KNOT_SET}_A", self.geom.elset(KNOT_SET))
+            for name, *_ in self._knot_balance:
+                self.geom.add_to_elset(KNOT_SET, self.geom.elset(name))
+
+    def _offset_knots_turn(self) -> bool:
+        """Whether a step of the deck is one ccx iterates, so that it updates its knots' MPCs."""
+        return self._mechanical and (self._nl_any or any(self._solver_steps))
+
+    # the cards a step of a deck in ``_offset_knots_outside`` may have
+    _OFFSET_KNOT_STEP_CARDS = frozenset({
+        "STEP", "END STEP", "STATIC", "DYNAMIC", "BOUNDARY", "CLOAD", "DLOAD", "DSLOAD", "TEMPERATURE", "MONITOR",
+        "PRINT", "RESTART", "FILE FORMAT", "OUTPUT", "FACE PRINT", "SECTION PRINT", "TIME POINTS", "ENERGY OUTPUT",
+        "ENERGY PRINT", "ENERGY FILE", "INTEGRATED OUTPUT", "INCREMENTATION OUTPUT"} | OUTPUT_CARDS)
+
+    def _offset_knots_outside(self, blocks: List[Block]) -> List[str]:
+        """What puts a deck with a step ccx iterates outside the decks in which knots on held, loaded and joined
+        nodes of shells with an OFFSET run wherever the deck runs without them: a list of allowed decks, each kind
+        run on ccx 2.23 or 2.24 beside bricks held on the same face.  Empty: the deck is one of them.
+
+        Inside: general steps of the cards in _OFFSET_KNOT_STEP_CARDS that are *STATIC, with elastic,
+        hyperelastic and isotropically hardening materials, or implicit *DYNAMIC, with elastic ones and with
+        NLGEOM only as APPLICATION=QUASI-STATIC, which ramps the loads; contact of both types, NLGEOM; one step,
+        or several where nothing below applies. Outside ccx stopped in some deck of the kind, or none was tried.
+        (A yielding shell in a *DYNAMIC step: many cutbacks, right where it ends, but an S8R strip under several
+        times the load at which it starts to yield got stuck, where solids and the plain form ran; so did an
+        elastic one under NLGEOM whose load a plain *DYNAMIC step applied at once. Neither is explained.)
+        Three kinds of decks inside stop where they run without knots: a strip pushed inwards along its supports
+        (a snap-through: the note's), S4R shells pulled to about their full yield load, and an S8R strip under
+        NLGEOM in the fourth step of a pressure of changing sign (the last two are not explained).
+        --offset-at-midsurface is the user's way past any stop.
+        Three causes in ccx, which the cards of a deck cannot take away:
+
+        * at the first increment of a *STATIC step after another general step nonlingeo.c passes once over the
+          total displacements when an SPC's value has changed by more than 1e-5 (iforbou), and a knot's
+          nonhomogeneous term is one (nonlinmpc.f): the turned section jumps by its whole turn.  An elastic shell
+          recovers in the next iteration, one that yields does not, nor does an elastic one after a *DYNAMIC step
+          that bent it far (pinned S4, a deflection of 3 on a length of 10; half the load ran).
+        * without contact nonlingeo.c does not weigh the forces again after it has turned the knots (icascade 0),
+          so a knot that turns far in one iteration does not converge: a load applied at once, a support that a
+          later step takes away.  Cutbacks do not help: the change does not shrink with the increment.
+        * at the start of a *DYNAMIC step resultsini.c puts (fixed value - value) / (beta dt^2), with dt 1e-20,
+          into the accelerations of nodes an MPC eliminates, and with contact they stay there."""
+        steps = [st for st in self.steps if not st.perturbation]
+        out: List[str] = []
+        foreign = {b.keyword for st in steps for b in st.cards} - self._OFFSET_KNOT_STEP_CARDS
+        out += [f"*{k} in a step" for k in sorted(foreign)]
+        out += sorted({f"a step after a *{(st.procedure or st.head).keyword} step" for i, st in enumerate(self.steps)
+                       if st.perturbation and st.proc != "FREQUENCY" and
+                       any(not later.perturbation for later in self.steps.steps[i + 1:])})
+        nonlinear = [b for b in blocks if b.keyword == "HYPERELASTIC" or
+                     (b.keyword == "PLASTIC" and self._plastic_kept(b))]
+        laws = {f"*{b.keyword}" for b in blocks if b.keyword in INELASTIC_MATERIAL_CARDS - {"HYPERELASTIC"}} | {
+            f"*PLASTIC, HARDENING={b.uparam('HARDENING')}" for b in nonlinear
+            if b.keyword == "PLASTIC" and b.uparam("HARDENING") not in ("", "ISOTROPIC")}
+        out += [f"a material with {x}" for x in sorted(laws)]
+        out += sorted({f"*{b.keyword}" for b in blocks if b.keyword in ("PRE-TENSION SECTION", "SUBMODEL")})
+        out += sorted({f"*INITIAL CONDITIONS, TYPE={b.uparam('TYPE')}" for b in blocks
+                       if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") != "TEMPERATURE"})
+        contact = self._contact_lines(blocks)
+        if nonlinear and contact and self._contact_overclosed(blocks, contact):
+            out.append("a nonlinear material and contact that starts overclosed")
+        if nonlinear and any(st.proc == "STATIC" for st in steps[1:]):
+            out.append("a nonlinear material and a *STATIC step after another step")
+        if nonlinear and any(st.proc == "DYNAMIC" for st in steps):
+            out.append("a nonlinear material and a *DYNAMIC step")
+        if any(st.proc == "STATIC" and any(e.proc == "DYNAMIC" for e in steps[:i]) for i, st in enumerate(steps)):
+            out.append("a *STATIC step after a *DYNAMIC step")
+        if contact and any(st.proc == "DYNAMIC" for st in steps[1:]):
+            out.append("contact and a *DYNAMIC step after another step")
+        if not (nonlinear or self._nl_any):
+            return out
+        what = "NLGEOM" if self._nl_any else "a nonlinear material"
+        if self._nl_any and any(st.proc == "DYNAMIC" and not self._quasi_static(st) for st in steps):
+            out.append("NLGEOM and a *DYNAMIC step without APPLICATION=QUASI-STATIC")
+        if self._nl_any and any(b.keyword == "TEMPERATURE" for st in steps for b in st.cards):
+            out.append("NLGEOM and a *TEMPERATURE")
+        if len(steps) > 1:
+            states, _ = self._bc_states(blocks, set(self.geom.nodes), all_dofs=True)
+            held = [{k: e[1:] for k, e in st.items()} for step, st in zip(self.steps, states) if not step.perturbation]
+            if any(a != b for a, b in zip(held, held[1:])):
+                out.append(f"{what} and supports that differ between the steps")
+        for st in steps:
+            why = self._sudden(st, st is steps[0])
+            if why:
+                out.append(f"{what} and {why}")
+                break
+        return out
+
+    @staticmethod
+    def _quasi_static(st: "Step") -> bool:
+        return st.proc_card is not None and st.proc_card.uparam("APPLICATION").startswith("QUASI")
+
+    def _sudden(self, st: "Step", first: bool) -> str:
+        """What in general step ``st`` (``first``: the deck's first) may change the loads or supports at once,
+        whatever the increment, or keeps ccx from cutting its increments back; "" if nothing."""
+        card = st.proc_card
+        if card is not None and (card.has("DIRECT") or card.has("RIKS")):
+            return f"*{card.keyword}, {'DIRECT' if card.has('DIRECT') else 'RIKS'}"
+        if st.proc != "STATIC" and not self._quasi_static(st):
+            return ""
+        if st.ccx_amp == "STEP":
+            return "*STEP, AMPLITUDE=STEP"
+        rec = (merged_data_records(card) or [[]])[0] if card is not None else []
+        try:
+            least = pf(rec[2]) if len(rec) > 2 and rec[2].strip() else 0.0
+        except ValueError:
+            least = 0.0
+        if least > 0.001 * (st.period or 1.0) * (1 + 1e-9):     # (0.005 of a step: a yielding strip stopped)
+            return "a smallest increment above 1/1000 of the step"
+        for name in dedup(b.uparam("AMPLITUDE") for b in st.cards[1:] if b.has("AMPLITUDE")):
+            curve = self._amp_curves.get(name)
+            if not first:
+                return f"an *AMPLITUDE in a *{st.proc} step after another step"
+            if curve is None or not curve.breaks or curve.panel or curve.total or curve.value(0.0) != 0.0:
+                return f"loads or supports with *AMPLITUDE {name}, which is not known to start at zero"
+            at = sorted({0.0, *curve.breaks})
+            top = max(abs(curve.value(t)) for t in at)
+            # (all of the load in 0.01 of a step stopped a strip under NLGEOM, in 0.02 of it ran)
+            if any(abs(curve.value(b) - curve.value(a)) * (st.period or 1.0) > 20.0 * top * (b - a) * (1 + 1e-9)
+                   for a, b in zip(at, at[1:])):
+                return f"loads or supports with *AMPLITUDE {name}, which jumps"
+        return ""
+
+    @staticmethod
+    def _face_to_face_deck(blocks: List[Block]) -> bool:
+        """Whether ccx may get a contact pair of the deck face-to-face: by its TYPE, or by a *CLEARANCE
+        (_plan_clearances); read before the planners of the pairs settle it (_ccx_f2f)."""
+        pairs = [b for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")]
+        return any(b.uparam("TYPE").replace(" ", "") == "SURFACETOSURFACE" for b in pairs) or (
+            bool(pairs) and any(b.keyword == "CLEARANCE" for b in blocks))
+
+    def _expanded_nodes(self) -> set:
+        """The nodes of the shells and beams ccx expands to solids."""
+        return {n for typ, conn in self.geom.elements.values() for n in conn
+                if ccx_type(typ) in SHELL_TYPES or (ccx_type(typ) in BEAM_TYPES and
+                                                    not ccx_type(typ).startswith(("T2D", "T3D")))}
+
+    def _first_equation_nodes(self, blocks: List[Block]) -> set:
+        """The nodes whose displacements an *EQUATION, an *MPC other than BEAM (ccx gets a rigid body), a
+        coupling written as equations or, on a shell or beam node, a BC along the axes of a *TRANSFORM
+        (an MPC in ccx) eliminates."""
+        turned = {n for n in self._expanded_nodes() if self._mpc_frame(n)}
+        out = {n for st in self._bc_states(blocks, turned, all_dofs=True)[0] for n, _d in st} if turned else set()
+        for b in blocks:
+            if b.keyword == "EQUATION":
+                for eq in self._equation_terms(b):
+                    if eq and (dof_number(eq[0][1]) or 9) <= 3:
+                        out.update(self._resolve_nodes(eq[0][0]))
+            elif b.keyword == "MPC":
+                out.update(n for f in self._mpc_fields(b) if len(f) > 1 and f[0].strip().upper() != "BEAM"
+                           for n in self._mpc_nodes(f[1]))
+        for c in self._rigid_constraints(blocks):
+            if c.get("emit") == "eq" and isinstance(c.get("elim"), dict):
+                out.update(n for n, ds in c["elim"].items() if ds)
+        return out
+
+    def _joined_nodes(self, start: set) -> set:
+        """The nodes of the elements that hang together, node by node, with the nodes ``start``."""
+        seen, front, of = set(start), list(start), self._node_elems()
+        while front:
+            for e in of.get(front.pop(), ()):
+                new = [n for n in self.geom.elements[e][1] if n not in seen]
+                seen.update(new)
+                front += new
+        return seen
+
+    def _warn_offset_knot_equations(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn (reduced physics) of knots on shells with a section OFFSET whose displacement an emitted
+        *EQUATION or *TIE eliminates, in a deck with face-to-face contact.
+
+        The knot's own MPCs then depend on another one, and ccx writes the one into the other again in each
+        iteration, but with face-to-face contact only in the first of an increment (nonlingeo.c: no remastruct
+        for mortar 1), so that the condition is lost in the next: a strip pulled through equations stops
+        (exit 255, a singular matrix), strips tied to each other turn 135 for 0.17, and a skin tied to a block
+        comes within 3e-4 of the merged mesh (probed on 2.23 and 2.24; right with node-to-face contact).
+        _plan_offset_dof_knots adds none on such nodes; those left are the ties of shells to solids
+        (_plan_offset_tie_knots), which stopped before their counterweights (_plan_offset_knot_balance)."""
+        if not self._offset_knots or not any(self._ccx_f2f(b) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")):
+            return
+        hit = {terms[0][0] for ci, terms in self._emitted_equations(deck)
+               if deck.cards[ci].step <= 0 and int(terms[0][1]) <= 3}
+        sets = self._mesh_sets.read(deck)
+        slaves = {trimmed_fields(row.split(","))[0].upper() for c in deck.model if c.keyword == "TIE" for row in c.data[:1]}
+        for c in deck.model:
+            if c.keyword == "SURFACE" and c.uparam("NAME") in slaves and c.uparam("TYPE") == "NODE":
+                hit.update(n for row in c.data for n in sets.members("NSET", trimmed_fields(row.split(","))[0]) or [])
+        knots = sorted(hit & self._offset_knots)
+        if not knots:
+            return
+        self.report.warn(f"{len(knots)} node(s) of shells with a section OFFSET (e.g. node {knots[0]}) are tied at the "
+                         f"shell's reference surface (knot beams), and the deck has face-to-face contact (*CONTACT PAIR, "
+                         f"TYPE=SURFACE TO SURFACE): ccx loses such a tie after the first iteration of an increment. It "
+                         f"may stop or give a wrong answer without a word (probed). Write the contact pairs as "
+                         f"TYPE=NODE TO SURFACE, or merge the shell's nodes with the solid's.", once=True)
+        self._reduces("tied shells with an OFFSET beside face-to-face contact (ccx may lose the tie)")
+
+    def _shell_tie_points(self, blocks: List[Block], plain: set) -> Tuple[set, set, set]:
+        """The nodes ``plain`` (of conventional shells with a section OFFSET, no knots yet) that a *TIE /
+        TIED *CONTACT PAIR line on shells ties in ccx's own way (_shell_tie_slave): (those tied as nodes
+        that need a knot, those tied as nodes that must have none, those tied by the faces of their
+        expanded shells).
+
+        ccx ties a plain node of a node surface at its midsurface, a knot at the node.  Where the
+        slave nodes lie in one row the tie is a hinge (ccx ties no rotations), and with the hinge at
+        the midsurface and the loads at the nodes (_plan_offset_dof_knots) a force along the shells
+        turns it: a strip tied to a strip, pulled, 1.8e6 for 3e-3 (probed; 2.6e-4 with the hinge at the
+        nodes: the joint still bends nothing, _warn_shell_kept).  So a row's nodes get knots; the nodes
+        of an area where they lie nearer the master's face than the midsurface does, since ccx's tie
+        has no lever arm for a gap (strips lapped with their reference surfaces together: 0.2-1.4 % off
+        strips joined by *MPC BEAM, 7e-4 against 8.7e-4 of the other sign without; a thickness
+        apart: 5 % without, 10 % with).  All nodes of an area joined by the slave's shells or none
+        (those that are knots already decide): tied at the node here and at the midsurface there, the
+        area cannot bend (a thickness apart, pulled, a force of 1e-6 on one tied node: 1.25e-3 for
+        4.14e-3; probed on 2.23 and 2.24).  A slave face's node that is a knot is skipped by ccx's tie
+        (its expanded nodes are the knot's dependents; a lap with supports along its sides came
+        loose, a mode at 0 Hz): such nodes stay as they are."""
+        at_node: set = set()
+        at_mid: set = set()
+        by_face: set = set()
+        els, sec, pts, types = self.geom.elements, self._shell_sec, self.geom.nodes, {}
+        for b in blocks if sec else ():
+            pair = b.keyword == "CONTACT PAIR" and b.has("TIED")
+            if not (b.keyword == "TIE" or pair) or b.has("CYCLIC SYMMETRY") or b.has("MULTISTAGE"):
+                continue
+            only = "" if pair else (b.param("TIED NSET") or "").strip()
+            for f in ([x.strip() for x in rec if x.strip()] for rec in merged_data_records(b)):
+                sd, md = (self.surfaces.get(x.upper()) for x in (f + ["", ""])[:2])
+                if sd is None or md is None or md[0].startswith("NODE") or f[0].upper() == f[1].upper() or \
+                        (id(b), record_key([x.upper() for x in f])) in self._tie_to_rigid:
+                    continue
+                shared = set(self._surface_member_nodes(f[1]))
+                nodes = [n for n in self._surface_member_nodes(f[0]) if n in pts and n not in shared]
+                if only:
+                    nodes = [n for n in nodes if n in set(self.geom.nset(only))]
+                if not plain.intersection(nodes):
+                    continue
+                mf, sides = [], []                  # the master's facets, and their sides
+                for token, face in md[1]:
+                    for e in self._resolve_elements(token):
+                        if e in els:
+                            mf.append((e,) + self._facet(e, face, types))
+                            sides.append({"": 0.5, "SPOS": 0.5, "SNEG": -0.5}.get((face or "").upper()))
+                as_nodes = sd[0].startswith("NODE") or bool(only)
+                thick = [sec[e][0] * (0.5 + abs(sec[e][1])) for e in {m[0] for m in mf} |
+                         {e for es in self._elements_at(set(nodes)).values() for e in es} if e in sec]
+                tol = self._membrane_tie_tolerance(b.param("ADJUST" if pair else "POSITION TOLERANCE"),
+                                                   f[0], f[1], b, pair, node_based=as_nodes)
+                gaps = self._surface_gaps(nodes, mf, tol + 2.0 * max(thick or [0.0]))
+                tied = nodes if only else [n for n in nodes if gaps[n][1] is not None]
+                if not as_nodes:
+                    by_face |= plain.intersection(tied)
+                    continue
+                if not any(e in sec for e, _fn, _c in mf):
+                    continue                        # (solid faces: _plan_offset_tie_knots)
+                if self._in_one_row(tied):
+                    at_node |= plain.intersection(tied)
+                    continue
+                at = self._elements_at(set(tied))
+                nearer: Dict[int, float] = {}   # node -> how much nearer the master's face it lies than the midsurface
+                for n in plain.intersection(at):
+                    i, es = gaps[n][1], [e for e in at[n] if e in sec and sec[e][1]]
+                    if i is None or not es:
+                        continue
+                    em, fm, side = mf[i][0], mf[i][1], sides[i]
+                    q = min((m for m in fm if m in pts), key=lambda m: math.dist(pts[m], pts[n]))
+                    nm, ns = self._shell_node_normal(em, q), self._shell_node_normal(es[0], n)
+                    if side is None or em not in sec or nm is None or ns is None:
+                        continue
+                    h = vdot(vsub(pts[n], pts[q]), nm) - (side - sec[em][1]) * sec[em][0]
+                    mid = h - sec[es[0]][1] * sec[es[0]][0] * vdot(ns, nm)
+                    nearer[n] = abs(mid) - abs(h)
+                left = set(at)
+                while left:                         # (each area of slave shells for itself)
+                    area, new = set(), {min(left)}
+                    while new:
+                        area |= new
+                        new = {m for n in new for e in at[n] if e in sec for m in els[e][1] if m in left} - area
+                    left -= area
+                    gain = sum(nearer.get(n, 0.0) for n in area)
+                    if area & set(self._knots) or gain > 1e-9 * sum(abs(nearer.get(n, 0.0)) for n in area):
+                        at_node |= area & plain
+                    elif area & set(nearer):
+                        at_mid |= area & plain
+        return at_node, at_mid - at_node, by_face
+
+    def _in_one_row(self, nodes: Sequence[int]) -> bool:
+        """Whether ``nodes`` lie on one straight line (within 1e-3 of its length), or are one node."""
+        pts = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes]
+        if not pts:
+            return False
+        far = max(pts, key=lambda p: math.dist(p, pts[0]))
+        d = vsub(far, pts[0])
+        size = vnorm(d)
+        return size == 0.0 or all(vnorm(vcross(vsub(p, pts[0]), d)) <= 1e-3 * size * size for p in pts)
+
+    def _shell_line_loads(self, blocks: List[Block], shells: set) -> List[Tuple[int, str, Optional[Vec]]]:
+        """(element, "TRVEC" / "TRSHR" / "EDNOR", unit direction or None) of the tractions and edge
+        pressures on ``shells`` that reach ccx; the direction of a TRVEC, None where it is not known
+        (TRSHR: along the surface; an ORIENTATION, a user load)."""
+        out: List[Tuple[int, str, Optional[Vec]]] = []
+        for b in blocks:
+            for f in ([x.strip() for x in r] for r in merged_data_records(b)) if b.keyword in ("DLOAD", "DSLOAD") else ():
+                m = re.match(r"(TRVEC|TRSHR|EDNOR)\d?(NU)?$", f[1].upper()) if len(f) > 1 else None
+                if not m or (m.group(1) == "EDNOR" and b.keyword == "DSLOAD"):
+                    continue                    # (a *DSLOAD on shell edges is not converted, warned)
+                es = {e for t, _ in (self.surfaces.get(f[0].upper()) or ("", ()))[1] for e in self._resolve_elements(t)} \
+                    if b.keyword == "DSLOAD" else {int(f[0])} if f[0].isdigit() else set(self.geom.elset(f[0]))
+                way: Optional[Vec] = None
+                if m.group(1) == "TRVEC" and not b.has("ORIENTATION"):
+                    try:
+                        v = tuple(pf(x or "0") for x in (f[3:6] + ["0"] * 3)[:3])
+                        way = vunit(v) if vnorm(v) > 0.0 else None
+                    except ValueError:
+                        pass
+                out += [(e, m.group(1), way) for e in sorted(es & shells)]
+        return out
 
     def _plan_modal_knots(self, blocks: List[Block]) -> None:
         """ccx 2.23's modal procedures on shell/beam nodes that are not knots (probed on S4
@@ -42016,6 +43007,22 @@ class _Loads:
                                  "nonlinearity by default; ccx does not).", once=True)
         if proc == "MODAL DYNAMIC":
             self._modal_increments(proc_block, cur.ccx_period, params)
+        if self._knot_balance and proc in ("STATIC", "DYNAMIC") and not cur.perturbation and not explicit and \
+                not (proc_block is not None and proc_block.has("DIRECT")):      # (DIRECT: no cutbacks)
+            # the turning knots of offset shells (_plan_offset_knot_balance) cost cutbacks: a yielding strip that
+            # took 4 increments takes 16 to 115 with them, and ran on to the right value past INC (probed)
+            try:
+                inc = int(float(params.get("INC") or 100))
+            except ValueError:
+                inc = 100
+            most = max(inc, min(max(1000, 10 * inc), 2147483647))       # (ccx reads a 4-byte integer)
+            if most > inc:
+                params["INC"] = str(most)
+                self.report.note(f"*STEP: INC={most} written for the deck's limit of {inc}: with knot beams on shells "
+                                 f"with an OFFSET ccx may cut its increments back more often, and it stops at INC. Every "
+                                 f"limit up to 100, ccx's default, becomes 1000, a larger one ten times itself; not in steps with "
+                                 f"DIRECT. It changes no result, but a step that would have ended at a small INC on purpose "
+                                 f"runs on.", once=True)
         if proc == "VISCO":                         # (handle_visco writes the capped card)
             self._visco_capped = (proc_block, self._creep_visco(proc_block, params))
         if proc == "DYNAMIC" and proc_block is not None and "AMPLITUDE" not in params and \
@@ -45765,8 +46772,12 @@ class _Loads:
         ``pairs`` ((element / set, face: 1-6, S1-S6, SPOS / SNEG or none)) -> consistent nodal
         forces (_to_nodal_forces), which ccx keeps on the undeformed faces: exact in a small-
         strain step on a face wholly below the zero-pressure level or above it (the pressure is
-        a polynomial there), to quadrature accuracy on curved quadratic faces; a face the level
-        cuts (the pressure kinks inside) is left out, as are the levels the other way round.
+        a polynomial there), to quadrature accuracy on curved quadratic faces.  A face the level
+        cuts: the pressure at Abaqus' own points, those above the level at zero (measured on
+        Abaqus 2026, reference case hydro_zero_level: a unit face cut in the middle bears 0.2887,
+        its 2 x 2 points' sum, not the 0.25 under the kinked pressure; FULL_POINTS); a triangle's
+        points are not known, so its forces are the kinked pressure's integral at 7 points, noted.
+        Levels the other way round are left out.
         It pushes into a continuum face (against its outward normal: the side away from the
         element's centroid), along the positive normal of an element-based shell or membrane
         line, against the surface normal of a surface-based one (SPOS: the element normal)."""
@@ -45779,6 +46790,7 @@ class _Loads:
                                               "zero-pressure level, which Abaqus' definition (zero "
                                               "above that level) does not cover")
         faces: list = []
+        cut: List[Tuple[int, bool]] = []            # (element of a face the level cuts, points known)
         for token, face in pairs:
             label = (face or "").upper()
             label = label if label in ("SPOS", "SNEG") or not label else f"S{label[-1]}"
@@ -45803,13 +46815,20 @@ class _Loads:
                 k = 1 if planar else 2
                 hs = [x[k] for x in xyz]
                 if min(hs) < za < max(hs):
-                    return self._drop_load_line(b, g, f"its zero-pressure level ({short_real(za, 9)}) "
-                                                      f"cuts a face of element {e}, inside which the "
-                                                      f"pressure kinks (nodal forces exact only where "
-                                                      f"it is linear over each face)")
+                    cut.append((e, (kind, len(nodes)) in FULL_POINTS))
                 faces.append((nodes, kind, scale, axi, planar, n1, sense))
         if not faces:
             return self._drop_load_line(b, g, f"'{g[0]}' gives no element faces", reduces=False)
+        if cut:
+            tri = [e for e, known in cut if not known]
+            self.report.note(f"*{b.keyword} HP: the zero-pressure level cuts {len(cut)} face(s) (e.g. of element "
+                             f"{cut[0][0]}): their nodal forces take the pressure at Abaqus' integration points, "
+                             f"zero at those above the level (measured on a C3D8 face, Abaqus 2026: a unit face cut "
+                             f"in the middle bears 0.289, not 0.25; on other elements by analogy, with the points "
+                             f"its manual gives, 2 a direction on linear and 3 on quadratic ones)."
+                             + (f" On the triangular ones (e.g. of element {tri[0]}) Abaqus' points are not known: "
+                                f"they get the integral of the pressure cut off at the level, which can differ by "
+                                f"some of that face's load." if tri else ""), once=True)
         return self._to_nodal_forces(b, b.keyword, list(g[:5]) + [""] * (5 - len(g[:5])), faces, None)
 
     def _two_point_pressure(self, b: Block, g: List[str], pairs: Sequence[Tuple[str, str]]
@@ -46025,7 +47044,10 @@ class _Loads:
                     return rotary_body_force(base, mag, d, axis, vadd(p, vscale(normal, s)) if s else p)
             else:                               # the same on every face
                 load = common_load
-            fv = consistent_nodal_forces(kind, [self.geom.nodes[n] for n in nodes], load, axi)
+            xyz = [self.geom.nodes[n] for n in nodes]
+            hs = [x[1 if planar else 2] for x in xyz]
+            rule = FULL_POINTS.get((kind, len(nodes))) if base == "HP" and min(hs) < d[0] < max(hs) else None
+            fv = consistent_nodal_forces(kind, xyz, load, axi, rule)    # (rule: cut off inside, _hydrostatic)
             for nd, v in zip(nodes, fv):
                 for k in range(2 if planar else 3):
                     if v[k]:
@@ -48164,7 +49186,10 @@ class _Loads:
                 fields += [""] * (3 - len(fields))
                 fields[2] = short_real(dt, 12)
                 data = [", ".join(fields)] + data[1:]
-        return [emit_keyword("DYNAMIC", keep)] + data
+        out = [emit_keyword("DYNAMIC", keep)] + data
+        for name, how in self._mass_switches.get(self.emit.no, ()):     # (_plan_mass_layers)
+            out += [f"*MODEL CHANGE, TYPE=ELEMENT, {how}", name]
+        return out
 
     def _ic_rows(self, typ: str, eid: int, ctype: str, v: List[float], n: int,
                  unrotated: Dict[Tuple[str, str], int]) -> Optional[List[List[str]]]:
@@ -51455,6 +52480,19 @@ class _Output:
     # the whole ring)
     _AXI_TOTALS = ("ccx's energies and volumes of axisymmetric elements are those of the 2-degree "
                    "sector ccx models them by: 1/180 of Abaqus' (the full ring).")
+    # (probed: a CAX4 ring pulled by 10: *NODE PRINT gives RF -0.0555556, the .frd -10; the
+    # reference node of a rigid punch likewise. A DCAX4's RFL is the sector's in both files)
+    _AXI_REACTIONS = ("Reactions of an axisymmetric model are those of ccx's 2-degree sector in the .dat (RF, "
+                      "RFL), and RFL in the .frd too: times 180 they are Abaqus' (the full ring). RF in the .frd "
+                      "is the ring's.")
+    # (measured on Abaqus 2026, reference case stress_after_rotation: a cube stretched 10 % along x
+    # and turned by 90 degrees. Without an *ORIENTATION both programs print S11 188.056, S22 223.887;
+    # with one Abaqus prints 223.885, 188.059, ccx as before. ccx keeps a shell's undeformed axes too)
+    _TURNING_AXES = ("Stresses and strains of elements with an *ORIENTATION, and of shells and membranes, under NLGEOM: "
+                     "Abaqus gives their components in axes that turn with the material, ccx's *EL PRINT in the "
+                     "undeformed axes (measured on Abaqus 2026: turned by 90 degrees, S11 and S22 are swapped). Where "
+                     "elements turn, compare invariants (Mises, principal values) or transform them. Without an "
+                     "*ORIENTATION both give a solid's in global axes.")
 
     def _join_frd_sets(self, steps: List[Tuple[int, dict, List[dict]]]) -> None:
         """The .frd node sets of each step's *NODE FILE requests (``frd_sets``): one node
@@ -51984,7 +53022,13 @@ class _Output:
                               "orientation's (or a shell's local) axes, so compare invariants or "
                               "transform them. ccx's *EL FILE, GLOBAL=NO gives local components, "
                               "right only where one orientation holds for every element at a node "
-                              "and the model does not rotate.")
+                              "and the model does not rotate." + (
+                                  " Under NLGEOM Abaqus' axes turn with the material." if self._nl_any else ""))
+        elif cc == "EL PRINT" and labels and set(labels) & {"S", "E", "ME"} and self._out_axes and self._nl_any:
+            r["notes"].append(self._TURNING_AXES)
+        if labels and self._out_contact["axi"] and \
+                set(labels) & ({"RF", "RFL"} if cc == "NODE PRINT" else {"RFL"} if cc == "NODE FILE" else set()):
+            r["notes"].append(self._AXI_REACTIONS)
         rot, why = self._rot_node_request(b, cc, params, ctl, default)
         if rot is not None:
             r["twins"].append(rot)
@@ -53101,6 +54145,138 @@ class _Output:
                              f"they are tied to the set alone (its total is then the deck's). The "
                              f"solution is not affected.", once=True)
 
+    def _note_loaded_supports(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Loads that act on held nodes themselves: ccx's RF is the force of a node's elements,
+        without them; Abaqus' RF contains them (measured on Abaqus 2026, reference case
+        rf_loaded_support: a held bar's four nodes sum to 10, its whole load, for ccx's 4).
+        Fills ``loaded_supports``, a step's number -> such a load (the --run digest says it
+        beside its sums), and notes it where an output card of the deck names RF.  A load counts
+        where it has a component along a DOF 1-3 that a *BOUNDARY holds at a node of the element or face it
+        acts on."""
+        kws = ("CLOAD", "DLOAD", "DSLOAD")
+        if not any(c.keyword in kws for st in deck.steps for c in st.cards):
+            return
+        held = [{(n, d) for n, d in step if d <= 3} for step in self._held_dofs(deck)[1]]
+        ever = set().union(*held)
+        at = {n for n, _d in ever}
+        sets = self._mesh_sets.read(deck)
+        turned = {n for c in deck.model if c.keyword == "TRANSFORM"
+                  for n in sets.members("NSET", c.uparam("NSET")) or []}
+        reach: Dict[tuple, set] = {}                    # a load -> the held (node, DOF)s it acts on
+
+        def facet(eid: int, label: str) -> Tuple[Sequence[int], Optional[Vec]]:
+            """The nodes a load on an element (or its face Pk / Sk) acts on, and the face's normal."""
+            typ, conn = self.geom.elements.get(eid, ("", ()))
+            m = re.fullmatch(r"[PS]([1-6])?", label)
+            if not m or at.isdisjoint(conn):
+                return conn, None
+            k, solid = int(m.group(1) or 0), ccx_type(typ).startswith("C3D")
+            if k and not solid and ccx_type(typ) not in SHELL_TYPES:
+                on = plane_edge(conn, k)
+            else:
+                on = (self._ccx_face_nodes(typ, conn, k) if solid and k else None) or []
+            p = [self.geom.nodes.get(n) for n in (on or conn)]
+            if None in p or len(p) < 2 or (solid and not on):
+                return on or conn, None
+            if on and not solid:
+                t = vsub(p[1], p[0])
+                return on, (t[1], -t[0], 0.0)
+            quad = len(p) in (4, 8)                     # (corners first)
+            return on or conn, vcross(vsub(p[2], p[0]), vsub(p[3 if quad else 1], p[1 if quad else 0]))
+
+        def acts_on(kw: str, rec: List[str]) -> set:
+            label = rec[1].strip().upper() if len(rec) > 1 else ""
+            if kw == "CLOAD":
+                return {(n, int(label)) for n in sets.members("NSET", rec[0]) or []} & ever if label.isdigit() else set()
+            way: Optional[Vec] = {"BX": (1.0, 0.0, 0.0), "BY": (0.0, 1.0, 0.0), "BZ": (0.0, 0.0, 1.0)}.get(label)
+            if label == "GRAV":
+                try:
+                    way = tuple(fields_at(rec[3:6], 3))
+                except ValueError:                      # (any direction)
+                    pass
+            out: set = set()
+            if kw == "DSLOAD":
+                card = sets.surfaces.get(rec[0].upper())
+                faces = [(r[0], r[1].upper()) for r in card.records() if len(r) > 1] if card else []
+            else:
+                faces = [(rec[0], label)]
+            for token, face in faces:
+                for e in sets.members("ELSET", token) or []:
+                    on, normal = facet(e, face)
+                    d = way or normal
+                    big = vnorm(d) if d else 0.0
+                    out.update((n, i) for n in on if n in at for i in (1, 2, 3)
+                               if d is None or n in turned or abs(d[i - 1]) > 1e-6 * big)
+            return out & ever
+        state: Dict[tuple, bool] = {}                   # the loads in force: (card, target, label)
+        for st, now in zip(deck.steps, held):
+            for kw in kws:
+                if st.acting(kw) is not None:
+                    state = {k: v for k, v in state.items() if k[0] != kw}
+            for c in st.cards:
+                for rec in c.records() if c.keyword in kws else ():
+                    if len(rec) < 2 or not rec[0]:
+                        continue
+                    key = (c.keyword, rec[0].upper(), rec[1].strip().upper())
+                    try:
+                        state[key] = len(rec) > 2 and pf(rec[2]) != 0.0
+                    except ValueError:
+                        state[key] = True
+                    if state[key] and key not in reach:
+                        reach[key] = acts_on(c.keyword, rec)
+            if st.proc is None or st.proc.keyword not in REACTION_PROCS:
+                continue
+            for key, on in state.items():
+                hit = reach.get(key, set()) & now if on else ()
+                if hit:
+                    n, d = min(hit)
+                    self.loaded_supports[st.number] = f"{self._deck_load(blocks, st.number, n, d, key, state)} at node {n}"
+                    break
+        if self.loaded_supports and any(
+                b.keyword in ("NODE PRINT", "NODE FILE", "NODE OUTPUT") and
+                any(re.fullmatch(r"RF[123]?|RT", x.strip().upper()) for r in merged_data_records(b) for x in r)
+                for b in blocks):
+            s, what = next(iter(self.loaded_supports.items()))
+            self.report.note(f"RF at supports that carry loads themselves (step {s}: {what}): ccx's RF is the "
+                             f"force of the node's elements, without the loads on the node; Abaqus' RF contains "
+                             f"them (measured on Abaqus 2026: 10, the whole load, for ccx's 4). So ccx's reactions "
+                             f"sum to less than the loads; Abaqus' value is ccx's minus the load on the node. "
+                             f"The solution is the same.", once=True)
+
+    def _deck_load(self, blocks: List[Block], step: int, n: int, d: int, key: Tuple[str, str, str],
+                   written: Iterable[tuple]) -> str:
+        """The deck's own load on node ``n`` along DOF ``d`` in ``step``, for a load ``key`` of the converted deck
+        ((card, target, label); nodal forces can stand for a pressure or a line load): its card and label.
+        The converted one's where the deck has the same or none is found; else one that is not among the
+        converted loads ``written``."""
+        no, found = 0, []
+        at = {e for es in self._elements_at({n}).values() for e in es}
+        for b in blocks:
+            no += b.keyword == "STEP"
+            if no > step:
+                break
+            if b.keyword not in ("CLOAD", "DLOAD", "DSLOAD"):
+                continue
+            for rec in merged_data_records(b):
+                if len(rec) < 2 or not (rec[0].strip() or b.keyword == "DLOAD"):
+                    continue
+                label = rec[1].strip().upper()
+                if b.keyword == "CLOAD":
+                    if label == str(d) and n in self._resolve_nodes(rec[0].strip()):
+                        found.append(("CLOAD", ""))
+                    continue
+                if b.keyword == "DSLOAD":
+                    face = self.surfaces.get(rec[0].strip().upper())
+                    on = {e for token, _f in face[1] for e in self._resolve_elements(token)} if face else set()
+                else:
+                    on = set(self._load_elements(rec[0].strip())) if rec[0].strip() else at
+                if on & at:
+                    found.append((b.keyword, label))
+        own, *kept = [(k[0], "" if k[0] == "CLOAD" else k[2]) for k in (key, *written)]
+        gone = [f for f in found if f not in kept] or found
+        kw, label = own if own in found or not found else gone[-1]
+        return f"*{kw} {label}".rstrip()
+
     def _rot_node_request(self, b: Block, cc: str, params: "OrderedDict[str, Optional[str]]",
                           ctl: tuple, default: bool) -> Tuple[Optional[dict], str]:
         """(request, note) for UR / RM requested on a node set that holds reference nodes:
@@ -54091,8 +55267,14 @@ class _PostPasses:
 
     def _hold_knot_drilling(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """The drilling rotation of a converter knot beam's knot on a smooth shell node — one
-        that ccx 2.23 would make no knot by itself (one group of shells, _ccx_knot's test),
-        with no other element but solids (no rotations: _plan_offset_solid_knots), where no
+        that ccx 2.23 would make no knot by itself (one group of shells, _ccx_knot's test), or
+        only for shells in one plane of several sections (probed: a pinned S8R strip of two
+        thicknesses, pinned where they meet too, stopped, or ran for another knot modulus) or
+        of opposite normals (a strip half of whose elements are numbered the other way round),
+        with no other element but solids (no rotations: _plan_offset_solid_knots), springs,
+        dashpots, gaps and masses (ccx's act on translations only; what the deck's do on
+        rotations, and its connectors, are equations by now, and count as such: a strip with a
+        *MASS or a SPRING1 on its held nodes stopped under NLGEOM and yielding), where no
         *EQUATION holds a part of its turn about the normal (none names its rotations, or
         each that does holds a direction normal to it: a coupling of some rotations about
         axes in the shell's plane) — in the steps where no *BOUNDARY holds a part of that
@@ -54205,14 +55387,20 @@ class _PostPasses:
         for n in sorted(knots):
             types = {e: ccx_type(self.geom.elements[e][0]) for e in at.get(n, ()) if e not in beams}
             own = [e for e, t in types.items() if t in SHEET_SHELLS]
-            if not own or any(t not in SHEET_SHELLS and not t.startswith("C3D") for t in types.values()) or \
-                    len({sections.get(e) for e in own}) > 1 or None in {sections.get(e) for e in own}:
+            kinds = {sections.get(e) for e in own}
+            if not own or None in kinds or any(t not in SHEET_SHELLS and not t.startswith(("C3D", *EDGELESS_TYPES))
+                                               for t in types.values()):
                 continue
             normals = [self._shell_node_normal(e, n) for e in own]
-            if any(v is None for v in normals) or \
-                    any(vdot(v, normals[0]) < math.cos(math.radians(19.9)) for v in normals):
+            if any(v is None for v in normals):
+                continue
+            # (shells of several sections, or numbered the other way round: ccx's own knot, its arms on one line
+            # all the same where they are flat)
+            cosines = [vdot(v, normals[0]) for v in normals]
+            opposite = min(cosines) < 0.0
+            if min(map(abs, cosines)) < (0.999962 if len(kinds) > 1 or opposite else math.cos(math.radians(19.9))):
                 continue                        # (ccx's own knot, or a fold: other normals)
-            nrm = self._ccx_shell_normal(n, at)
+            nrm = normals[0] if opposite and n not in self._node_normals else self._ccx_shell_normal(n, at)
             if nrm is None:
                 continue
             transformed = n in self._transformed and n not in self._untr
@@ -57583,6 +58771,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # scaling (--approximate) (_plan_explicit_mass_scaling)
         self._mass_scaling_cards: Dict[int, Tuple[Optional[float], str]] = {}
         self._sms_target: Dict[int, float] = {}
+        # _mass_layers_of's: the steps a mass is there in -> [(element, density or mass)]; its *MASS
+        # cards; step -> the sets *MODEL CHANGE takes out or in at its start
+        self._mass_layers: Dict[Tuple[bool, ...], List[Tuple[int, float]]] = {}
+        self._mass_layer_cards: List[str] = []
+        self._mass_switches: Dict[int, List[Tuple[str, str]]] = {}
         # the deck's mass scaling as _plan_mass_scaling_factors reads it, for
         # _plan_explicit_mass_scaling; GRAV / CENTRIF element set or element (upper case) ->
         # [(set written, its elements' factor)] where an explicit FACTOR scales part of the model
@@ -57640,6 +58833,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._rf_lost: Dict[int, str] = {}
         self._rf_sets: Dict[str, Tuple[Optional[str], List[str], List[str]]] = {}   # (_rf_print_set)
         self._rf_asked = False                     # an output request of RF (_note_tied_reactions)
+        # a step's number -> a load on nodes it holds, which ccx's RF leaves out (_note_loaded_supports)
+        self.loaded_supports: Dict[int, str] = {}
         # quadratic membranes written as solids (_plan_quadratic_membranes): element -> (solid
         # type, its nodes); the sections that become *SOLID SECTION; the *EQUATION lines that
         # hold the solids' nodes at the membrane nodes
@@ -57744,6 +58939,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._sect_axes: Dict[int, Tuple[Vec, Vec, Vec]] = {}
         self._still_knots: set = set()             # ... and their knot beams held at zero throughout
         self._offset_knots: set = set()            # knots of offset shells on solids (_plan_offset_solid_knots)
+        # the counterweight beams' (elset, section direction 1, OFFSET1) (_plan_offset_knot_balance)
+        self._knot_balance: List[Tuple[str, str, str]] = []
         self._tie_masters: Dict[str, set] = {}     # tie slave surface -> its masters (_plan_tie_masters)
         self._tie_eq: Dict[Tuple[int, Tuple[str, ...]], dict] = {}     # tie lines as *EQUATIONs (_plan_tie_equations)
         self._tie_row_dofs: set = set()         # their rows' DOFs (_settle_dependents may leave them out)
@@ -57820,6 +59017,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
         self._si_pairs: Dict[str, List[Tuple[str, str]]] = {}   # -> (N2F / F2F, slave)
         self._n2s_pairs: set = set()        # face-to-face pairs written node-to-surface (_plan_table_pairs)
+        self._s2s_pairs: set = set()        # node-to-surface pairs written face-to-face (_plan_clearances)
+        self._clearances: Dict[int, List[str]] = {}         # id of a *CLEARANCE -> ccx's cards
         # _plan_contact_pairs: ids of face-to-face cards whose slaves are node-based (written
         # node-to-surface); id(card) -> {record_key(line): its slave, master line} in an
         # Abaqus/Explicit deck; id(card) -> (record keys of its lines written as *MODEL CHANGE,
@@ -58283,6 +59482,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         "FRICTION": "handle_friction",
         "SURFACE BEHAVIOR": "handle_surface_behavior",
         "GAP CONDUCTANCE": "handle_gap_conductance",
+        "CLEARANCE": "handle_clearance",
         "CONTACT PAIR": "handle_contact_pair",
         "RIGID BODY": "handle_rigid_body",
         "ROTARY INERTIA": "handle_rotary_inertia",
@@ -58728,6 +59928,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._settle_instance_axes(blocks)
         self._warn_linear_nonlinear_springs(blocks)
         self._plan_anisotropic_masses(blocks)   # after _plan_node_classes: the nodes with rotations
+        self._plan_mass_layers()                # after the mesh planners: the elements as ccx gets them
         self._plan_free_masses(blocks)          # after it and the planners adding elements above
         self._plan_driven_dashpots(blocks)      # after _plan_dashpots: their rows
         self._warn_partial_couplings_nlgeom(blocks)
@@ -58760,6 +59961,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_modal_knots(blocks)          # before _plan_op_new_rotations: its knots stay knots
         self._plan_offset_solid_knots(blocks)   # likewise
         self._plan_offset_tie_knots(blocks)     # likewise; after it (its knots)
+        self._plan_offset_dof_knots(blocks)     # likewise; after both (their knots)
+        self._plan_offset_knot_balance(blocks)  # after the three: their knots
         self._plan_held_tie_slaves(blocks)      # before it: the slave DOFs under a BC
         self._plan_tie_equations(blocks)        # after the knot planners; before it (its pooled lines)
         self._plan_tie_masters(blocks)
@@ -58777,7 +59980,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_circ_explicit_increment(blocks)
         self._plan_contact_pairs(blocks)        # after _plan_rigid: rigid surfaces; before:
         self._plan_table_pairs(blocks)          # after _plan_base_state_facts: the deck's TYPEs
-        self._warn_mixed_contact_types(blocks)  # after both: the TYPEs ccx gets
+        self._plan_clearances(blocks)           # after both: the TYPE ccx runs
+        self._warn_mixed_contact_types(blocks)  # after them: the TYPEs ccx gets
         # (a penalty contact pair in the deck: ccx 2.24 then writes accelerations in *DYNAMIC)
         # (ccx takes one contact type for the run, the last pair card's: with a MORTAR one last,
         # 2.24 only warns about A; PR 66's review)
@@ -58856,6 +60060,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         deck = self._hold_plane_springs(blocks, deck)   # likewise
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
+        self._warn_offset_knot_equations(blocks, deck)
         self._warn_modal_knot_mpcs(blocks, deck)
         self._warn_dynamic_knot_amplitude(blocks, deck)
         self._warn_strain_free_adds(deck)       # (reads the cards as written)
@@ -58874,6 +60079,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)
+        deck = self._ring_springs(deck)         # after every pass that writes springs or dashpots
+        self._note_loaded_supports(blocks, deck)    # (the loads and BCs as written)
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
@@ -60469,16 +61676,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # *BUCKLE step: handle_step)
         self._initial_stresses = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS"
                                      for b in blocks)
-        # the contact pairs ccx gets: not TIED, the lines on no analytical rigid surface left
-        # unconverted (_pair_lines comments those out)
-        lines: List[Tuple[Block, str, str]] = []
-        for b in blocks:
-            if b.keyword == "CONTACT PAIR" and not b.has("TIED"):
-                for rec in merged_data_records(b):
-                    toks = [x.strip().upper() for x in rec[:2]]
-                    if len(toks) == 2 and all(toks) and \
-                            not any(t in self._analytic_skipped for t in toks):
-                        lines.append((b, toks[0], toks[1]))
+        lines = self._contact_lines(blocks)
         self._freq_contact = bool(lines)
         self._overclosed = bool(lines) and any(b.keyword == "FREQUENCY" for b in blocks) and \
             self._contact_overclosed(blocks, lines)
@@ -60568,6 +61766,47 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         for step, count in self._count_equations(blocks):
             if step.proc == "BUCKLE":
                 self._buckle_equations[step.no] = count
+
+    # ccx models an axisymmetric structure as a sector of 2 degrees, 1/180 of the ring (elements.f)
+    AXI_SECTORS = 180.0
+
+    def _ring_springs(self, deck: EmittedDeck) -> EmittedDeck:
+        """The springs and dashpots of an axisymmetric model as ccx's sector carries them.
+
+        ccx models 2 degrees of the ring, and where the deck has a CAX element it divides the values
+        of *CLOAD (cloads.f) and *MASS (masss.f) by 180, so that they are those of the whole ring as
+        in Abaqus.  Those of *SPRING and *DASHPOT it takes as they are (springs.f, dashpots.f), 180
+        times too much.  In Abaqus they are the ring's too, which its manual does not say: measured on
+        Abaqus 2026 (reference case axi_spring: two SPRING1 of 100 under a ring load of 1 each move
+        0.01; ccx with the card as it is 5.6e-5).  So the first value of each data line (the
+        stiffness, the coefficient, or the force of a NONLINEAR table) is written over 180, also of
+        the springs and dashpots the converter made of connectors.  Exact on ccx 2.23 and 2.24 in
+        *STATIC, *FREQUENCY and *DYNAMIC steps (probed).  *GAP needs nothing: its stiffness is a
+        penalty."""
+        if not self._flat_model or not any(c.keyword == "ELEMENT" and c.uparam("TYPE").startswith("CAX")
+                                           for c in deck.cards):
+            return deck
+        done: Dict[str, int] = {}
+        for c in deck.cards:
+            if c.keyword not in ("SPRING", "DASHPOT"):
+                continue
+            first = 1 if c.keyword == "SPRING" and len(c.data) > 1 and dof_line(c.data[0]) else 0
+            for i, ln in list(zip(c.rows, c.data))[first:]:
+                f = ln.split(",")
+                try:
+                    value = pf(f[0])
+                except ValueError:              # (blank, or no number: as it is)
+                    continue
+                if value:
+                    deck.swap(i, [",".join([dotted_number(short_real(value / self.AXI_SECTORS, 12))] + f[1:])])
+                    done[c.keyword] = done.get(c.keyword, 0) + 1
+        if done:
+            self.report.note(f"Axisymmetric model: the values of its {' and '.join('*' + k for k in sorted(done))} "
+                             f"cards divided by 180. In Abaqus they are those of the whole ring (measured on "
+                             f"Abaqus 2026), as concentrated loads and point masses are; ccx models 2 degrees of "
+                             f"the ring and scales loads and masses to it, but not springs and dashpots "
+                             f"(validate_with_ccx.py abaqus_axi_spring).", once=True)
+        return deck.edited()
 
     def _warn_buckle_springs(self, deck: EmittedDeck) -> None:
         """Springs in a *BUCKLE step: ccx counts their stiffness twice there, and a SPRINGA's force
@@ -62346,13 +63585,15 @@ class Options:
 
     def __init__(self, solid_dof: bool = False, approximate: bool = False,
                  abaqus_umat: bool = False, ccx_version: Optional[str] = None,
-                 max_ply_elements: int = PLY_SPLIT_LIMIT, brief: bool = False) -> None:
+                 max_ply_elements: int = PLY_SPLIT_LIMIT, brief: bool = False,
+                 offset_at_midsurface: bool = False) -> None:
         self.solid_dof = solid_dof
         self.approximate = approximate
         self.abaqus_umat = abaqus_umat
         self.ccx_version = ccx_version      # the ccx the deck is for (CCX_VERSIONS; None: the default)
         self.max_ply_elements = max_ply_elements     # (0: no limit)
         self.brief = brief          # Report.console() gives each message's first sentence only
+        self.offset_at_midsurface = offset_at_midsurface     # (no knot beams on shells with an OFFSET)
 
 
 class Result:
@@ -62388,25 +63629,25 @@ def _result(blocks: List[Block], report: Report, options: Options) -> Result:
 
 def convert_file(path: str, solid_dof: bool = False, approximate: bool = False,
                  abaqus_umat: bool = False, ccx_version: Optional[str] = None,
-                 max_ply_elements: int = PLY_SPLIT_LIMIT) -> Result:
+                 max_ply_elements: int = PLY_SPLIT_LIMIT, offset_at_midsurface: bool = False) -> Result:
     """One-call module API: convert an Abaqus deck file to CalculiX text (for ccx
     ``ccx_version``, one of CCX_VERSIONS; None: CCX_TARGET_DEFAULT)."""
     report = Report()
     blocks = read_blocks(path, report)
     return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
-                                           max_ply_elements))
+                                           max_ply_elements, offset_at_midsurface=offset_at_midsurface))
 
 
 def convert_text(text: str, solid_dof: bool = False, base_dir: str = ".",
                  approximate: bool = False, abaqus_umat: bool = False,
                  ccx_version: Optional[str] = None, max_ply_elements: int = PLY_SPLIT_LIMIT,
-                 name: str = "<text>") -> Result:
+                 name: str = "<text>", offset_at_midsurface: bool = False) -> Result:
     """Convert Abaqus deck text (for ccx ``ccx_version``, as convert_file); ``*INCLUDE`` paths
     resolve relative to ``base_dir``, and the report names the text ``name``.  Writes no file."""
     report = Report()
     blocks = read_blocks(name, report, text=text, base_dir=base_dir)
     return _result(blocks, report, Options(solid_dof, approximate, abaqus_umat, ccx_version,
-                                           max_ply_elements))
+                                           max_ply_elements, offset_at_midsurface=offset_at_midsurface))
 
 
 def _newest_first(paths: List[str]) -> List[str]:
@@ -63265,7 +64506,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     written as linear equations, _linear_rigid_lines), at each node (``held``) and per target node set or node
     (``targets``: {node: DOFs}); the nodes with a *TRANSFORM, set members and the highest
     node label; ``rows``, the .dat rows per element that hold its integration points where
-    ccx prints more (B32R_PRINT_ROWS).  None if the deck cannot be read."""
+    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  None if the deck
+    cannot be read."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -63273,6 +64515,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     sets: Dict[str, list] = {}
     elsets: Dict[str, list] = {}
     b32r: set = set()
+    axi = False                                      # an element of an axisymmetric model
     beam_sections: List[Tuple[str, str]] = []
     procedures: List[Optional[str]] = []             # per *STEP
     bc_cards: List[Block] = []                       # *STEP, *END STEP, *BOUNDARY: bc_steps
@@ -63297,6 +64540,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                 ename = (params.get("ELSET") or "").strip().upper()
                 ecur = elsets.setdefault(ename, []) if kw in ("ELSET", "ELEMENT") and ename else None
                 etype = (params.get("TYPE") or "").strip().upper() if kw == "ELEMENT" else ""
+                axi = axi or etype.startswith("CAX")
                 need = 0
                 if kw in ("STEP", "END STEP", "BOUNDARY"):
                     bc_cards.append(Block(kw, params))
@@ -63364,7 +64608,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                     held.setdefault(n, set()).update(dofs)
         steps.append({"procedure": proc, "held": held, "targets": targets})
     return {"steps": steps, "max_node": max_node, "members": members,
-            "transformed": {n for s in transforms for n in members(s)}, "rows": rows}
+            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi}
 
 
 def _deck_nearest(path: str, points: Dict[int, List[float]],
@@ -63473,16 +64717,18 @@ def _digest_step(entry: dict, frd: str, blocks, final, info: Optional[dict], dec
         vec.update((n, v[:3]) for n, v in frd_rows(frd, last["FORC"]) if n in held)
     printed: "OrderedDict[str, List[int]]" = OrderedDict()
     totals = {}
+    ring = Converter.AXI_SECTORS if deck["axi"] else 1.0    # (the .dat's are a sector's, the .frd's the ring's)
     for b in final:
         if b[1] == "forces":
             for r in b[4]:
                 if len(r) == 4:
-                    vec[int(r[0])] = r[1:]
+                    vec[int(r[0])] = [ring * x for x in r[1:]]
                     printed.setdefault(b[2], []).append(int(r[0]))
         elif b[1] == "total force" and b[4] and len(b[4][0]) == 3:
-            totals[b[2]] = b[4][0]
+            totals[b[2]] = [ring * x for x in b[4][0]]
     # a BC's reaction is RF over the DOFs it holds; a set printed with RF sums them over the
-    # DOFs any BC holds, as Abaqus' RF there.  The converter's own planar / slab holds and
+    # DOFs any BC holds, as Abaqus' RF there (but for the loads on those nodes themselves,
+    # Converter._note_loaded_supports).  The converter's own planar / slab holds and
     # nodes (keep) are no Abaqus BCs.
     groups = [(k, v) for k, v in info["targets"].items() if k not in (PLANAR_NODES_SET, SLAB_NODES_SET)]
     groups += [(k, {n: held[n] for n in nodes if n in held}) for k, nodes in printed.items()
@@ -63553,7 +64799,8 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
 
 def ccx_results_digest(job: str, instances: Sequence[dict] = (),
                        model: Optional[Tuple[int, int]] = None,
-                       expanded: Optional[Dict[int, int]] = None) -> List[dict]:
+                       expanded: Optional[Dict[int, int]] = None,
+                       loaded: Optional[Dict[int, str]] = None) -> List[dict]:
     """A digest of each step of a solved ccx job (its path without the extension), from what
     ``job.frd`` and ``job.dat`` hold, to compare with the Abaqus results:
 
@@ -63564,9 +64811,12 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
       ``max_u`` and ``max_mises``, the largest |U| and von Mises stress and their node,
       from the .frd, else from the .dat prints (with the ``set``; an ``element`` for a
       stress); ``rf``, for each *BOUNDARY target and each set printed with RF, the sum of
-      RF over the DOFs 1-3 that the step's *BOUNDARY cards hold there, which is what
-      Abaqus' RF sums to (ccx's RF also holds the applied loads, so a sum over all nodes
-      is zero) — from the .dat print, else from the .frd if it lists every node.
+      RF over the DOFs 1-3 that the step's *BOUNDARY cards hold there (ccx's RF at the
+      other nodes is the applied loads, so a sum over all nodes is zero) — from the .dat
+      print (times 180 in an axisymmetric model, whose .dat is of a 2 degree sector), else
+      from the .frd if it lists every node.  Abaqus' RF sums to the same but for the loads
+      on the held nodes themselves, which ccx leaves out: ``rf_note`` says it at the steps of
+      ``loaded`` (Converter.loaded_supports: step -> such a load).
 
     ``job.inp`` gives the procedures and the BCs.  A .frd node above the deck's nodes, one
     ccx added expanding a shell or beam, gets ``near``, the nearest node of the deck.
@@ -63621,6 +64871,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         elif proc not in ("COMPLEX FREQUENCY", "STEADY STATE DYNAMICS"):
             _digest_step(entry, frd, [b for b in index if b[0] == s], final.get(s, []), info, deck,
                          keep, keep_element)
+            if "rf" in entry and s in (loaded or {}):
+                entry["rf_note"] = (f"ccx's RF leaves out the loads on the held nodes themselves "
+                                    f"({loaded[s]}); Abaqus' RF contains them")
         if len(entry) > 1 + ("procedure" in entry):
             digest.append(entry)
     far = [x for e in digest for x in (e.get("max_u"), e.get("max_mises"))
@@ -63686,6 +64939,8 @@ def format_results_digest(digest: Sequence[dict], sums: int = 3, values: int = 8
         if sums_txt:
             lines.append("    sum of RF: " + "; ".join(sums_txt)
                          + (f"; +{len(rf) - sums} more" if len(rf) > sums else ""))
+            if "rf_note" in e:
+                lines.append(f"      {e['rf_note']}")
     return lines
 
 
@@ -63852,7 +65107,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
             instances: Sequence[dict] = (), model: Optional[Tuple[int, int]] = None,
             expanded: Optional[Dict[int, int]] = None, timeout: Optional[float] = None,
             holds: Optional[Dict[int, tuple]] = None, target: Optional[str] = None,
-            needs: Sequence[str] = ()) -> dict:
+            needs: Sequence[str] = (), loaded: Optional[Dict[int, str]] = None) -> dict:
     """Run CalculiX on a converted deck (converted for ccx ``target``; ``needs``: its cards that
     need ccx 2.24, Report.needs_224).  Returns ``{"code", "ccx", "ccx_version", "status",
     "log", "results"}``: ``code`` 0 if the analysis solves with finite results (or ccx accepts
@@ -63860,7 +65115,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     matrices), else 1; ``status`` as CcxRun.status (None
     if no ccx ran); ``log`` the file ccx's output streams to, <job>.ccx.log (run_ccx_job:
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
-    solved run's ccx_results_digest (``instances``, ``model``), which is also printed unless
+    solved run's ccx_results_digest (``instances``, ``model``, ``loaded``), also printed unless
     ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING lines end the report unless
     ``quiet``.  Warns once per executable when its version is not one the converter targets,
     and when it is not ``target``.
@@ -63977,7 +65232,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     else:
         run["code"] = 1 if free else 0
         try:
-            run["results"] = ccx_results_digest(job, instances, model, expanded)
+            run["results"] = ccx_results_digest(job, instances, model, expanded, loaded)
         except Exception as exc:    # a convenience: never let it fail a solved run
             sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
         if digest and not quiet and run["results"] is not None:
@@ -64563,7 +65818,8 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
         sys.stderr.write(f"abq2ccx: ccx not run on {out_path}: --strict findings (exit 3).\n")
     run = run_ccx(out_path, args.ccx, args.quiet, not args.json_out, report.instances,
                   conv.model_labels, expanded=conv._qmem_copies, timeout=args.timeout,
-                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224_effects) \
+                  holds=conv.rotation_holds, target=conv.ccx_target, needs=report.needs_224_effects,
+                  loaded=conv.loaded_supports) \
         if args.run and wrote and not strict and not empty else None
     doc = _deck_doc(path, args, report, conv, out_path if wrote else None)
     code = 1 if empty else 3 if strict else 5 if run and run["code"] else 0
@@ -64789,6 +66045,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--max-ply-elements", type=int, default=PLY_SPLIT_LIMIT, metavar="N",
                     help="largest number of solids a composite continuum-shell model may be split "
                          "into, one per ply (default %(default)s; 0: no limit)")
+    ap.add_argument("--offset-at-midsurface", action="store_true",
+                    help="hold, load and join shells with an OFFSET at their midsurface, as ccx does by "
+                         "itself, not at their nodes as Abaqus does (flagged as reduced physics): for decks "
+                         "in which ccx stops on the knot beams that put them at the nodes")
     ap.add_argument("--check", action="store_true",
                     help="dry run: parse + convert + report, write nothing")
     ap.add_argument("--strict", action="store_true",
