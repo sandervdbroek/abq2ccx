@@ -26862,8 +26862,9 @@ def check_offset_shell_ties(ccx, env, tmp, shared):
 
 @check("offset_knots_iterated", "supports and loads of shells with a section OFFSET in steps ccx iterates: a pinned strip under "
        "NLGEOM, beside two bodies in contact and yielding, beside a clamped strip and a rigid body, with a turned support, pulled "
-       "by equations, of two sections, against bricks, some with a second step; with face-to-face contact and equations, and with "
-       "later or sudden steps in which ccx stops on the turned nodes, the midsurface, flagged")
+       "by equations or a distributing coupling, of two sections, against bricks, some with a second step; with face-to-face "
+       "contact and equations or joined couplings, and with later or sudden steps in which ccx stops on the turned nodes, the "
+       "midsurface, flagged")
 def check_offset_knots_iterated(ccx, env, tmp, shared):
     # an S4 strip is its own expansion in bricks (tolerance 1e-3; 1e-4 against another strip's deck).  ccx writes the
     # mean of the section over a held node's displacement; without the counterweight beams the decks with contact and
@@ -26890,6 +26891,15 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
     turned = ["*TRANSFORM, NSET=RIGHT", "0.8, 0.6, 0., -0.6, 0.8, 0."]
     equation = ["*NODE", "9000, 12., 0., 0."] + [t for n in (21, 1021, 2021) for t in ("*EQUATION", "2", f"{n}, 1, 1., 9000, 1, -1.")]
     soft = ["*PLASTIC", "25., 0.", "1025., 0.1"]
+
+    def coupled(ref, i):                    # a distributing coupling on the nodes of two rows across the strip
+        return ["*NODE", f"{ref}, {i / 2 + 1}, 0.4, 0.3", f"*NSET, NSET=N{ref}", ", ".join(str(1000 * j + i + k) for j in range(3) for k in (0, 1)),
+                f"*SURFACE, TYPE=NODE, NAME=S{ref}", f"N{ref}, 1.", f"*COUPLING, CONSTRAINT NAME=C{ref}, REF NODE={ref}, SURFACE=S{ref}",
+                "*DISTRIBUTING", "1, 6"]
+    # its reference node with axes of its own, a beam from it to the loaded node; two, joined by such a beam
+    crank = coupled(9100, 20) + ["*NODE", "9101, 12., 0.5, 0.", "*NSET, NSET=NT", "9100", "*TRANSFORM, NSET=NT", "0.8, 0.6, 0., -0.6, 0.8, 0.",
+                                 "*MPC", "BEAM, 9101, 9100"]
+    pair = coupled(9100, 5) + coupled(9200, 15) + ["*MPC", "BEAM, 9100, 9200"]
     thick = ["*ELSET, ELSET=EHALF, GENERATE", "11, 20, 1", "31, 40, 1", "*SHELL SECTION, ELSET=EHALF, MATERIAL=M, OFFSET=-0.25", "0.2"]
     face, node = touching("SURFACE TO SURFACE"), touching("NODE TO SURFACE")
     mid = lambda dat: [u[2] for _, u in sorted(dat_displacements(dat).items())]
@@ -26908,6 +26918,8 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
     pinned = run("pinned", pins, press)
     want = {k: run("bricks " + k, bc, brick, line, nl, typ="C3D8I") for k, bc, line, nl in (
         ("pinned", pins, (), ", NLGEOM"), ("clamped", root + pins[1:], (), ", NLGEOM"), ("linear", pins, (), ""), ("yielding", pins, soft, ""))}
+    tug = ["*CLOAD", "9101, 1, 3."]
+    cranked = run("bricks pulled by a coupling", root, tug, crank, "", typ="C3D8I")
     drawn = run("bricks pulled", root, pull, equation + ["*BOUNDARY", "9000, 2, 3"], typ="C3D8I")
     runs = [("pinned", pinned[0], want["pinned"][0], 1e-3),
             ("clamped and pinned", run("clamped and pinned", clamp + pins[1:], press)[0], want["clamped"][0], 1e-3),
@@ -26922,7 +26934,9 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
             ("equations, node-to-face contact", run("equations, node-to-face contact", clamp, push + pull, equation + [
                 "*BOUNDARY", "9000, 2, 3"] + node)[1], drawn[1], 1e-3),
             ("equations, face-to-face contact", run("equations, face-to-face contact", clamp, push + pull, equation + [
-                "*BOUNDARY", "9000, 2, 3"] + face, flag=True)[1], None, 1e-9)]
+                "*BOUNDARY", "9000, 2, 3"] + face, flag=True)[1], None, 1e-9),
+            ("pulled by a coupling, face-to-face contact", run("pulled by a coupling, face-to-face contact", clamp, push + tug,
+                                                               crank + face, "")[1], cranked[1], 1e-3)]
     # two sections that meet on one plane, held there too: the turn about the normal has no stiffness
     halves = [run("two sections" + x, pins + ["NMEET, 1, 3"], press, ["*NSET, NSET=NMEET", "11, 1011, 2011"] + thick, nl, typ="S8R" if x else "S4")
               for x, nl in (("", ", NLGEOM"), (" S8R", ", NLGEOM"))]
@@ -26977,6 +26991,7 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
         ("yielding beside node-to-face contact, then more", push + press, soft + node, "", [*static, *more]),
         ("NLGEOM, then released", press, (), ", NLGEOM", [*static, *slide]),
         ("contact, then *DYNAMIC", push + press, face, "", dynamic),
+        ("joined couplings, face-to-face contact", push + press, pair + face, "", ()),
         ("yielding, then *DYNAMIC", press, soft, "", dynamic),
         ("*DYNAMIC, then *STATIC", press, (), "", [*dynamic, "*END STEP", "*STEP, INC=200", *static, *more]),
         ("NLGEOM, then *DYNAMIC", press, (), ", NLGEOM", dynamic),
@@ -26991,6 +27006,7 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
           f"{pinned[0]:.5g} ({want['pinned'][0]:.5g}), clamped and pinned {by['clamped and pinned']:.5g} ({want['clamped'][0]:.5g}); beside "
           f"contact {by['beside contact']:.5g} ({want['linear'][0]:.5g}); yielding {by['yielding']:.5g} ({want['yielding'][0]:.5g}); pulled by "
           f"equations {by['pulled by equations']:.5g} ({drawn[1]:.5g}), beside face-to-face contact as without an offset, flagged; "
+          f"by a coupling beside it {by['pulled by a coupling, face-to-face contact']:.5g} ({cranked[1]:.5g}); "
           f"a second step: more load {by['more load in step 2']:.5g} ({first['more'][0]:.5g}), a support released beside contact "
           f"{by['released in step 2, contact']:.5g} ({first['released'][0]:.5g}); a spring on the support "
           f"{by['a spring on the support']:.5g} ({sprung:.5g}); {len(aside)} kinds of steps flagged"

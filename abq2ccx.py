@@ -66,6 +66,7 @@ import time
 import traceback
 import unicodedata
 from collections import Counter, OrderedDict, deque
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
@@ -35125,6 +35126,7 @@ class _Constraints:
         # (with axes of its own ccx does not get through the node's rows as they are from 16 coupling
         # nodes up, probed on a node with all six BCs; in steps few of them have to be solved: _solve_cycles)
         large = [p for p in plans if "why" not in p and not p["two_d"] and not self._explicit_deck and
+                 not (self._dense_nodes and self._dense_nodes.intersection(p["members"])) and
                  (len(p["members"]) >= self.TREE_NODES or any(
                      isinstance(self._eq_frame(n), tuple) for n in (p["ref"], self._rb_rot.get(p["ref"])) if n))]
         if large:
@@ -42815,10 +42817,11 @@ class _Constraints:
         offset, warned, reduced physics) but in the kinds of decks known to run with them
         (_offset_knots_outside); nor, in those, on held or eliminated nodes whose section the converter
         cannot weigh (_knot_levers), and, with face-to-face contact in the deck, on the shells' nodes that
-        an equation, a tie or a turned support eliminates: ccx expands MPCs that depend on others in an
-        increment's first iteration only there (nonlingeo.c: mortar 1 skips remastruct), and loses them in
-        the next (a strip on an inclined roller stops or is 2 % off, one held by *MPC, PIN stops with exit
-        255; node-to-surface both are right).
+        an equation, a tie or a turned support eliminates (which of them the equations of distributing
+        couplings take is known once those are settled: _shy_knots, _convert_with_knots): ccx expands MPCs
+        that depend on others in an increment's first iteration only there (nonlingeo.c: mortar 1 skips
+        remastruct), and loses them in the next (a strip on an inclined roller stops or is 2 % off, one
+        held by *MPC, PIN stops with exit 255; node-to-surface both are right).
         Not in a deck with an explicit step (the massless knot beams stop ccx's explicit solver) or U1
         beams (ccx stops on any B31 there), nor with --offset-at-midsurface, the user's way past a stop
         that _offset_knots_outside does not foresee: warned, reduced physics."""
@@ -42920,7 +42923,7 @@ class _Constraints:
                                f"with too many cutbacks where the deck runs without them. Load and support the shells "
                                f"in one *STATIC step that ramps, or model them at their midsurface.")
         if need and self._offset_knots_turn() and not none:
-            eliminated = self._first_equation_nodes(blocks)
+            eliminated = self._first_equation_nodes(blocks) | self._bare_knots
             weighed = self._knot_levers(set(need), blocks)
             without({n for n in need if weighed[n] is None and (n in held or n in eliminated)},
                     "a step ccx iterates (NLGEOM, contact, plasticity) gives a right answer with them only where the "
@@ -42983,6 +42986,7 @@ class _Constraints:
                 ccx_type(self.geom.elements[e][0]) == "S8R" for e in shells) else ""
         self._add_knot_beams(sorted(need), blocks)
         self._offset_knots |= set(need)
+        self._offset_dof_knots = set(need)
         self.report.note(f"{what}. Each got a force-free knot beam (elset/material {KNOT_SET}, no density), "
                          f"which makes ccx act at the node, with the shell's section rigid about it "
                          f"(validate_with_ccx.py abaqus_shell_offset). Abaqus prints displacements at the "
@@ -58120,6 +58124,9 @@ class _PostPasses:
             out = self._settled_dependents(deck, True) if isinstance(again, dict) else again
         assert isinstance(out, EmittedDeck)
         self._warn_shared_members(out)
+        if self._shy_knots:                     # (ccx loses such an equation: _plan_offset_dof_knots)
+            self._lost_knots = self._offset_dof_knots.intersection(
+                terms[0][0] for _ci, terms in self._emitted_equations(out) if terms[0][1] <= 3)
         return out
 
     _tilts_held = False         # _held_by_tilts has looked at the deck
@@ -58593,7 +58600,8 @@ class _PostPasses:
                               (n, d) not in twice and abs(pf(c)) > least(dofs[0]) * big])
             except ValueError:
                 cands.append([])
-        assign = self._match_dependents(eqs, cands, transformed)
+        shy = self._shy_knots
+        assign = self._match_dependents(eqs, cands, transformed, shy)
         # held at zero by a BC in every step (a linear perturbation step's BCs end with it:
         # _restore_base_states frees them in the next general step)
         eq_dofs = {(n, d) for _, terms in eqs for n, d, _ in terms}
@@ -58751,7 +58759,7 @@ class _PostPasses:
             def share(k: Tuple[int, int]) -> float:         # (weight)
                 return min(abs(form.get(k, 0.0)) / top for form, top in zip((coef, res or coef), tops))
             if best and res:
-                able = sorted(able, key=lambda k: -share(k))
+                able = sorted(able, key=lambda k: (k[1] <= 3 and k[0] in shy, -share(k)))
             return next((k for k in able if share(k) >= floor and stays(k, ccx_pick(k, coef), glob)), None)
         # (the local translations of transformed nodes written on nodes of their own: one_each)
         twins: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
@@ -58826,7 +58834,7 @@ class _PostPasses:
             rigid = any(q in fixed or q in bodily for q in coef)
             low = faint(coef)
             order = ([assign[e]] if e in assign else []) + \
-                sorted(dofs, key=lambda k: (k in low, k[1] <= 3 and k[0] in transformed))
+                sorted(dofs, key=lambda k: (k in low, k[1] <= 3 and k[0] in shy, k[1] <= 3 and k[0] in transformed))
             able = [k for k in order if k not in taken and k not in accepted and
                     k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
                     (res is None or abs(res.get(k, 0.0)) > rtol)]
@@ -59774,23 +59782,25 @@ class _PostPasses:
 
     @staticmethod
     def _match_dependents(eqs: List[Tuple[int, List[Tuple[int, int, str]]]],
-                          cands: List[List[Tuple[int, int]]], transformed: set
+                          cands: List[List[Tuple[int, int]]], transformed: set, shy: Container[int] = ()
                           ) -> Dict[int, Tuple[int, int]]:
         """Equation -> the DOF it eliminates, a bipartite matching over the candidate DOFs
         ``cands`` of each equation: its first term where that is a candidate, the others by
-        augmenting paths, so one equation can hand its DOF to another with no other choice."""
+        augmenting paths, so one equation can hand its DOF to another with no other choice.  The
+        translations of the nodes ``shy`` come last."""
         assign: Dict[int, Tuple[int, int]] = {}
         owner: Dict[Tuple[int, int], int] = {}
         for e, (_, terms) in enumerate(eqs):
             t0 = terms[0][:2]
-            if cands[e] and cands[e][0] == t0 and t0 not in owner:
+            if cands[e] and cands[e][0] == t0 and t0 not in owner and not (t0[1] <= 3 and t0[0] in shy):
                 assign[e], owner[t0] = t0, e
 
         ranked: Dict[int, List[Tuple[int, int]]] = {}   # its candidates, untransformed first
 
         def options(e: int):                    # free DOFs first, then the ones to displace
             if e not in ranked:
-                ranked[e] = sorted(cands[e], key=lambda c: c[1] <= 3 and c[0] in transformed)
+                ranked[e] = sorted(cands[e], key=lambda c: (c[1] <= 3 and c[0] in shy,
+                                                            c[1] <= 3 and c[0] in transformed))
             # (found one by one: most visits end at the first free DOF; ``owner`` changes only
             # where the search ends)
             yield from (c for c in ranked[e] if c not in owner)
@@ -60716,6 +60726,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._sect_axes: Dict[int, Tuple[Vec, Vec, Vec]] = {}
         self._still_knots: set = set()             # ... and their knot beams held at zero throughout
         self._offset_knots: set = set()            # knots of offset shells on solids (_plan_offset_solid_knots)
+        self._offset_dof_knots: set = set()        # ... those _plan_offset_dof_knots made
+        self._shy_knots: set = set()    # knots no equation should eliminate (_settle_dependents)
+        self._bare_knots: set = set()   # nodes that get none of those (_convert_with_knots)
+        self._lost_knots: set = set()   # those of _offset_dof_knots that an equation eliminates
+        self._dense_nodes: set = set()  # distributing couplings of these not through groups of nodes (likewise)
         # the counterweight beams' (elset, section direction 1, OFFSET1) (_plan_offset_knot_balance)
         self._knot_balance: List[Tuple[str, str, str]] = []
         self._tie_masters: Dict[str, set] = {}     # tie slave surface -> its masters (_plan_tie_masters)
@@ -61542,10 +61557,38 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         enabled = gc.isenabled()
         gc.disable()
         try:
-            return self._convert(blocks)
+            return self._convert_with_knots(blocks)
         finally:
             if enabled:
                 gc.enable()
+
+    def _convert_with_knots(self, blocks: List[Block]) -> List[str]:
+        """_convert, again where an equation eliminates a knot of a shell with a section OFFSET beside
+        face-to-face contact, which ccx then loses (_plan_offset_dof_knots).
+
+        Which DOFs the equations of distributing couplings eliminate is known at the end only.  Where one
+        takes a knot, the deck is converted again from where it started: first with that shell's couplings
+        written on the reference node and all coupling nodes (through groups of nodes, _coupling_tree, they
+        eliminate six DOFs of those), and where one still has to take a knot (a reference node that is held,
+        or joined to another coupling's), without the knots of that shell (warned, reduced physics)."""
+        if not {b.keyword for b in blocks} & {"COUPLING", "DISTRIBUTING COUPLING", "EQUATION", "MPC", "RIGID BODY",
+                                              "CONNECTOR SECTION"} or not self._face_to_face_deck(blocks) or not any(
+                b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks):
+            return self._convert(blocks)
+        kept = {id(x): x for x in (self, self.report, self.opt)}            # (these stay themselves)
+        start = deepcopy((blocks, vars(self), vars(self.report)), dict(kept))
+        dense, bare = set(), set()              # the nodes of the shells it is done for
+        while True:
+            self._dense_nodes, self._bare_knots = dense - bare, set(bare)
+            body = self._convert(blocks)
+            if not self._lost_knots:
+                return body
+            bare |= self._joined_nodes(self._lost_knots & dense)
+            dense |= self._joined_nodes(self._lost_knots)
+            blocks[:], *states = deepcopy(start, dict(kept))
+            for x, state in zip((self, self.report), states):
+                vars(x).clear()
+                vars(x).update(state)
 
     def _check_keywords(self, blocks: List[Block]) -> None:
         """Warn of each keyword that is none of Abaqus' or ccx's (a misspelled *BOUNDRY), flag
@@ -61832,6 +61875,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_hinged_ties(blocks, deck)
         self._plan_fixed_helpers(blocks, deck)  # before the restore, which asks _fixed_holds
         deck = self._hold_free_turns(deck)
+        if any(self._ccx_f2f(b) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")):
+            self._shy_knots = set(self._offset_knots)
         deck = self._settle_dependents(deck)
         deck = self._hold_tied_masses(deck)     # after it: the equations as written
         deck = self._unread_body_surfaces(deck)

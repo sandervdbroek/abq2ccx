@@ -318,9 +318,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   `NLGEOM`, unless it has `APPLICATION=QUASI-STATIC`; a `*TEMPERATURE` under `NLGEOM`; a step after a `*BUCKLE`
   step; `*VISCO` steps, creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With surface-to-surface
   contact ccx also loses, after the first iteration, an equation, a tie or a turned support that acts on such a
-  node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip pushed along its
-  supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and
-  what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
+  node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. The equations of a
+  distributing coupling on such nodes are written so that they eliminate its reference node; only where that node is
+  held, or joined to another coupling's, do the nodes of that shell stay at the midsurface (ccx stopped before). A
+  strip pushed along its supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too):
+  the note says so and what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
   converter raises such a deck's limit, `INC`: every value up to 100 to 1000, a larger one to ten times itself, but
   not in steps with `DIRECT`. Should ccx stop on the beams all the same, the new option `--offset-at-midsurface`
   converts the deck without them, flagged as reduced physics; the note names it. New check `offset_knots_iterated`.

@@ -40466,6 +40466,40 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
     assert run(then=free) == ""
 
 
+def test_couplings_beside_face_to_face_contact_spare_the_knots_of_offset_shells():
+    # ccx loses an equation that eliminates a knot of such a shell once an increment's first iteration is over:
+    # strips pulled by a coupling stopped (exit 255) where its reference node has axes of its own
+    mid = "supports, loads or connections on shells with an OFFSET (ccx takes them at the midsurface)"
+    pair = ("*Surface, name=C1\nA, SPOS\n*Surface, name=C2\nB, SNEG\n*Surface Interaction, name=I\n*Surface Behavior, "
+            "pressure-overclosure=LINEAR\n1e6\n*Contact Pair, interaction=I, type=%s\nC1, C2\n")
+
+    def coupled(ref, nodes, turned=False):
+        return (f"*Node\n{ref}, 5., 0.4, 0.3\n{ref + 1}, 6., 0.5, 0.\n*Nset, nset=N{ref}\n{nodes}\n*Surface, type=NODE, name=S{ref}\n"
+                f"N{ref}, 1.\n*Coupling, constraint name=C{ref}, ref node={ref}, surface=S{ref}\n*Distributing\n1, 6\n"
+                f"*Nset, nset=R{ref}\n{ref}\n" + (f"*Transform, nset=R{ref}\n0.8, 0.6, 0., -0.6, 0.8, 0.\n" if turned else ""))
+
+    def run(extra, form="SURFACE TO SURFACE", bc=""):
+        opts = dict(bc="CLAMP, 1, 6\n" + bc, extra=extra + pair % form, joint="gap", load="*Cload\n901, 1, 1.\n")
+        knots, conv, text = _offset_strips("** apart\n", **opts)
+        eqs = re.findall(r"^\*EQUATION\n\d+\n(\d+), ([123]),", _offset_strips("** apart\n", out=True, **opts), re.M)
+        assert sum("knot beams that would put it" in m for _, m in conv.report.entries) <= 1    # (of the last pass only)
+        return knots, sorted({int(n) for n, _d in eqs} & set(knots)), mid in conv.reduced_physics, text
+    b, beam = "22, 32, 23, 33", "*Mpc\nBEAM, 901, 900\n"
+    free = coupled(900, b, True) + beam
+    knots, lost, flagged, _ = run(free)
+    assert knots == [22, 23, 32, 33] and not lost and not flagged
+    # with node-to-surface contact nothing is lost, and the coupling goes through groups of nodes
+    knots, lost, flagged, _ = run(free, "NODE TO SURFACE")
+    assert knots == [22, 23, 32, 33] and lost and not flagged
+    # a reference node that is held, or joined to another coupling's, takes a coupling node: the nodes of
+    # that shell are left at the midsurface, which runs; those of the other shell keep their knots
+    for extra, bc in ((free, "900, 1, 2\n"), (coupled(900, b) + coupled(920, "21, 31, 22, 32") + "*Mpc\nBEAM, 900, 920\n", "")):
+        knots, lost, flagged, text = run(extra + coupled(940, "2, 12, 3, 13", True) + "*Mpc\nBEAM, 941, 940\n", bc=bc)
+        assert knots == [2, 3, 12, 13] and not lost and flagged and "Write the contact pairs as TYPE=NODE TO SURFACE" in text
+        knots, lost, flagged, _ = run(extra, "NODE TO SURFACE", bc)
+        assert {22, 32} <= set(knots) and lost and not flagged
+
+
 def test_increment_limit_raised_where_the_knots_of_offset_shells_turn():
     # yielding strips took 16 to 115 increments with the knots for 4 without, and stopped at INC
     both = "CLAMP, 1, 6\nTIP, 1, 3"
