@@ -1273,16 +1273,33 @@ class SolvedEquations:
     """Linear equations accepted one by one, each solved for one of its DOFs: ``rows`` (DOF -> the
     others' coefficients), ``rank`` and ``order`` (the DOFs in order), ``left`` (the coefficient
     the substitutions left on the DOF), ``off`` (what those coefficients can be off: they are written
-    with 12 digits, and the substitutions multiply that).  ``work``: the term updates left, shared."""
+    with 12 digits, and the substitutions multiply that).  ``work``: the term updates left, shared.
+    ``arm``: the length by which the coefficient of a DOF is divided to be compared with another DOF's
+    (_PostPasses._turn_arms: a rotation's is a lever arm, 1e3 to 1e5 in mm beside translations' 1e-2, and what
+    is small must not hang on the deck's unit of length: probed, 0.1 to 31 % off with arms in mm)."""
 
-    def __init__(self, work: List[int]):
+    def __init__(self, work: List[int], arm: Callable[[Tuple[int, int]], float] = lambda _q: 1.0):
         self.rows: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
         self.rank: Dict[Tuple[int, int], int] = {}
         self.order: List[Tuple[int, int]] = []
         self.left: Dict[Tuple[int, int], float] = {}
         self.off: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
         self.last: Dict[Tuple[int, int], float] = {}    # (that of the equation reduced last)
+        self.most = 0.0                                 # (its largest coefficient: size)
         self.work = work
+        self.arm = arm
+
+    def size(self, coef: Dict[Tuple[int, int], float]) -> float:
+        """The largest coefficient of the equation ``coef``, each over its DOF's ``arm``."""
+        arm = self.arm
+        return max((abs(c) / arm(q) for q, c in coef.items()), default=0.0)
+
+    def sound(self, q: Tuple[int, int], c: float) -> bool:
+        """Whether ``c``, the coefficient of ``q`` in the equation reduced last, is more than rounding: above 1e-7
+        of the largest one or above twice what the rounding can make of it.  An equation is solved
+        for no other DOF (probed: a *TRANSFORM given with 9 digits, a condition moved onto a DOF that
+        its equation held with 1e-14), but keeps such a term: it can be a true one."""
+        return abs(c) / self.arm(q) > 1e-7 * self.most or abs(c) > 2.0 * self.last.get(q, 0.0)
 
     def accept(self, k: Tuple[int, int], src: Dict[Tuple[int, int], float]) -> None:
         """Solve the reduced equation ``src`` (the one reduced last) for ``k``."""
@@ -1303,11 +1320,12 @@ class SolvedEquations:
         its 1.  Of an equation that the others imply, the rounding of their coefficients can stay
         above that (probed; ccx stopped, or solved another model): nothing is left where every term
         is below 1e-9 of its largest one (coefficients read from a deck can be off by 1e-10
-        themselves), or below 1e-7 and within twice what the rounding can make of it.  A term of 1e-14
-        of the largest one is left out: rounding, there on one platform and not on another."""
-        rank = self.rank
-        most = max(map(abs, coef.values()), default=0.0)
-        res = {q: v for q, v in coef.items() if abs(v) > 1e-14 * most}
+        themselves), or below 1e-7 and within twice what the rounding can make of it (sound).  A term of
+        1e-14 of the largest one is left out: rounding, there on one platform and not on another.  Sizes
+        are compared over the DOFs' ``arm``."""
+        rank, arm = self.rank, self.arm
+        most = self.most = self.size(coef)
+        res = {q: v for q, v in coef.items() if abs(v) > 1e-14 * most * arm(q)}
         size = {q: abs(v) for q, v in res.items()}
         off = self.last = {q: 1e-12 * v for q, v in size.items()}
         queue = [rank[q] for q in res if q in rank]
@@ -1335,11 +1353,11 @@ class SolvedEquations:
                     res[q], size[q], off[q] = c * a, full * abs(a), full * more[q] + mine * abs(a)
                     if q in rank:
                         heapq.heappush(queue, rank[q])
-        if all(abs(v) <= 1e-9 * size[q] or abs(v) <= 1e-9 * most or
-               abs(v) <= 1e-7 * most and abs(v) <= 2.0 * off[q] for q, v in res.items()):
+        if all(abs(v) <= 1e-9 * size[q] or abs(v) <= 1e-9 * most * arm(q) or not self.sound(q, v)
+               for q, v in res.items()):
             return {}
         return {q: v for q, v in res.items() if (abs(v) > 1e-9 * size[q] or abs(v) > 4.0 * off[q]) and
-                (abs(v) > 1e-7 * most or abs(v) > 2.0 * off[q]) and abs(v) > 1e-14 * most}
+                abs(v) > 1e-14 * most * arm(q)}
 
     @staticmethod
     def add(row: Dict[Tuple[int, int], float], other: Dict[Tuple[int, int], float], f: float) -> None:
@@ -1417,7 +1435,8 @@ def level_frame(axes: Tuple[Vec, Vec, Vec]) -> Tuple[Vec, Vec, Vec]:
     return axes
 
 
-def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> float:
+def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3,
+                 arm: Callable[[Tuple[int, int]], float] = lambda q: 1.0) -> float:
     """How far ccx's cascade.c gets through ``eqs``: the least coefficient that it leaves on an eliminated
     DOF, of what was written there where that is above 1; 0 where that is below ``small`` or the
     substitution does not end.  ``eqs``: the equations as (DOF, coefficient) terms, the
@@ -1427,7 +1446,9 @@ def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
     it then stands, adds up the terms of a DOF at the first of them and drops what is below
     1e-10: beside a small coefficient left on the eliminated DOF those are no longer small (probed:
     8e-5 left, results 1.5e-6 off).  With ``small``, 0 too where it takes more than 50 term updates per
-    term: a surface of 10,000 nodes takes 26, and ccx needed 40 s for 1 s where it took 1,300 (probed)."""
+    term: a surface of 10,000 nodes takes 26, and ccx needed 40 s for 1 s where it took 1,300 (probed);
+    and where a term it drops is no longer small over an ``arm`` (SolvedEquations; probed: 8e-11 of a
+    rotation in a model in mm with levers of 90 m, 3.3e-6 off)."""
     of = {eq[0][0]: i for i, eq in enumerate(eqs)}
     own, rows = [0.0] * len(eqs), []                # (the coefficients left; the other terms, in ccx's order)
     for i, eq in enumerate(eqs):
@@ -1458,10 +1479,62 @@ def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
             for p, a in row.items():
                 new[p] = new[p] + a if p in new else a
             rows[i] = {p: a for p, a in new.items() if a >= 1e-10 or a <= -1e-10}
+            if small and len(rows[i]) < len(new) and any(
+                    abs(a) * arm(me) > 1e-6 * abs(own[i]) * arm(p) for p, a in new.items() if abs(a) < 1e-10):
+                return 0.0
             if least < max(small, 1e-10) or spent > most:
                 return 0.0
         todo = [i for i in todo if rows[i]]
     return least
+
+
+def cascade_loss(eqs: List[List[Tuple[Tuple[int, int], float]]], arm: Callable[[Tuple[int, int]], float],
+                 most: int = 2_000_000) -> List[float]:
+    """What ccx's cascade.c loses of each of ``eqs`` (as cascade_left has them, with all of their terms): the
+    terms below 1e-10 that it drops on the way, times the coefficients by which other equations take them on,
+    of the coefficient on the eliminated DOF and over each DOF's ``arm`` (SolvedEquations).  Probed: weights
+    over six decades or levers of 200 times the surface, 1e-5 to 8e-5 predicted and off, right to 5e-7 where
+    the same equations are written solved.  Zeros where nothing can be lost that shows, or it takes more than
+    ``most`` term updates."""
+    of = {eq[0][0]: i for i, eq in enumerate(eqs)}
+    none = [0.0] * len(eqs)
+    if not any(abs(c) * arm(eq[0][0]) > 1e2 * abs(eq[0][1]) * arm(q) or arm(eq[0][0]) > 1e2
+               for eq in eqs for q, c in eq[1:] if q in of):
+        return none
+    own, lost, rows, others = list(none), list(none), [], []
+    for i, eq in enumerate(eqs):
+        row: Dict[Tuple[int, int], float] = {}
+        for q, c in eq:
+            row[q] = row.get(q, 0.0) + c
+        own[i] = row.pop(eq[0][0])
+        lost[i] = sum(abs(c) / arm(q) for q, c in row.items() if abs(c) < 1e-10)
+        rows.append({q: c for q, c in row.items() if q in of and abs(c) >= 1e-10})
+        others.append({q: c for q, c in row.items() if q not in of and abs(c) >= 1e-10})
+        if abs(own[i]) < 1e-10:
+            return none
+    todo = [i for i, row in enumerate(rows) if row]
+    while todo:
+        for i in todo:
+            me = eqs[i][0][0]
+            q = next(iter(rows[i]))
+            j = of[q]
+            f = -rows[i].pop(q) / own[j]
+            new = {p: f * a for p, a in rows[j].items()}
+            own[i] += new.pop(me, 0.0)
+            if abs(own[i]) < 1e-10:
+                return none
+            more = {p: f * a for p, a in others[j].items()}
+            most -= len(rows[i]) + len(new) + len(others[i]) + len(more) + 2
+            if most < 0:
+                return none
+            for into, old in ((new, rows[i]), (more, others[i])):
+                for p, a in old.items():
+                    into[p] = into[p] + a if p in into else a
+            lost[i] += abs(f) * lost[j] + sum(abs(a) / arm(p) for d in (new, more) for p, a in d.items() if abs(a) < 1e-10)
+            rows[i] = {p: a for p, a in new.items() if abs(a) >= 1e-10}
+            others[i] = {p: a for p, a in more.items() if abs(a) >= 1e-10}
+        todo = [i for i in todo if rows[i]]
+    return [x * arm(eq[0][0]) / abs(c) for x, eq, c in zip(lost, eqs, own)]
 
 
 def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> bool:
@@ -1469,10 +1542,12 @@ def cascade_ends(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
     return cascade_left(eqs, small) > 0.0
 
 
-def by_magnitude(row: Dict[Tuple[int, int], float]) -> List[Tuple[Tuple[int, int], float]]:
-    """The (DOF, coefficient) items of an equation, the largest coefficient first (ranked), equal ones by
-    DOF: the order they have in ``row`` can hang on which of them cancelled on the way."""
-    return ranked(sorted(row.items()), lambda t: abs(t[1]))
+def by_magnitude(row: Dict[Tuple[int, int], float], arm: Callable[[Tuple[int, int]], float]
+                 ) -> List[Tuple[Tuple[int, int], float]]:
+    """The (DOF, coefficient) items of an equation, the largest coefficient first (over ``arm``, as SolvedEquations
+    compares them; ranked), equal ones by DOF: the order they have in ``row`` can hang on which of them cancelled
+    on the way."""
+    return ranked(sorted(row.items()), lambda t: abs(t[1]) / arm(t[0]))
 
 
 def strong_groups(graph: Dict[int, List[int]]) -> List[List[int]]:
@@ -4932,9 +5007,12 @@ def split_near(ids: List[int], xyz: Sequence[Vec], most: int) -> List[List[int]]
 
 def row_basis(m: List[List[float]]) -> Tuple[List[List[float]], List[List[float]]]:
     """(L, Q) with ``m`` = L Q and orthonormal rows of Q, as many as ``m`` has independent ones
-    (to 1e-8 of a row's size): Gram-Schmidt, the largest remainder first, each taken twice."""
-    size = [max(map(abs, r), default=0.0) or 1.0 for r in m]
-    work = [[v / s for v in r] for r, s in zip(m, size)]
+    (to 1e-8 of a row's size): Gram-Schmidt, the largest remainder first, each taken twice.  The rows
+    come in threes of one unit (A and B of distributing_matrices); one that is rounding beside the
+    other two is none."""
+    size = [max(map(abs, r), default=0.0) for r in m]
+    kind = [max(size[k - k % 3:k - k % 3 + 3]) for k in range(len(m))]
+    work = [[v / s if s > 1e-12 * t else 0.0 for v in r] for r, s, t in zip(m, size, kind)]
     basis: List[List[float]] = []
     left = set(range(len(m)))
     while left:
@@ -35359,10 +35437,10 @@ class _Constraints:
             rows = self._ccx_dependent_order(rows, fr)
         if plan.get("tree"):
             rows = []
-        # a 2-D model's reference node stays in the plane.  Only a rigid body it belongs to, or an equation, can
-        # ask for its other motions: free, they leave a spring at the body's other nodes without stiffness there
-        # (probed: a ring joined by an *MPC BEAM to a node on springs, exit 255)
-        flat = plan["two_d"] and bool(plan["others"] - {"distributing", "bc", "load"})
+        # a 2-D model's reference node stays in the plane: free, its other motions leave a node that an *MPC, a rigid
+        # body or an equation ties to it without stiffness there (probed: a ring joined by an *MPC BEAM or
+        # PIN to a node on springs, exit 255)
+        flat = plan["two_d"]
 
         def level(n: int, e: Vec) -> List[Tuple[int, int, float]]:
             row = self._dir_terms(n, e, plan=True)
@@ -35493,11 +35571,14 @@ class _Constraints:
                 if abs(e[j]) > 1e-12:
                     r[len(last) + own.index((n, off + j + 1))] = -e[j]
             rows.append([v / top for v in r])
+        arm = self._turn_arms([plan["ref"], *plan["members"]])
+        # (what is rounding in a column of the reference node's, a lever arm in the deck's unit of length)
+        least = [1e-11 * (max(abs(r[j]) for r in rows) if j >= len(last) else 1.0) for j in range(len(dofs))]
         piv = solve_for(rows, child + [-1] * len(own), [i < len(last) for i in range(len(dofs))], *self.TREE_NEAR)
         for k, r in enumerate(rows):
-            p = piv[k] if k < len(piv) else largest(range(len(last), len(dofs)), lambda j: abs(r[j]))
-            steps.append([(*dofs[p], r[p])] +
-                         by_size([(*dofs[j], v) for j, v in enumerate(r) if j != p and abs(v) > 1e-11]))
+            p = piv[k] if k < len(piv) else largest(range(len(last), len(dofs)), lambda j: abs(r[j]) / arm(dofs[j]))
+            steps.append([(*dofs[p], r[p])] + ranked([(*dofs[j], v) for j, v in enumerate(r) if j != p and abs(v) > least[j]],
+                                                     lambda t: abs(t[2]) / arm(t[:2])))
         return steps
 
     def _distributing_lines(self, b: Block, plan: dict) -> List[str]:
@@ -36215,9 +36296,13 @@ class _Constraints:
                                  f"without a message (probed). Exact.", once=True)
         eqs: List[str] = []
 
-        def hold(rot: int, basis: List[Vec]) -> None:
-            # the rotations of ROT NODE ``rot`` along ``basis``: a BC, or an *EQUATION per axis
+        def hold(rot: int, basis: List[Vec], own: bool = False) -> None:
+            # the rotations of ROT NODE ``rot`` along ``basis``: a BC, or an *EQUATION per axis (``own``: those
+            # that a coupling's reference node has as DOFs 4-6, along global axes)
             for p, row in echelon_rows(basis):
+                if own:
+                    lines.append(f"{rot}, {p + 4}, {p + 4}")
+                    continue
                 terms = self._dir_terms(rot, row, plan=True)
                 terms.sort(key=lambda t: t[:2] != (rot, p + 1))          # (the pivot first)
                 if len(terms) == 1:
@@ -36233,16 +36318,16 @@ class _Constraints:
             hold(rot, basis)
             n_held += 1
         drills = self._ties_drilling_holds(blocks)
-        for rot, basis in drills:
-            hold(rot, basis)
+        for rot, basis, own in drills:
+            hold(rot, basis, own)
         if drills:
             self.report.note(f"Kinematic coupling of rotations only of shell nodes: the reference "
                              f"node's rotation about the shells' common normal reaches only their "
                              f"knots' drilling rotations, which move nothing in ccx (its shells have "
                              f"no drilling stiffness) — a DOF of no stiffness ccx 2.23 solves on "
                              f"roundoff or stops converging on (probed under NLGEOM) -> held on the "
-                             f"ROT NODE of {len(drills)} such coupling(s), which changes no other "
-                             f"result.", once=True)
+                             f"node that carries it for {len(drills)} such coupling(s), which changes "
+                             f"no other result.", once=True)
         for ref, (basis, why) in self._kin_twist_refused.items():
             self.report.warn(f"Kinematic coupling on reference node {ref}: its rotation about "
                              f"({', '.join(short_real(c, 6) for c in basis[0])}) moves no coupled DOF "
@@ -36269,30 +36354,37 @@ class _Constraints:
         if eqs:
             self._kin_hold_eq = ["*EQUATION"] + eqs
 
-    def _ties_drilling_holds(self, blocks: List[Block]) -> List[Tuple[int, List[Vec]]]:
+    def _ties_drilling_holds(self, blocks: List[Block]) -> List[Tuple[int, List[Vec], bool]]:
         """The rotations of the ROT NODEs of kinematic couplings of rotations only (_kin_line_form
         'ties' on every line of every coupling on the reference node) that reach nothing but the
         drilling rotations of knotted smooth shell members (_smooth_shell_normal): (ROT NODE,
-        directions to hold) — those along which each member's tied rotations can follow by its
+        directions to hold, False), or, where another kinematic coupling eliminates that rotation or the node
+        has one of translations too, (the reference node whose DOFs 4-6 carry it, global axes, True) — those along which each member's tied rotations can follow by its
         turn about its normal alone, n_j a_j over the coupled axes a_j (all members' alike), less
         the axes of no tie (no ccx DOF) and those the deck's BCs hold in every step.  Reference nodes that
         rigid links, other couplings, connectors or equations join turn as one, with the nodes of no element
-        on them (_passive_group; without the hold ccx stopped in NLGEOM and *DYNAMIC steps, probed).  None where
+        on them (_passive_group; without the hold ccx stopped in NLGEOM and *DYNAMIC steps, probed), also where
+        something acts on the displacements of one of these: about that point.  None where
         a member's rotations have a BC or another user, the reference node's rotations a user
         other than BCs, moments and such joints, two held nodes hold the turn, or an ORIENTATION's axes are
-        not known; refused (warned) where the deck holds such a direction in some steps only and the hold
+        not known; warned under NLGEOM where a rigid link leads from its reference node to one that an
+        *MPC PIN or an equation ties to an element's node (ccx converges slowly there); refused (warned) where the deck holds such a direction in some steps only and the hold
         needs an *EQUATION.  A moment along it is warned: Abaqus' shells resist it through their drilling
         stiffness."""
         per: "OrderedDict[int, List[Tuple[Block, List[Tuple[List[int], set]], object]]]" = OrderedDict()
         joins: List[Tuple[List[int], Optional[set], bool]] = []         # (as _other_joints)
+        own: set = set()                        # (reference nodes with their rotation on DOFs 4-6)
         for i, b in enumerate(blocks):
             cg = self._coupling_groups(blocks, i)
             if cg is None or not cg[1]:
                 continue
             frame = self._coupling_frame(b)
-            if id(b) in self._kin_dyn and self._kin_ties_only(cg[0], cg[1], frame):
+            plan = self._coupling_plan.get(id(b)) or {}
+            if plan.get("ties_only") or id(b) in self._kin_dyn and self._kin_ties_only(cg[0], cg[1], frame):
                 per.setdefault(cg[0], []).append((b, cg[1], frame))
             else:
+                if id(b) not in self._kin_rb and id(b) not in self._kin_dyn and plan.get("kind") in (None, "kin"):
+                    own.add(cg[0])
                 joins += [([cg[0]] + ns, ds & {4, 5, 6}, bool(ds & {1, 2, 3})) for ns, ds in cg[1]]
         if not per:
             return []
@@ -36318,21 +36410,30 @@ class _Constraints:
         at = self._elements_at(members)
         sections = self._knot_sections(blocks)
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-        out: List[Tuple[int, List[Vec]]] = []
+        own -= set(self._rb_rot) | set(self._transformed)
+        out: List[Tuple[int, List[Vec], bool]] = []
+        unsure: List[int] = []                  # (reference nodes whose turn something may resist)
+        heavy = {n for typ, conn in self.geom.elements.values() if typ.upper() == "MASS" for n in conn}
+        built = {n for typ, conn in self.geom.elements.values()
+                 if not typ.upper().startswith(("SPRING", "DASHPOT", "MASS", "ROTARYI", "CONN")) for n in conn}
         for ref in per:
             if ref in done:
                 continue
-            group = self._passive_group(ref, joins, users)
-            done.update(group or ())
+            group, points, free = self._passive_group(ref, joins, users)
+            done.update(group)
             # the hold: at a node whose rotation nothing eliminates, and at the reference nodes that may turn
             # against it
-            root = min((n for n, t in (group or {}).items() if n in self._rb_rot and t == {4, 5, 6}),
+            root = min((n for n, t in group.items() if n in self._rb_rot and t == {4, 5, 6}),
                        key=lambda n: (n in idle, n != ref), default=None)
-            cs = [c for n in group or () for c in per.get(n, ())]
-            if group is None or root is None or any(isinstance(f, str) for _, _, f in cs):
+            native = root is None or gone.get(root) == "a kinematic coupling"
+            if native:
+                root = min((n for n in own.intersection(group) - idle.keys() if group[n] == {4, 5, 6}), default=root)
+                native = root in own
+            cs = [c for n in group for c in per.get(n, ())]
+            if root is None or any(isinstance(f, str) for _, _, f in cs):
                 continue
             at_all = [root] + [n for n in group if n in per and group[n] != {4, 5, 6} and n in self._rb_rot]
-            pins = [n for n in group if n in fixed - ignored]
+            pins = [n for n in group if n in fixed - ignored or n in points]
             rows: List[Vec] = []
             axes: List[Vec] = []
             ok = True
@@ -36370,8 +36471,16 @@ class _Constraints:
             basis = null_space(rows + null_space(axes) + always)
             # (two held nodes on a rigid link hold its turn)
             held = [vsub(self.geom.nodes[m], self.geom.nodes[n]) for i, n in enumerate(pins) for m in pins[:i]
-                    if any(rigid and n in ns and m in ns for ns, _t, rigid in joins)]
-            if not basis or any(vnorm(vcross(arm, q)) > 1e-9 * (1 + vnorm(arm)) for arm in held for q in basis) or \
+                    if any(rigid and n in ns and m in ns for ns, t, rigid in joins if t is None or t)]
+            if basis and free and native and not all(self._along_axis(q) for q in basis):
+                unsure.append(ref)              # (no equation may name those DOFs 4-6)
+                continue
+            if basis and not free:
+                if ref not in own and not any(group.get(n) == {4, 5, 6} for typ, conn in self.geom.elements.values()
+                           if typ.upper().startswith(("B", "PIPE", "FRAME")) for n in conn):    # (those resist it)
+                    unsure.append(ref)
+                continue
+            if not basis or any(vnorm(vcross(arm, q)) > 1e-9 * vnorm(arm) for arm in held for q in basis) or \
                     any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
                 continue
             if any(abs(vdot(q, ax)) > 1e-9 for q in basis for ax in some) and \
@@ -36410,18 +36519,46 @@ class _Constraints:
                                      "in ccx (no drilling stiffness; that rotation is held) — that "
                                      "part of the moment is lost.", once=True)
                     self._reduces("moment about the shell normal on a rotation-only coupling")
-            out += [(self._rb_rot[n], basis) for n in at_all]
+            out += [(n if native and n == root else self._rb_rot[n], basis, native and n == root) for n in at_all]
+            if points and set(pins) <= heavy and any(rigid and not group.keys().isdisjoint(ns) for ns, t, rigid in joins if t is None or t) \
+                    and any(st.proc == "DYNAMIC" for st in self.steps.steps):
+                self.report.warn(f"*MASS on node {min(points)}, which only a rigid link joins to reference node {ref} of a kinematic "
+                                 f"coupling of rotations only, and nothing holds or moves: in a *DYNAMIC step ccx does not move "
+                                 f"a node that no other element holds, so the mass turns about the reference node, not the "
+                                 f"reference node about the mass (probed: a strip's tip 23 % off).", once=True)
+                self._reduces("mass on a rigid link that nothing holds in a dynamic step (ccx does not move it)")
+            coupled = {m for _b, groups, _f in cs for ns, _ds in groups for m in ns}
+            tied = {n for ns, t, _r in joins if t is not None and not t and any(m in built - coupled for m in ns if m not in group)
+                    for n in ns if n in group}
+            slow = [(n, ns[0]) for ns, t, rigid in joins if rigid and (t is None or t) and ns[0] in group.keys() - tied
+                    for n in ns[1:] if n in tied]
+            if slow and any(st.nlgeom for st in self.steps.steps):
+                self.report.warn(f"Node {slow[0][0]}: an *MPC PIN or an *EQUATION ties its displacements to an element's node, and it "
+                                 f"belongs to a rigid body or kinematic coupling with the reference node {slow[0][1]}, which nothing "
+                                 f"else holds in translation: under NLGEOM ccx converges there in very small increments only and can "
+                                 f"stop at the step's number of increments or after too many cutbacks (probed: 91 % of a step in 200 "
+                                 f"increments). The constraints are right. With node {slow[0][0]} as that reference node (the second "
+                                 f"node of an *MPC BEAM) it took 4 increments.", once=True)
+                self._reduces("rigid body tied to the structure at a node other than its reference node under NLGEOM (ccx may stop)")
+        if unsure and any(st.nlgeom or st.proc == "DYNAMIC" for st in self.steps.steps):
+            self.report.warn(f"Kinematic coupling of rotations only of shell nodes on reference node {unsure[0]}"
+                             f"{f' and {len(unsure) - 1} more' if len(unsure) > 1 else ''}: its rotation about the shells' "
+                             f"normal moves nothing in ccx (no drilling stiffness), and is not held, as what is joined to the "
+                             f"reference node (a spring, a connector, another coupling, a shell) may resist it, or only a "
+                             f"kinematic coupling carries it and it is about no global axis. Where nothing resists it, ccx stops in NLGEOM and *DYNAMIC steps (exit code 201 or 255, probed): then hold "
+                             f"that rotation by a *BOUNDARY.", once=True)
+            self._reduces("drilling rotation of a rotation-only coupling of shell nodes left free")
         return out
 
     def _other_joints(self, blocks: List[Block]) -> List[Tuple[List[int], Optional[set], bool]]:
         """The constraints other than kinematic couplings (rigid bodies, *MPC lines, distributing couplings,
-        connectors, equations): their nodes, the rotations 4-6 they make equal (None: not known here), and
-        whether they may tie displacements over a distance."""
+        connectors, equations): their nodes, the rotations 4-6 they make equal (None: not known here; empty: they
+        join displacements alone), and whether they may tie displacements over a distance."""
         turns = {4, 5, 6}
         out: List[Tuple[List[int], Optional[set], bool]] = []
         out += [([body["ref"], *body["members"]], turns, True)
                 for bodies in self._mpc_bodies.values() for body in bodies]
-        out += [(list(p), turns, True) for mode, arg in self._mpc_plan.values() if mode == "tie" for p in arg]
+        out += [(list(p), turns, False) for mode, arg in self._mpc_plan.values() if mode == "tie" for p in arg]
         rigid = {frozenset(ns) for ns, _t, _r in out}
         out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for _t, a, c in self._conn.values())
                 if not any(rigid_ns >= set(ns) for rigid_ns in rigid)]
@@ -36435,7 +36572,7 @@ class _Constraints:
                 for f in map(trimmed_fields, merged_data_records(b)):
                     ns = [n for tok in f[1:] if tok for n in self._mpc_nodes(tok)]
                     if not any(rigid_ns >= set(ns) for rigid_ns in rigid):
-                        out.append((ns, None, True))
+                        out.append((ns, set() if f[0].upper() == "PIN" else None, True))
             elif b.keyword == "EQUATION":
                 for eq in self._equation_terms(b):
                     ns = [n for tok, _d, _c in eq for n in self._resolve_nodes(tok)]
@@ -36448,16 +36585,18 @@ class _Constraints:
                     if equal:                       # (one rotation of two nodes)
                         pairs.setdefault(frozenset(ns), set()).update(ds)
                     else:
-                        out.append((ns, None, not ds <= turns))
+                        out.append((ns, None if ds & turns else set(), not ds <= turns))
             elif id(b) in self._distributing_ids and self._ref_node(b) is not None:
                 out.append(([self._ref_node(b) or 0, *self._coupling_nodes(b)[0]], None, True))
         return out + [(sorted(ns), ds, False) for ns, ds in pairs.items()]
 
     def _passive_group(self, ref: int, joins: List[Tuple[List[int], Optional[set], bool]],
-                       users: Dict[int, List[Tuple[str, int]]]) -> Optional[Dict[int, Optional[set]]]:
+                       users: Dict[int, List[Tuple[str, int]]]) -> Tuple[Dict[int, Optional[set]], set, bool]:
         """``ref`` and all nodes that the constraints ``joins`` (_other_joints) lead to from it, each with the
-        rotations that turn with those of ``ref`` (None: not known).  None where something may resist
-        their turn: a node of an element, a spring or a mass."""
+        rotations that turn with those of ``ref`` (None: not known); the nodes among them on whose displacements
+        something acts (a spring, a mass, an *MPC PIN, an equation on displacements): with one such point, or
+        several on one line, the turn about it still meets nothing; and whether nothing else may resist
+        their turn: a node of another element, a spring on a rotation."""
         group: Dict[int, Optional[set]] = {ref: {4, 5, 6}}
         todo = [ref]
         while todo:
@@ -36465,7 +36604,7 @@ class _Constraints:
             for ns, turns, _rigid in joins:
                 have = group[n]
                 now = None if turns is None or have is None else turns & have
-                for m in ns if n in ns else ():
+                for m in ns if n in ns and (turns is None or turns) else ():
                     old = group.get(m)
                     if m not in group:
                         new = now
@@ -36474,13 +36613,18 @@ class _Constraints:
                     if m not in group or new != old:
                         group[m] = new
                         todo.append(m)
-        if len(group) > 1:
-            meshed = {n for typ, conn in self.geom.elements.values()
-                      if not typ.upper().startswith("CONN") for n in conn}
-            if not meshed.isdisjoint(group) or not self.geom.nodes.keys() >= group.keys():
-                return None
+        points = {n for ns, turns, _rigid in joins if turns is not None and not turns and not group.keys() >= set(ns)
+                  for n in ns if n in group}
+        free = len(group) == 1 or self.geom.nodes.keys() >= group.keys()
+        for typ, conn in self.geom.elements.values() if len(group) > 1 else ():
+            on = [n for n in conn if n in group]
+            if on and typ.upper().startswith(("SPRING", "DASHPOT", "MASS")):
+                points.update(on)
+            elif on and not typ.upper().startswith("CONN"):
+                free = False
         fine = {"bc", "load", "kinematic"} | ({"rigid", "mpc", "connector", "equation"} if len(group) > 1 else set())
-        return group if all(k in fine for n in group for k, _ in users.get(n, ())) else None
+        return group, points, free and all(k in fine for n in group for k, _ in users.get(n, ())) and \
+            all(group[n] == {4, 5, 6} for n in points)
 
     def _kin_rotation_rows(self, ref: int, groups: List[Tuple[List[int], set]],
                            frame: Optional[Tuple[Vec, Vec, Vec]], rot_nodes: set) -> Tuple[List[Vec], set]:
@@ -36820,7 +36964,7 @@ class _Constraints:
         first node) or a kinematic coupling (a coupled node), and by what: a *BOUNDARY there is
         ignored (_plan_inactive_bcs).  Not a *RIGID BODY's nodes, which hand it on to the body."""
         out = {n: "an *MPC BEAM (its first node)" for bodies in self._mpc_bodies.values() for body in bodies
-               if not body.get("conn") for n in body["members"] if n != body["ref"]}
+               for n in body["members"] if n in self._mpc_first}
         out.update({dep: "an *MPC TIE (its first node)" for mode, arg in self._mpc_plan.values() if mode == "tie"
                     for dep, ind in arg if dep != ind})
         for i in range(len(blocks)):
@@ -37203,6 +37347,7 @@ class _Constraints:
                 else:
                     self._mpc_plan[key] = self._plan_mpc_transforms(
                         key, typ, self._link_mode(pairs, "*MPC LINK"), rotn)
+        self._mpc_first = set(parent)
         # rigid connectors (BEAM, WELD; see _plan_connectors) are the same rigid link with no
         # preferred direction: node b joins node a's body, or a joins b's, or b's chain is
         # first re-rooted at b (reversing a rigid link changes nothing)
@@ -37228,9 +37373,11 @@ class _Constraints:
         for dep in parent:                     # deck order, so a body's first member is its
             groups.setdefault(root(dep), []).append(dep)        # first line
         # a body of rigid connectors alone ("conn"): a connector is an element, so Abaqus
-        # applies a BC on either of its nodes (it eliminates none, unlike *MPC BEAM), and the
-        # body, the same about any of its nodes, is rooted at the one with the most BC'd DOFs
-        # (the others' BCs are then most likely implied: _plan_coupled_bcs)
+        # applies a BC on either of its nodes (it eliminates none, unlike *MPC BEAM its first
+        # node), and the body, the same about any of its nodes, is rooted at the one with the most
+        # BC'd DOFs (the others' BCs are then most likely implied: _plan_coupled_bcs), as one with
+        # *MPC BEAM lines too is, at a node that is first on none (probed: the condition on the
+        # node that a line and a connector share was dropped, 49 % off)
         secs = {sec for _a, _c, sec in self._conn_beam}
         held: Dict[int, int] = {}
         for n, _d in self._conn_bc_dofs:
@@ -37239,9 +37386,9 @@ class _Constraints:
             body = {"ref": ref, "members": members, "rot": None}
             if all(anchor[m] in secs for m in members):
                 body["conn"] = True
-                new = max([ref] + members, key=lambda n: held.get(n, 0))
-                if new != ref:
-                    body["ref"], body["members"] = new, [ref] + [m for m in members if m != new]
+            new = max((n for n in [ref] + members if n not in self._mpc_first), key=lambda n: held.get(n, 0))
+            if new != ref:
+                body["ref"], body["members"] = new, [ref] + [m for m in members if m != new]
             self._mpc_bodies.setdefault(anchor[members[0]], []).append(body)
 
     def _link_mode(self, pairs: Sequence[Tuple[int, int]], what: str) -> Tuple[str, object]:
@@ -39793,7 +39940,8 @@ class _Constraints:
                         owner.setdefault((m, d), c)
         moved: set = set()
         for c in cons:
-            if c["kind"] in ("rb", "conn"):
+            if c["kind"] in ("rb", "conn") or c["kind"] == "mpc" and not any(
+                    o is c and m in self._mpc_first for (m, _), o in owner.items()):
                 moved |= self._plan_rigid_body_move(c, cards, verdict, owner)
         implied, planar3 = [], 0
         abaqus: "OrderedDict[str, List[Tuple[int, int]]]" = OrderedDict()      # the constraint -> what it eliminates
@@ -39804,15 +39952,17 @@ class _Constraints:
             c = owner[(m, d)]
             # (across the coupled axes of an ORIENTATION: the DOF that Abaqus and ccx eliminate, or not)
             across = d in c.get("across", {}).get(m, ()) and d not in c["elim"].get(m, ())
-            loose = not ok and not across and c["kind"] not in ("rb", "conn") and \
+            free = c["kind"] in ("rb", "conn") or c["kind"] == "mpc" and m not in self._mpc_first
+            loose = not ok and not across and not free and \
                 (not self._explicit_deck or self._approx or c["emit"] == "eq")
             if not ok and not loose:
                 # a *RIGID BODY's tied rotation that _plan_rigid_body_move left: _settle_dependents
                 # reorders the tie so the body follows the member's BC, as Abaqus moves it to
                 # the reference node — warned where the BCs differ or contradict its own
                 why = "across" if across else c.get("why", {}).get(d, "")
-                if not (d > 3 and c["kind"] in ("rb", "conn") and not why):
-                    self._coupled_clash.append((c["kind"], c["emit"], m, d, c["ref"], why))
+                if not (d > 3 and free and not why):
+                    self._coupled_clash.append(("conn" if free and c["kind"] == "mpc" else c["kind"], c["emit"], m, d,
+                                                c["ref"], why))
                     self._clash_dofs.add((m, d))
                 continue
             if ok and d > 3:
@@ -40251,7 +40401,7 @@ class _Constraints:
             if bad or not any(o[1] in ("move", "approx") for o in res[d]):
                 why[d] = min(bad, key=("differ", "conflict", "kind").index) if bad else ""
                 continue
-            if inexact and (not self._approx or c["kind"] == "conn"):   # (Abaqus moves no
+            if inexact and (not self._approx or c["kind"] != "rb"):     # (Abaqus moves no
                 why[d] = "approx:" + ",".join(sorted(inexact))          # connector BC)
                 continue
             for s, _state, _, need in res[d]:
@@ -40267,7 +40417,7 @@ class _Constraints:
                 taken.add((m, d))
                 if not verdict[(m, d)]:
                     self._rb_moved.append((m, d, c["ref"], frozenset(inexact), c["emit"] == "eq",
-                                           c["kind"] == "conn"))
+                                           c["kind"] != "rb"))
         return taken
 
     def _rb_step_outcome(self, c: dict, d: int, s: int) -> Tuple[str, set, Dict[int, float]]:
@@ -43462,11 +43612,24 @@ class _Constraints:
         (exit 255, a singular matrix), strips tied to each other turn 135 for 0.17, and a skin tied to a block
         comes within 3e-4 of the merged mesh (probed on 2.23 and 2.24; right with node-to-face contact).
         _plan_offset_dof_knots adds none on such nodes; those left are the ties of shells to solids
-        (_plan_offset_tie_knots), which stopped before their counterweights (_plan_offset_knot_balance)."""
-        if not self._offset_knots or not any(self._ccx_f2f(b) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")):
+        (_plan_offset_tie_knots), which stopped before their counterweights (_plan_offset_knot_balance).
+        Without such contact the results are right, and a note says what ccx prints for an eliminated DOF:
+        the mean over the section (probed: 0.0202 for 0.0296 on two of six coupling nodes).  No choice of the
+        eliminated DOFs avoids it: these are the equations of couplings whose reference node something else
+        holds or eliminates (_shy_knots changed none of 96 decks)."""
+        if not self._offset_knots:
             return
         hit = {terms[0][0] for ci, terms in self._emitted_equations(deck)
                if deck.cards[ci].step <= 0 and int(terms[0][1]) <= 3}
+        if not any(self._ccx_f2f(b) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")):
+            means = sorted(hit & self._offset_knots)
+            if means:
+                self.report.note(f"{len(means)} node(s) of shells with a section OFFSET (e.g. node {means[0]}) follow "
+                                 f"others through an *EQUATION: for the displacements it eliminates ccx prints the mean "
+                                 f"over the shell's section, which is the midsurface's and not the node's (they differ by "
+                                 f"the shell's rotation times the OFFSET's distance). The results elsewhere are not "
+                                 f"touched (probed).", once=True)
+            return
         sets = self._mesh_sets.read(deck)
         slaves = {trimmed_fields(row.split(","))[0].upper() for c in deck.model if c.keyword == "TIE" for row in c.data[:1]}
         for c in deck.model:
@@ -54444,7 +54607,9 @@ class _Output:
         written deck (a card commented out constrains nothing), with those the converter gave the
         nodes it put between such a node and its neighbour (_between), and warn as Abaqus does.
         ccx stops on a condition on an eliminated DOF; _settle_dependents would eliminate another
-        DOF and keep it, a stiffer model than Abaqus'."""
+        DOF and keep it, a stiffer model than Abaqus'.  A connector's own lines (_conn_bcs: what ties the
+        node to one the deck holds) are no condition of the deck's: they stay (probed: a HINGE from the
+        first node of an *MPC BEAM to a node held in rotation, 3.6 % off without one)."""
         if not self._inactive_bcs and not self._tied_to_one:
             return deck
         eqs = [terms for _ci, terms in self._emitted_equations(deck) if terms]
@@ -54455,6 +54620,8 @@ class _Output:
                if k in terms_on or k[0] in used and (k[0] in self._transformed or k[0] in self._rot_axes) or
                k[0] in self._held_on_tie}
         rows, states = self._written_bcs(deck)
+        mine = set(self._conn_bcs)
+        rows = [r for r in rows if ", ".join(r[1]) not in mine]
         first = next((c for c in deck.cards if c.keyword in ("STEP", "BOUNDARY")), None)    # (new node sets go there)
         over: set = set()                       # (single master nodes' own conditions go first)
         if self._tied_to_one:
@@ -58263,12 +58430,14 @@ class _PostPasses:
             rots -= {int(v) for v in card.params.values() if v and v.isdigit()}
         mine = [e for e, (_, terms) in enumerate(eqs) if any(n in rots for n, _d, _c in terms)]
         # the reduced echelon form of the equations' parts on these DOFs: those without a pivot are free
+        # (their coefficients over _turn_arms: nothing here hangs on the deck's unit of length)
         rows: List[Tuple[Tuple[int, int], Dict[Tuple[int, int], float]]] = []
+        arm = self._turn_arms({n for e in mine for n, _d, _c in eqs[e][1]})
         for e in mine:
             row: Dict[Tuple[int, int], float] = {}
             for n, d, c in eqs[e][1]:
                 if n in rots:
-                    row[(n, d)] = row.get((n, d), 0.0) + pf(c)
+                    row[(n, d)] = row.get((n, d), 0.0) + pf(c) / arm((n, d))
             size = max(map(abs, row.values()))
             for k, r in rows:
                 if row.get(k):
@@ -58316,8 +58485,20 @@ class _PostPasses:
 
     _tilts_held = False         # _held_by_tilts has looked at the deck
 
+    def _turn_arms(self, nodes: Iterable[int], local: Optional[Dict[int, int]] = None) -> Callable[[Tuple[int, int]], float]:
+        """The length by which an equation's coefficient of a DOF is divided to be compared with the others': the
+        span of ``nodes`` for a rotation (DOFs 4 to 6, or 1 to 3 of a ROT NODE and of the node that has its DOFs in
+        other axes: its twin, that of ``local`` (_with_local_nodes)), 1 for a translation."""
+        ends = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes]
+        span = max((max(x) - min(x) for x in zip(*ends)), default=0.0) or self._model_span()
+        turning = {*self._rb_rot.values(), *self._rb_rot_synth.values()}
+        for same in (self._twins, local or {}):
+            turning.update([m for n, m in same.items() if n in turning])
+        return lambda q: span if q[1] > 3 or q[0] in turning else 1.0
+
     def _held_by_tilts(self, axes: Dict[Tuple[int, int], Tuple[Vec, Vec, Vec]], taxes: Dict[int, Tuple[Vec, Vec, Vec]],
-                       spc: set, held: set, rows: List[Dict[Tuple[int, int], float]]) -> List[str]:
+                       spc: set, held: set, rows: List[Dict[Tuple[int, int], float]],
+                       arm: Callable[[Tuple[int, int]], float]) -> List[str]:
         """The lines of equations for the motions that the deck's constraints hold only by a *TRANSFORM axis
         a little off a global one (``axes``: the deck's, of the conditions on nodes where level_frame changed
         them).
@@ -58328,15 +58509,15 @@ class _PostPasses:
         freely (probed: 1e11 for 0.01).  The conditions ``spc`` (``held``: at zero in every step) and the
         equations ``rows`` (in global DOFs) are reduced with the level axes and with the deck's: what is
         nothing with the former only is an equation."""
-        level, exact = SolvedEquations([self.EQUATION_WORK]), SolvedEquations([self.EQUATION_WORK])
+        level, exact = SolvedEquations([self.EQUATION_WORK], arm), SolvedEquations([self.EQUATION_WORK], arm)
         found: List[Dict[Tuple[int, int], float]] = []
 
         def put(into: SolvedEquations, row: Dict[Tuple[int, int], float]) -> Dict[Tuple[int, int], float]:
             left = into.reduce(row) or {}
             if left:
-                big = max(map(abs, left.values()))
-                own = [q for q in left if q[0] in taxes and abs(left[q]) > 1e-3 * big]
-                into.accept(largest(own or left, lambda q: abs(left[q])), left)
+                big = into.size(left)
+                own = [q for q in left if q[0] in taxes and abs(left[q]) > 1e-3 * big * arm(q)]
+                into.accept(largest(own or left, lambda q: abs(left[q]) / arm(q)), left)
             return left
 
         def condition(k: Tuple[int, int], ax: Optional[Tuple[Vec, Vec, Vec]]) -> Dict[Tuple[int, int], float]:
@@ -58345,12 +58526,13 @@ class _PostPasses:
                            for k in sorted(spc)] + [(r, r) for r in rows]:
             left = put(exact, other)
             if not put(level, one) and left:
-                big = max(map(abs, left.values()))
-                if big > 1e-8 * max(map(abs, other.values())):
-                    found.append({q: c / big for q, c in left.items() if abs(c) > 1e-5 * big})
+                big = exact.size(left)
+                if big > 1e-8 * exact.size(other):
+                    most = max(map(abs, left.values()))
+                    found.append({q: c / most for q, c in left.items() if abs(c) > 1e-5 * big * arm(q)})
         if not found or min(level.work[0], exact.work[0]) < 0:
             return []
-        n, d = largest(found[0], lambda q: abs(found[0][q]))
+        n, d = largest(found[0], lambda q: abs(found[0][q]) / arm(q))
         what = f"{len(found)} motion(s) of the joined nodes (the first: node {n} DOF {d})"
         if spc != held or any(q[0] in taxes and q[1] <= 3 for row in found for q in row):
             self.report.warn(f"*TRANSFORM: an axis less than 1e-5 off a global one, with conditions that not every "
@@ -58363,7 +58545,7 @@ class _PostPasses:
                          f"and constraints that would hold one motion twice with exact axes. Held by "
                          f"{'an equation' if len(found) == 1 else 'equations'} here, as the deck has it. If "
                          f"that tilt is rounding, give the axes exactly: the motion is free then.", once=True)
-        return [x for row in found for x in equation_rows([(q[0], q[1], f"{c:.9g}") for q, c in by_magnitude(row)])]
+        return [x for row in found for x in equation_rows([(q[0], q[1], f"{c:.9g}") for q, c in by_magnitude(row, arm)])]
 
     # the members of two of the deck's *RIGID BODY / *KINEMATIC cards, and what tells how they are held
     _shared_members: Optional[Tuple[List[Tuple[tuple, List[int]]], Dict[int, tuple], Dict[Tuple[int, int], str],
@@ -58382,6 +58564,7 @@ class _PostPasses:
         pairs, follows, busy, taxes, transformed, spc = self._shared_members
         eqs = [{(n, d): pf(c) for n, d, c in terms} for _ci, terms in self._emitted_equations(deck)]
         xyz, probes = self.geom.nodes, []
+        ends: List[int] = []                            # (the probes and their bodies' reference nodes)
         for body, nodes in pairs:
             nodes = [n for n in nodes if n in xyz]
             if not nodes:
@@ -58390,12 +58573,13 @@ class _PostPasses:
             b = largest(nodes, lambda n: math.dist(xyz[n], xyz[a]))
             c = largest(nodes, lambda n: math.dist(xyz[n], xyz[a]) + math.dist(xyz[n], xyz[b]))
             for n in dedup([a, b, c]):
+                ends += [n, body[1], follows[n][1]]
                 rows = self._ccx_rows([(n, 1)], {n: body}, busy, taxes, transformed)
                 probes += [(n, body[1], follows[n][1], row) for (m, d), (_at, row, _whole) in rows.items()
                            if m == n and (d < 3 or not self._in_plane())]
         if not probes:
             return
-        held = SolvedEquations([self.EQUATION_WORK])
+        held = SolvedEquations([self.EQUATION_WORK], self._turn_arms(ends, self._local_nodes))
         for k in sorted(spc):
             held.last = {}
             held.accept(k, {k: 1.0})
@@ -58403,10 +58587,11 @@ class _PostPasses:
         for row in (*(row for _at, row, _whole in rows.values()), *eqs):
             left = held.reduce(row)
             if left:
-                held.accept(largest(left, lambda q: abs(left[q])), left)
+                held.accept(largest(left, lambda q: abs(left[q]) / held.arm(q)), left)
         for n, one, other, row in probes:
             left = held.reduce(row)
-            if left and sum(map(abs, left.values())) > 1e-3:        # (rounding: 4e-7 with three large couplings)
+            # (rounding: 4e-7 with three large couplings)
+            if left and sum(abs(c) / held.arm(q) for q, c in left.items()) > 1e-3:
                 self.report.warn(f"Node {n} is in two rigid constraints (*RIGID BODY, *KINEMATIC coupling), of the "
                                  f"reference nodes {other} and {one}, and nothing else joins these: ccx lets "
                                  f"such a node follow the first one only, and the second one is not attached "
@@ -58478,6 +58663,7 @@ class _PostPasses:
                             for tie in self._gen_ties if any(n in new for n, _ in tie)}
         for n, m in new.items():
             self.geom.add_node(m, self.geom.nodes[n])
+        self._local_nodes = new
         deck.insert_before(deck.cards[min(ci for ci, _ in eqs)], [
             "** abq2ccx: nodes whose DOFs 1 to 3 are the local ones of a node with a *TRANSFORM, which follows"
             " them", "*NODE"] + [
@@ -58757,7 +58943,7 @@ class _PostPasses:
                 if g in tk or abs(ax[j - 1][g - 1]) < 1e-5:
                     continue
                 total = sum(c * ax[i - 1][g - 1] for (m, i), c in coef.items() if m == n and i <= 3)
-                if abs(total) <= 1e-6 * max(abs(c) for c in coef.values()) or \
+                if abs(total) <= 1e-6 * max(abs(c) / arm(q) for q, c in coef.items()) or \
                         not later_ok(n, tk | {g}):
                     return None
                 return g
@@ -58793,6 +58979,8 @@ class _PostPasses:
         # held at zero by a BC in every step (a linear perturbation step's BCs end with it:
         # _restore_base_states frees them in the next general step)
         eq_dofs = {(n, d) for _, terms in eqs for n, d, _ in terms}
+        arm = self._turn_arms({n for n, _ in eq_dofs}.union(*(follows[n][1:3] for n, _ in eq_dofs if n in follows)),
+                              self._local_nodes)
         steps: List[Dict[Tuple[int, int], Tuple[Optional[float], str]]] = []   # each step's BCs
         held: Optional[set] = None                                               # on those
         # the emitted cards, with the deck's perturbation steps' restore that _restore_base_states
@@ -58828,7 +59016,7 @@ class _PostPasses:
                     rows.append({q: c for q, c in row.items() if c})
                 kept = {k for k in spc if frozenset([k]) not in self._conn_whole_for}
                 more = self._held_by_tilts({k: axes[k[0]] for k in own}, taxes, kept, kept & held,
-                                           rows + self._conn_whole_rows)
+                                           rows + self._conn_whole_rows, arm)
                 if more:
                     return more
             if not eqs:
@@ -58875,13 +59063,13 @@ class _PostPasses:
         # then printed 'zero coefficient on the dependent side' without end; probed on two
         # distributing couplings on one reference node).
         work = [self.EQUATION_WORK]                     # (term updates left)
-        done = SolvedEquations(work)
+        done = SolvedEquations(work, arm)
         accepted, reduce = done.rows, done.reduce
         # ... and the same in the global DOFs ccx eliminates, where a node of the equations has a
         # *TRANSFORM: two local DOFs free of each other can be one global DOF for ccx (probed: a
         # HINGE between two reference nodes, one transformed: 'zero coefficient on the dependent
         # side', 2 % off).  A BC on such a node is one of them (bounadd)
-        inside = SolvedEquations(work) if any(n in taxes for n, _ in eq_dofs) else None
+        inside = SolvedEquations(work, arm) if any(n in taxes for n, _ in eq_dofs) else None
 
         def expand(coef: Dict[Tuple[int, int], float]) -> Dict[Tuple[int, int], float]:
             out: Dict[Tuple[int, int], float] = {}
@@ -58894,14 +59082,16 @@ class _PostPasses:
         def flush(upto: int) -> None:
             for n, i, g in bc_upto(upto):
                 res = inside.reduce(expand({(n, i): 1.0})) if inside is not None else None
-                if res and abs(res.get((n, g), 0.0)) > 1e-9:
+                if res and abs(res.get((n, g), 0.0)) > 1e-9 and inside.sound((n, g), res[(n, g)]):
                     inside.accept((n, g), res)
 
         def stays(k: Tuple[int, int], g: Optional[int], res: Optional[Dict[Tuple[int, int], float]]) -> bool:
             """Whether the DOF ccx eliminates for ``k`` (``g``: ccx_pick) is left in the reduced
             equation ``res`` of global DOFs."""
-            return g is not None and (res is None or abs(res.get((k[0], g or k[1]), 0.0)) >
-                                      1e-9 * max(map(abs, res.values()), default=0.0))
+            if g is None or res is None or inside is None:
+                return g is not None
+            k = (k[0], g or k[1])
+            return abs(res.get(k, 0.0)) > 1e-9 * inside.size(res) * arm(k) and inside.sound(k, res[k])
 
         def accept(k: Tuple[int, int], g: Optional[int], src: Dict[Tuple[int, int], float],
                    res: Optional[Dict[Tuple[int, int], float]]) -> None:
@@ -58935,20 +59125,23 @@ class _PostPasses:
             """How well the equation ``coef``, ``res`` once reduced, is eliminated by its DOF ``k``: its
             coefficient's share of the largest, the smaller of the two forms'.  ccx divides by the
             first as it substitutes the equation and drops terms below 1e-10, and has the second left."""
-            return min(abs(form.get(k, 0.0)) / max(map(abs, form.values()), default=1.0) for form in (coef, res))
+            return min(abs(form.get(k, 0.0)) / arm(k) / (done.size(form) or 1.0) for form in (coef, res))
 
         def choose(able: List[Tuple[int, int]], coef: Dict[Tuple[int, int], float],
                    res: Optional[Dict[Tuple[int, int], float]], glob: Optional[Dict[Tuple[int, int], float]],
                    best: bool = False, floor: float = 1e-6) -> Optional[Tuple[int, int]]:
             """The first DOF of ``able`` that ccx can eliminate the equation ``coef`` by and that it holds
-            with a ``weight`` of ``floor`` or more, or with ``best`` the one it is eliminated best by."""
-            tops = [max(map(abs, form.values()), default=1.0) for form in (coef, res or coef)]
+            with a ``weight`` of ``floor`` or more, or with ``best`` the one it is eliminated best by.  Below 1e-4
+            only where there is no other: what rounding leaves out is divided by it (probed: a share of 8.5e-6,
+            the parts 4e-4 off)."""
+            tops = [done.size(form) or 1.0 for form in (coef, res or coef)]
 
             def share(k: Tuple[int, int]) -> float:         # (weight)
-                return min(abs(form.get(k, 0.0)) / top for form, top in zip((coef, res or coef), tops))
+                return min(abs(form.get(k, 0.0)) / arm(k) / top for form, top in zip((coef, res or coef), tops))
             if best and res:
                 able = sorted(ranked(able, share), key=lambda k: k[1] <= 3 and k[0] in shy)
-            return next((k for k in able if share(k) >= floor and stays(k, ccx_pick(k, coef), glob)), None)
+            return next((k for low in ((floor,) if best or floor > 1e-4 else (1e-4, floor)) for k in able
+                         if share(k) >= low and stays(k, ccx_pick(k, coef), glob)), None)
         # (the local translations of transformed nodes written on nodes of their own: one_each)
         twins: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
         twin_of: Dict[int, int] = {}
@@ -58984,7 +59177,7 @@ class _PostPasses:
                     continue
                 # (not by a coefficient of rounding in ``new``: probed, -1.6e-15 written there, 57 % off)
                 for k in ranked((k for k in row if weight(k, new, res) > 1e-6), lambda k: weight(k, new, res)):
-                    if k not in taken and k not in accepted and stays(k, ccx_pick(k, new), glob):
+                    if k not in taken and k not in accepted and k in core and stays(k, ccx_pick(k, new), glob):
                         return k, new
             return None, res
         unknown: List[Tuple[int, int]] = []             # equations past the work limit
@@ -59004,16 +59197,16 @@ class _PostPasses:
             except ValueError:
                 final[e] = terms
                 continue
-            tol = 1e-9 * max(abs(c) for c in coef.values())
+            tol = 1e-9 * done.size(coef)
             res = reduce(coef)
             if res is None:
                 unknown.append(dofs[0])
             else:
                 res = {q: v for q, v in res.items() if v}       # (a DOF whose terms cancel)
-                rtol = 1e-9 * max((abs(v) for v in res.values()), default=0.0)
+                rtol = 1e-9 * done.size(res)
             # (without what rounding leaves, as of an axis that is level but for its last digit: the
             # condition on the first DOF went to the one of such a term, which it held then)
-            core = {q: v for q, v in (res or {}).items() if abs(v) > rtol}
+            core = {q: v for q, v in (res or {}).items() if abs(v) > rtol * arm(q) and done.sound(q, v)}
             flat = frozenset(dofs) in self._flat_holds      # (_distributing_rows: that may be left out)
             if res is not None and all(q in held for q in core):
                 # (0 = 0 in every step)
@@ -59025,9 +59218,9 @@ class _PostPasses:
             order = ([assign[e]] if e in assign else []) + \
                 sorted(dofs, key=lambda k: (k in low, k[1] <= 3 and k[0] in shy, k[1] <= 3 and k[0] in transformed))
             able = [k for k in order if k not in taken and k not in accepted and
-                    k not in twice and abs(coef[k]) > max(tol, least(dofs[0]) * abs(coef[dofs[0]])) and
-                    (res is None or abs(res.get(k, 0.0)) > rtol)]
-            wanted = [k for k in res or () if k not in taken and k not in accepted and abs(res[k]) > rtol and
+                    k not in twice and abs(coef[k]) > arm(k) * max(
+                        tol, least(dofs[0]) * abs(coef[dofs[0]]) / arm(dofs[0])) and (res is None or k in core)]
+            wanted = [k for k in core if k not in taken and k not in accepted and
                       (k[0], ccx_pick(k, res) or k[1]) in prefer] if prefer and res else []
             # (where the reduced equation holds several local translations of one node, whose global
             # DOFs ccx's expansion would repeat, rather by one with one other equation put in: through)
@@ -59051,7 +59244,7 @@ class _PostPasses:
                     moved += 1
                 final[e] = terms
                 continue
-            able, form = [k for k in (res or {}) if k not in taken and k not in accepted and abs(res[k]) > rtol], res
+            able, form = [k for k in core if k not in taken and k not in accepted], res
             if alt is None and res is not None and not several:
                 alt = choose(able, res, res, glob)
             if alt is None and res is not None:
@@ -59062,7 +59255,7 @@ class _PostPasses:
             rel = None if alt is not None or res is None or flat else \
                 next((k for move in (False, True) for k in order + [q for q in res if q not in present]
                       if k in core and release_to(k, core, move) is not None and
-                      (k not in present or k not in twice and abs(coef[k]) > tol)),
+                      (k not in present or k not in twice and abs(coef[k]) > tol * arm(k))),
                      None)
             if alt is not None:
                 # no DOF of the equation itself is free, but the equation reduced by the
@@ -59119,14 +59312,11 @@ class _PostPasses:
         alone = {k for k in alone if k in real.rows and not any(q in real.rows for q in real.rows[k])}  # (as the deck has it)
         given_up = [k for k in real.order if k not in seen]
         theirs = set(given_up) - mine                   # (the BCs on transformed nodes)
-        arms = set(self._rb_rot.values())
-        ends = [self.geom.nodes[n] for n, _ in eq_dofs if n in self.geom.nodes]
-        span = max((max(x) - min(x) for x in zip(*ends)), default=0.0) or 1.0
 
         def size(k: Tuple[int, int], q: Tuple[int, int], c: float) -> float:
             if k in alone or k in theirs or q in spc and q[0] not in transformed:
                 return 0.0
-            return abs(c) * (span if k[1] > 3 or k[0] in arms else 1.0) / (span if q[1] > 3 or q[0] in arms else 1.0)
+            return abs(c) * arm(k) / arm(q)
         large, better = real.exchange(given_up, size, lambda q: q not in busy and q not in taken_too and (
             q[0] in transformed or q not in taken), self.LARGE_TERM)
         if worst is None and large > self.LARGE_TERM and better != set(given_up) and \
@@ -59135,7 +59325,7 @@ class _PostPasses:
         if worst is not None and prefer and (lost, large) >= (worst[0], worst[1] * (1.0 - SAME_SIZE)):
             return None, worst
         groups, stay = self._solve_cycles(final, by_dep, done, work, [ci for ci, _ in eqs], seen, bc_ev, taxes,
-                                          one_each, twins)
+                                          one_each, twins, bodily if self._nl_any else set())
         if (stay or lost) and not last:
             kept = {n for n, _ in self._tied_to_one} | {n for row in self._tie_row_dofs for n, _ in row}
             frames = {n: taxes[n] for n, d in eq_dofs if d <= 3 and n in taxes and n not in kept and
@@ -59170,9 +59360,9 @@ class _PostPasses:
         if solved:
             self.report.note(f"*EQUATION: {solved} equation(s) that hold each other's eliminated DOFs "
                              f"written solved for them: the same constraints. ccx substitutes such "
-                             f"equations into each other one term at a time and takes a coefficient "
-                             f"below 1e-10 on an eliminated DOF for zero, which the small weights of a "
-                             f"large surface reach ('*WARNING in cascade: zero coefficient on the "
+                             f"equations into each other one term at a time and takes every coefficient "
+                             f"below 1e-10 for zero, which the small weights of a large surface and long "
+                             f"levers reach ('*WARNING in cascade: zero coefficient on the "
                              f"dependent side of an equation', printed without end, or wrong "
                              f"results; probed).", once=True)
         if unknown or work[0] < 0:
@@ -59311,6 +59501,8 @@ class _PostPasses:
     # the model's size) with which they are written as they come, and the one from which on the deck is
     # flagged.  It goes squared into the stiffness (probed, joined couplings: 360 exact, 830 2e-5 off, 3.4e4 1e-3)
     LARGE_TERM, FAR_TERM = 300.0, 1e4
+    # ... and what ccx may lose of an equation on the way (cascade_loss) before it is written solved
+    MOST_LOST = 5e-7
 
     def _ccx_rows(self, wanted: Iterable[Tuple[int, int]], follows: Dict[int, tuple], busy: Dict[Tuple[int, int], str],
                   taxes: Dict[int, Tuple[Vec, Vec, Vec]], transformed: set
@@ -59373,8 +59565,9 @@ class _PostPasses:
                     for i, row in enumerate(rows):
                         f = row.get(k, 0.0)
                         if i != j and f:
-                            rows[i] = {q: v for q in dedup([*row, *rows[j]]) if q != k
-                                       for v in [row.get(q, 0.0) - f * rows[j].get(q, 0.0)] if abs(v) > 1e-12}
+                            rows[i] = {q: a - b for q in dedup([*row, *rows[j]]) if q != k
+                                       for a, b in [(row.get(q, 0.0), f * rows[j].get(q, 0.0))]
+                                       if abs(a - b) > 1e-12 * (abs(a) + abs(b))}
                 heads = own
             else:
                 heads = [(m, d) for d in sorted(dofs)]
@@ -59387,10 +59580,11 @@ class _PostPasses:
     @staticmethod
     def _ccx_mpcs(eqs: Sequence[Tuple[Tuple[int, int, int], Sequence[Tuple[int, int, str]]]],
                   fixed: Dict[Tuple[int, int], tuple], held: Sequence[Tuple[int, int, int]],
-                  taxes: Dict[int, Tuple[Vec, Vec, Vec]]) -> List[Tuple[int, List[Tuple[Tuple[int, int], float]]]]:
+                  taxes: Dict[int, Tuple[Vec, Vec, Vec]], every: bool = False
+                  ) -> List[Tuple[int, List[Tuple[Tuple[int, int], float]]]]:
         """The linear constraints as ccx has them once it has read the deck, in its order and in the
         global DOFs it substitutes in: (the place in ``eqs``, or -1 for one ccx makes itself; the terms on
-        DOFs that a constraint eliminates, its own first).  ``eqs``: (place in the deck, terms) of
+        DOFs that a constraint eliminates, or ``every`` term, its own first).  ``eqs``: (place in the deck, terms) of
         each equation; ``fixed``: the constraints of the rigid bodies and kinematic couplings
         (_ccx_rows, in global DOFs); ``held``: (card, node, DOF) of the first *BOUNDARY on each local
         translation of a node with a *TRANSFORM, an equation too for ccx; ``taxes``: those nodes'
@@ -59417,17 +59611,17 @@ class _PostPasses:
                 return [((n, d), c)]
             ax = taxes[n][d - 1]
             return [((n, i), c * ax[i - 1]) for i in (g, g % 3 + 1, (g + 1) % 3 + 1)
-                    if (abs(ax[i - 1]) >= 1e-5 or i == g) and (n, i) in used]
+                    if (abs(ax[i - 1]) >= 1e-5 or i == g) and (every or (n, i) in used)]
         out: List[Tuple[int, List[Tuple[Tuple[int, int], float]]]] = []
         for (_, e, k), head in zip(order, heads):
             if e >= 0:
                 own, *rest = eqs[e][1]
                 row = seen(own[0], own[1], pf(own[2]), head[1])
                 for n, d, c in rest:
-                    if (n, d) in used or n in nodes and n in taxes and d <= 3:
+                    if every or (n, d) in used or n in nodes and n in taxes and d <= 3:
                         row += seen(n, d, pf(c), d)
             elif e == -1:
-                row = [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and q in used]
+                row = [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and (every or q in used)]
             else:
                 row = seen(k[0], k[1], 1.0, head[1])
             out.append((max(e, -1), row))
@@ -59436,7 +59630,7 @@ class _PostPasses:
     def _solve_cycles(self, final: List[Optional[List[Tuple[int, int, str]]]], by_dep: Dict[Tuple[int, int], int],
                       solved: SolvedEquations, work: List[int], at: Sequence[int], fixed: Dict[Tuple[int, int], tuple],
                       held: Sequence[Tuple[int, int, int]], taxes: Dict[int, Tuple[Vec, Vec, Vec]],
-                      one_each: Callable, twins: Dict[Tuple[int, int], int]
+                      one_each: Callable, twins: Dict[Tuple[int, int], int], stiff: set
                       ) -> Tuple[List[List[Tuple[int, int]]], List[Tuple[int, int]]]:
         """Write the equations of ``final`` that hold each other's eliminated DOFs, directly or
         through others (``by_dep``: the DOF -> its equation) or through the constraints ccx makes
@@ -59457,6 +59651,8 @@ class _PostPasses:
         before the others.  A group that ccx does not get
         through solved either is written in the form it gets furthest with: as it was, scaled to 1 on the
         coefficient the others leave on the eliminated DOF (``solved.left``), or solved.
+        An equation that only leads to others is written solved with them where the terms that ccx drops on
+        the way would show (cascade_loss), but not those of the DOFs ``stiff``.
         Returns (the eliminated DOFs of each group written solved, those of the groups ccx does not
         get through)."""
         dep_of = {e: k for k, e in by_dep.items()}
@@ -59468,13 +59664,14 @@ class _PostPasses:
         news: set = set()                               # ... and those written anew since
         faint: Dict[int, float] = {}                    # an equation that begins with a small coefficient -> it
         stay: List[Tuple[int, int]] = []
+        lossy = True                                    # (what ccx drops is not looked at yet)
 
-        def model() -> Tuple[list, Dict[Tuple[int, int], int]]:
+        def model(every: bool = False) -> Tuple[list, Dict[Tuple[int, int], int]]:
             """The constraints as ccx has them, and which one eliminates a DOF."""
             place = [e for e, terms in enumerate(final) if terms]
             eqs = [((at[e], e, 0), final[e]) for e in place] +                 [((first, -1, j), [(m, d, "1."), (n, d, "-1.")]) for j, ((n, d), m) in enumerate(twins.items())]
             rows = [(place[e] if 0 <= e < len(place) else -1, row)
-                    for e, row in self._ccx_mpcs(eqs, fixed, held, taxes)]
+                    for e, row in self._ccx_mpcs(eqs, fixed, held, taxes, every)]
             return rows, {row[0][0]: i for i, (_, row) in enumerate(rows)}
 
         def left(rows: list, index: Dict[Tuple[int, int], int], group: Iterable[int], small: float = 1e-3) -> float:
@@ -59486,7 +59683,7 @@ class _PostPasses:
                 todo += new
             if any(rows[i][0] < 0 and not fixed.get(rows[i][1][0][0], (0, 0, True))[2] for i in seen):
                 return 0.0                              # (ccx holds it in other terms)
-            size = cascade_left([rows[i][1] for i in sorted(seen)], small)
+            size = cascade_left([rows[i][1] for i in sorted(seen)], small, solved.arm)
             if not size:
                 faint.update((rows[i][0], rows[i][1][0][1]) for i in seen if rows[i][0] in dep_of and
                              rows[i][0] not in faint and 1e-9 < abs(rows[i][1][0][1]) < 1e-2)
@@ -59507,16 +59704,26 @@ class _PostPasses:
                         v = c * a
                         row[q] = row.get(q, 0.0) + v
                         size[q] = max(size.get(q, 0.0), abs(v))
-                least = 1e-13 * max(map(abs, row.values()), default=0.0)
-                new[k] = {q: v for q, v in row.items() if abs(v) > max(1e-9 * size[q], least)}
+                least = 1e-13 * solved.size(row)
+                new[k] = {q: v for q, v in row.items() if abs(v) > max(1e-9 * size[q], least * solved.arm(q))}
                 if work[0] < 0:
                     return False
             for k in deps:
                 e = by_dep[k]
                 before.setdefault(e, final[e])
                 news.add(e)
-                final[e] = one_each([(k[0], k[1], "1.")] + [(n, d, f"{-c:.13g}") for (n, d), c in by_magnitude(new[k])])
+                final[e] = one_each([(k[0], k[1], "1.")] + [(n, d, f"{-c:.13g}") for (n, d), c in by_magnitude(new[k], solved.arm)])
             return True
+
+        def chain(k: Tuple[int, int]) -> frozenset:
+            """The equation of ``k`` and all that it leads to."""
+            es, todo = {by_dep[k]}, [k]
+            while todo:
+                for q in solved.rows[todo.pop()]:
+                    if q in by_dep and by_dep[q] not in es:
+                        es.add(by_dep[q])
+                        todo.append(q)
+            return frozenset(es)
 
         def scaled(e: int) -> List[Tuple[int, int, str]]:
             return [(n, d, f"{pf(c) / solved.left[dep_of[e]]:.13g}") for n, d, c in before[e]]
@@ -59568,8 +59775,18 @@ class _PostPasses:
                 news |= es
                 if best < 1e-4:
                     stay += [dep_of[e] for e in sorted(es) if dep_of[e] not in stay]
-            if not bad:
+            if not bad and not lossy:
                 break
+            if not bad:
+                lossy = False
+                rows, _ = model(True)
+                loss = cascade_loss([row for _, row in rows], solved.arm)
+                for es in [chain(dep_of[e]) for (e, _), x in zip(rows, loss) if x > self.MOST_LOST and e in dep_of]:
+                    if stiff.isdisjoint(dep_of[e] for e in es) and tried.isdisjoint(es) and not any(es <= g for g in groups):
+                        more = es.union(*[g for g in groups if g & es])
+                        if not solve(more):
+                            break
+                        groups[more] = None
         done = [[dep_of[e] for e in sorted(g)] for g in groups if not any(g < h for h in groups)]
         return [g for g in done if not any(by_dep[k] in tried for k in g)], stay
 
@@ -60964,6 +61181,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # and the rigid bodies of the BEAM lines by the card they are emitted with
         self._mpc_plan: Dict[Tuple[int, int], Tuple[str, object]] = {}
         self._mpc_bodies: Dict[int, List[dict]] = {}
+        self._mpc_first: set = set()              # the first nodes of the *MPC BEAM lines, which Abaqus eliminates
         # (id(card), line) -> [(why, node pair)] for the line's pairs that are commented out
         self._mpc_refused: Dict[Tuple[int, int], List[Tuple[str, Tuple[int, int]]]] = {}
         # node with a *TRANSFORM -> its twin: a new node without one that follows it (u_twin =
@@ -60980,6 +61198,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._embedded_elems: set = set()
         self._gen_ties: set = set()                # the rotation ties the converter writes
         self._local_ties: set = set()              # ... those on the nodes of _with_local_nodes
+        self._local_nodes: Dict[int, int] = {}    # node with a *TRANSFORM -> its node of _with_local_nodes
         # id(*PRE-TENSION SECTION of a truss / beam cut) -> {elem, node (its last node), copy
         # (that node's copy, the element's end now), pt (pre-tension node), normal, line}
         self._pt_cuts: Dict[int, dict] = {}

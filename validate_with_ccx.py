@@ -1071,7 +1071,7 @@ def facing_plates_deck(n, link):
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"), faces, weights
 
 
-def joined_couplings_decks(n, faces, kinds, link, turned=()):
+def joined_couplings_decks(n, faces, kinds, link, turned=(), length=1., reach=1., hinge=()):
     """(Abaqus deck, reference deck): a block of n[0] x n[1] x n[2] elements on springs, or two such
     blocks one above the other (``faces`` "facing"), with a coupling on each of two sets of its nodes:
     the opposite, the adjacent, the same faces, a face and a part of it, two parts of one that share a
@@ -1080,8 +1080,10 @@ def joined_couplings_decks(n, faces, kinds, link, turned=()):
     and 90003; ``turned``: those with a *TRANSFORM.  Forces off the middle, and a moment on the
     reference node of the first *DISTRIBUTING coupling.  The reference deck has the constraints written
     out as equations on the nodes of the sets, and the moment as the forces it puts on that
-    coupling's (its rotation is their mean motion)."""
-    m, size = [k + 1 for k in n], (3., 2., 1.2)
+    coupling's (its rotation is their mean motion).  ``length``: how many of the length units make one of
+    those above (1000: a model in m, written in mm); ``reach``: how much farther out the reference nodes lie.
+    ``hinge``: the DOFs of 90001 held, which a HINGE joins to a node 90009 that is first on an *MPC BEAM to 90002."""
+    m, size = [k + 1 for k in n], [length * a for a in (3., 2., 1.2)]
     label = lambda b, i, j, k: 20000 * b + m[0] * (m[1] * k + j) + i + 1                           # noqa: E731
     xyz, on = {}, ({}, {}, {})[:len(kinds)]
     x0, x1 = n[0] // 3, n[0] - n[0] // 3
@@ -1096,14 +1098,14 @@ def joined_couplings_decks(n, faces, kinds, link, turned=()):
     blocks = (0, 1) if faces == "facing" else (0,)
     for b, k, j, i in itertools.product(blocks, *map(range, m[::-1])):
         q = label(b, i, j, k)
-        xyz[q] = (size[0] * i / n[0], size[1] * j / n[1], size[2] * k / n[2] + 2. * b)
+        xyz[q] = (size[0] * i / n[0], size[1] * j / n[1], size[2] * k / n[2] + 2. * length * b)
         for members, inside in zip(on, take):
             if inside(b, i, j, k):
                 members[q] = xyz[q]
     refs = {90001: (1.1, 0.9, 1.5 if faces == "facing" else -0.6),
             90002: {"facing": (1.7, 1.2, 1.8), "opposite": (1.2, 0.9, 1.7), "adjacent": (1.7, -0.4, 0.5)}.get(faces, (2.1, 0.7, -0.4)),
             90003: (-0.5, 0.8, 0.4)}
-    refs = dict(list(refs.items())[:len(kinds)])
+    refs = {q: tuple(length * reach * a for a in x) for q, x in list(refs.items())[:len(kinds)]}
     head = "*NODE, NSET=NALL\n" + "".join(f"{q}, {x[0]:.12g}, {x[1]:.12g}, {x[2]:.12g}\n" for q, x in xyz.items())
     head += "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "".join(
         f"{label(b, i, j, k)}, " + ", ".join(str(label(b, i + p, j + q, k + r)) for r in (0, 1)
@@ -1112,8 +1114,8 @@ def joined_couplings_decks(n, faces, kinds, link, turned=()):
     ends = [label(b, i, j, n[2] if b == blocks[-1] else 0) for b in blocks for i, j in ((n[0], n[1]), (0, n[1]), (n[0], 0))]
     for d in (1, 2, 3):
         head += (f"*ELEMENT, TYPE=SPRING1, ELSET=G{d}\n" + "".join(f"{50000 + 1000 * d + e}, {q}\n" for e, q in enumerate(ends))
-                 + f"*SPRING, ELSET=G{d}\n{d}\n{3. + d}\n")
-    head += "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+                 + f"*SPRING, ELSET=G{d}\n{d}\n{(3. + d) / length}\n")
+    head += f"*MATERIAL, NAME=M\n*ELASTIC\n{1000. / length ** 2}, 0.3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
     cards, rows = "*NODE\n" + "".join(f"{q}, {x[0]}, {x[1]}, {x[2]}\n" for q, x in refs.items()), []
     unit = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
     for c, (kind, (r, x), members) in enumerate(zip(kinds, refs.items(), on)):
@@ -1123,14 +1125,23 @@ def joined_couplings_decks(n, faces, kinds, link, turned=()):
              + ("*DISTRIBUTING\n" if kind == "D" else "*KINEMATIC\n1, 3\n"))
         rows += follow_rows(r, x, members, unit) if kind in "RK" else \
             distributing_rows(r, x, members, dict.fromkeys(members, 1.0))
-    moment, at, pull = {4: 2., 5: -1.5, 6: 3.}, 90001 + kinds.index("D"), {}
+    moment, at, pull = {4: 2. * length, 5: -1.5 * length, 6: 3. * length}, 90001 + kinds.index("D"), {}
     for r in rows:                              # (the coupling's rows of its rotation)
         for d, v in moment.items():
             if r.get((at, d)) and not any(q[0] == at and q[1] != d for q in r) and len(r) > 2:
                 for q, c in r.items():
                     if q[0] != at:
                         pull[q] = pull.get(q, 0.0) - v * c / r[at, d]
-    rows += follow_rows(90001, refs[90001], {r: x for r, x in refs.items() if r != 90001}, unit, True)
+    if hinge:                                   # (the same rotations but about (0.6, 0, 0.8))
+        at9 = (-0.5, 0.8, 0.4)
+        cards += "*NODE\n90009, -0.5, 0.8, 0.4\n"
+        link += ("*MPC\nBEAM, 90009, 90002\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=J\n"
+                 "60001, 90001, 90009\n*CONNECTOR SECTION, ELSET=J\nHINGE,\nO,\n*BOUNDARY\n" + "".join(f"90001, {d}\n" for d in hinge))
+        rows += follow_rows(90002, refs[90002], {90009: at9}, unit, True) + follow_rows(90001, refs[90001], {90009: at9}, unit)
+        rows += [{(q, e + 4): s * c for q, s in ((90009, 1.), (90001, -1.)) for e, c in enumerate(v) if c}
+                 for v in ((0., 1., 0.), (-0.8, 0., 0.6))] + [{(90001, d): 1.} for d in hinge]
+    else:
+        rows += follow_rows(90001, refs[90001], {r: x for r, x in refs.items() if r != 90001}, unit, True)
     if turned:                                  # (the moment along those axes, where its node has them)
         a, b = (-0.36, 0.48, 0.8), (0.8, 0.6, 0.)
         link += "*NSET, NSET=NT\n" + "".join(f"{q},\n" for q in turned) + "*TRANSFORM, NSET=NT\n-0.36, 0.48, 0.8, 0.8, 0.6, 0.\n"
@@ -1143,9 +1154,9 @@ def joined_couplings_decks(n, faces, kinds, link, turned=()):
             + "".join(f"{q}, {d}, {v:.12g}\n" for (q, d), v in pull.items() if v) + end)
 
 
-def joined_plane_couplings_decks(typ):
+def joined_plane_couplings_decks(typ, link="BEAM"):
     """(Abaqus deck, reference deck): a ring's section of 2 x 2 ``typ`` elements, *DISTRIBUTING couplings
-    on its inner and outer edges, their reference nodes joined by an *MPC BEAM; the reference deck
+    on its inner and outer edges, their reference nodes joined by an *MPC BEAM (or ``link``: PIN); the reference deck
     has the constraints in the plane 1-2 written out as equations on the nodes of the two edges."""
     xyz = {3 * j + i + 1: (1. + i, float(j), 0.) for j in range(3) for i in range(3)}
     refs, edges = {100: (1.5, 0.8, 0.), 101: (3.4, 1.3, 0.)}, ((1, 4, 7), (3, 6, 9))
@@ -1163,11 +1174,12 @@ def joined_plane_couplings_decks(typ):
         for d, lever in ((1, mid[1] - x[1]), (2, x[0] - mid[0])):       # mean motion + rotation x arm
             rows.append({(r, d): -1.0, **{q: lever * c + (q[1] == d) / len(ns) for q, c in turn.items()}})
         rows.append({(r, 6): -1.0, **turn})
-    rows += follow_rows(100, refs[100], {101: refs[101]}, ((1., 0., 0.), (0., 1., 0.)), True)
+    rows += follow_rows(100, refs[100], {101: refs[101]}, ((1., 0., 0.), (0., 1., 0.)), True) if link == "BEAM" else \
+        [{(101, d): 1.0, (100, d): -1.0} for d in (1, 2)]
     rows = [{q: c for q, c in r.items() if q[1] in (1, 2, 6) and c} for r in rows]
     step = ("*STEP\n*STATIC\n*BOUNDARY\n5, 1, 2\n2, 1\n*CLOAD\n8, 1, 2.\n9, 2, -3.\n1, 2, 2.\n"
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
-    return (head + cards + "*MPC\nBEAM, 101, 100\n" + step,
+    return (head + cards + f"*MPC\n{link}, 101, 100\n" + step,
             head + equations_on([r for r in rows if len(r) > 1], set(edges[0] + edges[1])) + step)
 
 
@@ -16285,7 +16297,17 @@ def check_joined_couplings(ccx, env, tmp, shared):
             "*NODE\n90009, 1.1, 0.9, -0.6\n*MPC\nTIE, 90009, 90001\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n" +
             "".join(f"*ELEMENT, TYPE=CONN3D2, ELSET=J{e}\n6000{e}, 90002, 90009\n*CONNECTOR SECTION, ELSET=J{e}\n{typ},\nO,\n"
                     for e, typ in ((1, "JOIN"), (2, "ALIGN"))) + held), 1e-6))
+    # (a HINGE to the first node of an *MPC BEAM, the other end held in a rotation it ties: that one was lost)
+    runs += [("HINGE held in " + " ".join(map(str, held)), joined_couplings_decks((4, 3, 1), "adjacent", "DD", "", hinge=held), 1e-6)
+             for held in ((5,), (4, 5, 6))]
+    # (in mm, the reference nodes 10 to 60 m off: a rotation's coefficient is a lever arm there, and next to those of
+    # 1e4 and more the true ones were left out as rounding)
+    runs += [(f"{faces} {kinds} in mm" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
+        (4, 3, 1), faces, kinds, "*MPC\nBEAM, 90002, 90001\n*MPC\nBEAM, 90003, 90001\n", [90000 + q for q in turned], 1000., reach), 1e-6)
+        for faces, kinds, turned, reach in (("opposite", "DDD", (), 10.), ("adjacent", "DKD", (1, 2), 30.))]
     runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
+    # (two nodes joined by an *MPC PIN: each section free to turn on its own, and out of the plane, which stopped ccx)
+    runs += [(typ + " PIN", joined_plane_couplings_decks(typ, "PIN"), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     for label, decks, least in runs:
         res = []
         for tag, text in zip(("src", "ref"), decks):
@@ -16323,6 +16345,30 @@ def check_joined_couplings(ccx, env, tmp, shared):
         good = u is not None and not conv.reduced_physics and all(abs(u[q - 1] / x - 1) < 1e-4 for q, x in dofs.items())
         ok = ok and good
         out.append(f"{typ} on springs {status if u is None else f'{u[1]:.5g}'} (-0.01)" + ("" if good else " (off)"))
+    # ... and one held in the plane, with a spring on one of two pinned nodes: as with the spring's force there. That
+    # node's motion out of the plane, which no equation of a *DISTRIBUTING coupling held, stopped ccx (exit 255)
+    for typ in ("CPE4", "CAX4"):
+        text, u, flags = joined_plane_couplings_decks(typ, "PIN")[0], {}, set()
+        for tag in ("spring", "force"):
+            card = "*ELEMENT, TYPE=SPRING1, ELSET=G2\n702, 100\n*SPRING, ELSET=G2\n2\n100.\n*NSET, NSET=NALL\n100\n*STEP\n"
+            path = os.path.join(tmp, f"joined_{typ}_pin_{tag}.inp")
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text.replace("*STEP\n", card) if tag == "spring" else
+                         text.replace("*CLOAD\n", f"*CLOAD\n100, 2, {-100. * u['spring'][100][1]:.8g}\n"))
+            _, conv = convert(path, path[:-4] + "_now.inp")
+            flags |= set(conv.reduced_physics)
+            d, status, _ = run_ccx(ccx, env, path[:-4] + "_now.inp")
+            u[tag] = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+            shutil.rmtree(d, ignore_errors=True)
+            if not u[tag]:
+                break
+        err = math.inf
+        if u.get("force"):
+            err = max(abs(a - b) for q, v in u["force"].items() for a, b in zip(v, u["spring"][q])) / \
+                max(abs(a) for v in u["force"].values() for a in v)
+        good = err < 1e-5 and not flags
+        ok = ok and good
+        out.append(f"{typ} PIN with a spring {err:.1e}" + ("" if good else f" (off, {status})"))
     print(f"{'PASS' if ok else 'FAIL'}  joined_couplings (against the constraints written out, largest difference, of the "
           f"largest displacement): " + ", ".join(out))
     return 0 if ok else 1
@@ -24201,10 +24247,16 @@ def check_kinematic_rotation_only(ccx, env, tmp, shared):
                   f"from the flat strip's answer turned the same way")
         failures += 0 if ok else 1
         # the moment on a second node that a link joins to the reference node: the same strip.  The turn about
-        # the shells' normal, free on both nodes, stopped ccx under NLGEOM (exit 201)
+        # the shells' normal, free on both nodes, stopped ccx under NLGEOM (exit 201), also with springs on the
+        # second node alone, about which the two still turn freely (they carry nothing here)
+        kin = "*NSET, NSET=NKL\n{}\n*SURFACE, TYPE=NODE, NAME=SKL\nNKL, 1.\n*COUPLING, CONSTRAINT NAME=CKL, REF NODE={}, SURFACE=SKL\n" \
+              "*KINEMATIC\n1, 6\n"
         links = (("BEAM", 0.0, "*MPC\nBEAM, 901, 900\n"), ("BEAM, the other way round", 0.0, "*MPC\nBEAM, 900, 901\n"),
                  ("equations", 0.0, "".join(f"*EQUATION\n2\n901, {d}, 1., 900, {d}, -1.\n" for d in (4, 5, 6))),
-                 ("BEAM, tilted", 30.0, "*MPC\nBEAM, 901, 900\n"))
+                 ("BEAM, tilted", 30.0, "*MPC\nBEAM, 901, 900\n"),
+                 ("KINEMATIC", 0.0, kin.format(901, 900)), ("KINEMATIC, the other way round", 0.0, kin.format(900, 901)),
+                 ("BEAM, on springs", 0.0, "*MPC\nBEAM, 901, 900\n" + "".join(
+                     f"*ELEMENT, TYPE=SPRING1, ELSET=GJ{d}\n80{d}, 901\n*SPRING, ELSET=GJ{d}\n{d}\n5.\n" for d in (1, 2, 3))))
         worst, shown = 0.0, []
         for k, (name, deg, link) in enumerate(links):
             text = krot_strip_deck(nlgeom=nl, moment=(5, m), tilt=math.radians(deg))

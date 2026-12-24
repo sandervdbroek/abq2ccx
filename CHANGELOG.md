@@ -191,7 +191,11 @@ entries. The GitHub release notes use the same section. A version with many chan
     of the equations once they are all put into each other (2e4: 2e-5 off, 3e4: 1e-3 off). The converter
     works these out, and where one is above 300 it eliminates other degrees of freedom: three joined
     couplings on overlapping surfaces, each with a `*TRANSFORM` on its reference node, are within 1e-6
-    (5 % off before). If one above 1e4 stays, it says so and sets the reduced-physics flag. Under
+    (5 % off before). If one above 1e4 stays, it says so and sets the reduced-physics flag. A rotation's
+    coefficient is a lever arm, so it is compared over the size of the model: a deck in mm has the same degrees of
+    freedom eliminated as the same one in m. On the way ccx also drops every term below 1e-10. With weights over six
+    decades, or levers of 200 times the surface, up to 8e-5 of the displacements is lost with them, so the equations
+    are written solved there too (5e-7 or less). Under
     `NLGEOM`, equations in a circle through a rigid body are linear in its rotation: warned of and
     flagged. A distributing coupling of 100 nodes or more whose reference node something other than a
     load uses gets nodes that stand for groups of the surface's nodes, 8 at a time: the constraint is
@@ -205,8 +209,8 @@ entries. The GitHub release notes use the same section. A version with many chan
     and z, which do not exist there, stopped ccx in two cases: a coupling joined to another one or to a
     rigid body ("dependent side of a MPC and a SPC"), and a spring on the reference node (exit 255).
     Both now give the result of the constraints written out, to ccx's own accuracy on such elements.
-    Where a rigid link, a tie or equations join the reference node to others, those motions are set to
-    zero, in plane models too: left free, a spring at the other node stopped ccx (exit 255). A body that
+    Those motions of the reference node are set to zero, in plane models too: left free, a spring at a node
+    joined to it, by an `*MPC` `PIN` too, stopped ccx (exit 255). A body that
     such a spring alone holds now moves by force / stiffness. ccx can still stop on a spring at the reference
     node of a rigid body or a kinematic coupling in a 2-D model: warned, with what to hold.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
@@ -233,7 +237,15 @@ entries. The GitHub release notes use the same section. A version with many chan
     instead.
     Where such couplings hold shell nodes and lead to nodes without elements only, the turn about the
     shells' normal, which nothing resists in ccx, is held on the joined nodes as it was on a single one:
-    free, it stopped ccx in `NLGEOM` and `*DYNAMIC` steps. A moment about that normal is lost: flagged.
+    free, it stopped ccx in `NLGEOM` and `*DYNAMIC` steps. Where a full kinematic coupling is the link, the hold
+    is on that one's reference node (on the coupled node it was dropped again, with a warning on the deck's
+    conditions); about an axis off the global ones it is warned of and flagged instead. So it is where a spring, a mass, an `*MPC` `PIN` or an
+    equation acts on the displacements of one of these nodes, about which they still turn freely; where another
+    coupling or a node of the shell joined to them may resist the turn, it is left free, warned of and flagged. A
+    moment about that normal is lost: flagged. In a `*DYNAMIC` step ccx does not move a node that only a mass and a
+    rigid link hold (23 % off): warned of and flagged there. Under `NLGEOM` ccx gets through very slowly, or stops,
+    where a rigid link leads from there to a node that an `*MPC` `PIN` or an equation ties to the structure and
+    that is not the link's reference node (248 increments for 4): warned of and flagged, with the cure.
   * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
@@ -244,6 +256,11 @@ entries. The GitHub release notes use the same section. A version with many chan
     ignores a `*BOUNDARY` on a node that an `*MPC` line, an equation or a coupling eliminates, and so does
     the converter; the equations of a connector to such a node still took it as held at zero. They now
     follow the node.
+  * *Conditions on a node that an `*MPC` `BEAM` and a rigid connector share.* Abaqus eliminates the first node of the
+    `*MPC` line only. The converter took all but one of the nodes that such lines and `BEAM` or `WELD` connectors
+    join for first nodes and dropped their conditions with a warning (displacements 4 times the right ones). It
+    now keeps the conditions on the others: the node with most of them carries the rigid body, and those on
+    further nodes move there where that is the same constraint.
   * *Rotations that nothing decides.* Two reference nodes joined in a rotation about a skew axis that both
     couplings release, or a node of which a hinge and an equation hold two rotations, left ccx a
     rotation without stiffness: it stopped without a message (exit 255), where Abaqus solves around the

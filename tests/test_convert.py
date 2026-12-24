@@ -5497,6 +5497,58 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
     assert "*KINEMATIC rotation-only coupling" in rep.reduced
 
 
+def test_kinematic_rotation_only_coupling_with_things_on_a_joined_node():
+    # the turn about the shells' normal goes through a point where a spring, a mass, a PIN or an equation acts on the
+    # displacements of a joined node: nothing resists it, and free it stopped ccx (NLGEOM, *DYNAMIC), without a warning
+    native = S4.replace("*Elastic\n1000.,0.3\n", "*Elastic\n1000.,0.3\n*Density\n1e-6\n") + (
+        "*Surface, type=node, name=RS\nR\n*Coupling, constraint name=C, ref node=100, surface=RS\n*Kinematic\n4, 6\n"
+        "*Node\n200,2.5,0.5,0\n300,4,0.5,0\n*MPC\nBEAM, 200, 100\n")
+    step = "*Step, nlgeom\n*Static\n*Boundary\n1,1,6\n4,1,6\n*Cload\n100,5,2.\n*End Step\n"
+    left = "drilling rotation of a rotation-only coupling of shell nodes left free"
+    held = lambda body: [l for l in _bc_lines(body) if int(l.split(",")[0]) > 300]                  # noqa: E731
+    spring = "*Element, type=SPRING1, elset=X\n{}*Spring, elset=X\n2\n5.\n"
+    for extra in ("", spring.format("70, 200\n"), "*Element, type=MASS, elset=X\n70, 200\n*Mass, elset=X\n1e-6\n",
+                  "*MPC\nPIN, 300, 200\n", "*Equation\n2\n300,2,1.,200,2,-1.\n"):
+        body, conv, _ = convert_str(native + extra + step)
+        assert [l.split(",")[1:] for l in held(body)] == [["3", "3"]] and not conv.reduced_physics, extra
+    # points off one line resist it: no hold, and nothing is left free
+    body, conv, _ = convert_str(native + "*Node\n301,5,1,0\n*MPC\nBEAM, 301, 100\n"
+                                + spring.format("70, 200\n71, 100\n72, 301\n") + step)
+    assert not held(body) and left not in conv.reduced_physics
+    # a node of the shell tied to it may: not held, and said so in the steps in which ccx can stop
+    for steps, said in ((step, True), (step.replace(", nlgeom", ""), False)):
+        body, conv, rep = convert_str(native + "*MPC\nTIE, 200, 2\n" + steps)
+        assert not held(body) and (left in conv.reduced_physics) == said == ("may resist it" in " ".join(rep.text().split()))
+    # a mass on the free end of the link: ccx does not move a node that no other element holds
+    alone = "mass on a rigid link that nothing holds in a dynamic step (ccx does not move it)"
+    mass = "*Element, type=MASS, elset=X\n70, 200\n*Mass, elset=X\n1e-6\n"
+    dyn = step.replace("*Static", "*Dynamic\n0.01, 0.1")
+    assert alone in convert_str(native + mass + dyn)[1].reduced_physics
+    assert alone not in convert_str(native + mass + step)[1].reduced_physics
+    # a full kinematic coupling as the link: its reference node carries the turn on DOFs 4-6 and is held there (the
+    # hold on the coupled node went as a condition that the coupling eliminates, with a warning on the deck)
+    free = native.replace("*MPC\nBEAM, 200, 100\n", "*Surface, type=node, name=KS\n{}\n*Coupling, constraint name=K, ref node={}, "
+                                                    "surface=KS\n*Kinematic\n1, 6\n")
+    for coupled, ref in ((100, 200), (200, 100)):
+        for at in (100, 200):
+            body, conv, rep = convert_str(free.format(coupled, ref) + step.replace("100,5", f"{at},5"))
+            assert f"{ref},6,6" in _bc_lines(body) and not conv.reduced_physics and "*BOUNDARY dropped" not in rep.text()
+    # ... not about an axis off the global ones: said so
+    tilted = free
+    for flat, off in (("3,1,1,0", "3,1,0.8,0.6"), ("4,0,1,0", "4,0,0.8,0.6"), ("6,2,1,0", "6,2,0.8,0.6")):
+        assert flat in tilted
+        tilted = tilted.replace(flat, off)
+    for coupled, ref in ((100, 200), (200, 100)):
+        assert left in convert_str(tilted.format(coupled, ref) + step)[1].reduced_physics
+    # a body that ties to the structure at another node than its reference node: ccx converges slowly under NLGEOM
+    slow = "rigid body tied to the structure at a node other than its reference node under NLGEOM (ccx may stop)"
+    for link, bad in (("BEAM, 200, 100", True), ("BEAM, 100, 200", False)):
+        for tie, more in (("*MPC\nPIN, 200, 2\n", True), ("*Equation\n2\n2,1,1.,200,1,-1.\n", True), (spring.format("70, 200\n"), False)):
+            for steps, nl in ((step, True), (step.replace(", nlgeom", ""), False)):
+                body, conv, _ = convert_str(native.replace("BEAM, 200, 100", link) + tie + steps)
+                assert (slow in conv.reduced_physics) == (bad and more and nl), (link, tie, nl)
+
+
 def _bc_lines(body):
     """The *BOUNDARY data lines of a converted deck, blanks removed."""
     out, inside = [], False
@@ -15862,7 +15914,8 @@ def test_distributing_coupling_as_equations():
 
 
 def test_distributing_coupling_in_a_plane_model():
-    # a 2-D model: translations 1-2 and the rotation 6 only; edge weights are lengths x thickness
+    # a 2-D model: translations 1-2 and the rotation 6 only; edge weights are lengths x thickness.
+    # The reference node's motions out of the plane, which nothing resists, are held
     deck = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 2., 0.\n4, 0., 1.\n5, 1., 1.\n6, 2., 1.\n100, 0.8, 1.6\n"
             "*Element, type=CPS4, elset=E\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n*Solid Section, elset=E, material=M\n0.5\n"
             "*Material, name=M\n*Elastic\n1000., 0.3\n*Surface, name=T\nE, S3\n"
@@ -15871,7 +15924,8 @@ def test_distributing_coupling_in_a_plane_model():
     body, conv, _ = convert_str(deck)
     rot = conv.summary().rotation_nodes[100]
     rows = _equation_terms(body)
-    assert [r[0][:2] for r in rows] == [(100, 1), (100, 2), (rot, 3)]
+    assert sorted(r[0][:2] for r in rows if len(r) > 1) == [(100, 1), (100, 2), (rot, 3)]
+    assert [r[0][:2] for r in rows if len(r) == 1] == [(100, 3), (rot, 1), (rot, 2)]
     assert all(d in (1, 2) for r in rows for n, d, _ in r[1:]) and f"\n{rot}, 3, 0.25\n" in body
     assert sorted({n for n, _, _ in rows[0][1:]}) == [4, 5, 6]
 
@@ -16263,11 +16317,11 @@ def test_legacy_distributing_coupling_as_equations():
     assert abs(sum(c for (n, d), c in x.items() if d == 1) + 1.0) < 1e-9 and (2, 2) in x
     assert "DCOUP3D" not in body and not any(l.startswith("*DISTRIBUTING COUPLING") for l in _live(body))
     assert "the element leaves the mesh" in rep.text() and not conv.reduced_physics
-    # DCOUP2D: DOFs 1, 2, 6
+    # DCOUP2D: DOFs 1, 2, 6; the motions out of the plane are held
     body, conv, _ = convert_str(deck("DCOUP2D"))
     lines = {conv.geom.elements[e][1][1] for e in (101, 102, 103)}     # (the springs' held lines)
-    heads = [row[0][:2] for row in _equation_terms(body) if row[0][0] not in lines]
-    assert (10, 3) not in heads and (10, 1) in heads and len(heads) == 3
+    rows = {row[0][:2]: len(row) for row in _equation_terms(body) if row[0][0] not in lines}
+    assert rows[(10, 3)] == 1 < rows[(10, 1)] and sorted(rows.values())[:3] == [1, 1, 1] and len(rows) == 6
     # kept as ccx's card, warned: a *MASS on the element; NLGEOM with the offset (unless --approximate)
     body, conv, rep = convert_str(deck(model="*Mass, elset=DC\n10.\n"))
     assert "*DISTRIBUTING COUPLING, ELSET=DC\n" in body and "DCOUP3D" in body and conv.reduced_physics
@@ -39035,10 +39089,14 @@ def _ccx_constraints(body):
 
 def _constraints_on(rows, members):
     """The constraints ``rows`` put on the DOFs of ``members`` alone, every other DOF eliminated:
-    independent rows {DOF: coefficient}."""
+    independent rows {DOF: coefficient}.  (An eliminated DOF in a unit of its own: a rotation's coefficients
+    are lever arms, 1000 times as large in mm as in m, beside which a translation's would be small.)"""
     cols = sorted({q for r in rows for q in r}, key=lambda q: (q[0] in members, q))
     others = sum(1 for q in cols if q[0] not in members)
-    m = [[r.get(q, 0.0) for q in cols] for r in rows]
+    most = {q: 1.0 for q in cols}
+    for r in rows:
+        most.update((q, max(most[q], abs(c))) for q, c in r.items() if q[0] not in members)
+    m = [[r.get(q, 0.0) / most[q] for q in cols] for r in rows]
     m = [[c / max(map(abs, r)) for c in r] for r in m]
     out = []
     for own, span in ((False, range(others)), (True, range(others, len(cols)))):
@@ -39053,10 +39111,11 @@ def _constraints_on(rows, members):
     return out
 
 
-def _same_constraints(body, want, members):
+def _same_constraints(body, want, members, held=False):
     """Whether a converted deck holds the DOFs of ``members`` by the constraints ``want`` and no
-    others: as many independent ones, and no more with both together."""
-    got, ref = _constraints_on(_ccx_constraints(body), members), _constraints_on(want, members)
+    others: as many independent ones, and no more with both together.  ``held``: with its *BOUNDARY conditions."""
+    got = _constraints_on(_ccx_constraints(body) + (_held_rows(body) if held else []), members)
+    ref = _constraints_on(want, members)
     ranks = len(got), len(ref), len(_constraints_on(got + ref, members))
     return len(set(ranks)) == 1, ranks
 
@@ -39515,19 +39574,21 @@ def test_cascade_ends_follows_ccx():
         assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-3)
 
 
-def _joined_block(n, sets, kinds, links, turned=(), step="*STEP\n*STATIC\n*CLOAD\n1, 1, 2.\n*END STEP\n"):
+def _joined_block(n, sets, kinds, links, turned=(), step="*STEP\n*STATIC\n*CLOAD\n1, 1, 2.\n*END STEP\n", unit=1.0, reach=1.0):
     """(deck, its constraints as rows, the coupled nodes): a block of n[0] x n[1] x n[2] elements of 3 x 2 x 1.2,
     couplings (D distributing, K kinematic, R *RIGID BODY) on nodes of it, chosen by a test of (i, j, k)
     each, with the reference nodes 901, 902 ...; ``links``: (BEAM or TIE, node, node) *MPCs between those;
-    ``turned``: the ones with a *TRANSFORM."""
+    ``turned``: the ones with a *TRANSFORM; ``unit``: how many of the length units make one of those above; ``reach``: how much farther
+    from the block's corner than there the reference nodes lie."""
     m, refs = [k + 1 for k in n], {901: (1.1, 0.9, -0.6), 902: (2.1, 0.7, -0.4), 903: (-0.5, 0.8, 0.4)}
+    refs = {q: tuple(unit * reach * a for a in x) for q, x in refs.items()}
     grid = {m[0] * (m[1] * k + j) + i + 1: (i, j, k) for k in range(m[2]) for j in range(m[1]) for i in range(m[0])}
-    xyz = {q: tuple(a * b / c for a, b, c in zip((3., 2., 1.2), ijk, n)) for q, ijk in grid.items()}
+    xyz = {q: tuple(unit * a * b / c for a, b, c in zip((3., 2., 1.2), ijk, n)) for q, ijk in grid.items()}
     text = "*NODE\n" + "".join(f"{q}, {x[0]!r}, {x[1]!r}, {x[2]!r}\n" for q, x in {**xyz, **refs}.items())
     text += "*ELEMENT, TYPE=C3D8, ELSET=E\n" + "".join(
         f"{e + 1}, " + ", ".join(str(q + a + m[0] * (b + m[1] * c)) for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) + "\n"
         for e, q in enumerate(q for q, ijk in grid.items() if all(a < b for a, b in zip(ijk, n))))
-    text += "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+    text += f"*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n{1000. / unit ** 2!r}, 0.3\n"
     rows, coupled = [], set()
     for kind, inside, (ref, x0) in zip(kinds, sets, refs.items()):
         on = {q: xyz[q] for q, ijk in grid.items() if inside(*ijk)}
@@ -39579,6 +39640,30 @@ def test_joined_couplings_beside_a_transform():
         if not ok or conv.reduced_physics or least_written < 1e-6 or ends_at is None or least < 1e-4:
             bad.append((name, ranks, conv.reduced_physics, least_written, ends_at, least))
     assert not bad, "\n".join(map(str, bad))
+
+
+def test_joined_couplings_in_metres_and_in_millimetres():
+    # a rotation's coefficient is a lever arm: compared as numbers with the translations', in mm the choice of
+    # the eliminated DOFs was another one, and with long arms true terms went as rounding (results to 0.3 off)
+    same = lambda i, j, k: not k                                                                   # noqa: E731
+    beam = lambda a, b: ("BEAM", 900 + a, 900 + b)                                                 # noqa: E731
+    for n, sets, kinds, turned in (((3, 2, 1), (same, same), "DD", (901,)), ((3, 2, 1), (same, BLOCK_SIDE), "DR", (901, 902)),
+                                   ((3, 2, 1), (BLOCK_UP_TO(2), BLOCK_FROM(1)), "DK", (901, 902)),
+                                   ((2, 2, 2), (same, lambda i, j, k: k == 2), "KD", (901, 902)),
+                                   ((3, 2, 1), (same, lambda i, j, k: k == 1, BLOCK_SIDE), "DDD", (901, 902))):
+        links, written = [beam(2, 1), beam(3, 1)][:len(sets) - 1], []
+        for unit in (1.0, 1000.0):
+            deck, want, coupled = _joined_block(n, sets, kinds, links, turned, unit=unit)
+            body, conv, _ = convert_str(deck)
+            assert _same_constraints(body, want, coupled)[0] and not conv.reduced_physics, (kinds, turned, unit)
+            written.append([(eq[0][:2], len(eq)) for eq in _equation_terms(body)])
+        assert written[0] == written[1], (kinds, turned)
+    for sets, kinds, links, turned in (((same, BLOCK_SIDE), "DR", [beam(2, 1)], (901,)), ((same, BLOCK_SIDE), "DK", [beam(2, 1)], (901, 902)),
+                                       ((same, lambda i, j, k: k == 1, BLOCK_SIDE), "DDD", [beam(2, 1), beam(3, 1)], ())):
+        deck, want, coupled = _joined_block((4, 3, 1), sets, kinds, links, turned, unit=1000.0, reach=30.0)
+        body, conv, _ = convert_str(deck)
+        ok, ranks = _same_constraints(body, want, coupled)
+        assert ok and not conv.reduced_physics, (kinds, turned, ranks)
 
 
 def test_cascade_is_followed_in_the_order_of_the_deck():
@@ -39691,7 +39776,7 @@ def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
 
 def test_joined_reference_nodes_of_a_plane_model_stay_in_its_plane():
     # free, their motions out of the plane left a spring at the other node of the rigid link without stiffness
-    # there: ccx stopped (exit 255)
+    # there: ccx stopped (exit 255), as it did on two nodes joined by an *MPC PIN
     import validate_with_ccx as V
     held = lambda body: {(r[0][0], r[0][1]) for r in _equation_terms(body) if len(r) == 1}  # noqa: E731
     spring = "*ELEMENT, TYPE=SPRING1, ELSET=G\n701, 101\n*SPRING, ELSET=G\n2\n100.\n"
@@ -39705,8 +39790,45 @@ def test_joined_reference_nodes_of_a_plane_model_stay_in_its_plane():
         body, conv, rep = convert_str(deck.replace(beam, "*SURFACE, TYPE=NODE, NAME=T\n101,\n*COUPLING, CONSTRAINT NAME=T, "
                                                    "REF NODE=100, SURFACE=T\n*KINEMATIC\n"))
         assert (100, 3) in held(body) and not conv.reduced_physics and "[WARN" not in rep.text(), typ
-        # nothing but loads and supports on the reference nodes: no such condition
-        assert not {n for n, d in held(convert_str(deck.replace(beam, ""))[0]) if d == 3}, typ
+        # whatever joins the nodes, and with nothing but loads and supports on them
+        for link in (beam.replace("BEAM", "PIN"), ""):
+            body, conv, rep = convert_str(deck.replace(beam, link))
+            assert {n for n, d in held(body) if d == 3} == {100, 101} and not conv.reduced_physics, (typ, link)
+
+
+def test_hinge_to_the_first_node_of_an_mpc_beam():
+    # the hinge's rotation row became a condition on that node, as the other end was held there; it was then dropped
+    # as the deck's own condition on a DOF the *MPC BEAM eliminates, with a warning of a card the deck does not have
+    at = {901: (1.1, 0.9, -0.6), 903: (-0.5, 0.8, 0.4)}
+    for held in ((5,), (4, 5, 6), (1, 4, 6)):
+        for a, b in ((901, 903), (903, 901)):
+            step = ("*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=H\n"
+                    f"9001, {a}, {b}\n*CONNECTOR SECTION, ELSET=H\nHINGE,\nORI,\n*STEP\n*STATIC\n*BOUNDARY\n"
+                    + "".join(f"901, {d}\n" for d in held) + "*CLOAD\n1, 1, 2.\n*END STEP\n")
+            deck, rows, coupled = _joined_block((3, 2, 1), (BLOCK_BOTTOM, BLOCK_SIDE), "DD", [("BEAM", 903, 902)], (), step)
+            rows += _hinge_rows(a, b, [q - p for p, q in zip(at[a], at[b])]) + [{(901, d): 1.0} for d in held]
+            body, conv, rep = convert_str(deck)
+            ok, ranks = _same_constraints(body, rows, coupled, True)
+            assert ok and not conv.reduced_physics and "BOUNDARY dropped" not in rep.text(), (held, a, b, ranks)
+
+
+def test_condition_on_a_node_that_a_connector_and_an_mpc_beam_share():
+    # Abaqus eliminates the first node of an *MPC BEAM; the second, and a node that only a rigid connector joins to
+    # them, keep their conditions.  All but the body's own reference node counted as first nodes: dropped, 5 times off
+    joint = ("*ORIENTATION, NAME=ORI\n0.6, 0., 0.8, 0., 1., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=H\n9001, {}, {}\n"
+             "*CONNECTOR SECTION, ELSET=H\nBEAM,\nORI,\n*STEP\n*STATIC\n*BOUNDARY\n{}*CLOAD\n1, 1, 2.\n*END STEP\n")
+    sets = (BLOCK_BOTTOM, BLOCK_SIDE, lambda i, j, k: k == 1)
+    for first, second, ends, held in ((902, 901, (903, 901), {901: (1, 2, 3)}), (902, 901, (901, 903), {901: (4, 5, 6)}),
+                                      (902, 901, (903, 901), {903: range(1, 7)}), (903, 902, (902, 901), {902: (1, 5)}),
+                                      (902, 901, (903, 901), {901: (1, 2, 4, 5, 6), 903: (3,)})):
+        step = joint.format(*ends, "".join(f"{n}, {d}\n" for n, ds in held.items() for d in ds))
+        deck, rows, coupled = _joined_block((3, 2, 1), sets, "DDD", [("BEAM", first, second), ("BEAM", *ends)], (), step)
+        deck = deck.replace("*MPC\nBEAM, {}, {}\n".format(*ends), "")
+        body, conv, rep = convert_str(deck)
+        ok, ranks = _same_constraints(body, rows + [{(n, d): 1.0} for n, ds in held.items() for d in ds], coupled, True)
+        assert ok and not conv.reduced_physics and "[WARN" not in rep.text(), (first, second, held, ranks)
+    text = convert_str(deck.replace("*BOUNDARY\n", "*BOUNDARY\n902, 1, 1, 0.01\n"))[2].text()
+    assert "node 902 DOF 1" in text and "an *MPC BEAM (its first node)" in text, text
 
 
 def test_rotation_tie_without_a_free_dof_is_flagged():
@@ -39730,6 +39852,17 @@ def test_rotation_tie_without_a_free_dof_is_flagged():
     assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
 
 
+def _hinge_rows(a, b, arm):
+    """The rows of a HINGE about (0.6, 0, 0.8) from node ``a`` to ``b``, ``arm`` away: u(b) = u(a) + theta(a) x arm,
+    and the same rotations about the other two axes."""
+    rows = []
+    for d in range(3):
+        j, k = (d + 1) % 3, (d + 2) % 3
+        rows.append({(b, d + 1): 1.0, (a, d + 1): -1.0, (a, j + 4): -arm[k], (a, k + 4): arm[j]})
+    return rows + [{(n, d + 4): s * c for n, s in ((b, 1.0), (a, -1.0)) for d, c in enumerate(v) if c}
+                   for v in ((0., 1., 0.), (-0.8, 0., 0.6))]
+
+
 def _hinged_block(kinds, a, b, turned, bcs, frame="-0.36, 0.48, 0.8, 0.8, 0.6, 0."):
     """(deck, its constraints as rows, the coupled nodes): two couplings of _joined_block that share an
     edge, a HINGE from reference node ``a`` to ``b`` and the conditions ``bcs`` on their (local) DOFs."""
@@ -39738,12 +39871,7 @@ def _hinged_block(kinds, a, b, turned, bcs, frame="-0.36, 0.48, 0.8, 0.8, 0.6, 0
             "".join(f"{n}, {d}\n" for n, d in bcs) + "*CLOAD\n1, 1, 2.\n*END STEP\n")
     deck, rows, coupled = _joined_block((2, 2, 1), (BLOCK_BOTTOM, BLOCK_SIDE), kinds, [], turned, step)
     at = {901: (1.1, 0.9, -0.6), 902: (2.1, 0.7, -0.4)}
-    arm = [q - p for p, q in zip(at[a], at[b])]
-    for d in range(3):                                      # u(b) = u(a) + theta(a) x arm
-        j, k = (d + 1) % 3, (d + 2) % 3
-        rows.append({(b, d + 1): 1.0, (a, d + 1): -1.0, (a, j + 4): -arm[k], (a, k + 4): arm[j]})
-    rows += [{(n, d + 4): s * c for n, s in ((b, 1.0), (a, -1.0)) for d, c in enumerate(v) if c}
-             for v in ((0., 1., 0.), (-0.8, 0., 0.6))]
+    rows += _hinge_rows(a, b, [q - p for p, q in zip(at[a], at[b])])
     points = [float(x) for x in frame.split(",")]
     local = _transform_axes("R", points[:3], points[3:], (0., 0., 0.))
     for n, d in bcs:
@@ -39839,6 +39967,24 @@ def test_motions_held_by_a_slightly_tilted_axis():
         assert says not in convert_str(_hinged_block(kinds, a, b, turned, bcs, level)[0])[2].text(), (kinds, bcs)
 
 
+def test_terms_that_ccx_drops_on_the_way():
+    # ccx drops terms below 1e-10 while it puts equations into each other: 8e-11 of a rotation is 3e-6 of the
+    # displacements in a model in mm with levers of 90 m.  Written solved, nothing is put into each other
+    one = lambda q: 1.0                                                                             # noqa: E731
+    small, large = [((2, 1), 1.0), ((3, 1), 5e-11)], [((1, 1), 2.0), ((2, 1), 1e5), ((4, 1), 1.0)]
+    assert [round(x / y, 9) for x, y in zip(A.cascade_loss([large, small], one), (2.5e-6, 5e-11))] == [1.0, 1.0]
+    assert A.cascade_loss([[((1, 1), 2.0), ((2, 1), 1.0)], small], one) == [0.0, 0.0]               # (nothing that shows)
+    for unit, solved in ((1.0, False), (1000.0, True)):
+        deck, want, coupled = _joined_block((3, 2, 1), (BLOCK_BOTTOM, BLOCK_SIDE), "DD", [("BEAM", 902, 901)],
+                                            unit=unit, reach=30.0)
+        body, conv, rep = convert_str(deck)
+        assert _same_constraints(body, want, coupled)[0] and not conv.reduced_physics
+        assert ("written solved" in " ".join(rep.text().split())) == solved, unit
+    # a row that is rounding beside the other two of its kind is no direction of its own
+    rows = [[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], [1e-17, 0.0, -1e-17, 2e-17]]
+    assert len(A.row_basis(rows)[1]) == 2 and len(A.row_basis(rows[:2] + [[1e-6, 0.0, -1e-6, 0.0]])[1]) == 3
+
+
 def test_nodes_in_two_rigid_constraints():
     # ccx lets a node follow the first body it is in: the second one came loose there, without a message.
     # Joined reference nodes make its rows hold anyway
@@ -39859,6 +40005,12 @@ def test_nodes_in_two_rigid_constraints():
     body, conv, _ = convert_str(deck)
     assert len(_constraints_on(_ccx_constraints(body), coupled)) == len(_constraints_on(want, coupled))
     assert not conv.reduced_physics
+    # held in place both, with levers of 1e-4 units too: they turn apart (such a lever passed for rounding)
+    for unit in (1.0, 1e-4, 1e3):
+        for kinds in ("KK", "RK", "RR"):
+            deck = _joined_block((3, 2, 2), (BLOCK_BOTTOM, BLOCK_SIDE), kinds, [], (),
+                                 "*STEP\n*STATIC\n*BOUNDARY\n901, 1, 3\n902, 1, 3\n*CLOAD\n1, 1, 2.\n*END STEP\n", unit=unit)[0]
+            assert flag in convert_str(deck)[1].reduced_physics, (unit, kinds)
     # both held: nothing is lost
     held = "*BOUNDARY\n901, 1, 6\n902, 1, 6\n"
     deck = _joined_block((3, 2, 2), (BLOCK_BOTTOM, BLOCK_SIDE), "KK", [], (), "*STEP\n*STATIC\n" + held + "*END STEP\n")[0]
@@ -40606,8 +40758,10 @@ def test_couplings_beside_face_to_face_contact_spare_the_knots_of_offset_shells(
     knots, lost, flagged, _ = run(free)
     assert knots == [22, 23, 32, 33] and not lost and not flagged
     # with node-to-surface contact nothing is lost, and the coupling goes through groups of nodes
-    knots, lost, flagged, _ = run(free, "NODE TO SURFACE")
+    # (what ccx prints for the DOFs they eliminate is not the node's: said)
+    knots, lost, flagged, text = run(free, "NODE TO SURFACE")
     assert knots == [22, 23, 32, 33] and lost and not flagged
+    assert f"{len(lost)} node(s) of shells with a section OFFSET (e.g. node {lost[0]}) follow others" in text
     # a reference node that is held, or joined to another coupling's, takes a coupling node: the nodes of
     # that shell are left at the midsurface, which runs; those of the other shell keep their knots
     for extra, bc in ((free, "900, 1, 2\n"), (coupled(900, b) + coupled(920, "21, 31, 22, 32") + "*Mpc\nBEAM, 900, 920\n", "")):
