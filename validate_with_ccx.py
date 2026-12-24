@@ -16247,11 +16247,14 @@ def check_joined_couplings(ccx, env, tmp, shared):
     runs = [(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]}" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
         n, faces, kinds, "".join(f"*MPC\nBEAM, {90000 + ab // 10}, {90000 + ab % 10}\n" for ab in links),
         [90000 + q for q in turned]), least) for n, faces, kinds, links, turned, least in JOINED_COUPLINGS]
-    # (a connector on a node of no element that an *MPC TIE joins to the reference node: its rotations were
-    # lost, silently)
-    runs.append(("connector on a tied node", joined_couplings_decks(
-        (4, 3, 1), "opposite", "DD", "*NODE\n90009, 1.1, 0.9, -0.6\n*MPC\nTIE, 90009, 90001\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n"
-        "*ELEMENT, TYPE=CONN3D2, ELSET=J\n60001, 90009, 90002\n*CONNECTOR SECTION, ELSET=J\nJOIN, ALIGN\nO,\n"), 1e-6))
+    # (connectors on a node of no element that an *MPC TIE joins to the reference node: their rotations were
+    # lost, silently, 4e-3 off; with a condition on that node, which Abaqus ignores, both blocks were held)
+    for label, held in (("connectors on a tied node", ""), ("connectors on a tied node with a condition", "*BOUNDARY\n90009, 1, 6\n")):
+        runs.append((label, joined_couplings_decks(
+            (4, 3, 1), "opposite", "DD",
+            "*NODE\n90009, 1.1, 0.9, -0.6\n*MPC\nTIE, 90009, 90001\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n" +
+            "".join(f"*ELEMENT, TYPE=CONN3D2, ELSET=J{e}\n6000{e}, 90002, 90009\n*CONNECTOR SECTION, ELSET=J{e}\n{typ},\nO,\n"
+                    for e, typ in ((1, "JOIN"), (2, "ALIGN"))) + held), 1e-6))
     runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     for label, decks, least in runs:
         res = []
