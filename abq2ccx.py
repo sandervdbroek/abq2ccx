@@ -33157,8 +33157,10 @@ class _Constraints:
                         copies[n] = z = self.geom.top_node() + 1
                         self.geom.add_node(z, self.geom.nodes[n])
                         ax = self._local_axes(n)
-                        rows.append([[(n, j + 4, -1.0)] + [(z, k + 4, ax[j][k]) for k in range(3) if abs(ax[j][k]) > 1e-12]
-                                     for j in ((2,) if flat else (0, 1, 2))])
+                        # (a condition on a coupled node, the first term, is ignored; one on the reference node holds)
+                        rows.append([[(n, j + 4, -1.0)][:n != ref] + sorted(
+                            ((z, k + 4, ax[j][k]) for k in range(3) if abs(ax[j][k]) > 1e-12), key=lambda t: -abs(t[2])) +
+                            [(n, j + 4, -1.0)][:n == ref] for j in ((2,) if flat else (0, 1, 2))])
                 if ref in meshed and ref not in self._rot_nodes:
                     self._turned_solids.add(ref)        # (the reference node of a coupling: it has rotations)
                 for n in mine:
