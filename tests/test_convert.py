@@ -39363,6 +39363,8 @@ def test_offset_knots_only_in_the_kinds_of_decks_that_run():
     yields, later = "a nonlinear material", "a *STATIC step after another step"
     for want, how in ((f"{yields} and {later}", dict(extra=plastic, then=more)),
                       (f"{yields} and contact that starts overclosed", dict(extra=near.format("-0.1"))),
+                      ("a *STATIC step after a *DYNAMIC step", dict(step="Dynamic\n0.1, 1.", then=more)),
+                      ("a *STATIC step after a *DYNAMIC step", dict(head=nl, step=quasi + "\n0.1, 1.", then=more)),
                       ("contact and a *DYNAMIC step after another step", dict(extra=pair, then=more, proc="Dynamic")),
                       (f"{yields} and a *DYNAMIC step", dict(extra=plastic, then=more, proc="Dynamic")),
                       (f"{yields} and a *DYNAMIC step", dict(extra=plastic, step=quasi + "\n0.1, 1.")),

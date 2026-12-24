@@ -26550,6 +26550,7 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
         ("NLGEOM, then released", press, (), ", NLGEOM", [*static, *slide]),
         ("contact, then *DYNAMIC", push + press, face, "", dynamic),
         ("yielding, then *DYNAMIC", press, soft, "", dynamic),
+        ("*DYNAMIC, then *STATIC", press, (), "", [*dynamic, "*END STEP", "*STEP, INC=200", *static, *more]),
         ("NLGEOM, then *DYNAMIC", press, (), ", NLGEOM", dynamic),
         ("NLGEOM, loaded at once", press, (), ", NLGEOM, AMPLITUDE=STEP", ()))}
     bad += [f"{name} stopped" for name, u in aside.items() if any(not abs(x) < math.inf for x in u)]

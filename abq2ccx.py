@@ -42065,7 +42065,7 @@ class _Constraints:
                             "through: a strip held off its midsurface bends one way under a push along it, a load may "
                             "bend it the other way, and at the turning point a *STATIC step finds no solution nearby "
                             "(solids held on the same face may stop there too). With elastic materials a *DYNAMIC, "
-                            "APPLICATION=QUASI-STATIC step in place of the deck's first *STATIC step follows it." if self._offset_knots_turn() else
+                            "APPLICATION=QUASI-STATIC step in place of the *STATIC step follows it, in a deck with one step." if self._offset_knots_turn() else
                             ", and at these nodes, in the .frd and in the directions a support holds, a mean over the "
                             "section, not the support's own value: they differ along the shell where it turns.")
                          + (f" ccx bends the {' and '.join(coarse)} elements among these shells wrongly (see their "
@@ -42201,7 +42201,8 @@ class _Constraints:
         * at the first increment of a *STATIC step after another general step nonlingeo.c passes once over the
           total displacements when an SPC's value has changed by more than 1e-5 (iforbou), and a knot's
           nonhomogeneous term is one (nonlinmpc.f): the turned section jumps by its whole turn.  An elastic shell
-          recovers in the next iteration, one that yields does not.
+          recovers in the next iteration, one that yields does not, nor does an elastic one after a *DYNAMIC step
+          that bent it far (pinned S4, a deflection of 3 on a length of 10; half the load ran).
         * without contact nonlingeo.c does not weigh the forces again after it has turned the knots (icascade 0),
           so a knot that turns far in one iteration does not converge: a load applied at once, a support that a
           later step takes away.  Cutbacks do not help: the change does not shrink with the increment.
@@ -42230,6 +42231,8 @@ class _Constraints:
             out.append("a nonlinear material and a *STATIC step after another step")
         if nonlinear and any(st.proc == "DYNAMIC" for st in steps):
             out.append("a nonlinear material and a *DYNAMIC step")
+        if any(st.proc == "STATIC" and any(e.proc == "DYNAMIC" for e in steps[:i]) for i, st in enumerate(steps)):
+            out.append("a *STATIC step after a *DYNAMIC step")
         if contact and any(st.proc == "DYNAMIC" for st in steps[1:]):
             out.append("contact and a *DYNAMIC step after another step")
         if not (nonlinear or self._nl_any):
