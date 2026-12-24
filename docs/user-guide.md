@@ -47,6 +47,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--abaqus-umat` | write `*USER MATERIAL` materials for ccx's Abaqus-UMAT interface, to run a ccx built with the deck's UMAT ([below](#--abaqus-umat)) |
 | `--ccx-version 2.23\|2.24` | the ccx version to write for (default 2.24; with `--run`, the version of the ccx that runs) |
 | `--max-ply-elements N` | write composite continuum shells as one solid per ply only up to `N` solids (default 1000000; `0`: no limit) |
+| `--offset-at-midsurface` | hold, load and join shells with an `OFFSET` at their midsurface, as ccx does by itself, not at their nodes as Abaqus does; reduced physics, for decks in which ccx stops on the beams that put them at the nodes ([what they do](compatibility.md#offset-knots-iterated)) |
 | `--check` | parse, convert and report; write nothing |
 | `--strict` | exit 3 if the conversion produced warnings (an unknown keyword's among them) or commented-out cards; ccx is then not run |
 | `--json` | print one JSON object per deck per line on stdout ([batch triage](#batch-triage)) |
@@ -421,7 +422,8 @@ Edit the Abaqus deck and convert again rather than editing these by hand.
 import abq2ccx
 
 result = abq2ccx.convert_file("model.inp", solid_dof=False, approximate=False, abaqus_umat=False,
-                              ccx_version=None, max_ply_elements=1000000)
+                              ccx_version=None, max_ply_elements=1000000,
+                              offset_at_midsurface=False)
 # or: abq2ccx.convert_text(deck_string, base_dir=".")  — the same options; *INCLUDE paths
 #     relative to base_dir, the report names the text "<text>" (name=...); no file is written
 

@@ -41,7 +41,8 @@ TRANSLATED = {
         "(CalculiX has no mesh-generation cards); an `*NFILL` set holds its bounding nodes too, as in "
         "Abaqus. `*NMAP` maps the coordinates (`RECTANGULAR`, `CYLINDRICAL`, `SPHERICAL`, `ROTATION`, "
         "`TRANSLATION`, `SCALE`; `*NODE` normals turn with the local axes); `DIAMOND`, `TOROIDAL`, "
-        "`BLENDED` are not converted (reduced physics).",
+        "`BLENDED` are not converted (reduced physics). As in Abaqus, `*ELGEN` raises the node that gives a "
+        "beam's direction with `ALL NODES` only, `*ELCOPY` always.",
     "*IMPERFECTION": "before the first step its node shifts (data lines, or the modes of the job `FILE=` "
         "names, which `--run` computes first) are added to the `*NODE` coordinates; otherwise "
         "commented out with why.",
@@ -234,9 +235,12 @@ TRANSLATED = {
         "minimum increment). `FACTOR` on part of the model (`ELSET`, overriding the global one) → "
         "per section of one factor a copy of its materials with density × f and specific heat / f, "
         "`*MASS` values and rotary inertias × f, GRAV magnitudes / f, on a set per factor where a "
-        "GRAV set holds several. Otherwise (a section of two factors, a user material, a factor "
-        "that changes between steps, `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
-        "with `DT`, `ROLLING`) a numerical control: ccx runs the true mass.",
+        "GRAV set holds several. A factor that changes between steps, or within a section → the "
+        "section's smallest in the density, the rest as point masses on the nodes that "
+        "`*MODEL CHANGE` takes out and in (`*MASS` elements and linear solids of one density, all "
+        "steps explicit). Otherwise (other elements, a user material to be scaled) ccx runs the true "
+        "mass: warned, reduced physics. `DT` on part of the model, `TYPE=UNIFORM` / `SET EQUAL DT` "
+        "with `DT` and `ROLLING`: a numerical control, left out.",
     "*FREQUENCY": "Abaqus-only params dropped; the data line holds the number of eigenvalues and the "
         "lower and upper frequency (ccx reads a 4th field as a mass-scaling increment): shift points, "
         "block sizes, vectors, iterations, AMS cut-offs dropped, `SUBSPACE`'s maximum (+12.5 %, as Abaqus) "
@@ -678,6 +682,10 @@ TRANSLATED = {
         "ccx 2.23's face-to-face contact reads no TABULAR table: a line through the origin becomes "
         "`LINEAR`, other curves are reduced physics. On node-to-surface pairs a curve with pressure "
         "at a clearance beyond ccx's springs (1e-3 √A, A a slave node's area) is reduced physics.",
+    "*CLEARANCE": "kept for ccx's surface-to-surface contact; node-to-surface pairs, on which ccx ignores "
+                  "it, are written `TYPE=SURFACE TO SURFACE` with all pairs of the deck, or the card is left out, "
+                  "warned ([compatibility](compatibility.md#clearance)); `CPSET` and a `TABULAR` list with one value "
+                  "become `VALUE`",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card.",
@@ -1254,6 +1262,26 @@ def gen_output():
                           ", ".join(A.PRESELECT_CONTACT["EXPLICIT"][1]),
                           A.PRESELECT_NO_CCX["EXPLICIT"])])
              + "\n",
+             "## Reactions and stresses beside Abaqus'\n",
+             "Where the two programs print different numbers for the same solution, measured on Abaqus "
+             "2026 (`validate_with_ccx.py abaqus_printed_values`):\n",
+             "* **Reactions on loaded supports.** ccx's RF at a node is the force of its elements. It "
+             "leaves out the loads that act on the node itself: a `*CLOAD` there, and the node's share "
+             "of a pressure or of gravity. Abaqus' RF contains them: the four held nodes of a bar under "
+             "its weight 8 and a force of 2 on one of them print 4, 2, 2, 2 in Abaqus (sum 10, the whole "
+             "load) and 1 each in ccx (sum 4). Abaqus' value is ccx's minus the load on the node; the "
+             "difference shrinks as the mesh gets finer. The report notes it where RF is asked for, and "
+             "the digest says it beside its sums.\n"
+             "* **Axisymmetric reactions.** The `.dat` holds RF and RFL of ccx's 2 degree sector, 1/180 of "
+             "Abaqus' whole ring, and so does the `.frd` for RFL; its RF is the ring's. The digest gives "
+             "the ring's.\n"
+             "* **Axes of stresses and strains.** Without an `*ORIENTATION` both print a solid's in "
+             "global axes, also under NLGEOM. With one, Abaqus' axes turn with the material under NLGEOM "
+             "and ccx's `*EL PRINT` keeps the undeformed ones: a cube stretched along x and turned by 90 "
+             "degrees has S11 223.885, S22 188.059 in Abaqus and 188.056, 223.887 in ccx. Shells and "
+             "membranes likewise (their local axes turn in Abaqus and not in ccx). The `.frd` holds "
+             "global axes throughout. Compare invariants (Mises, principal values) where elements "
+             "turn.\n",
              "## Results digest (`--run`)\n",
              "After a run that solves, `--run` prints a line or two per step, read from the `.frd` "
              "and `.dat` (`ccx_results_digest`), to set beside the Abaqus results; `--json` gives "
@@ -1271,9 +1299,12 @@ def gen_output():
                   "(`.frd`), or the printed set and node or element (`.dat`) where the `.frd` lacks "
                   "them"),
                  ("`rf`", "per `*BOUNDARY` target, RF summed over the DOFs 1–3 it holds; per set "
-                  "printed with RF, over those any BC holds there. That is what Abaqus' RF sums to: "
-                  "ccx's RF also holds the applied loads. From the `.dat`, else the `.frd` if it "
+                  "printed with RF, over those any BC holds there (ccx's RF at the other nodes is the "
+                  "applied loads). That is what Abaqus' RF sums to, but for the loads on the held "
+                  "nodes themselves ([below](#reactions-and-stresses-beside-abaqus)). From the `.dat` "
+                  "(in an axisymmetric model times 180, for the whole ring), else the `.frd` if it "
                   "has all the nodes (it lacks reference points and shell and beam nodes)"),
+                 ("`rf_note`", "at a step where such loads act on held nodes: says so, with one of them"),
                  ("`frequencies`, `buckling_factors`", "of a `*FREQUENCY` (cycles/time) or `*BUCKLE` "
                   "step"),
                  ("`warning`", "a `*BUCKLE` step's factors may not be the lowest: one is below 1, or "

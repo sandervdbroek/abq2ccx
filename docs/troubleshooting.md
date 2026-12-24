@@ -93,6 +93,15 @@ temperature. It does not do so for `*TEMPERATURE, FILE=`: ccx reads `FILE=` as a
 heat-transfer or coupled step, prescribe temperatures with `*BOUNDARY` on DOF 11; the
 converter comments `*TEMPERATURE` out there.
 
+**"Too many cutbacks" in a model with shells that have an `OFFSET`.** Supports, loads and
+connections on such shells act at the nodes, as in Abaqus, through small extra beams
+(`ABQ2CCX_KNOT`). ccx has faults of its own with them, so the converter writes them only in kinds
+of decks that ran with them; yours may still be one that does not. Convert again with
+`--offset-at-midsurface`: the nodes then act at the shell's middle, which ccx does by itself, and
+the report flags the result, since a support or a force along the shell no longer bends it. A
+strip pushed along its supports can also snap through, which stops solids too
+([compatibility](compatibility.md#offset-knots-iterated)).
+
 **"Job killed" without an error.** Usually out of memory (forum rule of thumb: ~32 GB for
 ~1 M equations).
 
@@ -174,8 +183,15 @@ converter comments `*TEMPERATURE` out there.
 * **Rotary inertia became point masses (`ABQ2CCX_STAR*`).** ccx 2.23 has no `ROTARYI`; a
   rigid body's inertia comes from six point masses on its principal axes and a negative
   `*MASS` that keeps the body's mass and centre of mass.
-* **Axisymmetric reactions are 180 times too small.** ccx prints them per 2° sector;
-  multiply by 180 for Abaqus' whole-circumference value.
+* **Axisymmetric reactions are 180 times too small.** ccx prints them per 2° sector in the
+  `.dat` (RFL in the `.frd` too); multiply by 180 for Abaqus' whole-circumference value. The
+  `--run` digest does.
+* **Reactions sum to less than the loads.** ccx's RF leaves out the loads that act on the held
+  nodes themselves, Abaqus' contains them. The
+  [output reference](output-reference.md#reactions-and-stresses-beside-abaqus) has the numbers.
+* **S11 and S22 are swapped where the model turns.** Under NLGEOM Abaqus' components follow the
+  material (with an `*ORIENTATION`, and in shells), ccx's keep the undeformed axes. Compare
+  Mises or principal stresses.
 * **An explicit run of a plane or axisymmetric model bounces off a rigid tool.** ccx 2.23
   leaves that contact out of its stable increment; the converter caps the step's maximum
   increment (a NOTE gives the value). Keep a hand-set maximum or `DIRECT` increment below it.

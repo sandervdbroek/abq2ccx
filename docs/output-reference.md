@@ -62,6 +62,14 @@ Its contact output (`CSTRESS`, `CDISP`), which Abaqus writes where the model has
 | `*COUPLED TEMPERATURE-DISPLACEMENT` | U, RF, NT, RFL | S, E, PEEQ, HFL | CDIS, CSTR | CF |
 | `*DYNAMIC, EXPLICIT` | U, V, RF | S, E, PEEQ | CSTR | A, EVF and the volume averages |
 
+## Reactions and stresses beside Abaqus'
+
+Where the two programs print different numbers for the same solution, measured on Abaqus 2026 (`validate_with_ccx.py abaqus_printed_values`):
+
+* **Reactions on loaded supports.** ccx's RF at a node is the force of its elements. It leaves out the loads that act on the node itself: a `*CLOAD` there, and the node's share of a pressure or of gravity. Abaqus' RF contains them: the four held nodes of a bar under its weight 8 and a force of 2 on one of them print 4, 2, 2, 2 in Abaqus (sum 10, the whole load) and 1 each in ccx (sum 4). Abaqus' value is ccx's minus the load on the node; the difference shrinks as the mesh gets finer. The report notes it where RF is asked for, and the digest says it beside its sums.
+* **Axisymmetric reactions.** The `.dat` holds RF and RFL of ccx's 2 degree sector, 1/180 of Abaqus' whole ring, and so does the `.frd` for RFL; its RF is the ring's. The digest gives the ring's.
+* **Axes of stresses and strains.** Without an `*ORIENTATION` both print a solid's in global axes, also under NLGEOM. With one, Abaqus' axes turn with the material under NLGEOM and ccx's `*EL PRINT` keeps the undeformed ones: a cube stretched along x and turned by 90 degrees has S11 223.885, S22 188.059 in Abaqus and 188.056, 223.887 in ccx. Shells and membranes likewise (their local axes turn in Abaqus and not in ccx). The `.frd` holds global axes throughout. Compare invariants (Mises, principal values) where elements turn.
+
 ## Results digest (`--run`)
 
 After a run that solves, `--run` prints a line or two per step, read from the `.frd` and `.dat` (`ccx_results_digest`), to set beside the Abaqus results; `--json` gives it under `results`, one object per step, with `run` (the ccx, its version, the status, `timeout` after `--timeout`, and `log`, the `<output>.ccx.log` its output went to). Values are at the step's last increment. `--run` also checks the job's `.12d` for a mean-rotation MPC per rotation a beam or shell node holds at step 1 (not at a knot): one it lacks, which ccx leaves free, is reported (`run.free_rotations` in `--json`) and the exit code is 1. An `*IMPERFECTION, FILE=` deck runs in two passes, its job's deck first (`run.imperfection`: per job and step, that pass's deck, or the `error` why it took no modes).
@@ -70,7 +78,8 @@ After a run that solves, `--run` prints a line or two per step, read from the `.
 | --- | --- |
 | `time` | the total time reached, as ccx writes it |
 | `max_u`, `max_mises` | the largest \|U\| and von Mises stress and their node (`.frd`), or the printed set and node or element (`.dat`) where the `.frd` lacks them |
-| `rf` | per `*BOUNDARY` target, RF summed over the DOFs 1–3 it holds; per set printed with RF, over those any BC holds there. That is what Abaqus' RF sums to: ccx's RF also holds the applied loads. From the `.dat`, else the `.frd` if it has all the nodes (it lacks reference points and shell and beam nodes) |
+| `rf` | per `*BOUNDARY` target, RF summed over the DOFs 1–3 it holds; per set printed with RF, over those any BC holds there (ccx's RF at the other nodes is the applied loads). That is what Abaqus' RF sums to, but for the loads on the held nodes themselves ([below](#reactions-and-stresses-beside-abaqus)). From the `.dat` (in an axisymmetric model times 180, for the whole ring), else the `.frd` if it has all the nodes (it lacks reference points and shell and beam nodes) |
+| `rf_note` | at a step where such loads act on held nodes: says so, with one of them |
 | `frequencies`, `buckling_factors` | of a `*FREQUENCY` (cycles/time) or `*BUCKLE` step |
 | `warning` | a `*BUCKLE` step's factors may not be the lowest: one is below 1, or all lie within 5 % of 1 (ccx 2.23 returns those nearest 1, and shows a free rigid-body mode as factors near 1; [compatibility](compatibility.md#steps-dynamics-and-output)) |
 
