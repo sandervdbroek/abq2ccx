@@ -26,7 +26,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   dependent side of an equation" without end, or gave a result several per cent off. The
   converter now writes large couplings as many short equations, which are exact, and which
   CalculiX also solves much faster where something besides loads acts on the reference node: two
-  surfaces of 5,000 nodes each take about ten seconds.
+  surfaces of 5,000 nodes each take 10 to 17 seconds.
 * **More ties are decided by the converter, and boundary conditions on tied nodes no longer
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
@@ -155,8 +155,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     `NLGEOM`, equations in a circle through a rigid body are linear in its rotation: warned of and
     flagged. A distributing coupling of 100 nodes or more whose reference node something other than a
     load uses gets nodes that stand for groups of the surface's nodes, 8 at a time: the constraint is
-    the same, but ccx no longer couples every node with every other one (441 nodes a surface: 1.1 s for
-    12 s; 1,681: 4 s, where the full form took more than 10 minutes and 8 GB; 5,041: 10 s and 740 MB).
+    the same, but ccx no longer couples every node with every other one (441 nodes a surface: 1 s for
+    12 s; 1,681: 3 s, where the full form took more than 10 minutes and 8 GB; 5,041: 10 to 17 s and 1 GB).
+    Nodes that belong to several such couplings get groups of their own, so surfaces may overlap.
     Plane couplings keep the full form (301 nodes an edge: 4 s; 501: 22 s). New checks
     `large_shared_coupling` and `joined_couplings`.
   * *Axisymmetric models.* Reference nodes of distributing couplings follow and turn in the r-z plane
@@ -190,6 +191,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
     warns and sets the reduced-physics flag. Abaqus/Standard does not allow such decks.
+  * *Connectors to a node whose condition is ignored.* Abaqus ignores a `*BOUNDARY` on a node that an
+    `*MPC` line, an equation or a coupling eliminates, and so does the converter. The equations of a
+    connector to such a node still took it as held at zero; they now follow the node.
   * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
     ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 

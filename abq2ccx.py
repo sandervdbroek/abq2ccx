@@ -34759,8 +34759,8 @@ class _Constraints:
     # the coupling nodes from which a distributing coupling on a held reference node is written
     # in steps (_coupling_tree).  Measured in ccx 2.24 on two such couplings on one node, the
     # same results to 8 digits: 81 nodes each 0.2 s in steps, 0.3 s in six equations; 121 nodes
-    # 0.2 and 0.9 s, 225 nodes 0.7 and 6.5 s, 441 nodes 1 and 12 s; 1681 nodes 4 s and more than
-    # 10 minutes and 8 GB; 5041 nodes 10 s and 0.7 GB
+    # 0.2 and 0.9 s, 225 nodes 0.7 and 6.5 s, 441 nodes 1 and 12 s; 1681 nodes 3 s and more than
+    # 10 minutes and 8 GB; 5041 nodes 10 to 17 s and 1 GB
     TREE_NODES = 100
 
     def _plan_distributing_rows(self, blocks: List[Block]) -> None:
@@ -34779,6 +34779,12 @@ class _Constraints:
             for p in large:
                 if p["ref"] in held:
                     p.update(tree=True, held_dofs=bcs)
+            holders: Dict[int, Tuple[int, ...]] = {}
+            for i, p in enumerate(plans):
+                for n in p["members"] if "why" not in p else ():
+                    holders[n] = (*holders.get(n, ()), i)
+            for p in large:
+                p["holders"] = holders              # (the couplings a node is in: _coupling_tree)
         for plan in plans:
             if "why" not in plan:
                 plan["rows"] = self._distributing_rows(plan)
@@ -34979,7 +34985,10 @@ class _Constraints:
         few are left.  Exact - the q's are the coupling nodes' motions in other words - and no
         equation holds more than a cluster's DOFs, where the plain rows hold all of the
         surface's: ccx eliminates a DOF by such a row and couples each pair of its other DOFs,
-        for a surface of n DOFs a dense block of n^2 / 2 entries (probed)."""
+        for a surface of n DOFs a dense block of n^2 / 2 entries (probed).
+        Nodes that other couplings hold too go in clusters of their own as long as there are several:
+        clusters of two couplings that cut across each other lead their equations in circles over the
+        whole surface (probed: 441 nodes each, 315 in both, more than 6 GB in ccx, 5 s with these)."""
         two = 2 if plan["rots"] else 1
         cols: List[List[Tuple[int, int]]] = []
         mats: List[List[List[float]]] = []
@@ -34991,13 +35000,26 @@ class _Constraints:
         held = plan["held_dofs"]
         rows: List[List[Tuple[int, int, float]]] = []
         most = self.TREE_LEAF
+        kinds = [plan["holders"][n] for n in plan["members"]]
         while len(cols) > self.TREE_FAN:
             up: Tuple[list, list, list] = ([], [], [])
-            for ids in split_near(list(range(len(cols))), xyz, most):
+            alike: "OrderedDict[Tuple[int, ...], List[int]]" = OrderedDict()
+            for i, kind in enumerate(kinds):
+                alike.setdefault(kind, []).append(i)
+            if len(alike) == len(cols):
+                alike = OrderedDict({(): list(range(len(cols)))})
+            groups = [(kind, ids) for kind, every in alike.items() for ids in split_near(every, xyz, most)]
+            kinds = [kind for kind, _ in groups]
+            for _, ids in groups:
                 dofs = [q for i in ids for q in cols[i]]
+                x = tuple(sum(xyz[i][k] for i in ids) / len(ids) for k in range(3))
+                if len(ids) == 1 or len(dofs) <= 6:         # (its six numbers would be no fewer)
+                    up[0].append(dofs)
+                    up[1].append([[v for i in ids for v in mats[i][k]] for k in range(3 * two)])
+                    up[2].append(x)
+                    continue
                 child = [k for k, i in enumerate(ids) for _ in cols[i]]
                 part, q = row_basis([[v for i in ids for v in mats[i][k]] for k in range(3 * two)])
-                x = tuple(sum(xyz[i][k] for i in ids) / len(ids) for k in range(3))
                 new = []
                 for k in range(0, len(q), 3):
                     nid = self.geom.top_node() + 1
@@ -36494,6 +36516,29 @@ class _Constraints:
                              "MPCs; probed on 2.23); only implicit steps can run it.", once=True)
 
     # -- Abaqus *MPC lines -------------------------------------------------------
+    def _constrained_first(self, blocks: List[Block]) -> set:
+        """The (node, DOF)s that an *EQUATION, an *MPC line, a kinematic coupling or a *TIE of the deck may
+        eliminate: a condition there can go (_plan_coupled_bcs, _plan_inactive_bcs), so a constraint
+        written elsewhere keeps its term on such a DOF (left out as held, a HINGE to the first node of
+        an *MPC BEAM had its other node held at zero)."""
+        out: set = set()
+        for i, b in enumerate(blocks):
+            nodes: Iterable[int] = ()
+            if b.keyword == "EQUATION":
+                for eq in self._equation_terms(b):
+                    d = dof_number(eq[0][1]) if eq else None
+                    out.update((n, d) for n in self._resolve_nodes(eq[0][0]) if d)
+            elif b.keyword == "MPC" and not b.has("USER"):
+                nodes = [n for f in self._mpc_fields(b) if len(f) > 2 for n in self._mpc_nodes(f[1])]
+            elif b.keyword == "COUPLING" and i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC":
+                nodes = self._surface_member_nodes((b.param("SURFACE") or "").strip())
+            elif b.keyword == "KINEMATIC COUPLING":
+                nodes = [n for r in merged_data_records(b) if r for n in self._resolve_nodes(r[0].strip())]
+            elif b.keyword == "TIE":
+                nodes = [n for r in merged_data_records(b) if r for n in self._surface_member_nodes(r[0].strip())]
+            out.update((n, d) for n in nodes for d in range(1, 7))
+        return set() if self._explicit_deck else out
+
     @staticmethod
     def _mpc_fields(b: Block) -> List[List[str]]:
         """The data lines of an *MPC card as field lists (MPC type first), a continuation line
@@ -37112,17 +37157,18 @@ class _Constraints:
         held: Optional[set] = None              # (node, DOF) held at zero in every step
         every: Optional[set] = None             # (node, DOF) with a BC in every step
         self._conn_held_steps = []              # ... held at zero, per step
+        lost = self._constrained_first(blocks)
         for active in self.steps.states(lambda b: given[id(b)], skip=self.steps.lc2, blocks=blocks):
             now = {k for k, z in active.items() if z}
-            self._conn_held_steps.append(now)
+            self._conn_held_steps.append(now - lost)
             held = now if held is None else held & now
             every = set(active) if every is None else every & set(active)
-        self._conn_held = held or set()
+        self._conn_held = (held or set()) - lost
         self._conn_bc_every = every or set()
         self._conn_bc_dofs = {k for es in given.values() for k, _ in es}
         # nodes whose rotation is loaded or prescribed (not just held at zero)
         turned = {n for es in given.values() for (n, d), _ in es
-                  if 4 <= d <= 6 and (n, d) not in self._conn_held}
+                  if 4 <= d <= 6 and (n, d) not in (held or ())}
         for b in blocks:
             if b.keyword == "CLOAD":
                 for rec in merged_data_records(b):
@@ -57821,7 +57867,7 @@ class _PostPasses:
                 own, *rest = eqs[e][1]
                 row = seen(own[0], own[1], pf(own[2]), head[1])
                 for n, d, c in rest:
-                    if n in nodes and ((n, d) in used or n in taxes):
+                    if (n, d) in used or n in nodes and n in taxes and d <= 3:
                         row += seen(n, d, pf(c), d)
             elif e == -1:
                 row = [(k, fixed[k][1][k])] + [(q, c) for q, c in fixed[k][1].items() if q != k and q in used]
@@ -57846,9 +57892,11 @@ class _PostPasses:
         there, and the substitution never ends or ends in another model (probed: two distributing
         couplings on one node, 121 nodes a surface 4 % off, 441 without end).  A group that ccx gets
         through stays as written: cascade_left, on all constraints it leads to, as ccx has them
-        (_ccx_mpcs; ``at``: the equations' cards).  ``one_each`` takes the terms of a solved equation and gives
-        all but one local translation of a node with a *TRANSFORM to a node of their own: ``twins``,
-        (node, DOF) -> that one, by an equation each before the others.  A group that ccx does not get
+        (_ccx_mpcs; ``at``: the equations' cards).  An equation it leads to that begins with a small
+        coefficient, beside which ccx's 1e-10 is not small, is scaled to 1 there first.  ``one_each``
+        takes the terms of a solved equation and gives all but one local translation of a node with a
+        *TRANSFORM to a node of their own: ``twins``, (node, DOF) -> that one, by an equation each
+        before the others.  A group that ccx does not get
         through solved either is written in the form it gets furthest with: as it was, scaled to 1 on the
         coefficient the others leave on the eliminated DOF (``solved.left``), or solved.
         Returns (the eliminated DOFs of each group written solved, those of the groups ccx does not
@@ -57860,6 +57908,7 @@ class _PostPasses:
         tried: set = set()                              # (not solved: their form is settled)
         through: Dict[frozenset, set] = {}              # the groups ccx gets through -> the equations involved
         news: set = set()                               # ... and those written anew since
+        faint: Dict[int, float] = {}                    # an equation that begins with a small coefficient -> it
         stay: List[Tuple[int, int]] = []
 
         def model() -> Tuple[list, Dict[Tuple[int, int], int]]:
@@ -57880,6 +57929,9 @@ class _PostPasses:
             if any(rows[i][0] < 0 and not fixed.get(rows[i][1][0][0], (0, 0, True))[2] for i in seen):
                 return 0.0                              # (ccx holds it in other terms)
             size = cascade_left([rows[i][1] for i in sorted(seen)], small)
+            if not size:
+                faint.update((rows[i][0], rows[i][1][0][1]) for i in seen if rows[i][0] in dep_of and
+                             rows[i][0] not in faint and 1e-9 < abs(rows[i][1][0][1]) < 1e-2)
             if size and not taxes:                      # (local DOFs: others can take the global ones)
                 through[frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)] = {rows[i][0] for i in seen}
             return size
@@ -57918,7 +57970,12 @@ class _PostPasses:
                 es = frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)
                 if not tried.issuperset(es) and es not in through and not left(rows, index, group):
                     bad.append(es)
-            for es in bad:
+            for e, c in [(e, c) for e, c in faint.items() if c]:    # (first those as they are, scaled to 1)
+                final[e] = [(n, d, f"{pf(v) / c:.13g}") for n, d, v in final[e] or ()]
+                solved.left[dep_of[e]] = solved.left.get(dep_of[e], c) / c
+                faint[e] = 0.0
+                news.add(e)
+            for es in bad if not news else ():
                 if not any(es <= g for g in groups):
                     more = es.union(*[g for g in groups if g & es])
                     if not solve(more):

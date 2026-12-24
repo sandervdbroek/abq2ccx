@@ -39696,10 +39696,46 @@ def test_nodes_in_two_rigid_constraints():
             short = len(_constraints_on(want, coupled)) - len(_constraints_on(_ccx_constraints(body), coupled))
             assert short == loose and (flag in conv.reduced_physics) == bool(loose), (kinds, links, short)
             assert ("nothing else joins these" in rep.text()) == bool(loose)
+    # ... with a *TRANSFORM on both and a third coupling that joins them: stopped with a KeyError, for a
+    # rotation that nothing eliminates
+    deck, want, coupled = _joined_block((3, 5, 4), (BLOCK_FROM(2), BLOCK_FROM(1), BLOCK_FROM(2)), "KKD",
+                                        [("BEAM", 903, 902)], (901, 902))
+    body, conv, _ = convert_str(deck)
+    assert len(_constraints_on(_ccx_constraints(body), coupled)) == len(_constraints_on(want, coupled))
+    assert not conv.reduced_physics
     # both held: nothing is lost
     held = "*BOUNDARY\n901, 1, 6\n902, 1, 6\n"
     deck = _joined_block((3, 2, 2), (BLOCK_BOTTOM, BLOCK_SIDE), "KK", [], (), "*STEP\n*STATIC\n" + held + "*END STEP\n")[0]
     assert flag not in convert_str(deck)[1].reduced_physics
+
+
+def test_large_couplings_on_overlapping_surfaces():
+    # 121 nodes each, 99 of them in both: the groups of nodes of the two couplings cut across each other, and
+    # their equations led over the whole surface (357 terms and more; 225 nodes: 55 s and 4.5 GB in ccx, 441:
+    # more than 6 GB).  The nodes in both couplings have groups of their own
+    for turned in ((), (902,)):
+        deck, want, coupled = _joined_block((12, 10, 1), (BLOCK_UP_TO(10), BLOCK_FROM(2)), "DD", [("BEAM", 902, 901)], turned)
+        body, conv, _ = convert_str(deck)
+        assert not conv.reduced_physics and sum(len(eq) ** 2 for eq in _equation_terms(body)) < 5e5
+        ends, least, _most = _ccx_cascade(_ccx_mpcs(body), 200)
+        assert ends is not None and least > 1e-3, (turned, ends, least)
+
+
+def test_connector_to_a_node_whose_condition_is_ignored():
+    # node 902 follows node 901 (*MPC BEAM), so Abaqus ignores the condition on it, and it goes; the HINGE
+    # to it was written with node 902 at zero all the same: node 903 was held, without a warning
+    hinge = ("*ELEMENT, TYPE=CONN3D2, ELSET=J\n9001, 903, 902\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n"
+             "*CONNECTOR SECTION, ELSET=J\nHINGE,\nO,\n")
+    for kinds in ("DDD", "KDK"):
+        found = []
+        for held in ("", "902, 1, 6\n"):
+            deck, _, coupled = _joined_block((3, 2, 3), (BLOCK_BOTTOM, BLOCK_BOTTOM, lambda i, j, k: k == 3), kinds,
+                                             [("BEAM", 902, 901)], (), hinge + "*STEP\n*STATIC\n*BOUNDARY\n13, 1, 3\n"
+                                             "16, 1, 3\n21, 1, 3\n" + held + "*END STEP\n")
+            body, conv, rep = convert_str(deck)
+            assert not conv.reduced_physics and ("*BOUNDARY dropped" in rep.text()) == bool(held)
+            found.append(_constraints_on(_ccx_constraints(body) + _held_rows(body), coupled))
+        assert len(found[0]) == len(found[1]) == len(_constraints_on(found[0] + found[1], coupled)), kinds
 
 
 def test_redundant_equation_with_rounded_coefficients_leaves_nothing():
