@@ -1249,12 +1249,11 @@ class SolvedEquations:
         brings in later accepted DOFs only (their equations are kept reduced), so it ends.  A
         term is gone where it cancels to 1e-9 of what went into it, and to the rounding (left out, a
         true one of 5e-10, as of an axis given with 9 digits, came back as an equation of its own),
-        not where it is small
-        beside the others: a rotation's row holds 1 / (nodes x lever) beside its 1.  Of an equation
-        that the others imply, the rounding of their coefficients can stay above that, up to 1e-9 of its
-        largest one in a deck of 35 equations (probed; ccx stopped, or solved another model): nothing is
-        left where every term is below 1e-10 of that, or below 1e-7 and within twice what the
-        rounding can make of it."""
+        not where it is small beside the others: a rotation's row holds 1 / (nodes x lever) beside
+        its 1.  Of an equation that the others imply, the rounding of their coefficients can stay
+        above that (probed; ccx stopped, or solved another model): nothing is left where every term
+        is below 1e-9 of its largest one (coefficients read from a deck can be off by 1e-10
+        themselves), or below 1e-7 and within twice what the rounding can make of it."""
         rank = self.rank
         res, size = dict(coef), {q: abs(v) for q, v in coef.items()}
         off = self.last = {q: 1e-12 * v for q, v in size.items()}
@@ -1284,7 +1283,7 @@ class SolvedEquations:
                     res[q], size[q], off[q] = c * a, full * abs(a), full * more[q] + mine * abs(a)
                     if q in rank:
                         heapq.heappush(queue, rank[q])
-        if all(abs(v) <= 1e-9 * size[q] or abs(v) <= 1e-10 * most or
+        if all(abs(v) <= 1e-9 * size[q] or abs(v) <= 1e-9 * most or
                abs(v) <= 1e-7 * most and abs(v) <= 2.0 * off[q] for q, v in res.items()):
             return {}
         return {q: v for q, v in res.items() if (abs(v) > 1e-9 * size[q] or abs(v) > 4.0 * off[q]) and

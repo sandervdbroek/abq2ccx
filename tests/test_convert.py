@@ -39683,6 +39683,17 @@ def test_transform_axes_given_with_few_digits():
                    for i in range(3) for j in range(3))
 
 
+def test_redundant_equation_with_rounded_coefficients_leaves_nothing():
+    # the third equation is the sum of the first two but for coefficients off by 1e-10: its rest is no
+    # equation for DOF 4 of node 1; a true term beside larger ones stays
+    solved = A.SolvedEquations([10 ** 6])
+    solved.accept((1, 1), solved.reduce({(1, 1): 1., (1, 3): 1.25, (1, 4): -1.}))
+    solved.accept((1, 2), solved.reduce({(1, 2): 1., (1, 5): -1., (1, 3): 0.5}))
+    assert solved.reduce({(1, 1): 1., (1, 2): 1., (1, 3): 1.75, (1, 4): -1.000000000112, (1, 5): -1.}) == {}
+    left = solved.reduce({(1, 1): 1., (1, 3): 1.25, (1, 4): -1.0000000005, (1, 6): 0.5})
+    assert set(left) == {(1, 4), (1, 6)} and abs(left[1, 4] + 5e-10) < 1e-15, left
+
+
 def test_equation_is_eliminated_by_a_sound_dof():
     # the first equation leaves 1e-4 of node 2's coefficient in the second one: eliminated by that
     # DOF, the third node's would be 1e4 times its motion and go squared into the stiffness
