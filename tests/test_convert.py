@@ -39188,7 +39188,7 @@ def _ccx_cascade(eqs, sweeps=60):
     that stands, in the place of that term, adds up the terms of a DOF at the first of them and
     drops coefficients below 1e-10.  (sweeps it took or None, the smallest
     coefficient left on an eliminated DOF, the most terms of an equation)"""
-    rows = [{(n, d): c for n, d, c in eq} for eq in eqs]
+    rows = [{q: sum(c for n, d, c in eq if (n, d) == q) for q in dict.fromkeys(t[:2] for t in eq)} for eq in eqs]
     own = [eq[0][:2] for eq in eqs]
     of = {q: i for i, q in enumerate(own)}
     assert len(of) == len(eqs)
@@ -39215,27 +39215,51 @@ def _ccx_cascade(eqs, sweeps=60):
 
 def _ccx_mpcs(body):
     """Every linear constraint of a converted deck as ccx holds it, [(node, DOF, coefficient), ...]
-    with the eliminated DOF first, in the order of the deck's cards: *EQUATIONs, and the MPCs that
-    ccx makes itself for *RIGID BODY members (rigidmpc.f: none for a DOF already eliminated).  For
-    decks without a *TRANSFORM and without a kinematic coupling."""
-    geom, out = reparse(body), []
+    with the eliminated DOF first, in ccx's order: the MPCs of kinematic couplings, which it reads
+    first (readinput.c), then *EQUATIONs and the MPCs of *RIGID BODY members (rigidmpc.f: none for a
+    DOF already eliminated; the rotation's terms in the order 1, 2, 3) card by card.  In global DOFs: a local
+    translation of a node with a *TRANSFORM is its three global ones, from its own number on, and
+    eliminates the first of 1e-5 or more that is still free (equations.f)."""
+    geom, out, taken = reparse(body), [], set()
     at = lambda n: [float(x) for x in geom.nodes[n]]
-    assert not _emitted_transforms(body)
-    for card in re.split(r"(?m)^(?=\*[A-Z])", "\n".join(_live(body))):
-        head = card.split("\n", 1)[0].upper()
-        assert not head.startswith("*KINEMATIC")
-        if head.startswith("*EQUATION"):
-            out += _equation_terms(card)
-        elif head.startswith("*RIGID BODY"):
-            p = dict(t.strip().split("=") for t in head.split(",")[1:])
-            ref, rot, taken = int(p["REF NODE"]), int(p["ROT NODE"]), {eq[0][:2] for eq in out}
-            for n in sorted(set(geom.nset(p["NSET"])) - {ref}):
-                r = [a - b for a, b in zip(at(n), at(ref))]
-                for d in (1, 2, 3):
-                    j, k = d % 3, (d + 1) % 3
-                    if (n, d) not in taken:
-                        out.append([(n, d, 1.0), (ref, d, -1.0)] + [t for t in ((rot, j + 1, -r[k]), (rot, k + 1, r[j]))
-                                                                    if t[2]])
+    axes = {n: _transform_axes(typ, d[:3], d[3:], at(n)) for n, (typ, d) in _emitted_transforms(body).items()}
+    cards = [c.split("\n") for c in re.split(r"(?m)^(?=\*[A-Z])", "\n".join(_live(body))) if c]
+    key = lambda head: dict(t.strip().split("=") for t in head.split(",")[1:] if "=" in t)
+    nodes = lambda name: [int(name)] if name.isdigit() else sorted(geom.nset(name))
+    surfaces = {key(c[0])["NAME"]: [n for ln in c[1:] if ln for n in nodes(ln.split(",")[0].strip())]
+                for c in cards if c[0].startswith("*SURFACE, TYPE=NODE")}
+
+    def follow(members, ref, rot, first, dofs):
+        for n in members:
+            r = [a - b for a, b in zip(at(n), at(ref))]
+            for d in dofs:
+                j, k = d % 3, (d + 1) % 3
+                if n not in (ref, rot) and (n, d) not in taken:
+                    taken.add((n, d))
+                    out.append([(n, d, 1.0), (ref, d, -1.0)] + sorted(
+                        t for t in ((rot, first + j, -r[k]), (rot, first + k, r[j])) if t[2]))
+
+    def expand(n, d, c, first):
+        return [(n, g, c * axes[n][d - 1][g - 1]) for g in (first, first % 3 + 1, (first + 1) % 3 + 1)
+                if abs(axes[n][d - 1][g - 1]) >= 1e-5] if n in axes and d <= 3 else [(n, d, c)]
+    for c, nxt in zip(cards, cards[1:]):
+        if c[0].startswith("*COUPLING"):
+            p = key(c[0])
+            assert nxt[0] == "*KINEMATIC" and "ORIENTATION" not in p, c[0]
+            spans = [[int(x) for x in ln.split(",") if x.strip()] for ln in nxt[1:] if ln]
+            follow(surfaces[p["SURFACE"]], int(p["REF NODE"]), int(p["REF NODE"]), 4,
+                   [d for f in spans for d in range(f[0], f[-1] + 1) if d <= 3])
+    for c in cards:
+        if c[0].startswith("*EQUATION"):
+            for (n, d, v), *rest in _equation_terms("\n".join(c)):
+                g = next(g for g in (d, d % 3 + 1, (d + 1) % 3 + 1) if (n, g) not in taken and
+                         abs(axes[n][d - 1][g - 1]) >= 1e-5) if n in axes and d <= 3 else d
+                assert (n, g) not in taken, (n, g)
+                taken.add((n, g))
+                out.append(expand(n, d, v, g) + [t for q, e, w in rest for t in expand(q, e, w, e)])
+        elif c[0].startswith("*RIGID BODY"):
+            p = key(c[0])
+            follow(nodes(p["NSET"]), int(p["REF NODE"]), int(p["ROT NODE"]), 1, (1, 2, 3))
     return out
 
 
@@ -39372,6 +39396,116 @@ def test_cascade_ends_follows_ccx():
         assert A.cascade_ends([dict(zip("abc", (a, b, c)))[k] for k in order]) == (ends is not None and least > 1e-3)
 
 
+def _joined_block(n, sets, kinds, links, turned=(), step="*STEP\n*STATIC\n*CLOAD\n1, 1, 2.\n*END STEP\n"):
+    """(deck, its constraints as rows, the coupled nodes): a block of n[0] x n[1] x n[2] elements of 3 x 2 x 1.2,
+    couplings (D distributing, K kinematic, R *RIGID BODY) on nodes of it, chosen by a test of (i, j, k)
+    each, with the reference nodes 901, 902 ...; ``links``: (BEAM or TIE, node, node) *MPCs between those;
+    ``turned``: the ones with a *TRANSFORM."""
+    m, refs = [k + 1 for k in n], {901: (1.1, 0.9, -0.6), 902: (2.1, 0.7, -0.4), 903: (-0.5, 0.8, 0.4)}
+    grid = {m[0] * (m[1] * k + j) + i + 1: (i, j, k) for k in range(m[2]) for j in range(m[1]) for i in range(m[0])}
+    xyz = {q: tuple(a * b / c for a, b, c in zip((3., 2., 1.2), ijk, n)) for q, ijk in grid.items()}
+    text = "*NODE\n" + "".join(f"{q}, {x[0]!r}, {x[1]!r}, {x[2]!r}\n" for q, x in {**xyz, **refs}.items())
+    text += "*ELEMENT, TYPE=C3D8, ELSET=E\n" + "".join(
+        f"{e + 1}, " + ", ".join(str(q + a + m[0] * (b + m[1] * c)) for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) + "\n"
+        for e, q in enumerate(q for q, ijk in grid.items() if all(a < b for a, b in zip(ijk, n))))
+    text += "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+    rows, coupled = [], set()
+    for kind, inside, (ref, x0) in zip(kinds, sets, refs.items()):
+        on = {q: xyz[q] for q, ijk in grid.items() if inside(*ijk)}
+        coupled |= set(on)
+        text += f"*NSET, NSET=F{ref}\n" + "".join(f"{q},\n" for q in on)
+        text += f"*RIGID BODY, REF NODE={ref}, PIN NSET=F{ref}\n" if kind == "R" else \
+            (f"*SURFACE, TYPE=NODE, NAME=S{ref}\nF{ref},\n*COUPLING, CONSTRAINT NAME=C{ref}, REF NODE={ref}, "
+             f"SURFACE=S{ref}\n" + ("*DISTRIBUTING\n" if kind == "D" else "*KINEMATIC\n1, 3\n"))
+        rows += (_distributing_rows if kind == "D" else _follow_rows)(ref, x0, on)
+    for typ, a, b in links:
+        text += f"*MPC\n{typ}, {a}, {b}\n"
+        rows += _follow_rows(b, refs[b], {a: refs[a]}, True) if typ == "BEAM" else \
+            [{(a, d): 1.0, (b, d): -1.0} for d in range(1, 7)]
+    if turned:
+        text += "*NSET, NSET=NT\n" + "".join(f"{q},\n" for q in turned) + "*TRANSFORM, NSET=NT\n-0.36, 0.48, 0.8, 0.8, 0.6, 0.\n"
+    return text + step, rows, coupled
+
+
+# sets of the block's nodes: the bottom, the top, the side x = 0, the bottom's nodes up to or from i
+BLOCK_BOTTOM, BLOCK_SIDE = (lambda i, j, k: not k), (lambda i, j, k: not i)
+BLOCK_UP_TO, BLOCK_FROM = (lambda e: lambda i, j, k: not k and i <= e), (lambda e: lambda i, j, k: not k and i >= e)
+
+
+def test_joined_couplings_beside_a_transform():
+    # a *TRANSFORM on a reference node: ccx eliminates global DOFs, one local translation of the node is
+    # three of them, and several in one equation repeat them.  Equations were written with a coefficient of
+    # rounding on the eliminated DOF, left without a free DOF (exit code 201) or in a circle (no end,
+    # 54 to 79 % off); one that the others imply was written with its rounding (4e-10)
+    beam = lambda a, b: ("BEAM", 900 + a, 900 + b)
+    ends = lambda n: lambda i, j, k: k == n
+    cases = {
+        "overlap": ((5, 4, 1), (BLOCK_UP_TO(4), BLOCK_FROM(1)), "DR", [beam(2, 1)], (902,)),
+        "same": ((3, 2, 1), (BLOCK_BOTTOM, BLOCK_BOTTOM), "DD", [beam(2, 1)], (901, 902)),
+        "same, one rigid": ((3, 2, 1), (BLOCK_BOTTOM, BLOCK_BOTTOM), "DR", [beam(2, 1)], (902,)),
+        "same, 35 nodes": ((6, 4, 1), (BLOCK_BOTTOM, BLOCK_BOTTOM), "DD", [beam(1, 2)], (901, 902)),
+        "one local axis each": ((4, 3, 1), (BLOCK_BOTTOM, ends(1)), "DD", [("TIE", 902, 901)], (901,)),
+        "halves and a side": ((2, 2, 2), (BLOCK_UP_TO(1), BLOCK_FROM(1), BLOCK_SIDE), "KDD", [beam(1, 2), beam(3, 1)], (901,)),
+        "two rigid ones": ((4, 3, 1), (BLOCK_BOTTOM, ends(1), BLOCK_SIDE), "KKD", [beam(1, 2), beam(3, 1)], (902,)),
+        "rounding": ((4, 3, 1), (BLOCK_UP_TO(3), BLOCK_FROM(1), BLOCK_SIDE), "DKD", [beam(2, 1), beam(3, 1)], (901,)),
+        "no transform": ((4, 3, 1), (BLOCK_UP_TO(3), BLOCK_FROM(1), BLOCK_SIDE), "DKD", [beam(2, 1), beam(3, 1)], ()),
+    }
+    bad = []
+    for name, case in cases.items():
+        deck, want, coupled = _joined_block(*case)
+        body, conv, rep = convert_str(deck)
+        least_written = min(abs(eq[0][2]) / max(abs(c) for _, _, c in eq) for eq in _equation_terms(body))
+        ends_at, least, _ = _ccx_cascade(_ccx_mpcs(body), 400)
+        ok, ranks = _same_constraints(body, want, coupled)
+        if not ok or conv.reduced_physics or least_written < 1e-6 or ends_at is None or least < 1e-4:
+            bad.append((name, ranks, conv.reduced_physics, least_written, ends_at, least))
+    assert not bad, "\n".join(map(str, bad))
+
+
+def test_cascade_is_followed_in_the_order_of_the_deck():
+    # what is left on an eliminated DOF depends on the order in which ccx substitutes: the check
+    # gets the constraints in ccx's, a kinematic coupling's before the equations and a *RIGID BODY's
+    # at its card (they came in the order of the search for circles: one zero coefficient unseen, as in
+    # the first deck, two couplings on overlapping parts of a face, their reference nodes held)
+    held = "*STEP\n*STATIC\n*BOUNDARY\n901, 1, 6\n902, 3, 3\n*CLOAD\n1, 1, 2.\n*END STEP\n"
+    body, conv, _ = convert_str(_joined_block((11, 9, 1), (BLOCK_UP_TO(9), BLOCK_FROM(2)), "DD", [], (), held)[0])
+    ends, least, _ = _ccx_cascade(_ccx_mpcs(body), 400)
+    assert ends is not None and least > 1e-3 and not conv.reduced_physics, (ends, least)
+    calls, old = [], A.cascade_left
+    decks = [_joined_block((4, 3, 1), (BLOCK_UP_TO(3), BLOCK_FROM(1), BLOCK_SIDE), kinds, links, turned)[0]
+             for kinds in ("DDK", "DDD", "RDD") for turned in ((), (902,))
+             for links in ([("BEAM", 902, 901), ("BEAM", 903, 901)], [("BEAM", 901, 902), ("BEAM", 902, 903)])]
+    try:
+        A.cascade_left = lambda eqs, *a: (calls.append([eq[0][0] for eq in eqs]), old(eqs, *a))[1]
+        for deck in decks:
+            calls.clear()
+            body = convert_str(deck)[0]
+            place = {eq[0][:2]: i for i, eq in enumerate(_ccx_mpcs(body))}
+            assert calls and all(set(heads) <= set(place) for heads in calls[-1:])
+            for heads in calls:
+                order = [place[q] for q in heads if q in place]
+                assert order == sorted(order)
+    finally:
+        A.cascade_left = old
+
+
+def test_equation_that_the_others_imply_leaves_nothing():
+    # rounding of the others' coefficients, large where little was left of their eliminated DOF, is
+    # no equation; a rotation's row of small coefficients is one
+    q = [(k, 1) for k in range(1, 8)]
+    solved = A.SolvedEquations([10 ** 6])
+    first, second = {q[0]: 1.0, q[1]: 1.0, q[2]: 1.0, q[3]: 0.5}, {q[0]: 1.0, q[1]: 1.0001, q[2]: 1.0002, q[3]: 0.4997}
+    solved.accept(q[0], first)
+    solved.accept(q[1], solved.reduce({**second, q[2]: second[q[2]] + 2e-12}))
+    again = {k: first[k] + 1e4 * (second[k] - first[k]) for k in first}         # (1, 2, 3, -2.5)
+    assert solved.reduce(again) == {}
+    assert set(solved.reduce({**again, q[4]: 1e-3})) >= {q[4]}
+    solved.accept(q[5], {q[5]: 1.0, q[6]: -1.0})
+    small = {q[5]: 1.0, q[6]: -1.0, q[4]: 2e-9, q[3]: -1e-9}
+    assert solved.reduce(small) == {q[4]: 2e-9, q[3]: -1e-9}
+    assert solved.reduce({q[5]: 0.0}) == {}
+
+
 def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
     # a CAX node has no motion around the axis (DOF 3) and no rotation about r and z: ccx holds
     # DOF 3 itself and stops on an equation that eliminates it, as the rows of DOFs 3-5 did
@@ -39500,6 +39634,33 @@ def test_kinematic_coupling_of_rotations_between_reference_nodes():
     # a node of solids has no rotation: the coupling holds nothing, as before
     body, conv, rep = convert_str(mesh + both + new.format("", "4, 6").replace("\n101,\n", "\n7,\n") + step.format(""))
     assert not _constraints_on(_ccx_constraints(body), cube) and "nothing to couple" in re.sub(r"\s+", " ", rep.text())
+    # ... but as the reference node it has the rotation that a condition holds or a moment turns: the
+    # coupling was left out as "Exact" (1.2e-3 off); with a *TRANSFORM a condition on it was dropped, as on
+    # an eliminated DOF
+    def held(body):                             # the constraints with the conditions, in global axes
+        lines, turned = _live(body), {n: _transform_axes(t, v[:3], v[3:], (0., 0., 0.)) for n, (t, v) in _emitted_transforms(body).items()}
+        rows = [{(int(f[0]), g + 1): turned.get(int(f[0]), UNIT3)[d - 1][g] for g in range(3)} for i, ln in enumerate(lines) if ln.startswith("*BOUNDARY")
+                for f in (x.split(",") for x in itertools.takewhile(lambda x: x[0] != "*", lines[i + 1:]))
+                for d in range(int(f[1]), int(f[2] if len(f) > 2 else f[1]) + 1) if d < 4]
+        return _constraints_on(_ccx_constraints(body) + rows, cube)
+    solid = [v.replace("REF NODE=100", "REF NODE=7") for v in (new, old)]
+    axes = "*NSET, NSET=NT\n{}\n*TRANSFORM, NSET=NT\n0.6, 0., 0.8, 0., 1., 0.\n"
+    bcs = lambda more: step.format("").replace("*CLOAD", more + "*CLOAD")
+    want = held(convert_str(mesh + both + bcs("101, 4, 6\n"))[0])
+    for card, turned in itertools.product(solid, ("", axes.format("7,"), axes.format("7, 101"))):
+        body, conv, rep = convert_str(mesh + both + card.format("", "4, 6") + turned + bcs("7, 4, 6\n"))
+        got = held(body)
+        assert len(got) == len(want) == len(_constraints_on(got + want, cube)), (card, turned)
+        assert not conv.reduced_physics and "nothing to couple" not in re.sub(r"\s+", " ", rep.text())
+        body, conv, rep = convert_str(mesh + both + card.format("", "4, 6") + turned + step.format("").replace(
+            "7, 1, 2.", "7, 1, 2.\n7, 5, 3."))
+        assert not conv.reduced_physics and "nothing to couple" not in re.sub(r"\s+", " ", rep.text())
+        assert re.search(r"(?m)^\*CLOAD\n(?:.*\n)*?10[2-9], 2, 3", body)
+    # the same between two reference nodes, the first with a *TRANSFORM and one local rotation held
+    body = convert_str(mesh + both + new.format("", "4, 6") + axes.format("100,") + bcs("100, 4, 4\n"))[0]
+    want = held(convert_str(mesh + both + eq((4, 5, 6)) + "*EQUATION\n2\n101, 4, 0.6, 101, 6, 0.8\n" + step.format(""))[0])
+    got = held(body)
+    assert len(got) == len(want) == len(_constraints_on(got + want, cube))
 
 
 def test_strong_groups_split_near_and_solve_for():

@@ -1245,7 +1245,7 @@ class SolvedEquations:
         beside the others: a rotation's row holds 1 / (nodes x lever) beside its 1.  Of an equation
         that the others imply, the rounding of their coefficients (12 digits, times the inverse of what
         the reduction left on their DOFs) can stay above that, up to 4e-10 in a deck of 39 equations
-        (probed; ccx stopped, or solved another model): nothing is left where all terms are below 1e-11 of
+        (probed; ccx stopped, or solved another model): nothing is left where all terms are below 1e-10 of
         its largest coefficient, or below 1e-7 of that and of what went into them with ``strict``, there
         the terms that cancelled on the way at their full size."""
         rank = self.rank
@@ -1278,7 +1278,7 @@ class SolvedEquations:
             return {q: v for q, v in res.items() if abs(v) > 1e-7 * size[q]}
         res = {q: v for q, v in res.items() if abs(v) > 1e-9 * size[q]}
         left = max(map(abs, res.values()), default=0.0) / (max(map(abs, coef.values())) or 1.0)
-        return {} if left <= 1e-11 or left <= 1e-7 and self.reduce(coef, True) == {} else res
+        return {} if left <= 1e-10 or left <= 1e-7 and self.reduce(coef, True) == {} else res
 
 
 def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 1e-3) -> float:

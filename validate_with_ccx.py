@@ -1044,17 +1044,19 @@ def facing_plates_deck(n, link):
             "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"), faces, weights
 
 
-def joined_couplings_decks(n, faces, kinds, link):
+def joined_couplings_decks(n, faces, kinds, link, turned=()):
     """(Abaqus deck, reference deck): a block of n[0] x n[1] x n[2] elements on springs, or two such
     blocks one above the other (``faces`` "facing"), with a coupling on each of two sets of its nodes:
     the opposite, the adjacent, the same faces, a face and a part of it, two parts of one that share a
-    node line, or that overlap.  ``kinds``: D (*DISTRIBUTING) and R (*RIGID BODY); ``link``: the card
-    that joins the reference nodes 90001 and 90002.  Forces off the middle, and a moment on node
-    90001.  The reference deck has the constraints written out as equations on the nodes of the two
-    sets, and the moment as the forces it puts on the first one (its rotation is their mean motion)."""
+    node line, or that overlap; a third one is on the side x = 0.  ``kinds``: D (*DISTRIBUTING), R
+    (*RIGID BODY) and K (*KINEMATIC); ``link``: the cards that join the reference nodes 90001, 90002
+    and 90003; ``turned``: those with a *TRANSFORM.  Forces off the middle, and a moment on the
+    reference node of the first *DISTRIBUTING coupling.  The reference deck has the constraints written
+    out as equations on the nodes of the sets, and the moment as the forces it puts on that
+    coupling's (its rotation is their mean motion)."""
     m, size = [k + 1 for k in n], (3., 2., 1.2)
     label = lambda b, i, j, k: 20000 * b + m[0] * (m[1] * k + j) + i + 1                           # noqa: E731
-    xyz, on = {}, ({}, {})
+    xyz, on = {}, ({}, {}, {})[:len(kinds)]
     x0, x1 = n[0] // 3, n[0] - n[0] // 3
     take = {"facing": (lambda b, i, j, k: not b and k == n[2], lambda b, i, j, k: b and not k),
             "opposite": (lambda b, i, j, k: not k, lambda b, i, j, k: k == n[2]),
@@ -1063,6 +1065,7 @@ def joined_couplings_decks(n, faces, kinds, link):
             "part": (lambda b, i, j, k: not k, lambda b, i, j, k: not k and 2 * i >= n[0]),
             "halves": (lambda b, i, j, k: not k and i <= m[0] // 2, lambda b, i, j, k: not k and i >= m[0] // 2),
             "overlap": (lambda b, i, j, k: not k and i <= x1, lambda b, i, j, k: not k and i >= x0)}[faces]
+    take += (lambda b, i, j, k: not b and not i,)
     blocks = (0, 1) if faces == "facing" else (0,)
     for b, k, j, i in itertools.product(blocks, *map(range, m[::-1])):
         q = label(b, i, j, k)
@@ -1071,7 +1074,9 @@ def joined_couplings_decks(n, faces, kinds, link):
             if inside(b, i, j, k):
                 members[q] = xyz[q]
     refs = {90001: (1.1, 0.9, 1.5 if faces == "facing" else -0.6),
-            90002: {"facing": (1.7, 1.2, 1.8), "opposite": (1.2, 0.9, 1.7), "adjacent": (1.7, -0.4, 0.5)}.get(faces, (2.1, 0.7, -0.4))}
+            90002: {"facing": (1.7, 1.2, 1.8), "opposite": (1.2, 0.9, 1.7), "adjacent": (1.7, -0.4, 0.5)}.get(faces, (2.1, 0.7, -0.4)),
+            90003: (-0.5, 0.8, 0.4)}
+    refs = dict(list(refs.items())[:len(kinds)])
     head = "*NODE, NSET=NALL\n" + "".join(f"{q}, {x[0]:.12g}, {x[1]:.12g}, {x[2]:.12g}\n" for q, x in xyz.items())
     head += "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" + "".join(
         f"{label(b, i, j, k)}, " + ", ".join(str(label(b, i + p, j + q, k + r)) for r in (0, 1)
@@ -1088,20 +1093,26 @@ def joined_couplings_decks(n, faces, kinds, link):
         cards += f"*NSET, NSET=F{c}\n" + "".join(f"{q},\n" for q in members)
         cards += f"*RIGID BODY, REF NODE={r}, PIN NSET=F{c}\n" if kind == "R" else \
             (f"*SURFACE, TYPE=NODE, NAME=S{c}\nF{c}, 1.\n*COUPLING, CONSTRAINT NAME=C{c}, REF NODE={r}, SURFACE=S{c}\n"
-             "*DISTRIBUTING\n")
-        rows += follow_rows(r, x, members, unit) if kind == "R" else \
+             + ("*DISTRIBUTING\n" if kind == "D" else "*KINEMATIC\n1, 3\n"))
+        rows += follow_rows(r, x, members, unit) if kind in "RK" else \
             distributing_rows(r, x, members, dict.fromkeys(members, 1.0))
-    moment = {4: 2., 5: -1.5, 6: 3.}
-    pull = {}
-    for d, v in moment.items():                 # (rows 4-6 of the first coupling: its rotation)
-        for q, c in rows[d - 1].items():
-            if q[0] != 90001:
-                pull[q] = pull.get(q, 0.0) + v * c
-    rows += follow_rows(90001, refs[90001], {90002: refs[90002]}, unit, True)
+    moment, at, pull = {4: 2., 5: -1.5, 6: 3.}, 90001 + kinds.index("D"), {}
+    for r in rows:                              # (the coupling's rows of its rotation)
+        for d, v in moment.items():
+            if r.get((at, d)) and not any(q[0] == at and q[1] != d for q in r) and len(r) > 2:
+                for q, c in r.items():
+                    if q[0] != at:
+                        pull[q] = pull.get(q, 0.0) - v * c / r[at, d]
+    rows += follow_rows(90001, refs[90001], {r: x for r, x in refs.items() if r != 90001}, unit, True)
+    if turned:                                  # (the moment along those axes, where its node has them)
+        a, b = (-0.36, 0.48, 0.8), (0.8, 0.6, 0.)
+        link += "*NSET, NSET=NT\n" + "".join(f"{q},\n" for q in turned) + "*TRANSFORM, NSET=NT\n-0.36, 0.48, 0.8, 0.8, 0.6, 0.\n"
+        if at in turned:
+            moment = {d: sum(x * v for x, v in zip(e, moment.values())) for d, e in zip((4, 5, 6), (a, b, _cross(a, b)))}
     step = "*STEP\n*STATIC\n*CLOAD\n" + "".join(f"{q}, {d}, {v}\n" for q, d, v in zip(ends[-3:], (1, 2, 3), (2., -3., 4.)))
     end = "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
-    return (head + cards + link + step + "".join(f"90001, {d}, {v}\n" for d, v in moment.items()) + end,
-            head + equations_on(rows, set(on[0]) | set(on[1])) + step
+    return (head + cards + link + step + "".join(f"{at}, {d}, {v:.12g}\n" for d, v in moment.items()) + end,
+            head + equations_on(rows, set().union(*on)) + step
             + "".join(f"{q}, {d}, {v:.12g}\n" for (q, d), v in pull.items() if v) + end)
 
 
@@ -1133,10 +1144,15 @@ def joined_plane_couplings_decks(typ):
             head + equations_on([r for r in rows if len(r) > 1], set(edges[0] + edges[1])) + step)
 
 
-# (elements, the two node sets, their couplings, whether *MPC BEAM names node 90002 first): sizes at
-# which the equations' circle through the *RIGID BODY broke ccx's substitution
-JOINED_COUPLINGS = (((5, 5, 1), "opposite", "DD", True), ((4, 4, 4), "adjacent", "DD", True), ((9, 4, 1), "halves", "DD", False),
-                    ((6, 5, 1), "overlap", "DD", True), ((5, 5, 1), "same", "DR", True), ((5, 5, 1), "part", "DR", False))
+# (elements, the node sets, their couplings, the reference nodes 1 to 3 that each *MPC BEAM joins, those
+# with a *TRANSFORM, the largest difference): sizes at which the equations' circle through the
+# *RIGID BODY broke ccx's substitution, or the local axes did
+JOINED_COUPLINGS = (((5, 5, 1), "opposite", "DD", (21,), (), 1e-6), ((4, 4, 4), "adjacent", "DD", (21,), (), 1e-6),
+                    ((9, 4, 1), "halves", "DD", (12,), (), 1e-6), ((6, 5, 1), "overlap", "DD", (21,), (), 1e-6),
+                    ((5, 5, 1), "same", "DR", (21,), (), 1e-6), ((5, 5, 1), "part", "DR", (12,), (), 1e-6),
+                    ((5, 4, 1), "overlap", "DR", (21,), (2,), 1e-6), ((3, 2, 1), "same", "DD", (21,), (1, 2), 1e-6),
+                    ((3, 2, 1), "overlap", "DR", (12,), (1, 2), 1e-5), ((2, 2, 2), "halves", "KDD", (12, 31), (1,), 1e-6),
+                    ((4, 3, 1), "opposite", "KKD", (12, 31), (2,), 1e-6))
 
 
 def truss_below_beams_deck(truss_first, step):
@@ -16223,12 +16239,14 @@ def check_joined_couplings(ccx, env, tmp, shared):
     # together with the couplings' equations.  In a circle through both, the coefficient left on
     # an eliminated DOF cancelled: exit code 0 with results 20 to 170 % off, often without a
     # word from ccx, or no end.  Each against the constraints written out on the surface nodes.
+    # With a *TRANSFORM on a reference node, a coefficient of rounding (1e-15) was written on an eliminated
+    # DOF, equations without a free DOF stopped ccx, others never ended (54 to 79 % off, exit codes 201, 231).
     # In an axisymmetric model the equations out of the plane stopped ccx; there the same
     # constraints with other DOFs eliminated differ by 1.3e-4 in ccx itself (CPE4: 0).
-    back, forth = "*MPC\nBEAM, 90001, 90002\n", "*MPC\nBEAM, 90002, 90001\n"
     out, ok = [], True
-    runs = [(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]}", joined_couplings_decks(n, faces, kinds, forth if link else back), 1e-6)
-            for n, faces, kinds, link in JOINED_COUPLINGS]
+    runs = [(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]}" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
+        n, faces, kinds, "".join(f"*MPC\nBEAM, {90000 + ab // 10}, {90000 + ab % 10}\n" for ab in links),
+        [90000 + q for q in turned]), least) for n, faces, kinds, links, turned, least in JOINED_COUPLINGS]
     runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     for label, decks, least in runs:
         res = []
