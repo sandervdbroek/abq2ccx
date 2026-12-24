@@ -1292,31 +1292,37 @@ def cascade_left(eqs: List[List[Tuple[Tuple[int, int], float]]], small: float = 
     1e-10: beside a small coefficient left on the eliminated DOF those are no longer small (probed:
     8e-5 left, results 1.5e-6 off)."""
     of = {eq[0][0]: i for i, eq in enumerate(eqs)}
-
-    def collect(terms: List[Tuple[Tuple[int, int], float]]) -> List[Tuple[Tuple[int, int], float]]:
-        tot: Dict[Tuple[int, int], float] = {}
-        for q, c in terms:
-            tot[q] = tot.get(q, 0.0) + c
-        own = terms[0][0]
-        return [(q, c) for q, c in tot.items() if q == own or abs(c) >= 1e-10]
-    rows = [collect([t for t in eq if t[0] in of]) for eq in eqs]
+    own, rows = [0.0] * len(eqs), []                # (the coefficients left; the other terms, in ccx's order)
+    for i, eq in enumerate(eqs):
+        row: Dict[Tuple[int, int], float] = {}
+        for q, c in eq:
+            if of.get(q) == i:
+                own[i] += c
+            elif q in of:
+                row[q] = row.get(q, 0.0) + c
+        rows.append({q: c for q, c in row.items() if abs(c) >= 1e-10})
     scale = [max(1.0, abs(eq[0][1])) for eq in eqs]
     least, spent = 1.0, 0
-    if any(abs(eq[0][1]) < 1e-10 for eq in eqs):
+    if any(abs(eq[0][1]) < 1e-10 or abs(c) < 1e-10 for eq, c in zip(eqs, own)):
         return 0.0
-    todo = [i for i, row in enumerate(rows) if len(row) > 1]
+    todo = [i for i, row in enumerate(rows) if row]
     while todo:
         for i in todo:
-            row = rows[i]
-            q, c = row[1]
-            other = rows[of[q]]
-            f = -c / other[0][1]
-            rows[i] = row = collect(row[:1] + [(p, f * a) for p, a in other[1:]] + row[2:])
-            spent += len(row) + len(other)
-            least = min(least, abs(row[0][1]) / scale[i])
+            row, me = rows[i], eqs[i][0][0]
+            q = next(iter(row))
+            j = of[q]
+            f = -row.pop(q) / own[j]
+            new = {p: f * a for p, a in rows[j].items()}
+            if me in new:
+                own[i] += new.pop(me)
+            least = min(least, abs(own[i]) / scale[i])
+            spent += len(row) + len(new) + 2
+            for p, a in row.items():
+                new[p] = new[p] + a if p in new else a
+            rows[i] = {p: a for p, a in new.items() if a >= 1e-10 or a <= -1e-10}
             if least < max(small, 1e-10) or spent > 1_000_000:
                 return 0.0
-        todo = [i for i in todo if len(rows[i]) > 1]
+        todo = [i for i in todo if rows[i]]
     return least
 
 
@@ -57518,6 +57524,8 @@ class _PostPasses:
         groups: Dict[frozenset, None] = {}              # the groups solved (their equations)
         before: Dict[int, Any] = {}                     # ... those equations as they were
         tried: set = set()                              # (not solved: their form is settled)
+        through: Dict[frozenset, set] = {}              # the groups ccx gets through -> the equations involved
+        news: set = set()                               # ... and those written anew since
         stay: List[Tuple[int, int]] = []
 
         def model() -> Tuple[list, Dict[Tuple[int, int], int]]:
@@ -57537,7 +57545,10 @@ class _PostPasses:
                 todo += new
             if any(rows[i][0] < 0 and not fixed.get(rows[i][1][0][0], (0, 0, True))[2] for i in seen):
                 return 0.0                              # (ccx holds it in other terms)
-            return cascade_left([rows[i][1] for i in sorted(seen)], small)
+            size = cascade_left([rows[i][1] for i in sorted(seen)], small)
+            if size and not taxes:                      # (local DOFs: others can take the global ones)
+                through[frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)] = {rows[i][0] for i in seen}
+            return size
 
         def solve(es: Iterable[int]) -> bool:
             """Writes the equations ``es`` solved for their DOFs, False past the work limit."""
@@ -57558,6 +57569,7 @@ class _PostPasses:
             for k in deps:
                 e = by_dep[k]
                 before.setdefault(e, final[e])
+                news.add(e)
                 final[e] = one_each([(k[0], k[1], "1.")] + [(n, d, f"{-c:.13g}") for (n, d), c in by_magnitude(new[k])])
             return True
 
@@ -57565,10 +57577,12 @@ class _PostPasses:
             return [(n, d, f"{pf(c) / solved.left[dep_of[e]]:.13g}") for n, d, c in before[e]]
         while True:
             rows, index = model()
+            through = {es: involved for es, involved in through.items() if es and not involved & news}
             bad = []
+            news.clear()
             for group in strong_groups({i: [index[q] for q, _ in row[1:]] for i, (_, row) in enumerate(rows)}):
                 es = frozenset(rows[i][0] for i in group if rows[i][0] in dep_of)
-                if not tried.issuperset(es) and not left(rows, index, group):
+                if not tried.issuperset(es) and es not in through and not left(rows, index, group):
                     bad.append(es)
             for es in bad:
                 if not any(es <= g for g in groups):
@@ -57591,6 +57605,7 @@ class _PostPasses:
                 for e in es:
                     final[e] = forms[k][e]
                 tried |= es
+                news |= es
                 if best < 1e-4:
                     stay += [dep_of[e] for e in sorted(es) if dep_of[e] not in stay]
             if not bad:

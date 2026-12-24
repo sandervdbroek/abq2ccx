@@ -39506,6 +39506,16 @@ def test_equation_that_the_others_imply_leaves_nothing():
     assert solved.reduce({q[5]: 0.0}) == {}
 
 
+def test_cascade_left_returns_the_smallest_coefficient_of_the_eliminated_dofs():
+    a, b, free = (1, 1), (2, 1), (3, 1)
+    assert A.cascade_left([[(a, 1.0), (free, -1.0)], [(b, 1.0), (a, -1.0)]]) == 1.0
+    left = A.cascade_left([[(a, 1.0), (b, -0.5), (free, 1.0)], [(b, 1.0), (a, -0.5), (free, 1.0)]])
+    assert abs(left - 0.75) < 1e-12
+    # 1 - 1 * 1 left of an eliminated DOF, and a repeated one that cancels
+    assert A.cascade_left([[(a, 1.0), (b, -1.0), (free, 1.0)], [(b, 1.0), (a, -1.0), (free, 1.0)]]) == 0.0
+    assert A.cascade_left([[(a, 1.0), (a, -1.0), (free, 1.0)], [(b, 1.0), (a, -1.0)]]) == 0.0
+
+
 def test_joined_couplings_of_an_axisymmetric_model_turn_about_its_normal_only():
     # a CAX node has no motion around the axis (DOF 3) and no rotation about r and z: ccx holds
     # DOF 3 itself and stops on an equation that eliminates it, as the rows of DOFs 3-5 did
