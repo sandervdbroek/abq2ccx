@@ -191,9 +191,16 @@ entries. The GitHub release notes use the same section. A version with many chan
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
     warns and sets the reduced-physics flag. Abaqus/Standard does not allow such decks.
-  * *Connectors to a node whose condition is ignored.* Abaqus ignores a `*BOUNDARY` on a node that an
-    `*MPC` line, an equation or a coupling eliminates, and so does the converter. The equations of a
-    connector to such a node still took it as held at zero; they now follow the node.
+  * *Connectors to a node that is joined to a reference node.* Where `*MPC` `TIE` or `*EQUATION`s tie a node
+    without elements to a reference node and a connector (`HINGE`, `REVOLUTE`, `ALIGN`, or `JOIN` over a
+    distance) leads on from it, the connector's rotations were lost, silently (7 to 80 % off). Abaqus
+    ignores a `*BOUNDARY` on a node that an `*MPC` line, an equation or a coupling eliminates, and so does
+    the converter; the equations of a connector to such a node still took it as held at zero. They now
+    follow the node.
+  * *Rotations that nothing decides.* Two reference nodes joined in a rotation about a skew axis that both
+    couplings release, or a node of which a hinge and an equation hold two rotations, left ccx a
+    rotation without stiffness: it stopped without a message (exit 255), where Abaqus solves around the
+    zero pivot. That rotation is now left out; a moment about such an axis still stops ccx.
   * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
     ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 

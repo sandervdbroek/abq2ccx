@@ -36359,7 +36359,7 @@ class _Constraints:
     def _plan_linked_rot_nodes(self, blocks: List[Block]) -> None:
         """A ROT NODE for each node without rotations of its own that a constraint ties in
         rotation (_rotation_links) and whose rotation something else uses too: a second such
-        constraint, a *BOUNDARY, a moment, an *EQUATION term, a spring.  They act there
+        constraint, a connector, a *BOUNDARY, a moment, an *EQUATION term, a spring.  They act there
         (_active_dof_lines, handle_cload), and _rotation_ties ties it to the constraint's.  Not
         for those on a node of a solid, membrane or truss that only a *RIGID BODY, a coupling or
         an *MPC TIE moves: these give it no rotations, an *MPC BEAM and a connector do, and so
@@ -36372,6 +36372,12 @@ class _Constraints:
         for b in blocks:
             if b.keyword == "EQUATION":
                 links.update({n for ns, d in self._equation_dofs(b) if 4 <= d <= 6 for n in ns})
+        # a connector's equations (_plan_connector_rows) on the rotation of a node tied already, or on its
+        # first node's that carries the offset between the two
+        at = self.geom.nodes
+        links.update({n for sec in self._conn_plan.values() for it in sec["items"] if it["route"] == "rows"
+                      for n in ((it["a"], it["b"]) if it["rot"] is not None else (it["a"],))
+                      if n in links and (it["rot"] is not None or at.get(it["a"]) != at.get(it["b"]))})
         todo = [n for n in links if n not in own and n not in self._rb_rot and n in self.geom.nodes]
         if not todo:
             return
@@ -36517,27 +36523,38 @@ class _Constraints:
 
     # -- Abaqus *MPC lines -------------------------------------------------------
     def _constrained_first(self, blocks: List[Block]) -> set:
-        """The (node, DOF)s that an *EQUATION, an *MPC line, a kinematic coupling or a *TIE of the deck may
-        eliminate: a condition there can go (_plan_coupled_bcs, _plan_inactive_bcs), so a constraint
-        written elsewhere keeps its term on such a DOF (left out as held, a HINGE to the first node of
-        an *MPC BEAM had its other node held at zero)."""
+        """The (node, DOF)s that an *EQUATION, an *MPC PIN, TIE or BEAM line, a kinematic coupling or a
+        *TIE of the deck eliminates, whose condition goes (_plan_coupled_bcs, _plan_inactive_bcs): a
+        constraint written elsewhere keeps its term on such a DOF (left out as held, a HINGE to the first
+        node of an *MPC BEAM had its other node held at zero).  Not those of other *MPCs (LINK), whose
+        condition stays: the rotation of a node without elements is then known by it alone."""
         out: set = set()
+        if self._explicit_deck:
+            return out
         for i, b in enumerate(blocks):
-            nodes: Iterable[int] = ()
             if b.keyword == "EQUATION":
                 for eq in self._equation_terms(b):
                     d = dof_number(eq[0][1]) if eq else None
                     out.update((n, d) for n in self._resolve_nodes(eq[0][0]) if d)
             elif b.keyword == "MPC" and not b.has("USER"):
-                nodes = [n for f in self._mpc_fields(b) if len(f) > 2 for n in self._mpc_nodes(f[1])]
-            elif b.keyword == "COUPLING" and i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC":
-                nodes = self._surface_member_nodes((b.param("SURFACE") or "").strip())
-            elif b.keyword == "KINEMATIC COUPLING":
-                nodes = [n for r in merged_data_records(b) if r for n in self._resolve_nodes(r[0].strip())]
+                for f in self._mpc_fields(b):
+                    last = {"PIN": 3, "TIE": 6, "BEAM": 6}.get(f[0].strip().upper(), 0)
+                    out.update((n, d) for n in (self._mpc_nodes(f[1]) if last and len(f) > 2 else ())
+                               for d in range(1, last + 1))
             elif b.keyword == "TIE":
-                nodes = [n for r in merged_data_records(b) if r for n in self._surface_member_nodes(r[0].strip())]
-            out.update((n, d) for n in nodes for d in range(1, 7))
-        return set() if self._explicit_deck else out
+                out.update((n, d) for r in merged_data_records(b) if r
+                           for n in self._surface_member_nodes(r[0].strip()) for d in (1, 2, 3))
+            else:
+                lines: List[Tuple[List[int], Optional[set]]] = []
+                if b.keyword == "KINEMATIC COUPLING":
+                    lines = self._kinematic_coupling_lines(b)
+                elif b.keyword == "COUPLING" and i + 1 < len(blocks) and blocks[i + 1].keyword == "KINEMATIC":
+                    lines = [(self._coupling_nodes(b)[0], self._kinematic_dofs(blocks[i + 1]))]
+                for ns, ds in lines:
+                    # (translations along the axes of an ORIENTATION: any of the three)
+                    ds = (ds or set()) | ({1, 2, 3} if (ds or set()) & {1, 2, 3} and b.param("ORIENTATION") else set())
+                    out.update((n, d) for n in ns for d in ds)
+        return out
 
     @staticmethod
     def _mpc_fields(b: Block) -> List[List[str]]:
@@ -56836,6 +56853,53 @@ class _PostPasses:
                              f"or holds its first DOF at 0).")
         return self._with_equations(deck, eqs, final)
 
+    def _hold_free_turns(self, deck: EmittedDeck) -> EmittedDeck:
+        """``deck`` without the rotations that nothing decides: DOFs of the converter's ROT NODEs that only
+        *EQUATIONs name (no body, condition, load, element or *TRANSFORM), in the combinations that
+        no equation sees.  Two reference nodes joined in one rotation about a skew axis, or a node of which a
+        HINGE and an equation hold two rotations, leave such a combination without stiffness: Abaqus solves
+        around the zero pivot, ccx exits 255 without a message (probed).  One DOF of each combination is zero,
+        its terms left out: exact, as the others make up for it."""
+        rots = set(self._rb_rot_synth.values())
+        for card in deck.cards if rots else ():
+            if card.opaque or card.keyword in ("NODE", "EQUATION"):
+                continue
+            named = [x for r in card.records() for x in r] + [str(v) for v in card.params.values() if v]
+            rots -= {int(x) for x in named if x.isdigit()}
+        rots -= {n for _typ, conn in self.geom.elements.values() for n in conn}
+        eqs = self._emitted_equations(deck) if rots else []
+        mine = [e for e, (_, terms) in enumerate(eqs) if any(n in rots for n, _d, _c in terms)]
+        # the reduced echelon form of the equations' parts on these DOFs: those without a pivot are free
+        rows: List[Tuple[Tuple[int, int], Dict[Tuple[int, int], float]]] = []
+        for e in mine:
+            row: Dict[Tuple[int, int], float] = {}
+            for n, d, c in eqs[e][1]:
+                if n in rots:
+                    row[(n, d)] = row.get((n, d), 0.0) + pf(c)
+            size = max(map(abs, row.values()))
+            for k, r in rows:
+                if row.get(k):
+                    f = row[k]
+                    row = {q: row.get(q, 0.0) - f * r.get(q, 0.0) for q in {**row, **r}}
+            row = {q: c for q, c in row.items() if abs(c) > 1e-9 * size}
+            if row:
+                k = max(row, key=lambda q: abs(row[q]))
+                new = {q: c / row[k] for q, c in row.items()}
+                rows = [(h, {q: c for q, c in ((q, r.get(q, 0.0) - r.get(k, 0.0) * new.get(q, 0.0)) for q in {**r, **new})
+                             if abs(c) > 1e-12}) for h, r in rows] + [(k, new)]
+        free = {(n, d) for e in mine for n, d, _c in eqs[e][1] if n in rots} - {k for k, _ in rows}
+        if not free:
+            return deck
+        final: List[Optional[List[Tuple[int, int, str]]]] = [terms for _, terms in eqs]
+        for e in mine:
+            left = [t for t in eqs[e][1] if t[:2] not in free]
+            if len(left) < len(eqs[e][1]):
+                final[e] = left or None
+        self.report.note(f"{len(free)} rotation(s) of reference nodes that no part resists and only equations name (e.g. "
+                         f"node {min(free)[0]} DOF {min(free)[1]}) set to zero: a combination of them enters no equation. "
+                         f"Abaqus solves around such a zero pivot, ccx exits without a message (probed). Exact.", once=True)
+        return self._with_equations(deck, eqs, final)
+
     def _settle_dependents(self, deck: EmittedDeck) -> EmittedDeck:
         """The deck with the eliminated term of each *EQUATION chosen (_settled_dependents).  Where ccx
         would not get through equations on nodes with a *TRANSFORM, on the deck with those nodes' local
@@ -60445,6 +60509,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_ignored_bcs(blocks, deck)
         self._warn_hinged_ties(blocks, deck)
         self._plan_fixed_helpers(blocks, deck)  # before the restore, which asks _fixed_holds
+        deck = self._hold_free_turns(deck)
         deck = self._settle_dependents(deck)
         deck = self._hold_tied_masses(deck)     # after it: the equations as written
         deck = self._unread_body_surfaces(deck)

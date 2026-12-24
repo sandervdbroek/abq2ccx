@@ -39738,6 +39738,45 @@ def test_connector_to_a_node_whose_condition_is_ignored():
         assert len(found[0]) == len(found[1]) == len(_constraints_on(found[0] + found[1], coupled)), kinds
 
 
+def test_connector_to_a_node_tied_to_a_reference_node():
+    # node 950 is in no coupling and no element, but an *MPC or *EQUATIONs tie it to reference node 901: a
+    # connector to it lost the rotations, silently (7 to 80 % off); an *MPC LINK leaves the condition on
+    # the node, which then holds the other end's rotations
+    refs = "*NODE\n950, 1.1, 0.9, -0.6\n"
+    joint = lambda typ, a, b: (f"*ELEMENT, TYPE=CONN3D2, ELSET=J\n9001, {a}, {b}\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n"
+                               f"*CONNECTOR SECTION, ELSET=J\n{typ},\nO,\n")
+    equal = lambda dofs: "".join(f"*EQUATION\n2\n950, {d}, 1., 901, {d}, -1.\n" for d in dofs)
+    step = lambda held="": "*STEP\n*STATIC\n*CLOAD\n1, 1, 2.\n" + ("*BOUNDARY\n" + held if held else "") + "*END STEP\n"
+    held_nodes = lambda body: {q[0] for r in _held_rows(body) for q in r}
+    turn2, spring = "*EQUATION\n2\n902, 5, 1., 901, 5, -1.\n", "*ELEMENT, TYPE=SPRING1, ELSET=G\n9002, 1\n*SPRING, ELSET=G\n1\n1.\n"
+    bad = []
+    for name, mine, same in (
+            *((f"{tie[:12]!r} {typ}", refs + tie + joint(typ, *ends) + step(held), joint(typ, *(901 if q == 950 else q for q in ends)) + step())
+              for tie in ("*MPC\nTIE, 950, 901\n", "*MPC\nBEAM, 950, 901\n", equal(range(1, 7)))
+              for typ in ("ALIGN", "REVOLUTE", "HINGE", "JOIN") for ends in ((902, 950), (950, 902)) for held in ("", "950, 1, 6\n")),
+            # (a LINK between coincident nodes: 950 elsewhere)
+            ("LINK", refs.replace("0.9", "0.5") + "*MPC\nLINK, 950, 901\n" + joint("ALIGN", 902, 950) + step("950, 4, 6\n"),
+             step("902, 4, 6\n")),
+            # node 950 turns freely about the hinge's axis: ccx had that turn without stiffness (exit code 255)
+            ("one turn", refs + equal((5,)) + joint("REVOLUTE", 902, 950) + step(), turn2 + step())):
+        for kinds in ("DD", "DK"):
+            found = []
+            for text in (same, mine):
+                deck, _, coupled = _joined_block((3, 2, 1), (BLOCK_BOTTOM, lambda i, j, k: k == 1), kinds, [], (), spring + text)
+                body, conv, rep = convert_str(deck)
+                found.append(_constraints_on(_ccx_constraints(body) + _held_rows(body), coupled))
+            ranks = [len(x) for x in (*found, _constraints_on(found[0] + found[1], coupled))]
+            if len(set(ranks)) > 1 or [r for r in conv.reduced_physics if "support" not in r]:
+                bad.append((name, kinds, ranks, conv.reduced_physics))
+            # (every rotation that only equations name is decided by them)
+            eqs, bodies = _equation_terms(body), re.findall(r"ROT NODE=(\d+)", body)
+            own = {(n, d) for eq in eqs for n, d, _ in eq if n > 950 and str(n) not in bodies}
+            alone = [r for r in ({(n, d): c for n, d, c in eq if (n, d) in own} for eq in eqs) if r]
+            if not held_nodes(body) & {n for n, _ in own} and len(_constraints_on(alone, {n for n, _ in own})) < len(own):
+                bad.append((name, kinds, "free turn"))
+    assert not bad, bad[:6]
+
+
 def test_redundant_equation_with_rounded_coefficients_leaves_nothing():
     # the third equation is the sum of the first two but for coefficients off by 1e-10: its rest is no
     # equation for DOF 4 of node 1; a true term beside larger ones stays
