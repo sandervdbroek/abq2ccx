@@ -5445,6 +5445,24 @@ def test_kinematic_rotation_only_lines_beside_other_constraints():
         assert 200 not in rots or {frozenset([(rots[100], k), (rots[200], k)]) for k in (1, 2, 3)} <= \
             {frozenset((n, d) for n, d, _ in eq) for eq in _equation_terms(body)}
         assert not any(l.startswith(("*COUPLING", "*KINEMATIC")) for l in _live(body))
+    # the turn about the shells' normal, which reaches the knots' drilling rotations alone, is held for the
+    # joined nodes too, on one whose conditions count (free, it stopped ccx in NLGEOM and *DYNAMIC steps)
+    held = lambda body: {(int(n), int(d)) for n, d, *_ in (l.split(",") for l in _bc_lines(body)) if int(n) > 200}  # noqa: E731
+    eq = "*Node\n200,2.5,0.5,0\n" + "".join(f"*Equation\n2\n{{0}}, {d}, 1., {{1}}, {d}, -1.\n" for d in (4, 5, 6))
+    for link, on in ((links[0], 100), (links[1], 200), (links[2], 100), (eq.format(200, 100), 100),
+                     (eq.format(100, 200), 200)):
+        body, conv, rep = convert_str(native + link + step.replace("100,5,2.", "200,5,2."))
+        rots = conv.summary().rotation_nodes
+        assert held(body) == {(rots.get(on, rots[100]), 3)} and not rep.reduced, link
+    # ... not where a node of the group is held (its condition holds it), or a part resists
+    body, conv, _ = convert_str(native + links[0] + step.replace("4,1,6\n", "4,1,6\n200,6,6\n"))
+    assert len(held(body)) == 1
+    part = ("*Node\n11,4,0,0\n12,5,0,0\n13,5,1,0\n14,4,1,0\n*Element, type=S4, elset=E2\n9, 11, 12, 13, 14\n"
+            "*Shell Section, elset=E2, material=M\n0.1\n*Rigid Body, ref node=200, tie nset=R2\n*Nset, nset=R2\n11, 14\n")
+    assert not held(convert_str(native + links[0] + part + step)[0])
+    # ... and a moment about it there is lost: flagged
+    _, _, rep = convert_str(native + links[0] + step.replace("100,5,2.", "200,6,2."))
+    assert rep.reduced == ["moment about the shell normal on a rotation-only coupling"]
     # a spring on the node's rotation acts on the ROT NODE too (probed: the shell gets the closed
     # form's part of the moment)
     body, conv, rep = convert_str(native + "*Element, type=SPRING1, elset=SP\n70, 100\n*Spring, elset=SP\n5\n5.\n" + step)

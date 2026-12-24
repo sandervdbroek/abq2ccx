@@ -24200,6 +24200,25 @@ def check_kinematic_rotation_only(ccx, env, tmp, shared):
                   f"so the held turn about its normal is an *EQUATION): ccx solved, {err:.1e} of max |u| "
                   f"from the flat strip's answer turned the same way")
         failures += 0 if ok else 1
+        # the moment on a second node that a link joins to the reference node: the same strip.  The turn about
+        # the shells' normal, free on both nodes, stopped ccx under NLGEOM (exit 201)
+        links = (("BEAM", 0.0, "*MPC\nBEAM, 901, 900\n"), ("BEAM, the other way round", 0.0, "*MPC\nBEAM, 900, 901\n"),
+                 ("equations", 0.0, "".join(f"*EQUATION\n2\n901, {d}, 1., 900, {d}, -1.\n" for d in (4, 5, 6))),
+                 ("BEAM, tilted", 30.0, "*MPC\nBEAM, 901, 900\n"))
+        worst, shown = 0.0, []
+        for k, (name, deg, link) in enumerate(links):
+            text = krot_strip_deck(nlgeom=nl, moment=(5, m), tilt=math.radians(deg))
+            alone = u if deg else flat
+            head, loads = text.split("*CLOAD\n")
+            both = run(head.replace("*STEP", "*NODE\n901, 1.3, 0.1, 0.2\n" + link + "*STEP", 1) + "*CLOAD\n" +
+                       loads.replace("900,", "901,"), f"kinematic_rotation_only_joined_{'nlgeom' if nl else 'linear'}_{k}")
+            err = apart(both, alone, [n for n in range(1, 28)]) if both and alone else math.inf
+            worst = max(worst, err)
+            shown.append(f"{name} {err:.1e}")
+        ok = worst < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  kinematic_rotation_only_joined_{'nlgeom' if nl else 'linear'} (the moment on "
+              f"a node joined to the reference node, against the moment on that one): {', '.join(shown)} of max |u|")
+        failures += 0 if ok else 1
     # two B31 cantilevers whose tips a coupling of DOFs 4-6 (or 6 alone) turns alike, under a
     # moment about z on the reference node: theta = M L / (E (I1 + I2)) at both tips (ccx's knot
     # holds the tip section rigid: 4e-4 stiffer here)

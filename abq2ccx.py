@@ -36218,14 +36218,16 @@ class _Constraints:
         drilling rotations of knotted smooth shell members (_smooth_shell_normal): (ROT NODE,
         directions to hold) — those along which each member's tied rotations can follow by its
         turn about its normal alone, n_j a_j over the coupled axes a_j (all members' alike), less
-        the axes of no tie (no ccx DOF) and those the deck's BCs hold in every step.  None where
+        the axes of no tie (no ccx DOF) and those the deck's BCs hold in every step.  Reference nodes that
+        rigid links, other couplings, connectors or equations join turn as one, with the nodes of no element
+        on them (_passive_group; without the hold ccx stopped in NLGEOM and *DYNAMIC steps, probed).  None where
         a member's rotations have a BC or another user, the reference node's rotations a user
-        other than BCs and moments, or an ORIENTATION's axes are not known; refused (warned)
-        where the deck holds such a direction in some steps only and the hold needs an
-        *EQUATION.  A moment along it is warned: Abaqus' shells resist it through their drilling
+        other than BCs, moments and such joints, two held nodes hold the turn, or an ORIENTATION's axes are
+        not known; refused (warned) where the deck holds such a direction in some steps only and the hold
+        needs an *EQUATION.  A moment along it is warned: Abaqus' shells resist it through their drilling
         stiffness."""
         per: "OrderedDict[int, List[Tuple[Block, List[Tuple[List[int], set]], object]]]" = OrderedDict()
-        other: set = set()
+        joins: List[Tuple[List[int], Optional[set], bool]] = []         # (as _other_joints)
         for i, b in enumerate(blocks):
             cg = self._coupling_groups(blocks, i)
             if cg is None or not cg[1]:
@@ -36234,21 +36236,46 @@ class _Constraints:
             if id(b) in self._kin_dyn and self._kin_ties_only(cg[0], cg[1], frame):
                 per.setdefault(cg[0], []).append((b, cg[1], frame))
             else:
-                other.add(cg[0])
+                joins += [([cg[0]] + ns, ds & {4, 5, 6}, bool(ds & {1, 2, 3})) for ns, ds in cg[1]]
         if not per:
             return []
         users = self._rotation_users(blocks)
+        joins += self._other_joints(blocks)
+        fixed: set = set()                      # (nodes the deck holds in translation)
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                fixed.update(n for ns, ds, _ in self._bc_records(b) for n in ns if any(d <= 3 for d in ds))
+        # the rotations on which a condition is ignored (_plan_inactive_bcs, which runs later: a hold there
+        # would go too), and the nodes on which one on a displacement is
+        gone = {} if self._explicit_deck else self._eliminated_turns(blocks)
+        idle = {n: {4, 5, 6} for n in gone}
+        ignored = {n for n, by in gone.items() if by.startswith("an *MPC")}
+        for b in blocks if not self._explicit_deck else ():
+            for eq in self._equation_terms(b) if b.keyword == "EQUATION" else ():
+                if dof_number(eq[0][1]) in (4, 5, 6):
+                    for n in self._resolve_nodes(eq[0][0]):
+                        idle.setdefault(n, set()).add(dof_number(eq[0][1]))
+        done: set = set()
         beams = set(self.geom.elsets.get(KNOT_SET, ()))
         members = {n for cs in per.values() for _, gs, _ in cs for ns, _ in gs for n in ns}
         at = self._elements_at(members)
         sections = self._knot_sections(blocks)
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         out: List[Tuple[int, List[Vec]]] = []
-        for ref, cs in per.items():
-            rot = self._rb_rot.get(ref)
-            if rot is None or ref in other or any(isinstance(f, str) for _, _, f in cs) or \
-                    any(k not in ("bc", "load", "kinematic") for k, _ in users.get(ref, ())):
+        for ref in per:
+            if ref in done:
                 continue
+            group = self._passive_group(ref, joins, users)
+            done.update(group or ())
+            # the hold: at a node whose rotation nothing eliminates, and at the reference nodes that may turn
+            # against it
+            root = min((n for n, t in (group or {}).items() if n in self._rb_rot and t == {4, 5, 6}),
+                       key=lambda n: (n in idle, n != ref), default=None)
+            cs = [c for n in group or () for c in per.get(n, ())]
+            if group is None or root is None or any(isinstance(f, str) for _, _, f in cs):
+                continue
+            at_all = [root] + [n for n in group if n in per and group[n] != {4, 5, 6} and n in self._rb_rot]
+            pins = [n for n in group if n in fixed - ignored]
             rows: List[Vec] = []
             axes: List[Vec] = []
             ok = True
@@ -36272,9 +36299,23 @@ class _Constraints:
                         rows += [vsub(e, vscale(w, cj / cc)) for e, cj in zip(a, c)]
             if not ok or not axes:
                 continue
-            always, some = self._twist_bc_axes(ref, blocks)
+            always: List[Vec] = []
+            some: List[Vec] = []
+            loose: List[Vec] = []               # (held at a node that may or may not turn with the others)
+            for n, turns in group.items():
+                if n == ref or any(k == "bc" for k, _ in users.get(n, ())):
+                    a1, a2 = self._twist_bc_axes(n, blocks, idle.get(n, set()))
+                    if turns == {4, 5, 6}:
+                        always, some = always + a1, some + a2
+                    else:
+                        loose += [e for e in a1 + a2 if turns is None or n in self._transformed or
+                                  any(e[d - 4] for d in turns)]
             basis = null_space(rows + null_space(axes) + always)
-            if not basis:
+            # (two held nodes on a rigid link hold its turn)
+            held = [vsub(self.geom.nodes[m], self.geom.nodes[n]) for i, n in enumerate(pins) for m in pins[:i]
+                    if any(rigid and n in ns and m in ns for ns, _t, rigid in joins)]
+            if not basis or any(vnorm(vcross(arm, q)) > 1e-9 * (1 + vnorm(arm)) for arm in held for q in basis) or \
+                    any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
                 continue
             if any(abs(vdot(q, ax)) > 1e-9 for q in basis for ax in some) and \
                     not all(self._along_axis(q) for q in basis):
@@ -36285,21 +36326,25 @@ class _Constraints:
                                  f"would overconstrain it — verify.", once=True)
                 self._reduces("drilling rotation of a rotation-only coupling of shell nodes left free")
                 continue
-            tx = self._local_axes(ref) if ref in self._transformed else None
-            loc = tx if isinstance(tx, tuple) else unit
-            for b in blocks:            # (each card's moment on the node, summed over its lines)
+            at0 = self.geom.nodes[pins[0] if pins else ref]
+            for b in blocks:            # (each card's moment on the nodes, summed over its lines)
                 if b.keyword != "CLOAD" or id(b) in self.steps.lc2:
                     continue
                 mom = [0.0, 0.0, 0.0]
                 for rec in merged_data_records(b):
                     f = trimmed_fields(rec)
                     d = dof_number(f[1]) if len(f) > 2 and f[0] else None
-                    if d in (4, 5, 6) and ref in self._resolve_nodes(f[0]):
+                    if d not in range(1, 7) or d < 4 and len(group) == 1:
+                        continue
+                    for n in set(group).intersection(self._resolve_nodes(f[0])):
+                        tx = self._local_axes(n) if n in self._transformed else None
+                        e = (tx if isinstance(tx, tuple) else unit)[(d - 1) % 3]
                         try:
                             v = pf(f[2])
                         except ValueError:
                             v = 1.0
-                        mom = [x + v * c for x, c in zip(mom, loc[d - 4])]
+                        turn = e if d > 3 else vcross(vsub(self.geom.nodes[n], at0), e)
+                        mom = [x + v * c for x, c in zip(mom, turn)]
                 if any(abs(vdot(q, (mom[0], mom[1], mom[2]))) > 1e-9 * max(vnorm((mom[0], mom[1], mom[2])), 1e-300)
                        for q in basis):
                     self.report.warn("Kinematic coupling of rotations only of shell nodes: a moment "
@@ -36308,8 +36353,77 @@ class _Constraints:
                                      "in ccx (no drilling stiffness; that rotation is held) — that "
                                      "part of the moment is lost.", once=True)
                     self._reduces("moment about the shell normal on a rotation-only coupling")
-            out.append((rot, basis))
+            out += [(self._rb_rot[n], basis) for n in at_all]
         return out
+
+    def _other_joints(self, blocks: List[Block]) -> List[Tuple[List[int], Optional[set], bool]]:
+        """The constraints other than kinematic couplings (rigid bodies, *MPC lines, distributing couplings,
+        connectors, equations): their nodes, the rotations 4-6 they make equal (None: not known here), and
+        whether they may tie displacements over a distance."""
+        turns = {4, 5, 6}
+        out: List[Tuple[List[int], Optional[set], bool]] = []
+        out += [([body["ref"], *body["members"]], turns, True)
+                for bodies in self._mpc_bodies.values() for body in bodies]
+        out += [(list(p), turns, True) for mode, arg in self._mpc_plan.values() if mode == "tie" for p in arg]
+        rigid = {frozenset(ns) for ns, _t, _r in out}
+        out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for _t, a, c in self._conn.values())
+                if not any(rigid_ns >= set(ns) for rigid_ns in rigid)]
+        pairs: Dict[frozenset, set] = {}
+        for b in blocks:
+            if b.keyword == "RIGID BODY":
+                tie, pin = self._rigid_body_members(b)
+                ends = [n for n in (self._ref_node(b), self._rot_node(b)) if n is not None]
+                out += [(ends + tie, turns, True)] + ([(ends + pin, None, True)] if pin else [])
+            elif b.keyword == "MPC":
+                for f in map(trimmed_fields, merged_data_records(b)):
+                    ns = [n for tok in f[1:] if tok for n in self._mpc_nodes(tok)]
+                    if not any(rigid_ns >= set(ns) for rigid_ns in rigid):
+                        out.append((ns, None, True))
+            elif b.keyword == "EQUATION":
+                for eq in self._equation_terms(b):
+                    ns = [n for tok, _d, _c in eq for n in self._resolve_nodes(tok)]
+                    ds = {dof_number(d) for _n, d, _c in eq}
+                    try:
+                        equal = len(eq) == len(ns) == 2 and len(ds) == 1 and ds <= turns and \
+                            pf(eq[0][2]) == -pf(eq[1][2])
+                    except ValueError:
+                        equal = False
+                    if equal:                       # (one rotation of two nodes)
+                        pairs.setdefault(frozenset(ns), set()).update(ds)
+                    else:
+                        out.append((ns, None, not ds <= turns))
+            elif id(b) in self._distributing_ids and self._ref_node(b) is not None:
+                out.append(([self._ref_node(b) or 0, *self._coupling_nodes(b)[0]], None, True))
+        return out + [(sorted(ns), ds, False) for ns, ds in pairs.items()]
+
+    def _passive_group(self, ref: int, joins: List[Tuple[List[int], Optional[set], bool]],
+                       users: Dict[int, List[Tuple[str, int]]]) -> Optional[Dict[int, Optional[set]]]:
+        """``ref`` and all nodes that the constraints ``joins`` (_other_joints) lead to from it, each with the
+        rotations that turn with those of ``ref`` (None: not known).  None where something may resist
+        their turn: a node of an element, a spring or a mass."""
+        group: Dict[int, Optional[set]] = {ref: {4, 5, 6}}
+        todo = [ref]
+        while todo:
+            n = todo.pop()
+            for ns, turns, _rigid in joins:
+                have = group[n]
+                now = None if turns is None or have is None else turns & have
+                for m in ns if n in ns else ():
+                    old = group.get(m)
+                    if m not in group:
+                        new = now
+                    else:                       # (an unknown one stays so unless all three turn)
+                        new = (old or set()) | now if now and (old is not None or len(now) == 3) else old
+                    if m not in group or new != old:
+                        group[m] = new
+                        todo.append(m)
+        if len(group) > 1:
+            meshed = {n for typ, conn in self.geom.elements.values()
+                      if not typ.upper().startswith("CONN") for n in conn}
+            if not meshed.isdisjoint(group) or not self.geom.nodes.keys() >= group.keys():
+                return None
+        fine = {"bc", "load", "kinematic"} | ({"rigid", "mpc", "connector", "equation"} if len(group) > 1 else set())
+        return group if all(k in fine for n in group for k, _ in users.get(n, ())) else None
 
     def _kin_rotation_rows(self, ref: int, groups: List[Tuple[List[int], set]],
                            frame: Optional[Tuple[Vec, Vec, Vec]], rot_nodes: set) -> Tuple[List[Vec], set]:
@@ -36465,13 +36579,13 @@ class _Constraints:
                                                 "nodes; linear equations hold for small rotations only)")
         return next_id
 
-    def _twist_bc_axes(self, ref: int, blocks: List[Block]) -> Tuple[List[Vec], List[Vec]]:
+    def _twist_bc_axes(self, ref: int, blocks: List[Block], idle: Any = ()) -> Tuple[List[Vec], List[Vec]]:
         """The axes (global components; the node's *TRANSFORM axes where it has one, in which
         Abaqus reads them) of the rotations of ``ref`` the deck's *BOUNDARY holds in every step,
-        and of those it holds in some steps only."""
+        and of those it holds in some steps only; without those of the DOFs ``idle``."""
         ax = self._local_axes(ref) if ref in self._transformed else None
         axes = ax if isinstance(ax, tuple) else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-        keys = {(ref, d) for d in (4, 5, 6)}
+        keys = {(ref, d) for d in (4, 5, 6) if d not in idle}
         always: Optional[set] = None
         some: set = set()
         for active in self.steps.states(lambda b: [((n, d), 0) for ns, ds, _ in self._bc_records(b)

@@ -231,6 +231,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     reference node belongs to solid elements and a `*BOUNDARY` or a moment acts on its rotation; some rotations
     in such axes under `NLGEOM`, which Abaqus turns with the reference node, are warned of and flagged
     instead.
+    Where such couplings hold shell nodes and lead to nodes without elements only, the turn about the
+    shells' normal, which nothing resists in ccx, is held on the joined nodes as it was on a single one:
+    free, it stopped ccx in `NLGEOM` and `*DYNAMIC` steps. A moment about that normal is lost: flagged.
   * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
