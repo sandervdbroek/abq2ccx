@@ -147,16 +147,18 @@ entries. The GitHub release notes use the same section. A version with many chan
     where both surfaces belong to one part. A rigid body or kinematic coupling and a distributing
     coupling on the same nodes, on one reference node or on joined ones, gave no result or a wrong one
     in several forms; the equations that the body fulfils already are now left out, also where the
-    reduction leaves rounding of them. An equation that
-    others have reduced is no longer eliminated by a degree of freedom of which they leave next to
-    nothing (three joined couplings on overlapping surfaces: 2e-4 off otherwise). Under `NLGEOM`,
-    equations in a circle through a rigid body are linear in its rotation: warned of and flagged. A
-    distributing coupling of 100 nodes or more whose reference node
-    something other than a load uses gets nodes that stand for groups of the surface's nodes, 8 at
-    a time: the constraint is the same, but ccx no longer couples every node with every other one
-    (441 nodes a surface: 1.1 s for 12 s; 1,681: 4 s, where the full form took more than 10 minutes and
-    8 GB; 5,041: 10 s and 740 MB). Plane couplings keep the full form (301 nodes an edge: 4 s; 501:
-    22 s). New checks `large_shared_coupling` and `joined_couplings`.
+    reduction leaves rounding of them. ccx's error, and its run time, grow with the largest coefficients
+    of the equations once they are all put into each other (2e4: 2e-5 off, 3e4: 1e-3 off). The converter
+    works these out, and where one is above 300 it eliminates other degrees of freedom: three joined
+    couplings on overlapping surfaces, each with a `*TRANSFORM` on its reference node, are within 1e-6
+    (5 % off before). If one above 1e4 stays, it says so and sets the reduced-physics flag. Under
+    `NLGEOM`, equations in a circle through a rigid body are linear in its rotation: warned of and
+    flagged. A distributing coupling of 100 nodes or more whose reference node something other than a
+    load uses gets nodes that stand for groups of the surface's nodes, 8 at a time: the constraint is
+    the same, but ccx no longer couples every node with every other one (441 nodes a surface: 1.1 s for
+    12 s; 1,681: 4 s, where the full form took more than 10 minutes and 8 GB; 5,041: 10 s and 740 MB).
+    Plane couplings keep the full form (301 nodes an edge: 4 s; 501: 22 s). New checks
+    `large_shared_coupling` and `joined_couplings`.
   * *Axisymmetric models.* Reference nodes of distributing couplings follow and turn in the r-z plane
     only, as in plane models. The equations for the motion around the axis and the rotations about r
     and z, which do not exist there, stopped ccx in two cases: a coupling joined to another one or to a
@@ -168,7 +170,12 @@ entries. The GitHub release notes use the same section. A version with many chan
     distributing coupling whose reference node is held was 9 % off at 16 nodes or never ended. The
     equations are now checked in the degrees of freedom that ccx eliminates. Where one needs several
     local translations of such a node, which ccx mis-assembles, all but one go through a node without a
-    `*TRANSFORM` that has them as its degrees of freedom 1 to 3.
+    `*TRANSFORM` that has them as its degrees of freedom 1 to 3; a condition that such equations leave
+    without a degree of freedom moves there too. Axes a few 1e-6 to 1e-3 off a global one, or
+    given with few digits, are used as ccx has them: it leaves shares below 1e-5 out. In 9,600
+    arrangements of two hinged couplings with held rotations and axes of many kinds the converted deck
+    holds the motions that the written-out constraints hold, or is flagged (13, of which CalculiX
+    solves all but one to 2e-5).
   * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
     common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
     joined ones); under `NLGEOM` they stay flagged.
