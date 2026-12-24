@@ -56842,7 +56842,7 @@ class _PostPasses:
                 held.accept(max(left, key=lambda q: abs(left[q])), left)
         for n, one, other, row in probes:
             left = held.reduce(row)
-            if left and max(map(abs, left.values())) > 1e-7:
+            if left and sum(map(abs, left.values())) > 1e-3:        # (rounding: 4e-7 with three large couplings)
                 self.report.warn(f"Node {n} is in two rigid constraints (*RIGID BODY, *KINEMATIC coupling), of the "
                                  f"reference nodes {other} and {one}, and nothing else joins these: ccx lets "
                                  f"such a node follow the first one only, and the second one is not attached "
