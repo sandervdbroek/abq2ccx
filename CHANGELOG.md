@@ -146,7 +146,8 @@ entries. The GitHub release notes use the same section. A version with many chan
     body, and equations can lead through it back to themselves, also on small surfaces (36 nodes) and
     where both surfaces belong to one part. A rigid body or kinematic coupling and a distributing
     coupling on the same nodes, on one reference node or on joined ones, gave no result or a wrong one
-    in several forms; the equations that the body fulfils already are now left out. An equation that
+    in several forms; the equations that the body fulfils already are now left out, also where the
+    reduction leaves rounding of them. An equation that
     others have reduced is no longer eliminated by a degree of freedom of which they leave next to
     nothing (three joined couplings on overlapping surfaces: 2e-4 off otherwise). Under `NLGEOM`,
     equations in a circle through a rigid body are linear in its rotation: warned of and flagged. A
@@ -165,14 +166,17 @@ entries. The GitHub release notes use the same section. A version with many chan
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
     distributing coupling whose reference node is held was 9 % off at 16 nodes or never ended. The
-    equations are now checked in the degrees of freedom that ccx eliminates.
+    equations are now checked in the degrees of freedom that ccx eliminates. Where one needs several
+    local translations of such a node, which ccx mis-assembles, all but one go through a node without a
+    `*TRANSFORM` that has them as its degrees of freedom 1 to 3.
   * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
     common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
     joined ones); under `NLGEOM` they stay flagged.
   * *Kinematic couplings of rotations only* (degrees of freedom 4-6, or some of them) whose coupled
     node carries the rotation of another coupling, a rigid body, an `*MPC` or a connector were left
     out as "nothing to couple": the two nodes turned apart (displacements up to 3 times off). They
-    are now equations between the two rotations, along the axes of an `ORIENTATION` too; some rotations
+    are now equations between the two rotations, along the axes of an `ORIENTATION` too, also where the
+    reference node belongs to solid elements and a `*BOUNDARY` or a moment acts on its rotation; some rotations
     in such axes under `NLGEOM`, which Abaqus turns with the reference node, are warned of and flagged
     instead.
   * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other

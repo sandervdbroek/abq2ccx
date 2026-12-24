@@ -34671,8 +34671,8 @@ class _Constraints:
         their axes (_plan_rot_axes); the twins of transformed nodes they use are made here.
         Then the holds of the ROT NODEs (_distributing_holds)."""
         plans = list(self._dist_plans.values()) + [p for ps in self._dcoup.values() for p in ps]
-        # (with axes of its own the node's rows cannot be written solved, _solve_cycles, and ccx
-        # does not get through them from 16 coupling nodes up: probed on a node with all six BCs)
+        # (with axes of its own ccx does not get through the node's rows as they are from 16 coupling
+        # nodes up, probed on a node with all six BCs; in steps few of them have to be solved: _solve_cycles)
         large = [p for p in plans if "why" not in p and not p["two_d"] and not self._explicit_deck and
                  (len(p["members"]) >= self.TREE_NODES or any(
                      isinstance(self._eq_frame(n), tuple) for n in (p["ref"], self._rb_rot.get(p["ref"])) if n))]
