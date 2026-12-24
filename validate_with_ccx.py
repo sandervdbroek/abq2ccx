@@ -1152,7 +1152,7 @@ JOINED_COUPLINGS = (((5, 5, 1), "opposite", "DD", (21,), (), 1e-6), ((4, 4, 4), 
                     ((5, 5, 1), "same", "DR", (21,), (), 1e-6), ((5, 5, 1), "part", "DR", (12,), (), 1e-6),
                     ((5, 4, 1), "overlap", "DR", (21,), (2,), 1e-6), ((3, 2, 1), "same", "DD", (21,), (1, 2), 1e-6),
                     ((3, 2, 1), "overlap", "DR", (12,), (1, 2), 1e-5), ((2, 2, 2), "halves", "KDD", (12, 31), (1,), 1e-6),
-                    ((4, 3, 1), "opposite", "KKD", (12, 31), (2,), 1e-6))
+                    ((4, 3, 1), "opposite", "KKD", (12, 31), (2,), 1e-6), ((14, 10, 1), "overlap", "DD", (21,), (), 1e-6))
 
 
 def truss_below_beams_deck(truss_first, step):
@@ -16247,6 +16247,11 @@ def check_joined_couplings(ccx, env, tmp, shared):
     runs = [(f"{faces} {kinds} {n[0]}x{n[1]}x{n[2]}" + "".join(f" T{q}" for q in turned), joined_couplings_decks(
         n, faces, kinds, "".join(f"*MPC\nBEAM, {90000 + ab // 10}, {90000 + ab % 10}\n" for ab in links),
         [90000 + q for q in turned]), least) for n, faces, kinds, links, turned, least in JOINED_COUPLINGS]
+    # (a connector on a node of no element that an *MPC TIE joins to the reference node: its rotations were
+    # lost, silently)
+    runs.append(("connector on a tied node", joined_couplings_decks(
+        (4, 3, 1), "opposite", "DD", "*NODE\n90009, 1.1, 0.9, -0.6\n*MPC\nTIE, 90009, 90001\n*ORIENTATION, NAME=O\n0.6, 0., 0.8, 0., 1., 0.\n"
+        "*ELEMENT, TYPE=CONN3D2, ELSET=J\n60001, 90009, 90002\n*CONNECTOR SECTION, ELSET=J\nJOIN, ALIGN\nO,\n"), 1e-6))
     runs += [(typ, joined_plane_couplings_decks(typ), least) for typ, least in (("CPE4", 1e-6), ("CAX4", 5e-4))]
     for label, decks, least in runs:
         res = []

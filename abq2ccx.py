@@ -56854,20 +56854,30 @@ class _PostPasses:
         return self._with_equations(deck, eqs, final)
 
     def _hold_free_turns(self, deck: EmittedDeck) -> EmittedDeck:
-        """``deck`` without the rotations that nothing decides: DOFs of the converter's ROT NODEs that only
-        *EQUATIONs name (no body, condition, load, element or *TRANSFORM), in the combinations that
-        no equation sees.  Two reference nodes joined in one rotation about a skew axis, or a node of which a
-        HINGE and an equation hold two rotations, leave such a combination without stiffness: Abaqus solves
-        around the zero pivot, ccx exits 255 without a message (probed).  One DOF of each combination is zero,
-        its terms left out: exact, as the others make up for it."""
+        """``deck`` without the motions that nothing decides: DOFs of the converter's ROT NODEs, and of nodes
+        of no element in equations with them, that only *EQUATIONs name (no body, set, condition, load or
+        element), in the combinations that no equation sees.  Two reference nodes joined in one rotation
+        about a skew axis, or a node of which a HINGE and an equation hold two rotations, leave such a
+        combination without stiffness: Abaqus solves around the zero pivot, ccx exits 255 without a
+        message (probed).  One DOF of each combination is zero, its terms left out: exact, as the others
+        make up for it."""
         rots = set(self._rb_rot_synth.values())
-        for card in deck.cards if rots else ():
-            if card.opaque or card.keyword in ("NODE", "EQUATION"):
-                continue
-            named = [x for r in card.records() for x in r] + [str(v) for v in card.params.values() if v]
-            rots -= {int(x) for x in named if x.isdigit()}
-        rots -= {n for _typ, conn in self.geom.elements.values() for n in conn}
         eqs = self._emitted_equations(deck) if rots else []
+        with_rots = [terms for _, terms in eqs if any(n in rots for n, _d, _c in terms)]
+        if not with_rots:
+            return deck
+        rots = {n for terms in with_rots for n, _d, _c in terms}
+        rots -= {n for _typ, conn in self.geom.elements.values() for n in conn}
+        for card in deck.cards:
+            if card.opaque and card.keyword != "NSET" or card.keyword in ("NODE", "EQUATION"):
+                continue
+            fields = [[int(x) for x in r if x.isdigit()] for r in card.records()]
+            if "GENERATE" in card.params:
+                rots -= {n for f in fields if len(f) > 1 for n in rots
+                         if f[0] <= n <= f[1] and not (n - f[0]) % (f[2] if len(f) > 2 and f[2] else 1)}
+            else:
+                rots.difference_update(*fields)
+            rots -= {int(v) for v in card.params.values() if v and v.isdigit()}
         mine = [e for e, (_, terms) in enumerate(eqs) if any(n in rots for n, _d, _c in terms)]
         # the reduced echelon form of the equations' parts on these DOFs: those without a pivot are free
         rows: List[Tuple[Tuple[int, int], Dict[Tuple[int, int], float]]] = []
@@ -56895,8 +56905,8 @@ class _PostPasses:
             left = [t for t in eqs[e][1] if t[:2] not in free]
             if len(left) < len(eqs[e][1]):
                 final[e] = left or None
-        self.report.note(f"{len(free)} rotation(s) of reference nodes that no part resists and only equations name (e.g. "
-                         f"node {min(free)[0]} DOF {min(free)[1]}) set to zero: a combination of them enters no equation. "
+        self.report.note(f"{len(free)} DOF(s) of reference and rotation nodes that no part resists and only equations name "
+                         f"(e.g. node {min(free)[0]} DOF {min(free)[1]}) set to zero: a combination of them enters no equation. "
                          f"Abaqus solves around such a zero pivot, ccx exits without a message (probed). Exact.", once=True)
         return self._with_equations(deck, eqs, final)
 
