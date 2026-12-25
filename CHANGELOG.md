@@ -589,7 +589,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   the DOF. ccx 2.23 and 2.24 move the node in the modal step, without a message, also by a value given in the
   `*FREQUENCY` step before it: the end of a solid bar that Abaqus holds went to the prescribed 0.01, and a
   steady-state step answered to the support's motion instead of its force. The DOF is now held at 0, with a warning.
-  So is one of a `*BOUNDARY, FIXED` in these two steps: ccx takes the displacement at the end of an earlier step for its value.
+  So is one of a `*BOUNDARY, FIXED` in these two steps and in a `*STEADY STATE DYNAMICS` step: ccx takes the
+  displacement at the end of an earlier step for its value.
   The frequencies do not change, and the static steps before and after keep their values.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out

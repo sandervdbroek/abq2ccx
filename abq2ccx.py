@@ -63556,10 +63556,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         leaves out its nonzero lines, flagged (the DOF free).
 
         FIXED is such a value: ccx prescribes the node's last displacement (bounadd.f, vold), the
-        static step's in a *FREQUENCY step, whatever the line gives, and moves the node by it in the
-        modal steps after (probed).  In a *MODAL DYNAMIC step it is 0 right after a *FREQUENCY step
-        (modaldynamics.f), but not after a steady-state or another modal step (probed).  So in both
-        the card goes without FIXED, as 0."""
+        static step's in a *FREQUENCY or steady-state step, whatever the line gives, and moves the
+        node by it in that step or the modal steps after (probed).  In a *MODAL DYNAMIC step it is 0
+        right after a *FREQUENCY step (modaldynamics.f), but not after a steady-state or another
+        modal step (probed).  So in all three the card goes without FIXED, as 0."""
         swap: Dict[int, Block] = {}
         n = 0
         for step, cards in deck_parts(blocks):
@@ -63576,7 +63576,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                         kw == "FREQUENCY" and b.uparam("TYPE") in ("VELOCITY", "ACCELERATION"):
                     continue
                 data, zeroed = [], False
-                fixed = b.has("FIXED") and kw != "STEADY STATE DYNAMICS"
+                fixed = b.has("FIXED")
                 for rec in merged_data_records(b):
                     f = list(rec)
                     if fixed and len(f) > 1 and re.fullmatch(r"\s*[-+]?\d+\s*", f[1]):
@@ -63593,11 +63593,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 if not zeroed and not fixed and (params == b.params or kw == "FREQUENCY"):
                     continue
                 swap[id(b)] = Block(b.keyword, params, data).placed(b)
+                in_case = " Abaqus does not accept boundary conditions in a load case of such a step at all (only in " \
+                    "static perturbation and direct steady-state dynamics)." if case else ""
                 if fixed:
                     self.report.warn(f"*BOUNDARY, FIXED in *{kw} step {n}: written as 0, without FIXED (the DOFs "
                                      "held). Abaqus holds the DOF there, while ccx would take the node's "
                                      "displacement at the end of an earlier step for a value and move the node by "
-                                     "it in the modal steps. To move a support in those, give a *BASE MOTION.", at=b)
+                                     "it in the modal steps. To move a support in those, give a *BASE MOTION." +
+                                     in_case, at=b)
                 elif zeroed and kw == "FREQUENCY":
                     self.report.warn(f"*BOUNDARY in *FREQUENCY step {n}: its prescribed values written as 0 (the "
                                      "DOFs held). Abaqus ignores the magnitude of a boundary condition there and "
@@ -63616,10 +63619,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                      "nonzero displacement or acceleration given as a boundary condition "
                                      "there (nodes move only through *BASE MOTION), while ccx 2.23 would "
                                      "apply it as a prescribed motion and carry it into the next steady-"
-                                     "state dynamics step." + (" Abaqus does not accept boundary "
-                                     "conditions in a load case of such a step at all (only in static "
-                                     "perturbation and direct steady-state dynamics)." if case else ""),
-                                     at=b)
+                                     "state dynamics step." + in_case, at=b)
         return [swap.get(id(b), b) for b in blocks] if swap else blocks
 
     def _base_motion_scale(self, blocks: List[Block]) -> List[Block]:

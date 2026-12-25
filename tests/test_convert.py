@@ -7984,7 +7984,7 @@ def test_frequency_step_bc_values_are_ignored():
     assert "written as 0" not in rep.text() and "*BOUNDARY, TYPE=VELOCITY/ACCELERATION line not converted" in conv.reduced_physics
 
 
-def test_fixed_bcs_in_frequency_and_modal_dynamic_steps_are_zero():
+def test_fixed_bcs_in_frequency_and_modal_steps_are_zero():
     # *BOUNDARY, FIXED: ccx prescribes the displacement an earlier step ended at, whatever the line gives, and moves
     # the node by it in the modal steps.  Abaqus holds the DOF: written as 0, without FIXED
     model = MODAL.split("*Step")[0]
@@ -8006,6 +8006,20 @@ def test_fixed_bcs_in_frequency_and_modal_dynamic_steps_are_zero():
         body, _, _ = convert_str(model + static + freq.format("*Boundary, op=NEW, fixed\n1, 1, 1\n") + "*Step\n*Static\n*End Step\n",
                                  ccx_version=ver)
         assert "*BOUNDARY, OP=NEW\n1, 1, 1, 0.\n" in _step(body, 2) and re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 3))
+        # in a steady-state step ccx takes the static step's displacement as well: every line, a load case's (warned that
+        # Abaqus accepts none there), and the general step after it again
+        for lines, want in (("1, 1, 1\n", "1, 1, 1, 0.\n"), ("1, 1, 1, 0.02\n", "1, 1, 1, 0.\n"), ("1, 1\n4, 3, 3\n", "1, 1, 1, 0.\n4, 3, 3, 0.\n")):
+            body, conv, rep = convert_str(model + static + freq.format("") + ssd.replace("*Cload", f"*Boundary, fixed\n{lines}*Cload") +
+                                          "*Step\n*Static\n*End Step\n", ccx_version=ver)
+            assert "*BOUNDARY\n" + want in _step(body, 3) and "\n*BOUNDARY, FIXED" not in body and "0.02" not in body, lines
+            assert re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 4)) and not conv.reduced_physics
+            assert rep.text().count(said.format("STEADY STATE DYNAMICS", 3)) == 1 and "load case" not in rep.text()
+            assert "its prescribed values written as 0" not in rep.text()
+        body, conv, rep = convert_str(model + static + freq.format("") + ssd.replace(
+            "*Cload\n7, 3, 1.\n", "*Load Case, name=A\n*Boundary, fixed\n1, 1, 1\n*End Load Case\n*Load Case, name=B\n*Cload\n"
+            "7, 3, 1.\n*End Load Case\n"), ccx_version=ver)
+        assert "*BOUNDARY\n1, 1, 1, 0.\n" in _step(body, 3) and "*BOUNDARY" not in _step(body, 4) and not conv.reduced_physics
+        assert said.format("STEADY STATE DYNAMICS", 3) in rep.text() and "does not accept boundary conditions in a load case" in rep.text()
     # a general step's FIXED stays
     assert "*BOUNDARY, FIXED" in convert_str(model + static + "*Step\n*Static\n*Boundary, fixed\n1, 1, 1\n*End Step\n")[0]
 
