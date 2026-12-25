@@ -90,7 +90,8 @@ Abaqus, many of them without a message.
     load;
   * other buckling steps, where CalculiX's default accuracy missed a factor or gave a wrong one;
   * a boundary value other than zero in a modal dynamic step, or in the frequency step before
-    a modal or steady-state step;
+    a modal or steady-state step, and `*BOUNDARY, FIXED` in a frequency, modal dynamic or
+    steady-state step after a step that moved the node;
   * mass scaling that changes between steps, and hydrostatic pressures whose zero level cuts
     through an element.
 * **Upgrading from 1.8.1: scripts, flags and run time.** In axisymmetric models whose deck
@@ -211,7 +212,9 @@ The same changes in more words, grouped; each bullet is one change as it was mad
   a support moves only through `*BASE MOTION`. In a `*FREQUENCY` step it ignores the size of the
   value and holds the node. CalculiX moved the support by either value in the modal or
   steady-state step, without a message: the end of a bar that Abaqus holds went to the prescribed
-  0.01. The converter now writes these values as zero, also for `*BOUNDARY, FIXED`, and says so.
+  0.01. The converter now writes these values as zero, and says so. It does the same for
+  `*BOUNDARY, FIXED` in a frequency, modal dynamic or steady-state step, for which CalculiX
+  takes the node's displacement at the end of an earlier step.
   The frequencies do not change, and static steps before and after keep their values. This
   follows Abaqus' manual; no Abaqus run has such a value.
 
