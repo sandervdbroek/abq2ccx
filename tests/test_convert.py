@@ -39225,6 +39225,24 @@ def test_plane_model_bodies_springs_reach_through_equations_warned():
         # a spring on the element's corner in the body: another stop, with a message
         assert said(body.format("tie"), types=types, at=3) == []
 
+    # couplings and bodies of so many nodes that their terms would fill the memory: not checked, and said so
+    deck = ("*Node\n1, 5., 0.\n2, 6., 0.\n3, 6., 1.\n4, 5., 1.\n80, 7., 1.5\n81, 7., 1.5\n90, 7., 3.\n*Element, type=CPS4, elset=E\n"
+            "1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n"
+            "*Element, type=SPRINGA, elset=S\n50, 81, 90\n*Spring, elset=S\n\n100.\n" + side.format(81) + "*Distributing\n" + more + fro
+            + "*Boundary\n1, 1, 2\n4, 1, 2\n90, 1, 2\n{}" + _deck_step("Static", "*Cload\n3, 1, 1.\n"))
+    limit = A.Converter.PLANE_BODY_TERMS
+    try:
+        for terms, exact in ((limit, True), (10, False)):
+            A.Converter.PLANE_BODY_TERMS = terms
+            text = " ".join(convert_str(deck.format(""))[2].text().split())
+            assert ("nothing holds it in the plane in ccx" in text) == exact
+            assert ("it was not checked whether springs, dashpots or gaps act through equations on the rigid bodies or *KINEMATIC "
+                    "couplings of reference node(s) 80. Where one does" in text) != exact
+            text = convert_str(deck.format("80, 3, 5\n"))[2].text()
+            assert "was not checked whether" not in text and "nothing holds it in the plane" not in text
+    finally:
+        A.Converter.PLANE_BODY_TERMS = limit
+
 
 def test_springs_in_a_buckle_step_flagged():
     # ccx adds a spring's stiffness in both assemblies of *BUCKLE (probed: a braced column buckles as

@@ -216,6 +216,7 @@ entries. The GitHub release notes use the same section. A version with many chan
     join a rigid body's reference node to a node with a spring, such as that of a distributing coupling, or where a
     spring acts on the body's rotation. The converter follows ccx's own pass through the constraints there: of 1,260 plane
     and axisymmetric decks it warns of each that stops. Holding degrees of freedom 3 to 5 of the body's reference node cures them.
+    Where a coupling and a body of so many nodes are joined that this takes too much memory, it says that it did not check.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single

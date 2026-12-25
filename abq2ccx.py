@@ -56699,6 +56699,8 @@ class _PostPasses:
                                  f"a message (exit 255; probed) or find modes of 0 Hz. In the Abaqus deck {cure}: "
                                  f"nothing moves there in Abaqus, and ccx then solves (probed).", once=True)
 
+    PLANE_BODY_TERMS = 2_000_000        # (about 0.6 s and 200 MB)
+
     def _warn_plane_bodies(self, deck: EmittedDeck) -> None:
         """The *RIGID BODYs and *KINEMATIC couplings of a plane model that springs, dashpots or gaps
         reach through equations: a distributing coupling's reference node joined to the body's, a
@@ -56712,7 +56714,11 @@ class _PostPasses:
         terms of 0 so pass from the plane to DOF 3 and the rotations about x and y, which nothing
         stiffens: exit 255 without a message (probed on CPS4, CPE4, CAX4, CPS8R and CAX8: of 1260
         decks each that stops there is named, and none that runs).  Holding DOFs 3 to 5 of the
-        reference node solves each."""
+        reference node solves each.
+
+        The terms grow as a coupling's nodes times a body's.  Past PLANE_BODY_TERMS of them the pass
+        ends, and the warning says of every such body not held there that it was not checked (ccx has the
+        same growth: with 101 nodes on each it ran, with 201 it took more than 6 GB)."""
         lines = ("SPRING", "DASHPOT", "GAP")
         source = {(n, d): n for t, conn in self.geom.elements.values() if t.upper().startswith(lines)
                   for n in conn for d in (1, 2, 3)}             # an unknown -> the element node it comes from
@@ -56761,9 +56767,12 @@ class _PostPasses:
         for i, row in enumerate(rows):
             first.setdefault(row[0][0], i)
         whole: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
+        spent = 0
 
         def follows(dof: Tuple[int, int]) -> Dict[Tuple[int, int], float]:
-            """The independent DOFs ``dof`` follows, without the terms of 0 (itself, if independent)."""
+            """The independent DOFs ``dof`` follows, without the terms of 0 (itself, if independent);
+            OverflowError past PLANE_BODY_TERMS."""
+            nonlocal spent
             todo, opened = [dof], set()
             while todo:
                 d = todo[-1]
@@ -56776,24 +56785,41 @@ class _PostPasses:
                 if d not in whole:
                     out: Dict[Tuple[int, int], float] = {} if d in first else {d: 1.0}
                     for e, c in rows[first[d]][1:] if d in first else ():
+                        spent += len(whole.get(e, {}))
+                        if spent > self.PLANE_BODY_TERMS:
+                            raise OverflowError
                         for g, w in whole.get(e, {}).items():
                             out[g] = out.get(g, 0.0) - c / (rows[first[d]][0][1] or 1.0) * w
                     whole[d] = {g: w for g, w in out.items() if abs(w) >= 1e-10}
             return whole[dof]
-        for i, row in enumerate(rows):
-            named = [d for d, _c in row]
-            if first[named[0]] != i:                            # (a body leaves out a DOF that follows already)
-                continue
-            if any(d in first for d in named[1:]):
-                named[1:] = follows(named[0])
-            n = next((source[d] for d in named if d in source), None)
-            if n is not None:
-                for d in named:
-                    source.setdefault(d, n)
         held, by_step = self._held_dofs(deck)
         held = set.intersection(*by_step) if by_step else held
-        for r, across in bodies.items():
-            loose = [d for x in across for d in follows(x) if d in source and d not in held]
+        reached: Dict[int, List[Tuple[int, int]]] = {}
+        try:
+            for i, row in enumerate(rows):
+                named = [d for d, _c in row]
+                if first[named[0]] != i:                        # (a body leaves out a DOF that follows already)
+                    continue
+                if any(d in first for d in named[1:]):
+                    named[1:] = follows(named[0])
+                n = next((source[d] for d in named if d in source), None)
+                if n is not None:
+                    for d in named:
+                        source.setdefault(d, n)
+            for r, across in bodies.items():
+                reached[r] = [d for x in across for d in follows(x) if d in source and d not in held]
+        except OverflowError:
+            refs = sorted({next((x for x, new in self._free_refs.items() if new == r), r) for r, across in bodies.items()
+                           if not held.issuperset(across) and r not in self._plane_bodies_named})
+            if refs:
+                self.report.warn(f"Plane model: the constraints join so many nodes (more than {self.PLANE_BODY_TERMS:,} terms) that "
+                                 f"it was not checked whether springs, dashpots or gaps act through equations on the rigid "
+                                 f"bodies or *KINEMATIC couplings of reference node(s) {', '.join(map(str, refs[:8]))}"
+                                 f"{' ...' if len(refs) > 8 else ''}. Where one does, and nothing holds DOFs 3 to 5 of that node, "
+                                 f"ccx stops without a message (exit 255): hold them, nothing moves there in Abaqus. ccx itself "
+                                 f"can need more memory than there is for such constraints.", once=True)
+            return
+        for r, loose in reached.items():
             if not loose or r in self._plane_bodies_named:
                 continue
             n = source[loose[0]]
