@@ -45,17 +45,17 @@ Abaqus, many of them without a message.
   corrects that, or warns where a model mixes them with other elements. It also asks CalculiX
   for a tighter accuracy: with its default, CalculiX could miss a buckling factor or give one a
   few per cent off. In some cases CalculiX gets the effect of a pressure (buckling and
-  frequency steps) or of springs (buckling steps) wrong, or a step that follows such a step.
+  frequency steps) or of springs (buckling steps) wrong. It can also get a later step wrong.
   The converter then warns and says what helps. Where the results can be far off, it marks them
-  as reduced physics: CalculiX solves a weaker model than the deck describes.
+  as reduced physics: CalculiX does not solve all the physics of the deck.
 * **Sets reach CalculiX whole.** A set of regularly numbered elements or nodes is written as a
   range, which a few CalculiX features misread: `*MODEL CHANGE` then removed or added only the
   first and the last element of the set, without a message. For these features the converter
   now lists every member.
 * **Supports stay at rest in modal steps.** A displacement given as a boundary condition in a
-  modal dynamic step, or in the frequency step before it, moved the support in CalculiX. Abaqus
-  ignores the value and holds the support, and so does the converted deck now. The frequencies
-  do not change.
+  modal dynamic step, or in the frequency step before a modal or steady-state step, moved the
+  support in CalculiX. Abaqus ignores the value and holds the support, and so does the converted
+  deck now. The frequencies do not change.
 * **Also new.** Plane and axisymmetric models whose springs end at a loose node now run. Mass
   scaling that changes between Abaqus/Explicit steps, and water levels that cut through an
   element, are now converted.
@@ -64,7 +64,7 @@ Abaqus, many of them without a message.
   physics. The report says where CalculiX prints reactions and stresses differently from
   Abaqus. A deck now converts to the same cards on every Python version: Python 3.12 and later
   round sums differently, which could change the last digits of tie weights and coupling
-  equations, or which of several equal equations was written.
+  equations, or which of several equally good equations was written.
 * **Tested on both CalculiX versions and on real decks.** The validation suite has grown from
   164 to 195 checks and runs on ccx 2.23 and 2.24, with 1,448 unit tests beside it. Of the 1,052
   public Abaqus decks the tests use, the 468 that are run in ccx give the same outcome on both
@@ -85,18 +85,21 @@ Abaqus, many of them without a message.
   * `*MODEL CHANGE` on a set, or on an element that is removed twice, and `*MPC` `PLANE` or
     `STRAIGHT` on a set;
   * `*CLEARANCE`: all contact pairs of such a deck are now written surface to surface;
-  * buckling of plane or axisymmetric models: the factors are half the earlier ones, and the
-    static results printed before the modes are those of twice the load;
+  * buckling of models of the six plane and axisymmetric elements above: the factors are half
+    the earlier ones, and the static results printed before the modes are those of twice the
+    load;
   * other buckling steps, where CalculiX's default accuracy missed a factor or gave a wrong one;
-  * a boundary value other than zero in a modal dynamic step or the frequency step before it;
-  * mass scaling that changes between steps, and water levels that cut through an element.
-* **Upgrading from 1.8.1: scripts, flags and run time.** In axisymmetric models the reactions
-  in the `--run` digest are now those of the whole ring, 180 times the earlier numbers. More
-  decks get a warning or are marked as reduced physics (pressure, springs or a temperature
-  change in buckling steps, pressure in frequency steps, dashpots in static steps, static steps
-  after a buckling or frequency step), so `--strict` fails on some decks it passed before.
-  Buckling steps take longer, for the tighter accuracy. Converting very large joined couplings
-  takes longer: about half a minute for 50,000 nodes.
+  * a boundary value other than zero in a modal dynamic step, or in the frequency step before
+    a modal or steady-state step;
+  * mass scaling that changes between steps, and hydrostatic pressures whose zero level cuts
+    through an element.
+* **Upgrading from 1.8.1: scripts, flags and run time.** In axisymmetric models whose deck
+  prints reactions (`RF`) to the `.dat` file, the `--run` digest now gives those of the whole
+  ring, 180 times the earlier numbers. More decks get a warning or are marked as reduced physics
+  (pressure, springs or a temperature change in buckling steps, pressure in frequency steps,
+  dashpots in static steps, static steps after a buckling or frequency step), so `--strict`
+  fails on some decks it passed before. Buckling steps take longer, for the tighter accuracy.
+  Converting very large joined couplings takes longer: about half a minute for 50,000 nodes.
 
 ### Changes by area
 
