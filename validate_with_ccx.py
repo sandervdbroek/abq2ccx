@@ -2288,7 +2288,8 @@ def ssd_load_case_checks(ccx, env, tmp):
     apply the value and carry it into the next such step.  So: a step with two load cases, A a
     BC 1, 1, 1, 0.01 on a DOF the base state holds and B a force, must give no response in
     case A and in case B that of a step with B's force alone; two steps, the BC then the force,
-    likewise (nothing carried over).  A *STEADY STATE DYNAMICS, DIRECT step (no ccx
+    likewise (nothing carried over), also with *BOUNDARY, FIXED on the DOF after a static step
+    that moved it by 0.01 (ccx takes that displacement for a value).  A *STEADY STATE DYNAMICS, DIRECT step (no ccx
     counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number
     of failures."""
     def ssd_blocks(text, tag):
@@ -2315,8 +2316,10 @@ def ssd_load_case_checks(ccx, env, tmp):
     failures = 0
     for tag, text in (("load_case_bcs", step.format("", f"*LOAD CASE, NAME=A\n{bc}*END LOAD CASE\n"
                                                        f"*LOAD CASE, NAME=B\n{force}*END LOAD CASE\n")),
-                      ("bc_values", step.format("", bc) + step.format("", force))):
-        got, reduced, _, _ = ssd_blocks(SSD_CUBE + text, tag)
+                      ("bc_values", step.format("", bc) + step.format("", force)),
+                      ("fixed_bc", step.format("", "*BOUNDARY, FIXED\n1, 1, 1\n") + step.format("", force))):
+        cube = SSD_CUBE.replace("*STEP\n", f"*STEP\n*STATIC\n{bc}*END STEP\n*STEP\n") if tag == "fixed_bc" else SSD_CUBE
+        got, reduced, _, _ = ssd_blocks(cube + text, tag)
         ok = len(got) == 2 and len(ref) == 1 and len(got[1]) == len(ref[0])
         zero = err = math.inf
         if ok:
@@ -2324,9 +2327,10 @@ def ssd_load_case_checks(ccx, env, tmp):
             peak = max(abs(x) for blk in ref[0] for u in blk.values() for x in u)
             err = max(abs(a - b) for gb, rb in zip(got[1], ref[0]) for n in rb for a, b in zip(gb[n], rb[n])) / peak
             ok = not reduced and zero == 0.0 and err <= 1e-6
-        what = "load case A" if tag == "load_case_bcs" else "step 1"
-        print(f"{'PASS' if ok else 'FAIL'}  ssd_{tag} (a C3D8 cube's *STEADY STATE DYNAMICS "
-              f"{'step with load case A a BC 1, 1, 1, 0.01 and B a force' if tag == 'load_case_bcs' else 'steps, a BC 1, 1, 1, 0.01, then a force'}"
+        what = "load case A" if tag == "load_case_bcs" else "the first"
+        given = {"load_case_bcs": "step with load case A a BC 1, 1, 1, 0.01 and B a force", "bc_values": "steps, a BC 1, 1, 1, 0.01, "
+                 "then a force", "fixed_bc": "steps after a static one with a BC 1, 1, 1, 0.01, FIXED on it, then a force"}[tag]
+        print(f"{'PASS' if ok else 'FAIL'}  ssd_{tag} (a C3D8 cube's *STEADY STATE DYNAMICS {given}"
               f", one ccx step each): {what} |u| {zero:.1e} (Abaqus ignores the value), the force's "
               f"{err:.1e} of |u| off the step with the force alone" + (f"; reduced: {reduced}" if reduced else ""))
         failures += 0 if ok else 1
