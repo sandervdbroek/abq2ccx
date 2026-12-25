@@ -13,6 +13,20 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Parts coupled to one reference point, or to joined ones, now turn together.** When the
+  reference nodes of two couplings or rigid bodies are joined, by `*MPC`, another rigid body or
+  coupling, a connector or equations, CalculiX kept a rotation for each of them, and the
+  converter tied only their displacements: the parts were joined as if by a ball joint, without a
+  warning. They now pass moments as in Abaqus. The same holds for kinematic couplings of different
+  directions on one reference node, which were wrong but flagged, and for one of rotations only
+  between two such nodes, which was left out. Results of earlier conversions with such a joint are
+  worth checking again.
+* **Couplings of large surfaces work together.** Two `*DISTRIBUTING` couplings of more than about
+  a hundred nodes each on one reference node made CalculiX print "zero coefficient on the
+  dependent side of an equation" without end, or gave a result several per cent off. The
+  converter now writes large couplings as many short equations, which are exact, and which
+  CalculiX also solves much faster where something besides loads acts on the reference node: two
+  surfaces of 5,000 nodes each take 10 to 17 seconds.
 * **More ties are decided by the converter, and boundary conditions on tied nodes no longer
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
@@ -147,6 +161,131 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Couplings whose reference nodes are shared or joined** (measured on ccx 2.23 and 2.24 against
+  the constraints written out by hand as equations on the coupled nodes, in static, frequency,
+  implicit dynamic and `NLGEOM` steps):
+  * *Joined reference nodes.* A distributing coupling, a kinematic coupling and a rigid body each
+    carry their rotation on a node or degrees of freedom of their own in ccx. Where `*MPC` `BEAM` or
+    `TIE`, a `*RIGID BODY` with `TIE NSET`, a `BEAM`, `WELD` or `HINGE` connector, `*EQUATION`s on DOFs
+    4-6 or a further coupling join two reference nodes, equations now tie these rotations (for a
+    `HINGE`, two of the three). They were left free of each other, silently, for 11 to 13 of 23 ways
+    of joining two nodes. `PIN`, `LINK`, `JOIN` and `PIN NSET` still leave them free, as in Abaqus.
+    A `*BOUNDARY` on the rotation of a reference node that an `*MPC` line (its first node) or a kinematic
+    coupling eliminates is left out with a warning, as Abaqus/Standard ignores it (by analogy with the
+    translations measured there, and as beam and shell nodes already had it). Where every degree of
+    freedom that such an equation leads to is held or eliminated (three of a coupling's four nodes
+    held, for example), the rotation stays free: warned of and flagged. New check `linked_couplings`
+    (92 pairs).
+  * *Large surfaces.* The equations of two couplings on one reference node hold each other's
+    eliminated degrees of freedom. ccx substitutes them one term at a time, without rescaling, and
+    compares what is left with an absolute 1e-10: with weights of 1 / nodes that fails from about 100
+    nodes a surface on (4 % off at 121 nodes, no end at 441), and the converter's own check of the
+    equations against each other gave up after 500 substitutions. That check now runs to its end, and
+    such groups are written solved. It also counts the constraints that ccx makes itself from
+    `*RIGID BODY` and `*KINEMATIC` cards: an `*MPC BEAM` between two reference nodes becomes a rigid
+    body, and equations can lead through it back to themselves, also on small surfaces (36 nodes) and
+    where both surfaces belong to one part. A rigid body or kinematic coupling and a distributing
+    coupling on the same nodes, on one reference node or on joined ones, gave no result or a wrong one
+    in several forms; the equations that the body fulfils already are now left out, also where the
+    reduction leaves rounding of them. ccx's error, and its run time, grow with the largest coefficients
+    of the equations once they are all put into each other (2e4: 2e-5 off, 3e4: 1e-3 off). The converter
+    works these out, and where one is above 300 it eliminates other degrees of freedom: three joined
+    couplings on overlapping surfaces, each with a `*TRANSFORM` on its reference node, are within 1e-6
+    (5 % off before). If one above 1e4 stays, it says so and sets the reduced-physics flag. A rotation's
+    coefficient is a lever arm, so it is compared over the size of the model: a deck in mm has the same degrees of
+    freedom eliminated as the same one in m. On the way ccx also drops every term below 1e-10. With weights over six
+    decades, or levers of 200 times the surface, up to 8e-5 of the displacements is lost with them, so the equations
+    are written solved there too (5e-7 or less). Under
+    `NLGEOM`, equations in a circle through a rigid body are linear in its rotation: warned of and
+    flagged. A distributing coupling of 100 nodes or more whose reference node something other than a
+    load uses gets nodes that stand for groups of the surface's nodes, 8 at a time: the constraint is
+    the same, but ccx no longer couples every node with every other one (441 nodes a surface: 1 s for
+    12 s; 1,681: 3 s, where the full form took more than 10 minutes and 8 GB; 5,041: 10 to 17 s and 1 GB).
+    Nodes that belong to several such couplings get groups of their own, so surfaces may overlap.
+    Plane couplings keep the full form (301 nodes an edge: 4 s; 501: 22 s). New checks
+    `large_shared_coupling` and `joined_couplings`.
+  * *Axisymmetric models.* Reference nodes of distributing couplings follow and turn in the r-z plane
+    only, as in plane models. The equations for the motion around the axis and the rotations about r
+    and z, which do not exist there, stopped ccx in two cases: a coupling joined to another one or to a
+    rigid body ("dependent side of a MPC and a SPC"), and a spring on the reference node (exit 255).
+    Both now give the result of the constraints written out, to ccx's own accuracy on such elements.
+    Those motions of the reference node are set to zero, in plane models too: left free, a spring at a node
+    joined to it, by an `*MPC` `PIN` too, stopped ccx (exit 255). A body that
+    such a spring alone holds now moves by force / stiffness. ccx can still stop on a spring at the reference
+    node of a rigid body or a kinematic coupling in a 2-D model: warned, with what to hold.
+  * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
+    one, so two equations that look independent could take the same one: a `HINGE` between such
+    nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
+    distributing coupling whose reference node is held was 9 % off at 16 nodes or never ended. The
+    equations are now checked in the degrees of freedom that ccx eliminates. Where one needs several
+    local translations of such a node, which ccx mis-assembles, all but one go through a node without a
+    `*TRANSFORM` that has them as its degrees of freedom 1 to 3; a condition that such equations leave
+    without a degree of freedom moves there too. Axes a few 1e-6 to 1e-3 off a global one, or
+    given with few digits, are used as ccx has them: it leaves shares below 1e-5 out. In 9,600
+    arrangements of two hinged couplings with held rotations and axes of many kinds the converted deck
+    holds the motions that the written-out constraints hold (9 of them carry the warning on large
+    coefficients as well), but for one that only a tilt of 1e-6 decides, which is warned of. A kinematic
+    coupling on such a node that shares coupled nodes with a distributing coupling or an `*EQUATION` is written as a
+    `*RIGID BODY` now: the solved equations hold its rotation, and ccx reads degrees of freedom 5 and 6 of a
+    node with a `*TRANSFORM` past the end of its axes (the parts were joined wrongly, 0.4 to 19 % off, or ccx
+    stopped). Where only some translations are coupled and the equations need that rotation: warned of and flagged.
+  * *Kinematic couplings of different directions* on one reference node, or on joined ones, follow one
+    common rotation in steps without `NLGEOM` (48 to 190 % off before, flagged on one node, silent on
+    joined ones); under `NLGEOM` they stay flagged.
+  * *Kinematic couplings of rotations only* (degrees of freedom 4-6, or some of them) whose coupled
+    node carries the rotation of another coupling, a rigid body, an `*MPC` or a connector were left
+    out as "nothing to couple": the two nodes turned apart (displacements up to 3 times off). They
+    are now equations between the two rotations, along the axes of an `ORIENTATION` too, also where the
+    reference node belongs to solid elements and a `*BOUNDARY` or a moment acts on its rotation; some rotations
+    in such axes under `NLGEOM`, which Abaqus turns with the reference node, are warned of and flagged
+    instead.
+    Where such couplings hold shell nodes and lead to nodes without elements only, the turn about the
+    shells' normal, which nothing resists in ccx, is held on the joined nodes as it was on a single one:
+    free, it stopped ccx in `NLGEOM` and `*DYNAMIC` steps. Where a full kinematic coupling is the link, the hold
+    is on that one's reference node (on the coupled node it was dropped again, with a warning on the deck's
+    conditions); about an axis off the global ones it is warned of and flagged instead. So it is where a spring, a mass, an `*MPC` `PIN` or an
+    equation acts on the displacements of one of these nodes, about which they still turn freely; where another
+    coupling or a node of the shell joined to them may resist the turn, it is left free, warned of and flagged. A
+    moment about that normal is lost: flagged. In a `*DYNAMIC` step ccx does not move a node that only a mass and a
+    rigid link hold (23 % off): warned of and flagged there. Under `NLGEOM` ccx gets through very slowly, or stops,
+    where a rigid link leads from there to a node that an `*MPC` `PIN` or an equation ties to the structure and
+    that is not the link's reference node (248 increments for 4): warned of and flagged, with the cure.
+  * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
+    the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
+    Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
+    warns and sets the reduced-physics flag. Abaqus/Standard does not allow such decks.
+  * *Connectors to a node that is joined to a reference node.* Where `*MPC` `TIE` or `*EQUATION`s tie a node
+    without elements to a reference node and a connector (`HINGE`, `REVOLUTE`, `ALIGN`, or `JOIN` over a
+    distance) leads on from it, the connector's rotations were lost, silently (7 to 80 % off). Abaqus
+    ignores a `*BOUNDARY` on a node that an `*MPC` line, an equation or a coupling eliminates, and so does
+    the converter; the equations of a connector to such a node still took it as held at zero. They now
+    follow the node.
+  * *Springs in steps without `NLGEOM` that prescribe a motion.* ccx starts such a step from the state that the
+    prescribed values alone give through the equations, all other degrees of freedom at zero, and takes the force of a
+    `SPRINGA` from its length in that state. Equations of joined couplings can move a node there 100 times
+    as far as the solution does, so a spring between two nodes, one of them on a coupling or another
+    constraint, turned and stretched: no longer linear, without a message (55 of 93 random arrangements 1e-5 to 10 times off).
+    Such a `SPRINGA` or `AXIAL` connector is now written along its first line, from its first node to a held new
+    node that carries the second one's motion, which is exact without `NLGEOM`. In a deck that also has a step under `NLGEOM`,
+    `*BUCKLE` or `*DYNAMIC` it stays as it is: warned of and flagged. The nodes that hold the converter's own
+    springs (`SPRING1`, `SPRING2` and connector components on tied nodes, rotational springs) are 100 times as far away in decks
+    with such steps. Checked against the constraints solved outside ccx in `spring_dofs_masses`.
+  * *Conditions on a node that an `*MPC` `BEAM` and a rigid connector share.* Abaqus eliminates the first node of the
+    `*MPC` line only. The converter took all but one of the nodes that such lines and `BEAM` or `WELD` connectors
+    join for first nodes and dropped their conditions with a warning (displacements 4 times the right ones). It
+    now keeps the conditions on the others: the node with most of them carries the rigid body, and those on
+    further nodes move there where that is the same constraint.
+  * *Rotations that nothing decides.* Two reference nodes joined in a rotation about a skew axis that both
+    couplings release, or a node of which a hinge and an equation hold two rotations, left ccx a
+    rotation without stiffness: it stopped without a message (exit 255), where Abaqus solves around the
+    zero pivot. That rotation is now left out; a moment about such an axis still stops ccx.
+  * *Axes a little off a global one.* A `*TRANSFORM` axis tilted by less than 1e-5 can be all that holds
+    a motion, where a hinge and two conditions would hold one rotation twice with exact axes. ccx leaves
+    such a share out of its equations, and that motion was free (1e10 times the displacements). It now
+    gets an equation of its own, with a warning; where a condition ends with a step or prescribes a
+    value, it is flagged instead.
+  * *Explicit steps.* ccx's explicit solver stops where rigid constraints depend on each other
+    ("linear and nonlinear MPC's depend on each other"): now warned of and flagged as reduced physics.
 * **Reactions and stresses set beside Abaqus'** (new section of `docs/output-reference.md`). Measured on Abaqus 2026:
   its printed RF contains the loads that act on the held nodes themselves (a bar's supports sum to 10, its whole
   load), ccx's leaves them out (4). A note says it where RF is asked for and such loads act, and names the load; the
@@ -217,9 +356,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   `NLGEOM`, unless it has `APPLICATION=QUASI-STATIC`; a `*TEMPERATURE` under `NLGEOM`; a step after a `*BUCKLE`
   step; `*VISCO` steps, creep, kinematic hardening, `*MODEL CHANGE` and others not tried. With surface-to-surface
   contact ccx also loses, after the first iteration, an equation, a tie or a turned support that acts on such a
-  node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. A strip pushed along its
-  supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too): the note says so and
-  what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
+  node: those nodes stay at the midsurface too; with `TYPE=NODE TO SURFACE` they are right. The equations of a
+  distributing coupling on such nodes are written so that they eliminate its reference node; only where that node is
+  held, or joined to another coupling's, do the nodes of that shell stay at the midsurface (ccx stopped before). A
+  strip pushed along its supports can snap through, which a `*STATIC` step cannot follow (bricks may stop there too):
+  the note says so and what helps. ccx cuts its increments back more often with the beams (16 for 4 in a yielding strip), so the
   converter raises such a deck's limit, `INC`: every value up to 100 to 1000, a larger one to ten times itself, but
   not in steps with `DIRECT`. Should ccx stop on the beams all the same, the new option `--offset-at-midsurface`
   converts the deck without them, flagged as reduced physics; the note names it. New check `offset_knots_iterated`.
@@ -453,10 +594,17 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*TIE` slave on such a spring, silently wrong before where the far end was loose (displacements of
   4e13), is right now. Left as they are: 3-D models, and a spring that leaves the plane or acts in DOF 3.
   ccx still stops where a constraint moves the node or a force pushes it out of the plane: on a
-  `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling or, in
-  axisymmetric models, a `*DISTRIBUTING` one, and an `*EQUATION` in DOF 3. The converter now warns of
+  `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling and an
+  `*EQUATION` in DOF 3. The converter now warns of
   these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed).
   New check `plane_spring_nodes`.
+* **The same deck on every version of Python.** From Python 3.12 on, the built-in `sum()` adds floating-point
+  numbers with less round-off, so a model converted there could differ in the last digits of its tie weights,
+  coupling equations and positions (20 of about 7,000 test decks). The converter now adds the
+  same way everywhere. Where it chooses between numbers that are equal but for round-off (the degree of
+  freedom an equation eliminates, the nodes that share a group node, the order of an equation's terms), it takes
+  the first one in a fixed order, no longer the one whose last digit is larger. Coupling nodes that all lie at one
+  place carry no moment, whatever round-off leaves of the distance between them.
 * **Report and test tooling.** The first sentence of the 21 most frequent long messages (over
   the 1052 corpus decks) is now 60 to 110 characters long in its usual form; `--brief` also ends
   a sentence before one that starts with `ccx` or with an option. The 38 rarer messages
