@@ -13844,26 +13844,81 @@ class _Mesh:
         """Whether ccx 2.23 takes the current length of a SPRINGA / DASHPOTA in a step of the
         deck: one under NLGEOM, explicit or *DYNAMIC, or one it iterates (_solver_steps: its
         springs take the displacements so far where NLGEOM is off too, e_c3d.f), or a linear one
-        with a prescribed motion (_starts_moved)."""
+        with a prescribed motion (_moved_starts)."""
         return any(st.ccx_nlgeom or st.explicit or st.proc == "DYNAMIC" for st in self.steps) or \
-            any(self._solver_steps) or self._starts_moved()
+            any(self._solver_steps) or bool(self._moved_starts)
 
-    def _starts_moved(self) -> bool:
-        """Whether the deck has a *BOUNDARY value other than 0 and a step ccx solves linearly.
+    def _plan_moved_starts(self, blocks: List[Block]) -> None:
+        """``_moved_starts``: the steps (numbers) that ccx solves once for a static state with a
+        displacement other than 0 prescribed, the step's own or one still in force from before.
         ccx starts such a step from the state the prescribed values alone give through the
-        equations, every free DOF at zero (linstatic.c), and takes a spring's force from its
-        length in that state.  Equations solved for each other can move a node there far more than
-        the solution does (probed: 110 times the prescribed value): past the held node of
+        equations, every free DOF at zero (linstatic.c, arpackbu.c), and takes a spring's force
+        from its length in that state.  Equations solved for each other can move a node there far
+        more than the solution does (probed: 110 times the prescribed value): past the held node of
         _line_element or a rotation's helper the force flipped, and the results were off by up to
-        15 times themselves, without a message.  So those nodes are LINE_REACH times as far there."""
-        return any(st.proc and st.proc != "HEAT TRANSFER" and not (why or st.ccx_nlgeom or st.explicit)
-                   for st, why in zip(self.steps, self._solver_steps)) and \
-            any(b.keyword == "BOUNDARY" and (b.has("SUBMODEL") or any(r[2] for r in self._boundary_records(b)))
-                for st in self.steps for b in st.cards)
+        15 times themselves, without a message.  So those nodes are LINE_REACH times as far there.
+
+        By procedure, as the converter writes it (ccx's source, and a run of each on 2.23 and 2.24):
+        a linear *STATIC (a static perturbation step too, a general one in ccx) and a linear *VISCO
+        step, and a *BUCKLE step without PERTURBATION, which _buckle_displacements writes where a
+        displacement loads it.  Not a *BUCKLE step with PERTURBATION (no force is taken there), nor
+        *FREQUENCY, *COMPLEX FREQUENCY, *MODAL DYNAMIC and *STEADY STATE DYNAMICS, which solve no
+        static state; nor a step under NLGEOM, a *DYNAMIC step or another one ccx iterates
+        (_solver_steps): it finds the balance at the springs' lengths in the solution."""
+        steps = self.steps.steps
+        linear = [st.no for st, why in zip(steps, self._solver_steps)
+                  if not (why or st.ccx_nlgeom or st.explicit) and
+                  (st.proc in ("STATIC", "VISCO") or st.proc == "BUCKLE" and
+                   (not st.general_before or self._approx and st is steps[-1]))]
+        self._moved_starts = []
+        if not linear:
+            return
+        # a card of a later step holds a DOF (FIXED, a rate of 0) where the step finds it
+        later = {id(b) for st in steps[1:] for b in st.cards}
+        recs: Dict[int, List[Tuple[List[int], List[int], Optional[bool]]]] = {}   # None: holds the DOF
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                rate = b.uparam("TYPE") in ("VELOCITY", "ACCELERATION")
+                recs[id(b)] = [
+                    (ns, [d for d in ds if d <= 6], True if b.has("USER") or b.has("SUBMODEL") else
+                     None if b.has("FIXED") or rate and mag == 0.0 else mag != 0.0)     # (NaN: moves)
+                    for ns, ds, mag in self._bc_records(b, rot=True)]
+        moving = {(n, d) for i, rs in recs.items() for ns, ds, moves in rs
+                  if (i in later if moves is None else moves) for n in ns for d in ds}
+        if not moving:
+            return
+        before: Dict[Tuple[int, int], bool] = {}                 # in force where the card stands
+
+        def at(_b: Block, active: dict) -> None:
+            nonlocal before
+            before = active
+
+        def entries(b: Block) -> List[Tuple[Tuple[int, int], bool]]:
+            return [((n, d), before.get((n, d), id(b) in later) if moves is None else moves)
+                    for ns, ds, moves in recs[id(b)] for n in ns for d in ds if (n, d) in moving]
+        states = self.steps.states(entries, skip=self.steps.lc2, blocks=blocks, at=at)
+        self._moved_starts = [no for no, st in enumerate(states, 1) if no in linear and any(st.values())]
+
+    def _note_far_nodes(self) -> None:
+        """Say where the held nodes of springs and dashpots lie, if far outside the model (_held_far)."""
+        nodes, span = self.geom.nodes, self._model_span()
+        own = [nodes[n] for n in self._deck_ids[0] if n in nodes]
+        far = [n for n in sorted(self._held_far) if n in nodes]
+        if not own or not far or span <= 0.0:
+            return
+        mid = tuple(0.5 * (min(p[k] for p in own) + max(p[k] for p in own)) for k in range(3))
+        away = {n: vnorm(vsub(nodes[n], (mid[0], mid[1], mid[2]))) / span for n in far}
+        n = max(far, key=lambda m: away[m])
+        if away[n] < 10.0:
+            return
+        self.report.note(f"{len(far)} new node(s) that hold springs' or dashpots' other ends lie outside the model, up to "
+                         f"{away[n]:.0f} times its size away (node {n}; so far that a large motion does not reach "
+                         f"them). They are in the .frd file too: a viewer that fits its view to all nodes shows the "
+                         f"model as a dot. Zoom in on the model, or hide those nodes.", once=True)
 
     def _held_reach(self) -> float:
-        """How far away a rotation's or a connector component's helper is held (_starts_moved)."""
-        return self._model_span() * (self.LINE_REACH if self._starts_moved() else 1.0)
+        """How far away a rotation's or a connector component's helper is held (_moved_starts)."""
+        return self._model_span() * (self.LINE_REACH if self._moved_starts else 1.0)
 
     def _line_element(self, e: int, typ: str, n: int, v: Vec, far: List[Tuple[int, int, float]],
                       rows: List[List[Tuple[int, int, float]]]) -> None:
@@ -13875,7 +13930,7 @@ class _Mesh:
         (_plan_dashpots, _plan_springs) — until n passes g.  Where ccx takes the element's
         current length (a step under NLGEOM, explicit or *DYNAMIC) that flips its force
         (probed: a SPRING1 pushed five spans moved 0.07 for 0.05), so there (_current_lengths)
-        g is LINE_REACH spans away (and as many times as far again: _starts_moved).  g takes n's temperatures, and where a step solves for them T_g = T_n
+        g is LINE_REACH spans away (and as many times as far again: _moved_starts).  g takes n's temperatures, and where a step solves for them T_g = T_n
         (ccx gives the ground node one, and a free one stops ccx, probed: exit 255)."""
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         plane = n in self._plane_only
@@ -14147,15 +14202,15 @@ class _Mesh:
 
     def _plan_axial_springs(self, blocks: List[Block]) -> None:
         """A SPRINGA between two nodes of the deck (an AXIAL connector's too), one of which a
-        constraint ties, in a deck with a prescribed motion and a step ccx solves linearly.  Its
-        force there comes from its length in the state ccx starts from (_starts_moved), which
+        constraint ties, in a deck with steps that ccx solves linearly with a prescribed motion.
+        Its force there comes from its length in the state ccx starts from (_moved_starts), which
         moves tied nodes far more than the solution does, across the spring's line too: the length
         is no longer linear in the motion (probed: results off by up to several times themselves,
         without a message).  Where every step is linear, the element goes to a helper node held on
         its line that carries the second node's motion along it (_line_element): what the spring is
         without NLGEOM, exact in any state.  Where the line has to turn (a step under NLGEOM, a
         *BUCKLE step), it stays, warned, reduced physics."""
-        if not self._starts_moved():
+        if not self._moved_starts:
             return
         tied = self._constraint_nodes(blocks, set()) | self._ref_nodes | set(self._rb_rot) | \
             {n for rows in self._embed_rows.values() for n, _w, _d in rows}
@@ -14168,11 +14223,18 @@ class _Mesh:
         turns = any(st.ccx_nlgeom or st.explicit or st.proc in ("BUCKLE", "DYNAMIC") for st in self.steps)
         what = f"SPRINGA / AXIAL connector spring(s) on tied nodes (e.g. element {found[0][0]})"
         if turns:
-            self.report.warn(f"{what} in a deck with a prescribed motion and a step without NLGEOM: ccx takes "
-                             f"their force there from their length in the state it starts from, which moves the "
-                             f"tied nodes far more than the solution does. Its results can be far off in that "
-                             f"step, without a message. Run it in a deck of its own: the converter then writes "
-                             f"the springs along their first line, which is exact.", once=True)
+            nos = self._moved_starts
+            buckle = [no for no in nos if self.steps.steps[no - 1].proc == "BUCKLE"]
+            self.report.warn(f"{what} in step{'s' if len(nos) > 1 else ''} {', '.join(map(str, nos[:5]))}"
+                             f"{' ...' if len(nos) > 5 else ''}, which ccx solves linearly with a prescribed "
+                             f"motion: it takes their force there from their length in the state it starts from, "
+                             f"which moves the tied nodes far more than the solution does. The results can be far "
+                             f"off, without a message."
+                             + (" Run such a step in a deck of its own, without steps that need the springs to "
+                                "turn (NLGEOM, *DYNAMIC, *BUCKLE): the converter then writes the springs along "
+                                "their first line, which is exact." if len(buckle) < len(nos) else "")
+                             + (" Load the *BUCKLE step by forces instead of the motion." if buckle else ""),
+                             once=True)
             self._reduces("SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM")
             return
         for e, (a, b) in found:
@@ -36426,7 +36488,8 @@ class _Constraints:
         a member's rotations have a BC or another user, the reference node's rotations a user
         other than BCs, moments and such joints, two held nodes hold the turn, or an ORIENTATION's axes are
         not known; warned under NLGEOM where a rigid link leads from its reference node to one that an
-        *MPC PIN or an equation ties to an element's node (ccx converges slowly there); refused (warned) where the deck holds such a direction in some steps only and the hold
+        *MPC PIN or an equation ties to an element's node (ccx converges slowly there), and where two held
+        nodes hold the turn (ccx can stop there at large rotations); refused (warned) where the deck holds such a direction in some steps only and the hold
         needs an *EQUATION.  A moment along it is warned: Abaqus' shells resist it through their drilling
         stiffness."""
         per: "OrderedDict[int, List[Tuple[Block, List[Tuple[List[int], set]], object]]]" = OrderedDict()
@@ -36446,8 +36509,11 @@ class _Constraints:
                 joins += [([cg[0]] + ns, ds & {4, 5, 6}, bool(ds & {1, 2, 3})) for ns, ds in cg[1]]
         if not per:
             return []
-        users = self._rotation_users(blocks)
-        joins += self._other_joints(blocks)
+        springs = {it["eid"] for sec in self._conn_plan.values() for it in sec["items"] if it["route"] == "rows" and
+                   it.get("axial") and it["axial"][0] and it["uses"] == {1} and not (it["hard"] or it["act"] or it["rtype"])}
+        users = {n: [u for u in us if u[0] != "connector" or u[1] not in springs]     # (an elastic AXIAL connector: the
+                 for n, us in self._rotation_users(blocks).items()}                   # SPRINGA it becomes)
+        joins += self._other_joints(blocks, springs)
         fixed: set = set()                      # (nodes the deck holds in translation)
         for b in blocks:
             if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
@@ -36477,7 +36543,7 @@ class _Constraints:
         for ref in per:
             if ref in done:
                 continue
-            group, points, free = self._passive_group(ref, joins, users)
+            group, points, free = self._passive_group(ref, joins, users, springs)
             done.update(group)
             # the hold: at a node whose rotation nothing eliminates, and at the reference nodes that may turn
             # against it
@@ -36528,7 +36594,7 @@ class _Constraints:
                                   any(e[d - 4] for d in turns)]
             basis = null_space(rows + null_space(axes) + always)
             # (two held nodes on a rigid link hold its turn)
-            held = [vsub(self.geom.nodes[m], self.geom.nodes[n]) for i, n in enumerate(pins) for m in pins[:i]
+            held = [(m, n) for i, n in enumerate(pins) for m in pins[:i]
                     if any(rigid and n in ns and m in ns for ns, t, rigid in joins if t is None or t)]
             if basis and free and native and not all(self._along_axis(q) for q in basis):
                 unsure.append(ref)              # (no equation may name those DOFs 4-6)
@@ -36538,8 +36604,19 @@ class _Constraints:
                            if typ.upper().startswith(("B", "PIPE", "FRAME")) for n in conn):    # (those resist it)
                     unsure.append(ref)
                 continue
-            if not basis or any(vnorm(vcross(arm, q)) > 1e-9 * vnorm(arm) for arm in held for q in basis) or \
-                    any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
+            if not basis or any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
+                continue
+            arms = [(m, n, vsub(self.geom.nodes[m], self.geom.nodes[n])) for m, n in held]
+            pair = next((sorted((m, n)) for m, n, arm in arms if any(vnorm(vcross(arm, q)) > 1e-9 * vnorm(arm) for q in basis)), None)
+            if pair:
+                if any(st.nlgeom for st in self.steps.steps):
+                    self.report.warn(f"Kinematic coupling of rotations only of shell nodes on reference node {ref}: only what "
+                                     f"holds the displacements of nodes {pair[0]} and {pair[1]} (springs, conditions, constraints) "
+                                     f"holds its turn about the shells' normal, as ccx's shells have no drilling stiffness. Under "
+                                     f"NLGEOM ccx can stop there where the reference node turns far (exit code 201, \"max. # of "
+                                     f"increments reached\" or \"too many cutbacks\", with more increments too; stops were seen "
+                                     f"from 0.2 rad on). The constraints are right. A *BOUNDARY that holds that "
+                                     f"rotation of the reference node gets ccx through, but is another model.", once=True)
                 continue
             if any(abs(vdot(q, ax)) > 1e-9 for q in basis for ax in some) and \
                     not all(self._along_axis(q) for q in basis):
@@ -36608,17 +36685,19 @@ class _Constraints:
             self._reduces("drilling rotation of a rotation-only coupling of shell nodes left free")
         return out
 
-    def _other_joints(self, blocks: List[Block]) -> List[Tuple[List[int], Optional[set], bool]]:
+    def _other_joints(self, blocks: List[Block], springs: set) -> List[Tuple[List[int], Optional[set], bool]]:
         """The constraints other than kinematic couplings (rigid bodies, *MPC lines, distributing couplings,
-        connectors, equations): their nodes, the rotations 4-6 they make equal (None: not known here; empty: they
-        join displacements alone), and whether they may tie displacements over a distance."""
+        connectors but the elements ``springs``, equations): their nodes, the rotations 4-6 they make equal
+        (None: not known here; empty: they join displacements alone), and whether they may tie displacements
+        over a distance."""
         turns = {4, 5, 6}
         out: List[Tuple[List[int], Optional[set], bool]] = []
         out += [([body["ref"], *body["members"]], turns, True)
                 for bodies in self._mpc_bodies.values() for body in bodies]
         out += [(list(p), turns, False) for mode, arg in self._mpc_plan.values() if mode == "tie" for p in arg]
         rigid = {frozenset(ns) for ns, _t, _r in out}
-        out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for _t, a, c in self._conn.values())
+        out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for e, (_t, a, c) in self._conn.items()
+                                             if e not in springs)
                 if not any(rigid_ns >= set(ns) for rigid_ns in rigid)]
         pairs: Dict[frozenset, set] = {}
         for b in blocks:
@@ -36649,10 +36728,11 @@ class _Constraints:
         return out + [(sorted(ns), ds, False) for ns, ds in pairs.items()]
 
     def _passive_group(self, ref: int, joins: List[Tuple[List[int], Optional[set], bool]],
-                       users: Dict[int, List[Tuple[str, int]]]) -> Tuple[Dict[int, Optional[set]], set, bool]:
+                       users: Dict[int, List[Tuple[str, int]]], springs: set) -> Tuple[Dict[int, Optional[set]], set, bool]:
         """``ref`` and all nodes that the constraints ``joins`` (_other_joints) lead to from it, each with the
         rotations that turn with those of ``ref`` (None: not known); the nodes among them on whose displacements
-        something acts (a spring, a mass, an *MPC PIN, an equation on displacements): with one such point, or
+        something acts (a spring, one of the connector elements ``springs``, a mass, an *MPC PIN, an equation on
+        displacements): with one such point, or
         several on one line, the turn about it still meets nothing; and whether nothing else may resist
         their turn: a node of another element, a spring on a rotation."""
         group: Dict[int, Optional[set]] = {ref: {4, 5, 6}}
@@ -36674,6 +36754,7 @@ class _Constraints:
         points = {n for ns, turns, _rigid in joins if turns is not None and not turns and not group.keys() >= set(ns)
                   for n in ns if n in group}
         free = len(group) == 1 or self.geom.nodes.keys() >= group.keys()
+        points.update(n for e in springs for n in self._conn[e][1:] if n in group)
         for typ, conn in self.geom.elements.values() if len(group) > 1 else ():
             on = [n for n in conn if n in group]
             if on and typ.upper().startswith(("SPRING", "DASHPOT", "MASS")):
@@ -56569,7 +56650,8 @@ class _PostPasses:
         Without such an element on the constraint ccx leaves the DOFs below out of its equations;
         with one it solves for them.  Probed on CPS4 and CAX4 (a spring to a held node), exit 255:
         a node of a *RIGID BODY (an *MPC BEAM too), unless DOF 3 of the reference node and DOFs 1
-        and 2 of the ROT NODE are held; the reference node of a *KINEMATIC coupling, unless its
+        and 2 of the ROT NODE are held (reached through equations: _warn_plane_bodies); the
+        reference node of a *KINEMATIC coupling, unless its
         DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, the deck's own) unless those that
         share a free DOF 3 are as many as those DOFs.  Not on a *TIE, nor on a distributing coupling
         (its equations hold its reference node in the plane, and a body on that: _distributing_rows).
@@ -56596,8 +56678,9 @@ class _PostPasses:
                 turn = {(r, 3)} | ({(int(rot), 1), (int(rot), 2)} if rot.isdigit() else set())
                 case = ("it lies on a *RIGID BODY or *MPC BEAM",
                         "hold DOFs 3 to 5 of the body's reference node (of the *MPC BEAM's second node)")
-            if turn - level:
+            if turn - level and on & nodes:
                 found.setdefault(case, []).extend(sorted(on & nodes))
+                self._plane_bodies_named.add(r)
         # (each equation's DOFs out of the plane, a helper node's any: a coupling's rotations)
         flat = [{(n, d) for n, d, _c in terms if d == off.get(n, 3) or n not in self._deck_ids[0]}
                 for terms in eqs] if moved & nodes else []
@@ -56615,6 +56698,138 @@ class _PostPasses:
                                  f"{what}, and nothing holds it in the plane in ccx, which can stop there without "
                                  f"a message (exit 255; probed) or find modes of 0 Hz. In the Abaqus deck {cure}: "
                                  f"nothing moves there in Abaqus, and ccx then solves (probed).", once=True)
+
+    PLANE_BODY_TERMS = 2_000_000        # (about 0.6 s and 200 MB)
+
+    def _warn_plane_bodies(self, deck: EmittedDeck) -> None:
+        """The *RIGID BODYs and *KINEMATIC couplings of a plane model that springs, dashpots or gaps
+        reach through equations: a distributing coupling's reference node joined to the body's, a
+        spring on the body's rotation.  _warn_plane_springs names the nodes that lie on one.
+
+        A body's constraint in DOF 1, 2 or 3 names all three rotations, those that do not count in
+        it with a coefficient of 0 (rigidmpc.f).  ccx puts the DOFs that a dependent DOF follows in
+        its place, and drops the terms of 0 only from the constraints where it did so (cascade.c).
+        It then goes once through the constraints, couplings first (keystart.f) and the others in the
+        deck's order: one with a DOF of an element makes all its DOFs unknowns (mastruct.c).  The
+        terms of 0 so pass from the plane to DOF 3 and the rotations about x and y, which nothing
+        stiffens: exit 255 without a message (probed on CPS4, CPE4, CAX4, CPS8R and CAX8: of 1260
+        decks each that stops there is named, and none that runs).  Holding DOFs 3 to 5 of the
+        reference node solves each.
+
+        The terms grow as a coupling's nodes times a body's.  Past PLANE_BODY_TERMS of them the pass
+        ends, and the warning says of every such body not held there that it was not checked (ccx has the
+        same growth: with 101 nodes on each it ran, with 201 it took more than 6 GB)."""
+        lines = ("SPRING", "DASHPOT", "GAP")
+        source = {(n, d): n for t, conn in self.geom.elements.values() if t.upper().startswith(lines)
+                  for n in conn for d in (1, 2, 3)}             # an unknown -> the element node it comes from
+        if not self._flat_model or not self._mechanical or not source:
+            return
+        sets = self._mesh_sets.read(deck)
+        eqs: Dict[int, List[List[Tuple[int, int, str]]]] = {}
+        for ci, terms in self._emitted_equations(deck):
+            eqs.setdefault(ci, []).append(terms)
+        rows: List[List[Tuple[Tuple[int, int], float]]] = []    # ccx's constraints: the dependent term first
+        coupled: List[List[Tuple[Tuple[int, int], float]]] = []     # ... those of couplings, which it reads first
+        bodies: Dict[int, List[Tuple[int, int]]] = {}           # reference node -> its DOFs out of the plane
+        for ci, c in enumerate(deck.cards):
+            for terms in eqs.get(ci, ()):
+                try:
+                    rows.append([((n, d), pf(x)) for n, d, x in terms])
+                except ValueError:
+                    continue
+            ref, rot = c.uparam("REF NODE"), c.uparam("ROT NODE")
+            if not ref.isdigit() or int(ref) not in self.geom.nodes:
+                continue
+            r, dofs = int(ref), {1, 2, 3}
+            if c.keyword == "RIGID BODY" and rot.isdigit():
+                turn, into = [(int(rot), k) for k in (1, 2, 3)], rows
+                on = sets.members("NSET", c.uparam("NSET")) or []
+            elif c.keyword == "COUPLING" and ci + 1 < len(deck.cards) and deck.cards[ci + 1].keyword == "KINEMATIC":
+                turn, into = [(r, k) for k in (4, 5, 6)], coupled
+                name = c.uparam("SURFACE")
+                on = [n for d in deck.model if d.keyword == "SURFACE" and d.uparam("NAME") == name and
+                      d.uparam("TYPE") == "NODE" for rec in d.records() if rec and rec[0]
+                      for n in sets.members("NSET", rec[0]) or []] or self._surface_member_nodes(name)
+                dofs = {k for rec in deck.cards[ci + 1].records() for k in dof_span([""] + rec)}
+            else:
+                continue
+            if not any((m, 1) in source for m in on):           # (ccx stops at a member of the plane mesh with a message)
+                bodies[r] = [(r, 3), turn[0], turn[1]]
+            for m in on:
+                if m != r and m in self.geom.nodes:
+                    x, y, z = vsub(self.geom.nodes[m], self.geom.nodes[r])
+                    arm = {1: (0.0, z, -y), 2: (-z, 0.0, x), 3: (y, -x, 0.0)}
+                    into += [[((m, k), -1.0), ((r, k), 1.0)] + list(zip(turn, arm[k])) for k in sorted(dofs)]
+        if not bodies:
+            return
+        rows = coupled + rows
+        first: Dict[Tuple[int, int], int] = {}                  # a dependent DOF -> its constraint
+        for i, row in enumerate(rows):
+            first.setdefault(row[0][0], i)
+        whole: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
+        spent = 0
+
+        def follows(dof: Tuple[int, int]) -> Dict[Tuple[int, int], float]:
+            """The independent DOFs ``dof`` follows, without the terms of 0 (itself, if independent);
+            OverflowError past PLANE_BODY_TERMS."""
+            nonlocal spent
+            todo, opened = [dof], set()
+            while todo:
+                d = todo[-1]
+                after = [e for e, _c in rows[first[d]][1:] if e not in whole] if d in first and d not in whole else []
+                if after and d not in opened:                   # (a loop of constraints stops ccx itself)
+                    opened.add(d)
+                    todo.extend(after)
+                    continue
+                todo.pop()
+                if d not in whole:
+                    out: Dict[Tuple[int, int], float] = {} if d in first else {d: 1.0}
+                    for e, c in rows[first[d]][1:] if d in first else ():
+                        spent += len(whole.get(e, {}))
+                        if spent > self.PLANE_BODY_TERMS:
+                            raise OverflowError
+                        for g, w in whole.get(e, {}).items():
+                            out[g] = out.get(g, 0.0) - c / (rows[first[d]][0][1] or 1.0) * w
+                    whole[d] = {g: w for g, w in out.items() if abs(w) >= 1e-10}
+            return whole[dof]
+        held, by_step = self._held_dofs(deck)
+        held = set.intersection(*by_step) if by_step else held
+        reached: Dict[int, List[Tuple[int, int]]] = {}
+        try:
+            for i, row in enumerate(rows):
+                named = [d for d, _c in row]
+                if first[named[0]] != i:                        # (a body leaves out a DOF that follows already)
+                    continue
+                if any(d in first for d in named[1:]):
+                    named[1:] = follows(named[0])
+                n = next((source[d] for d in named if d in source), None)
+                if n is not None:
+                    for d in named:
+                        source.setdefault(d, n)
+            for r, across in bodies.items():
+                reached[r] = [d for x in across for d in follows(x) if d in source and d not in held]
+        except OverflowError:
+            refs = sorted({next((x for x, new in self._free_refs.items() if new == r), r) for r, across in bodies.items()
+                           if not held.issuperset(across) and r not in self._plane_bodies_named})
+            if refs:
+                self.report.warn(f"Plane model: the constraints join so many nodes (more than {self.PLANE_BODY_TERMS:,} terms) that "
+                                 f"it was not checked whether springs, dashpots or gaps act through equations on the rigid "
+                                 f"bodies or *KINEMATIC couplings of reference node(s) {', '.join(map(str, refs[:8]))}"
+                                 f"{' ...' if len(refs) > 8 else ''}. Where one does, and nothing holds DOFs 3 to 5 of that node, "
+                                 f"ccx stops without a message (exit 255): hold them, nothing moves there in Abaqus. ccx itself "
+                                 f"can need more memory than there is for such constraints.", once=True)
+            return
+        for r, loose in reached.items():
+            if not loose or r in self._plane_bodies_named:
+                continue
+            n = source[loose[0]]
+            what = f" (from node {n})" if n in self._deck_ids[0] else ""
+            r = next((x for x, new in self._free_refs.items() if new == r), r)      # (the deck's own)
+            cure = (f" In the Abaqus deck hold DOFs 3 to 5 of node {r}: nothing moves there in Abaqus, and ccx then "
+                    f"solves (probed).") if r in self._deck_ids[0] else ""
+            self.report.warn(f"Plane model: springs, dashpots or gaps act through equations{what} on the rigid body or "
+                             f"*KINEMATIC coupling of reference node {r}, and nothing holds it in the plane in ccx, "
+                             f"which stops there without a message (exit 255; probed).{cure}", once=True)
 
     def _hold_knot_drilling(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """The drilling rotation of a converter knot beam's knot on a smooth shell node — one
@@ -61483,6 +61698,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._linear_rigid = self._dyn_before_nl = False
         self._solver_why = ""
         self._solver_steps: List[str] = []         # per step: that why, or "" (_plan_solver_facts)
+        self._moved_starts: List[int] = []         # the steps solved linearly with a motion (_plan_moved_starts)
+        self._plane_bodies_named: set = set()  # reference nodes _warn_plane_springs names a body of
         self._s8r_strips: Tuple[List[int], List[int], List[int]] = ([], [], [])    # (_plan_s8r_strips)
         self._s8r_strip_buckle = False                  # (_plan_s8r_strips: a *BUCKLE step)
         self._expanded: set = set()                # nodes of elements ccx expands to 3-D
@@ -62178,6 +62395,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._read_steps(blocks)                # after the last planner that rewrites a step card
         self._plan_mass_scaling_factors(blocks)     # before every planner reading material names
         self._plan_solver_facts(blocks)         # after the step model and _plan_rigid
+        self._plan_moved_starts(blocks)         # after it: the steps ccx solves linearly
         self._plan_s8r_strips(blocks)           # after it: its steps; before the final-type readers
         self._reset_emission()                  # (handle_step advances the step cursor)
         self._plan_node_classes(blocks)         # after the mesh planners: the final element types
@@ -62384,6 +62602,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._audit_loads(blocks, deck)
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         deck = self._hold_plane_springs(blocks, deck)   # likewise
+        self._warn_plane_bodies(deck)           # after it: it names the nodes on such a body
+        self._note_far_nodes()
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_offset_knot_equations(blocks, deck)
         self._warn_modal_knot_mpcs(blocks, deck)
@@ -63322,22 +63542,45 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         a value as a prescribed motion and holds it into the next steady-state dynamics step
         (it resets the loads only; probed).  So in such a step a *BOUNDARY's nonzero values
         -> 0 (the DOF held, as Abaqus holds it), its TYPE and AMPLITUDE dropped, warned; also
-        in a load case (_split_load_cases), where Abaqus accepts no BC at all (warned too)."""
+        in a load case (_split_load_cases), where Abaqus accepts no BC at all (warned too).
+
+        *MODAL DYNAMIC likewise: Abaqus has the same rule there (Abaqus 2017, Transient modal
+        dynamic analysis), and ccx 2.23 and 2.24 move the node (dyna.c; probed: a bar's end held at
+        0.01).  A DOF the *FREQUENCY step leaves free stops both, with the value or with 0 (ccx in
+        bounadd.f, probed).
+
+        And a *FREQUENCY step's own values: Abaqus ignores their magnitudes and holds the DOFs
+        (Abaqus 2017, Natural frequency extraction).  ccx sets earlier values to 0 at the card, but
+        keeps one given in the step and moves the node by it in the modal steps after (probed; the
+        frequencies are the same).  Not a TYPE=VELOCITY or ACCELERATION card there: the converter
+        leaves out its nonzero lines, flagged (the DOF free).
+
+        FIXED is such a value: ccx prescribes the node's last displacement (bounadd.f, vold), the
+        static step's in a *FREQUENCY step, whatever the line gives, and moves the node by it in the
+        modal steps after (probed).  In a *MODAL DYNAMIC step it is 0 right after a *FREQUENCY step
+        (modaldynamics.f), but not after a steady-state or another modal step (probed).  So in both
+        the card goes without FIXED, as 0."""
         swap: Dict[int, Block] = {}
         n = 0
         for step, cards in deck_parts(blocks):
             n += step
             proc = step_procedure(cards) if step else None
-            if proc is None or proc.keyword != "STEADY STATE DYNAMICS" or proc.has("DIRECT"):
+            kw = proc.keyword if proc is not None else ""
+            if proc is None or kw not in ("MODAL DYNAMIC", "FREQUENCY") and \
+                    (kw != "STEADY STATE DYNAMICS" or proc.has("DIRECT")):
                 continue
             case = False                        # (after the step's *LOAD CASE: the case's own)
             for b in cards:
                 case = case or b.keyword == "LOAD CASE"
-                if b.keyword != "BOUNDARY" or b.has("USER"):
+                if b.keyword != "BOUNDARY" or b.has("USER") or \
+                        kw == "FREQUENCY" and b.uparam("TYPE") in ("VELOCITY", "ACCELERATION"):
                     continue
                 data, zeroed = [], False
+                fixed = b.has("FIXED") and kw != "STEADY STATE DYNAMICS"
                 for rec in merged_data_records(b):
                     f = list(rec)
+                    if fixed and len(f) > 1 and re.fullmatch(r"\s*[-+]?\d+\s*", f[1]):
+                        f = f[:2] + [f[2] if len(f) > 2 and f[2].strip() else f[1], " 0."]
                     try:
                         moved = len(f) > 3 and bool(f[3].strip()) and pf(f[3]) != 0.0
                     except ValueError:
@@ -63345,11 +63588,29 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                     if moved and re.fullmatch(r"\s*[-+]?\d+\s*", f[1]):
                         f[3], zeroed = " 0.", True
                     data.append(",".join(f))
-                params = OrderedDict((k, v) for k, v in b.params.items() if k not in ("TYPE", "AMPLITUDE"))
-                if not zeroed and params == b.params:
+                params = OrderedDict((k, v) for k, v in b.params.items() if k not in ("TYPE", "AMPLITUDE")
+                                     and not (fixed and k == "FIXED"))
+                if not zeroed and not fixed and (params == b.params or kw == "FREQUENCY"):
                     continue
                 swap[id(b)] = Block(b.keyword, params, data).placed(b)
-                if zeroed:
+                if fixed:
+                    self.report.warn(f"*BOUNDARY, FIXED in *{kw} step {n}: written as 0, without FIXED (the DOFs "
+                                     "held). Abaqus holds the DOF there, while ccx would take the node's "
+                                     "displacement at the end of an earlier step for a value and move the node by "
+                                     "it in the modal steps. To move a support in those, give a *BASE MOTION.", at=b)
+                elif zeroed and kw == "FREQUENCY":
+                    self.report.warn(f"*BOUNDARY in *FREQUENCY step {n}: its prescribed values written as 0 (the "
+                                     "DOFs held). Abaqus ignores the magnitude of a boundary condition there and "
+                                     "holds the DOF, while ccx would carry the value into the modal steps that "
+                                     "follow, as a prescribed motion. To move a support in those, give a *BASE "
+                                     "MOTION.", at=b)
+                elif zeroed and kw == "MODAL DYNAMIC":
+                    self.report.warn(f"*BOUNDARY in *MODAL DYNAMIC step {n}: its prescribed values written as 0 "
+                                     "(the DOFs held). Abaqus ignores a nonzero displacement or acceleration "
+                                     "given as a boundary condition there, while ccx would apply it as a "
+                                     "prescribed motion. To move a support, give a *BASE MOTION. A DOF that the "
+                                     "*FREQUENCY step leaves free stops Abaqus and ccx with an error.", at=b)
+                elif zeroed:
                     self.report.warn(f"*BOUNDARY in mode-based *STEADY STATE DYNAMICS step {n}: its "
                                      "prescribed values written as 0 (the DOFs held). Abaqus ignores a "
                                      "nonzero displacement or acceleration given as a boundary condition "

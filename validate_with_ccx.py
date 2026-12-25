@@ -7516,6 +7516,68 @@ def spring_prescribed_deck(between, value):
             "*CLOAD\n36, 1, 2.\n28, 3, -1.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
 
 
+def spring_prescribed_steps_deck(steps):
+    """A mass of 2 at node 1 on a spring of 50 along x; node 2, tied to it by *EQUATIONs, on a SPRINGA of 1000 to
+    node 3, 5 away along (0.6, 0.8), which ``steps`` push 1 along y: "linear", "nlgeom" (a *STATIC step), "load"
+    (a linear step with a force of 5 on node 1), "frequency".  Nodes 11-13: three more masses, on stiff springs of
+    their own (ccx's *FREQUENCY needs more free DOFs than the model has)."""
+    push, pr = "*BOUNDARY\n3, 2, 2, 1.\n", "*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
+    more = "".join(f"*ELEMENT, TYPE=SPRING1, ELSET=KM{d}\n{d}1, 11\n{d}2, 12\n{d}3, 13\n*SPRING, ELSET=KM{d}\n{d}\n{d}90000.\n"
+                   for d in (1, 2, 3))
+    card = {"linear": "*STEP\n*STATIC\n" + push, "nlgeom": "*STEP, NLGEOM\n*STATIC\n.25, 1.\n*CLOAD\n1, 1, 0.\n" + push,
+            "load": "*STEP\n*STATIC\n*CLOAD\n1, 1, 5.\n", "frequency": "*STEP, PERTURBATION\n*FREQUENCY\n1\n"}
+    return ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 0., 1., 0.\n3, 3., 5., 0.\n11, 9., 0., 0.\n12, 9., 2., 0.\n13, 9., 4., 0.\n"
+            "*ELEMENT, TYPE=MASS, ELSET=MM\n1, 1\n4, 11\n5, 12\n6, 13\n*MASS, ELSET=MM\n2.\n" + more + "*ELEMENT, TYPE=SPRINGA, ELSET=K\n2, 2, 3\n*SPRING, ELSET=K\n\n1000.\n"
+            "*ELEMENT, TYPE=SPRING1, ELSET=KX\n3, 1\n*SPRING, ELSET=KX\n1\n50.\n*EQUATION\n2\n2, 1, 1., 1, 1, -1.\n"
+            "2\n2, 2, 1., 1, 2, -1.\n*BOUNDARY\n1, 2, 3\n2, 3, 3\n3, 1, 3\n" + "".join(card[s] + pr for s in steps))
+
+
+def modal_bc_value_deck(kind, static=True, force=True, value="modal"):
+    """A *BOUNDARY value of 1 or 0.01 in a *MODAL DYNAMIC step, or in the *FREQUENCY step before it (``value``
+    "modal", "frequency"; "": in neither), which Abaqus ignores: the DOF stays held.  "fixed": *BOUNDARY, FIXED on it in
+    the *FREQUENCY step (ccx takes the static step's displacement for a value).
+    ``kind`` "SPRINGA": spring_prescribed_steps_deck's mass on 410 along x, node 3 pushed; "SPRING2": its spring
+    between DOFs 1 of nodes 2 and 3 instead, the mass on 1050; "bar": four C3D8 (E 1e4, nu 0.3, rho 1e-3), held at x
+    = 0, its end pushed along x.  ``static``: a linear *STATIC step gives the value first; ``force``: 5 on the mass
+    (1 across the bar) in the modal step."""
+    push, load = "3, 2, 2, 1.\n", "1, 1, 5.\n"
+    if kind == "bar":
+        push, load = "END, 1, 1, 0.01\n", "15, 2, 1.\n"
+        at = [(x, y, z) for x in range(5) for y in (0, 1) for z in (0, 1)]
+        text = ("*NODE, NSET=NALL\n" + "".join(f"{i}, {x}., {y}., {z}.\n" for i, (x, y, z) in enumerate(at, 1)) +
+                "*ELEMENT, TYPE=C3D8, ELSET=EALL\n" +
+                "".join(f"{e + 1}, " + ", ".join(str(4 * e + k) for k in (1, 5, 7, 3, 2, 6, 8, 4)) + "\n" for e in range(4)) +
+                "*NSET, NSET=END\n17, 18, 19, 20\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n"
+                "1e4, 0.3\n*DENSITY\n1e-3\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\nEND, 1, 1\n" +
+                (f"*STEP\n*STATIC\n*BOUNDARY\n{push}*NODE PRINT, NSET=NALL\nU\n*END STEP\n" if static else "") +
+                "*STEP\n*FREQUENCY\n5\n*END STEP\n")
+        at = "*FREQUENCY\n5\n"
+    else:
+        at = "*FREQUENCY\n1\n"
+        text = spring_prescribed_steps_deck(("linear", "frequency") if static else ("frequency",)).replace(
+            "*FREQUENCY\n1\n*NODE PRINT, NSET=NALL\nU\n", "*FREQUENCY\n1\n")
+        if kind == "SPRING2":
+            push = "3, 1, 1, 1.\n"
+            text = text.replace("*ELEMENT, TYPE=SPRINGA, ELSET=K\n2, 2, 3\n*SPRING, ELSET=K\n\n",
+                                "*ELEMENT, TYPE=SPRING2, ELSET=K\n2, 2, 3\n*SPRING, ELSET=K\n1, 1\n").replace("3, 2, 2, 1.\n", push)
+    if value in ("frequency", "fixed"):
+        text = text.replace(at, f"{at}*BOUNDARY{', FIXED' if value == 'fixed' else ''}\n" +
+                            (push if value == "frequency" else push.rsplit(",", 1)[0] + "\n"))
+    return (text + "*STEP\n*MODAL DYNAMIC\n0.01, 0.1\n" + (f"*BOUNDARY\n{push}" if value == "modal" else "") +
+            (f"*CLOAD\n{load}" if force else "") + "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
+def frequency_bc_value_deck(nlgeom, value="frequency"):
+    """modal_bc_value_deck's bar, its end pushed 0.05 in a *STATIC step (``nlgeom``: under NLGEOM, which preloads the
+    *FREQUENCY step), a *FREQUENCY step that gives the value again (``value``: "fixed", or "" for none, as there), and
+    a static step without a card."""
+    text = modal_bc_value_deck("bar", True, False, value).replace("1, 1, 0.01\n", "1, 1, 0.05\n")
+    text = text[:text.index("*STEP\n*MODAL DYNAMIC")]
+    if nlgeom:
+        text = text.replace("*STEP\n*STATIC\n", "*STEP, NLGEOM\n*STATIC\n").replace("*STEP\n*FREQUENCY", "*STEP, PERTURBATION\n*FREQUENCY")
+    return text + f"*STEP{', NLGEOM' if nlgeom else ''}\n*STATIC\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
+
+
 def spring_dependent_deck(twin=False):
     """Springs on DOFs that an MPC eliminates, in a *STATIC step (E 100, nu 0 unit cubes held at
     their bases): cube 1-8 with u5x = 0.5 u6x + u300x (a deck *EQUATION), u300x = 0.01 by a BC,
@@ -19052,6 +19114,53 @@ def check_review1_perturbation_loads(ccx, env, tmp, shared):
     elif all(runs):
         print(f"FAIL  modal_own_loads: {min(len(r) for r in runs)} increments printed, not 3")
     failures += 0 if ok else 1
+    # a *BOUNDARY value in the *MODAL DYNAMIC step itself, or in the *FREQUENCY step before it (ccx moves the node):
+    # Abaqus ignores it
+    for where, kind, static, force in (("modal", "SPRINGA", False, False), ("modal", "SPRINGA", True, False),
+                                       ("modal", "SPRINGA", True, True), ("modal", "SPRING2", True, True),
+                                       ("modal", "bar", True, False), ("modal", "bar", True, True),
+                                       ("frequency", "SPRINGA", True, False), ("frequency", "SPRINGA", True, True),
+                                       ("frequency", "bar", True, False), ("frequency", "bar", True, True),
+                                       ("fixed", "SPRINGA", True, True), ("fixed", "bar", True, True)):
+        name = f"{where.replace('fixed', 'frequency')}_bc_value ({kind}{', FIXED' if where == 'fixed' else ''}{', after a *STATIC step with it' if static else ''}{', and a force' if force else ''})"
+        tag = f"{where}_bc_value_{kind}_{static:d}{force:d}".lower()
+        runs = [shared["t124_run"](tag + ("" if v else "_ref"), None, (), modal_bc_value_deck(kind, static, force, v))
+                for v in ((where, "") if kind == "bar" else (where,))]
+        ok = all(runs)
+        if ok:
+            got = [r[0][-10:] for r in runs]        # (before them the static step's block, and its print of the modes)
+            ok = all(len(r[0]) == {"bar": 16}.get(kind, 12) if static else len(r[0]) == 10 for r in runs)
+            if kind == "bar":
+                want = [[max(abs(x - y) for n in b for x, y in zip(a[n], b[n])) for a, b in zip(*got)], [0.0] * 10]
+                first = abs(runs[0][0][0][20][0] / 0.01 - 1)
+            else:
+                k = 410 if kind == "SPRINGA" else 1050          # (a constant force on an undamped oscillator)
+                want = [[g[1][0] for g in got[0]], [5 / k * (1 - math.cos(math.sqrt(k / 2) * 0.01 * i)) if force else 0.0
+                                                    for i in range(1, 11)]]
+                first = abs(runs[0][0][0][1][0] / (480 / 410 if kind == "SPRINGA" else 1000 / 1050) - 1) if static else 0.0
+            err = max(abs(a - b) for a, b in zip(*want))
+            pushed = max(abs(x) for g in got[0] for x in g[20 if kind == "bar" else 3][:2 if kind != "bar" else 1])
+            moved = max(abs(x) for g in got[0] for v in g.values() for x in v)
+            ok = ok and err <= (1e-6 * moved if force else 0.0) and pushed == 0.0 and first < 1e-6 and (moved > 1e-4) == force
+            print(f"{'PASS' if ok else 'FAIL'}  {name}: {err:.1e} off "
+                  f"{'the response to the force alone' if force else 'rest'}, the pushed node at {pushed:.1e}, moved {moved:.3g}"
+                  + (f"; the static step {first:.1e} off" if static else ""))
+        failures += 0 if ok else 1
+    # such a value in the *FREQUENCY step: the frequencies, preloaded or not, and the next static step do not change
+    for nl, value in ((False, "frequency"), (True, "frequency"), (False, "fixed"), (True, "fixed")):
+        name = (f"frequency_bc_value (bar{', FIXED' if value == 'fixed' else ''}{' preloaded under NLGEOM' if nl else ''}, "
+                "a static step after it)")
+        runs = [shared["t124_run"](f"frequency_bc_value_{value}_{nl:d}" + ("" if v else "_ref"), None, (), frequency_bc_value_deck(nl, v))
+                for v in (value, "")]
+        ok = all(runs) and all(r[2] and len(r[2][0]) == 5 for r in runs)
+        if ok:
+            err = max(abs(a / b - 1) for a, b in zip(*(r[2][0] for r in runs)))
+            last, _ = shared["t124_apart"](runs[0][0][-1], runs[1][0][-1])
+            end = abs(runs[0][0][-1][20][0] / 0.05 - 1)
+            ok = err == 0.0 and last == 0.0 and end < 1e-6 and (runs[0][2][0][0] > 60) == nl
+            print(f"{'PASS' if ok else 'FAIL'}  {name}: first frequency {runs[0][2][0][0]:.6g} Hz, {err:.1e} off the deck "
+                  f"without the value; the last step {last:.1e} off it, the pushed end {end:.1e} off its value")
+        failures += 0 if ok else 1
     # a static perturbation step after them (ccx 2.23 applied the modal dynamic step's loads
     # in it too): its own loads, on the base state's
     for base in (False, True):
@@ -24546,6 +24655,38 @@ def check_spring_dofs_masses(ccx, env, tmp, shared):
                   f"step): {err:.1e} off the constraints written out ({off} before)")
         else:
             print(f"FAIL  spring_prescribed: {u}")
+        failures += 0 if ok else 1
+    # which steps that touches: only one ccx solves linearly with a displacement prescribed.  Closed form: linear
+    # u = 480 / 410; under NLGEOM the balance k (L - 5) cos = 50 u, the frequency there from its tangent
+    u_nl, tangent = 0.0, 0.0
+    for _ in range(60):                                         # (Newton)
+        length = math.hypot(3 - u_nl, 5)
+        c, force = (3 - u_nl) / length, 1000 * (length - 5)
+        tangent = 1000 * c * c + force / length * (1 - c * c) + 50
+        u_nl += (force * c - 50 * u_nl) / tangent
+    f_nl, f_0 = (math.sqrt(k / 2) / (2 * math.pi) for k in (tangent, 410))
+    flag = "SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"
+    for steps, want, freq, reduced in ((("nlgeom", "frequency"), [u_nl], f_nl, ()), (("frequency", "nlgeom"), [u_nl], f_0, ()),
+                                       (("load", "nlgeom"), [5 / 410, u_nl], None, ()),
+                                       (("linear", "frequency"), [480 / 410], f_0, ()),
+                                       (("linear", "nlgeom"), [None, u_nl], None, (flag,))):
+        name = " then ".join(steps)
+        run = shared["t124_run"](f"spring_prescribed_steps_{'_'.join(steps)}", None, reduced, spring_prescribed_steps_deck(steps))
+        ok = run is not None
+        if ok:
+            # each step's last block (the one under NLGEOM prints its increments, the others one)
+            many, u, at = len(run[0]) - len(steps) + 1, [], -1
+            for s in steps:
+                at += many if s == "nlgeom" else 1
+                u += [run[0][at][1][0]] if s != "frequency" else []
+            errs = [abs(a / b - 1) for a, b in zip(u, want) if b is not None] + \
+                ([abs(run[2][0][0] / freq - 1)] if freq else [])
+            ok = len(u) == len(want) and max(errs) < 1e-6
+            # (the flagged deck: the linear step is wrong in ccx, 1.0427 for 1.1707)
+            off = abs(u[0] / (480 / 410) - 1) if reduced else 0.0
+            ok = ok and (not reduced or off > 0.05)
+            print(f"{'PASS' if ok else 'FAIL'}  spring_prescribed_steps ({name}): {max(errs):.1e} off the closed form"
+                  + (f", the linear step {off:.1%}: warned and flagged" if reduced else ", not flagged"))
         failures += 0 if ok else 1
     # point masses on nodes only *EQUATIONs tie (ccx 2.23 stopped: 'add_sm_st / add_sm_ei:
     # coefficient should be 0'), and a *KINEMATIC COUPLING member ('add_bo_st'): against the

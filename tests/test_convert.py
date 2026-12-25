@@ -5515,6 +5515,31 @@ def test_kinematic_rotation_only_coupling_with_things_on_a_joined_node():
     body, conv, _ = convert_str(native + "*Node\n301,5,1,0\n*MPC\nBEAM, 301, 100\n"
                                 + spring.format("70, 200\n71, 100\n72, 301\n") + step)
     assert not held(body) and left not in conv.reduced_physics
+    # ... but under NLGEOM ccx can stop where the turn is large (probed): said so, without a flag, as what ends is right
+    far = "holds its turn about the shells' normal, as ccx's shells have no drilling stiffness"
+    axial = "*Node\n400,9,3,0\n*Element, type=SPRINGA, elset=Y\n73, 200, 400\n*Spring, elset=Y\n\n60.\n*Boundary\n400,1,3\n"
+    # (an elastic AXIAL connector becomes that SPRINGA)
+    connector = axial.replace("type=SPRINGA", "type=CONN3D2").replace(
+        "*Spring, elset=Y\n\n60.\n", "*Connector Section, elset=Y, behavior=YB\nAxial,\n*Connector Behavior, name=YB\n"
+                                     "*Connector Elasticity, component=1\n60.\n")
+    assert "CONN3D2" in connector and "Axial" in connector
+    other = native.replace("200,2.5,0.5,0", "200,2.5,0.9,0")
+    linear = step.replace(", nlgeom", "")
+    for more, steps, two, said in ((spring.format("70, 100\n") + axial, step, True, True),
+                                   (spring.format("70, 100\n") + axial, linear, True, False),
+                                   ("*Boundary\n100,1,3\n" + axial, step, True, True),
+                                   (spring.format("70, 200\n") + axial, step, False, False), ("", step, False, False),
+                                   (spring.format("70, 100\n") + connector, step, True, True),
+                                   (spring.format("70, 100\n") + connector, linear, True, False),
+                                   ("*Boundary\n100,1,3\n" + connector, step, True, True), (connector, step, False, False),
+                                   (spring.format("70, 200\n") + connector, step, False, False)):
+        for link in ("*MPC\nBEAM, 200, 100\n", "*Nset, nset=RT\n200\n*Rigid Body, tie nset=RT, ref node=100\n"):
+            body, conv, rep = convert_str(other.replace("*MPC\nBEAM, 200, 100\n", link) + more + steps)
+            text = " ".join(rep.text().split())
+            assert (far in text) == ("holds the displacements of nodes 100 and 200" in text) == said, (more, link)
+            assert not conv.reduced_physics
+            # the converter holds the turn where no second node does
+            assert [l.split(",")[1:] for l in held(body) if l != "400,1,3"] == ([] if two else [["3", "3"]]), (more, link)
     # a node of the shell tied to it may: not held, and said so in the steps in which ccx can stop
     for steps, said in ((step, True), (step.replace(", nlgeom", ""), False)):
         body, conv, rep = convert_str(native + "*MPC\nTIE, 200, 2\n" + steps)
@@ -7213,8 +7238,63 @@ def test_springas_between_tied_nodes_in_a_linear_step_with_a_prescribed_motion()
         assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and not conv.reduced_physics
     # a step without NLGEOM beside one under it: the line has to turn, so it stays, warned and flagged
     _, conv, rep = convert_str(deck + "*Step, nlgeom\n*Static\n*End Step\n")
-    assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and "Run it in a deck of its own" in rep.text()
+    assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and "Run such a step in a deck of its own" in rep.text()
     assert conv.reduced_physics == ["SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"]
+
+
+def test_steps_that_start_from_a_prescribed_motion():
+    # only a step that ccx solves once for a static state, with a value other than 0 in force, starts from the state
+    # that value alone gives: per step, not per deck (validate_with_ccx.py spring_prescribed_steps)
+    model = ("*Node\n1, 0., 0., 0.\n2, 3., 0., 0.\n3, 3., 4., 0.\n*Element, type=SPRINGA, elset=K\n31, 1, 3\n"
+             "*Spring, elset=K\n\n10.\n*Element, type=SPRING1, elset=K1\n32, 1\n*Spring, elset=K1\n1\n10.\n"
+             "*Element, type=MASS, elset=M\n33, 1\n*Mass, elset=M\n1.\n"
+             "*Equation\n2\n1, 1, 1., 2, 1, -1.\n*Boundary\n2, 2, 3\n1, 2, 3\n3, 1, 3\n")
+    move, zero = "*Boundary\n3, 2, 2, 0.01\n", "*Boundary\n3, 2, 2, 0.\n"
+    load, end = "*Cload\n1, 1, 1.\n", "*End Step\n"
+    lin, nl, vis = "*Step\n*Static\n", "*Step, nlgeom\n*Static\n", "*Step\n*Visco, cetol=0.1\n0.1, 1.\n"
+    pert, freq = "*Step, perturbation\n*Static\n", "*Step\n*Frequency\n1\n"
+    dyn, buckle = "*Step\n*Dynamic\n0.01, 0.1\n", "*Step\n*Buckle\n1\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 2., 3\n"
+    flag = "SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"
+    for steps, starts in (
+            # it stays right in ccx: none of these solves a linear static state with the motion
+            ([nl + move, freq], []), ([freq, nl + move], []), ([lin + load, nl + move], []), ([nl + move, pert + load], []),
+            ([freq + move, nl + move], []), ([lin + load, dyn + move], []), ([dyn + move, lin + load], []),
+            ([nl + load, freq, ssd + move], []), ([lin + zero, nl + move], []), ([nl + move, buckle + load], []),
+            ([lin + load, nl + move, buckle + move], []), ([lin + "*Boundary, fixed\n3, 2, 2\n", nl + move], []),
+            ([lin + "*Boundary, type=velocity\n3, 2, 2, 0.\n", nl + move], []),
+            ([lin + load, lin + "*Boundary, fixed\n3, 2, 2\n", nl + move], []),
+            # it is wrong there: the step's own value, or one held on from an earlier step
+            ([lin + move, nl], [1]), ([lin + move, lin + load, nl], [1, 2]), ([lin + move, lin + zero, nl], [1]),
+            ([lin + move, "*Step\n*Static\n*Boundary, op=new\n3, 1, 3\n", nl], [1]), ([vis + move, nl], [1]),
+            ([pert + move, nl], [1]), ([freq, lin + move, dyn], [2]), ([lin + move, buckle + load], [1]),
+            ([buckle + move], [1]), ([lin + load, lin + "*Boundary, fixed\n2, 1, 1\n", nl], [2]),
+            ([lin + move, lin + "*Boundary, type=velocity\n3, 2, 2, 0.\n", nl], [1, 2])):
+        _, conv, rep = convert_str(model + "".join(s + end for s in steps))
+        text = rep.text()
+        assert conv._moved_starts == starts, (steps, conv._moved_starts)
+        assert conv.geom.elements[31] == ("SPRINGA", [1, 3])         # (a step turns it)
+        assert (flag in conv.reduced_physics) == ("which ccx solves linearly with a prescribed motion" in text) == bool(starts)
+        assert not starts or f"in step{'s' if len(starts) > 1 else ''} {', '.join(map(str, starts))}, which" in text
+        assert ("in a deck of its own" in text) == (bool(starts) and steps != [buckle + move])
+        assert ("Load the *BUCKLE step by forces" in text) == (steps == [buckle + move])
+        # the far held nodes: the tied SPRING1's
+        n, g = conv.geom.elements[32][1]
+        reach = math.dist(conv.geom.nodes[n], conv.geom.nodes[g]) / 5.0 / A.Converter.LINE_REACH
+        assert abs(reach - (A.Converter.LINE_REACH if starts else 1.0)) < 1e-6, (steps, reach)
+        # ... which the .frd file shows too: said so, with how far (100 times the model's size, or 10,000)
+        assert f"up to {'10000' if starts else '100'} times its size away (node {g};" in text and "as a dot" in text
+    # held a model's size away, the nodes are not worth a word
+    _, conv, rep = convert_str(model + lin + load + end)
+    assert conv._held_far and "as a dot" not in rep.text()
+    # every step linear: the line; a temperature on DOF 11 is no motion
+    _, conv, rep = convert_str(model + lin + move + end + freq + end)
+    assert conv._moved_starts == [1] and conv.geom.elements[31][1][1] > 3 and not conv.reduced_physics
+    _, conv, rep = convert_str(model + "*Step\n*Heat Transfer\n1., 1.\n*Boundary\n1, 11, 11, 20.\n" + end + lin + load + end)
+    assert conv._moved_starts == [] and conv.geom.elements[31] == ("SPRINGA", [1, 3])
+    # --approximate writes the last *BUCKLE step, moved after a general step, without PERTURBATION: it is solved
+    _, conv, rep = convert_str(model + lin + load + end + buckle + move + end, approximate=True)
+    assert conv._moved_starts == [2]
 
 
 def test_point_masses_only_equations_tie_get_a_zero_spring():
@@ -7849,6 +7929,85 @@ def test_mode_based_steady_state_bc_values_are_ignored():
     # a static perturbation step's and a general step's values stay
     body, _, rep = convert_str(model + "*Step, perturbation\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n")
     assert "1, 1, 1, 0.01" in body and "mode-based" not in rep.text()
+
+
+def test_modal_dynamic_bc_values_are_ignored():
+    # Abaqus ignores a nonzero *BOUNDARY value in a *MODAL DYNAMIC step as well (nodes move only through *BASE
+    # MOTION); ccx applied it as a prescribed motion.  Written as 0 (the DOF held), warned, no reduced physics
+    model = MODAL.split("*Step")[0] + "*Amplitude, name=AF\n0., 0., 1., 1.\n"
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq = "*Step\n*Frequency\n3\n*End Step\n"
+    modal = "*Step\n*Modal Dynamic\n0.001, 0.01\n{}*End Step\n"
+    said = "*BOUNDARY in *MODAL DYNAMIC step {}: its prescribed values written as 0 (the DOFs held). Abaqus ignores"
+    for ver in ("2.23", "2.24"):
+        for card in ("*Boundary\n", "*Boundary, amplitude=AF\n", "*Boundary, type=velocity, amplitude=AF\n",
+                     "*Boundary, type=acceleration\n"):
+            body, conv, rep = convert_str(model + static + freq + modal.format(card + "1, 1, 1, 0.02\n4, 3\n"), ccx_version=ver)
+            assert "*BOUNDARY\n1, 1, 1, 0.\n4, 3\n" in _step(body, 3) and "0.02" not in body, card
+            assert "1, 1, 1, 0.01" in _step(body, 1)                 # (the static step keeps its value)
+            assert not conv.reduced_physics and rep.text().count(said.format(3)) == 1, (card, conv.reduced_physics)
+            assert "give a *BASE MOTION" in rep.text() and "STEADY STATE" not in rep.text()
+    # nothing to say of a zero value, nor of a base motion; the next general step has the base state's value again
+    for cards in ("*Boundary\n1, 1, 1\n", "*Boundary\n1, 1, 1, 0.\n", "*Base Motion, dof=1, amplitude=AF\n"):
+        body, _, rep = convert_str(model + freq + modal.format(cards))
+        assert "written as 0" not in rep.text() and cards.split("\n")[0].split(",")[0].upper() in _step(body, 2), cards
+    body, _, _ = convert_str(model + static + freq + modal.format("*Boundary\n1, 1, 1, 0.02\n") + "*Step\n*Static\n*End Step\n")
+    assert re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 4)) and "0.02" not in body
+
+
+def test_frequency_step_bc_values_are_ignored():
+    # Abaqus ignores the magnitude of a *BOUNDARY in a *FREQUENCY step and holds the DOF; ccx kept the value and
+    # moved the node by it in the modal steps after.  Written as 0, warned, no reduced physics
+    model = MODAL.split("*Step")[0] + "*Amplitude, name=AF\n0., 0., 1., 1.\n"
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq = "*Step\n*Frequency\n3\n{}*End Step\n"
+    modal = "*Step\n*Modal Dynamic\n0.001, 0.01\n*Cload\n7, 3, 1.\n*End Step\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n7, 3, 1.\n*End Step\n"
+    said = "*BOUNDARY in *FREQUENCY step 2: its prescribed values written as 0 (the DOFs held). Abaqus ignores the magnitude"
+    for ver in ("2.23", "2.24"):
+        for card in ("*Boundary\n", "*Boundary, amplitude=AF\n", "*Boundary, type=displacement\n"):
+            for after in (modal, ssd):
+                body, conv, rep = convert_str(model + static + freq.format(card + "1, 1, 1, 0.02\n4, 3\n") + after, ccx_version=ver)
+                assert "*BOUNDARY\n1, 1, 1, 0.\n4, 3\n" in _step(body, 2) and "0.02" not in body, card
+                assert "1, 1, 1, 0.01" in _step(body, 1) and "*BOUNDARY" not in _step(body, 3)
+                assert not conv.reduced_physics and rep.text().count(said) == 1, (card, conv.reduced_physics)
+        # the next general step has the base state's value again, a linear one and one under NLGEOM
+        for nl in ("", ", nlgeom"):
+            body, _, _ = convert_str(model + static + freq.format("*Boundary\n1, 1, 1, 0.01\n") + f"*Step{nl}\n*Static\n*End Step\n",
+                                     ccx_version=ver)
+            assert "1, 1, 1, 0.\n" in _step(body, 2) and re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 3)), nl
+    # nothing to say of a zero value; a velocity's lines are left out there as before, flagged
+    for cards in ("*Boundary\n1, 1, 1\n", "*Boundary\n1, 1, 1, 0.\n", "*Boundary, type=velocity\n1, 1, 1, 0.\n"):
+        body, conv, rep = convert_str(model + freq.format(cards) + modal)
+        assert "written as 0" not in rep.text() and "*BOUNDARY\n1, 1, 1" in _step(body, 1) and not conv.reduced_physics, cards
+    _, conv, rep = convert_str(model + freq.format("*Boundary, type=velocity\n1, 1, 1, 2.\n") + modal)
+    assert "written as 0" not in rep.text() and "*BOUNDARY, TYPE=VELOCITY/ACCELERATION line not converted" in conv.reduced_physics
+
+
+def test_fixed_bcs_in_frequency_and_modal_dynamic_steps_are_zero():
+    # *BOUNDARY, FIXED: ccx prescribes the displacement an earlier step ended at, whatever the line gives, and moves
+    # the node by it in the modal steps.  Abaqus holds the DOF: written as 0, without FIXED
+    model = MODAL.split("*Step")[0]
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq, modal = "*Step\n*Frequency\n3\n{}*End Step\n", "*Step\n*Modal Dynamic\n0.001, 0.01\n{}*Cload\n7, 3, 1.\n*End Step\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n7, 3, 1.\n*End Step\n"
+    said = "*BOUNDARY, FIXED in *{} step {}: written as 0, without FIXED (the DOFs held)"
+    for ver in ("2.23", "2.24"):
+        for lines, want in (("1, 1, 1\n", "1, 1, 1, 0.\n"), ("1, 1, 1, 0.02\n", "1, 1, 1, 0.\n"), ("1, 1\n4, 3, 3\n", "1, 1, 1, 0.\n4, 3, 3, 0.\n")):
+            for after in (modal.format(""), ssd):
+                body, conv, rep = convert_str(model + static + freq.format("*Boundary, fixed\n" + lines) + after, ccx_version=ver)
+                assert "*BOUNDARY\n" + want in _step(body, 2) and "\n*BOUNDARY, FIXED" not in body and "0.02" not in body, lines
+                assert "1, 1, 1, 0.01" in _step(body, 1) and "*BOUNDARY" not in _step(body, 3)
+                assert not conv.reduced_physics and rep.text().count(said.format("FREQUENCY", 2)) == 1
+                assert "its prescribed values written as 0" not in rep.text()
+        body, _, rep = convert_str(model + static + freq.format("") + ssd + modal.format("*Boundary, fixed\n1, 1, 1\n"), ccx_version=ver)
+        assert "*BOUNDARY\n1, 1, 1, 0.\n" in _step(body, 4) and said.format("MODAL DYNAMIC", 4) in rep.text()
+        # the next general step has the last general step's value; OP=NEW stays
+        body, _, _ = convert_str(model + static + freq.format("*Boundary, op=NEW, fixed\n1, 1, 1\n") + "*Step\n*Static\n*End Step\n",
+                                 ccx_version=ver)
+        assert "*BOUNDARY, OP=NEW\n1, 1, 1, 0.\n" in _step(body, 2) and re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 3))
+    # a general step's FIXED stays
+    assert "*BOUNDARY, FIXED" in convert_str(model + static + "*Step\n*Static\n*Boundary, fixed\n1, 1, 1\n*End Step\n")[0]
 
 
 def test_direct_steady_state_dynamics_stops_ccx():
@@ -12150,7 +12309,7 @@ def test_general_step_after_perturbation_gets_the_base_state():
     steps = body.split("*STEP")
     assert steps[0].endswith("*AMPLITUDE, NAME=ABQ2CCX_HOLD\n0, 1, 1, 1\n")
     assert "HOLD" not in steps[1] + steps[2] and "OP=NEW" not in steps[2]
-    assert "** *CLOAD\n** 7, 2, 1.\n*BOUNDARY\n6, 1, 1, 0.5\n" in steps[2]
+    assert "** *CLOAD\n** 7, 2, 1.\n*BOUNDARY\n6, 1, 1, 0.\n" in steps[2]       # (its value: ignored in Abaqus)
     assert steps[3].startswith("\n*STATIC\n** abq2ccx: the loads, BCs and temperatures of step 1 "
                                "given again (linear perturbation step(s) 2 in between)\n"
                                "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n1, 1, 3\n2, 2, 3\n4, 3, 3\n"
@@ -12965,8 +13124,14 @@ def _check_equation_held_by_bcs_in_some_steps():
            "holds it at zero from there\n6, 2, 2\n*CLOAD" in body and "overconstraint" not in rep
     assert _equations(body) == ["7,2,1.,6,2,-1."]
     # held at nonzero values the equation satisfies (on one amplitude): the BC goes
-    body, _, rep = conv(freq.format("*Boundary\n7, 2, 2, 0.1\n6, 2, 2, 0.1\n"), static.format(load))
+    both = "*Boundary\n7, 2, 2, 0.1\n6, 2, 2, {}\n"
+    free = static.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n" + load)
+    body, _, rep = conv(static.format(both.format(0.1) + "*Cload\n5, 1, 1.\n"), free)
     assert "no BC on node 7 DOF 2 here" in body and "\n6, 2, 2, 0.1\n" in body and "overconstraint" not in rep
+    # in a *FREQUENCY step any values: written as 0 (Abaqus ignores them)
+    for value in (0.1, 0.2):
+        body, _, rep = conv(freq.format(both.format(value)), static.format(load))
+        assert "no BC on node 7 DOF 2 here" in body and "\n6, 2, 2, 0.\n" in body and "overconstraint" not in rep
     # crossed with one of them held at a nonzero value: the zero one's BC moves
     two = static.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n6, 2, 2{}\n"
                         "*Cload\n5, 1, 1.\n")
@@ -12979,7 +13144,7 @@ def _check_equation_held_by_bcs_in_some_steps():
     amp = head.replace("*Equation", "*Amplitude, name=A2\n0., 0., 1., 2.\n*Equation")
     for h, steps in ((head, (static.format("*Boundary\n7, 2, 2, 0.1\n*Cload\n5, 1, 1.\n"),
                              two.format(", 0.2"))),
-                     (head, (freq.format("*Boundary\n7, 2, 2, 0.1\n6, 2, 2, 0.2\n"), static.format(load))),
+                     (head, (static.format(both.format(0.2) + "*Cload\n5, 1, 1.\n"), free)),
                      (amp, (static.format("*Boundary\n7, 2, 2, 0.1\n*Boundary, amplitude=A2\n"
                                           "6, 2, 2, 0.1\n"),))):
         body, _, rep = convert_str(h + "".join(steps))
@@ -27453,8 +27618,7 @@ def test_fixed_in_perturbation_steps_is_a_zero_perturbation():
     # step's restore adds the base value to (a rotation was written as that value, then doubled)
     body, conv, rep = convert_str(FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n"
                                   "*Frequency\n3\n*Boundary, fixed\n7, 1, 3\n*End Step\n")
-    assert "*BOUNDARY\n7, 1, 1, 0.\n7, 2, 2, 0.\n7, 3, 3, 0.\n" in _step(body, 2) and not conv.reduced_physics
-    assert "held at the base state (a zero perturbation)" in body
+    assert "*BOUNDARY\n7, 1, 3, 0.\n" in _step(body, 2) and "FIXED" not in body and not conv.reduced_physics
     sp = "*Step, perturbation\n*Static\n*Boundary, fixed\n7, 2, 2\n*Cload\n6, 2, 1.\n*End Step\n"
     body, _, _ = convert_str(FIXED_TR_HEX + "*Step\n*Static\n*Boundary\n7, 2, 2, 0.01\n*End Step\n" + sp)
     assert "*BOUNDARY\n7, 2, 2, 0.01\n" in _step(body, 2)
@@ -39010,6 +39174,74 @@ def test_plane_model_nodes_of_springs_on_constraints_warned():
                 steps=_deck_step("Static", "*Cload\n80, 3, 1.\n"))
     assert push == [("80", "a *CLOAD acts on it out of the plane", "hold its DOF 3")]
     assert said("") == []
+
+
+def test_plane_model_bodies_springs_reach_through_equations_warned():
+    # ccx makes a body's DOFs out of the plane unknowns through the terms of 0 of its constraints: a spring on a
+    # node that equations join to the reference node, before the body or eliminating it (each case and its cure run
+    # in ccx 2.23 and 2.24 on CPS4 and CAX4: the deck stops without a message exactly where it is warned)
+    side = "*Surface, name=SF, type=ELEMENT\n1, S2\n*Coupling, constraint name=C, ref node={0}, surface=SF\n"
+    body, kin = "*Nset, nset=RN\n2, 3\n*Rigid Body, {0} nset=RN, ref node=80\n", side.format(80) + "*Kinematic\n"
+    to = "".join(f"*Equation\n2\n81, {d}, 1., 80, {d}, -1.\n" for d in (1, 2))
+    fro = "".join(f"*Equation\n2\n80, {d}, 1., 81, {d}, -1.\n" for d in (1, 2))
+
+    def said(line, bc="", types="CPS4", at=81, spring="*Element, type=SPRINGA, elset=S\n50, {0}, 90\n*Spring, elset=S\n\n100.\n"):
+        _, conv, rep = convert_str(
+            "*Node\n1, 5., 0.\n2, 6., 0.\n3, 6., 1.\n4, 5., 1.\n80, 7., 1.5\n81, 7., 1.5\n90, 7., 3.\n"
+            f"*Element, type={types}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.3\n{spring.format(at)}{line}*Boundary\n1, 1, 2\n4, 1, 2\n90, 1, 2\n{bc}"
+            + _deck_step("Static", "*Cload\n3, 1, 1.\n"))
+        text = " ".join(rep.text().split())
+        assert not any("plane" in r.lower() for r in conv.reduced_physics)
+        assert text.count("nothing holds it in the plane in ccx") <= 1
+        return re.findall(r"act through equations(?: \(from node (\d+)\))? on the rigid body or \*KINEMATIC coupling of "
+                          r"reference node (\d+), .*? hold DOFs 3 to 5 of node (\d+):", text)
+    for types in ("CPS4", "CAX4"):
+        for line in (to + body.format("tie"), body.format("tie") + fro, fro + body.format("pin")):
+            assert said(line, types=types) == [("81", "80", "80")], (types, line)
+            assert said(line, "80, 3, 5\n", types) == [], (types, line)
+        # ... not after a body whose constraints are left alone by then, nor on couplings, which ccx reads first
+        for line in (body.format("tie") + to, to + kin, kin + to, kin + fro, fro + kin):
+            assert said(line, types=types) == [], (types, line)
+        # a distributing coupling's reference node joined to the body's; *MPC PIN joins DOF 3 too: nothing is left
+        dist = side.format(81) + "*Distributing\n"
+        far = "*Element, type={0}, elset=E\n2, 11, 12, 13, 14\n".format(types)
+        more = ("*Node\n11, 8., 0.\n12, 9., 0.\n13, 9., 1.\n14, 8., 1.\n" + far +
+                "*Nset, nset=R2\n11, 14\n*Rigid Body, pin nset=R2, ref node=80\n")
+        assert said(dist + more + fro, types=types) == [("81", "80", "80")]
+        assert said(dist + more + "*MPC\nPIN, 80, 81\n", types=types) == []
+        # ... also through an equation of more terms than there are constraints, the last one the coupling's node
+        ids = range(1001, 1061)
+        free = "*Node, nset=FREE\n" + "".join(f"{n}, {n / 100.}, 5.\n" for n in ids)
+        long = "".join(f"*Equation\n62\n81, {d}, 61.,\n" + "".join(f"{n}, {d}, -1.,\n" for n in ids) + f"82, {d}, -1.\n"
+                       for d in (1, 2))
+        line = "*Node\n82, 7., 1.5\n" + free + side.format(82) + "*Distributing\n" + more + fro + long
+        assert said(line, "FREE, 1, 3\n", types, at=82) == [("82", "80", "80")]
+        assert said(line, "FREE, 1, 3\n80, 3, 5\n", types, at=82) == []
+        # a spring on the body's rotation (a helper node of the converter's); the reference node is the deck's
+        turn = "*Element, type=SPRING1, elset=S\n50, 80\n*Spring, elset=S\n6\n100.\n"
+        got = said(more, types=types, spring=turn)
+        assert got == [("", "80", "80")] and said(more, "80, 3, 5\n", types, spring=turn) == []
+        # a spring on the element's corner in the body: another stop, with a message
+        assert said(body.format("tie"), types=types, at=3) == []
+
+    # couplings and bodies of so many nodes that their terms would fill the memory: not checked, and said so
+    deck = ("*Node\n1, 5., 0.\n2, 6., 0.\n3, 6., 1.\n4, 5., 1.\n80, 7., 1.5\n81, 7., 1.5\n90, 7., 3.\n*Element, type=CPS4, elset=E\n"
+            "1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n"
+            "*Element, type=SPRINGA, elset=S\n50, 81, 90\n*Spring, elset=S\n\n100.\n" + side.format(81) + "*Distributing\n" + more + fro
+            + "*Boundary\n1, 1, 2\n4, 1, 2\n90, 1, 2\n{}" + _deck_step("Static", "*Cload\n3, 1, 1.\n"))
+    limit = A.Converter.PLANE_BODY_TERMS
+    try:
+        for terms, exact in ((limit, True), (10, False)):
+            A.Converter.PLANE_BODY_TERMS = terms
+            text = " ".join(convert_str(deck.format(""))[2].text().split())
+            assert ("nothing holds it in the plane in ccx" in text) == exact
+            assert ("it was not checked whether springs, dashpots or gaps act through equations on the rigid bodies or *KINEMATIC "
+                    "couplings of reference node(s) 80. Where one does" in text) != exact
+            text = convert_str(deck.format("80, 3, 5\n"))[2].text()
+            assert "was not checked whether" not in text and "nothing holds it in the plane" not in text
+    finally:
+        A.Converter.PLANE_BODY_TERMS = limit
 
 
 def test_springs_in_a_buckle_step_flagged():
