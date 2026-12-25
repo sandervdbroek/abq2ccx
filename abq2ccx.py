@@ -13843,9 +13843,27 @@ class _Mesh:
     def _current_lengths(self) -> bool:
         """Whether ccx 2.23 takes the current length of a SPRINGA / DASHPOTA in a step of the
         deck: one under NLGEOM, explicit or *DYNAMIC, or one it iterates (_solver_steps: its
-        springs take the displacements so far where NLGEOM is off too, e_c3d.f)."""
+        springs take the displacements so far where NLGEOM is off too, e_c3d.f), or a linear one
+        with a prescribed motion (_starts_moved)."""
         return any(st.ccx_nlgeom or st.explicit or st.proc == "DYNAMIC" for st in self.steps) or \
-            any(self._solver_steps)
+            any(self._solver_steps) or self._starts_moved()
+
+    def _starts_moved(self) -> bool:
+        """Whether the deck has a *BOUNDARY value other than 0 and a step ccx solves linearly.
+        ccx starts such a step from the state the prescribed values alone give through the
+        equations, every free DOF at zero (linstatic.c), and takes a spring's force from its
+        length in that state.  Equations solved for each other can move a node there far more than
+        the solution does (probed: 110 times the prescribed value): past the held node of
+        _line_element or a rotation's helper the force flipped, and the results were off by up to
+        15 times themselves, without a message.  So those nodes are LINE_REACH times as far there."""
+        return any(st.proc and st.proc != "HEAT TRANSFER" and not (why or st.ccx_nlgeom or st.explicit)
+                   for st, why in zip(self.steps, self._solver_steps)) and \
+            any(b.keyword == "BOUNDARY" and (b.has("SUBMODEL") or any(r[2] for r in self._boundary_records(b)))
+                for st in self.steps for b in st.cards)
+
+    def _held_reach(self) -> float:
+        """How far away a rotation's or a connector component's helper is held (_starts_moved)."""
+        return self._model_span() * (self.LINE_REACH if self._starts_moved() else 1.0)
 
     def _line_element(self, e: int, typ: str, n: int, v: Vec, far: List[Tuple[int, int, float]],
                       rows: List[List[Tuple[int, int, float]]]) -> None:
@@ -13857,13 +13875,14 @@ class _Mesh:
         (_plan_dashpots, _plan_springs) — until n passes g.  Where ccx takes the element's
         current length (a step under NLGEOM, explicit or *DYNAMIC) that flips its force
         (probed: a SPRING1 pushed five spans moved 0.07 for 0.05), so there (_current_lengths)
-        g is LINE_REACH spans away.  g takes n's temperatures, and where a step solves for them T_g = T_n
+        g is LINE_REACH spans away (and as many times as far again: _starts_moved).  g takes n's temperatures, and where a step solves for them T_g = T_n
         (ccx gives the ground node one, and a free one stops ccx, probed: exit 255)."""
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         plane = n in self._plane_only
-        reach = self._model_span() * (self.LINE_REACH if self._current_lengths() else 1.0)
+        reach = self._held_reach() * (self.LINE_REACH if self._current_lengths() else 1.0)
         g = self.geom.top_node() + 1
         self.geom.add_node(g, vsub(self.geom.nodes[n], vscale(v, reach)))
+        self._held_far.add(g)
         self.geom.elements[e] = (typ, [n, g])
         w1 = vunit(vcross((0.0, 0.0, 1.0), v)) if plane else \
             vunit(vcross(v, unit[min(range(3), key=lambda k: abs(v[k]))]))
@@ -14065,7 +14084,8 @@ class _Mesh:
                 h = self.geom.top_node() + 1
                 self.geom.add_node(h, self.geom.nodes[n])
                 g = h + 1
-                self.geom.add_node(g, vsub(self.geom.nodes[n], (self._model_span(), 0.0, 0.0)))
+                self.geom.add_node(g, vsub(self.geom.nodes[n], (self._held_reach(), 0.0, 0.0)))
+                self._held_far.add(g)
                 self.geom.elements[e] = ("SPRINGA", [h, g])
                 self._spring_rows += [[(h, 1, 1.0)] + [(m, dd, s * c) for m, dd, c in terms],
                                       [(h, 2, 1.0)], [(h, 3, 1.0)]] + [[(g, k, 1.0)] for k in (1, 2, 3)]
@@ -14124,6 +14144,44 @@ class _Mesh:
         if approx:
             self.report.warn("[APPROX] Rotational SPRING1 / SPRING2 under NLGEOM written in their linear "
                              "form: exact for small rotations only.", once=True)
+
+    def _plan_axial_springs(self, blocks: List[Block]) -> None:
+        """A SPRINGA between two nodes of the deck (an AXIAL connector's too), one of which a
+        constraint ties, in a deck with a prescribed motion and a step ccx solves linearly.  Its
+        force there comes from its length in the state ccx starts from (_starts_moved), which
+        moves tied nodes far more than the solution does, across the spring's line too: the length
+        is no longer linear in the motion (probed: results off by up to several times themselves,
+        without a message).  Where every step is linear, the element goes to a helper node held on
+        its line that carries the second node's motion along it (_line_element): what the spring is
+        without NLGEOM, exact in any state.  Where the line has to turn (a step under NLGEOM, a
+        *BUCKLE step), it stays, warned, reduced physics."""
+        if not self._starts_moved():
+            return
+        tied = self._constraint_nodes(blocks, set()) | self._ref_nodes | set(self._rb_rot) | \
+            {n for rows in self._embed_rows.values() for n, _w, _d in rows}
+        nodes = self.geom.nodes
+        found = [(e, conn) for e, (typ, conn) in self.geom.elements.items()
+                 if typ.upper() == "SPRINGA" and len(conn) == 2 and not tied.isdisjoint(conn) and
+                 all(n in self._deck_ids[0] and n in nodes for n in conn) and nodes[conn[0]] != nodes[conn[1]]]
+        if not found:
+            return
+        turns = any(st.ccx_nlgeom or st.explicit or st.proc in ("BUCKLE", "DYNAMIC") for st in self.steps)
+        what = f"SPRINGA / AXIAL connector spring(s) on tied nodes (e.g. element {found[0][0]})"
+        if turns:
+            self.report.warn(f"{what} in a deck with a prescribed motion and a step without NLGEOM: ccx takes "
+                             f"their force there from their length in the state it starts from, which moves the "
+                             f"tied nodes far more than the solution does. Its results can be far off in that "
+                             f"step, without a message. Run it in a deck of its own: the converter then writes "
+                             f"the springs along their first line, which is exact.", once=True)
+            self._reduces("SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM")
+            return
+        for e, (a, b) in found:
+            v = vunit(vsub(nodes[a], nodes[b]))
+            self._line_element(e, "SPRINGA", a, v, self._dir_terms(b, vscale(v, -1.0), plan=True), self._spring_rows)
+        self.report.note(f"{len(found)} {what}: each acts along its first line, from its first node to a new node "
+                         f"held on that line by *EQUATIONs, which carries the second node's motion along it. With a "
+                         f"prescribed motion ccx takes a spring's force from its length in the state it starts "
+                         f"from, far from the solution; exact without NLGEOM.", once=True)
 
     def _settle_instance_axes(self, blocks: List[Block]) -> None:
         """Rotational SPRING1 / SPRING2 cards that _turn_instance_dofs gave a rotated instance's
@@ -38541,7 +38599,8 @@ class _Constraints:
                 self.geom.add_node(h, self.geom.nodes[s["h"]])
                 eqs.append([(h, 1, 1.0), (s["h"], 1, -sc)])
             g = self.geom.top_node() + 1
-            self.geom.add_node(g, vsub(self.geom.nodes[h], (self._model_span(), 0.0, 0.0)))
+            self.geom.add_node(g, vsub(self.geom.nodes[h], (self._held_reach(), 0.0, 0.0)))
+            self._held_far.add(g)
             if s["k"]:
                 sets.append(self._conn_element("SPRINGA", [h, g], s["k"] / (sc * sc)))
             if s["c"]:
@@ -58498,9 +58557,9 @@ class _PostPasses:
 
     def _turn_arms(self, nodes: Iterable[int], local: Optional[Dict[int, int]] = None) -> Callable[[Tuple[int, int]], float]:
         """The length by which an equation's coefficient of a DOF is divided to be compared with the others': the
-        span of ``nodes`` for a rotation (DOFs 4 to 6, or 1 to 3 of a ROT NODE and of the node that has its DOFs in
+        span of ``nodes`` (but for the springs' held nodes, spans away) for a rotation (DOFs 4 to 6, or 1 to 3 of a ROT NODE and of the node that has its DOFs in
         other axes: its twin, that of ``local`` (_with_local_nodes)), 1 for a translation."""
-        ends = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes]
+        ends = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes and n not in self._held_far]
         span = max((max(x) - min(x) for x in zip(*ends)), default=0.0) or self._model_span()
         turning = {*self._rb_rot.values(), *self._rb_rot_synth.values()}
         for same in (self._twins, local or {}):
@@ -61379,6 +61438,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._dashpot_cards: set = set()           # *DASHPOTs of DASHPOT1 / 2 elements (_plan_dashpots)
         self._dashpot_rows: List[List[Tuple[int, int, float]]] = []   # their ground nodes' *EQUATIONs
         self._free_mass_rows: List[List[Tuple[int, int, float]]] = []   # _plan_free_masses' held nodes
+        self._held_far: set = set()             # the nodes that hold springs' other ends, spans away (_line_element, ...)
         self._spring_rows: List[List[Tuple[int, int, float]]] = []    # _plan_springs' new nodes
         self._spring_cards: set = set()         # ids of the *SPRING cards _plan_springs rewrote
         self._spring_scale: Dict[int, float] = {}   # ... of rotations: their helpers' scale s
@@ -62186,6 +62246,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_print_sets(blocks)           # after the mesh planners: their nodes and elements
         self._plan_dashpots(blocks)             # after the planners above: the nodes' *TRANSFORM axes
         self._plan_springs(blocks)              # likewise
+        self._plan_axial_springs(blocks)        # after the connectors' springs
         self._settle_instance_axes(blocks)
         self._warn_linear_nonlinear_springs(blocks)
         self._plan_anisotropic_masses(blocks)   # after _plan_node_classes: the nodes with rotations

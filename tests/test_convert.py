@@ -7146,7 +7146,9 @@ def test_springs_on_constrained_dofs_become_springas_on_held_lines():
     body, conv, rep = convert_str(deck)
     n, g = conv.geom.elements[31][1]
     assert conv.geom.elements[31][0] == conv.geom.elements[32][0] == "SPRINGA" and n == 1
-    assert conv.geom.nodes[g] == (0.0, -conv._model_span(), 0.0)     # (along -y, the DOF's line)
+    # (along -y, the DOF's line; far away, as a linear step prescribes a motion)
+    x, reach = conv.geom.nodes[g], conv._model_span() * A.Converter.LINE_REACH ** 2
+    assert x[0] == x[2] == 0.0 and abs(x[1] / -reach - 1.0) < 1e-9
     rows = _equation_terms(body)
     assert [(g, 2, 1.0)] in rows and [(g, 1, -1.0), (1, 1, 1.0)] in rows
     assert conv.geom.elements[33] == ("SPRING1", [4]) and "*SPRING, ELSET=K\n10.\n*SPRING, ELSET=KF\n1\n5.\n" in body
@@ -7160,6 +7162,59 @@ def test_springs_on_constrained_dofs_become_springas_on_held_lines():
     assert conv.reduced_physics == ["SPRING1 / SPRING2 on a rigid-body member in small-strain steps"]
     _, conv, rep = convert_str(rb.replace("*Step\n", "*Step, nlgeom\n"))
     assert conv.geom.elements[31] == ("SPRING1", [1]) and not conv.reduced_physics
+
+
+def test_springs_held_farther_away_where_a_linear_step_has_a_prescribed_motion():
+    # ccx takes a SPRINGA's force from its length in the state a linear step starts from: the prescribed values put
+    # through the equations, which can move a tied node past a node held a span away, or a rotation's helper past
+    # its own (validate_with_ccx.py spring_prescribed)
+    deck = ("*Node\n1, 0., 0., 0.\n2, 3., 0., 0.\n3, 0., 4., 0.\n*Element, type=SPRING1, elset=K\n31, 1\n"
+            "*Spring, elset=K\n2\n10.\n*Equation\n2\n1, 2, 1., 2, 1, -1.\n*Boundary\n2, 2, 3\n1, 1, 1\n1, 3, 3\n3, 1, 3\n"
+            "*Step\n*Static\n*Boundary\n2, 1, 1, 0.01\n*Cload\n1, 2, 1.\n*End Step\n")
+
+    def spans(d):
+        _, conv, rep = convert_str(d)
+        n, g = conv.geom.elements[31][1]
+        assert not conv.reduced_physics and "[WARNING]" not in rep.text()
+        return math.dist(conv.geom.nodes[n], conv.geom.nodes[g]) / 5.0
+    reach = A.Converter.LINE_REACH
+    assert abs(spans(deck) / reach ** 2 - 1.0) < 1e-9
+    # no prescribed motion (none, or a value of zero): a span, as before; every step under NLGEOM: 100
+    assert abs(spans(deck.replace("0.01\n", "0.\n")) - 1.0) < 1e-9
+    assert abs(spans(deck.replace("*Boundary\n2, 1, 1, 0.01\n", "")) - 1.0) < 1e-9
+    assert abs(spans(deck.replace("*Step\n", "*Step, nlgeom\n")) / reach - 1.0) < 1e-9
+    # a rotation's spring: its helper's held node
+    rot = BEAM_TIP + ("*Element, type=SPRING1, elset=K1\n31, 3\n*Spring, elset=K1\n5\n100.\n"
+                      "*Step\n*Static\n*Boundary\n3, 3, 3, 0.01\n*End Step\n")
+    far, near = ([math.dist(*(c.geom.nodes[n] for n in c.geom.elements[31][1]))
+                  for c in (convert_str(d)[1],)][0] for d in (rot, rot.replace("3, 3, 3, 0.01", "3, 3, 3")))
+    assert abs(far / near / reach - 1.0) < 1e-6
+
+
+def test_springas_between_tied_nodes_in_a_linear_step_with_a_prescribed_motion():
+    # their length is not linear in the motion of the state ccx starts from: along a held line, exact in any state
+    deck = ("*Node\n1, 0., 0., 0.\n2, 3., 0., 0.\n3, 3., 4., 0.\n4, 0., 4., 0.\n*Element, type=SPRINGA, elset=K\n31, 1, 3\n"
+            "32, 2, 4\n*Spring, elset=K\n\n10.\n*Equation\n2\n1, 2, 1., 2, 1, -1.\n"
+            "*Boundary\n2, 2, 3\n1, 1, 1\n1, 3, 3\n3, 1, 3\n4, 1, 3\n*Step\n*Static\n*Boundary\n2, 1, 1, 0.01\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    typ, (n, g) = conv.geom.elements[31]
+    assert typ == "SPRINGA" and n == 1 and g not in (1, 2, 3, 4) and not conv.reduced_physics
+    x = conv.geom.nodes[g]                                      # on the line from node 1 through node 3, far away
+    assert abs(x[0] / x[1] - 0.75) < 1e-9 and x[2] == 0.0 and math.hypot(*x) > 1e3 * 5.0
+    along = [r for r in _equation_terms(body) if any(t[0] == g for t in r) and any(t[0] == 3 for t in r)]
+    assert len(along) == 1                                      # (it takes node 3's motion along the line)
+    c = {(m, d): v for m, d, v in along[0]}
+    assert abs(c[g, 1] / c[3, 1] + 1.0) < 1e-9 and abs(c[g, 2] / c[3, 2] + 1.0) < 1e-9 and abs(c[3, 1] / c[3, 2] - 0.75) < 1e-9
+    assert "each acts along its first line" in rep.text()
+    # untied nodes, no prescribed motion, a step under NLGEOM alone: the element stays
+    for d in (deck.replace("*Equation\n2\n1, 2, 1., 2, 1, -1.\n", ""), deck.replace("0.01\n", "0.\n"),
+              deck.replace("*Step\n", "*Step, nlgeom\n")):
+        _, conv, rep = convert_str(d)
+        assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and not conv.reduced_physics
+    # a step without NLGEOM beside one under it: the line has to turn, so it stays, warned and flagged
+    _, conv, rep = convert_str(deck + "*Step, nlgeom\n*Static\n*End Step\n")
+    assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and "Run it in a deck of its own" in rep.text()
+    assert conv.reduced_physics == ["SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"]
 
 
 def test_point_masses_only_equations_tie_get_a_zero_spring():
@@ -14457,7 +14512,9 @@ def test_connector_motion_and_load_on_helper_nodes():
     assert f"*BOUNDARY\n{h2}, 1, 1, 0.01" in body and f"*CLOAD, AMPLITUDE=A\n{h1}, 1, 3." in body
     eqs = _all_equations(body)
     firsts = [eq[0][:2] for eq in eqs if any(n in (h1, h2) for n, _, _ in eq)]
-    assert sorted(firsts) == [(2, 1), (2, 2)]
+    # (and the spring's own helper, which moves a part of component 1: a linear step prescribes a motion)
+    k = conv.geom.elements[next(e for e, (t, _c) in conv.geom.elements.items() if t == "SPRINGA")][1][0]
+    assert k not in (h1, h2) and sorted(firsts) == sorted([(2, 1), (2, 2), (k, 1)])
     assert "History *CONNECTOR MOTION / *CONNECTOR LOAD" in rep.text() and not rep.reduced
     # a model-data *CONNECTOR MOTION fixes the component; an OP=NEW after an earlier card is
     # left commented out (it would remove only the connector motions)
@@ -14575,7 +14632,10 @@ def test_connector_load_on_a_determined_component_drops_only_the_load():
     assert re.search(rf"\.inp:{line}: \*CONNECTOR LOAD on component 1 of connector element 10 left out",
                      rep.text()), rep.text()
     assert _all_equations(body) == _all_equations(plain) and len(_all_equations(body)) == 2
-    assert "*SPRING, ELSET=ABQ2CCX_CONN_SPRINGA_1\n100." in body and _card_at(body, "*CLOAD") == []
+    # (the spring's helper moves s times the component, with 100 / s^2: a linear step prescribes a motion)
+    k = float(re.search(r"\*SPRING, ELSET=ABQ2CCX_CONN_SPRINGA_1\n(\S+)", body).group(1))
+    s2 = [sum(c * c for n, _d, c in eq if n == 2) for eq in _all_equations(body) if eq[0][0] != 2]
+    assert len(s2) == 1 and abs(k * s2[0] / 100.0 - 1.0) < 1e-9 and _card_at(body, "*CLOAD") == []
     # a component whose node is a rigid-body member is not fixed by it: warned, reduced physics
     deck = BUSH.format(typ="Cartesian", beh="*Connector Elasticity, component=1\n100.\n").replace(
         "*Cload\n2, 1, 1.\n2, 5, 0.1\n", "*Connector Load\n10, 1, 3.\n*Cload\n3, 1, 1.\n").replace(
@@ -15982,6 +16042,8 @@ def test_attribute_owners():
                          "mass's (_Mesh) and the explicit mass scaling's (_mass_scaled_material)",
         "_rf_lost": "the nodes a helper node's spring force reaches through an equation, which no "
                     "RF print can add up: the springs' (_Mesh) and the connectors' (_Constraints)",
+        "_held_far": "the nodes that hold springs' other ends, far outside the model, which no length of the "
+                     "deck may be measured by: the springs' (_Mesh) and the connectors' (_Constraints)",
         "_ignored": "the *BOUNDARY conditions dropped as Abaqus drops them, by constraint, which one warning "
                     "lists: the couplings' (_Constraints) and the other constraints' (_Output)",
     }

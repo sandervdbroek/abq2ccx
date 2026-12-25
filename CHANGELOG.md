@@ -260,6 +260,16 @@ entries. The GitHub release notes use the same section. A version with many chan
     ignores a `*BOUNDARY` on a node that an `*MPC` line, an equation or a coupling eliminates, and so does
     the converter; the equations of a connector to such a node still took it as held at zero. They now
     follow the node.
+  * *Springs in steps without `NLGEOM` that prescribe a motion.* ccx starts such a step from the state that the
+    prescribed values alone give through the equations, all other degrees of freedom at zero, and takes the force of a
+    `SPRINGA` from its length in that state. Equations of joined couplings can move a node there 100 times
+    as far as the solution does, so a spring between two nodes, one of them on a coupling or another
+    constraint, turned and stretched: no longer linear, without a message (55 of 93 random arrangements 1e-5 to 10 times off).
+    Such a `SPRINGA` or `AXIAL` connector is now written along its first line, from its first node to a held new
+    node that carries the second one's motion, which is exact without `NLGEOM`. In a deck that also has a step under `NLGEOM`,
+    `*BUCKLE` or `*DYNAMIC` it stays as it is: warned of and flagged. The nodes that hold the converter's own
+    springs (`SPRING1`, `SPRING2` and connector components on tied nodes, rotational springs) are 100 times as far away in decks
+    with such steps. Checked against the constraints solved outside ccx in `spring_dofs_masses`.
   * *Conditions on a node that an `*MPC` `BEAM` and a rigid connector share.* Abaqus eliminates the first node of the
     `*MPC` line only. The converter took all but one of the nodes that such lines and `BEAM` or `WELD` connectors
     join for first nodes and dropped their conditions with a warning (displacements 4 times the right ones). It

@@ -7489,6 +7489,33 @@ def connector_large_motion_deck(kind, sign):
     return out + load + f"{110.0 * sign:g}\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
 
 
+def spring_prescribed_deck(between, value):
+    """A block of 3 x 2 x 2 elements on grounded springs, a coupling on each end, their reference nodes joined by
+    an *MPC BEAM; in a step without NLGEOM ``value`` moves the first one, along an axis of its *TRANSFORM where its
+    coupling is a kinematic one, along y where both are distributing ones (``between``, with a SPRINGA from that
+    node to one of the block)."""
+    label = lambda i, j, k: 12 * k + 4 * j + i + 1                                               # noqa: E731
+    deck = ("*NODE, NSET=NALL\n" + "".join(f"{label(i, j, k)}, {i}., {j}., {k}.\n"
+                                           for k in range(3) for j in range(3) for i in range(4)) +
+            "*NODE\n101, 1.3, 0.8, -0.5\n102, 3.4, 0.7, 1.6\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n")
+    for e, (k, j, i) in enumerate(itertools.product(range(2), range(2), range(3)), 1):
+        deck += f"{e}, " + ", ".join(str(label(i + a, j + b, k + c)) for c in (0, 1)
+                                     for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))) + "\n"
+    deck += "*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n"
+    for d in (1, 2, 3):
+        deck += f"*ELEMENT, TYPE=SPRING1, ELSET=G{d}\n" + "".join(
+            f"{100 * d + i}, {n}\n" for i, n in enumerate((1, 4, 28, 33, 36))) + f"*SPRING, ELSET=G{d}\n{d}\n{3. + d}\n"
+    for ref, i in ((101, 0), (102, 3)):
+        deck += (f"*NSET, NSET=F{i}\n" + ", ".join(str(label(i, j, k)) for k in range(3) for j in range(3)) +
+                 f"\n*SURFACE, TYPE=NODE, NAME=S{i}\nF{i}, 1.\n*COUPLING, CONSTRAINT NAME=C{i}, REF NODE={ref}, SURFACE=S{i}\n" +
+                 ("*DISTRIBUTING\n" if i or between else "*KINEMATIC\n1, 6\n"))
+    deck += ("*MPC\nBEAM, 102, 101\n" + ("*ELEMENT, TYPE=SPRINGA, ELSET=GA\n401, 101, 36\n*SPRING, ELSET=GA\n\n25.\n" if between else
+                                         "*NSET, NSET=NT\n101,\n*TRANSFORM, NSET=NT\n-0.36, 0.48, 0.8, 0.8, 0.6, 0.\n"))
+    held, moved = ((1, 5), 2) if between else ((1,), 3)
+    return (deck + "*STEP\n*STATIC\n*BOUNDARY\n" + "".join(f"101, {d}, {d}\n" for d in held) + f"101, {moved}, {moved}, {value}\n"
+            "*CLOAD\n36, 1, 2.\n28, 3, -1.\n*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
+
+
 def spring_dependent_deck(twin=False):
     """Springs on DOFs that an MPC eliminates, in a *STATIC step (E 100, nu 0 unit cubes held at
     their bases): cube 1-8 with u5x = 0.5 u6x + u300x (a deck *EQUATION), u300x = 0.01 by a BC,
@@ -24498,6 +24525,28 @@ def check_spring_dofs_masses(ccx, env, tmp, shared):
     else:
         print(f"FAIL  spring_dependent: {runs}")
     failures += 0 if ok else 1
+    # springs on nodes that joined couplings tie, one reference node moved in a step without NLGEOM: ccx takes their
+    # force from their length in the state it starts from, where the equations move those nodes far more than the
+    # solution does (past the held node a span away: 5.8 times off; across the line of a SPRINGA: 4.6 %).  Against the
+    # constraints solved outside ccx (the block's stiffness matrix, Lagrange multipliers)
+    for between, name, off, want in (
+            (False, "grounded springs on tied nodes", "5.8 times", {
+                1: (-0.059391164, 0.26995268, -0.21030278), 18: (0.0071291252, 0.14673557, -0.15381026),
+                36: (0.079250095, -0.016109058, -0.12534783)}),
+            (True, "a SPRINGA between tied nodes", "4.6 %", {
+                1: (-0.034399797, 0.30086862, -0.10895006), 18: (0.0085216416, 0.16523818, -0.01436466),
+                36: (0.057649651, -0.021657112, 0.081909185)})):
+        u = review_run(spring_prescribed_deck(between, 0.3), f"spring_prescribed_{'between' if between else 'grounded'}",
+                       dat_displacements)
+        ok = bool(u) and all(n in u for n in want)
+        if ok:
+            err = max(abs(a - b) for n in want for a, b in zip(u[n], want[n])) / 0.3
+            ok = err < 2e-6
+            print(f"{'PASS' if ok else 'FAIL'}  spring_prescribed ({name}, a reference node moved by 0.3 in a linear "
+                  f"step): {err:.1e} off the constraints written out ({off} before)")
+        else:
+            print(f"FAIL  spring_prescribed: {u}")
+        failures += 0 if ok else 1
     # point masses on nodes only *EQUATIONs tie (ccx 2.23 stopped: 'add_sm_st / add_sm_ei:
     # coefficient should be 0'), and a *KINEMATIC COUPLING member ('add_bo_st'): against the
     # node also on a zero spring, or the coupling as a *COUPLING
