@@ -56614,7 +56614,8 @@ class _PostPasses:
         Without such an element on the constraint ccx leaves the DOFs below out of its equations;
         with one it solves for them.  Probed on CPS4 and CAX4 (a spring to a held node), exit 255:
         a node of a *RIGID BODY (an *MPC BEAM too), unless DOF 3 of the reference node and DOFs 1
-        and 2 of the ROT NODE are held; the reference node of a *KINEMATIC coupling, unless its
+        and 2 of the ROT NODE are held (reached through equations: _warn_plane_bodies); the
+        reference node of a *KINEMATIC coupling, unless its
         DOFs 4 and 5 are; an equation in DOF 3 (*MPC PIN and TIE, the deck's own) unless those that
         share a free DOF 3 are as many as those DOFs.  Not on a *TIE, nor on a distributing coupling
         (its equations hold its reference node in the plane, and a body on that: _distributing_rows).
@@ -56641,8 +56642,9 @@ class _PostPasses:
                 turn = {(r, 3)} | ({(int(rot), 1), (int(rot), 2)} if rot.isdigit() else set())
                 case = ("it lies on a *RIGID BODY or *MPC BEAM",
                         "hold DOFs 3 to 5 of the body's reference node (of the *MPC BEAM's second node)")
-            if turn - level:
+            if turn - level and on & nodes:
                 found.setdefault(case, []).extend(sorted(on & nodes))
+                self._plane_bodies_named.add(r)
         # (each equation's DOFs out of the plane, a helper node's any: a coupling's rotations)
         flat = [{(n, d) for n, d, _c in terms if d == off.get(n, 3) or n not in self._deck_ids[0]}
                 for terms in eqs] if moved & nodes else []
@@ -56660,6 +56662,110 @@ class _PostPasses:
                                  f"{what}, and nothing holds it in the plane in ccx, which can stop there without "
                                  f"a message (exit 255; probed) or find modes of 0 Hz. In the Abaqus deck {cure}: "
                                  f"nothing moves there in Abaqus, and ccx then solves (probed).", once=True)
+
+    def _warn_plane_bodies(self, deck: EmittedDeck) -> None:
+        """The *RIGID BODYs and *KINEMATIC couplings of a plane model that springs, dashpots or gaps
+        reach through equations: a distributing coupling's reference node joined to the body's, a
+        spring on the body's rotation.  _warn_plane_springs names the nodes that lie on one.
+
+        A body's constraint in DOF 1, 2 or 3 names all three rotations, those that do not count in
+        it with a coefficient of 0 (rigidmpc.f).  ccx puts the DOFs that a dependent DOF follows in
+        its place, and drops the terms of 0 only from the constraints where it did so (cascade.c).
+        It then goes once through the constraints, couplings first (keystart.f) and the others in the
+        deck's order: one with a DOF of an element makes all its DOFs unknowns (mastruct.c).  The terms of 0 so pass from the plane to DOF 3 and the rotations
+        about x and y, which nothing stiffens: exit 255 without a message (probed on CPS4, CPE4,
+        CAX4, CPS8R and CAX8: of 1260 decks each that stops there is named, and none that runs).
+        Holding DOFs 3 to 5 of the reference node solves each."""
+        lines = ("SPRING", "DASHPOT", "GAP")
+        source = {(n, d): n for t, conn in self.geom.elements.values() if t.upper().startswith(lines)
+                  for n in conn for d in (1, 2, 3)}             # an unknown -> the element node it comes from
+        if not self._flat_model or not self._mechanical or not source:
+            return
+        sets = self._mesh_sets.read(deck)
+        eqs: Dict[int, List[List[Tuple[int, int, str]]]] = {}
+        for ci, terms in self._emitted_equations(deck):
+            eqs.setdefault(ci, []).append(terms)
+        rows: List[List[Tuple[Tuple[int, int], float]]] = []    # ccx's constraints: the dependent term first
+        coupled: List[List[Tuple[Tuple[int, int], float]]] = []     # ... those of couplings, which it reads first
+        bodies: Dict[int, List[Tuple[int, int]]] = {}           # reference node -> its DOFs out of the plane
+        for ci, c in enumerate(deck.cards):
+            for terms in eqs.get(ci, ()):
+                try:
+                    rows.append([((n, d), pf(x)) for n, d, x in terms])
+                except ValueError:
+                    continue
+            ref, rot = c.uparam("REF NODE"), c.uparam("ROT NODE")
+            if not ref.isdigit() or int(ref) not in self.geom.nodes:
+                continue
+            r, dofs = int(ref), {1, 2, 3}
+            if c.keyword == "RIGID BODY" and rot.isdigit():
+                turn, into = [(int(rot), k) for k in (1, 2, 3)], rows
+                on = sets.members("NSET", c.uparam("NSET")) or []
+            elif c.keyword == "COUPLING" and ci + 1 < len(deck.cards) and deck.cards[ci + 1].keyword == "KINEMATIC":
+                turn, into = [(r, k) for k in (4, 5, 6)], coupled
+                name = c.uparam("SURFACE")
+                on = [n for d in deck.model if d.keyword == "SURFACE" and d.uparam("NAME") == name and
+                      d.uparam("TYPE") == "NODE" for rec in d.records() if rec and rec[0]
+                      for n in sets.members("NSET", rec[0]) or []] or self._surface_member_nodes(name)
+                dofs = {k for rec in deck.cards[ci + 1].records() for k in dof_span([""] + rec)}
+            else:
+                continue
+            if not any((m, 1) in source for m in on):           # (ccx stops at a member of the plane mesh with a message)
+                bodies[r] = [(r, 3), turn[0], turn[1]]
+            for m in on:
+                if m != r and m in self.geom.nodes:
+                    x, y, z = vsub(self.geom.nodes[m], self.geom.nodes[r])
+                    arm = {1: (0.0, z, -y), 2: (-z, 0.0, x), 3: (y, -x, 0.0)}
+                    into += [[((m, k), -1.0), ((r, k), 1.0)] + list(zip(turn, arm[k])) for k in sorted(dofs)]
+        if not bodies:
+            return
+        rows = coupled + rows
+        first: Dict[Tuple[int, int], int] = {}                  # a dependent DOF -> its constraint
+        for i, row in enumerate(rows):
+            first.setdefault(row[0][0], i)
+        whole: Dict[Tuple[int, int], Dict[Tuple[int, int], float]] = {}
+
+        def follows(dof: Tuple[int, int]) -> Dict[Tuple[int, int], float]:
+            """The independent DOFs ``dof`` follows, without the terms of 0 (itself, if independent)."""
+            todo = [dof]
+            while todo:
+                d = todo[-1]
+                after = [e for e, _c in rows[first[d]][1:] if e not in whole] if d in first and d not in whole else []
+                if after and len(todo) <= len(first):           # (a loop of constraints stops ccx itself)
+                    todo.extend(after)
+                    continue
+                todo.pop()
+                if d not in whole:
+                    out: Dict[Tuple[int, int], float] = {} if d in first else {d: 1.0}
+                    for e, c in rows[first[d]][1:] if d in first else ():
+                        for g, w in whole.get(e, {}).items():
+                            out[g] = out.get(g, 0.0) - c / (rows[first[d]][0][1] or 1.0) * w
+                    whole[d] = {g: w for g, w in out.items() if abs(w) >= 1e-10}
+            return whole[dof]
+        for i, row in enumerate(rows):
+            named = [d for d, _c in row]
+            if first[named[0]] != i:                            # (a body leaves out a DOF that follows already)
+                continue
+            if any(d in first for d in named[1:]):
+                named[1:] = follows(named[0])
+            n = next((source[d] for d in named if d in source), None)
+            if n is not None:
+                for d in named:
+                    source.setdefault(d, n)
+        held, by_step = self._held_dofs(deck)
+        held = set.intersection(*by_step) if by_step else held
+        for r, across in bodies.items():
+            loose = [d for x in across for d in follows(x) if d in source and d not in held]
+            if not loose or r in self._plane_bodies_named:
+                continue
+            n = source[loose[0]]
+            what = f" (from node {n})" if n in self._deck_ids[0] else ""
+            r = next((x for x, new in self._free_refs.items() if new == r), r)      # (the deck's own)
+            cure = (f" In the Abaqus deck hold DOFs 3 to 5 of node {r}: nothing moves there in Abaqus, and ccx then "
+                    f"solves (probed).") if r in self._deck_ids[0] else ""
+            self.report.warn(f"Plane model: springs, dashpots or gaps act through equations{what} on the rigid body or "
+                             f"*KINEMATIC coupling of reference node {r}, and nothing holds it in the plane in ccx, "
+                             f"which stops there without a message (exit 255; probed).{cure}", once=True)
 
     def _hold_knot_drilling(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """The drilling rotation of a converter knot beam's knot on a smooth shell node — one
@@ -61529,6 +61635,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._solver_why = ""
         self._solver_steps: List[str] = []         # per step: that why, or "" (_plan_solver_facts)
         self._moved_starts: List[int] = []         # the steps solved linearly with a motion (_plan_moved_starts)
+        self._plane_bodies_named: set = set()  # reference nodes _warn_plane_springs names a body of
         self._s8r_strips: Tuple[List[int], List[int], List[int]] = ([], [], [])    # (_plan_s8r_strips)
         self._s8r_strip_buckle = False                  # (_plan_s8r_strips: a *BUCKLE step)
         self._expanded: set = set()                # nodes of elements ccx expands to 3-D
@@ -62431,6 +62538,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._audit_loads(blocks, deck)
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         deck = self._hold_plane_springs(blocks, deck)   # likewise
+        self._warn_plane_bodies(deck)           # after it: it names the nodes on such a body
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_offset_knot_equations(blocks, deck)
         self._warn_modal_knot_mpcs(blocks, deck)

@@ -39062,6 +39062,48 @@ def test_plane_model_nodes_of_springs_on_constraints_warned():
     assert said("") == []
 
 
+def test_plane_model_bodies_springs_reach_through_equations_warned():
+    # ccx makes a body's DOFs out of the plane unknowns through the terms of 0 of its constraints: a spring on a
+    # node that equations join to the reference node, before the body or eliminating it (each case and its cure run
+    # in ccx 2.23 and 2.24 on CPS4 and CAX4: the deck stops without a message exactly where it is warned)
+    side = "*Surface, name=SF, type=ELEMENT\n1, S2\n*Coupling, constraint name=C, ref node={0}, surface=SF\n"
+    body, kin = "*Nset, nset=RN\n2, 3\n*Rigid Body, {0} nset=RN, ref node=80\n", side.format(80) + "*Kinematic\n"
+    to = "".join(f"*Equation\n2\n81, {d}, 1., 80, {d}, -1.\n" for d in (1, 2))
+    fro = "".join(f"*Equation\n2\n80, {d}, 1., 81, {d}, -1.\n" for d in (1, 2))
+
+    def said(line, bc="", types="CPS4", at=81, spring="*Element, type=SPRINGA, elset=S\n50, {0}, 90\n*Spring, elset=S\n\n100.\n"):
+        _, conv, rep = convert_str(
+            "*Node\n1, 5., 0.\n2, 6., 0.\n3, 6., 1.\n4, 5., 1.\n80, 7., 1.5\n81, 7., 1.5\n90, 7., 3.\n"
+            f"*Element, type={types}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, material=M\n1.\n"
+            f"*Material, name=M\n*Elastic\n1e4, 0.3\n{spring.format(at)}{line}*Boundary\n1, 1, 2\n4, 1, 2\n90, 1, 2\n{bc}"
+            + _deck_step("Static", "*Cload\n3, 1, 1.\n"))
+        text = " ".join(rep.text().split())
+        assert not any("plane" in r.lower() for r in conv.reduced_physics)
+        assert text.count("nothing holds it in the plane in ccx") <= 1
+        return re.findall(r"act through equations(?: \(from node (\d+)\))? on the rigid body or \*KINEMATIC coupling of "
+                          r"reference node (\d+), .*? hold DOFs 3 to 5 of node (\d+):", text)
+    for types in ("CPS4", "CAX4"):
+        for line in (to + body.format("tie"), body.format("tie") + fro, fro + body.format("pin")):
+            assert said(line, types=types) == [("81", "80", "80")], (types, line)
+            assert said(line, "80, 3, 5\n", types) == [], (types, line)
+        # ... not after a body whose constraints are left alone by then, nor on couplings, which ccx reads first
+        for line in (body.format("tie") + to, to + kin, kin + to, kin + fro, fro + kin):
+            assert said(line, types=types) == [], (types, line)
+        # a distributing coupling's reference node joined to the body's; *MPC PIN joins DOF 3 too: nothing is left
+        dist = side.format(81) + "*Distributing\n"
+        far = "*Element, type={0}, elset=E\n2, 11, 12, 13, 14\n".format(types)
+        more = ("*Node\n11, 8., 0.\n12, 9., 0.\n13, 9., 1.\n14, 8., 1.\n" + far +
+                "*Nset, nset=R2\n11, 14\n*Rigid Body, pin nset=R2, ref node=80\n")
+        assert said(dist + more + fro, types=types) == [("81", "80", "80")]
+        assert said(dist + more + "*MPC\nPIN, 80, 81\n", types=types) == []
+        # a spring on the body's rotation (a helper node of the converter's); the reference node is the deck's
+        turn = "*Element, type=SPRING1, elset=S\n50, 80\n*Spring, elset=S\n6\n100.\n"
+        got = said(more, types=types, spring=turn)
+        assert got == [("", "80", "80")] and said(more, "80, 3, 5\n", types, spring=turn) == []
+        # a spring on the element's corner in the body: another stop, with a message
+        assert said(body.format("tie"), types=types, at=3) == []
+
+
 def test_springs_in_a_buckle_step_flagged():
     # ccx adds a spring's stiffness in both assemblies of *BUCKLE (probed: a braced column buckles as
     # with twice the spring); a SPRINGA's force is not scaled with the factor
