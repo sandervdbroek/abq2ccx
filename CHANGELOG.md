@@ -15,64 +15,88 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 For the first time the converter was checked against Abaqus itself: small reference decks were
 run in Abaqus 2026 and, converted, in CalculiX 2.23 and 2.24. Where the two gave different
-answers, the conversion was corrected, or the report now says what differs. Most changes of
-this release concern conversions that ran but gave another answer than Abaqus, many of them
-without a message.
+answers, the conversion was corrected, or the report or the documentation now says what
+differs. Most changes of this release concern conversions that ran but gave another answer than
+Abaqus, many of them without a message.
 
 * **Joined couplings and rigid bodies pass moments.** Two couplings or rigid bodies whose
-  reference nodes are shared, or joined by `*MPC`, a connector, a rigid body or equations, were
-  held together as if by a ball joint, without a warning. They now turn together, as in Abaqus.
-  Couplings of large surfaces on one reference node, on which CalculiX printed a warning without
-  end or gave results several per cent off, are now solved exactly and fast.
+  reference nodes are joined by something that also ties their rotations (`*MPC` `BEAM` or
+  `TIE`, a `BEAM` or `WELD` connector, a rigid body or another coupling) were often held
+  together as if by a ball joint, mostly without a warning. They now turn together, as in
+  Abaqus. Joints that leave the rotations free in Abaqus, such as `*MPC` `PIN`, still do.
+  Couplings of large surfaces that share a reference node or have joined ones, on which CalculiX
+  printed a warning without end or gave results several per cent off, are now solved exactly
+  and fast.
 * **Ties as Abaqus 2026 makes them.** How a tie joins two meshes that do not match, what happens
   to a tied surface that reaches beyond the other one, how a shell skin is tied to a solid, and
   which boundary conditions on tied or coupled nodes Abaqus ignores: all four were read from
-  Abaqus runs and are converted that way. The converter now also decides ties of quadratic,
-  plane, axisymmetric and membrane elements itself, and ties to rigid bodies.
+  Abaqus runs and are converted that way. Kinds of elements that were not run follow the same
+  rules by analogy, and the note on a tie says so. The converter now also decides ties of plane,
+  axisymmetric and membrane elements itself, and ties to rigid bodies. Ties of quadratic
+  elements, which it decided already, now use Abaqus' averaging too.
 * **Springs, dashpots, shells and contact, corrected after the Abaqus runs.** Springs and
   dashpots of axisymmetric models were 180 times too stiff. Supports and loads on shells with a
   section `OFFSET` acted at the middle of the shell instead of at its nodes. An initial
-  `*CLEARANCE` was ignored for most contact pairs. Beams generated with `*ELGEN` could bend about
-  the wrong axis. None of these gave a message.
-* **Buckling and frequency steps.** CalculiX gives twice the right buckling factor on plane and
-  axisymmetric elements: the converter now corrects that. It also asks CalculiX for accurate
-  buckling factors, which its default settings could skip. Where CalculiX leaves out or
-  miscounts the effect of a pressure or of springs in a buckling or frequency step, or gets a
-  later step wrong, the converter warns, marks the results as reduced physics and says what
-  helps.
-* **Sets are written whole.** A set of regularly numbered elements or nodes was written as a
-  range, which a few CalculiX features misread: `*MODEL CHANGE` then removed only the first and
-  the last element of the set, without a message.
+  `*CLEARANCE` was ignored for node-to-surface contact pairs, Abaqus' default. Beams generated
+  with `*ELGEN` could bend about the wrong axis. None of these gave a message. Dashpots in
+  static steps, which CalculiX ignores, are now warned of.
+* **Buckling and frequency steps.** CalculiX gives exactly twice the right buckling factor for
+  six common plane and axisymmetric elements, such as `CPS4` and `CAX8R`. The converter now
+  corrects that, or warns where a model mixes them with other elements. It also asks CalculiX
+  for a tighter accuracy: with its default, CalculiX could miss a buckling factor or give one a
+  few per cent off. In some cases CalculiX gets the effect of a pressure (buckling and
+  frequency steps) or of springs (buckling steps) wrong, or a step that follows such a step.
+  The converter then warns and says what helps. Where the results can be far off, it marks them
+  as reduced physics: CalculiX solves a weaker model than the deck describes.
+* **Sets reach CalculiX whole.** A set of regularly numbered elements or nodes is written as a
+  range, which a few CalculiX features misread: `*MODEL CHANGE` then removed or added only the
+  first and the last element of the set, without a message. For these features the converter
+  now lists every member.
 * **Supports stay at rest in modal steps.** A displacement given as a boundary condition in a
-  modal dynamic or frequency step moved the support in CalculiX. Abaqus ignores it there, and so
-  does the converted deck now.
+  modal dynamic step, or in the frequency step before it, moved the support in CalculiX. Abaqus
+  ignores the value and holds the support, and so does the converted deck now. The frequencies
+  do not change.
+* **Also new.** Plane and axisymmetric models whose springs end at a loose node now run. Mass
+  scaling that changes between Abaqus/Explicit steps, and water levels that cut through an
+  element, are now converted.
 * **Using the converter.** `--brief` gives short messages. The new option
-  `--offset-at-midsurface` converts shells with an offset the earlier way. The report says where
-  CalculiX prints reactions and stresses differently from Abaqus. A deck now converts to the same
-  cards on every Python version; Python 3.12 and later round sums differently, which could change
-  the equations of couplings and the weights of ties.
-* **Tested on both CalculiX versions and on real decks.** The validation suite has grown from 164
-  to 195 checks and runs on ccx 2.23 and 2.24, with 1,448 unit tests beside it. Of the 1,052
+  `--offset-at-midsurface` converts shells with an offset the earlier way, marked as reduced
+  physics. The report says where CalculiX prints reactions and stresses differently from
+  Abaqus. A deck now converts to the same cards on every Python version: Python 3.12 and later
+  round sums differently, which could change the last digits of tie weights and coupling
+  equations, or which of several equal equations was written.
+* **Tested on both CalculiX versions and on real decks.** The validation suite has grown from
+  164 to 195 checks and runs on ccx 2.23 and 2.24, with 1,448 unit tests beside it. Of the 1,052
   public Abaqus decks the tests use, the 468 that are run in ccx give the same outcome on both
-  versions: 247 solve and 221 mesh-only decks are accepted. None of the 467 decks that 1.8.1 ran
-  gives another result. One more deck solves: CalculiX stopped on a boundary condition that
-  Abaqus ignores.
-* **Upgrading from 1.8.1.** Results change, on purpose, for decks with
+  versions: 247 solve (181 of them the deck's own physics) and 221 mesh-only decks are accepted.
+  None of the 467 decks that 1.8.1 ran gives another result. One more deck solves: CalculiX
+  stopped on a boundary condition that Abaqus ignores.
+* **Upgrading from 1.8.1: results.** Results change, on purpose, for the decks below; earlier
+  conversions of them are worth checking again. Decks with
   * joined couplings or rigid bodies, which now pass moments;
-  * ties across unlike meshes (other weights, overhanging nodes tied), and boundary conditions
-    on tied or coupled nodes, which are left out with a warning where Abaqus ignores them;
+  * ties across unlike meshes, also tetrahedra or wedges on bricks (other averaging,
+    overhanging nodes tied), and shell skins that lie half their thickness off a solid;
+  * boundary conditions on tied or coupled nodes, which are left out with a warning where
+    Abaqus ignores them;
   * springs, dashpots or connectors in axisymmetric models;
+  * springs between tied or coupled nodes in steps that prescribe a displacement;
   * shells with a section `OFFSET` (`--offset-at-midsurface` gives the earlier conversion);
-  * `*MODEL CHANGE` on a set;
-  * `*CLEARANCE`, whose contact pairs are now written surface to surface;
-  * buckling of plane or axisymmetric models, where the static results printed before the
-    modes are now those of twice the load;
-  * a boundary value in a modal dynamic or frequency step.
-
-  Buckling steps take longer, for the tighter accuracy. More decks are marked as reduced physics
-  (pressure or springs in buckling steps, pressure in frequency steps), so `--strict` fails on
-  some decks it passed before. Converting very large joined couplings takes longer: half a
-  minute for 50,000 nodes.
+  * beams generated with `*ELGEN` that name a node for the direction of their section;
+  * `*MODEL CHANGE` on a set, or on an element that is removed twice, and `*MPC` `PLANE` or
+    `STRAIGHT` on a set;
+  * `*CLEARANCE`: all contact pairs of such a deck are now written surface to surface;
+  * buckling of plane or axisymmetric models: the factors are half the earlier ones, and the
+    static results printed before the modes are those of twice the load;
+  * other buckling steps, where CalculiX's default accuracy missed a factor or gave a wrong one;
+  * a boundary value other than zero in a modal dynamic step or the frequency step before it;
+  * mass scaling that changes between steps, and water levels that cut through an element.
+* **Upgrading from 1.8.1: scripts, flags and run time.** In axisymmetric models the reactions
+  in the `--run` digest are now those of the whole ring, 180 times the earlier numbers. More
+  decks get a warning or are marked as reduced physics (pressure, springs or a temperature
+  change in buckling steps, pressure in frequency steps, dashpots in static steps, static steps
+  after a buckling or frequency step), so `--strict` fails on some decks it passed before.
+  Buckling steps take longer, for the tighter accuracy. Converting very large joined couplings
+  takes longer: about half a minute for 50,000 nodes.
 
 ### Changes by area
 
@@ -103,7 +127,7 @@ The same changes in more words, grouped; each bullet is one change as it was mad
   step, where that form does not hold, the spring stays as it is: the converter warns, names the
   steps and marks the results as reduced physics.
 
-#### Ties
+#### Ties, and boundary conditions on tied or coupled nodes
 
 * **More ties are decided by the converter, and boundary conditions on tied nodes no longer
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
