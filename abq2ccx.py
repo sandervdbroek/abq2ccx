@@ -56701,10 +56701,11 @@ class _PostPasses:
         it with a coefficient of 0 (rigidmpc.f).  ccx puts the DOFs that a dependent DOF follows in
         its place, and drops the terms of 0 only from the constraints where it did so (cascade.c).
         It then goes once through the constraints, couplings first (keystart.f) and the others in the
-        deck's order: one with a DOF of an element makes all its DOFs unknowns (mastruct.c).  The terms of 0 so pass from the plane to DOF 3 and the rotations
-        about x and y, which nothing stiffens: exit 255 without a message (probed on CPS4, CPE4,
-        CAX4, CPS8R and CAX8: of 1260 decks each that stops there is named, and none that runs).
-        Holding DOFs 3 to 5 of the reference node solves each."""
+        deck's order: one with a DOF of an element makes all its DOFs unknowns (mastruct.c).  The
+        terms of 0 so pass from the plane to DOF 3 and the rotations about x and y, which nothing
+        stiffens: exit 255 without a message (probed on CPS4, CPE4, CAX4, CPS8R and CAX8: of 1260
+        decks each that stops there is named, and none that runs).  Holding DOFs 3 to 5 of the
+        reference node solves each."""
         lines = ("SPRING", "DASHPOT", "GAP")
         source = {(n, d): n for t, conn in self.geom.elements.values() if t.upper().startswith(lines)
                   for n in conn for d in (1, 2, 3)}             # an unknown -> the element node it comes from
@@ -56756,11 +56757,12 @@ class _PostPasses:
 
         def follows(dof: Tuple[int, int]) -> Dict[Tuple[int, int], float]:
             """The independent DOFs ``dof`` follows, without the terms of 0 (itself, if independent)."""
-            todo = [dof]
+            todo, opened = [dof], set()
             while todo:
                 d = todo[-1]
                 after = [e for e, _c in rows[first[d]][1:] if e not in whole] if d in first and d not in whole else []
-                if after and len(todo) <= len(first):           # (a loop of constraints stops ccx itself)
+                if after and d not in opened:                   # (a loop of constraints stops ccx itself)
+                    opened.add(d)
                     todo.extend(after)
                     continue
                 todo.pop()

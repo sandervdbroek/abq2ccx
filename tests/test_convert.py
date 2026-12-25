@@ -39117,6 +39117,14 @@ def test_plane_model_bodies_springs_reach_through_equations_warned():
                 "*Nset, nset=R2\n11, 14\n*Rigid Body, pin nset=R2, ref node=80\n")
         assert said(dist + more + fro, types=types) == [("81", "80", "80")]
         assert said(dist + more + "*MPC\nPIN, 80, 81\n", types=types) == []
+        # ... also through an equation of more terms than there are constraints, the last one the coupling's node
+        ids = range(1001, 1061)
+        free = "*Node, nset=FREE\n" + "".join(f"{n}, {n / 100.}, 5.\n" for n in ids)
+        long = "".join(f"*Equation\n62\n81, {d}, 61.,\n" + "".join(f"{n}, {d}, -1.,\n" for n in ids) + f"82, {d}, -1.\n"
+                       for d in (1, 2))
+        line = "*Node\n82, 7., 1.5\n" + free + side.format(82) + "*Distributing\n" + more + fro + long
+        assert said(line, "FREE, 1, 3\n", types, at=82) == [("82", "80", "80")]
+        assert said(line, "FREE, 1, 3\n80, 3, 5\n", types, at=82) == []
         # a spring on the body's rotation (a helper node of the converter's); the reference node is the deck's
         turn = "*Element, type=SPRING1, elset=S\n50, 80\n*Spring, elset=S\n6\n100.\n"
         got = said(more, types=types, spring=turn)
