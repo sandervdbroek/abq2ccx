@@ -580,6 +580,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   on the step the results are right again after a `*FREQUENCY` step, but after a `*BUCKLE` step
   only where its load is small, as above. No converted card changes. New checks
   `buckle_later_steps` and `lost_iterations`.
+* **`*BOUNDARY` values in `*MODAL DYNAMIC` and `*FREQUENCY` steps are written as 0.** Abaqus ignores a nonzero
+  displacement or acceleration given as a boundary condition in a modal step, as in mode-based `*STEADY STATE
+  DYNAMICS`: supports move only through `*BASE MOTION`. It ignores the magnitude in a `*FREQUENCY` step too and holds
+  the DOF. ccx 2.23 and 2.24 move the node in the modal step, without a message, also by a value given in the
+  `*FREQUENCY` step before it: the end of a solid bar that Abaqus holds went to the prescribed 0.01, and a
+  steady-state step answered to the support's motion instead of its force. The DOF is now held at 0, with a warning.
+  The frequencies do not change, and the static steps before and after keep their values.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
   of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, also

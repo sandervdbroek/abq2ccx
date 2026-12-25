@@ -63509,18 +63509,32 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         a value as a prescribed motion and holds it into the next steady-state dynamics step
         (it resets the loads only; probed).  So in such a step a *BOUNDARY's nonzero values
         -> 0 (the DOF held, as Abaqus holds it), its TYPE and AMPLITUDE dropped, warned; also
-        in a load case (_split_load_cases), where Abaqus accepts no BC at all (warned too)."""
+        in a load case (_split_load_cases), where Abaqus accepts no BC at all (warned too).
+
+        *MODAL DYNAMIC likewise: Abaqus has the same rule there (Abaqus 2017, Transient modal
+        dynamic analysis), and ccx 2.23 and 2.24 move the node (dyna.c; probed: a bar's end held at
+        0.01).  A DOF the *FREQUENCY step leaves free stops both, with the value or with 0 (ccx in
+        bounadd.f, probed).
+
+        And a *FREQUENCY step's own values: Abaqus ignores their magnitudes and holds the DOFs
+        (Abaqus 2017, Natural frequency extraction).  ccx sets earlier values to 0 at the card, but
+        keeps one given in the step and moves the node by it in the modal steps after (probed; the
+        frequencies are the same).  Not a TYPE=VELOCITY or ACCELERATION card there: the converter
+        leaves out its nonzero lines, flagged (the DOF free)."""
         swap: Dict[int, Block] = {}
         n = 0
         for step, cards in deck_parts(blocks):
             n += step
             proc = step_procedure(cards) if step else None
-            if proc is None or proc.keyword != "STEADY STATE DYNAMICS" or proc.has("DIRECT"):
+            kw = proc.keyword if proc is not None else ""
+            if proc is None or kw not in ("MODAL DYNAMIC", "FREQUENCY") and \
+                    (kw != "STEADY STATE DYNAMICS" or proc.has("DIRECT")):
                 continue
             case = False                        # (after the step's *LOAD CASE: the case's own)
             for b in cards:
                 case = case or b.keyword == "LOAD CASE"
-                if b.keyword != "BOUNDARY" or b.has("USER"):
+                if b.keyword != "BOUNDARY" or b.has("USER") or \
+                        kw == "FREQUENCY" and b.uparam("TYPE") in ("VELOCITY", "ACCELERATION"):
                     continue
                 data, zeroed = [], False
                 for rec in merged_data_records(b):
@@ -63533,10 +63547,22 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                         f[3], zeroed = " 0.", True
                     data.append(",".join(f))
                 params = OrderedDict((k, v) for k, v in b.params.items() if k not in ("TYPE", "AMPLITUDE"))
-                if not zeroed and params == b.params:
+                if not zeroed and (params == b.params or kw == "FREQUENCY"):
                     continue
                 swap[id(b)] = Block(b.keyword, params, data).placed(b)
-                if zeroed:
+                if zeroed and kw == "FREQUENCY":
+                    self.report.warn(f"*BOUNDARY in *FREQUENCY step {n}: its prescribed values written as 0 (the "
+                                     "DOFs held). Abaqus ignores the magnitude of a boundary condition there and "
+                                     "holds the DOF, while ccx would carry the value into the modal steps that "
+                                     "follow, as a prescribed motion. To move a support in those, give a *BASE "
+                                     "MOTION.", at=b)
+                elif zeroed and kw == "MODAL DYNAMIC":
+                    self.report.warn(f"*BOUNDARY in *MODAL DYNAMIC step {n}: its prescribed values written as 0 "
+                                     "(the DOFs held). Abaqus ignores a nonzero displacement or acceleration "
+                                     "given as a boundary condition there, while ccx would apply it as a "
+                                     "prescribed motion. To move a support, give a *BASE MOTION. A DOF that the "
+                                     "*FREQUENCY step leaves free stops Abaqus and ccx with an error.", at=b)
+                elif zeroed:
                     self.report.warn(f"*BOUNDARY in mode-based *STEADY STATE DYNAMICS step {n}: its "
                                      "prescribed values written as 0 (the DOFs held). Abaqus ignores a "
                                      "nonzero displacement or acceleration given as a boundary condition "

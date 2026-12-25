@@ -7922,6 +7922,59 @@ def test_mode_based_steady_state_bc_values_are_ignored():
     assert "1, 1, 1, 0.01" in body and "mode-based" not in rep.text()
 
 
+def test_modal_dynamic_bc_values_are_ignored():
+    # Abaqus ignores a nonzero *BOUNDARY value in a *MODAL DYNAMIC step as well (nodes move only through *BASE
+    # MOTION); ccx applied it as a prescribed motion.  Written as 0 (the DOF held), warned, no reduced physics
+    model = MODAL.split("*Step")[0] + "*Amplitude, name=AF\n0., 0., 1., 1.\n"
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq = "*Step\n*Frequency\n3\n*End Step\n"
+    modal = "*Step\n*Modal Dynamic\n0.001, 0.01\n{}*End Step\n"
+    said = "*BOUNDARY in *MODAL DYNAMIC step {}: its prescribed values written as 0 (the DOFs held). Abaqus ignores"
+    for ver in ("2.23", "2.24"):
+        for card in ("*Boundary\n", "*Boundary, amplitude=AF\n", "*Boundary, type=velocity, amplitude=AF\n",
+                     "*Boundary, type=acceleration\n"):
+            body, conv, rep = convert_str(model + static + freq + modal.format(card + "1, 1, 1, 0.02\n4, 3\n"), ccx_version=ver)
+            assert "*BOUNDARY\n1, 1, 1, 0.\n4, 3\n" in _step(body, 3) and "0.02" not in body, card
+            assert "1, 1, 1, 0.01" in _step(body, 1)                 # (the static step keeps its value)
+            assert not conv.reduced_physics and rep.text().count(said.format(3)) == 1, (card, conv.reduced_physics)
+            assert "give a *BASE MOTION" in rep.text() and "STEADY STATE" not in rep.text()
+    # nothing to say of a zero value, nor of a base motion; the next general step has the base state's value again
+    for cards in ("*Boundary\n1, 1, 1\n", "*Boundary\n1, 1, 1, 0.\n", "*Base Motion, dof=1, amplitude=AF\n"):
+        body, _, rep = convert_str(model + freq + modal.format(cards))
+        assert "written as 0" not in rep.text() and cards.split("\n")[0].split(",")[0].upper() in _step(body, 2), cards
+    body, _, _ = convert_str(model + static + freq + modal.format("*Boundary\n1, 1, 1, 0.02\n") + "*Step\n*Static\n*End Step\n")
+    assert re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 4)) and "0.02" not in body
+
+
+def test_frequency_step_bc_values_are_ignored():
+    # Abaqus ignores the magnitude of a *BOUNDARY in a *FREQUENCY step and holds the DOF; ccx kept the value and
+    # moved the node by it in the modal steps after.  Written as 0, warned, no reduced physics
+    model = MODAL.split("*Step")[0] + "*Amplitude, name=AF\n0., 0., 1., 1.\n"
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq = "*Step\n*Frequency\n3\n{}*End Step\n"
+    modal = "*Step\n*Modal Dynamic\n0.001, 0.01\n*Cload\n7, 3, 1.\n*End Step\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n7, 3, 1.\n*End Step\n"
+    said = "*BOUNDARY in *FREQUENCY step 2: its prescribed values written as 0 (the DOFs held). Abaqus ignores the magnitude"
+    for ver in ("2.23", "2.24"):
+        for card in ("*Boundary\n", "*Boundary, amplitude=AF\n", "*Boundary, type=displacement\n"):
+            for after in (modal, ssd):
+                body, conv, rep = convert_str(model + static + freq.format(card + "1, 1, 1, 0.02\n4, 3\n") + after, ccx_version=ver)
+                assert "*BOUNDARY\n1, 1, 1, 0.\n4, 3\n" in _step(body, 2) and "0.02" not in body, card
+                assert "1, 1, 1, 0.01" in _step(body, 1) and "*BOUNDARY" not in _step(body, 3)
+                assert not conv.reduced_physics and rep.text().count(said) == 1, (card, conv.reduced_physics)
+        # the next general step has the base state's value again, a linear one and one under NLGEOM
+        for nl in ("", ", nlgeom"):
+            body, _, _ = convert_str(model + static + freq.format("*Boundary\n1, 1, 1, 0.01\n") + f"*Step{nl}\n*Static\n*End Step\n",
+                                     ccx_version=ver)
+            assert "1, 1, 1, 0.\n" in _step(body, 2) and re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 3)), nl
+    # nothing to say of a zero value; a velocity's lines are left out there as before, flagged
+    for cards in ("*Boundary\n1, 1, 1\n", "*Boundary\n1, 1, 1, 0.\n", "*Boundary, type=velocity\n1, 1, 1, 0.\n"):
+        body, conv, rep = convert_str(model + freq.format(cards) + modal)
+        assert "written as 0" not in rep.text() and "*BOUNDARY\n1, 1, 1" in _step(body, 1) and not conv.reduced_physics, cards
+    _, conv, rep = convert_str(model + freq.format("*Boundary, type=velocity\n1, 1, 1, 2.\n") + modal)
+    assert "written as 0" not in rep.text() and "*BOUNDARY, TYPE=VELOCITY/ACCELERATION line not converted" in conv.reduced_physics
+
+
 def test_direct_steady_state_dynamics_stops_ccx():
     # code check D1-6: ccx 2.23 has no direct-solution steady-state dynamics; it ignores DIRECT
     # and runs its modal form (or stops without a *FREQUENCY step): *NO ANALYSIS, flagged
@@ -12221,7 +12274,7 @@ def test_general_step_after_perturbation_gets_the_base_state():
     steps = body.split("*STEP")
     assert steps[0].endswith("*AMPLITUDE, NAME=ABQ2CCX_HOLD\n0, 1, 1, 1\n")
     assert "HOLD" not in steps[1] + steps[2] and "OP=NEW" not in steps[2]
-    assert "** *CLOAD\n** 7, 2, 1.\n*BOUNDARY\n6, 1, 1, 0.5\n" in steps[2]
+    assert "** *CLOAD\n** 7, 2, 1.\n*BOUNDARY\n6, 1, 1, 0.\n" in steps[2]       # (its value: ignored in Abaqus)
     assert steps[3].startswith("\n*STATIC\n** abq2ccx: the loads, BCs and temperatures of step 1 "
                                "given again (linear perturbation step(s) 2 in between)\n"
                                "*BOUNDARY, OP=NEW, AMPLITUDE=ABQ2CCX_HOLD\n1, 1, 3\n2, 2, 3\n4, 3, 3\n"
@@ -13036,8 +13089,14 @@ def _check_equation_held_by_bcs_in_some_steps():
            "holds it at zero from there\n6, 2, 2\n*CLOAD" in body and "overconstraint" not in rep
     assert _equations(body) == ["7,2,1.,6,2,-1."]
     # held at nonzero values the equation satisfies (on one amplitude): the BC goes
-    body, _, rep = conv(freq.format("*Boundary\n7, 2, 2, 0.1\n6, 2, 2, 0.1\n"), static.format(load))
+    both = "*Boundary\n7, 2, 2, 0.1\n6, 2, 2, {}\n"
+    free = static.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n" + load)
+    body, _, rep = conv(static.format(both.format(0.1) + "*Cload\n5, 1, 1.\n"), free)
     assert "no BC on node 7 DOF 2 here" in body and "\n6, 2, 2, 0.1\n" in body and "overconstraint" not in rep
+    # in a *FREQUENCY step any values: written as 0 (Abaqus ignores them)
+    for value in (0.1, 0.2):
+        body, _, rep = conv(freq.format(both.format(value)), static.format(load))
+        assert "no BC on node 7 DOF 2 here" in body and "\n6, 2, 2, 0.\n" in body and "overconstraint" not in rep
     # crossed with one of them held at a nonzero value: the zero one's BC moves
     two = static.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n6, 2, 2{}\n"
                         "*Cload\n5, 1, 1.\n")
@@ -13050,7 +13109,7 @@ def _check_equation_held_by_bcs_in_some_steps():
     amp = head.replace("*Equation", "*Amplitude, name=A2\n0., 0., 1., 2.\n*Equation")
     for h, steps in ((head, (static.format("*Boundary\n7, 2, 2, 0.1\n*Cload\n5, 1, 1.\n"),
                              two.format(", 0.2"))),
-                     (head, (freq.format("*Boundary\n7, 2, 2, 0.1\n6, 2, 2, 0.2\n"), static.format(load))),
+                     (head, (static.format(both.format(0.2) + "*Cload\n5, 1, 1.\n"), free)),
                      (amp, (static.format("*Boundary\n7, 2, 2, 0.1\n*Boundary, amplitude=A2\n"
                                           "6, 2, 2, 0.1\n"),))):
         body, _, rep = convert_str(h + "".join(steps))
