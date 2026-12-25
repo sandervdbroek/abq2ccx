@@ -7975,6 +7975,32 @@ def test_frequency_step_bc_values_are_ignored():
     assert "written as 0" not in rep.text() and "*BOUNDARY, TYPE=VELOCITY/ACCELERATION line not converted" in conv.reduced_physics
 
 
+def test_fixed_bcs_in_frequency_and_modal_dynamic_steps_are_zero():
+    # *BOUNDARY, FIXED: ccx prescribes the displacement an earlier step ended at, whatever the line gives, and moves
+    # the node by it in the modal steps.  Abaqus holds the DOF: written as 0, without FIXED
+    model = MODAL.split("*Step")[0]
+    static = "*Step\n*Static\n*Boundary\n1, 1, 1, 0.01\n*End Step\n"
+    freq, modal = "*Step\n*Frequency\n3\n{}*End Step\n", "*Step\n*Modal Dynamic\n0.001, 0.01\n{}*Cload\n7, 3, 1.\n*End Step\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n7, 3, 1.\n*End Step\n"
+    said = "*BOUNDARY, FIXED in *{} step {}: written as 0, without FIXED (the DOFs held)"
+    for ver in ("2.23", "2.24"):
+        for lines, want in (("1, 1, 1\n", "1, 1, 1, 0.\n"), ("1, 1, 1, 0.02\n", "1, 1, 1, 0.\n"), ("1, 1\n4, 3, 3\n", "1, 1, 1, 0.\n4, 3, 3, 0.\n")):
+            for after in (modal.format(""), ssd):
+                body, conv, rep = convert_str(model + static + freq.format("*Boundary, fixed\n" + lines) + after, ccx_version=ver)
+                assert "*BOUNDARY\n" + want in _step(body, 2) and "\n*BOUNDARY, FIXED" not in body and "0.02" not in body, lines
+                assert "1, 1, 1, 0.01" in _step(body, 1) and "*BOUNDARY" not in _step(body, 3)
+                assert not conv.reduced_physics and rep.text().count(said.format("FREQUENCY", 2)) == 1
+                assert "its prescribed values written as 0" not in rep.text()
+        body, _, rep = convert_str(model + static + freq.format("") + ssd + modal.format("*Boundary, fixed\n1, 1, 1\n"), ccx_version=ver)
+        assert "*BOUNDARY\n1, 1, 1, 0.\n" in _step(body, 4) and said.format("MODAL DYNAMIC", 4) in rep.text()
+        # the next general step has the last general step's value; OP=NEW stays
+        body, _, _ = convert_str(model + static + freq.format("*Boundary, op=NEW, fixed\n1, 1, 1\n") + "*Step\n*Static\n*End Step\n",
+                                 ccx_version=ver)
+        assert "*BOUNDARY, OP=NEW\n1, 1, 1, 0.\n" in _step(body, 2) and re.search(r"(?m)^1, 1, 1, 0?\.01$", _step(body, 3))
+    # a general step's FIXED stays
+    assert "*BOUNDARY, FIXED" in convert_str(model + static + "*Step\n*Static\n*Boundary, fixed\n1, 1, 1\n*End Step\n")[0]
+
+
 def test_direct_steady_state_dynamics_stops_ccx():
     # code check D1-6: ccx 2.23 has no direct-solution steady-state dynamics; it ignores DIRECT
     # and runs its modal form (or stops without a *FREQUENCY step): *NO ANALYSIS, flagged
@@ -27583,8 +27609,7 @@ def test_fixed_in_perturbation_steps_is_a_zero_perturbation():
     # step's restore adds the base value to (a rotation was written as that value, then doubled)
     body, conv, rep = convert_str(FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n*Step\n"
                                   "*Frequency\n3\n*Boundary, fixed\n7, 1, 3\n*End Step\n")
-    assert "*BOUNDARY\n7, 1, 1, 0.\n7, 2, 2, 0.\n7, 3, 3, 0.\n" in _step(body, 2) and not conv.reduced_physics
-    assert "held at the base state (a zero perturbation)" in body
+    assert "*BOUNDARY\n7, 1, 3, 0.\n" in _step(body, 2) and "FIXED" not in body and not conv.reduced_physics
     sp = "*Step, perturbation\n*Static\n*Boundary, fixed\n7, 2, 2\n*Cload\n6, 2, 1.\n*End Step\n"
     body, _, _ = convert_str(FIXED_TR_HEX + "*Step\n*Static\n*Boundary\n7, 2, 2, 0.01\n*End Step\n" + sp)
     assert "*BOUNDARY\n7, 2, 2, 0.01\n" in _step(body, 2)

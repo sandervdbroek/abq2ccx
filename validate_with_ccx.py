@@ -7534,7 +7534,8 @@ def spring_prescribed_steps_deck(steps):
 
 def modal_bc_value_deck(kind, static=True, force=True, value="modal"):
     """A *BOUNDARY value of 1 or 0.01 in a *MODAL DYNAMIC step, or in the *FREQUENCY step before it (``value``
-    "modal", "frequency"; "": in neither), which Abaqus ignores: the DOF stays held.
+    "modal", "frequency"; "": in neither), which Abaqus ignores: the DOF stays held.  "fixed": *BOUNDARY, FIXED on it in
+    the *FREQUENCY step (ccx takes the static step's displacement for a value).
     ``kind`` "SPRINGA": spring_prescribed_steps_deck's mass on 410 along x, node 3 pushed; "SPRING2": its spring
     between DOFs 1 of nodes 2 and 3 instead, the mass on 1050; "bar": four C3D8 (E 1e4, nu 0.3, rho 1e-3), held at x
     = 0, its end pushed along x.  ``static``: a linear *STATIC step gives the value first; ``force``: 5 on the mass
@@ -7559,16 +7560,18 @@ def modal_bc_value_deck(kind, static=True, force=True, value="modal"):
             push = "3, 1, 1, 1.\n"
             text = text.replace("*ELEMENT, TYPE=SPRINGA, ELSET=K\n2, 2, 3\n*SPRING, ELSET=K\n\n",
                                 "*ELEMENT, TYPE=SPRING2, ELSET=K\n2, 2, 3\n*SPRING, ELSET=K\n1, 1\n").replace("3, 2, 2, 1.\n", push)
-    if value == "frequency":
-        text = text.replace(at, f"{at}*BOUNDARY\n{push}")
+    if value in ("frequency", "fixed"):
+        text = text.replace(at, f"{at}*BOUNDARY{', FIXED' if value == 'fixed' else ''}\n" +
+                            (push if value == "frequency" else push.rsplit(",", 1)[0] + "\n"))
     return (text + "*STEP\n*MODAL DYNAMIC\n0.01, 0.1\n" + (f"*BOUNDARY\n{push}" if value == "modal" else "") +
             (f"*CLOAD\n{load}" if force else "") + "*NODE PRINT, NSET=NALL\nU\n*END STEP\n")
 
 
-def frequency_bc_value_deck(nlgeom, value=True):
+def frequency_bc_value_deck(nlgeom, value="frequency"):
     """modal_bc_value_deck's bar, its end pushed 0.05 in a *STATIC step (``nlgeom``: under NLGEOM, which preloads the
-    *FREQUENCY step), a *FREQUENCY step that gives the value again (``value``), and a static step without a card."""
-    text = modal_bc_value_deck("bar", True, False, "frequency" if value else "").replace("1, 1, 0.01\n", "1, 1, 0.05\n")
+    *FREQUENCY step), a *FREQUENCY step that gives the value again (``value``: "fixed", or "" for none, as there), and
+    a static step without a card."""
+    text = modal_bc_value_deck("bar", True, False, value).replace("1, 1, 0.01\n", "1, 1, 0.05\n")
     text = text[:text.index("*STEP\n*MODAL DYNAMIC")]
     if nlgeom:
         text = text.replace("*STEP\n*STATIC\n", "*STEP, NLGEOM\n*STATIC\n").replace("*STEP\n*FREQUENCY", "*STEP, PERTURBATION\n*FREQUENCY")
@@ -19117,8 +19120,9 @@ def check_review1_perturbation_loads(ccx, env, tmp, shared):
                                        ("modal", "SPRINGA", True, True), ("modal", "SPRING2", True, True),
                                        ("modal", "bar", True, False), ("modal", "bar", True, True),
                                        ("frequency", "SPRINGA", True, False), ("frequency", "SPRINGA", True, True),
-                                       ("frequency", "bar", True, False), ("frequency", "bar", True, True)):
-        name = f"{where}_bc_value ({kind}{', after a *STATIC step with it' if static else ''}{', and a force' if force else ''})"
+                                       ("frequency", "bar", True, False), ("frequency", "bar", True, True),
+                                       ("fixed", "SPRINGA", True, True), ("fixed", "bar", True, True)):
+        name = f"{where.replace('fixed', 'frequency')}_bc_value ({kind}{', FIXED' if where == 'fixed' else ''}{', after a *STATIC step with it' if static else ''}{', and a force' if force else ''})"
         tag = f"{where}_bc_value_{kind}_{static:d}{force:d}".lower()
         runs = [shared["t124_run"](tag + ("" if v else "_ref"), None, (), modal_bc_value_deck(kind, static, force, v))
                 for v in ((where, "") if kind == "bar" else (where,))]
@@ -19143,10 +19147,11 @@ def check_review1_perturbation_loads(ccx, env, tmp, shared):
                   + (f"; the static step {first:.1e} off" if static else ""))
         failures += 0 if ok else 1
     # such a value in the *FREQUENCY step: the frequencies, preloaded or not, and the next static step do not change
-    for nl in (False, True):
-        name = f"frequency_bc_value (bar{' preloaded under NLGEOM' if nl else ''}, a static step after it)"
-        runs = [shared["t124_run"](f"frequency_bc_value_{nl:d}" + ("" if v else "_ref"), None, (), frequency_bc_value_deck(nl, v))
-                for v in (True, False)]
+    for nl, value in ((False, "frequency"), (True, "frequency"), (False, "fixed"), (True, "fixed")):
+        name = (f"frequency_bc_value (bar{', FIXED' if value == 'fixed' else ''}{' preloaded under NLGEOM' if nl else ''}, "
+                "a static step after it)")
+        runs = [shared["t124_run"](f"frequency_bc_value_{value}_{nl:d}" + ("" if v else "_ref"), None, (), frequency_bc_value_deck(nl, v))
+                for v in (value, "")]
         ok = all(runs) and all(r[2] and len(r[2][0]) == 5 for r in runs)
         if ok:
             err = max(abs(a / b - 1) for a, b in zip(*(r[2][0] for r in runs)))

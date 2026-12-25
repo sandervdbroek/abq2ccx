@@ -63520,7 +63520,13 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         (Abaqus 2017, Natural frequency extraction).  ccx sets earlier values to 0 at the card, but
         keeps one given in the step and moves the node by it in the modal steps after (probed; the
         frequencies are the same).  Not a TYPE=VELOCITY or ACCELERATION card there: the converter
-        leaves out its nonzero lines, flagged (the DOF free)."""
+        leaves out its nonzero lines, flagged (the DOF free).
+
+        FIXED is such a value: ccx prescribes the node's last displacement (bounadd.f, vold), the
+        static step's in a *FREQUENCY step, whatever the line gives, and moves the node by it in the
+        modal steps after (probed).  In a *MODAL DYNAMIC step it is 0 right after a *FREQUENCY step
+        (modaldynamics.f), but not after a steady-state or another modal step (probed).  So in both
+        the card goes without FIXED, as 0."""
         swap: Dict[int, Block] = {}
         n = 0
         for step, cards in deck_parts(blocks):
@@ -63537,8 +63543,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                         kw == "FREQUENCY" and b.uparam("TYPE") in ("VELOCITY", "ACCELERATION"):
                     continue
                 data, zeroed = [], False
+                fixed = b.has("FIXED") and kw != "STEADY STATE DYNAMICS"
                 for rec in merged_data_records(b):
                     f = list(rec)
+                    if fixed and len(f) > 1 and re.fullmatch(r"\s*[-+]?\d+\s*", f[1]):
+                        f = f[:2] + [f[2] if len(f) > 2 and f[2].strip() else f[1], " 0."]
                     try:
                         moved = len(f) > 3 and bool(f[3].strip()) and pf(f[3]) != 0.0
                     except ValueError:
@@ -63546,11 +63555,17 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                     if moved and re.fullmatch(r"\s*[-+]?\d+\s*", f[1]):
                         f[3], zeroed = " 0.", True
                     data.append(",".join(f))
-                params = OrderedDict((k, v) for k, v in b.params.items() if k not in ("TYPE", "AMPLITUDE"))
-                if not zeroed and (params == b.params or kw == "FREQUENCY"):
+                params = OrderedDict((k, v) for k, v in b.params.items() if k not in ("TYPE", "AMPLITUDE")
+                                     and not (fixed and k == "FIXED"))
+                if not zeroed and not fixed and (params == b.params or kw == "FREQUENCY"):
                     continue
                 swap[id(b)] = Block(b.keyword, params, data).placed(b)
-                if zeroed and kw == "FREQUENCY":
+                if fixed:
+                    self.report.warn(f"*BOUNDARY, FIXED in *{kw} step {n}: written as 0, without FIXED (the DOFs "
+                                     "held). Abaqus holds the DOF there, while ccx would take the node's "
+                                     "displacement at the end of an earlier step for a value and move the node by "
+                                     "it in the modal steps. To move a support in those, give a *BASE MOTION.", at=b)
+                elif zeroed and kw == "FREQUENCY":
                     self.report.warn(f"*BOUNDARY in *FREQUENCY step {n}: its prescribed values written as 0 (the "
                                      "DOFs held). Abaqus ignores the magnitude of a boundary condition there and "
                                      "holds the DOF, while ccx would carry the value into the modal steps that "
