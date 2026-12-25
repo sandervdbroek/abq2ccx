@@ -13844,26 +13844,64 @@ class _Mesh:
         """Whether ccx 2.23 takes the current length of a SPRINGA / DASHPOTA in a step of the
         deck: one under NLGEOM, explicit or *DYNAMIC, or one it iterates (_solver_steps: its
         springs take the displacements so far where NLGEOM is off too, e_c3d.f), or a linear one
-        with a prescribed motion (_starts_moved)."""
+        with a prescribed motion (_moved_starts)."""
         return any(st.ccx_nlgeom or st.explicit or st.proc == "DYNAMIC" for st in self.steps) or \
-            any(self._solver_steps) or self._starts_moved()
+            any(self._solver_steps) or bool(self._moved_starts)
 
-    def _starts_moved(self) -> bool:
-        """Whether the deck has a *BOUNDARY value other than 0 and a step ccx solves linearly.
+    def _plan_moved_starts(self, blocks: List[Block]) -> None:
+        """``_moved_starts``: the steps (numbers) that ccx solves once for a static state with a
+        displacement other than 0 prescribed, the step's own or one still in force from before.
         ccx starts such a step from the state the prescribed values alone give through the
-        equations, every free DOF at zero (linstatic.c), and takes a spring's force from its
-        length in that state.  Equations solved for each other can move a node there far more than
-        the solution does (probed: 110 times the prescribed value): past the held node of
+        equations, every free DOF at zero (linstatic.c, arpackbu.c), and takes a spring's force
+        from its length in that state.  Equations solved for each other can move a node there far
+        more than the solution does (probed: 110 times the prescribed value): past the held node of
         _line_element or a rotation's helper the force flipped, and the results were off by up to
-        15 times themselves, without a message.  So those nodes are LINE_REACH times as far there."""
-        return any(st.proc and st.proc != "HEAT TRANSFER" and not (why or st.ccx_nlgeom or st.explicit)
-                   for st, why in zip(self.steps, self._solver_steps)) and \
-            any(b.keyword == "BOUNDARY" and (b.has("SUBMODEL") or any(r[2] for r in self._boundary_records(b)))
-                for st in self.steps for b in st.cards)
+        15 times themselves, without a message.  So those nodes are LINE_REACH times as far there.
+
+        By procedure, as the converter writes it (ccx's source, and a run of each on 2.23 and 2.24):
+        a linear *STATIC (a static perturbation step too, a general one in ccx) and a linear *VISCO
+        step, and a *BUCKLE step without PERTURBATION, which _buckle_displacements writes where a
+        displacement loads it.  Not a *BUCKLE step with PERTURBATION (no force is taken there), nor
+        *FREQUENCY, *COMPLEX FREQUENCY, *MODAL DYNAMIC and *STEADY STATE DYNAMICS, which solve no
+        static state; nor a step under NLGEOM, a *DYNAMIC step or another one ccx iterates
+        (_solver_steps): it finds the balance at the springs' lengths in the solution."""
+        steps = self.steps.steps
+        linear = [st.no for st, why in zip(steps, self._solver_steps)
+                  if not (why or st.ccx_nlgeom or st.explicit) and
+                  (st.proc in ("STATIC", "VISCO") or st.proc == "BUCKLE" and
+                   (not st.general_before or self._approx and st is steps[-1]))]
+        self._moved_starts = []
+        if not linear:
+            return
+        # a card of a later step holds a DOF (FIXED, a rate of 0) where the step finds it
+        later = {id(b) for st in steps[1:] for b in st.cards}
+        recs: Dict[int, List[Tuple[List[int], List[int], Optional[bool]]]] = {}   # None: holds the DOF
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                rate = b.uparam("TYPE") in ("VELOCITY", "ACCELERATION")
+                recs[id(b)] = [
+                    (ns, [d for d in ds if d <= 6], True if b.has("USER") or b.has("SUBMODEL") else
+                     None if b.has("FIXED") or rate and mag == 0.0 else mag != 0.0)     # (NaN: moves)
+                    for ns, ds, mag in self._bc_records(b, rot=True)]
+        moving = {(n, d) for i, rs in recs.items() for ns, ds, moves in rs
+                  if (i in later if moves is None else moves) for n in ns for d in ds}
+        if not moving:
+            return
+        before: Dict[Tuple[int, int], bool] = {}                 # in force where the card stands
+
+        def at(_b: Block, active: dict) -> None:
+            nonlocal before
+            before = active
+
+        def entries(b: Block) -> List[Tuple[Tuple[int, int], bool]]:
+            return [((n, d), before.get((n, d), id(b) in later) if moves is None else moves)
+                    for ns, ds, moves in recs[id(b)] for n in ns for d in ds if (n, d) in moving]
+        states = self.steps.states(entries, skip=self.steps.lc2, blocks=blocks, at=at)
+        self._moved_starts = [no for no, st in enumerate(states, 1) if no in linear and any(st.values())]
 
     def _held_reach(self) -> float:
-        """How far away a rotation's or a connector component's helper is held (_starts_moved)."""
-        return self._model_span() * (self.LINE_REACH if self._starts_moved() else 1.0)
+        """How far away a rotation's or a connector component's helper is held (_moved_starts)."""
+        return self._model_span() * (self.LINE_REACH if self._moved_starts else 1.0)
 
     def _line_element(self, e: int, typ: str, n: int, v: Vec, far: List[Tuple[int, int, float]],
                       rows: List[List[Tuple[int, int, float]]]) -> None:
@@ -13875,7 +13913,7 @@ class _Mesh:
         (_plan_dashpots, _plan_springs) — until n passes g.  Where ccx takes the element's
         current length (a step under NLGEOM, explicit or *DYNAMIC) that flips its force
         (probed: a SPRING1 pushed five spans moved 0.07 for 0.05), so there (_current_lengths)
-        g is LINE_REACH spans away (and as many times as far again: _starts_moved).  g takes n's temperatures, and where a step solves for them T_g = T_n
+        g is LINE_REACH spans away (and as many times as far again: _moved_starts).  g takes n's temperatures, and where a step solves for them T_g = T_n
         (ccx gives the ground node one, and a free one stops ccx, probed: exit 255)."""
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         plane = n in self._plane_only
@@ -14147,15 +14185,15 @@ class _Mesh:
 
     def _plan_axial_springs(self, blocks: List[Block]) -> None:
         """A SPRINGA between two nodes of the deck (an AXIAL connector's too), one of which a
-        constraint ties, in a deck with a prescribed motion and a step ccx solves linearly.  Its
-        force there comes from its length in the state ccx starts from (_starts_moved), which
+        constraint ties, in a deck with steps that ccx solves linearly with a prescribed motion.
+        Its force there comes from its length in the state ccx starts from (_moved_starts), which
         moves tied nodes far more than the solution does, across the spring's line too: the length
         is no longer linear in the motion (probed: results off by up to several times themselves,
         without a message).  Where every step is linear, the element goes to a helper node held on
         its line that carries the second node's motion along it (_line_element): what the spring is
         without NLGEOM, exact in any state.  Where the line has to turn (a step under NLGEOM, a
         *BUCKLE step), it stays, warned, reduced physics."""
-        if not self._starts_moved():
+        if not self._moved_starts:
             return
         tied = self._constraint_nodes(blocks, set()) | self._ref_nodes | set(self._rb_rot) | \
             {n for rows in self._embed_rows.values() for n, _w, _d in rows}
@@ -14168,11 +14206,18 @@ class _Mesh:
         turns = any(st.ccx_nlgeom or st.explicit or st.proc in ("BUCKLE", "DYNAMIC") for st in self.steps)
         what = f"SPRINGA / AXIAL connector spring(s) on tied nodes (e.g. element {found[0][0]})"
         if turns:
-            self.report.warn(f"{what} in a deck with a prescribed motion and a step without NLGEOM: ccx takes "
-                             f"their force there from their length in the state it starts from, which moves the "
-                             f"tied nodes far more than the solution does. Its results can be far off in that "
-                             f"step, without a message. Run it in a deck of its own: the converter then writes "
-                             f"the springs along their first line, which is exact.", once=True)
+            nos = self._moved_starts
+            buckle = [no for no in nos if self.steps.steps[no - 1].proc == "BUCKLE"]
+            self.report.warn(f"{what} in step{'s' if len(nos) > 1 else ''} {', '.join(map(str, nos[:5]))}"
+                             f"{' ...' if len(nos) > 5 else ''}, which ccx solves linearly with a prescribed "
+                             f"motion: it takes their force there from their length in the state it starts from, "
+                             f"which moves the tied nodes far more than the solution does. The results can be far "
+                             f"off, without a message."
+                             + (" Run such a step in a deck of its own, without steps that need the springs to "
+                                "turn (NLGEOM, *DYNAMIC, *BUCKLE): the converter then writes the springs along "
+                                "their first line, which is exact." if len(buckle) < len(nos) else "")
+                             + (" Load the *BUCKLE step by forces instead of the motion." if buckle else ""),
+                             once=True)
             self._reduces("SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM")
             return
         for e, (a, b) in found:
@@ -61483,6 +61528,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._linear_rigid = self._dyn_before_nl = False
         self._solver_why = ""
         self._solver_steps: List[str] = []         # per step: that why, or "" (_plan_solver_facts)
+        self._moved_starts: List[int] = []         # the steps solved linearly with a motion (_plan_moved_starts)
         self._s8r_strips: Tuple[List[int], List[int], List[int]] = ([], [], [])    # (_plan_s8r_strips)
         self._s8r_strip_buckle = False                  # (_plan_s8r_strips: a *BUCKLE step)
         self._expanded: set = set()                # nodes of elements ccx expands to 3-D
@@ -62178,6 +62224,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._read_steps(blocks)                # after the last planner that rewrites a step card
         self._plan_mass_scaling_factors(blocks)     # before every planner reading material names
         self._plan_solver_facts(blocks)         # after the step model and _plan_rigid
+        self._plan_moved_starts(blocks)         # after it: the steps ccx solves linearly
         self._plan_s8r_strips(blocks)           # after it: its steps; before the final-type readers
         self._reset_emission()                  # (handle_step advances the step cursor)
         self._plan_node_classes(blocks)         # after the mesh planners: the final element types

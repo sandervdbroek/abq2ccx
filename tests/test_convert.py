@@ -7213,8 +7213,58 @@ def test_springas_between_tied_nodes_in_a_linear_step_with_a_prescribed_motion()
         assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and not conv.reduced_physics
     # a step without NLGEOM beside one under it: the line has to turn, so it stays, warned and flagged
     _, conv, rep = convert_str(deck + "*Step, nlgeom\n*Static\n*End Step\n")
-    assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and "Run it in a deck of its own" in rep.text()
+    assert conv.geom.elements[31] == ("SPRINGA", [1, 3]) and "Run such a step in a deck of its own" in rep.text()
     assert conv.reduced_physics == ["SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"]
+
+
+def test_steps_that_start_from_a_prescribed_motion():
+    # only a step that ccx solves once for a static state, with a value other than 0 in force, starts from the state
+    # that value alone gives: per step, not per deck (validate_with_ccx.py spring_prescribed_steps)
+    model = ("*Node\n1, 0., 0., 0.\n2, 3., 0., 0.\n3, 3., 4., 0.\n*Element, type=SPRINGA, elset=K\n31, 1, 3\n"
+             "*Spring, elset=K\n\n10.\n*Element, type=SPRING1, elset=K1\n32, 1\n*Spring, elset=K1\n1\n10.\n"
+             "*Element, type=MASS, elset=M\n33, 1\n*Mass, elset=M\n1.\n"
+             "*Equation\n2\n1, 1, 1., 2, 1, -1.\n*Boundary\n2, 2, 3\n1, 2, 3\n3, 1, 3\n")
+    move, zero = "*Boundary\n3, 2, 2, 0.01\n", "*Boundary\n3, 2, 2, 0.\n"
+    load, end = "*Cload\n1, 1, 1.\n", "*End Step\n"
+    lin, nl, vis = "*Step\n*Static\n", "*Step, nlgeom\n*Static\n", "*Step\n*Visco, cetol=0.1\n0.1, 1.\n"
+    pert, freq = "*Step, perturbation\n*Static\n", "*Step\n*Frequency\n1\n"
+    dyn, buckle = "*Step\n*Dynamic\n0.01, 0.1\n", "*Step\n*Buckle\n1\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 2., 3\n"
+    flag = "SPRINGA on tied nodes with a prescribed motion in a step without NLGEOM"
+    for steps, starts in (
+            # it stays right in ccx: none of these solves a linear static state with the motion
+            ([nl + move, freq], []), ([freq, nl + move], []), ([lin + load, nl + move], []), ([nl + move, pert + load], []),
+            ([freq + move, nl + move], []), ([lin + load, dyn + move], []), ([dyn + move, lin + load], []),
+            ([nl + load, freq, ssd + move], []), ([lin + zero, nl + move], []), ([nl + move, buckle + load], []),
+            ([lin + load, nl + move, buckle + move], []), ([lin + "*Boundary, fixed\n3, 2, 2\n", nl + move], []),
+            ([lin + "*Boundary, type=velocity\n3, 2, 2, 0.\n", nl + move], []),
+            ([lin + load, lin + "*Boundary, fixed\n3, 2, 2\n", nl + move], []),
+            # it is wrong there: the step's own value, or one held on from an earlier step
+            ([lin + move, nl], [1]), ([lin + move, lin + load, nl], [1, 2]), ([lin + move, lin + zero, nl], [1]),
+            ([lin + move, "*Step\n*Static\n*Boundary, op=new\n3, 1, 3\n", nl], [1]), ([vis + move, nl], [1]),
+            ([pert + move, nl], [1]), ([freq, lin + move, dyn], [2]), ([lin + move, buckle + load], [1]),
+            ([buckle + move], [1]), ([lin + load, lin + "*Boundary, fixed\n2, 1, 1\n", nl], [2]),
+            ([lin + move, lin + "*Boundary, type=velocity\n3, 2, 2, 0.\n", nl], [1, 2])):
+        _, conv, rep = convert_str(model + "".join(s + end for s in steps))
+        text = rep.text()
+        assert conv._moved_starts == starts, (steps, conv._moved_starts)
+        assert conv.geom.elements[31] == ("SPRINGA", [1, 3])         # (a step turns it)
+        assert (flag in conv.reduced_physics) == ("which ccx solves linearly with a prescribed motion" in text) == bool(starts)
+        assert not starts or f"in step{'s' if len(starts) > 1 else ''} {', '.join(map(str, starts))}, which" in text
+        assert ("in a deck of its own" in text) == (bool(starts) and steps != [buckle + move])
+        assert ("Load the *BUCKLE step by forces" in text) == (steps == [buckle + move])
+        # the far held nodes: the tied SPRING1's
+        n, g = conv.geom.elements[32][1]
+        reach = math.dist(conv.geom.nodes[n], conv.geom.nodes[g]) / 5.0 / A.Converter.LINE_REACH
+        assert abs(reach - (A.Converter.LINE_REACH if starts else 1.0)) < 1e-6, (steps, reach)
+    # every step linear: the line; a temperature on DOF 11 is no motion
+    _, conv, rep = convert_str(model + lin + move + end + freq + end)
+    assert conv._moved_starts == [1] and conv.geom.elements[31][1][1] > 3 and not conv.reduced_physics
+    _, conv, rep = convert_str(model + "*Step\n*Heat Transfer\n1., 1.\n*Boundary\n1, 11, 11, 20.\n" + end + lin + load + end)
+    assert conv._moved_starts == [] and conv.geom.elements[31] == ("SPRINGA", [1, 3])
+    # --approximate writes the last *BUCKLE step, moved after a general step, without PERTURBATION: it is solved
+    _, conv, rep = convert_str(model + lin + load + end + buckle + move + end, approximate=True)
+    assert conv._moved_starts == [2]
 
 
 def test_point_masses_only_equations_tie_get_a_zero_spring():
