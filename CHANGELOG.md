@@ -254,7 +254,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     where a rigid link leads from there to a node that an `*MPC` `PIN` or an equation ties to the structure and
     that is not the link's reference node (248 increments for 4): warned of and flagged, with the cure.
     Where springs or conditions at two joined nodes hold the turn, ccx can stop in an `NLGEOM` step once the reference node
-    has turned by about 0.3 rad (exit code 201; it ended at 0.25 rad). The constraints are right, and no exact cure was found: warned of.
+    has turned far (exit code 201; stops were seen from 0.2 rad on). The constraints are right, and no exact cure was found: warned of.
+    An elastic `AXIAL` connector counts as the spring it becomes, also where only one node is held: there the turn stayed
+    free, and ccx stopped or the deck was flagged without need.
   * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now

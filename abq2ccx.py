@@ -36509,8 +36509,11 @@ class _Constraints:
                 joins += [([cg[0]] + ns, ds & {4, 5, 6}, bool(ds & {1, 2, 3})) for ns, ds in cg[1]]
         if not per:
             return []
-        users = self._rotation_users(blocks)
-        joins += self._other_joints(blocks)
+        springs = {it["eid"] for sec in self._conn_plan.values() for it in sec["items"] if it["route"] == "rows" and
+                   it.get("axial") and it["axial"][0] and it["uses"] == {1} and not (it["hard"] or it["act"] or it["rtype"])}
+        users = {n: [u for u in us if u[0] != "connector" or u[1] not in springs]     # (an elastic AXIAL connector: the
+                 for n, us in self._rotation_users(blocks).items()}                   # SPRINGA it becomes)
+        joins += self._other_joints(blocks, springs)
         fixed: set = set()                      # (nodes the deck holds in translation)
         for b in blocks:
             if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
@@ -36540,7 +36543,7 @@ class _Constraints:
         for ref in per:
             if ref in done:
                 continue
-            group, points, free = self._passive_group(ref, joins, users)
+            group, points, free = self._passive_group(ref, joins, users, springs)
             done.update(group)
             # the hold: at a node whose rotation nothing eliminates, and at the reference nodes that may turn
             # against it
@@ -36610,9 +36613,9 @@ class _Constraints:
                     self.report.warn(f"Kinematic coupling of rotations only of shell nodes on reference node {ref}: only what "
                                      f"holds the displacements of nodes {pair[0]} and {pair[1]} (springs, conditions, constraints) "
                                      f"holds its turn about the shells' normal, as ccx's shells have no drilling stiffness. Under "
-                                     f"NLGEOM ccx can stop there where the reference node turns far (probed: exit code 201 at "
-                                     f"0.3 rad, \"max. # of increments reached\" or \"too many cutbacks\", with more increments "
-                                     f"too; steps up to 0.25 rad ended). The constraints are right. A *BOUNDARY that holds that "
+                                     f"NLGEOM ccx can stop there where the reference node turns far (exit code 201, \"max. # of "
+                                     f"increments reached\" or \"too many cutbacks\", with more increments too; stops were seen "
+                                     f"from 0.2 rad on). The constraints are right. A *BOUNDARY that holds that "
                                      f"rotation of the reference node gets ccx through, but is another model.", once=True)
                 continue
             if any(abs(vdot(q, ax)) > 1e-9 for q in basis for ax in some) and \
@@ -36682,17 +36685,19 @@ class _Constraints:
             self._reduces("drilling rotation of a rotation-only coupling of shell nodes left free")
         return out
 
-    def _other_joints(self, blocks: List[Block]) -> List[Tuple[List[int], Optional[set], bool]]:
+    def _other_joints(self, blocks: List[Block], springs: set) -> List[Tuple[List[int], Optional[set], bool]]:
         """The constraints other than kinematic couplings (rigid bodies, *MPC lines, distributing couplings,
-        connectors, equations): their nodes, the rotations 4-6 they make equal (None: not known here; empty: they
-        join displacements alone), and whether they may tie displacements over a distance."""
+        connectors but the elements ``springs``, equations): their nodes, the rotations 4-6 they make equal
+        (None: not known here; empty: they join displacements alone), and whether they may tie displacements
+        over a distance."""
         turns = {4, 5, 6}
         out: List[Tuple[List[int], Optional[set], bool]] = []
         out += [([body["ref"], *body["members"]], turns, True)
                 for bodies in self._mpc_bodies.values() for body in bodies]
         out += [(list(p), turns, False) for mode, arg in self._mpc_plan.values() if mode == "tie" for p in arg]
         rigid = {frozenset(ns) for ns, _t, _r in out}
-        out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for _t, a, c in self._conn.values())
+        out += [(ns, None, True) for ns in ([n for n in (a, c) if n is not None] for e, (_t, a, c) in self._conn.items()
+                                             if e not in springs)
                 if not any(rigid_ns >= set(ns) for rigid_ns in rigid)]
         pairs: Dict[frozenset, set] = {}
         for b in blocks:
@@ -36723,10 +36728,11 @@ class _Constraints:
         return out + [(sorted(ns), ds, False) for ns, ds in pairs.items()]
 
     def _passive_group(self, ref: int, joins: List[Tuple[List[int], Optional[set], bool]],
-                       users: Dict[int, List[Tuple[str, int]]]) -> Tuple[Dict[int, Optional[set]], set, bool]:
+                       users: Dict[int, List[Tuple[str, int]]], springs: set) -> Tuple[Dict[int, Optional[set]], set, bool]:
         """``ref`` and all nodes that the constraints ``joins`` (_other_joints) lead to from it, each with the
         rotations that turn with those of ``ref`` (None: not known); the nodes among them on whose displacements
-        something acts (a spring, a mass, an *MPC PIN, an equation on displacements): with one such point, or
+        something acts (a spring, one of the connector elements ``springs``, a mass, an *MPC PIN, an equation on
+        displacements): with one such point, or
         several on one line, the turn about it still meets nothing; and whether nothing else may resist
         their turn: a node of another element, a spring on a rotation."""
         group: Dict[int, Optional[set]] = {ref: {4, 5, 6}}
@@ -36748,6 +36754,7 @@ class _Constraints:
         points = {n for ns, turns, _rigid in joins if turns is not None and not turns and not group.keys() >= set(ns)
                   for n in ns if n in group}
         free = len(group) == 1 or self.geom.nodes.keys() >= group.keys()
+        points.update(n for e in springs for n in self._conn[e][1:] if n in group)
         for typ, conn in self.geom.elements.values() if len(group) > 1 else ():
             on = [n for n in conn if n in group]
             if on and typ.upper().startswith(("SPRING", "DASHPOT", "MASS")):

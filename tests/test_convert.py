@@ -5518,12 +5518,21 @@ def test_kinematic_rotation_only_coupling_with_things_on_a_joined_node():
     # ... but under NLGEOM ccx can stop where the turn is large (probed): said so, without a flag, as what ends is right
     far = "holds its turn about the shells' normal, as ccx's shells have no drilling stiffness"
     axial = "*Node\n400,9,3,0\n*Element, type=SPRINGA, elset=Y\n73, 200, 400\n*Spring, elset=Y\n\n60.\n*Boundary\n400,1,3\n"
+    # (an elastic AXIAL connector becomes that SPRINGA)
+    connector = axial.replace("type=SPRINGA", "type=CONN3D2").replace(
+        "*Spring, elset=Y\n\n60.\n", "*Connector Section, elset=Y, behavior=YB\nAxial,\n*Connector Behavior, name=YB\n"
+                                     "*Connector Elasticity, component=1\n60.\n")
+    assert "CONN3D2" in connector and "Axial" in connector
     other = native.replace("200,2.5,0.5,0", "200,2.5,0.9,0")
     linear = step.replace(", nlgeom", "")
     for more, steps, two, said in ((spring.format("70, 100\n") + axial, step, True, True),
                                    (spring.format("70, 100\n") + axial, linear, True, False),
                                    ("*Boundary\n100,1,3\n" + axial, step, True, True),
-                                   (spring.format("70, 200\n") + axial, step, False, False), ("", step, False, False)):
+                                   (spring.format("70, 200\n") + axial, step, False, False), ("", step, False, False),
+                                   (spring.format("70, 100\n") + connector, step, True, True),
+                                   (spring.format("70, 100\n") + connector, linear, True, False),
+                                   ("*Boundary\n100,1,3\n" + connector, step, True, True), (connector, step, False, False),
+                                   (spring.format("70, 200\n") + connector, step, False, False)):
         for link in ("*MPC\nBEAM, 200, 100\n", "*Nset, nset=RT\n200\n*Rigid Body, tie nset=RT, ref node=100\n"):
             body, conv, rep = convert_str(other.replace("*MPC\nBEAM, 200, 100\n", link) + more + steps)
             text = " ".join(rep.text().split())
