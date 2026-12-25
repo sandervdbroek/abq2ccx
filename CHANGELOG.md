@@ -212,7 +212,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     Those motions of the reference node are set to zero, in plane models too: left free, a spring at a node
     joined to it, by an `*MPC` `PIN` too, stopped ccx (exit 255). A body that
     such a spring alone holds now moves by force / stiffness. ccx can still stop on a spring at the reference
-    node of a rigid body or a kinematic coupling in a 2-D model: warned, with what to hold.
+    node of a rigid body or a kinematic coupling in a 2-D model: warned, with what to hold. So it can where equations
+    join a rigid body's reference node to a node with a spring, such as that of a distributing coupling, or where a
+    spring acts on the body's rotation. The converter follows ccx's own pass through the constraints there: of 1,260 plane
+    and axisymmetric decks it warns of each that stops. Holding degrees of freedom 3 to 5 of the body's reference node cures them.
   * *Reference nodes with a `*TRANSFORM`.* ccx eliminates a global degree of freedom for each local
     one, so two equations that look independent could take the same one: a `HINGE` between such
     nodes was 2 to 8 % off, a `WELD`, `TIE` or rigid body gave displacements of 1e14, and a single
@@ -250,6 +253,8 @@ entries. The GitHub release notes use the same section. A version with many chan
     rigid link hold (23 % off): warned of and flagged there. Under `NLGEOM` ccx gets through very slowly, or stops,
     where a rigid link leads from there to a node that an `*MPC` `PIN` or an equation ties to the structure and
     that is not the link's reference node (248 increments for 4): warned of and flagged, with the cure.
+    Where springs or conditions at two joined nodes hold the turn, ccx can stop in an `NLGEOM` step once the reference node
+    has turned by about 0.3 rad (exit code 201; it ended at 0.25 rad). The constraints are right, and no exact cure was found: warned of.
   * *Nodes in two kinematic couplings or rigid bodies.* ccx lets such a node follow the first one only, so
     the second one is not attached there (1.6 % off for two couplings that share a line of nodes).
     Where the reference nodes are joined nothing is lost; where nothing joins them the converter now
@@ -260,6 +265,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     ignores a `*BOUNDARY` on a node that an `*MPC` line, an equation or a coupling eliminates, and so does
     the converter; the equations of a connector to such a node still took it as held at zero. They now
     follow the node.
+    A `CARTESIAN` connector whose first node is a coupled node of a kinematic coupling (degrees of freedom 1 to 6) now turns its
+    axes with that coupling. They were kept fixed, without a message: in one deck a displacement was off
+    by 0.9 times the largest one; all now equal those of the constraints written out. A coupling of the translations only leaves the axes fixed.
   * *Springs in steps without `NLGEOM` that prescribe a motion.* ccx starts such a step from the state that the
     prescribed values alone give through the equations, all other degrees of freedom at zero, and takes the force of a
     `SPRINGA` from its length in that state. Equations of joined couplings can move a node there 100 times
@@ -270,6 +278,13 @@ entries. The GitHub release notes use the same section. A version with many chan
     `*BUCKLE` or `*DYNAMIC` it stays as it is: warned of and flagged. The nodes that hold the converter's own
     springs (`SPRING1`, `SPRING2` and connector components on tied nodes, rotational springs) are 100 times as far away in decks
     with such steps. Checked against the constraints solved outside ccx in `spring_dofs_masses`.
+    Only a step that ccx solves once for a static state counts, with a value other than 0 of its own or one still in
+    force from an earlier step: `*STATIC` and `*VISCO` without `NLGEOM`, and a `*BUCKLE` step loaded by a motion (its factor
+    0.95 for 0.79). An `NLGEOM` or `*DYNAMIC` step that moves nodes is right in ccx, beside a `*FREQUENCY` step or a linear
+    step with loads only as well, and so are `*FREQUENCY`, `*MODAL DYNAMIC` and `*STEADY STATE DYNAMICS` steps.
+  * *Nodes far outside the model.* The new nodes that hold springs' and dashpots' other ends lie 100 times the model's size
+    away where ccx takes a spring's current length, 10,000 times where such a step prescribes a motion too. They are in the
+    `.frd` file, and a viewer that fits its view to all nodes shows the model as a dot. A note now says so.
   * *Conditions on a node that an `*MPC` `BEAM` and a rigid connector share.* Abaqus eliminates the first node of the
     `*MPC` line only. The converter took all but one of the nodes that such lines and `BEAM` or `WELD` connectors
     join for first nodes and dropped their conditions with a warning (displacements 4 times the right ones). It
@@ -596,8 +611,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   ccx still stops where a constraint moves the node or a force pushes it out of the plane: on a
   `*RIGID BODY`, an `*MPC` `BEAM`, `PIN` or `TIE`, the reference node of a `*KINEMATIC` coupling and an
   `*EQUATION` in DOF 3. The converter now warns of
-  these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed).
-  New check `plane_spring_nodes`.
+  these before the run and names the DOFs to hold in the Abaqus deck, with which ccx solves (probed); also of a rigid
+  body that such an element reaches only through equations. New check `plane_spring_nodes`.
 * **The same deck on every version of Python.** From Python 3.12 on, the built-in `sum()` adds floating-point
   numbers with less round-off, so a model converted there could differ in the last digits of its tie weights,
   coupling equations and positions (20 of about 7,000 test decks). The converter now adds the
