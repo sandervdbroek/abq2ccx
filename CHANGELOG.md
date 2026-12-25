@@ -9,9 +9,104 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
-## Unreleased
+## 1.9.0 (December 2026)
 
 ### Overview
+
+For the first time the converter was checked against Abaqus itself: small reference decks were
+run in Abaqus 2026 and, converted, in CalculiX 2.23 and 2.24. Where the two gave different
+answers, the conversion was corrected, or the report or the documentation now says what
+differs. Most changes of this release concern conversions that ran but gave another answer than
+Abaqus, many of them without a message.
+
+* **Joined couplings and rigid bodies pass moments.** Two couplings or rigid bodies whose
+  reference nodes are joined by something that also ties their rotations (`*MPC` `BEAM` or
+  `TIE`, a `BEAM` or `WELD` connector, a rigid body or another coupling) were often held
+  together as if by a ball joint, mostly without a warning. They now turn together, as in
+  Abaqus. Joints that leave the rotations free in Abaqus, such as `*MPC` `PIN`, still do.
+  Couplings of large surfaces that share a reference node or have joined ones, on which CalculiX
+  printed a warning without end or gave results several per cent off, are now solved exactly
+  and fast.
+* **Ties as Abaqus 2026 makes them.** How a tie joins two meshes that do not match, what happens
+  to a tied surface that reaches beyond the other one, how a shell skin is tied to a solid, and
+  which boundary conditions on tied or coupled nodes Abaqus ignores: all four were read from
+  Abaqus runs and are converted that way. Kinds of elements that were not run follow the same
+  rules by analogy, and the note on a tie says so. The converter now also decides ties of plane,
+  axisymmetric and membrane elements itself, and ties to rigid bodies. Ties of quadratic
+  elements, which it decided already, now use Abaqus' averaging too.
+* **Springs, dashpots, shells and contact, corrected after the Abaqus runs.** Springs and
+  dashpots of axisymmetric models were 180 times too stiff. Supports and loads on shells with a
+  section `OFFSET` acted at the middle of the shell instead of at its nodes. An initial
+  `*CLEARANCE` was ignored for node-to-surface contact pairs, Abaqus' default. Beams generated
+  with `*ELGEN` could bend about the wrong axis. None of these gave a message. Dashpots in
+  static steps, which CalculiX ignores, are now warned of.
+* **Buckling and frequency steps.** CalculiX gives exactly twice the right buckling factor for
+  six common plane and axisymmetric elements, such as `CPS4` and `CAX8R`. The converter now
+  corrects that, or warns where a model mixes them with other elements. It also asks CalculiX
+  for a tighter accuracy: with its default, CalculiX could miss a buckling factor or give one a
+  few per cent off. In some cases CalculiX gets the effect of a pressure (buckling and
+  frequency steps) or of springs (buckling steps) wrong. It can also get a later step wrong.
+  The converter then warns and says what helps. Where the results can be far off, it marks them
+  as reduced physics: CalculiX does not solve all the physics of the deck.
+* **Sets reach CalculiX whole.** A set of regularly numbered elements or nodes is written as a
+  range, which a few CalculiX features misread: `*MODEL CHANGE` then removed or added only the
+  first and the last element of the set, without a message. For these features the converter
+  now lists every member.
+* **Supports stay at rest in modal steps.** A displacement given as a boundary condition in a
+  modal dynamic step, or in the frequency step before a modal or steady-state step, moved the
+  support in CalculiX. Abaqus ignores the value and holds the support, and so does the converted
+  deck now. The frequencies do not change.
+* **Also new.** Plane and axisymmetric models whose springs end at a loose node now run. Mass
+  scaling that changes between Abaqus/Explicit steps, and water levels that cut through an
+  element, are now converted.
+* **Using the converter.** `--brief` gives short messages. The new option
+  `--offset-at-midsurface` converts shells with an offset the earlier way, marked as reduced
+  physics. The report says where CalculiX prints reactions and stresses differently from
+  Abaqus. A deck now converts to the same cards on every Python version: Python 3.12 and later
+  round sums differently, which could change the last digits of tie weights and coupling
+  equations, or which of several equally good equations was written.
+* **Tested on both CalculiX versions and on real decks.** The validation suite has grown from
+  164 to 195 checks and runs on ccx 2.23 and 2.24, with 1,448 unit tests beside it. Of the 1,052
+  public Abaqus decks the tests use, the 468 that are run in ccx give the same outcome on both
+  versions: 247 solve (181 of them the deck's own physics) and 221 mesh-only decks are accepted.
+  None of the 467 decks that 1.8.1 ran gives another result. One more deck solves: CalculiX
+  stopped on a boundary condition that Abaqus ignores.
+* **Upgrading from 1.8.1: results.** Results change, on purpose, for the decks below; earlier
+  conversions of them are worth checking again. Decks with
+  * joined couplings or rigid bodies, which now pass moments;
+  * ties across unlike meshes, also tetrahedra or wedges on bricks (other averaging,
+    overhanging nodes tied), and shell skins that lie half their thickness off a solid;
+  * boundary conditions on tied or coupled nodes, which are left out with a warning where
+    Abaqus ignores them;
+  * springs, dashpots or connectors in axisymmetric models;
+  * springs between tied or coupled nodes in steps that prescribe a displacement;
+  * shells with a section `OFFSET` (`--offset-at-midsurface` gives the earlier conversion);
+  * beams generated with `*ELGEN` that name a node for the direction of their section;
+  * `*MODEL CHANGE` on a set, or on an element that is removed twice, and `*MPC` `PLANE` or
+    `STRAIGHT` on a set;
+  * `*CLEARANCE`: all contact pairs of such a deck are now written surface to surface;
+  * buckling of models of the six plane and axisymmetric elements above: the factors are half
+    the earlier ones, and the static results printed before the modes are those of twice the
+    load;
+  * other buckling steps, where CalculiX's default accuracy missed a factor or gave a wrong one;
+  * a boundary value other than zero in a modal dynamic step, or in the frequency step before
+    a modal or steady-state step, and `*BOUNDARY, FIXED` in a frequency, modal dynamic or
+    steady-state step after a step that moved the node;
+  * mass scaling that changes between steps, and hydrostatic pressures whose zero level cuts
+    through an element.
+* **Upgrading from 1.8.1: scripts, flags and run time.** In axisymmetric models whose deck
+  prints reactions (`RF`) to the `.dat` file, the `--run` digest now gives those of the whole
+  ring, 180 times the earlier numbers. More decks get a warning or are marked as reduced physics
+  (pressure, springs or a temperature change in buckling steps, pressure in frequency steps,
+  dashpots in static steps, static steps after a buckling or frequency step), so `--strict`
+  fails on some decks it passed before. Buckling steps take longer, for the tighter accuracy.
+  Converting very large joined couplings takes longer: about half a minute for 50,000 nodes.
+
+### Changes by area
+
+The same changes in more words, grouped; each bullet is one change as it was made.
+
+#### Couplings and rigid bodies
 
 * **Parts coupled to one reference point, or to joined ones, now turn together.** When the
   reference nodes of two couplings or rigid bodies are joined, by `*MPC`, another rigid body or
@@ -27,6 +122,17 @@ entries. The GitHub release notes use the same section. A version with many chan
   converter now writes large couplings as many short equations, which are exact, and which
   CalculiX also solves much faster where something besides loads acts on the reference node: two
   surfaces of 5,000 nodes each take 10 to 17 seconds.
+* **Springs between tied or coupled nodes in steps that prescribe a displacement.** CalculiX starts
+  a step that it solves in one go from the state that the prescribed values alone give, and takes
+  the force of a two-node spring from its length in that state. Equations, such as those of joined
+  couplings, can move a tied node there a hundred times as far as the solution does, and the
+  spring's force was then wrong, without a message. Such a spring is now written in a form that is
+  exact in these steps. In a deck that also has a step with `NLGEOM`, a buckling step or a dynamic
+  step, where that form does not hold, the spring stays as it is: the converter warns, names the
+  steps and marks the results as reduced physics.
+
+#### Ties, and boundary conditions on tied or coupled nodes
+
 * **More ties are decided by the converter, and boundary conditions on tied nodes no longer
   loosen them.** Ties of membrane skins, of solid parts whose tied nodes a shell or membrane
   shares, and of plane and axisymmetric parts are now written as equations too, and so are ties
@@ -36,17 +142,35 @@ entries. The GitHub release notes use the same section. A version with many chan
   now moves with that body: CalculiX's own tie left such a joint open when the body was the slave,
   and followed a turning body only linearly when it was the master. The warning that printed
   reaction forces are short at a tie's master nodes now names only nodes that something is tied to.
-* **Element and node sets reach every CalculiX feature whole.** The converter writes a set whose
-  numbers form a regular series as a range, a form that a few CalculiX features do not read
-  correctly. Removing or adding the elements of such a set with `*MODEL CHANGE` changed only the
-  first and the last element, without a message; a set of nodes kept in a plane or on a straight
-  line, and design variables or responses of plane and shell models, lost most of their nodes; a
-  submodel stopped; and a rigid body given by an element set could crash CalculiX at random, most
-  often on Windows. The converter now lists the members of the sets these features use.
-  Two more faults of the same cards are cured: an element that `*MODEL CHANGE` removes twice (it is
-  in two of the sets named, or was removed in an earlier step) came back, and CalculiX crashed
-  on a set of nodes kept in a plane whose first three nodes lie on one line. Results of earlier
-  conversions with `*MODEL CHANGE` on a set are worth checking again.
+* **Ties across unlike meshes now have the weights measured on Abaqus 2026.** Abaqus joins two
+  meshes that do not match by averaging the coarser side over each slave face; its manual does not
+  say how. The rule was read from Abaqus runs with `C3D8`, `C3D10`, `C3D20`, `S4` and `CPE4` elements,
+  and the converter now writes it for every kind of tie it writes as equations, for the others by
+  analogy; the note on each tie says which. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
+  axisymmetric elements, of membranes, and of parts that share the tied nodes with a shell or have a
+  local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
+  to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
+  the same nodes change too: Abaqus averages there, and a merged mesh is the less exact of the two.
+* **A tied surface that reaches a little beyond its master stays tied to its edge.** Abaqus ties all
+  nodes of a slave face of which a good part lies on the master, also those beyond the master's edge,
+  which then follow the slope of the master's last element. The converter left them free, so the
+  joint opened there. It now does as Abaqus 2026 did in test runs: a face of which half or more lies
+  on the master is tied whole.
+* **Shell skins tied to a solid across unlike meshes or a gap follow Abaqus.** A shell drawn at its
+  middle surface lies half its thickness off the solid it is tied to, and Abaqus ties the shell's
+  side, not its middle: the shell's rotation moves the joint. The converter now writes that tie
+  itself, with the averaged weights, where CalculiX's own tie was 0.5 to 12 % off (a coarse skin, a
+  small gap). On matching meshes CalculiX's tie was already right and stays.
+* **Boundary conditions that Abaqus ignores are now left out, with a warning.** Where an equation, a
+  coupling or a tie already decides how a node moves, Abaqus drops a boundary condition given for
+  the same direction and mentions it only as a warning. The converter kept most of these conditions,
+  which made the model stiffer than Abaqus' (a prescribed displacement of 0.001 was applied, Abaqus
+  gave 0), and CalculiX stopped on those of coupled nodes. They are now left out, as in test runs
+  of Abaqus 2026 (some kinds by analogy with these), and the warning says which ones and how to write them so that they hold. A tied
+  node that follows a single node of the other part keeps its condition, as in Abaqus.
+
+#### Buckling, frequency and modal steps
+
 * **Buckling under pressure is flagged, and CalculiX is asked for accurate buckling factors.**
   Abaqus lets a pressure turn with the surface as the structure buckles, CalculiX's `*BUCKLE`
   does not, and no CalculiX input adds the effect, so the factors can be far off (a closed ring
@@ -83,16 +207,29 @@ entries. The GitHub release notes use the same section. A version with many chan
   also change with the size of the load. The converter now warns, marks the results as reduced
   physics, and says when half the stiffness gives the right factors, what to write for a nonlinear
   spring and how to check the rest.
-* **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
-  only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
-  CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
-  coupling or an equation moves such a node, it warns before the run and names what to hold.
+* **Supports stay at rest in modal steps.** Abaqus ignores a displacement or acceleration given as a
+  boundary condition in a `*MODAL DYNAMIC` step, as in a mode-based `*STEADY STATE DYNAMICS` step:
+  a support moves only through `*BASE MOTION`. In a `*FREQUENCY` step it ignores the size of the
+  value and holds the node. CalculiX moved the support by either value in the modal or
+  steady-state step, without a message: the end of a bar that Abaqus holds went to the prescribed
+  0.01. The converter now writes these values as zero, and says so. It does the same for
+  `*BOUNDARY, FIXED` in a frequency, modal dynamic or steady-state step, for which CalculiX
+  takes the node's displacement at the end of an earlier step.
+  The frequencies do not change, and static steps before and after keep their values. This
+  follows Abaqus' manual; no Abaqus run has such a value.
+
+#### Springs, dashpots, shells and contact
+
 * **Springs and dashpots in axisymmetric models have their right stiffness.** In Abaqus the
   stiffness of a spring in such a model is that of the whole ring. CalculiX models a slice of two
   degrees and scales loads and masses to it, but not springs and dashpots, so they were 180 times
   too stiff, without a message. The converter now scales them. This was found by running the same
   small decks in Abaqus 2026 and in CalculiX. Results of earlier conversions of axisymmetric
   models with springs, dashpots or connectors are worth checking again.
+* **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
+  only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
+  CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
+  coupling or an equation moves such a node, it warns before the run and names what to hold.
 * **Supports and loads on shells with an offset act at the nodes.** With a section `OFFSET`, Abaqus puts the nodes
   on a surface beside the middle of the shell, and a support or a force along the shell acts there, so it also bends
   the shell. CalculiX took them at the middle: a strip pinned at both ends bent 2.5 times too far, as if it had no
@@ -109,55 +246,50 @@ entries. The GitHub release notes use the same section. A version with many chan
   without a message for the pairs that Abaqus treats node to surface, its default. The converter now writes
   the pairs of such a deck as surface to surface. Where that is not possible it leaves the card out and says
   so.
-* **Beams generated with `*ELGEN` keep their section's direction.** An extra node on a beam's element
-  line says which way its section points. The converter also raised that node's number from element to
-  element, as Abaqus does only with `ALL NODES`, so generated beams could bend about the wrong axis, or lose
-  the direction with a warning.
 * **Dashpots in static steps are reported.** In Abaqus a dashpot also slows down a static step, for which it
   is often used. CalculiX ignores dashpots there without a message, so an unstable model may behave
   differently and a slowly loaded one move too far. The converter now warns and names a way to get them:
   a slow dynamic step with hardly any mass.
+
+#### Reading the deck, loads and mass
+
+* **Element and node sets reach every CalculiX feature whole.** The converter writes a set whose
+  numbers form a regular series as a range, a form that a few CalculiX features do not read
+  correctly. Removing or adding the elements of such a set with `*MODEL CHANGE` changed only the
+  first and the last element, without a message; a set of nodes kept in a plane or on a straight
+  line, and design variables or responses of plane and shell models, lost most of their nodes; a
+  submodel stopped; and a rigid body given by an element set could crash CalculiX at random, most
+  often on Windows. The converter now lists the members of the sets these features use.
+  Two more faults of the same cards are cured: an element that `*MODEL CHANGE` removes twice (it is
+  in two of the sets named, or was removed in an earlier step) came back, and CalculiX crashed
+  on a set of nodes kept in a plane whose first three nodes lie on one line. Results of earlier
+  conversions with `*MODEL CHANGE` on a set are worth checking again.
+* **Beams generated with `*ELGEN` keep their section's direction.** An extra node on a beam's element
+  line says which way its section points. The converter also raised that node's number from element to
+  element, as Abaqus does only with `ALL NODES`, so generated beams could bend about the wrong axis, or lose
+  the direction with a warning.
 * **Mass scaling that changes during an Abaqus/Explicit analysis is converted.** Before, one later
   `*FIXED MASS SCALING` card on a part of the model made the converter drop all mass scaling. Parts that
   the later card does not name now keep their scaled mass, as in Abaqus, and masses that change from step to
   step are switched on and off with extra point masses.
+* **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
+  used to be left out. It is now converted, on hexahedra with the same forces as in Abaqus.
+
+#### Output and using the converter
+
 * **Comparing reactions and stresses with Abaqus.** ccx prints some of them differently: reactions without the
   loads on the supports themselves, stress components in axes that do not turn with the material. The report and the
   `--run` digest now say so where it applies, and the digest gives the reactions of the whole ring in axisymmetric
   models.
-* **Water levels inside an element.** A hydrostatic pressure (`HP`) whose zero level cuts through element faces
-  used to be left out. It is now converted, on hexahedra with the same forces as in Abaqus.
 * **`--brief` is now brief.** Many of the messages converted decks print most were one long
   sentence each, so `--brief` could not shorten them. The most frequent ones now open with a
   short sentence that says what was done, with the detail after it. Messages that
   `--brief` now cuts earlier keep what ccx does, or what helps, in that sentence. The full report
   says the same as before, and no converted card changes.
-* **Ties across unlike meshes now have the weights measured on Abaqus 2026.** Abaqus joins two
-  meshes that do not match by averaging the coarser side over each slave face; its manual does not
-  say how. The rule was read from Abaqus runs with `C3D8`, `C3D10`, `C3D20`, `S4` and `CPE4` elements,
-  and the converter now writes it for every kind of tie it writes as equations, for the others by
-  analogy; the note on each tie says which. New are ties of quadratic elements (`C3D10`, `C3D20`), of plane and
-  axisymmetric elements, of membranes, and of parts that share the tied nodes with a shell or have a
-  local coordinate system there. They were tied node by node, which gave stresses 1 to 9 % off next
-  to the joint under a uniform pull; that pull is now exact. Tetrahedra or wedges tied to bricks on
-  the same nodes change too: Abaqus averages there, and a merged mesh is the less exact of the two.
-* **A tied surface that reaches a little beyond its master stays tied to its edge.** Abaqus ties all
-  nodes of a slave face of which a good part lies on the master, also those beyond the master's edge,
-  which then follow the slope of the master's last element. The converter left them free, so the
-  joint opened there. It now does as Abaqus 2026 did in test runs: a face of which half or more lies
-  on the master is tied whole.
-* **Shell skins tied to a solid across unlike meshes or a gap follow Abaqus.** A shell drawn at its
-  middle surface lies half its thickness off the solid it is tied to, and Abaqus ties the shell's
-  side, not its middle: the shell's rotation moves the joint. The converter now writes that tie
-  itself, with the averaged weights, where CalculiX's own tie was 0.5 to 12 % off (a coarse skin, a
-  small gap). On matching meshes CalculiX's tie was already right and stays.
-* **Boundary conditions that Abaqus ignores are now left out, with a warning.** Where an equation, a
-  coupling or a tie already decides how a node moves, Abaqus drops a boundary condition given for
-  the same direction and mentions it only as a warning. The converter kept most of these conditions,
-  which made the model stiffer than Abaqus' (a prescribed displacement of 0.001 was applied, Abaqus
-  gave 0), and CalculiX stopped on those of coupled nodes. They are now left out, as in test runs
-  of Abaqus 2026 (some kinds by analogy with these), and the warning says which ones and how to write them so that they hold. A tied
-  node that follows a single node of the other part keeps its condition, as in Abaqus.
+* **The same deck on every version of Python.** Python 3.12 and later round the sum of a list of
+  numbers differently. Where a conversion chooses among equal values, such as the equal shares of
+  a symmetric coupling, that could change which equations it wrote. The converter now adds numbers
+  the same way on every version and takes the first of equal values in a fixed order.
 
 ### Details
 

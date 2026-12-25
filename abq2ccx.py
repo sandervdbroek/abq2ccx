@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.8.2.dev0"
+__version__ = "1.9.0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
