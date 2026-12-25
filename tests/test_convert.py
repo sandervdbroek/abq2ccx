@@ -5515,6 +5515,22 @@ def test_kinematic_rotation_only_coupling_with_things_on_a_joined_node():
     body, conv, _ = convert_str(native + "*Node\n301,5,1,0\n*MPC\nBEAM, 301, 100\n"
                                 + spring.format("70, 200\n71, 100\n72, 301\n") + step)
     assert not held(body) and left not in conv.reduced_physics
+    # ... but under NLGEOM ccx can stop where the turn is large (probed): said so, without a flag, as what ends is right
+    far = "holds its turn about the shells' normal, as ccx's shells have no drilling stiffness"
+    axial = "*Node\n400,9,3,0\n*Element, type=SPRINGA, elset=Y\n73, 200, 400\n*Spring, elset=Y\n\n60.\n*Boundary\n400,1,3\n"
+    other = native.replace("200,2.5,0.5,0", "200,2.5,0.9,0")
+    linear = step.replace(", nlgeom", "")
+    for more, steps, two, said in ((spring.format("70, 100\n") + axial, step, True, True),
+                                   (spring.format("70, 100\n") + axial, linear, True, False),
+                                   ("*Boundary\n100,1,3\n" + axial, step, True, True),
+                                   (spring.format("70, 200\n") + axial, step, False, False), ("", step, False, False)):
+        for link in ("*MPC\nBEAM, 200, 100\n", "*Nset, nset=RT\n200\n*Rigid Body, tie nset=RT, ref node=100\n"):
+            body, conv, rep = convert_str(other.replace("*MPC\nBEAM, 200, 100\n", link) + more + steps)
+            text = " ".join(rep.text().split())
+            assert (far in text) == ("holds the displacements of nodes 100 and 200" in text) == said, (more, link)
+            assert not conv.reduced_physics
+            # the converter holds the turn where no second node does
+            assert [l.split(",")[1:] for l in held(body) if l != "400,1,3"] == ([] if two else [["3", "3"]]), (more, link)
     # a node of the shell tied to it may: not held, and said so in the steps in which ccx can stop
     for steps, said in ((step, True), (step.replace(", nlgeom", ""), False)):
         body, conv, rep = convert_str(native + "*MPC\nTIE, 200, 2\n" + steps)
@@ -7257,6 +7273,11 @@ def test_steps_that_start_from_a_prescribed_motion():
         n, g = conv.geom.elements[32][1]
         reach = math.dist(conv.geom.nodes[n], conv.geom.nodes[g]) / 5.0 / A.Converter.LINE_REACH
         assert abs(reach - (A.Converter.LINE_REACH if starts else 1.0)) < 1e-6, (steps, reach)
+        # ... which the .frd file shows too: said so, with how far (100 times the model's size, or 10,000)
+        assert f"up to {'10000' if starts else '100'} times its size away (node {g};" in text and "as a dot" in text
+    # held a model's size away, the nodes are not worth a word
+    _, conv, rep = convert_str(model + lin + load + end)
+    assert conv._held_far and "as a dot" not in rep.text()
     # every step linear: the line; a temperature on DOF 11 is no motion
     _, conv, rep = convert_str(model + lin + move + end + freq + end)
     assert conv._moved_starts == [1] and conv.geom.elements[31][1][1] > 3 and not conv.reduced_physics

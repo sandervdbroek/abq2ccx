@@ -13899,6 +13899,23 @@ class _Mesh:
         states = self.steps.states(entries, skip=self.steps.lc2, blocks=blocks, at=at)
         self._moved_starts = [no for no, st in enumerate(states, 1) if no in linear and any(st.values())]
 
+    def _note_far_nodes(self) -> None:
+        """Say where the held nodes of springs and dashpots lie, if far outside the model (_held_far)."""
+        nodes, span = self.geom.nodes, self._model_span()
+        own = [nodes[n] for n in self._deck_ids[0] if n in nodes]
+        far = [n for n in sorted(self._held_far) if n in nodes]
+        if not own or not far or span <= 0.0:
+            return
+        mid = tuple(0.5 * (min(p[k] for p in own) + max(p[k] for p in own)) for k in range(3))
+        away = {n: vnorm(vsub(nodes[n], (mid[0], mid[1], mid[2]))) / span for n in far}
+        n = max(far, key=lambda m: away[m])
+        if away[n] < 10.0:
+            return
+        self.report.note(f"{len(far)} new node(s) that hold springs' or dashpots' other ends lie outside the model, up to "
+                         f"{away[n]:.0f} times its size away (node {n}; so far that a large motion does not reach "
+                         f"them). They are in the .frd file too: a viewer that fits its view to all nodes shows the "
+                         f"model as a dot. Zoom in on the model, or hide those nodes.", once=True)
+
     def _held_reach(self) -> float:
         """How far away a rotation's or a connector component's helper is held (_moved_starts)."""
         return self._model_span() * (self.LINE_REACH if self._moved_starts else 1.0)
@@ -36471,7 +36488,8 @@ class _Constraints:
         a member's rotations have a BC or another user, the reference node's rotations a user
         other than BCs, moments and such joints, two held nodes hold the turn, or an ORIENTATION's axes are
         not known; warned under NLGEOM where a rigid link leads from its reference node to one that an
-        *MPC PIN or an equation ties to an element's node (ccx converges slowly there); refused (warned) where the deck holds such a direction in some steps only and the hold
+        *MPC PIN or an equation ties to an element's node (ccx converges slowly there), and where two held
+        nodes hold the turn (ccx can stop there at large rotations); refused (warned) where the deck holds such a direction in some steps only and the hold
         needs an *EQUATION.  A moment along it is warned: Abaqus' shells resist it through their drilling
         stiffness."""
         per: "OrderedDict[int, List[Tuple[Block, List[Tuple[List[int], set]], object]]]" = OrderedDict()
@@ -36573,7 +36591,7 @@ class _Constraints:
                                   any(e[d - 4] for d in turns)]
             basis = null_space(rows + null_space(axes) + always)
             # (two held nodes on a rigid link hold its turn)
-            held = [vsub(self.geom.nodes[m], self.geom.nodes[n]) for i, n in enumerate(pins) for m in pins[:i]
+            held = [(m, n) for i, n in enumerate(pins) for m in pins[:i]
                     if any(rigid and n in ns and m in ns for ns, t, rigid in joins if t is None or t)]
             if basis and free and native and not all(self._along_axis(q) for q in basis):
                 unsure.append(ref)              # (no equation may name those DOFs 4-6)
@@ -36583,8 +36601,19 @@ class _Constraints:
                            if typ.upper().startswith(("B", "PIPE", "FRAME")) for n in conn):    # (those resist it)
                     unsure.append(ref)
                 continue
-            if not basis or any(vnorm(vcross(arm, q)) > 1e-9 * vnorm(arm) for arm in held for q in basis) or \
-                    any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
+            if not basis or any(abs(vdot(e, q)) > 1e-9 for e in loose for q in basis):
+                continue
+            arms = [(m, n, vsub(self.geom.nodes[m], self.geom.nodes[n])) for m, n in held]
+            pair = next((sorted((m, n)) for m, n, arm in arms if any(vnorm(vcross(arm, q)) > 1e-9 * vnorm(arm) for q in basis)), None)
+            if pair:
+                if any(st.nlgeom for st in self.steps.steps):
+                    self.report.warn(f"Kinematic coupling of rotations only of shell nodes on reference node {ref}: only what "
+                                     f"holds the displacements of nodes {pair[0]} and {pair[1]} (springs, conditions, constraints) "
+                                     f"holds its turn about the shells' normal, as ccx's shells have no drilling stiffness. Under "
+                                     f"NLGEOM ccx can stop there where the reference node turns far (probed: exit code 201 at "
+                                     f"0.3 rad, \"max. # of increments reached\" or \"too many cutbacks\", with more increments "
+                                     f"too; steps up to 0.25 rad ended). The constraints are right. A *BOUNDARY that holds that "
+                                     f"rotation of the reference node gets ccx through, but is another model.", once=True)
                 continue
             if any(abs(vdot(q, ax)) > 1e-9 for q in basis for ax in some) and \
                     not all(self._along_axis(q) for q in basis):
@@ -62539,6 +62568,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations
         deck = self._hold_plane_springs(blocks, deck)   # likewise
         self._warn_plane_bodies(deck)           # after it: it names the nodes on such a body
+        self._note_far_nodes()
         self._warn_knot_equations(blocks, deck)     # after _settle_dependents: the terms as written
         self._warn_offset_knot_equations(blocks, deck)
         self._warn_modal_knot_mpcs(blocks, deck)
