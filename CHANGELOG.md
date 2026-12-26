@@ -612,7 +612,9 @@ entries. The GitHub release notes use the same section. A version with many chan
     load too (a folded shell: a factor 3 % off; a rigid end: 3.6 %);
   * after an acceleration, the default type, the supports take no new value and `OP=NEW` does not release them: a
     static step to 0.03 stayed at 0.01, and a `*FREQUENCY` step without a support still held it (58.96 Hz for 38.26).
-    A later steady-state step from 0 Hz gives NaN where a value comes back;
+    A later steady-state step from 0 Hz gives NaN where a value comes back. And `OP=NEW` with the same supports puts
+    them in another order than the last `*FREQUENCY` step had them in: a later base motion, of either type and in any
+    direction, moves the model by the wrong columns of that step's matrices (a bar 0.35 off where it moves by 0.01);
   * on a `TIME=TOTAL TIME` amplitude the base goes on moving, in static steps too, until an `OP=NEW` removes the
     supports.
 
@@ -620,23 +622,26 @@ entries. The GitHub release notes use the same section. A version with many chan
   one about x, y, z at a corner of shells or beams and at the reference node of a coupling or rigid body. A shell's is
   set anew in each step.
 
-  Where one of these would act, the later step now ends it, with cards that leave the steps after it as they were:
+  Where one of these would act, the later step now ends it:
   * a `*BUCKLE` step, a steady-state step and a `*MODAL DYNAMIC` step get the displaced supports at 0 (not a
     `*MODAL DYNAMIC` step right after a general one, which goes on from that step's state, nor in a direction in which
     conditions ccx adds itself go on moving: they would move against these supports);
-  * after an acceleration, where a value would come back or a static or `*FREQUENCY` step changes or releases a support,
+  * after an acceleration, where a value would come back, a static or `*FREQUENCY` step changes or releases a support, or
+    the `OP=NEW` of a static or `*BUCKLE` step would spoil a base motion that follows before the next `*FREQUENCY` step,
     the step starts with a base motion of 0, which also makes the supports ordinary ones again. Before a step with mass
     and with direct modal damping in a `HARMONIC=NO` step, where ccx takes a base motion of 0 for a motion too, the
     supports follow at 0;
   * a base motion in one direction leaves the others alone, and the boundary conditions ccx adds itself keep their type.
     They get a base motion of 0 only in a steady-state step after an `NLGEOM` step and a base motion in that direction,
-    which holds them still (a rigid end after a large rotation: 1 % off without it);
+    which holds them still (a rigid end after a large rotation: 1 % off without it; a folded shell in a `HARMONIC=NO`
+    step with Rayleigh damping: 0.2 %);
   * after a base motion given as a displacement, `OP=NEW` would take rigid bodies, couplings, `*MPC` constraints, trusses
     and corners of shells and beams apart, as the conditions ccx holds them with have become ordinary ones. A
     steady-state step from above 0 Hz right before such a `*FREQUENCY` or `*STATIC` step now starts with an
     acceleration of 0, which protects them, where the step gives the supports of that direction as they are. It stands
-    next to a base motion of that step's own in another direction as well. The supports keep its type too, so it is
-    written only where no later step gives them a new value or releases them before that type can be ended.
+    next to a base motion of that step's own in another direction as well. The supports keep its type too: a later step
+    that gives them a new value or releases them is flagged. For trusses in DOF 2, where ccx can be right without it, it
+    is written only where no such step follows before that type can be ended.
 
   Warned, reduced physics, where ccx has no cure and its result is wrong or can be:
   * `OP=NEW` in such a model after a base motion given as a displacement without that acceleration of 0, or where
@@ -645,11 +650,14 @@ entries. The GitHub release notes use the same section. A version with many chan
     DOF 2: they can then turn freely, and round-off decides whether a static step comes out right. On macOS the
     same small model was right as given, up to 88 times too far with its nodes moved by 1E-9, and up to 3E12 times with
     its trusses in another order;
+  * a base motion after an acceleration and an `OP=NEW` that changed the order of the supports, where a base motion of 0
+    before that `OP=NEW` would take such a model apart. A `*FREQUENCY` step right before it clears that;
   * between an acceleration and such an `OP=NEW`: a `*MODAL DYNAMIC` step where a value would come back, a steady-state
     step from 0 Hz, and a static step with new values in that direction;
   * a `*BUCKLE` step after an acceleration, where a value is new or would come back; one after a base motion on a
     `TIME=TOTAL TIME` amplitude that was an acceleration or acts on such a model, which is right only where all of the
-    model moves (its supports stay as they are: at 0 they turned a factor of 486.3 into 1053); and one after an
+    model moves (its supports stay as they are: at 0 they turned a factor of 486.3 into 1053), and after which the
+    general steps start from the moved model too and ccx can stop; and one after an
     `NLGEOM` step and then a base motion, in a model with shells or beams with corners, or a rigid body, kinematic
     coupling or `*MPC` BEAM whose reference node may turn, or for a rigid link (`*MPC` LINK) in the direction its two
     nodes lie farthest apart in. A `*FREQUENCY` step right before the `*BUCKLE` step clears the last;
@@ -672,6 +680,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   `ssd_after_base_beam_angle_displacement`, `ssd_after_base_beam_angle_acceleration`,
   `ssd_after_base_body_nlgeom_op_new_acceleration`, `ssd_after_base_body_dynamic_displacement`,
   `ssd_after_base_body_op_new_displacement`, `ssd_after_base_body_direct_damping_displacement`,
+  `ssd_after_base_body_released_later_displacement`, `ssd_after_base_bar_reordered_acceleration`,
   `ssd_after_base_body_two_directions_acceleration`, `ssd_after_base_trusses_op_new_displacement` and
   `ssd_after_base_body_total_time_buckle_displacement`.
 * **`*BUCKLE` and `*FREQUENCY, PERTURBATION` steps after a `*MODAL DYNAMIC` step and steady-state steps.** ccx takes the

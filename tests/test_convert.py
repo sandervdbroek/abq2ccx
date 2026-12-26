@@ -8313,8 +8313,10 @@ def test_base_motion_ends_only_in_its_own_direction():
 
 def test_base_motion_ends_without_velocities_or_prescribed_motion():
     # a base motion card of 0 leaves velocities for a step with mass, and direct modal damping stops at it in a HARMONIC=NO
-    # step.  It holds ccx's own SPCs still in other steady-state steps after an iterated one, and keeps their type.  In both of
-    # the first ccx's own SPCs can do the same on their own: a flag, a warning
+    # step.  So none is written in those two, though what an iterated step missed on ccx's own SPCs can do the same without
+    # it: a flag for the step with mass, a warning for the HARMONIC=NO step.  Other steady-state steps after an iterated one get
+    # one, which holds ccx's own SPCs still and keeps their type, but for an acceleration's in a HARMONIC=NO step: ccx takes none
+    # there, and a displacement leaves OP=NEW free to remove them
     freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
     dynamic, modal = "*Step\n*Dynamic, direct\n0.001, 0.003\n*End Step\n", "*Step\n*Modal Dynamic\n0.001, 0.01\n*End Step\n"
     started, may = "step started from the motion of a *BASE MOTION step", "ccx may start it from the velocities"
@@ -8336,7 +8338,9 @@ def test_base_motion_ends_without_velocities_or_prescribed_motion():
             for damping, count in (("*Modal Damping\n1, 3, 0.02\n", 0), ("", 0), ("*Modal Damping, rayleigh\n1, 3, 1., 1e-5\n", 1)):
                 other = "*Step\n*Steady State Dynamics, harmonic=NO\n1., 10., 2, 1., 10, 0., 1.\n" + damping + "*Cload\n3, 2, 1.\n*End Step\n"
                 body, reduced, text = _base_run(start + other, ver)
-                assert _step(body, 4).count(BASE_ENDS) == (count if kind == "DISPLACEMENT" else 0) and not reduced
+                assert (BASE_ENDS + BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == bool(count) and not reduced
+                assert _step(_base_run(start + other + freq.format(BASE_NEW), ver)[0], 4).count(BASE_ENDS) == (
+                    count if kind == "DISPLACEMENT" else 0)
                 stop = "step 4, HARMONIC=NO, after an NLGEOM step and a *BASE MOTION step: ccx may stop in it"
                 assert (stop in text) == (not count) and stop not in _base_run(start + freq.format("") + other, ver)[2]
                 # a support pushed before: at 0, after an acceleration behind a base motion of 0; ccx's own SPCs still move then
@@ -8403,7 +8407,8 @@ def test_base_motion_acceleration_of_0_protects_ccx_own_conditions():
 
 
 def test_base_motion_next_to_op_new_in_its_step():
-    # ccx reads the cards in order: an acceleration ahead of the step's OP=NEW gives ccx's own SPCs its type before that acts
+    # ccx reads the cards in order: an acceleration ahead of the step's OP=NEW gives ccx's own SPCs its type before that acts.
+    # Behind it they are gone after an earlier displacement, and after an acceleration the supports are in another order
     freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
     push = "*Step\n*Static\n*Boundary\n4, 1, 1, 0.01\n*End Step\n"
     for ver in ("2.23", "2.24"):
@@ -8411,7 +8416,7 @@ def test_base_motion_next_to_op_new_in_its_step():
             start = _base_body() + push + freq.format("") + base.format("1.", 1, before) + ssd
             step = base.format("1.", 1, kind)
             card = "*Base Motion" + step.split("*Base Motion")[1].split("*End")[0]
-            for order, flagged in ((card + BASE_NEW, kind == "DISPLACEMENT"), (BASE_NEW + card, before == "DISPLACEMENT")):
+            for order, flagged in ((card + BASE_NEW, kind == "DISPLACEMENT"), (BASE_NEW + card, True)):
                 reduced = _base_run(start + step.replace(card, order), ver)[1]
                 assert (BASE_FLAG in reduced) == flagged, (before, kind, order)
 
@@ -8524,6 +8529,86 @@ def test_base_motions_in_two_directions_before_op_new():
                 assert _base_run(start + base.format("0.", second, "DISPLACEMENT") + freq.format(new), ver)[1] == [BASE_FLAG]
 
 
+def test_base_motion_after_op_new_that_reorders_the_supports():
+    # OP=NEW leaves the SPCs of the acceleration type in front and adds the others behind them, and a base motion finds an SPC's
+    # column in the matrices of the last *FREQUENCY step by its place: a displacement of 0 at the start of the step with the
+    # OP=NEW, so that it removes all, but only where a base motion comes before the next *FREQUENCY step
+    freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
+    model = MODAL.split("*Step")[0]
+    new = "*Boundary, op=NEW\n" + model.split("*Boundary\n")[1]
+    static = "*Step\n*Static\n{}*Cload\n3, 2, 1.\n*End Step\n"
+    buckle = "*Step, perturbation\n*Buckle\n2\n{}*Cload\n3, 1, -1.\n*End Step\n"
+    order = "after an acceleration OP=NEW puts the supports in another order"
+    for ver in ("2.23", "2.24"):
+        for d in (2, 3):
+            start, want = model + freq.format("") + base.format("1.", d, "ACCELERATION"), BASE_ENDS + BASE_ZERO.format(d, "DISPLACEMENT")
+            for last in (base.format("1.", k, kind) for k in (1, d) for kind in ("DISPLACEMENT", "ACCELERATION")):
+                for step in (static, buckle):
+                    body, reduced, text = _base_run(start + step.format(new) + last, ver)
+                    assert want in _step(body, 3) and body.count(BASE_ENDS) == 1 and not reduced and order not in text, (d, step, last)
+                    # further steps between, the same supports or none
+                    for more in (static.format(new), static.format(""), ssd):
+                        body, reduced, _ = _base_run(start + step.format(new) + more + last, ver)
+                        assert want in _step(body, 3) and not reduced, (d, step, more)
+                    # the modes stored again, no base motion after it, no OP=NEW: the cards as they are
+                    for deck in (step.format(new) + freq.format("") + last, step.format(new), step.format(new) + ssd, step.format("") + last):
+                        body, reduced, text = _base_run(start + deck, ver)
+                        assert "ABQ2CCX_ZERO" not in body and not reduced and order not in text, (d, deck)
+        # not where OP=NEW leaves the order as it was: the direction's supports first
+        flat = "1, 1, 1\n4, 1, 1\n5, 1, 1\n1, 2, 3\n4, 3, 3\n"
+        for given, count in ((flat, 0), ("1, 2, 3\n" + flat.replace("1, 2, 3\n", ""), 1)):
+            deck = model.split("*Boundary\n")[0] + "*Boundary\n" + given + freq.format("") + base.format("1.", 1, "ACCELERATION")
+            body, reduced, _ = _base_run(deck + static.format("*Boundary, op=NEW\n" + given) + base.format("1.", 2, "DISPLACEMENT"), ver)
+            assert body.count(BASE_ENDS) == count and not reduced, given
+        # nor in beam and shell models, whose OP=NEW with the same supports is not written
+        clamp = "*Boundary, op=NEW\n1, 1, 6\n"
+        beam = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=E\n1, 1, 2\n2, 2, 3\n*Beam Section, "
+                "elset=E, material=M, section=RECT\n0.2, 0.3\n0., 0., -1.\n*Material, name=M\n*Elastic\n1e5, 0.3\n*Density\n1e-4\n"
+                "*Boundary\n1, 1, 6\n")
+        body, reduced, _ = _base_run(beam + freq.format("") + base.format("1.", 2, "ACCELERATION") + static.format(clamp) +
+                                     base.format("1.", 3, "DISPLACEMENT"), ver)
+        assert "ABQ2CCX_ZERO" not in body and "OP=NEW\n" not in body and not reduced
+        # it would take a body apart: the base motion's step is flagged, that after the pass's own acceleration of 0 too
+        for kind in ("rigid", "kinematic", "mpc"):
+            fix = "*Boundary, op=NEW\n1, 1, 3\n4, 1, 1\n4, 3, 3\n5, 1, 2\n"
+            for before, k in ((base.format("1.", 2, "ACCELERATION"), 4), (base.format("1.", 2, "DISPLACEMENT") + ssd, 5)):
+                start = _base_body(kind) + freq.format("") + before + static.format(fix)
+                body, reduced, text = _base_run(start + base.format("1.", 1, "DISPLACEMENT"), ver)
+                assert BASE_ZERO.format(2, "DISPLACEMENT") not in body and reduced == [BASE_FLAG], (kind, before)
+                assert (BASE_ZERO.format(2, "ACCELERATION") in body) == (k == 5)
+                assert f"*STEADY STATE DYNAMICS step {k} after a *BASE MOTION step" in text and order in text
+                assert "Put a *FREQUENCY step right before it, which clears that" in text
+                for last in ("", freq.format("") + base.format("1.", 1, "DISPLACEMENT")):
+                    assert not _base_run(start + last, ver)[1], (kind, before)
+    # the card has no value, so the loads of a *BUCKLE step on plane elements are doubled all the same
+    plane = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, "
+             "material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-3\n*Boundary\n1, 1, 2\n4, 1, 1\n")
+    body, reduced, _ = _base_run(plane + freq.format("") + base.format("1.", 1, "ACCELERATION") + buckle.format(
+        "*Boundary, op=NEW\n1, 1, 2\n4, 1, 1\n") + base.format("1.", 2, "DISPLACEMENT"))
+    assert BASE_ZERO.format(1, "DISPLACEMENT") in _step(body, 3) and "3, 1, -2." in _step(body, 3) and not reduced
+
+
+def test_base_motion_acceleration_of_0_whatever_comes_after_the_next_step():
+    # it keeps bodies together in the step with the OP=NEW and those after it, up to one that changes or releases a support in
+    # its direction: that one is named
+    freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
+    new = BASE_NEW.replace("5, 1, 1", "5, 1, 2")
+    static = "*Step\n*Static\n{}*Cload\n99, 3, 1.\n*End Step\n"
+    value, release = static.format("*Boundary\n5, 2, 2, 0.03\n"), static.format(BASE_NEW)
+    for ver in ("2.23", "2.24"):
+        for kind in ("rigid", "kinematic", "mpc"):
+            start = _base_body(kind) + freq.format("") + base.format("1.", 2, "DISPLACEMENT") + ssd
+            for step in (freq.format(new), static.format(new)):
+                for later in (value, release, value + release):
+                    body, reduced, text = _base_run(start + step + static.format("") + later, ver)
+                    assert BASE_ENDS + BASE_ZERO.format(2, "ACCELERATION") in _step(body, 3), (kind, step, later)
+                    if later == value and "Frequency" in step:          # the general step after the modes can end the type
+                        assert BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 5) and not reduced, kind
+                        continue
+                    assert reduced == [BASE_FLAG] and "*STATIC step 6 after a *BASE MOTION step: ccx does not take its boundary " \
+                        "conditions in DOF 2 as given" in text and "step 4 after" not in text and "step 5 after" not in text
+
+
 BASE_TRUSS = ("*Node\n1, 0., 0., 0.\n2, 2., 0., 0.\n3, 1., 2., 0.\n4, 1., 0.7, 2.\n5, 1.3, 0.9, 4.\n*Element, type=T3D2, elset=E\n"
               "1, 1, 4\n2, 2, 4\n3, 3, 4\n4, 1, 5\n5, 2, 5\n6, 3, 5\n7, 4, 5\n*Solid Section, elset=E, material=M\n0.01\n"
               "*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-3\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n")
@@ -8587,6 +8672,7 @@ def test_buckling_right_after_a_total_time_base_motion_keeps_its_supports():
                 body, reduced, text = _base_run(amp + _base_body(kind) + step + BASE_BUCKLE.format(99), ver)
                 assert "*BOUNDARY" not in _step(body, 3) and BASE_ENDS not in body and reduced == [BASE_FLAG], (kind, d)
                 assert f"boundary conditions in DOF {d} as given" in text and "goes on with a TIME=TOTAL TIME amplitude" in text
+                assert "The general steps after it start from the moved model too: ccx can stop there." in text
                 body, _, _ = _base_run(amp + _base_body(kind) + push.format(4 - d) + step + BASE_BUCKLE.format(99), ver)
                 assert f"*BOUNDARY\n4, {4 - d}, {4 - d}, 0.\n*CLOAD" in _step(body, 4), (kind, d)
         body, reduced, _ = _base_run(amp + MODAL.split("*Step")[0] + freq.format("") + base.format(

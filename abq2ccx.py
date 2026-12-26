@@ -10274,9 +10274,12 @@ class BaseMotionEnds:
       removes the SPC;
     * the type of an acceleration, *BASE MOTION's default: a *BOUNDARY gives such an SPC no new value
       (bounadd.f) and OP=NEW does not remove it (boundarys.f), in any later step (probed: a static step's
-      0.03 stays at 0.01; a support released for a second *FREQUENCY step holds).  And a steady-state step
-      divides its value by the frequency squared (steadystate.c): NaN at 0 Hz, for a value of 0 too once
-      another SPC has one.
+      0.03 stays at 0.01; a support released for a second *FREQUENCY step holds).  So OP=NEW puts the SPCs in
+      another order, those of the type in front, the same supports too, and a later base motion, of either type
+      in any direction, moves them by the wrong columns of the matrices of the last *FREQUENCY step: ccx looks
+      there by an SPC's place (steadystate.c, dyna.c; probed: a bar 0.35 off where it moves by 0.01;
+      ``order``).  And a steady-state step divides its value by the frequency squared (steadystate.c): NaN at
+      0 Hz, for a value of 0 too once another SPC has one.
 
     Where an SPC sits (_where): DOFs 1-3 in their own direction.  A rotation at a knot, or at a
     coupling's reference node, in that of the rotation node's DOF 1-3; a beam's away from knots in
@@ -10310,10 +10313,13 @@ class BaseMotionEnds:
       supports at 0 behind it: enough but for ccx's own SPCs (_swings, _direct).  Neither in a *MODAL DYNAMIC
       step right after a general one (_goes_on);
     * a general or *FREQUENCY step that gives an SPC of the acceleration type another value or none
-      (the step's cards give every BC in force: _restore_base_states): a displacement of 0.  It sets
-      every value to 0 before these cards;
+      (the step's cards give every BC in force: _restore_base_states), and a general or *BUCKLE one whose OP=NEW
+      would spoil a later base motion through the SPCs' order (_spoils): a displacement of 0.  It sets every
+      value to 0 before these cards;
     * a steady-state step right before an OP=NEW that would remove ccx's own SPCs: an acceleration of 0,
-      whose type protects them, next to the step's own base motion too (_shield).
+      whose type protects them, next to the step's own base motion too (_shield).  A later step that gives a
+      support in its direction another value or none, or a base motion before the next *FREQUENCY step, then
+      gets the warning.
 
     Where that is no cure, a warning, and reduced physics: the step's values are not the deck's.  Steps
     before the first base motion stay as they are."""
@@ -10335,6 +10341,8 @@ class BaseMotionEnds:
              "that for a load"
     RESIDUE = "The boundary conditions ccx adds for rigid bodies, couplings, *MPC constraints, shells and beams " \
               "come back after the base motion with what the last iteration of the nonlinear step missed,"
+    ORDER = "after an acceleration OP=NEW puts the supports in another order than the last *FREQUENCY step had " \
+            "them in, and a base motion then moves them by the wrong columns of its matrices"
     STOPS = "it stays on the boundary conditions ccx adds for rigid bodies, couplings, *MPC constraints, shells " \
             "and beams, and with direct modal damping ccx stops at one in a HARMONIC=NO step"
 
@@ -10375,6 +10383,11 @@ class BaseMotionEnds:
         self.shields: List[int] = []        # ... that protects them from the next step's OP=NEW
         self.rest_ends: List[int] = []      # the steps with supports written at 0
         self.swung = False                  # the step before is a steady-state one that leaves velocities
+        # the deck's SPCs in ccx's order, now and at the last *FREQUENCY step; as they would be without an
+        # earlier base motion
+        self.order: List[tuple] = list(self.now)
+        self.stored: List[tuple] = []
+        self.plain = self.order, self.stored
 
     def _values(self, cards: Iterable[EmittedCard]) -> Dict[tuple, Optional[float]]:
         """(node, DOF 1-6) -> the value the *BOUNDARY ``cards`` give it (None: not known: FIXED, USER,
@@ -10593,6 +10606,9 @@ class BaseMotionEnds:
         new, ahead = self.new[i], self.ahead[i]
         loose = self.loose - ahead | {d for d in ahead - self._quick(i) if d in self._inside(i)}
         bad = {d: self.LOOSE for d in loose} if new else {}
+        plain = self._misplaced(i, self._ordered(i, self.plain[0], ()), self.plain[1])
+        bad.update((d, self.ORDER) for d, at in self._misplaced(
+            i, self._ordered(i, self.order, self.stuck), self.stored).items() if d not in bad and at != plain.get(d))
         rest = self.typed - set(self.motions[i]) if self._harmonic(i) is False else set()
         if all(self._free(d, i) and not (new and d in self._inside(i)) for d in rest):
             return {d: "DISPLACEMENT" for d in rest}, bad
@@ -10601,6 +10617,40 @@ class BaseMotionEnds:
     def _quick(self, i: int) -> set:
         """The directions of step ``i``'s accelerations."""
         return {d for d, c in self.motions[i].items() if c.uparam("TYPE") in ("", "ACCELERATION")}
+
+    def _ordered(self, i: int, order: List[tuple], stuck: Iterable[tuple]) -> List[tuple]:
+        """The deck's SPCs in ccx's order after the cards of step ``i``, ``order`` before them: an OP=NEW leaves
+        those of the acceleration type, ``stuck``, in front and puts the others behind them (boundarys.f)."""
+        if self.new[i]:
+            kept = self._quickened(i, self.ahead[i], order, stuck) if self.ahead[i] else stuck
+            order = [k for k in order if k in kept]
+        return list(dict.fromkeys(order + list(self.own[i])))
+
+    def _quickened(self, i: int, dirs: set, order: List[tuple], stuck: Iterable[tuple]) -> set:
+        """The SPCs of ``order`` that have the acceleration type after step ``i``'s base motions in ``dirs``,
+        ``stuck`` before them."""
+        quick = self._quick(i) & dirs
+        return {k for k in order if self._where(k) & quick or (k in stuck and self._where(k) - dirs)}
+
+    def _misplaced(self, i: int, order: List[tuple], stored: List[tuple]) -> Dict[int, List[set]]:
+        """The directions of step ``i``'s base motions in which ``order`` has the SPCs in other places than
+        ``stored``, with both: ccx takes an SPC's place for its column in the matrices of the last *FREQUENCY
+        step (steadystate.c, dyna.c)."""
+        places = {d: [{p for p, k in enumerate(keys) if d in self._where(k)} for keys in (order, stored)]
+                  for d in self.motions[i] if stored}
+        return {d: at for d, at in places.items() if at[0] != at[1]}
+
+    def _spoils(self, i: int, stuck: Iterable[tuple]) -> bool:
+        """Whether a base motion after step ``i``, before the next *FREQUENCY step, finds its SPCs _misplaced,
+        with those of ``stuck`` of the acceleration type in step ``i``."""
+        order, end = self.order, len(self.steps)
+        end = next((k for k in range(i, end) if self.steps[k].proc.keyword == "FREQUENCY"), end)
+        for k in range(i, max((k + 1 for k in range(i, end) if self.motions[k]), default=i)):
+            order = self._ordered(k, order, stuck)
+            if self._misplaced(k, order, self.stored):
+                return True
+            stuck = self._quickened(k, set(self.motions[k]), order, stuck)
+        return False
 
     def _shield(self, i: int) -> set:
         """The directions in which an acceleration of 0 in step ``i``, a steady-state one, next to its own base
@@ -10614,15 +10664,15 @@ class BaseMotionEnds:
         return {d for d in (self.loose & self._inside(k)) - set(self.motions[i]) if self._kept(d, k)}
 
     def _kept(self, d: int, k: int) -> bool:
-        """Whether the steps from ``k`` on, up to a base motion in direction ``d``, give the deck's SPCs there as
-        ccx holds them once they have the type of an acceleration, the same values and none released, or the
-        first that does not is a general one that ends the type at its start (_general).  Elsewhere the
-        supports would take no new value, where ccx can be right without the acceleration, loose as the model
-        is (probed: a coupling; trusses, by round-off)."""
+        """Whether step ``k`` gives the deck's SPCs in direction ``d`` as ccx holds them once they have the type of
+        an acceleration, the same values and none released.  For trusses (direction 2) every step up to a base
+        motion there, or the first that does not is a general one that ends the type at its start (_general):
+        elsewhere the supports would take no new value, where ccx can be right without the acceleration, by
+        round-off, loose as the trusses are (probed)."""
         held = {key: self._returns(key) for key in self.now if d in self._where(key)}
         if any(self._where(key) != {d} or (key[1] <= 3 and key[0] in self.conv._transformed) for key in held):
             return False
-        for m in range(k, len(self.steps)):
+        for m in range(k, len(self.steps) if d == 2 and self.twist else k + 1):
             kw, new, t = self.steps[m].proc.keyword, self.new[m], self.own[m]
             if d in self.motions[m]:
                 return True
@@ -10660,13 +10710,14 @@ class BaseMotionEnds:
 
     def _still(self, i: int) -> Dict[int, str]:
         """The directions, and TYPE, of a base motion of 0 that only holds ccx's own SPCs still in steady-state
-        step ``i`` (probed: 1 % off after a rigid end's large rotation).  It keeps their type; none where it
+        step ``i`` (probed: 1 % off after a rigid end's large rotation).  It keeps their type, but for an
+        acceleration's in a HARMONIC=NO step, where ccx takes none (a folded shell 0.2 % off); none where it
         would do more harm: before a step with mass, with direct damping."""
         if self.steps[i].proc.keyword != "STEADY STATE DYNAMICS" or self.new[i] or self._with_mass(i + 1) or \
                 self._direct(i):
             return {}
-        return {d: "ACCELERATION" if d in self.typed else "DISPLACEMENT" for d in self.missed
-                if d not in self.typed or self._harmonic(i)}
+        return {d: "ACCELERATION" if d in self.typed and self._harmonic(i) else "DISPLACEMENT" for d in self.missed
+                if d not in self.typed or self._harmonic(i) or self._free(d, i)}
 
     def _iterated(self, i: int) -> bool:
         """Whether ccx runs general step ``i`` through its nonlinear solver."""
@@ -10692,6 +10743,9 @@ class BaseMotionEnds:
         else:
             want = off | self._off_later(i)
         got = self._ends(i, want)
+        order = self._ends(i, set().union(*self.stuck.values())) if new and self.stuck else set()
+        if order - got and self._spoils(i, self.stuck) and not self._spoils(i, ()):
+            got = order
         return dict.fromkeys(got, "DISPLACEMENT"), {d: why for d, why in bad.items() if d not in got}
 
     def _ends(self, i: int, want: set) -> set:
@@ -10761,6 +10815,10 @@ class BaseMotionEnds:
         """What ccx holds after step ``i``."""
         kw, new, t, motions = self.steps[i].proc.keyword, self.new[i], self.own[i], self.motions[i]
         self._retype({d for d, typ in cure.items() if typ == "DISPLACEMENT"}, set())
+        self.order, self.plain = self._ordered(i, self.order, self.stuck), (
+            self._ordered(i, self.plain[0], ()), self.plain[1])
+        if kw == "FREQUENCY":
+            self.stored, self.plain = self.order, (self.plain[0], self.plain[0])
         ends = set(cure) | set(motions)                 # the directions whose values come back
         now: Dict[tuple, Optional[float]] = {}
         for key in {**self.now, **t}:
@@ -10850,7 +10908,7 @@ class BaseMotionEnds:
                 cure, bad = self._general(i)
                 rest = self._rest(i, on=[d for d, why in bad.items() if why != self.MISSED])
             if cure:
-                self.zero = self.zero or self.conv._fresh_name("ABQ2CCX_ZERO")
+                self.zero = self.conv._zero_amplitude = self.zero or self.conv._fresh_name("ABQ2CCX_ZERO")
                 (self.shields if shield else self.still_ends if still else self.modal_ends if kw in self.MODAL
                  else self.other_ends).append(st.number)
             if rest:
@@ -10861,13 +10919,16 @@ class BaseMotionEnds:
                     (["*BOUNDARY"] + rest if rest else []))
             if bad:
                 why = "; ".join(OrderedDict.fromkeys(bad[d] for d in sorted(bad)))
-                clear = kw == "BUCKLE" and not {self.LOOSE, self.STUCK} & set(bad.values())
+                clear = kw == "BUCKLE" and not {self.LOOSE, self.STUCK} & set(bad.values()) or \
+                    set(bad.values()) == {self.ORDER}
                 self.report.warn(f"*{kw} step {st.number} after a *BASE MOTION step: ccx does not take its "
                                  f"boundary conditions in DOF {', '.join(map(str, sorted(bad)))} as given. A base "
                                  f"motion outlasts its step there (probed): {why}. A base motion of 0, which ends "
                                  "it elsewhere, is no cure in this step. " +
                                  ("Put a *FREQUENCY step right before it, which clears that, or put it" if clear else
-                                  "Put the step") + " before the base motion or in a deck of its own.",
+                                  "Put the step") + " before the base motion or in a deck of its own." +
+                                 (" The general steps after it start from the moved model too: ccx can stop there."
+                                  if kw == "BUCKLE" and self.MOVES in bad.values() else ""),
                                  at=self._source(st))
                 self.conv._reduces(self.FLAG)
             self._warn_start(i)
@@ -10947,8 +11008,9 @@ class BaseMotionEnds:
             self.report.note(f"Step(s) {', '.join(map(str, self.other_ends))} after a *BASE MOTION step: a base "
                              "motion of 0 written at the start. Without it ccx would keep the supports in "
                              "that direction as the base motion left them: after an acceleration they "
-                             "take no new value and OP=NEW does not release them, and on a TIME=TOTAL "
-                             "TIME amplitude they go on moving.", once=True)
+                             "take no new value and OP=NEW does not release them but puts them in another "
+                             "order, which spoils a later base motion, and on a TIME=TOTAL TIME amplitude "
+                             "they go on moving.", once=True)
         if self.rest_ends:
             self.report.note(f"Step(s) {', '.join(map(str, self.rest_ends))} after a *BASE MOTION step: "
                              "displaced supports written at 0. Without that ccx would take their "
@@ -62307,6 +62369,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._restore_bcs: Dict[int, Optional[int]] = {}
         # *BUCKLE step -> the 2-D elements its loads are doubled for (_double_plane_buckle_loads)
         self._doubled_buckles: Dict[int, str] = {}
+        self._zero_amplitude = ""                   # that of the base motions of 0 (BaseMotionEnds)
         # the static perturbation steps after another step, whose loads and BC values change
         # the base state's (_restore_base_states adds them up; the current step is one:
         # EmitState.sp_adds); ``_sp_temps``: the static perturbation steps with temperatures
@@ -64663,7 +64726,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             at: List[EmittedCard] = []
             why = [held[st.number]] if st.number in held else []
             for c in st.cards:
-                if c.keyword in ("TEMPERATURE", "BASE MOTION", "CONNECTOR LOAD", "CONNECTOR MOTION"):
+                if c.keyword in ("TEMPERATURE", "BASE MOTION", "CONNECTOR LOAD", "CONNECTOR MOTION") and not (
+                        self._zero_amplitude and c.uparam("AMPLITUDE") == self._zero_amplitude):
                     why.append(f"the converter cannot double a *{c.keyword}")
                 if c.keyword not in ("CLOAD", "DLOAD", "DSLOAD", "BOUNDARY"):
                     continue

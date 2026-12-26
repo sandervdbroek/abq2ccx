@@ -2319,17 +2319,21 @@ def ssd_load_case_checks(ccx, env, tmp):
     angle (ccx holds a beam's angles in DOF 1, whatever their axis).  And on a bar with a rigid body at its end, after an
     NLGEOM step: another NLGEOM step and the force's before a *BOUNDARY, OP=NEW that releases a support (no base motion of 0
     may make it remove ccx's own boundary conditions), a *DYNAMIC step (nor leave it velocities), an OP=NEW after a
-    displacement (which an acceleration of 0 must keep from removing them), one after a displacement in DOF 3 and an
-    acceleration in DOF 1 (likewise, next to the acceleration), and on the bar pushed by 0.01 a HARMONIC=NO step with direct
-    modal damping (at which a base motion of 0 would stop ccx).  And the bar's *BUCKLE factor right after a base motion on a
-    TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the cards stand (supports at 0 would leave the
-    body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
+    displacement (which an acceleration of 0 must keep from removing them), also where a later step releases a support
+    (which is flagged, but the steps before it must be right, their frequencies too), one after a displacement in DOF 3
+    and an acceleration in DOF 1 (likewise, next to the acceleration), and on the bar pushed by 0.01 a HARMONIC=NO step
+    with direct modal damping (at which a base motion of 0 would stop ccx).  On the bar without that body an acceleration,
+    a static step whose OP=NEW gives the same supports, and a step with a base motion in another direction: as without the
+    acceleration (else ccx has the supports in another order than the modes were stored with).  And the bar's *BUCKLE
+    factor right after a base motion on a TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the
+    cards stand (supports at 0 would leave the body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
     without it (an acceleration of 0 there would keep the supports from the 0.03).  An OP=NEW leaves trusses free to turn,
     in more ways after a displacement, and round-off decides what ccx makes of that: on macOS this deck is right, but up
-    to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve one of the two decks,
-    with and without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
+    to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve it, though it did
+    solve the deck without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
     ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of failures."""
     did = {}                                            # tag -> what ccx did with its deck
+    hz = {}                                             # tag -> *FREQUENCY step -> its natural frequencies
 
     def ssd_blocks(text, tag):
         src, inp = os.path.join(tmp, f"ssd_{tag}_src.inp"), os.path.join(tmp, f"ssd_{tag}.inp")
@@ -2343,6 +2347,8 @@ def ssd_load_case_checks(ccx, env, tmp):
                 steps.setdefault(st, []).append({int(r[0]): r[1:] for r in rows})
             elif title.startswith("B U C K L I N G   F A C T O R"):
                 factors[st] = [{0: rows[0][1:2]}]
+            elif title.startswith("E I G E N V A L U E   O U T P U T"):
+                hz.setdefault(tag, {})[st] = [r[3] for r in rows]
         said = [ln.strip() for ln in out.splitlines() if ln.strip()]
         broken = [k for k in sorted(steps) if not all(math.isfinite(x) for blk in steps[k] for u in blk.values() for x in u)]
         did[tag] = f"{status}, {sum(map(len, steps.values()))} displacement blocks" + (
@@ -2422,12 +2428,23 @@ def ssd_load_case_checks(ccx, env, tmp):
         cases.append((f"{tag}_", f"a bar of C3D8 with a rigid body at its end, {what}", then, bar + before + freq + end,
                       swing, later, kinds, 1, []))
     held = SSD_BODY[SSD_BODY.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
+    outlasts = ["boundary conditions after a *BASE MOTION step (ccx does not take them as given)"]
+    # (the last step has no output card: it is flagged, and not compared)
+    grip, push = "*BOUNDARY{}\n99, 1, 6\n1, 1, 1\n", "*CLOAD\n1, 3, 2.\n"
+    cases.append(("body_released_later_", "a bar of C3D8 held at a rigid body at its end", "a force's, a *FREQUENCY step with "
+                  "OP=NEW, another one and a static one that releases a support", SSD_BODY[:SSD_BODY.index("*BOUNDARY")] +
+                  grip.format("") + "10, 2, 2\n" + freq + end, swing, swing.format(push) + freq + grip.format(", OP=NEW") + "10, 2, 2\n" +
+                  out + freq + out + static.format(grip.format(", OP=NEW") + push + end), ("displacement",), 2, outlasts))
+    bar = SSD_BODY[:SSD_BODY.index("*RIGID BODY")] + SSD_BODY[SSD_BODY.index("*AMPLITUDE"):SSD_BODY.index("99, 1, 1")]
+    cases.append(("bar_reordered_", "a bar of C3D8", "a static step with OP=NEW and the same supports and a base motion in DOF 2",
+                  bar + freq + end, swing, static.format(held[:held.index("99, 1, 1")] + "*CLOAD\n19, 2, 2.\n" + out) +
+                  swing.format("*BASE MOTION, DOF=2, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n"), ("acceleration",), 1, []))
     cases.append(("body_two_directions_", "a bar of C3D8 with a rigid body at its end, a *STEADY STATE DYNAMICS step with a "
                   "displacement in DOF 3", "a *FREQUENCY step with OP=NEW", SSD_BODY + freq + end,
                   swing.format("*BASE MOTION, DOF=3, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n") + swing, freq + held + out,
                   ("acceleration",), 1, []))
     held = SSD_TRUSSES[SSD_TRUSSES.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
-    outlasts, load = ["boundary conditions after a *BASE MOTION step (ccx does not take them as given)"], "*CLOAD\n5, 3, 1.\n"
+    load = "*CLOAD\n5, 3, 1.\n"
     cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", SSD_TRUSSES + freq + end, swing,
                   swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
                   ("displacement",), 2, outlasts))
@@ -2437,17 +2454,23 @@ def ssd_load_case_checks(ccx, env, tmp):
                   "*STEP, PERTURBATION\n*BUCKLE\n2\n*CLOAD\n10, 1, -1.\n" + end, ("displacement",), 1, outlasts))
     for tag, given, then, start, block, later, kinds, dof, flags in cases:
         ref, _, _, plain = ssd_blocks(start + later, f"{tag}no_base_motion")
+        ref = ref[:later.count("*NODE PRINT") or 1]     # (a *NODE PRINT card holds in the steps after it too)
         buckle, loose = "BUCKLE" in later, tag.startswith("trusses")
         for kind in kinds:
             got, reduced, _, text = ssd_blocks(start + block.format(f"*BASE MOTION, DOF={dof}, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
                                                later, f"base_{tag}{kind}")
-            got, errs = got[block.count("*STEP") - 1:], [math.inf]
-            if len(ref) == later.count("*STEP") and [len(g) for g in got[1:]] == [len(r) for r in ref]:
+            got, errs = got[block.count("*STEP") - 1:][:len(ref) + 1], [math.inf]
+            if len(ref) == (later.count("*NODE PRINT") or 1) and [len(g) for g in got[1:]] == [len(r) for r in ref]:
                 errs = [max(abs(a - b) for gb, rb in zip(g, r) for n in rb for a, b in zip(gb[n], rb[n])) /
                         max(abs(x) for blk in r for u in blk.values() for x in u) for g, r in zip(got[1:], ref)]
             # (the factor has seven digits, of which nodes moved by 1E-9 change the last)
-            ok = reduced == flags and max(errs) <= (1e-5 if buckle else 1e-6)
-            off = f"{', '.join(f'{e:.1e}' for e in errs)} of {'the factor' if buckle else '|u|'} off the steps without the base motion"
+            before, freqs = start.count("*STEP"), [hz.get(t, {}) for t in (f"{tag}no_base_motion", f"base_{tag}{kind}")]
+            modes = [(f, freqs[1].get(k + block.count("*STEP"), [])) for k, f in sorted(freqs[0].items()) if k > before]
+            tuned = all(len(f) == len(g) and all(abs(a - b) <= 1e-5 * abs(a) for a, b in zip(f, g)) for f, g in modes)
+            ok = reduced == flags and max(errs) <= (1e-5 if buckle else 1e-6) and tuned
+            off = f"{', '.join(f'{e:.1e}' for e in errs)} of {'the factor' if buckle else '|u|'} off the steps without that base motion"
+            if modes:
+                off += "; lowest natural frequencies " + ", ".join(f"{g[0] if g else math.nan:.7g} for {f[0]:.7g}" for f, g in modes)
             ccx_did = f"{did[f'base_{tag}{kind}']}; without the base motion {did[f'{tag}no_base_motion']}"
             if loose:
                 cards, first = step_cards(text), (start + block).count("*STEP") + 1
