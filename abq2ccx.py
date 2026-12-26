@@ -10670,9 +10670,9 @@ class BaseMotionEnds:
         """The steps with a base motion from ``i`` on, up to the next *FREQUENCY step after it, for SPCs ``stuck``
         with the acceleration type in step ``i`` that lose it in step ``end``: those where the SPCs may be where
         the matrices have them, by direction; those where they surely are, in the same order; those that miss
-        them otherwise than without an earlier base motion; and those that surely find them without one before step
-        ``i``: one OP=NEW at most then meets the type of a motion behind it, in a general step that can end it
-        (_general ends none where a still later motion would be misplaced all the same)."""
+        them otherwise than without an earlier base motion; and those that find them without one before step ``i``,
+        if one OP=NEW at most meets the type of a motion behind it, in a general step that can end it (_general ends
+        none where a still later motion would be misplaced all the same)."""
         may, sure, miss, clean = set(), set(), set(), set()
         quick, ends = set(), []
         (order, stored), (plain, before) = (self.order, self.stored), self.plain
@@ -10697,11 +10697,11 @@ class BaseMotionEnds:
                     may.add(k)
                 if order == stored:
                     sure.add(k)
-                if plain == before and ends in ([], [True]):
+                if plain == before:
                     clean.add(k)
                 stuck = self._quickened(k, set(self.motions[k]), order, stuck)
                 quick = quick - set(self.motions[k]) | self._quick(k)
-        return may, sure, miss, clean
+        return may, sure, miss, clean if ends in ([], [True]) else set()
 
     def _left(self, dirs: set) -> set:
         """The SPCs that keep the acceleration type where it ends in the directions ``dirs``."""

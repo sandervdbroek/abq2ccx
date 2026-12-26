@@ -682,8 +682,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   * new values in a static step after an acceleration in DOF 1 that also has a shell's prescribed rotation, which a
     base motion of 0 would undo.
 
-  Not covered, and not warned about: a base motion after a later `*FREQUENCY` step and an `OP=NEW` that releases a
-  support or gives the supports in another order. It is as wrong as in a deck without the earlier base motion, also
+  Not covered, and not warned about: a base motion after a later `*FREQUENCY` step and an `OP=NEW` that adds or releases
+  a support or gives the supports in another order. It is as wrong as in a deck without the earlier base motion, also
   where that motion's acceleration had kept the supports in place and so the later one right.
 
   A `*MODAL DYNAMIC` step after a steady-state step with a base motion, and a `*DYNAMIC` or transient `*COUPLED
