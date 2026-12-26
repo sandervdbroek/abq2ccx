@@ -10662,12 +10662,12 @@ class BaseMotionEnds:
                   for d in self.motions[i]}
         return {d: at for d, at in places.items() if at[0] != at[1]}
 
-    def _meets(self, i: int, stuck: Iterable[tuple], end: Optional[int] = None) -> Tuple[set, set, set]:
+    def _meets(self, i: int, stuck: Iterable[tuple], end: Optional[int] = None) -> Tuple[set, ...]:
         """The steps with a base motion from ``i`` on, up to the next *FREQUENCY step after it, for SPCs ``stuck``
         with the acceleration type in step ``i`` that lose it in step ``end``: those where the SPCs may be where
-        the matrices have them, by direction; those where they surely are, in the same order; and those that miss
-        them otherwise than without an earlier base motion."""
-        may, sure, miss = set(), set(), set()
+        the matrices have them, by direction; those where they surely are, in the same order; those that miss
+        them otherwise than without an earlier base motion; and those that surely find them without one."""
+        may, sure, miss, clean = set(), set(), set(), set()
         (order, stored), (plain, before) = (self.order, self.stored), self.plain
         stop = next((k for k in range(i + 1, len(self.steps)) if self.steps[k].proc.keyword == "FREQUENCY"), len(self.steps))
         for k in range(i, max((k + 1 for k in range(i, stop) if self.motions[k]), default=i)):
@@ -10686,18 +10686,23 @@ class BaseMotionEnds:
                     may.add(k)
                 if order == stored:
                     sure.add(k)
+                if plain == before:
+                    clean.add(k)
                 stuck = self._quickened(k, set(self.motions[k]), order, stuck)
-        return may, sure, miss
+        return may, sure, miss, clean
 
     def _left(self, dirs: set) -> set:
         """The SPCs that keep the acceleration type where it ends in the directions ``dirs``."""
         return {k for k, at in self.stuck.items() if at - dirs}
 
-    def _spoils(self, i: int, dirs: set) -> bool:
+    def _spoils(self, i: int, dirs: set, released: bool = False) -> bool:
         """Whether ending the acceleration type in the directions ``dirs`` in step ``i`` would take a later base
         motion's SPCs from where the matrices of its *FREQUENCY step have them: OP=NEW then puts them behind
-        ccx's own, or in the order the deck gives them in."""
-        return bool(dirs) and bool(self._meets(i, self.stuck)[0] - self._meets(i, self._left(dirs))[1])
+        ccx's own, or in the order the deck gives them in.  ``released``: in a *FREQUENCY step that releases one, whose
+        modes are wrong without that: not where the later base motion is right without any before it, as the steps
+        after this one have cures of their own."""
+        _, sure, _, clean = self._meets(i, self._left(dirs))
+        return bool(dirs) and bool(self._meets(i, self.stuck)[0] - sure - (clean if released else set()))
 
     def _shield(self, i: int) -> set:
         """The directions in which an acceleration of 0 in step ``i``, a steady-state one, next to its own base
@@ -10798,7 +10803,7 @@ class BaseMotionEnds:
             want = off | self._off_later(i)
         got = self._ends(i, want)
         every = self._ends(i, set().union(*self.stuck.values())) if self.stuck and (new or got) else set()
-        if got and self._spoils(i, got):
+        if got and self._spoils(i, got, kw == "FREQUENCY"):
             got = every if every and not self._spoils(i, every) else set()
             self.spoiling |= set() if got else {i}
         elif new and every - got and not self._spoils(i, every) and (self._too_late(i) if kw == "FREQUENCY" else self._meets(
@@ -11002,8 +11007,11 @@ class BaseMotionEnds:
                                   "Put a *FREQUENCY step right before it, which clears that, or put it" if clear else
                                   "Put the step") + " before the base motion or in a deck of its own." +
                                  (" That one of 0 would take the supports from where a later *BASE MOTION step looks for "
-                                  "them in the last *FREQUENCY step's matrices: a *FREQUENCY step between the two "
-                                  "steps cures both." if i in self.spoiling else "") +
+                                  "them in the last *FREQUENCY step's matrices: a *FREQUENCY step right before that "
+                                  "later step cures both." if i in self.spoiling else "") +
+                                 (" Without it this step's modes, and the steps that use them, are those of the model "
+                                  "with the released supports still held." if i in self.spoiling and kw == "FREQUENCY"
+                                  else "") +
                                  (" The general steps after it start from the moved model too: ccx can stop there."
                                   if kw == "BUCKLE" and self.MOVES in bad.values() else ""),
                                  at=self._source(st))

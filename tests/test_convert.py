@@ -8610,7 +8610,7 @@ def test_base_motion_after_op_new_that_reorders_the_supports():
         assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 5)] == ends and not reduced, ends
 
 
-BASE_LATE = "a *FREQUENCY step between the two steps cures both"
+BASE_LATE = "a *FREQUENCY step right before that later step cures both"
 
 
 def test_base_motion_after_modes_stored_again_with_op_new():
@@ -8645,6 +8645,21 @@ def test_base_motion_after_modes_stored_again_with_op_new():
                         assert ends in _step(body, 4) and body.count(BASE_ENDS) == 1 and BASE_FLAG not in reduced, (name, given, after)
                 # the same supports: main's cards are right
                 assert "ABQ2CCX_ZERO" not in _base_run(start + freq.format(new) + step.format(new) + last, ver)[0], (d, name)
+            # a *FREQUENCY step that releases a support ends the type: else its modes are those of the held model.  A static
+            # step with a new value ends the second acceleration's too
+            again = base.format("1.", d, "ACCELERATION")
+            for given in (release, release.replace("*Boundary, op=NEW\n1, 1, ", "*Boundary, op=NEW\n1, 1, 1, 0.01\n1, 2, ")):
+                body, reduced, text = _base_run(start + freq.format(release) + again + static.format(given) + last, ver)
+                assert ends in _step(body, 3) and (ends in _step(body, 5) or "0.01" not in given), (d, given)
+                assert BASE_FLAG not in reduced and "ccx does not take" not in text, (d, given)
+            # not where a later step gives the support again: without the type the base motion after that step has wrong columns.
+            # A *FREQUENCY step right before the base motion is the way out the warning names
+            body, reduced, text = _base_run(start + freq.format(release) + again + static.format(new) + last, ver)
+            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE in text, d
+            assert f"*FREQUENCY step 3 after a *BASE MOTION step: ccx does not take its boundary conditions in DOF {d} as given" in \
+                text and "those of the model with the released supports still held" in text and "step 6 after a" not in text, text
+            body, reduced, _ = _base_run(start + freq.format(release) + again + static.format(new) + freq.format("") + last, ver)
+            assert ends in _step(body, 3) and BASE_FLAG not in reduced, d
 
 
 def test_base_motion_after_two_accelerations_in_plane_strain():
