@@ -661,8 +661,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   * a static or `*BUCKLE` step after an acceleration that gives a support another value or releases it, where a base
     motion of 0 would itself put the supports in another order than a later base motion needs. That is so where the step
     releases a support, and after accelerations in several directions where ccx's own conditions stand behind the deck's
-    (plane strain, quadratic plane and axisymmetric elements, trusses, shells, beams). The later base motion is right
-    then, that step is not. The same goes for a `*FREQUENCY` step that releases a support, if an `OP=NEW` adds or releases one, or gives
+    (plane strain, quadratic plane and axisymmetric elements, trusses, shells, beams, `*MPC` constraints such as rigid
+    links). After an acceleration in one direction it can be so too where an `*MPC` card stands between two `*BOUNDARY`
+    cards, or behind the model's while step 1 gives further supports. The later base motion is right then, that step is
+    not. The same goes for a `*FREQUENCY` step that releases a support, if an `OP=NEW` adds or releases one, or gives
     them in another order, before the later base motion: its modes, and the steps that use them, are then those of the
     model with that support held. A `*FREQUENCY` step right before the later base motion makes all of them right;
   * between an acceleration and such an `OP=NEW`: a `*MODAL DYNAMIC` step where a value would come back, a steady-state

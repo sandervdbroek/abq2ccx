@@ -8697,6 +8697,30 @@ def test_base_motion_after_two_accelerations_in_plane_strain():
             assert BASE_ENDS + BASE_ZERO.format(1, kind) in _step(body, 4) and BASE_FLAG not in reduced, kind
 
 
+def test_base_motion_with_an_mpc_card_between_the_supports():
+    # ccx's own SPCs of an *MPC stand where the card does.  Between the supports, those of step 1 counted, a base motion of 0
+    # that ends an acceleration would put the ones before the card behind them: the static step with a new value keeps
+    # ccx's cards and is flagged, as in the test above.  With the card before or behind all supports it is no such case
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    model = MODAL.split("*Boundary\n")[0] + "*Node\n9, 5., 1.2, 1.1\n"
+    card, first, others = "*MPC\nLINK, 7, 9\n", "1, 2, 2\n2, 2, 2\n9, 2, 2\n", "1, 1, 1\n4, 3, 3\n9, 1, 1\n1, 3, 3\n2, 3, 3\n9, 3, 3\n"
+    bent, static = ("*Step" + step + "\n*Static\n{}*Cload\n3, 2, 1.\n*End Step\n" for step in (", nlgeom", ""))
+    for ver in ("2.23", "2.24"):
+        for head, later, between in ((card + "*Boundary\n" + first + others, "", False),
+                                     ("*Boundary\n" + first + others + card, "", False),
+                                     ("*Boundary\n" + first + card + "*Boundary\n" + others, "", True),
+                                     ("*Boundary\n" + first + card, "*Boundary\n" + others, True)):
+            start = model + head + bent.format(later) + freq.format("") + base.format("1.", 2, "ACCELERATION")
+            for line in ("1, 2, 2\n", "1, 2, 2, 0.01\n"):
+                new = "*Boundary, op=NEW\n" + first.replace("1, 2, 2\n", line) + others
+                body, reduced, text = _base_run(start + static.format(new) + base.format("1.", 3, "DISPLACEMENT"), ver)
+                value, held = "0.01" in line, between and "0.01" in line
+                assert "*MPC\n" in body and (BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == (value and not held), head
+                assert (BASE_FLAG in reduced, BASE_LATE in text) == (held, held), (head, line)
+                assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
+                    "DOF 2 as given" in text and "step 5 after a *BASE MOTION" not in text, (head, line)
+
+
 def test_base_motion_on_the_total_time_goes_on_in_membranes():
     # ccx's own SPCs of membranes go on moving on a TIME=TOTAL TIME amplitude behind supports at 0, and an NLGEOM step after them
     # starts from that: a base motion of 0 in the steady-state step, after a *BUCKLE step in the general one

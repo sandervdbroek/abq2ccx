@@ -10317,8 +10317,9 @@ class BaseMotionEnds:
       would spoil a later base motion through the SPCs' order (_meets): a displacement of 0.  It sets every
       value to 0 before these cards.  Not where it would itself take the SPCs from where a later base motion
       finds them (_spoils: OP=NEW puts them behind ccx's own, which plane strain and quadratic elements have
-      behind the deck's, or leaves out a released one that the modes were computed with): that step then gets
-      the warning.  A *FREQUENCY step with OP=NEW before it takes the card instead where that helps (_too_late);
+      behind the deck's and an *MPC card has where it stands, or leaves out a released one that the modes were
+      computed with): that step then gets the warning.  A *FREQUENCY step with OP=NEW before it takes the card
+      instead where that helps (_too_late);
     * a steady-state step right before an OP=NEW that would remove ccx's own SPCs: an acceleration of 0,
       whose type protects them, next to the step's own base motion too (_shield).  A later step that gives a
       support in its direction another value or none, or a base motion before the next *FREQUENCY step, then
@@ -10330,7 +10331,8 @@ class BaseMotionEnds:
     FLAG = "boundary conditions after a *BASE MOTION step (ccx does not take them as given)"
     MODAL = ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")
     ALL = frozenset((1, 2, 3))
-    OWN = ("", 0)       # in ``order``: the SPCs of ccx's own that stand behind the deck's (``behind``)
+    OWN = ("", 0)       # in ``order``: the SPCs of ccx's own that stand behind the deck's (``behind``);
+                        # (a card's line, 0): an *MPC or *RIGID BODY card's, at its place
     MARK = "** abq2ccx: the *BASE MOTION of an earlier step ends here"
     # why a direction's boundary conditions are not the deck's
     STUCK = "after an acceleration the supports in its direction (a beam's rotations: DOF 1) take no new " \
@@ -10390,7 +10392,6 @@ class BaseMotionEnds:
         self.spoiling: set = set()          # the steps in which ending an acceleration's type _spoils a later one
         # the deck's SPCs in ccx's order, now and at the last *FREQUENCY step; as they would be without an
         # earlier base motion
-        self.order: List[tuple] = list(self.now)
         self.stored: List[tuple] = []
         self.plain = self.order, self.stored
 
@@ -10476,10 +10477,11 @@ class BaseMotionEnds:
         if turned:
             self.slack.add(2)
         self.bodies: List[Tuple[set, set]] = []
-        ref, oriented, spread, tied, given = "", False, set(), set(), False
+        ref, oriented, spread, tied = "", False, set(), set()
+        order: Dict[tuple, Optional[float]] = {}
         for c in cards:
-            given = given or c.keyword == "BOUNDARY"
-            self.behind |= given and c.keyword in ("MPC", "RIGID BODY")     # (couplings' stand in front)
+            if c.step <= 0:                             # (couplings' own stand in front)
+                order.update({(c.line, 0): None} if c.keyword in ("MPC", "RIGID BODY") else self._values([c]))
             if c.keyword == "MPC":
                 self._read_mpc(c)
             elif c.keyword == "RIGID BODY":
@@ -10498,6 +10500,7 @@ class BaseMotionEnds:
                     spans = []
                 self.bodies.append((set(self.ALL) if oriented or not spans else
                                     {d for lo, hi in spans for d in self.ALL if lo <= d <= hi}, self._turns(ref, 4)))
+        self.order: List[tuple] = list(order)
         self.inside = frozenset(inside.union(self.slack, *(dirs for dirs, _ in self.bodies)))
         self.added = self.inside | self.twist
         if spread:                                      # (an *EQUATION's, *MPC's or element's node is tied too)
@@ -10640,10 +10643,11 @@ class BaseMotionEnds:
     def _ordered(self, i: int, order: List[tuple], stuck: Iterable[tuple]) -> List[tuple]:
         """The deck's SPCs in ccx's order after the cards of step ``i``, ``order`` before them: an OP=NEW leaves
         those of the acceleration type, ``stuck``, and ccx's own in front and puts the others behind them
-        (boundarys.f).  Its own (OWN) come behind the supports known by the first step."""
+        (boundarys.f).  Its own keep their place: that of the card, or (OWN) behind the supports known by the first
+        step."""
         if self.new[i]:
             kept = self._quickened(i, self.ahead[i], order, stuck) if self.ahead[i] else stuck
-            order = [k for k in order if k in kept or k == self.OWN]
+            order = [k for k in order if k in kept or k[1] == 0]
         return list(dict.fromkeys(order + list(self.own[i]) + [self.OWN] * (i == 0 and self.behind)))
 
     def _quickened(self, i: int, dirs: set, order: List[tuple], stuck: Iterable[tuple]) -> set:
