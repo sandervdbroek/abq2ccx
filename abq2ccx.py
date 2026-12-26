@@ -10744,7 +10744,8 @@ class BaseMotionEnds:
             want = off | self._off_later(i)
         got = self._ends(i, want)
         order = self._ends(i, set().union(*self.stuck.values())) if new and self.stuck else set()
-        if order - got and self._spoils(i, self.stuck) and not self._spoils(i, ()):
+        # (what ``got`` leaves of the acceleration type stays in front too)
+        if order - got and self._spoils(i, [k for k, dirs in self.stuck.items() if dirs - got]) and not self._spoils(i, ()):
             got = order
         return dict.fromkeys(got, "DISPLACEMENT"), {d: why for d, why in bad.items() if d not in got}
 

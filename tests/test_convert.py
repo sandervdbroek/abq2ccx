@@ -8586,6 +8586,14 @@ def test_base_motion_after_op_new_that_reorders_the_supports():
     body, reduced, _ = _base_run(plane + freq.format("") + base.format("1.", 1, "ACCELERATION") + buckle.format(
         "*Boundary, op=NEW\n1, 1, 2\n4, 1, 1\n") + base.format("1.", 2, "DISPLACEMENT"))
     assert BASE_ZERO.format(1, "DISPLACEMENT") in _step(body, 3) and "3, 1, -2." in _step(body, 3) and not reduced
+    # a new value in one direction ends the type there, and the supports that keep it in the other are then in front: both end
+    both = plane + freq.format("") + base.format("1.", 2, "ACCELERATION") + base.format("1.", 1, "ACCELERATION")
+    again = base.format("1.", 2, "ACCELERATION")
+    for step in (static, buckle):
+        for value, last, ends in (("4, 1, 1, 0.03", again, [1, 2]), ("4, 1, 1, 0.03", "", [1]), ("4, 1, 1", again, []),
+                                  ("4, 1, 1, 0.03", freq.format("") + again, [1])):
+            body, reduced, _ = _base_run(both + step.format("*Boundary, op=NEW\n1, 1, 2\n" + value + "\n") + last)
+            assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 4)] == ends and not reduced, (step, value, last)
 
 
 def test_base_motion_acceleration_of_0_whatever_comes_after_the_next_step():
