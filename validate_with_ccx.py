@@ -2288,6 +2288,16 @@ SSD_BEAM = ("*NODE\n" + "".join(f"{i + 1}, {float(i)}, 0., 0.\n" for i in range(
             "*DENSITY\n1e-4\n*BOUNDARY\n1, 1, 6\n{}*AMPLITUDE, NAME=ONE\n0., 1., 1000., 1.\n")
 
 
+# A bar of four C3D8 along x, its end tied to a rigid body whose reference node 99 may turn
+SSD_BODY = ("*NODE\n" + "".join(f"{4 * i + k}, {float(i)}, {y}, {z}\n" for i in range(5)
+                                for k, y, z in ((1, "0.", "0."), (2, "1.", "0."), (3, "1.", "1."), (4, "0.", "1."))) +
+            "99, 4., 0.5, 0.5\n*ELEMENT, TYPE=C3D8, ELSET=EALL\n" +
+            "".join(f"{i + 1}, " + ", ".join(str(4 * i + k) for k in (1, 5, 6, 2, 4, 8, 7, 3)) + "\n" for i in range(4)) +
+            "*NSET, NSET=NP\n10, 17, 19\n*NSET, NSET=END\n17, 18, 19, 20\n*MATERIAL, NAME=M\n*ELASTIC\n1e4, 0.3\n*DENSITY\n"
+            "1e-3\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*RIGID BODY, REF NODE=99, TIE NSET=END\n"
+            "*AMPLITUDE, NAME=ONE\n0., 1., 1000., 1.\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n99, 1, 1\n10, 2, 2\n")
+
+
 def ssd_load_case_checks(ccx, env, tmp):
     """Code checks G1-2, D1-5 and D1-6, steady-state dynamics on a C3D8 cube after a *FREQUENCY
     step.  Abaqus ignores a nonzero *BOUNDARY value in a mode-based *STEADY STATE DYNAMICS step
@@ -2302,7 +2312,11 @@ def ssd_load_case_checks(ccx, env, tmp):
     0.01 back, and after an acceleration takes no new value and keeps the DOF held).  The same on a B31 cantilever: with
     its tip pushed along the beam, then a static step whose *BOUNDARY, OP=NEW releases the tip in DOF 3 only (a base motion
     of 0 must not make it remove ccx's own), and with its tip turned about the bending axis, then a static step with another
-    angle (ccx holds a beam's angles in DOF 1, whatever their axis).  A *STEADY STATE DYNAMICS,
+    angle (ccx holds a beam's angles in DOF 1, whatever their axis).  And on a bar with a rigid body at its end, after an
+    NLGEOM step: another NLGEOM step and the force's before a *BOUNDARY, OP=NEW that releases a support (no base motion of 0
+    may make it remove ccx's own boundary conditions), a *DYNAMIC step (nor leave it velocities), an OP=NEW after a
+    displacement (which an acceleration of 0 must keep from removing them), and on the bar pushed by 0.01 a HARMONIC=NO step
+    with direct modal damping (at which a base motion of 0 would stop ccx).  A *STEADY STATE DYNAMICS,
     DIRECT step (no ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number
     of failures."""
     def ssd_blocks(text, tag):
@@ -2352,30 +2366,47 @@ def ssd_load_case_checks(ccx, env, tmp):
     static, freq = "*STEP\n*STATIC\n{}", "*STEP\n*FREQUENCY\n5\n"
     pull = "*CLOAD\n4, 2, 0.01\n4, 3, 0.01\n"
     swing = f"*STEP\n*STEADY STATE DYNAMICS\n30., 50., 3\n*MODAL DAMPING\n1, 5, 0.02\n{{}}{out}"
-    cases = [("", "a C3D8 cube, a support moved by 0.01 in a static step", "a static step to 0.03 and a *FREQUENCY step without "
-              "the support", moved, step.replace("{}", "", 1), force, static.format(f"*BOUNDARY\n1, 1, 1, 0.03\n{out}") +
-              f"*STEP\n*FREQUENCY\n3\n*BOUNDARY, OP=NEW\n1, 2, 3\n2, 1, 3\n4, 3, 3\n{out}", ("displacement", "acceleration"))]
+    cases = [("", "a C3D8 cube, a support moved by 0.01 in a static step", "a force's, a static step to 0.03 and a *FREQUENCY step "
+              "without the support", moved, step.replace("{}", "", 1), step.format("", force) + static.format(
+                  f"*BOUNDARY\n1, 1, 1, 0.03\n{out}") + f"*STEP\n*FREQUENCY\n3\n*BOUNDARY, OP=NEW\n1, 2, 3\n2, 1, 3\n4, 3, 3\n{out}",
+              ("displacement", "acceleration"))]
     for tag, d, held, what, then, last, kinds in (
             ("beam_op_new", 1, "7, 1, 1\n7, 3, 3\n", "tip pushed by 0.01", "a static step with OP=NEW that releases it in DOF 3",
              f"*BOUNDARY, OP=NEW\n1, 1, 6\n7, 1, 1, 0.01\n{pull}", ("acceleration",)),
             ("beam_angle", 6, "7, 6, 6\n", "tip turned by 0.01", "a static step to 0.03", "*BOUNDARY\n7, 6, 6, 0.03\n",
              ("displacement", "acceleration"))):
-        cases.append((f"{tag}_", f"a B31 cantilever, its {what} in a static step", then, SSD_BEAM.format(held) +
-                      static.format(f"*BOUNDARY\n7, {d}, {d}, 0.01\n*END STEP\n") + freq + "*END STEP\n", swing, pull,
-                      static.format(last + out), kinds))
-    for tag, given, then, start, block, load, rest, kinds in cases:
-        later = block.format(load) + rest
+        cases.append((f"{tag}_", f"a B31 cantilever, its {what} in a static step", f"a force's, {then}", SSD_BEAM.format(held) +
+                      static.format(f"*BOUNDARY\n7, {d}, {d}, 0.01\n*END STEP\n") + freq + "*END STEP\n", swing,
+                      swing.format(pull) + static.format(last + out), kinds))
+    tip = "*CLOAD\n99, 2, 2.\n99, 3, 2.\n"
+    end = "*END STEP\n"
+    bent = static.format(tip + end).replace("*STEP\n*STATIC", "*STEP, NLGEOM\n*STATIC")
+    shook, new = swing.format(tip), "*BOUNDARY, OP=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n99, 1, 1\n"
+    pushed = static.format("*BOUNDARY\n99, 1, 1, 0.01\n" + end)
+    for tag, what, then, before, later, kinds in (
+            ("body_nlgeom_op_new", "bent in an NLGEOM step", "that step again, a force's and a static step with OP=NEW that releases a "
+             "support", bent, bent.replace(end, out) + shook + static.format(new + tip + out), ("acceleration",)),
+            ("body_dynamic", "its rotations held, bent in an NLGEOM step", "a force's and a *DYNAMIC step", bent,
+             shook + f"*STEP\n*DYNAMIC, DIRECT\n0.001, 0.003\n{tip}{out}", ("displacement",)),
+            ("body_op_new", "bent in an NLGEOM step", "a force's and a *FREQUENCY step with OP=NEW that releases a support", bent,
+             shook + freq + new + out, ("displacement",)),
+            ("body_direct_damping", "pushed by 0.01 in a static step", "a force's with HARMONIC=NO", pushed,
+             shook.replace("DYNAMICS\n30., 50., 3\n", "DYNAMICS, HARMONIC=NO\n30., 50., 3, 1., 10, 0., .1\n"), ("displacement",))):
+        bar = SSD_BODY.replace("99, 1, 1\n", "99, 1, 1\n99, 4, 6\n") if "held" in what else SSD_BODY
+        cases.append((f"{tag}_", f"a bar of C3D8 with a rigid body at its end, {what}", then, bar + before + freq + end,
+                      swing, later, kinds))
+    for tag, given, then, start, block, later, kinds in cases:
         ref = ssd_blocks(start + later, f"{tag}no_base_motion")[0]
         for kind in kinds:
             got, reduced, _, _ = ssd_blocks(start + block.format(f"*BASE MOTION, DOF=1, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
                                             later, f"base_{tag}{kind}")
             errs = [math.inf]
-            if len(ref) == later.count("*STEP\n") and [len(g) for g in got[1:]] == [len(r) for r in ref]:
+            if len(ref) == later.count("*STEP") and [len(g) for g in got[1:]] == [len(r) for r in ref]:
                 errs = [max(abs(a - b) for gb, rb in zip(g, r) for n in rb for a, b in zip(gb[n], rb[n])) /
                         max(abs(x) for blk in r for u in blk.values() for x in u) for g, r in zip(got[1:], ref)]
             ok = not reduced and max(errs) <= 1e-6
             print(f"{'PASS' if ok else 'FAIL'}  ssd_after_base_{tag}{kind} ({given}, a *STEADY STATE DYNAMICS step with a *BASE "
-                  f"MOTION in DOF 1, then a force's, {then}): {', '.join(f'{e:.1e}' for e in errs)} of |u| off the steps without "
+                  f"MOTION in DOF 1, then {then}): {', '.join(f'{e:.1e}' for e in errs)} of |u| off the steps without "
                   "the base motion" + (f"; reduced: {reduced}" if reduced else ""))
             failures += 0 if ok else 1
     got, reduced, status, text = ssd_blocks(SSD_CUBE + step.format(", DIRECT", force), "direct")
