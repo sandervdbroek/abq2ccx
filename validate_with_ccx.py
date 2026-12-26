@@ -2289,8 +2289,11 @@ def ssd_load_case_checks(ccx, env, tmp):
     BC 1, 1, 1, 0.01 on a DOF the base state holds and B a force, must give no response in
     case A and in case B that of a step with B's force alone; two steps, the BC then the force,
     likewise (nothing carried over), also with *BOUNDARY, FIXED on the DOF after a static step
-    that moved it by 0.01 (ccx takes that displacement for a value).  A *STEADY STATE DYNAMICS, DIRECT step (no ccx
-    counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number
+    that moved it by 0.01 (ccx takes that displacement for a value).  A *BASE MOTION on that DOF after the static
+    step, a displacement or an acceleration, must leave the steps after it as they are without it: the force's
+    steady-state step, a static step that moves the DOF by 0.03 and a *FREQUENCY step that releases it (ccx puts the
+    0.01 back, and after an acceleration takes no new value and keeps the DOF held).  A *STEADY STATE DYNAMICS,
+    DIRECT step (no ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number
     of failures."""
     def ssd_blocks(text, tag):
         src, inp = os.path.join(tmp, f"ssd_{tag}_src.inp"), os.path.join(tmp, f"ssd_{tag}.inp")
@@ -2333,6 +2336,24 @@ def ssd_load_case_checks(ccx, env, tmp):
         print(f"{'PASS' if ok else 'FAIL'}  ssd_{tag} (a C3D8 cube's *STEADY STATE DYNAMICS {given}"
               f", one ccx step each): {what} |u| {zero:.1e} (Abaqus ignores the value), the force's "
               f"{err:.1e} of |u| off the step with the force alone" + (f"; reduced: {reduced}" if reduced else ""))
+        failures += 0 if ok else 1
+    moved = SSD_CUBE.replace("*STEP\n", f"*AMPLITUDE, NAME=ONE\n0., 1., 1., 1.\n*STEP\n*STATIC\n{bc}*END STEP\n*STEP\n")
+    out = "*NODE PRINT, NSET=NP\nU\n*END STEP\n"
+    later = step.format("", force) + f"*STEP\n*STATIC\n*BOUNDARY\n1, 1, 1, 0.03\n{out}" + \
+        f"*STEP\n*FREQUENCY\n3\n*BOUNDARY, OP=NEW\n1, 2, 3\n2, 1, 3\n4, 3, 3\n{out}"
+    ref = ssd_blocks(moved + later, "no_base_motion")[0]
+    for kind in ("displacement", "acceleration"):
+        got, reduced, _, _ = ssd_blocks(moved + step.format("", f"*BASE MOTION, DOF=1, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
+                                        later, f"base_{kind}")
+        errs = [math.inf]
+        if len(ref) == 3 and len(got) == 4 and [len(g) for g in got[1:]] == [len(r) for r in ref]:
+            errs = [max(abs(a - b) for gb, rb in zip(g, r) for n in rb for a, b in zip(gb[n], rb[n])) /
+                    max(abs(x) for blk in r for u in blk.values() for x in u) for g, r in zip(got[1:], ref)]
+        ok = not reduced and max(errs) <= 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  ssd_after_base_{kind} (a C3D8 cube, a support moved by 0.01 in a static step, a "
+              f"*STEADY STATE DYNAMICS step with a *BASE MOTION in its direction, then a force's, a static step to 0.03 and a "
+              f"*FREQUENCY step without the support): {', '.join(f'{e:.1e}' for e in errs)} of |u| off the steps without the "
+              "base motion" + (f"; reduced: {reduced}" if reduced else ""))
         failures += 0 if ok else 1
     got, reduced, status, text = ssd_blocks(SSD_CUBE + step.format(", DIRECT", force), "direct")
     ok = got == [] and status != "solved" and "\n*NO ANALYSIS\n" in text and \

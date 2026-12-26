@@ -213,7 +213,8 @@ TRANSLATED = {
     "*BASE MOTION": "`SCALE` (which ccx ignores) → the card names a copy of its amplitude scaled by "
         "the factor (the point-wise forms' `SCALEY` and `SHIFTY`, the analytic forms' amplitude "
         "terms); without an amplitude, or on one the converter cannot scale: warned (reduced "
-        "physics).",
+        "physics). It ends with its step, as in Abaqus: where ccx would keep it on the supports, "
+        "the steps after it start with them at 0, or with a base motion of 0.",
     "*GEOSTATIC": "→ `*STATIC` in a linear step of a model without pore pressure elements (the "
         "static solution from the initial stresses); with pore pressure, `UTOL` or a nonlinear step "
         "commented out, with `*NO ANALYSIS` in its place (reduced physics).",

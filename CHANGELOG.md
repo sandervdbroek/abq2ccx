@@ -83,6 +83,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   also change with the size of the load. The converter now warns, marks the results as reduced
   physics, and says when half the stiffness gives the right factors, what to write for a nonlinear
   spring and how to check the rest.
+* **Steps after a base motion are right.** CalculiX does not end a `*BASE MOTION` with its step: in the steps after
+  it supports moved again by an earlier step's displacement, kept their old value, or stayed held where the deck
+  releases them, without a message. The converter now ends the motion; the few combinations CalculiX has no cure
+  for are flagged. Results of decks with steps after a base motion are worth checking again where a support had a
+  prescribed displacement or its boundary conditions change.
 * **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
   only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
   CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
@@ -592,6 +597,21 @@ entries. The GitHub release notes use the same section. A version with many chan
   So is one of a `*BOUNDARY, FIXED` in these two steps and in a `*STEADY STATE DYNAMICS` step: ccx takes the
   displacement at the end of an earlier step for its value.
   The frequencies do not change, and the static steps before and after keep their values.
+* **A `*BASE MOTION` ends with its step.** Abaqus holds the supports again in the next step. In ccx 2.23 and 2.24 the
+  base motion leaves three things behind on every boundary condition of its direction, without a message:
+  * the value of the last general step comes back: a bar's end that a static step had pushed by 0.01 moved by 0.01
+    again in a steady-state step after the one with the base motion;
+  * after an acceleration, the default type, the supports take no new value and `OP=NEW` does not release them: a
+    static step to 0.03 stayed at 0.01, and a `*FREQUENCY` step without a support still held it (58.96 Hz for 38.26);
+  * on a `TIME=TOTAL TIME` amplitude the base goes on moving, in static steps too.
+
+  Where that would act, the steps after it now start with the supports at 0 in a modal step, and with a base motion of
+  0 that makes them ordinary ones; decks where it would not are converted as before. Warned, reduced physics, where
+  ccx has no such cure: `*BOUNDARY, OP=NEW` after a base motion in a model with rigid bodies, couplings, shells or beams
+  (`OP=NEW` takes them apart), new values in a `*BUCKLE` step after an acceleration, and a new value in direction 1 next
+  to a prescribed rotation. A `*MODAL DYNAMIC` step after a steady-state step with a base motion, and a `*DYNAMIC` or
+  transient `*COUPLED TEMPERATURE-DISPLACEMENT` step right after one, are flagged as well: ccx starts them from that
+  motion. New checks `ssd_after_base_displacement` and `ssd_after_base_acceleration`.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
   of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, also
