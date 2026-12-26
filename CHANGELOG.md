@@ -664,9 +664,10 @@ entries. The GitHub release notes use the same section. A version with many chan
     (plane strain, quadratic plane and axisymmetric elements, trusses, shells, beams, `*MPC` constraints such as rigid
     links). After an acceleration in one direction it can be so too where an `*MPC` card stands between two `*BOUNDARY`
     cards, or behind the model's while step 1 gives further supports. The later base motion is right then, that step is
-    not. The same goes for a `*FREQUENCY` step that releases a support, if an `OP=NEW` adds or releases one, or gives
-    them in another order, before the later base motion: its modes, and the steps that use them, are then those of the
-    model with that support held. A `*FREQUENCY` step right before the later base motion makes all of them right;
+    not. The same can go for a `*FREQUENCY` step that releases a support, where a later step adds or releases one again or
+    gives them in another order, where base motions and steps with `OP=NEW` take turns behind it, or in models with
+    trusses, rigid bodies or kinematic couplings: its modes, and the steps that use them, are then those of the model
+    with that support held. A `*FREQUENCY` step right before the later base motion clears that;
   * between an acceleration and such an `OP=NEW`: a `*MODAL DYNAMIC` step where a value would come back, a steady-state
     step from 0 Hz, and a static step with new values in that direction;
   * a `*BUCKLE` step after an acceleration, where a value is new or would come back; one after a base motion on a

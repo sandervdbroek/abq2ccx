@@ -8660,6 +8660,16 @@ def test_base_motion_after_modes_stored_again_with_op_new():
                 text and "those of the model with the released supports still held" in text and "step 6 after a" not in text, text
             body, reduced, _ = _base_run(start + freq.format(release) + again + static.format(new) + freq.format("") + last, ver)
             assert ends in _step(body, 3) and BASE_FLAG not in reduced, d
+            # after two accelerations it ends both: what kept the type would stand in front in its matrices, where no later step
+            # can put it back
+            other = 3 - d if d < 3 else 1
+            deck = start + base.format("1.", other, "ACCELERATION") + freq.format(release) + again + static.format(release) + last
+            body, reduced, _ = _base_run(deck, ver)
+            assert all(f"DOF={k}, AMPLITUDE=ABQ2CCX_ZERO" in _step(body, 4) for k in (d, other)) and BASE_FLAG not in reduced, d
+            # nor where base motions and OP=NEW take turns behind it: the first static step would not end the type of the second one
+            turns = (base.format("1.", max(d, 2), "ACCELERATION") + static.format(release)) * 2
+            body, reduced, text = _base_run(start + freq.format(release) + turns + last, ver)
+            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE in text, d
 
 
 def test_base_motion_after_two_accelerations_in_plane_strain():

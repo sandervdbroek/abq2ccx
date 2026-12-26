@@ -10670,8 +10670,11 @@ class BaseMotionEnds:
         """The steps with a base motion from ``i`` on, up to the next *FREQUENCY step after it, for SPCs ``stuck``
         with the acceleration type in step ``i`` that lose it in step ``end``: those where the SPCs may be where
         the matrices have them, by direction; those where they surely are, in the same order; those that miss
-        them otherwise than without an earlier base motion; and those that surely find them without one."""
+        them otherwise than without an earlier base motion; and those that surely find them without one before step
+        ``i``: one OP=NEW at most then meets the type of a motion behind it, in a general step that can end it
+        (_general ends none where a still later motion would be misplaced all the same)."""
         may, sure, miss, clean = set(), set(), set(), set()
+        quick, ends = set(), []
         (order, stored), (plain, before) = (self.order, self.stored), self.plain
         stop = next((k for k in range(i + 1, len(self.steps)) if self.steps[k].proc.keyword == "FREQUENCY"), len(self.steps))
         for k in range(i, max((k + 1 for k in range(i, stop) if self.motions[k]), default=i)):
@@ -10679,6 +10682,10 @@ class BaseMotionEnds:
                 stuck = ()
             if self.new[k] and any(d <= 3 and n in self.conv._transformed for n, d in stuck):
                 break                                   # (it removes their equations: _off)
+            if self.new[k] and quick:
+                ends.append(self.steps[k].proc.keyword not in self.MODAL and all(
+                    self._free(d, k) and d not in self._inside(k) for n in quick for d in self._where(n)))
+                quick = set()
             order, plain = self._ordered(k, order, stuck), self._ordered(k, plain, ())
             if self.steps[k].proc.keyword == "FREQUENCY":
                 stored, before = order, plain
@@ -10690,9 +10697,9 @@ class BaseMotionEnds:
                     may.add(k)
                 if order == stored:
                     sure.add(k)
-                if plain == before:
+                if plain == before and ends in ([], [True]):
                     clean.add(k)
-                stuck = self._quickened(k, set(self.motions[k]), order, stuck)
+                stuck, quick = (self._quickened(k, set(self.motions[k]), order, was) for was in (stuck, quick))
         return may, sure, miss, clean
 
     def _left(self, dirs: set) -> set:
@@ -10702,9 +10709,9 @@ class BaseMotionEnds:
     def _spoils(self, i: int, dirs: set, released: bool = False) -> bool:
         """Whether ending the acceleration type in the directions ``dirs`` in step ``i`` would take a later base
         motion's SPCs from where the matrices of its *FREQUENCY step have them: OP=NEW then puts them behind
-        ccx's own, or in the order the deck gives them in.  ``released``: in a *FREQUENCY step that releases one, whose
-        modes are wrong without that: not where the later base motion is right without any before it, as the steps
-        after this one have cures of their own."""
+        ccx's own, or in the order the deck gives them in.  ``released``: a *FREQUENCY step, which releases one, ends the
+        type in all directions: its matrices then have the order of the deck without an earlier base motion, and a
+        later one that is right there stays right."""
         _, sure, _, clean = self._meets(i, self._left(dirs))
         return bool(dirs) and bool(self._meets(i, self.stuck)[0] - sure - (clean if released else set()))
 
@@ -10807,8 +10814,8 @@ class BaseMotionEnds:
             want = off | self._off_later(i)
         got = self._ends(i, want)
         every = self._ends(i, set().union(*self.stuck.values())) if self.stuck and (new or got) else set()
-        if got and self._spoils(i, got, kw == "FREQUENCY"):
-            got = every if every and not self._spoils(i, every) else set()
+        if got and self._spoils(i, got):
+            got = every if every and not self._spoils(i, every, kw == "FREQUENCY") else set()
             self.spoiling |= set() if got else {i}
         elif new and every - got and not self._spoils(i, every) and (self._too_late(i) if kw == "FREQUENCY" else self._meets(
                 i, self._left(got))[2] and not self._meets(i, self._left(every))[2]):
