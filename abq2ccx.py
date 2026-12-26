@@ -10733,7 +10733,9 @@ class BaseMotionEnds:
         if not self._rests(i) or cured == set():
             return []
         t, ssd = self.own[i], self.steps[i].proc.keyword == "STEADY STATE DYNAMICS"
-        keys = [k for k, v in self.now.items() if k not in t and k[0] not in self.idle and (
+        # (an idle node moves nothing here, but later NLGEOM steps take its loads where it is)
+        keys = [k for k, v in self.now.items() if k not in t and (
+            cured is None and k[1] in self.on_total - set(on) if k[0] in self.idle else
             self._where(k) & cured if cured is not None else
             v != 0.0 and k not in self.stuck and (self._where(k) or not ssd) and self._where(k).isdisjoint(on))]
         t.update(dict.fromkeys(keys, 0.0))

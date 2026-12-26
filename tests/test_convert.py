@@ -8489,6 +8489,13 @@ def test_base_motion_leaves_steps_no_value_comes_back_in():
                 body, reduced, _ = _base_run(start + BASE_BUCKLE.format(3), ver)
                 assert ("\n*DISTRIBUTING" in body) == (not back) and BASE_ENDS not in body, (nlgeom, kind)
                 assert (BASE_FLAG in reduced) == (back and kind == "ACCELERATION"), (nlgeom, kind)
+        # nor does it there on a total-time amplitude, but a later NLGEOM step takes the loads at the node where it is
+        amp, held = "*Amplitude, name=TT, time=TOTAL TIME\n0., 1., 100., 1.\n", pair.replace("99, 5, 5\n", "99, 2, 2\n")
+        assert held != pair
+        for d, given in ((2, True), (3, False)):
+            start = amp + held + turn.format(", nlgeom") + freq.format("") + base.format("1.", d, "DISPLACEMENT").replace("A1", "TT")
+            for step in (ssd, BASE_BUCKLE.format(3)):
+                assert ("99, 2, 2, 0." in _step(_base_run(start + step, ver)[0], 4)) == given, (d, step)
 
 
 def test_base_motions_in_two_directions_before_op_new():
