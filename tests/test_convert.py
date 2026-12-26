@@ -8580,6 +8580,11 @@ def test_base_motion_after_op_new_that_reorders_the_supports():
                 assert "Put a *FREQUENCY step right before it, which clears that" in text
                 for last in ("", freq.format("") + base.format("1.", 1, "DISPLACEMENT")):
                     assert not _base_run(start + last, ver)[1], (kind, before)
+            # with the OP=NEW in the base motion's own step, only a *FREQUENCY step that has it instead helps
+            start, last = _base_body(kind) + freq.format("") + base.format("1.", 2, "ACCELERATION"), base.format("1.", 1, "DISPLACEMENT")
+            _, reduced, text = _base_run(start + last.replace("*Base Motion", fix + "*Base Motion"), ver)
+            assert reduced == [BASE_FLAG] and "Give its *BOUNDARY, OP=NEW in a *FREQUENCY step right before it, which clears that" in text
+            assert not _base_run(start + freq.format(fix) + last, ver)[1], kind
     # the card has no value, so the loads of a *BUCKLE step on plane elements are doubled all the same
     plane = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, "
              "material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-3\n*Boundary\n1, 1, 2\n4, 1, 1\n")
@@ -8594,6 +8599,105 @@ def test_base_motion_after_op_new_that_reorders_the_supports():
                                   ("4, 1, 1, 0.03", freq.format("") + again, [1])):
             body, reduced, _ = _base_run(both + step.format("*Boundary, op=NEW\n1, 1, 2\n" + value + "\n") + last)
             assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 4)] == ends and not reduced, (step, value, last)
+    # likewise where the value comes in a step without OP=NEW, or a value comes back in a HARMONIC=NO step, and OP=NEW only later
+    same = static.format("*Boundary, op=NEW\n1, 1, 2\n4, 1, 1, 0.03\n")
+    body, reduced, _ = _base_run(both + static.format("*Boundary\n4, 1, 1, 0.03\n") + same + again)
+    assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 4)] == [1, 2] and not reduced
+    pushed = both.replace("*Step", static.format("*Boundary\n4, 1, 1, 0.03\n") + "*Step", 1)
+    alone = "*Step\n*Steady State Dynamics, harmonic=NO\n1., 10., 2, 1., 10, 0., 1.\n*Modal Damping, rayleigh\n1, 3, 1., 1e-5\n*End Step\n"
+    for deck, ends in ((same + again, [1, 2]), ("", [1])):
+        body, reduced, _ = _base_run(pushed + alone + deck)
+        assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 5)] == ends and not reduced, ends
+
+
+BASE_LATE = "a *FREQUENCY step between the two steps cures both"
+
+
+def test_base_motion_after_modes_stored_again_with_op_new():
+    # a *FREQUENCY step with OP=NEW after an acceleration stores its matrices with the supports of that type in front.  A static or
+    # *BUCKLE step whose OP=NEW gives one another value cannot end the type any more, or the base motion after it takes the
+    # wrong columns: the *FREQUENCY step does.  One that releases a support leaves it out of the matrices' order either way:
+    # ccx's cards as they are, and that step is flagged, not the base motion
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    solid = MODAL.split("*Step")[0]
+    plane = ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n*Element, type=CPS4, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, "
+             "material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-3\n*Boundary\n1, 1, 2\n4, 1, 1\n")
+    static = "*Step\n*Static\n{}*Cload\n3, 2, 1.\n*End Step\n"
+    buckle = "*Step, perturbation\n*Buckle\n2\n{}*Cload\n3, 1, -1.\n*End Step\n"
+    for ver in ("2.23", "2.24"):
+        for model, line in ((solid, "4, 3, 3\n"), (plane, "4, 1, 1\n")):
+            d, new = int(line[3]), "*Boundary, op=NEW\n" + model.split("*Boundary\n")[1]
+            value, release = new.replace(line, line[:-1] + ", 0.01\n"), new.replace(line, "")
+            start, ends = model + freq.format("") + base.format("1.", d, "ACCELERATION"), BASE_ZERO.format(d, "DISPLACEMENT")
+            last = base.format("1.", 3 - d if d < 3 else 1, "DISPLACEMENT")
+            for step in (static, buckle):
+                name = "STATIC" if step == static else "BUCKLE"
+                body, reduced, _ = _base_run(start + freq.format(new) + step.format(value) + last, ver)
+                assert ends in _step(body, 3) and body.count(BASE_ENDS) == 1 and BASE_FLAG not in reduced, (d, name)
+                body, reduced, text = _base_run(start + freq.format(new) + step.format(release) + last, ver)
+                assert "ABQ2CCX_ZERO" not in body and BASE_FLAG in reduced, (d, name)
+                assert f"*{name} step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in DOF {d} as " \
+                    "given" in text and BASE_LATE in text and "step 5 after a *BASE MOTION" not in text, text
+                # that way out, and no base motion that needs the order: the step itself ends the type
+                for given in (value, release):
+                    for after in (freq.format("") + last, ""):
+                        body, reduced, _ = _base_run(start + freq.format(new) + step.format(given) + after, ver)
+                        assert ends in _step(body, 4) and body.count(BASE_ENDS) == 1 and BASE_FLAG not in reduced, (name, given, after)
+                # the same supports: main's cards are right
+                assert "ABQ2CCX_ZERO" not in _base_run(start + freq.format(new) + step.format(new) + last, ver)[0], (d, name)
+
+
+def test_base_motion_after_two_accelerations_in_plane_strain():
+    # with the acceleration type in every direction OP=NEW moves no support.  Without it the supports come behind ccx's own SPCs,
+    # those of plane strain and of quadratic elements in DOF 3, and a base motion takes the wrong columns: the step keeps ccx's
+    # cards and is flagged, not the base motion.  Those of linear plane stress and axisymmetric elements have no columns
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    model = ("*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n5, 1.5, 0.\n6, 2., 0.5\n7, 1.5, 1.\n8, 1., 0.5\n*Element, "
+             "type={}, elset=E\n1, 1, 2, 3, 4{}\n*Solid Section, elset=E, material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n"
+             "*Density\n1e-3\n*Boundary\n1, 1, 2\n4, 1, 1\n")
+    both = base.format("1.", 1, "ACCELERATION") + base.format("1.", 2, "ACCELERATION")
+    static = "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 2\n{}*Cload\n3, 2, 1.\n*End Step\n"
+    last = base.format("1.", 2, "DISPLACEMENT")
+    for ver in ("2.23", "2.24"):
+        for typ, kept in (("CPE4", True), ("CPE8R", True), ("CPS8", True), ("CAX8R", True), ("CPS4", False), ("CAX4", False)):
+            start = model.format(typ, ", 5, 6, 7, 8" if "8" in typ else "") + freq.format("") + both
+            for line in ("4, 1, 1, 0.01\n", ""):
+                held = kept or not line                 # (a released support is in the matrices' order: any element)
+                body, reduced, text = _base_run(start + static.format(line) + last, ver)
+                assert ("ABQ2CCX_ZERO" in body, BASE_FLAG in reduced, BASE_LATE in text) == (not held, held, held), (typ, line)
+                assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
+                    "DOF 1 as given" in text and "step 5 after a *BASE MOTION" not in text, (typ, line)
+                for deck in (static.format(line) + freq.format("") + last, static.format(line)):
+                    body, reduced, _ = _base_run(start + deck, ver)
+                    assert BASE_ZERO.format(1, "DISPLACEMENT") in _step(body, 4) and BASE_FLAG not in reduced, (typ, line)
+            # one acceleration: a later base motion has the wrong columns either way, as without the acceleration
+            one = start.replace(base.format("1.", 2, "ACCELERATION"), "")
+            body, reduced, _ = _base_run(one + static.format("4, 1, 1, 0.01\n") + last, ver)
+            assert BASE_ZERO.format(1, "DISPLACEMENT") in _step(body, 3) and BASE_FLAG not in reduced, typ
+        # what ends the motion on a TIME=TOTAL TIME amplitude in a steady-state step keeps the type there
+        start = (model.format("CPE4", "") + BASE_AMP.replace("name=A1", "name=A2, time=TOTAL TIME") + freq.format("") +
+                 base.format("1.", 2, "ACCELERATION") + base.format("1.", 1, "ACCELERATION").replace("=A1", "=A2") + BASE_STEPS["ssd"])
+        for later, kind in ((static.format("4, 1, 1\n") + last, "ACCELERATION"), (last, "DISPLACEMENT")):
+            body, reduced, _ = _base_run(start + later, ver)
+            assert BASE_ENDS + BASE_ZERO.format(1, kind) in _step(body, 4) and BASE_FLAG not in reduced, kind
+
+
+def test_base_motion_on_the_total_time_goes_on_in_membranes():
+    # ccx's own SPCs of membranes go on moving on a TIME=TOTAL TIME amplitude behind supports at 0, and an NLGEOM step after them
+    # starts from that: a base motion of 0 in the steady-state step, after a *BUCKLE step in the general one
+    freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
+    sheet = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 1., 0., 1.\n6, 1., 1., 1.\n*Element, type=M3D4, "
+             "elset=E\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n*Membrane Section, elset=E, material=M\n0.1\n*Material, name=M\n*Elastic\n1e5, 0.3\n"
+             "*Density\n1e-4\n*Boundary\n1, 1, 3\n4, 1, 3\n2, 3, 3\n3, 3, 3\n")
+    for ver in ("2.23", "2.24"):
+        for d in (1, 3):
+            motion = base.format("1.", d, "DISPLACEMENT")
+            for amp, kept in ((BASE_AMP.replace("name=A1", "name=A1, time=TOTAL TIME"), True), (BASE_AMP, False)):
+                start, ends = sheet + amp + freq.format("") + motion, BASE_ZERO.format(d, "DISPLACEMENT")
+                body, reduced, _ = _base_run(start + ssd + BENT.format(3), ver)
+                assert (ends in _step(body, 3), "ABQ2CCX_ZERO" in _step(body, 4)) == (kept, False) and not reduced, (d, amp)
+                body, reduced, _ = _base_run(start + BASE_BUCKLE.format(3) + BENT.format(3), ver)
+                assert ("ABQ2CCX_ZERO" in _step(body, 3), ends in _step(body, 4)) == (False, kept) and BASE_FLAG not in reduced, (d, amp)
 
 
 def test_base_motion_acceleration_of_0_whatever_comes_after_the_next_step():

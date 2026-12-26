@@ -2324,7 +2324,9 @@ def ssd_load_case_checks(ccx, env, tmp):
     and an acceleration in DOF 1 (likewise, next to the acceleration), and on the bar pushed by 0.01 a HARMONIC=NO step
     with direct modal damping (at which a base motion of 0 would stop ccx).  On the bar without that body an acceleration,
     a static step whose OP=NEW gives the same supports, and a step with a base motion in another direction: as without the
-    acceleration (else ccx has the supports in another order than the modes were stored with).  And the bar's *BUCKLE
+    acceleration (else ccx has the supports in another order than the modes were stored with).  The same with a *FREQUENCY
+    step whose OP=NEW gives the same supports before that static step, which moves one of them (the *FREQUENCY step must end
+    the acceleration: in the static step it is too late for the last base motion).  And the bar's *BUCKLE
     factor right after a base motion on a TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the
     cards stand (supports at 0 would leave the body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
     without it (an acceleration of 0 there would keep the supports from the 0.03).  An OP=NEW leaves trusses free to turn,
@@ -2439,6 +2441,12 @@ def ssd_load_case_checks(ccx, env, tmp):
     cases.append(("bar_reordered_", "a bar of C3D8", "a static step with OP=NEW and the same supports and a base motion in DOF 2",
                   bar + freq + end, swing, static.format(held[:held.index("99, 1, 1")] + "*CLOAD\n19, 2, 2.\n" + out) +
                   swing.format("*BASE MOTION, DOF=2, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n"), ("acceleration",), 1, []))
+    held, moved = held[:held.index("99, 1, 1")] + "19, 1, 1\n", "19, 1, 1, 0.01\n*CLOAD\n10, 2, 2.\n"
+    cases.append(("bar_stored_", "a bar of C3D8", "a *FREQUENCY step with OP=NEW and the same supports, a static one with OP=NEW that "
+                  "moves one by 0.01 and a base motion in DOF 2", bar + "19, 1, 1\n" + freq + end, swing, freq + held + out +
+                  static.format(held.replace("19, 1, 1\n", moved) + out) +
+                  swing.format("*BASE MOTION, DOF=2, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n"), ("acceleration",), 1, []))
+    held = SSD_BODY[SSD_BODY.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
     cases.append(("body_two_directions_", "a bar of C3D8 with a rigid body at its end, a *STEADY STATE DYNAMICS step with a "
                   "displacement in DOF 3", "a *FREQUENCY step with OP=NEW", SSD_BODY + freq + end,
                   swing.format("*BASE MOTION, DOF=3, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n") + swing, freq + held + out,
