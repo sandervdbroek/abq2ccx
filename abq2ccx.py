@@ -10257,6 +10257,506 @@ class BaseStateRestore:
              if self.used_hold else []) + self.model_cards)
 
 
+class BaseMotionEnds:
+    """Converter._end_base_motions on an emitted deck (run): ends each *BASE MOTION with its step, as
+    Abaqus does.  ccx 2.23 and 2.24 write one on every SPC of its direction (basemotions.f), and three
+    things of it outlast the step:
+
+    * the value: an SPC on a step-time amplitude gets the value the last general step ended with back at the
+      end of every step (CalculiX.c, xbounold), an SPC given later the node's displacement (spcmatch.f;
+      ``left``: a *BUCKLE or *MODAL DYNAMIC step leaves one too).  *FREQUENCY sets the values to 0, so
+      without a base motion they are 0 in a modal step; after one they move the nodes (probed: a bar's end
+      pushed by 0.01 in a static step moves by 0.01 in the steady-state step after a base motion).  ccx's
+      own SPCs have values too after a step it iterates: what its rotations still missed in the last
+      iteration (nonlinmpc.f, xbounact; probed after a large rotation: a beam's *BUCKLE factor 74 % off;
+      ``own_now``);
+    * a TIME=TOTAL TIME amplitude: it stays, and so does the motion, in general steps too;
+    * the type of an acceleration, *BASE MOTION's default: a *BOUNDARY gives such an SPC no new value
+      (bounadd.f) and OP=NEW does not remove it (boundarys.f), in any later step (probed: a static step's
+      0.03 stays at 0.01; a support released for a second *FREQUENCY step holds).  And a steady-state step
+      divides its value by the frequency squared (steadystate.c): NaN at 0 Hz, for a value of 0 too once
+      another SPC has one.
+
+    Where an SPC sits (_where): DOFs 1-3 in their own direction.  A rotation at a knot, or at a
+    coupling's reference node, in that of the rotation node's DOF 1-3; a beam's away from knots in
+    DOF 1 of a hidden node, whatever its axis (gen3dboun.f); a shell's likewise, but ccx sets that one
+    anew in each step, so nothing of it is left.
+
+    The cure is a base motion on an amplitude of 0 at the start of the step.  As a displacement it also
+    makes the SPCs ordinary ones again, and ccx's own with them: those of rigid bodies, kinematic
+    couplings, *MPC constraints and knots, and of mean rotations, a truss's too, in direction 2
+    (rigidmpc.f, knotmpc.f, usermpc.f ...; ``inside``).  A later OP=NEW then removes these (probed: exit
+    255, a rigid end loose), which it does not while they keep the acceleration type.  A truss's twist
+    in direction 1 (gen3dtruss.f) goes with any OP=NEW, base motion or not: no harm in linear static
+    steps, natural frequencies of 0 after it (``twist``, _inside).  So:
+
+    * a steady-state or modal dynamics step where a value would return, or one from 0 Hz after an
+      acceleration: a displacement of 0, but an acceleration of 0, which keeps the type, where the type
+      matters to a later OP=NEW (_free);
+    * a general or *FREQUENCY step that gives an SPC of the acceleration type another value or none
+      (the step's cards give every BC in force: _restore_base_states): a displacement of 0.  It sets
+      every value to 0 before these cards;
+    * a *BUCKLE step, which reads no amplitude: the SPCs whose value would return given at 0 (_rest).
+      So too a steady-state step right before one with mass: that starts from the velocities a base
+      motion, of 0 too, leaves (steadystate.c, veold; probed: a held bar 1.5 % off).  And a *MODAL
+      DYNAMIC step, whose start from a deformed model a base motion card, of 0 too, changes (dyna.c;
+      probed: a constant 0.007 for a support moved by 0.01); after an acceleration behind one of 0.
+
+    Where that is no cure, a warning, and reduced physics: the step's values are not the deck's.  Steps
+    before the first base motion stay as they are."""
+
+    FLAG = "boundary conditions after a *BASE MOTION step (ccx does not take them as given)"
+    MODAL = ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")
+    ALL = frozenset((1, 2, 3))
+    MARK = "** abq2ccx: the *BASE MOTION of an earlier step ends here"
+    # why a direction's boundary conditions are not the deck's
+    STUCK = "after an acceleration the supports in its direction (a beam's rotations: DOF 1) take no new " \
+            "value and OP=NEW does not release them"
+    LOOSE = "after a displacement OP=NEW takes rigid bodies, couplings, *MPC constraints, trusses and the " \
+            "corners of shells and beams apart"
+    NAN = "after an acceleration a steady-state step divides by the frequency squared, at 0 Hz by 0"
+    MOVES = "it moves the supports in its direction by their displacement at the end of the last general " \
+            "step, or goes on with a TIME=TOTAL TIME amplitude"
+
+    def __init__(self, conv: "Converter", blocks: List[Block], deck: EmittedDeck) -> None:
+        self.conv, self.report, self.deck = conv, conv.report, deck
+        self.sets = conv._mesh_sets.read(deck)
+        self.steps = [st for st in deck.steps if st.proc is not None]
+        self.total = {c.uparam("NAME") for c in deck.cards if c.keyword == "AMPLITUDE" and
+                      c.uparam("TIME").replace(" ", "") == "TOTALTIME"}
+        # per step: (node, DOF) -> the value its cards give (None: unknown); whether an OP=NEW acts; its
+        # base motions, DOF -> card (ccx stops on another DOF)
+        self.own = [self._values(st.cards) for st in self.steps]
+        self.new = [st.acting("BOUNDARY") is not None for st in self.steps]
+        self.motions = [{int(c.param("DOF")): c for c in st.cards if c.keyword == "BASE MOTION" and
+                         (c.param("DOF") or "").strip() in ("1", "2", "3")} for st in self.steps]
+        self._read_model(blocks)
+        # what ccx holds before the step at hand: its SPCs' values, those at the end of the last general
+        # step (None: no such step yet)
+        self.now = self._values(c for c in deck.cards if c.step <= 0)
+        self.ended: Optional[Dict[tuple, Optional[float]]] = None
+        self.back: Dict[tuple, Optional[float]] = dict.fromkeys(self.now, 0.0)  # the values that would return
+        # the displacements an SPC given now starts from (None: all 0)
+        self.left: Optional[Dict[tuple, Optional[float]]] = None
+        self.stuck: Dict[tuple, set] = {}   # an SPC of the acceleration type -> its direction(s)
+        self.typed: set = set()             # the directions whose SPCs, ccx's own too, are of that type
+        self.loose: set = set()             # ... whose SPCs of ccx's own (inside) are ordinary ones
+        self.on_total: set = set()          # ... on a total-time amplitude
+        self.fresh = False                  # a perturbation step since the last general one
+        self.own_now: set = set()           # the directions whose SPCs of ccx's own hold a value
+        self.own_ended: set = set()         # ... held one at the end of the last general step
+        self.zero = ""                      # the zero amplitude's name
+        self.modal_ends: List[int] = []     # the steps with a base motion of 0
+        self.other_ends: List[int] = []
+        self.rest_ends: List[int] = []      # the steps with supports written at 0
+        self.swung = False                  # the step before is a steady-state one that leaves velocities
+
+    def _values(self, cards: Iterable[EmittedCard]) -> Dict[tuple, Optional[float]]:
+        """(node, DOF 1-6) -> the value the *BOUNDARY ``cards`` give it (None: not known: FIXED, USER,
+        SUBMODEL, an amplitude but the restore's constant one); a set this deck does not define counts
+        as one node."""
+        got: Dict[tuple, Optional[float]] = {}
+        for c in cards:
+            if c.keyword != "BOUNDARY":
+                continue
+            unknown = any(c.has(k) for k in ("FIXED", "USER", "SUBMODEL"))
+            curve = c.uparam("AMPLITUDE") not in ("", self.conv.HOLD_AMP, self.conv.CCX_RAMP)
+            for rec in c.records():
+                g = trimmed_fields(rec)
+                dofs = bc_dof_range(g)
+                if dofs is None:
+                    continue
+                try:
+                    v: Optional[float] = pf(g[3]) if len(g) > 3 and g[3] else 0.0
+                except ValueError:
+                    v = None
+                if unknown or (curve and v != 0.0):
+                    v = None
+                nodes = self.sets.members("NSET", g[0])
+                for n in [g[0].upper()] if nodes is None else nodes:
+                    got.update(((n, d), v) for d in range(max(dofs[0], 1), min(dofs[1], 6) + 1))
+        return got
+
+    def _read_model(self, blocks: List[Block]) -> None:
+        """What the model makes of its SPCs: ``turning`` (shell / beam node -> "S" / "B" and whether it is
+        a knot, None: not known), ``inside`` (the directions with SPCs of ccx's own that an OP=NEW must
+        not remove), ``twist`` (that of the trusses' twist)."""
+        conv, cards = self.conv, self.deck.cards
+        kinds: Dict[int, str] = {}
+        inside: set = set()
+        self.twist: set = set()
+        for e, (typ, conn) in conv.geom.elements.items():
+            t = ccx_type(typ)
+            if t in conv._CCX_TRUSSES:
+                inside.add(2)                           # (gen3dtruss.f: a mean rotation at each node)
+                self.twist.add(1)
+            elif t in BEAM_TYPES and e not in conv._u1:
+                kinds.update((n, "B") for n in conn[:element_node_count(typ) or len(conn)])
+            elif t in SHELL_TYPES or t.startswith("M3D"):
+                for n in conn:
+                    kinds.setdefault(n, "S")
+            elif t.startswith(("CPS", "CPE", "CAX")):
+                inside.add(3)                           # (gen3dfrom2d.f: the plane's own SPCs)
+            elif e not in conv._u1 and not t.startswith(("C3D", "DC3D", "SPRING", "DASHPOT", "MASS", "GAP")):
+                inside |= self.ALL
+        knots: Dict[int, Optional[bool]] = {}
+        if kinds:
+            sections, at = conv._knot_sections(blocks), conv._elements_at(set(kinds))
+            knots = {n: conv._ccx_knot(n, sections, at) for n in kinds}
+        # a rotation prescribed there, or a moment: a mean rotation, in a *DYNAMIC step a knot (gen3dboun.f,
+        # gen3dforc.f)
+        turned = any(n in kinds and d > 3 for own in self.own + [self._values(c for c in cards if c.step <= 0)]
+                     for n, d in own)
+        for c in cards:
+            if c.keyword == "CLOAD" and kinds and not turned:
+                turned = any(len(g) > 1 and g[1] in ("4", "5", "6") for g in map(trimmed_fields, c.records()))
+        dynamic = any(st.proc.keyword == "DYNAMIC" for st in self.steps)
+        self.turning: Dict[int, Tuple[str, Optional[bool]]] = {
+            n: (kinds[n], k if k or not dynamic else None) for n, k in knots.items()}
+        if any(k is not False for k in knots.values()) or (turned and dynamic):
+            inside |= self.ALL
+        if turned:
+            inside.add(2)
+        oriented = False
+        for c in cards:
+            if c.keyword in ("RIGID BODY", "MPC"):
+                inside |= self.ALL
+            elif c.keyword == "COUPLING":
+                oriented = c.has("ORIENTATION")
+            elif c.keyword == "KINEMATIC":
+                spans = [coupling_dof_range(g) for g in map(trimmed_fields, c.records()) if g]
+                inside |= self.ALL if oriented or not spans else \
+                    {d for lo, hi in spans for d in range(lo, hi + 1) if d <= 3}
+        self.inside = frozenset(inside)
+
+    def _where(self, key: tuple) -> set:
+        """The direction ccx holds the SPC (node, DOF) in; two where the converter cannot tell a beam's knot,
+        none for a rotation it sets anew in each step."""
+        n, d = key
+        if d <= 3:
+            return {d}
+        if n not in self.turning:                       # (a coupling's reference node)
+            return set() if self.conv._u1 else {d - 3}
+        kind, knot = self.turning[n]
+        if kind == "S":
+            return set() if knot is False else {d - 3}
+        return {d - 3} if knot else {1} if knot is False else {1, d - 3}
+
+    def _inside(self, i: int) -> set:
+        """The directions with SPCs of ccx's own that an OP=NEW in step ``i`` must not remove: ``inside``,
+        and ``twist`` where a step from ``i`` on is not a linear static one."""
+        linear = all(st.proc.keyword == "STATIC" and not st.head.has("NLGEOM") for st in self.steps[i:])
+        return self.inside if linear else self.inside | self.twist
+
+    def _free(self, d: int, i: int) -> bool:
+        """Whether direction ``d``'s SPCs may become ordinary ones in step ``i``: they are, or no OP=NEW acts
+        after it, before the next base motion there, on SPCs of ccx's own."""
+        if d not in self.typed:
+            return True
+        for k in range(i + 1, len(self.steps)):
+            if d in self.motions[k]:
+                return True
+            if self.new[k] and d in self._inside(k):
+                return False
+        return True
+
+    def _off(self, i: int) -> set:
+        """The directions in which step ``i`` gives an SPC of the acceleration type another value than ccx
+        holds, or none under OP=NEW (which also removes the equation of one on a *TRANSFORM)."""
+        t, new, off = self.own[i], self.new[i], set()
+        values = self.steps[i].proc.keyword != "FREQUENCY"
+        for key, dirs in self.stuck.items():
+            if key in t:
+                other = values and (t[key] is None or t[key] != self.now.get(key))
+                if other or (new and key[1] <= 3 and key[0] in self.conv._transformed):
+                    off |= dirs
+            elif new:
+                off |= dirs
+        return off
+
+    def _total(self, i: int) -> set:
+        """The directions that go on moving on a total-time amplitude in step ``i``: OP=NEW removes the
+        ordinary SPCs, _rest takes the amplitude off the deck's own."""
+        if self.new[i]:
+            return self.on_total & self.typed
+        return self.on_total & (self.typed | self.inside | self.twist) if self._rests(i) else set(self.on_total)
+
+    def _held(self, i: int) -> Dict[tuple, Optional[float]]:
+        """The values ccx has in step ``i`` as its cards stand."""
+        held = {**({} if self.new[i] else self.now), **self.own[i]}
+        held.update((k, self.now.get(k)) for k in self.stuck)
+        return held
+
+    def _harmonic(self, i: int) -> Optional[bool]:
+        """Whether step ``i``, a harmonic steady-state one, starts above 0 Hz (None: another step)."""
+        proc = self.steps[i].proc
+        if proc.keyword != "STEADY STATE DYNAMICS" or proc.uparam("HARMONIC") == "NO":
+            return None
+        rec = next(iter(proc.records()), [])
+        return bool(rec) and rec[0] != "" and pf(rec[0]) > 0.0
+
+    def _moving(self, i: int) -> Tuple[Dict[int, str], Dict[int, str]]:
+        """_modal for a step with a base motion of its own, whose card sets the other values to 0."""
+        bad = {d: self.LOOSE for d in self.loose} if self.new[i] else {}
+        rest = self.typed - set(self.motions[i]) if self._harmonic(i) is False else set()
+        if all(self._free(d, i) and not (self.new[i] and d in self._inside(i)) for d in rest):
+            return {d: "DISPLACEMENT" for d in rest}, bad
+        return {}, {**bad, **{d: self.NAN for d in rest}}
+
+    def _modal(self, i: int) -> Tuple[Dict[int, str], Dict[int, str]]:
+        """A step without a base motion: (direction -> TYPE of its zero one, direction -> why ccx's
+        boundary conditions are not the deck's)."""
+        new, accel = self.new[i], self._harmonic(i)     # (ccx takes an acceleration in a harmonic step only)
+        cure: Dict[int, str] = {}
+        bad: Dict[int, str] = {}
+        back = {d for k, v in self._held(i).items() if v != 0.0 for d in self._where(k)} | self._total(i) | self.own_now
+        off = self._off(i) if new else set()
+        nan = self.typed if accel is False and (back or off) else set()
+        for d in sorted(back | nan | off):
+            hold = not self._free(d, i) or (new and d in self.typed and d in self._inside(i))
+            if hold and not accel:
+                bad[d] = self.MOVES if d in back else self.NAN if d in nan else self.STUCK
+            elif d in back or not hold:
+                cure[d] = "ACCELERATION" if hold else "DISPLACEMENT"
+        if new:
+            released = {d for k, dirs in self.stuck.items() for d in dirs if k not in self.own[i] or
+                        (k[1] <= 3 and k[0] in self.conv._transformed)}
+            bad.update((d, self.STUCK) for d in released & self._inside(i))
+            bad.update((d, self.LOOSE) for d in self.loose)
+        return cure, bad
+
+    def _iterated(self, i: int) -> bool:
+        """Whether ccx runs general step ``i`` through its nonlinear solver."""
+        why, n = self.conv._solver_steps, self.steps[i].number
+        return self.steps[i].head.has("NLGEOM") or bool(why[n - 1] if len(why) == len(self.deck.steps) else any(why))
+
+    def _general(self, i: int) -> Tuple[Dict[int, str], Dict[int, str]]:
+        """Likewise for a general, *FREQUENCY or *BUCKLE step."""
+        kw, new, t = self.steps[i].proc.keyword, self.new[i], self.own[i]
+        off, back = self._off(i), self._total(i)
+        if kw == "BUCKLE":
+            back = back | self.own_now
+        if kw == "BUCKLE" and not new:
+            back = back | {d for k, dirs in self.stuck.items() if k not in t and self.now.get(k) != 0.0 for d in dirs}
+        if kw != "FREQUENCY":
+            off |= back
+        bad = {d: self.MOVES if d in back else self.STUCK for d in off}
+        if new:
+            bad.update((d, self.LOOSE) for d in self.loose)
+            want = set() if off & self._inside(i) else set(off)
+        elif kw in ("FREQUENCY", "BUCKLE") or not self.fresh:
+            want = set()
+        else:
+            want = off | self._off_later(i)
+            # ccx's own values too, but for them alone no warning: they are within its convergence tolerance
+            got = self._ends(i, want | self.own_now)
+            if got:
+                return dict.fromkeys(got, "DISPLACEMENT"), {}
+        got = self._ends(i, want)
+        return dict.fromkeys(got, "DISPLACEMENT"), {d: why for d, why in bad.items() if d not in got}
+
+    def _ends(self, i: int, want: set) -> set:
+        """The directions a displacement base motion of 0 is written in so that it ends those in ``want`` in
+        general step ``i``: none where it would do harm."""
+        kw, new, t = self.steps[i].proc.keyword, self.new[i], self.own[i]
+        # it sets every SPC to 0: those of the type that the step's cards then give a value must be cured too
+        if want and kw != "FREQUENCY":
+            want = want | {d for k, dirs in self.stuck.items() if t.get(k, 0.0) != 0.0 for d in dirs}
+        lost = kw != "FREQUENCY" and not new and any(
+            v != 0.0 and k not in t for k, v in (self.ended or {}).items())
+        turned = 1 in want and any(
+            k[1] > 3 and v != 0.0 and self.turning.get(k[0], ("", None)) in (("S", False), ("S", None))
+            for k, v in t.items())
+        if lost or turned or any(not self._free(d, i) or (new and d in self._inside(i)) for d in want):
+            return set()
+        return want
+
+    def _with_mass(self, i: int) -> bool:
+        """Whether step ``i`` starts from the velocities of the step before."""
+        proc = self.steps[i].proc if i < len(self.steps) else None
+        return proc is not None and (proc.keyword in ("DYNAMIC", "MODAL DYNAMIC") or (
+            proc.keyword == "COUPLED TEMPERATURE-DISPLACEMENT" and not proc.has("STEADY STATE")))
+
+    def _rests(self, i: int) -> bool:
+        """Whether step ``i`` gets the values of _rest: a *BUCKLE or *MODAL DYNAMIC step, or a steady-state
+        one before a step with mass."""
+        kw = self.steps[i].proc.keyword
+        return not self.new[i] and not self.motions[i] and (
+            kw in ("BUCKLE", "MODAL DYNAMIC") or kw == "STEADY STATE DYNAMICS" and self._with_mass(i + 1))
+
+    def _rest(self, i: int, cured: Optional[set] = None) -> List[str]:
+        """*BOUNDARY lines at 0 for the ordinary SPCs whose value a *BUCKLE step would take for a load
+        (probed: a rigid end moved by 0.03 before gave a factor of 2.69 for 1203), a modal step for a
+        motion.  ``cured``: for all SPCs in the directions in which a base motion of 0 before these lines
+        makes them ordinary, so that nothing of it is left but on ccx's own (_swings)."""
+        if not self._rests(i) or cured == set():
+            return []
+        t = self.own[i]
+        keys = [k for k, v in self.now.items() if k not in t and (
+            (v != 0.0 and k not in self.stuck) if cured is None else self._where(k) & cured)]
+        t.update(dict.fromkeys(keys, 0.0))
+        # (an unknown set, a name, after the nodes)
+        return [f"{n}, {d}, {d}, 0." for n, d in sorted(keys, key=lambda k: (isinstance(k[0], str), k))]
+
+    def _off_later(self, i: int) -> set:
+        """_off of the general steps right after general step ``i``, and of a *BUCKLE step after them, which
+        have no cure of their own (the base state is not given again there; *BUCKLE reads no amplitude)."""
+        off: set = set()
+        for k in range(i + 1, len(self.steps)):
+            kw = self.steps[k].proc.keyword
+            if self.new[k] or (kw in PERTURBATION_PROCS and kw != "BUCKLE"):
+                break
+            off |= self._off(k)
+            if kw == "BUCKLE":
+                break
+        return off
+
+    def _advance(self, i: int, cure: Dict[int, str]) -> None:
+        """What ccx holds after step ``i``."""
+        kw, new, t, motions = self.steps[i].proc.keyword, self.new[i], self.own[i], self.motions[i]
+        plain = {d for d, typ in cure.items() if typ == "DISPLACEMENT"}
+        self._retype(plain, set())
+        ends = set(cure) | set(motions)                 # the directions whose values come back
+        now: Dict[tuple, Optional[float]] = {}
+        for key in {**self.now, **t}:
+            if key in self.stuck or (key not in t and not new):
+                v = self.now.get(key, 0.0)
+                if kw == "FREQUENCY":
+                    v = 0.0
+                elif ends:
+                    back = self._where(key) & ends
+                    v = self._returns(key) if back and not (cure and kw not in self.MODAL) else 0.0
+            elif key in t:
+                v = 0.0 if kw == "FREQUENCY" else t[key]
+                if motions:
+                    v = self._returns(key) if self._where(key) & ends else 0.0
+            else:
+                continue                                # (removed)
+            now[key] = v
+        self.now, self.back = now, {k: self._returns(k) for k in now}
+        self.own_now = set() if kw == "FREQUENCY" else self.own_ended & ends if ends and (
+            motions or kw in self.MODAL) else set() if ends else self.own_now
+        if motions:
+            quick = {d for d, c in motions.items() if c.uparam("TYPE") in ("", "ACCELERATION")}
+            self.stuck.update((k, set()) for k in now if k not in self.stuck)
+            self._retype(set(motions) - quick, quick)
+            self.on_total = {d for d, c in motions.items() if c.uparam("AMPLITUDE") in self.total}
+            for key in now:
+                if self._where(key) & self.on_total:
+                    now[key] = None
+        elif cure or kw == "FREQUENCY":
+            self.on_total = set()
+        self.fresh = kw in PERTURBATION_PROCS
+        if not self.fresh:
+            if self._iterated(i):
+                self.own_now = set(self.inside)
+            self.ended, self.own_ended = dict(now), set(self.own_now)
+            self.back = self.left = self.ended
+        elif kw in ("BUCKLE", "MODAL DYNAMIC"):
+            self.left = {} if motions else dict(now)
+
+    def _returns(self, key: tuple) -> Optional[float]:
+        """The value a base motion's end gives the SPC ``key`` (None: not known)."""
+        return self.back[key] if key in self.back else 0.0 if self.left is None else self.left.get(key)
+
+    def _retype(self, plain: set, quick: set) -> None:
+        """The SPCs in the directions ``plain`` become ordinary ones, in ``quick`` of the acceleration
+        type."""
+        for key, dirs in list(self.stuck.items()):
+            dirs = (dirs - plain) | (self._where(key) & quick)
+            if dirs:
+                self.stuck[key] = dirs
+            else:
+                del self.stuck[key]
+        self.typed = (self.typed - plain) | quick
+        self.loose = (self.loose | (plain & self.inside)) - quick
+
+    def run(self) -> EmittedDeck:
+        first = next((i for i, m in enumerate(self.motions) if m), len(self.steps))
+        for i, st in enumerate(self.steps):
+            kw = st.proc.keyword
+            cure: Dict[int, str] = {}
+            bad: Dict[int, str] = {}
+            if i < first:
+                self._advance(i, cure)
+                continue
+            rest = self._rest(i)
+            if self.motions[i]:
+                cure, bad = self._moving(i)
+            elif kw in self.MODAL:
+                cure, bad = self._modal(i)
+            else:
+                cure, bad = self._general(i)
+            if kw in self.MODAL:
+                rest += self._rest(i, {d for d, typ in cure.items() if typ == "DISPLACEMENT"})
+            if cure:
+                self.zero = self.zero or self.conv._fresh_name("ABQ2CCX_ZERO")
+                (self.modal_ends if kw in self.MODAL else self.other_ends).append(st.number)
+            if rest:
+                self.rest_ends.append(st.number)
+            if cure or rest:
+                self.deck.insert_after(st.proc, [self.MARK] + [
+                    f"*BASE MOTION, DOF={d}, AMPLITUDE={self.zero}, TYPE={typ}" for d, typ in sorted(cure.items())] +
+                    (["*BOUNDARY"] + rest if rest else []))
+            if bad:
+                why = "; ".join(OrderedDict.fromkeys(bad[d] for d in sorted(bad)))
+                self.report.warn(f"*{kw} step {st.number} after a *BASE MOTION step: ccx does not take its "
+                                 f"boundary conditions in DOF {', '.join(map(str, sorted(bad)))} as given. A base "
+                                 f"motion outlasts its step there (probed): {why}. A base motion of 0, which ends "
+                                 "it elsewhere, is no cure in this step. Put the step before the base motion or in "
+                                 "a deck of its own.", at=st.head)
+                self.conv._reduces(self.FLAG)
+            self._warn_moving_start(i)
+            self.swung = kw == "STEADY STATE DYNAMICS" and bool(self.motions[i] or bad or self._swings(cure))
+            self._advance(i, cure)
+        self._notes()
+        return self.deck.edited()
+
+    def _swings(self, cure: Dict[int, str]) -> bool:
+        """Whether a base motion of 0 still acts behind the step's supports given at 0: on SPCs of ccx's own,
+        or as an acceleration, which these do not end."""
+        return any(typ == "ACCELERATION" or d in self.inside | self.twist for d, typ in cure.items())
+
+    def _warn_moving_start(self, i: int) -> None:
+        """A step with mass right after a steady-state one in which a base motion, of 0 too, acts: ccx starts it
+        from the velocities that step ends with (steadystate.c, veold; a *MODAL DYNAMIC step after the
+        deck's own base motion: _plan_modal_starts)."""
+        st, kw = self.steps[i], self.steps[i].proc.keyword
+        if self.swung and self._with_mass(i) and not (kw == "MODAL DYNAMIC" and self.motions[i - 1]):
+            self.report.warn(f"*{kw} step {st.number} right after a *STEADY STATE DYNAMICS step with a *BASE "
+                             "MOTION, or with one of 0 that ends an earlier step's: ccx starts it from the motion "
+                             "that step ends with, not from the last general step's state (probed: a bar at rest "
+                             "moved). Put another step between them, for example the *FREQUENCY step again, or run "
+                             "it before.", at=st.head)
+            self.conv._reduces(f"*{kw} step started from the motion of a *BASE MOTION step")
+
+    def _notes(self) -> None:
+        """The zero amplitude, and what the base motions of 0 are for."""
+        if self.zero:
+            head = next(st.head for st in self.deck.steps
+                        if self.deck.lines[st.head.line].strip().upper().startswith("*STEP"))
+            self.deck.insert_before(head, ["** abq2ccx: ends a *BASE MOTION in the steps after it",
+                                           f"*AMPLITUDE, NAME={self.zero}"] +
+                                    amplitude_lines([(0.0, 0.0), (1.0, 0.0)]))
+        if self.modal_ends:
+            self.report.note(f"Step(s) {', '.join(map(str, self.modal_ends))} after a *BASE MOTION step: a base "
+                             "motion of 0 written at the start, so that the supports in its direction rest, as "
+                             "in Abaqus. Without it ccx would move them by their displacement at the end of the "
+                             "last general step (after a TIME=TOTAL TIME amplitude, by the base motion).",
+                             once=True)
+        if self.other_ends:
+            self.report.note(f"Step(s) {', '.join(map(str, self.other_ends))} after a *BASE MOTION step: a base "
+                             "motion of 0 written at the start. Without it ccx would keep the supports in "
+                             "that direction as the base motion left them: after an acceleration they "
+                             "take no new value and OP=NEW does not release them, and on a TIME=TOTAL "
+                             "TIME amplitude they go on moving.", once=True)
+        if self.rest_ends:
+            self.report.note(f"Step(s) {', '.join(map(str, self.rest_ends))} after a *BASE MOTION step: the "
+                             "supports in its direction written at 0. Without that ccx would take their "
+                             "displacement at the end of the last general step for a load of a *BUCKLE step, or "
+                             "for a motion.", once=True)
+
+
 class _Mesh:
     """Converter's mesh: topology facts, element conversions (beams / U1, shells and plies,
     membranes, slabs, springs, dashpots, masses), sections, surfaces, contact pairs."""
@@ -44219,7 +44719,9 @@ class _Loads:
 
     def _perturbation_after_buckle(self, proc: str, params: "OrderedDict[str, Optional[str]]") -> None:
         """A *STEP, PERTURBATION *FREQUENCY / *BUCKLE step after a *BUCKLE or *MODAL DYNAMIC
-        step (only *FREQUENCY steps in between): ccx 2.23 takes the state that step left (a
+        step (only *FREQUENCY steps in between, after a *MODAL DYNAMIC one also *STEADY STATE
+        DYNAMICS steps, which keep its end state: probed, a *BASE MOTION's displacement of 1 gave
+        a buckling factor of 0.98 for 330): ccx 2.23 takes the state that step left (a
         buckling load case's response, the modal step's end) as its base state, where Abaqus
         takes the last general step's (probed: a B32R column after a lateral buckling load
         case, frequencies 20 % and buckling factors 16 % low; a step without PERTURBATION is
@@ -44233,8 +44735,10 @@ class _Loads:
         plain step takes the initial temperatures); else warned."""
         src = None
         for step in self.steps.steps[:self.emit.no - 1]:
+            through = ("FREQUENCY", "STEADY STATE DYNAMICS") if \
+                src and self.steps.steps[src - 1].proc == "MODAL DYNAMIC" else ("FREQUENCY",)
             src = step.no if step.proc in ("BUCKLE", "MODAL DYNAMIC") else \
-                src if step.proc == "FREQUENCY" else None
+                src if step.proc in through else None
         if src is None:
             return
         what = f"*STEP, PERTURBATION *{proc} step after the *{self.steps.steps[src - 1].proc} step {src}"
@@ -58392,190 +58896,12 @@ class _PostPasses:
                           f"(ccx does not solve for it)")
         return deck.edited()
 
-    def _end_base_motions(self, deck: EmittedDeck) -> EmittedDeck:
-        """End each *BASE MOTION with its step, as Abaqus does.  ccx 2.23 and 2.24 write one on
-        every SPC of its direction (basemotions.f), and three things of it outlast the step:
-
-        * the value: an SPC on a step-time amplitude gets the value the last general step
-          ended with back at the end of every step (CalculiX.c, xbounold), a new SPC there the
-          node's displacement (spcmatch.f).  *FREQUENCY sets the values to 0, so without a base
-          motion they are 0 in a modal step; after one they move the nodes (probed: a bar's
-          end pushed by 0.01 in a static step moves by 0.01 in the steady-state step after a
-          base motion);
-        * a TIME=TOTAL TIME amplitude: it stays, and so does the motion, in general steps too;
-        * the type of an acceleration, *BASE MOTION's default: a *BOUNDARY gives such an SPC no
-          new value (bounadd.f) and OP=NEW does not remove it (boundarys.f), in any later step
-          (probed: a static step's 0.03 stays at 0.01; a support released for a second
-          *FREQUENCY step holds).
-
-        So a later step without a base motion that would see one of them starts with
-
-        * a modal or steady-state dynamics step: the SPCs of the direction at 0;
-        * before those, and in another step: for the last two a displacement base motion on an
-          amplitude of 0, which makes the SPCs ordinary ones.  It sets every value to 0: in a
-          general step the base state is given again after it (_restore_base_states).
-
-        What that does not cure is warned about, reduced physics (probed):
-
-        * *BOUNDARY, OP=NEW in a model with rigid bodies, couplings or shell or beam nodes: ccx has
-          SPCs of its own there, of another type, which OP=NEW leaves alone; a displacement base
-          motion makes them ordinary, and OP=NEW removes them (a rigid end comes loose, a shell
-          deck stops);
-        * a *BUCKLE step, where ccx does not read the amplitude;
-        * a rotation prescribed with DOF 1: ccx's SPC for it keeps the amplitude of 0;
-        * a step with mass right after a steady-state one with a base motion: ccx starts it from
-          the velocities that step ends with (steadystate.c, veold; a *MODAL DYNAMIC step:
-          _plan_modal_starts)."""
+    def _end_base_motions(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
+        """End each *BASE MOTION with its step, as Abaqus does; ccx keeps values, amplitudes and a type of it
+        on the supports (BaseMotionEnds)."""
         if not any(c.keyword == "BASE MOTION" for c in deck.cards):
             return deck
-        total = {c.uparam("NAME") for c in deck.cards if c.keyword == "AMPLITUDE" and
-                 c.uparam("TIME").replace(" ", "") == "TOTALTIME"}
-        inner = any(c.keyword in ("RIGID BODY", "COUPLING", "DISTRIBUTING COUPLING", "MPC") or
-                    c.keyword == "ELEMENT" and not re.match(r"D?C3D|CP[SE]|CAX|SPRING|DASHPOT|MASS|GAP",
-                                                            c.uparam("TYPE")) for c in deck.cards)
-        modal = ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")
-        Values = Dict[Tuple[str, int], Optional[float]]     # (TARGET, DOF) -> value (None: unknown)
-        own: Dict[int, Values] = {st.number: self._bc_values(st.cards) for st in deck.steps}
-        text = {rec[0].upper(): rec[0] for c in deck.cards if c.keyword == "BOUNDARY"
-                for rec in c.records() if rec}
-        now: Values = self._bc_values(c for c in deck.cards if c.step <= 0)     # what ccx holds
-        ended: Optional[Values] = None              # ... at the end of the last general step
-        # the DOFs the last base motion moved, on a total-time amplitude, of the acceleration type
-        moved, on_total, typed = set(), set(), set()
-        loose = fresh = False       # ccx's own SPCs ordinary ones; a perturbation step since ``ended``
-        zero = ""
-        done: Dict[bool, List[int]] = {}
-
-        def other(d: int, st: EmittedStep) -> bool:
-            """Whether step ``st`` gives DOF ``d``, or the rotation about it (a knot's: DOF
-            ``d`` of its rotation node, gen3dboun.f), other SPCs than ccx holds."""
-            has = {k: v for k, v in now.items() if k[1] in (d, d + 3)}
-            got = {k: v for k, v in own[st.number].items() if k[1] in (d, d + 3)}
-            if st.acting("BOUNDARY") is not None:
-                return got.keys() != has.keys() or st.proc.keyword != "FREQUENCY" and \
-                    (None in got.values() or got != has)
-            return any(v is None or has.get(k) != v for k, v in got.items())
-
-        for n, st in enumerate(deck.steps):
-            if st.proc is None:
-                continue
-            kw, new = st.proc.keyword, st.acting("BOUNDARY") is not None
-            general = kw not in PERTURBATION_PROCS
-            motions = {int(c.param("DOF")): c for c in st.cards if c.keyword == "BASE MOTION" and
-                       (c.param("DOF") or "").strip() in ("1", "2", "3")}      # (ccx stops on another)
-            at: List[int] = []                      # the DOFs whose SPCs start at 0
-            plain: set = set()                      # ... that become ordinary ones
-            bad: set = set()                        # ... that ccx holds otherwise than the deck
-            if motions:
-                pass
-            elif kw in modal and not (new and inner):
-                at = sorted(on_total | {d for d in moved if any(
-                    v != 0.0 and (k[1] == d or d in typed and k[1] == d + 3) for k, v in now.items())})
-                plain = set(at) & (on_total | typed)
-            elif new:
-                if not inner:
-                    plain = on_total | typed
-                elif loose or on_total or any(other(d, st) for d in typed):
-                    bad = {1, 2, 3} if loose else on_total | typed
-            elif kw == "BUCKLE":
-                bad = on_total | {d for d in typed if other(d, st)}
-            elif general:
-                bad = on_total | {d for d in typed if other(d, st)}
-                if fresh:                           # (a later step's values too: it is not given all again)
-                    later = [x for x in deck.steps[n:] if x.proc is not None and x.proc.keyword not in modal +
-                             ("FREQUENCY",)]
-                    plain = on_total | {d for d in typed if any(other(d, x) for x in later)}
-                    if any(k[1] > 3 and v != 0.0 for k, v in own[st.number].items()):
-                        plain.discard(1)
-                    bad -= plain
-            lines: List[str] = []
-            if plain:
-                zero = zero or self._fresh_name("ABQ2CCX_ZERO")
-                lines += [f"*BASE MOTION, DOF={d}, AMPLITUDE={zero}, TYPE=DISPLACEMENT" for d in sorted(plain)]
-            if at and not new:
-                lines += ["*BOUNDARY"] + [f"{text[t]}, {d}, {d}, 0." for t, d in now if d in at]
-            if lines:
-                deck.insert_after(st.proc, ["** abq2ccx: the *BASE MOTION of an earlier step ends here"] +
-                                  lines)
-                done.setdefault(kw in modal, []).append(st.number)
-            if bad:
-                self.report.warn(f"*{kw} step {st.number} after a *BASE MOTION step: ccx does not take its "
-                                 f"boundary conditions in DOF {', '.join(map(str, sorted(bad)))} as given. A base "
-                                 "motion marks the supports in its direction for all later steps: after an "
-                                 "acceleration they take no new value and OP=NEW does not release them, and "
-                                 "after a displacement OP=NEW takes rigid bodies, couplings and shell or "
-                                 "beam nodes apart (probed). Put the step before the base motion or in a "
-                                 "deck of its own.", at=st.head)
-                self._reduces("boundary conditions after a *BASE MOTION step (ccx does not take them as given)")
-            before = deck.steps[n - 1] if n else None
-            if (kw == "DYNAMIC" or kw == "COUPLED TEMPERATURE-DISPLACEMENT" and not st.proc.has("STEADY STATE")) and \
-                    before is not None and before.proc is not None and before.proc.keyword == \
-                    "STEADY STATE DYNAMICS" and any(c.keyword == "BASE MOTION" for c in before.cards):
-                self.report.warn(f"*{kw} step {st.number} right after a *STEADY STATE DYNAMICS step with a *BASE "
-                                 "MOTION: ccx starts it from the motion that step ends with, not from the last "
-                                 "general step's state (probed: a bar at rest moved). Put another step between "
-                                 "them, for example the *FREQUENCY step again, or run it before.", at=st.head)
-                self._reduces(f"*{kw} step started from the motion of a *BASE MOTION step")
-            # what ccx holds after the step
-            if plain or kw == "FREQUENCY":
-                now = {k: 0.0 for k in now}
-            now.update((k, 0.0) for k in list(now) if (k[1] - 1) % 3 + 1 in at)
-            now = {**({} if new else now), **own[st.number]}
-            if motions:
-                now = {k: 0.0 if (k[1] - 1) % 3 + 1 not in motions or ended is None else ended.get(k) for k in now}
-                moved = set(motions)
-                on_total = on_total - moved | {d for d, c in motions.items() if c.uparam("AMPLITUDE") in total}
-                quick = {d for d, c in motions.items() if c.uparam("TYPE") in ("", "ACCELERATION")}
-                typed, loose = typed - moved | quick, loose or quick != moved
-            else:
-                on_total, typed, loose = on_total - plain, typed - plain, loose or bool(plain)
-                moved = set() if general or kw == "FREQUENCY" else moved - set(at)
-            if kw == "FREQUENCY":
-                on_total = set()
-            fresh = not general
-            if general:
-                ended = dict(now)
-        if zero:
-            head = next(st.head for st in deck.steps
-                        if deck.lines[st.head.line].strip().upper().startswith("*STEP"))
-            deck.insert_before(head, ["** abq2ccx: ends a *BASE MOTION in the steps after it",
-                                      f"*AMPLITUDE, NAME={zero}"] + amplitude_lines([(0.0, 0.0), (1.0, 0.0)]))
-        if True in done:
-            self.report.note(f"Step(s) {', '.join(map(str, done[True]))} after a *BASE MOTION step: the supports "
-                             "in its direction written at 0. Abaqus holds them there, while ccx would move "
-                             "them by their displacement at the end of the last general step (after a "
-                             "TIME=TOTAL TIME amplitude, by the base motion).", once=True)
-        if False in done:
-            self.report.note(f"Step(s) {', '.join(map(str, done[False]))} after a *BASE MOTION step: a base "
-                             "motion of 0 written at the start. Without it ccx would keep the supports in "
-                             "that direction as the base motion left them: after an acceleration they "
-                             "take no new value and OP=NEW does not release them, and on a TIME=TOTAL "
-                             "TIME amplitude they go on moving.", once=True)
-        return deck.edited()
-
-    def _bc_values(self, cards: Iterable[EmittedCard]) -> Dict[Tuple[str, int], Optional[float]]:
-        """(TARGET, DOF) -> the value an emitted deck's *BOUNDARY ``cards`` give it, DOFs 1-6 (None:
-        not known: FIXED, USER, SUBMODEL, an amplitude but the restore's constant one)."""
-        got: Dict[Tuple[str, int], Optional[float]] = {}
-        for c in cards:
-            if c.keyword != "BOUNDARY":
-                continue
-            unknown = any(c.has(k) for k in ("FIXED", "USER", "SUBMODEL"))
-            curve = c.uparam("AMPLITUDE") not in ("", self.HOLD_AMP, self.CCX_RAMP)
-            for rec in c.records():
-                try:
-                    first = pint(rec[1])
-                    last = pint(rec[2]) if len(rec) > 2 and rec[2] else first
-                except (IndexError, ValueError):
-                    continue
-                try:
-                    v: Optional[float] = pf(rec[3]) if len(rec) > 3 and rec[3] else 0.0
-                except ValueError:
-                    v = None
-                if unknown or (curve and v != 0.0):
-                    v = None
-                got.update(((rec[0].upper(), d), v) for d in range(max(first, 1), min(last, 6) + 1))
-        return got
+        return BaseMotionEnds(self, blocks, deck).run()
 
     def _shift_total_time(self, deck: EmittedDeck) -> EmittedDeck:
         """ccx 2.23 counts the time of a *MODAL DYNAMIC step, and of a static perturbation step
@@ -62806,8 +63132,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._check_223(lambda: self._warn_223_temperature_op_new(deck))
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
+        deck = self._end_base_motions(blocks, deck)     # likewise: it reads the BCs in force
         deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
-        deck = self._end_base_motions(deck)     # likewise (it gives BCs in force again)
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)

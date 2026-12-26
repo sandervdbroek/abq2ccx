@@ -83,11 +83,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   also change with the size of the load. The converter now warns, marks the results as reduced
   physics, and says when half the stiffness gives the right factors, what to write for a nonlinear
   spring and how to check the rest.
-* **Steps after a base motion are right.** CalculiX does not end a `*BASE MOTION` with its step: in the steps after
-  it supports moved again by an earlier step's displacement, kept their old value, or stayed held where the deck
-  releases them, without a message. The converter now ends the motion; the few combinations CalculiX has no cure
-  for are flagged. Results of decks with steps after a base motion are worth checking again where a support had a
-  prescribed displacement or its boundary conditions change.
+* **Steps after a base motion are right, or flagged.** CalculiX does not end a `*BASE MOTION` with its step: in the
+  steps after it supports moved or turned again by an earlier step's displacement or rotation, kept their old value,
+  or stayed held where the deck releases them, without a message. The converter now ends the motion where CalculiX
+  allows it, and flags the steps where it does not. Results of decks with steps after a base motion are worth
+  checking again where a support had a prescribed displacement or rotation or its boundary conditions change.
 * **Plane models with loose spring ends now run.** In a plane or axisymmetric model, a node that
   only springs, dashpots, gaps or point masses use had nothing to hold it out of the plane, and
   CalculiX stopped without a message. The converter now holds it there. Where a rigid body, a
@@ -600,18 +600,47 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **A `*BASE MOTION` ends with its step.** Abaqus holds the supports again in the next step. In ccx 2.23 and 2.24 the
   base motion leaves three things behind on every boundary condition of its direction, without a message:
   * the value of the last general step comes back: a bar's end that a static step had pushed by 0.01 moved by 0.01
-    again in a steady-state step after the one with the base motion;
+    again in a steady-state step after the one with the base motion, and a `*BUCKLE` step took such a value for a load
+    (a rigid end moved by 0.03 before: a factor of 2.69 for 1203). A support given only later comes back to where its
+    node was, after a `*BUCKLE` or `*MODAL DYNAMIC` step too. The boundary conditions ccx adds for rigid bodies,
+    couplings, `*MPC` constraints and corners of shells and beams have such values as well: after an `NLGEOM` step
+    they hold what its last iteration still missed of the rotations, and a `*BUCKLE` step takes that for a load too (a
+    beam: a factor 74 % off; a rigid end: 3.6 %);
   * after an acceleration, the default type, the supports take no new value and `OP=NEW` does not release them: a
-    static step to 0.03 stayed at 0.01, and a `*FREQUENCY` step without a support still held it (58.96 Hz for 38.26);
+    static step to 0.03 stayed at 0.01, and a `*FREQUENCY` step without a support still held it (58.96 Hz for 38.26).
+    A later steady-state step from 0 Hz gives NaN where a value comes back;
   * on a `TIME=TOTAL TIME` amplitude the base goes on moving, in static steps too.
 
-  Where that would act, the steps after it now start with the supports at 0 in a modal step, and with a base motion of
-  0 that makes them ordinary ones; decks where it would not are converted as before. Warned, reduced physics, where
-  ccx has no such cure: `*BOUNDARY, OP=NEW` after a base motion in a model with rigid bodies, couplings, shells or beams
-  (`OP=NEW` takes them apart), new values in a `*BUCKLE` step after an acceleration, and a new value in direction 1 next
-  to a prescribed rotation. A `*MODAL DYNAMIC` step after a steady-state step with a base motion, and a `*DYNAMIC` or
-  transient `*COUPLED TEMPERATURE-DISPLACEMENT` step right after one, are flagged as well: ccx starts them from that
-  motion. New checks `ssd_after_base_displacement` and `ssd_after_base_acceleration`.
+  A prescribed rotation belongs to the direction ccx holds it in: DOF 1 for a beam's, whatever its axis; DOF 1-3 for
+  one about x, y, z at a corner of shells or beams and at the reference node of a coupling or rigid body. A shell's is
+  set anew in each step.
+
+  Where one of these would act, the later step now starts with a base motion of 0; a `*BUCKLE` step, which reads no
+  amplitude, gets its supports at 0 instead. So do a `*MODAL DYNAMIC` step and a steady-state step right before a step
+  with mass, after an acceleration behind a base motion of 0: a base motion that acts there, of 0 too, changes the
+  state from which ccx starts. Other decks are converted as before. The base motion of 0 is a displacement, which also
+  makes the supports ordinary ones again. That would let a later `OP=NEW` take rigid bodies, couplings, `*MPC`
+  constraints, trusses and corners apart, which ccx holds with boundary conditions of its own: before such an `OP=NEW`
+  a steady-state step gets an acceleration of 0 instead, which leaves them alone. Warned, reduced physics, where
+  neither helps:
+  * `OP=NEW` in such a model after a base motion given as a displacement, or where it releases or changes a support in
+    the direction of an acceleration;
+  * between an acceleration and such an `OP=NEW`: a `*MODAL DYNAMIC` step where a value would come back, a steady-state
+    step from 0 Hz, and a static step with new values in that direction;
+  * a `*BUCKLE` step after an acceleration, where a value is new or would come back; one after a base motion on a
+    `TIME=TOTAL TIME` amplitude that was an acceleration or acts on such a model; and one after an `NLGEOM` step and
+    then a base motion in such a model, with no `*FREQUENCY` step after the motion;
+  * new values in a static step after an acceleration in DOF 1 that also has a shell's prescribed rotation, which a
+    base motion of 0 would undo.
+
+  A `*MODAL DYNAMIC` step after a steady-state step with a base motion, and a `*DYNAMIC` or transient `*COUPLED
+  TEMPERATURE-DISPLACEMENT` step right after one, are flagged as well: ccx starts them from that motion. The same
+  holds for a base motion of 0 that ends an earlier step's in a model with rigid bodies, couplings, `*MPC`
+  constraints, trusses or corners. A `*BUCKLE` step takes the end of a `*MODAL DYNAMIC` step for its base state also
+  when steady-state steps lie between them (after a base motion a factor of 0.98 for 330): like right after that step,
+  it is now written without `PERTURBATION` where nothing loads the model before, and flagged where something does. New
+  checks `ssd_after_base_displacement`, `ssd_after_base_acceleration`, `ssd_after_base_beam_op_new_acceleration`,
+  `ssd_after_base_beam_angle_displacement` and `ssd_after_base_beam_angle_acceleration`.
 * **Springs in a `*BUCKLE` deck warned, reduced physics.** ccx assembles the stiffness matrix a second
   time for the stress stiffness and adds it to the first; it leaves the elastic part of solids out
   of the second, but not that of springs. So `SPRING1`, `SPRING2` and `SPRINGA` count twice, also

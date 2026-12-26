@@ -214,7 +214,8 @@ TRANSLATED = {
         "the factor (the point-wise forms' `SCALEY` and `SHIFTY`, the analytic forms' amplitude "
         "terms); without an amplitude, or on one the converter cannot scale: warned (reduced "
         "physics). It ends with its step, as in Abaqus: where ccx would keep it on the supports, "
-        "the steps after it start with them at 0, or with a base motion of 0.",
+        "a later step starts with a base motion of 0 or with them at 0; a few "
+        "combinations have no cure in ccx: warned (reduced physics).",
     "*GEOSTATIC": "→ `*STATIC` in a linear step of a model without pore pressure elements (the "
         "static solution from the initial stresses); with pore pressure, `UTOL` or a nonlinear step "
         "commented out, with `*NO ANALYSIS` in its place (reduced physics).",
