@@ -10286,10 +10286,12 @@ class BaseMotionEnds:
     ccx's own SPCs, those of rigid bodies, kinematic couplings, *MPC constraints and knots, and of mean
     rotations, a truss's too, in direction 2 (rigidmpc.f, knotmpc.f, usermpc.f ...; ``inside``), have a type
     of their own, which OP=NEW leaves alone.  A displacement base motion makes them ordinary ones in its
-    direction (``loose``), and a later OP=NEW removes them (probed: exit 255, a rigid end loose, trusses in
-    a static step right or 1E13 times too far); an acceleration gives them its type, which it leaves alone.
-    A truss's twist in direction 1 (gen3dtruss.f) goes with any OP=NEW, base motion or not: no harm in linear
-    static steps (probed: the exact displacements), natural frequencies of 0 after it (``twist``, _inside).
+    direction (``loose``), and a later OP=NEW removes them (probed: exit 255, a rigid end loose, trusses free
+    to turn: round-off decides whether a static step is right, one model on macOS was as given and 3E12 times
+    too far with its trusses in another order); an acceleration gives them its type, which it leaves alone.
+    A truss's twist in direction 1 (gen3dtruss.f) goes with any OP=NEW, base motion or not: the exact
+    displacements in linear static steps all the same (probed on macOS, whatever the order), natural
+    frequencies of 0 after it (``twist``, _inside).
 
     The cures change no type but one that the deck's own base motion left, so that every later step reads
     its cards as it would without them:
@@ -10616,7 +10618,7 @@ class BaseMotionEnds:
         ccx holds them once they have the type of an acceleration, the same values and none released, or the
         first that does not is a general one that ends the type at its start (_general).  Elsewhere the
         supports would take no new value, where ccx can be right without the acceleration, loose as the model
-        is (probed: some trusses, a coupling)."""
+        is (probed: a coupling; trusses, by round-off)."""
         held = {key: self._returns(key) for key in self.now if d in self._where(key)}
         if any(self._where(key) != {d} or (key[1] <= 3 and key[0] in self.conv._transformed) for key in held):
             return False

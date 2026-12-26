@@ -642,7 +642,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   * `OP=NEW` in such a model after a base motion given as a displacement without that acceleration of 0, or where
     it releases or changes a support in the direction of an acceleration. Plane strain and quadratic plane or
     axisymmetric elements count as such a model in DOF 3; membranes and the other plane ones do not. Trusses count in
-    DOF 2: loose ones came out right in a static step in some models, and up to 1E13 times too far in others;
+    DOF 2: they can then turn freely, and round-off decides whether a static step comes out right. On macOS the
+    same small model was right as given, up to 88 times too far with its nodes moved by 1E-9, and up to 3E12 times with
+    its trusses in another order;
   * between an acceleration and such an `OP=NEW`: a `*MODAL DYNAMIC` step where a value would come back, a steady-state
     step from 0 Hz, and a static step with new values in that direction;
   * a `*BUCKLE` step after an acceleration, where a value is new or would come back; one after a base motion on a

@@ -2321,12 +2321,16 @@ def ssd_load_case_checks(ccx, env, tmp):
     may make it remove ccx's own boundary conditions), a *DYNAMIC step (nor leave it velocities), an OP=NEW after a
     displacement (which an acceleration of 0 must keep from removing them), one after a displacement in DOF 3 and an
     acceleration in DOF 1 (likewise, next to the acceleration), and on the bar pushed by 0.01 a HARMONIC=NO step with direct
-    modal damping (at which a base motion of 0 would stop ccx).  Two flagged ones, right as ccx's cards stand: trusses, whose
-    supports must take a new value after an OP=NEW (after an acceleration of 0 they would not), and the bar's *BUCKLE
-    factor right after a base motion on a TIME=TOTAL TIME amplitude, in which all of it moves (supports at 0 would leave the
-    body moving).  A *STEADY STATE DYNAMICS,
-    DIRECT step (no ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of
-    failures."""
+    modal damping (at which a base motion of 0 would stop ccx).  And the bar's *BUCKLE factor right after a base motion on a
+    TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the cards stand (supports at 0 would leave the
+    body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
+    without it (an acceleration of 0 there would keep the supports from the 0.03).  An OP=NEW leaves trusses free to turn,
+    in more ways after a displacement, and round-off decides what ccx makes of that: on macOS this deck is right, but up
+    to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve one of the two decks,
+    with and without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
+    ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of failures."""
+    did = {}                                            # tag -> what ccx did with its deck
+
     def ssd_blocks(text, tag):
         src, inp = os.path.join(tmp, f"ssd_{tag}_src.inp"), os.path.join(tmp, f"ssd_{tag}.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
@@ -2334,19 +2338,30 @@ def ssd_load_case_checks(ccx, env, tmp):
         conv = convert(src, inp)[1]
         d, status, out = run_ccx(ccx, env, inp)
         steps, factors = {}, {}
-        if status in ("solved", "accepted") or "No analysis was selected" in out:
-            for st, title, _name, _t, rows in A.dat_blocks(os.path.join(d, "job.dat")):
-                if title.startswith("displacements"):
-                    steps.setdefault(st, []).append({int(r[0]): r[1:] for r in rows})
-                elif title.startswith("B U C K L I N G   F A C T O R"):
-                    factors[st] = [{0: rows[0][1:2]}]
+        for st, title, _name, _t, rows in A.dat_blocks(os.path.join(d, "job.dat")):
+            if title.startswith("displacements"):
+                steps.setdefault(st, []).append({int(r[0]): r[1:] for r in rows})
+            elif title.startswith("B U C K L I N G   F A C T O R"):
+                factors[st] = [{0: rows[0][1:2]}]
+        said = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        broken = [k for k in sorted(steps) if not all(math.isfinite(x) for blk in steps[k] for u in blk.values() for x in u)]
+        did[tag] = f"{status}, {sum(map(len, steps.values()))} displacement blocks" + (
+            f", not finite from step {broken[0]} on" if broken else "") + (
+            f", last line {said[-1][:80]!r}" if said and status == "failed" else "")
         steps.update(factors)                           # (a *BUCKLE step's first factor alone)
-        if status != "solved" and tag != "direct":
-            print("\n".join(ln for ln in out.splitlines() if "ERROR" in ln)[:400])
+        if status not in ("solved", "accepted") and "No analysis was selected" not in out:
+            steps = {}
+        errors = "\n".join(ln for ln in said if "ERROR" in ln)[:400]
+        if errors and status != "solved" and tag != "direct":
+            print(errors)
         shutil.rmtree(d, ignore_errors=True)
         with open(inp, encoding="utf-8") as fh:
             text = fh.read()
         return [steps[k] for k in sorted(steps)], conv.reduced_physics, status, text
+
+    def step_cards(text):
+        """What ccx reads of a deck, split at its *STEP cards."""
+        return "\n".join(ccx_lines(text)).split("\n*STEP")
 
     step = "*STEP\n*STEADY STATE DYNAMICS{}\n1., 10., 2\n{}*NODE PRINT, NSET=NP\nU\n*END STEP\n"
     bc, force = "*BOUNDARY\n1, 1, 1, 0.01\n", "*CLOAD\n7, 3, 1.\n"
@@ -2421,18 +2436,28 @@ def ssd_load_case_checks(ccx, env, tmp):
                   "*BOUNDARY\n99, 1, 6\n" + freq + end, swing,
                   "*STEP, PERTURBATION\n*BUCKLE\n2\n*CLOAD\n10, 1, -1.\n" + end, ("displacement",), 1, outlasts))
     for tag, given, then, start, block, later, kinds, dof, flags in cases:
-        ref = ssd_blocks(start + later, f"{tag}no_base_motion")[0]
+        ref, _, _, plain = ssd_blocks(start + later, f"{tag}no_base_motion")
+        buckle, loose = "BUCKLE" in later, tag.startswith("trusses")
         for kind in kinds:
-            got, reduced, _, _ = ssd_blocks(start + block.format(f"*BASE MOTION, DOF={dof}, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
-                                            later, f"base_{tag}{kind}")
+            got, reduced, _, text = ssd_blocks(start + block.format(f"*BASE MOTION, DOF={dof}, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
+                                               later, f"base_{tag}{kind}")
             got, errs = got[block.count("*STEP") - 1:], [math.inf]
             if len(ref) == later.count("*STEP") and [len(g) for g in got[1:]] == [len(r) for r in ref]:
                 errs = [max(abs(a - b) for gb, rb in zip(g, r) for n in rb for a, b in zip(gb[n], rb[n])) /
                         max(abs(x) for blk in r for u in blk.values() for x in u) for g, r in zip(got[1:], ref)]
-            ok = reduced == flags and max(errs) <= 1e-6
+            # (the factor has seven digits, of which nodes moved by 1E-9 change the last)
+            ok = reduced == flags and max(errs) <= (1e-5 if buckle else 1e-6)
+            off = f"{', '.join(f'{e:.1e}' for e in errs)} of {'the factor' if buckle else '|u|'} off the steps without the base motion"
+            ccx_did = f"{did[f'base_{tag}{kind}']}; without the base motion {did[f'{tag}no_base_motion']}"
+            if loose:
+                cards, first = step_cards(text), (start + block).count("*STEP") + 1
+                same = cards[:first - block.count("*STEP")] + cards[first:] == step_cards(plain) and "\n5, 2, 2, 0.03" in cards[-1]
+                ok = reduced == flags and same
+                off = f"the steps after it {'as' if same else 'NOT as'} without it; for information, ccx: {ccx_did}; {off}"
+            elif not ok:
+                off += f"; ccx: {ccx_did}"
             print(f"{'PASS' if ok else 'FAIL'}  ssd_after_base_{tag}{kind} ({given}, a *STEADY STATE DYNAMICS step with a *BASE "
-                  f"MOTION in DOF {dof}, then {then}): {', '.join(f'{e:.1e}' for e in errs)} of "
-                  f"{'the factor' if 'BUCKLE' in later else '|u|'} off the steps without the base motion" + (f"; reduced: {reduced}" if reduced else ""))
+                  f"MOTION in DOF {dof}, then {then}): {off}" + (f"; reduced: {reduced}" if reduced else ""))
             failures += 0 if ok else 1
     got, reduced, status, text = ssd_blocks(SSD_CUBE + step.format(", DIRECT", force), "direct")
     ok = got == [] and status != "solved" and "\n*NO ANALYSIS\n" in text and \

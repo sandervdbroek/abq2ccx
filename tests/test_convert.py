@@ -8531,8 +8531,8 @@ BASE_TRUSS = ("*Node\n1, 0., 0., 0.\n2, 2., 0., 0.\n3, 1., 2., 0.\n4, 1., 0.7, 2
 
 def test_base_motion_before_op_new_in_truss_models():
     # an acceleration of 0 keeps the trusses' own SPCs of direction 2 from OP=NEW, but the supports keep its type: not written
-    # where a later step gives them a new value or releases them before that type can be ended, but flagged, as loose trusses are
-    # right in a static step in some models only
+    # where a later step gives them a new value or releases them before that type can be ended, but flagged: whether loose trusses
+    # come out right in a static step is a matter of round-off
     freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
     ssd = ssd.replace("3, 2, 1.", "5, 3, 1.")
     new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"
