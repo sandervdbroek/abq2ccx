@@ -10684,7 +10684,7 @@ class BaseMotionEnds:
                 break                                   # (it removes their equations: _off)
             if self.new[k] and quick:
                 ends.append(self.steps[k].proc.keyword not in self.MODAL and all(
-                    self._free(d, k) and d not in self._inside(k) for n in quick for d in self._where(n)))
+                    self._free(d, k) and d not in self._inside(k) for d in quick))
                 quick = set()
             order, plain = self._ordered(k, order, stuck), self._ordered(k, plain, ())
             if self.steps[k].proc.keyword == "FREQUENCY":
@@ -10699,7 +10699,8 @@ class BaseMotionEnds:
                     sure.add(k)
                 if plain == before and ends in ([], [True]):
                     clean.add(k)
-                stuck, quick = (self._quickened(k, set(self.motions[k]), order, was) for was in (stuck, quick))
+                stuck = self._quickened(k, set(self.motions[k]), order, stuck)
+                quick = quick - set(self.motions[k]) | self._quick(k)
         return may, sure, miss, clean
 
     def _left(self, dirs: set) -> set:
