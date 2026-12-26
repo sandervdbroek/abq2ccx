@@ -10436,7 +10436,8 @@ class BaseMotionEnds:
             elif t in SHELL_TYPES:
                 for n in conn:
                     kinds.setdefault(n, "S")
-            elif t.startswith("M3D"):                   # (hinges, without SPCs: gen3dmembrane.f)
+            elif t.startswith("M3D"):
+                # (ccx's own hold a node's rotation about the normal, gen3dnor.f; probed: OP=NEW may remove them)
                 continue
             elif t.startswith(("CPS", "CPE", "CAX")):
                 # (gen3dfrom2d.f: the plane's own SPCs.  Probed: without them nodes of plane strain and
