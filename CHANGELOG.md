@@ -105,8 +105,10 @@ Abaqus, many of them without a message.
   ring, 180 times the earlier numbers. More decks get a warning or are marked as reduced physics
   (pressure, springs or a temperature change in buckling steps, pressure in frequency steps,
   dashpots in static steps, static steps after a buckling or frequency step, some steps after
-  a base motion), so `--strict` fails on some decks it passed before. Buckling steps take longer, for the tighter accuracy.
-  Converting very large joined couplings takes longer: about half a minute for 50,000 nodes.
+  a base motion), so `--strict` fails on some decks it passed before. Buckling steps take
+  longer, for the tighter accuracy. Converting very large joined couplings takes longer: about
+  half a minute for 50,000 nodes. So does converting a deck with base motions that has
+  thousands of held nodes and dozens of steps: several seconds for 2,000 held nodes and 60 steps.
 
 ### Changes by area
 
