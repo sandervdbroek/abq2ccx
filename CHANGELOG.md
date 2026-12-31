@@ -44,7 +44,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   orthotropic plasticity routine; its isotropic one updates the back stress with the wrong sign
   (2.23 and 2.24). Checked on 27 element types against ccx's `NLGEOM` routine at small strains.
   Warned and flagged instead: with creep, with `NLGEOM` in some of the steps only, initial
-  stresses or plastic strains, a restart, an orthotropic `*EXPANSION`, and curved `COMBINED`
+  stresses or plastic strains, a restart, and curved `COMBINED`
   tables with increments above 1/20 of the step. A `KINEMATIC` table keeps its slope beyond its
   second point, as in Abaqus (ccx holds the last stress). New check
   `kinematic_hardening_linear`.

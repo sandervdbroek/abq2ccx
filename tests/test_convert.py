@@ -42148,11 +42148,12 @@ def test_kinematic_hardening_without_nlgeom():
     for steps, material in ((_pull(nl=nl), _KIN), (_pull(), _KIN.replace("300.", "200.")), (_pull(), _KIN.replace("KINEMATIC", "ISOTROPIC")),
                             ("*Step\n*Frequency\n2\n*End Step\n", _KIN), (_pull("*Dynamic, explicit\n, 1."), _KIN)):
         assert run(_ISO + material + "*Density\n1.\n", steps)[:2] == (False, False), (steps, material)
+    for expansion in ("type=ORTHO\n1e-5, 2e-5, 3e-5", "type=ANISO\n1e-5, 2e-5, 3e-5, 1e-6, 0., 0."):
+        assert run(_ISO + _KIN + f"*Expansion, {expansion}\n", _pull())[:2] == (True, False), expansion
     # where that form is not right, or not known to be: warned and flagged
     for steps, material, model, why in (
             (_pull() + _pull(nl=nl), _KIN, "", "step 2 runs with NLGEOM"), (_pull("*Visco, cetol=1e-3\n0.1, 1."), _KIN + creep, "", "the material creeps"),
-            (_pull(), _KIN, "*Initial Conditions, type=STRESS\nE, 1., 0., 0., 0., 0., 0.\n", "TYPE=STRESS"),
-            (_pull(), _KIN + "*Expansion, type=ORTHO\n1e-5, 2e-5, 3e-5\n", "", "*EXPANSION is not isotropic")):
+            (_pull(), _KIN, "*Initial Conditions, type=STRESS\nE, 1., 0., 0., 0., 0., 0.\n", "TYPE=STRESS")):
         got = run(_ISO + material, steps, model)
         assert got[:2] == (False, True) and why in got[2], (why, got[2])
     # a curved table needs small increments

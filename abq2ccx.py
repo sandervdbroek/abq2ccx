@@ -27220,7 +27220,7 @@ class _Materials:
         the NLGEOM routine at strains of 1e-5 to 1e-4, a clamped strip pulled and bent forth
         and back: C3D8, C3D8R, C3D8I, C3D20, C3D20R, C3D4, C3D10, C3D6, C3D15, S3, S4, S4R,
         S6, S8R, B31, B32, T3D2, M3D4, plane and axisymmetric elements; temperature-dependent
-        tables, *EXPANSION, *DENSITY in *DYNAMIC and *FREQUENCY steps, *VISCO, *COUPLED
+        tables, *EXPANSION of every type, *DENSITY in *DYNAMIC and *FREQUENCY steps, *VISCO, *COUPLED
         TEMPERATURE-DISPLACEMENT, *ORIENTATION; units from Pa to TPa).
 
         Not everywhere: ortho_plas.f takes the back stress of an increment from the slope at
@@ -27267,8 +27267,6 @@ class _Materials:
                 why = f"the deck has *INITIAL CONDITIONS, TYPE={state[0]}"
             elif restart:
                 why = "the deck continues a *RESTART"
-            elif self._expansion_card(opts)[0] is not None:
-                why = "its *EXPANSION is not isotropic"
             elif nonlinear:
                 why = (f"step {nonlinear[0].no} runs with NLGEOM, where that form needs more increments "
                        f"and may stop; NLGEOM on every *STEP card gives the right hardening")
