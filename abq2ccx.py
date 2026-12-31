@@ -58812,7 +58812,8 @@ class _PostPasses:
         * an implicit *DYNAMIC step under NLGEOM stops with beams after any other step (it
           runs out of increments; the load need not change), with trusses that move after any step
           at all, with or without NLGEOM (in a model with a *TRANSFORM, where ccx makes the MPCs anew in
-          every step, only after a linear first one); an explicit one with trusses after a step that iterates;
+          every step, only after a linear first one); an explicit one with trusses after a step that iterates
+          can (two bars in a vee stop, two in one line pulled along it run);
         * a *DYNAMIC step that runs ends the effect of the steps before it, but with trusses;
         * nothing of this with shells and beams where the first step is a *DYNAMIC one: ccx makes knots.
 
@@ -58914,7 +58915,7 @@ class _PostPasses:
                "The *DYNAMIC step alone runs: bring the loads of the earlier steps in with an *AMPLITUDE in it, or replace the "
                "elements by solids." if not rot else "The *DYNAMIC step as the first one runs.")
         self.report.warn(
-            f"*{proc} (step {at}) after the *{eig} step {cause}: ccx stops at it. ccx turns the constraints it "
+            f"*{proc} (step {at}) after the *{eig} step {cause}: ccx {'can stop' if kinds[at - 1] == 'explicit' else 'stops'} at it. ccx turns the constraints it "
             f"writes for {' and '.join(parts)} into mean-rotation MPCs, {text}probed on 2.23 and 2.24). {way}", once=True)
 
     def _note_iterated_rotations(self, kinds: List[str], rot: List[int], trusses: List[int]) -> None:

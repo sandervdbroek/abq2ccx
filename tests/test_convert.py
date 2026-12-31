@@ -42353,6 +42353,9 @@ def test_dynamic_steps_and_carried_nlgeom_between_steps_that_stop():
     for tr, want in (("", True), (turned, False)):
         text = convert_str(deck.format("T3D2", "\n2, 2, 3", truss.format(tr), (nl + dyn).replace("3, 3, 1.", "3, 1, 1.")))[2].text()
         assert ("ccx stops at it" in " ".join(text.split())) == want
+    explicit = nl + dyn.replace("*Dynamic\n0.1, 1.", "*Dynamic, explicit\n, 1e-3")
+    text = convert_str(deck.format("T3D2", "\n2, 2, 3", truss.format(""), explicit.replace("3, 3, 1.", "3, 1, 1.")))[2].text()
+    assert "ccx can stop at it" in " ".join(text.split())
 
 
 def test_loose_model_on_a_pin_or_twisted_about_its_line_is_warned():
