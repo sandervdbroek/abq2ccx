@@ -27792,6 +27792,48 @@ def check_initial_velocity_expanded(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("truss_initial_stress", "initial stress in trusses: a prestressed cable pushed sideways, along and off the global "
+       "axes, and trusses that relax against a block")
+def check_truss_initial_stress(ccx, env, tmp, shared):
+    # two halves of length 1 under the stress 1000, the middle pushed sideways by F = 0.1: with the strain u^2 / 2 of
+    # each half, 2 A (1000 + E u^2 / 2) u = F (1e-6: the .dat's 7 digits)
+    want = 0.005
+    for _ in range(50):
+        want -= (0.02 * (1e3 + 5e5 * want ** 2) * want - 0.1) / (0.02 * (1e3 + 1.5e6 * want ** 2))
+    failures = 0
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n1.E6, 0.\n"
+    for typ, t, side, hold in (("T3D2", (1., 0., 0.), (0., 0., 1.), "*BOUNDARY\n2, 2\n"),
+                               ("T3D2", (1 / 3, 2 / 3, 2 / 3), (0., -0.5 ** 0.5, 0.5 ** 0.5),
+                                "*EQUATION\n3\n2, 1, 4., 2, 2, -1., 2, 3, -1.\n"),
+                               ("T2D2", (0.6, 0.8), (-0.8, 0.6), "")):
+        dim = len(t)
+        nodes = "".join(f"{i + 1}, " + ", ".join(f"{i * x:.14g}" for x in t) + "\n" for i in range(3))
+        push = "".join(f"2, {i}, {0.1 * x:.14g}\n" for i, x in enumerate(side, 1) if x)
+        u = shared["review_run"](
+            f"*NODE\n{nodes}*ELEMENT, TYPE={typ}, ELSET=E\n1, 1, 2\n2, 2, 3\n*SOLID SECTION, ELSET=E, MATERIAL=M\n0.01\n"
+            f"{mat}*NSET, NSET=MID\n2,\n*BOUNDARY\n1, 1, {dim}\n3, 1, {dim}\n{hold}*INITIAL CONDITIONS, TYPE=STRESS\nE, 1000.\n"
+            f"*STEP, NLGEOM\n*STATIC\n0.1, 1.\n*CLOAD\n{push}*NODE PRINT, NSET=MID\nU\n*END STEP\n",
+            f"truss_stress_{typ}_{failures}{int(9 * t[0])}", dat_displacements)
+        got = sum(a * b for a, b in zip(u[2], side)) if u else float("nan")
+        ok = abs(got / want - 1) < 2e-6
+        print(f"{'PASS' if ok else 'FAIL'}  truss_initial_stress ({typ} along {', '.join(f'{x:.3g}' for x in t)}): {got:.7g}, by hand "
+              f"{want:.7g} (the stress was left out, and ccx stopped)")
+        failures += not ok
+    # four trusses of area 0.01 under 1000 along the edges of a unit cube: it shortens by 40 / (E + 0.04 E)
+    u = shared["review_run"](
+        "*NODE, NSET=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+        "8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=S\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*ELEMENT, TYPE=T3D2, ELSET=T\n11, 1, 2\n"
+        "12, 4, 3\n13, 5, 6\n14, 8, 7\n*SOLID SECTION, ELSET=S, MATERIAL=M\n*SOLID SECTION, ELSET=T, MATERIAL=M\n0.01\n"
+        f"{mat}*BOUNDARY\n1, 1, 3\n4, 1\n4, 3\n5, 1, 2\n8, 1\n*INITIAL CONDITIONS, TYPE=STRESS\nT, 1000.\n*STEP\n*STATIC\n1., 1.\n"
+        "*NODE PRINT, NSET=N\nU\n*END STEP\n", "truss_stress_block", dat_displacements)
+    want = -40 / 1.04e6
+    err = max(abs(u[n][0] / want - 1) for n in (2, 3, 6, 7)) if u else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  truss_initial_stress (tight trusses on the edges of a block): {u[2][0] if u else math.nan:.7g}, "
+          f"by hand {want:.7g} ({err:.0e})")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -10708,12 +10708,11 @@ def test_initial_conditions_ccx_cannot_take():
     # a type ccx does not know, and USER (an Abaqus subroutine), are commented out
     assert "** *INITIAL CONDITIONS, TYPE=HARDENING\n** EALL, 0.1\n" in body
     assert "** *INITIAL CONDITIONS, TYPE=STRESS, USER\n" in body
-    # one line per integration point of the C3D8; the truss has none in ccx, the unknown
-    # element set none at all
+    # one line per integration point of the C3D8 and of the truss's brick, the unknown element
+    # set none at all
     assert "*INITIAL CONDITIONS, TYPE=STRESS\n" + "".join(f"1, {k}, 1., 2., 3.\n" for k in range(1, 9)) in body + "\n"
-    assert "\n2, 1, 5." not in body and "'NOSUCH' matches no element or elset" in rep.text()
-    assert conv.reduced_physics == ["*INITIAL CONDITIONS",
-                                    "*INITIAL CONDITIONS, TYPE=STRESS on shells / beams dropped"]
+    assert "\n2, 8, 1.66666666667, " in body and "'NOSUCH' matches no element or elset" in rep.text()
+    assert conv.reduced_physics == ["*INITIAL CONDITIONS"]
     # TYPE=SOLUTION records may continue over lines; without one *DEPVAR size each line is a record
     body, conv, rep = convert_str(HEX_MODEL + "*Initial Conditions, type=SOLUTION\n"
                                   "1, 1., 2., 3., 4., 5., 6., 7.\n8., 9.\n")
@@ -42158,6 +42157,41 @@ def test_initial_velocities_of_expanded_elements_need_temperatures():
     assert "TEMPERATURE" not in convert_str(_velocity_deck("S4", shell, line="ALLN, 1, 0."))[0]
     own = convert_str(_velocity_deck("S4", shell, ic="*Initial Conditions, type=TEMPERATURE\nALLN, 20.\n"))[0]
     assert own.count("TYPE=TEMPERATURE") == 1
+
+
+def test_initial_stress_in_trusses_along_their_axis():
+    # Abaqus gives a truss its axial stress; ccx reads the global tensor sigma t t at each
+    # integration point of the brick it expands the truss into
+    def lines(typ, conn, typ_ic="STRESS", mid="0.5, 1., 1."):
+        body, _, rep = convert_str(
+            f"*Node\n1, 0., 0., 0.\n2, {mid}\n3, 1., 2., 2.\n*Element, type={typ}, elset=T\n7, {conn}\n"
+            "*Solid Section, elset=T, material=M\n0.01\n*Material, name=M\n*Elastic\n1e6, 0.3\n*Boundary\n1, 1, 3\n3, 1, 3\n"
+            f"*Initial Conditions, type={typ_ic}\nT, 900.\n*Step, nlgeom\n*Static\n1., 1.\n*End Step\n")
+        got = [ln.split(", ") for ln in body.splitlines() if ln.startswith("7, ") and len(ln.split(", ")) == 8]
+        return got, rep
+    for typ, conn, n in (("T3D2", "1, 3", 8), ("T3D2T", "1, 3", 8), ("T3D3", "1, 2, 3", 27)):
+        got, rep = lines(typ, conn)
+        assert [g[1] for g in got] == [str(k) for k in range(1, n + 1)], typ
+        assert all([round(float(x), 6) for x in g[2:]] == [100., 400., 400., 200., 200., 400.] for g in got), typ
+        assert not any("INITIAL CONDITIONS" in r for r in rep.reduced), typ
+    # a curved truss, whose axis turns, and a plastic strain are left out as before
+    for args in (("T3D3", "1, 2, 3", "STRESS", "0.6, 1., 1."), ("T3D2", "1, 3", "PLASTIC STRAIN")):
+        got, rep = lines(*args)
+        assert not got and any("INITIAL CONDITIONS" in r for r in rep.reduced)
+
+
+def test_stressed_trusses_held_sideways_in_a_frequency_step_warned():
+    # ccx finds their sideways frequencies too high (24.3 for 7.91); free ones are exact
+    def flagged(hold="", nlgeom=", nlgeom", freq="*Step\n*Frequency\n2\n*End Step\n", typ="T3D2"):
+        return "sideways frequencies of stressed trusses held across their axis" in convert_str(
+            f"*Node\n1, 0., 0.\n2, 1., 0.\n3, 2., 0.\n*Element, type={typ}, elset=T\n1, 1, 2\n2, 2, 3\n"
+            "*Solid Section, elset=T, material=M\n1e-6\n*Material, name=M\n*Elastic\n1e6, 0.\n*Density\n1.\n*Boundary\n"
+            f"1, 1, 3\n3, 1, 3\n{hold}*Initial Conditions, type=STRESS\nT, 1000.\n*Step{nlgeom}\n*Static\n1., 1.\n*End Step\n"
+            + freq)[2].reduced
+    assert flagged("2, 2, 2\n")
+    assert flagged("*Equation\n2\n2, 2, 1., 1, 2, -1.\n")
+    assert flagged(typ="T2D2")
+    assert not flagged() and not flagged("2, 2, 2\n", nlgeom="") and not flagged("2, 2, 2\n", freq="")
 
 
 if __name__ == "__main__":

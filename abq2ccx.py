@@ -325,6 +325,9 @@ ELEMENT_IP_COUNT = {
     "CAX3": 2, "CAX4": 8, "CAX4R": 1, "CAX6": 9, "CAX8": 27, "CAX8R": 8,
 }
 
+# The same of the bricks ccx expands trusses into (C3D8I, C3D20).
+TRUSS_IP_COUNT = {"T2D2": 8, "T3D2": 8, "T3D3": 27}
+
 
 def is_johnson_cook(value: Optional[str]) -> bool:
     """A HARDENING= / TYPE= / CRITERION= value that names Johnson-Cook, in any of the
@@ -31829,6 +31832,13 @@ class _Axes:
             elif name:
                 for e in self.geom.elset(elset):
                     self._ic_ori[e] = (b.keyword, name)
+        bars = {n: typ for typ, conn in self.geom.elements.values() if ccx_type(typ) in TRUSS_IP_COUNT for n in conn}
+        if bars:
+            held = self._bc_dofs_by_node(blocks)
+            self._ic_truss_held = any(
+                0 < len(held.get(n, set()) & {1, 2, 3}) < 3 for n in bars) or any(
+                not bars.keys().isdisjoint(self._resolve_nodes(x)) for b in blocks if b.keyword == "EQUATION"
+                for rec in merged_data_records(b) if len(rec) > 1 for x in rec[::3])
 
     def _stack_axis(self, b: Block, conn: Sequence[int]) -> Optional[Vec]:
         """For STACK DIRECTION=ORIENTATION, the axis of section ``b``'s orientation that
@@ -51494,6 +51504,28 @@ class _Loads:
             out += [f"*MODEL CHANGE, TYPE=ELEMENT, {how}", name]
         return out
 
+    def _truss_ic_row(self, eid: int, v: List[float]) -> Optional[List[str]]:
+        """The global stress components xx, yy, zz, xy, xz, yz of truss ``eid`` under the axial
+        initial stress ``v[0]`` (Abaqus: S11, along the truss), sigma t t with t the unit vector
+        along its nodes: the same at each integration point of the brick ccx expands it into
+        (probed on 2.23 and 2.24, along and off the global axes).  None where its nodes do not
+        lie on one line (a curved 3-node truss, whose axis turns)."""
+        try:
+            pts = [self.geom.nodes[n] for n in self.geom.elements[eid][1]]
+        except KeyError:
+            return None
+        span = vsub(pts[-1], pts[0])
+        size = math.sqrt(vdot(span, span))
+        if not size:
+            return None
+        t = vscale(span, 1.0 / size)
+        for p in pts[1:-1]:
+            off = vcross(vsub(p, pts[0]), t)
+            if math.sqrt(vdot(off, off)) > 1e-6 * size:
+                return None
+        row = [v[0] * t[i] * t[j] for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))]
+        return [short_real(x if abs(x) > 1e-12 * abs(v[0]) else 0.0, 12) for x in row]
+
     def _ic_rows(self, typ: str, eid: int, ctype: str, v: List[float], n: int,
                  unrotated: Dict[Tuple[str, str], int]) -> Optional[List[List[str]]]:
         """The values ccx is to read at each of the ``n`` integration points of element ``eid``
@@ -51685,7 +51717,7 @@ class _Loads:
                                    reduces=f"*INITIAL CONDITIONS, TYPE={typ}, SECTION POINTS")
         head = emit_keyword("INITIAL CONDITIONS", b.params)
         out: List[str] = [head]
-        expanded = skipped = 0
+        expanded = skipped = trusses = 0
         # fields by position: Abaqus reads a blank value as 0
         records = [r for r in merged_data_records(b) if any(r)]
         if typ == "SOLUTION":
@@ -51715,6 +51747,13 @@ class _Loads:
                     ctypes[info[0]] = ccx_element_type(info[0], self.report)
                 ctype = ctypes[info[0]] if info else ""
                 n = ELEMENT_IP_COUNT.get(ctype)
+                bar = self._truss_ic_row(eid, v) if not n and typ == "STRESS" and v and \
+                    ctype in TRUSS_IP_COUNT else None
+                if bar:
+                    trusses += 1
+                    for k in range(1, TRUSS_IP_COUNT[ctype] + 1):
+                        out.extend(reflow([str(eid), str(k)] + bar, MAX_ENTRIES_PER_LINE))
+                    continue
                 if not n:
                     skipped += 1
                     continue
@@ -51743,6 +51782,21 @@ class _Loads:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ} expanded to ccx's per-integration-"
                              f"point format. The value is uniform per element; 2D elements use the "
                              f"internally-expanded 3D point counts.", once=True)
+        if trusses:
+            self.report.note(f"*INITIAL CONDITIONS, TYPE=STRESS on {trusses} truss element(s): the axial "
+                             f"stress written as the global stress tensor sigma t t (t: the truss axis) at "
+                             f"each integration point of the brick ccx expands a truss into. Exact.",
+                             once=True)
+            modes = [s.no for s in self.steps if s.proc == "FREQUENCY" and s.no > self.steps.nl_before]
+            if modes and (self._ic_truss_held or self._planar_bc):
+                self.report.warn(f"Trusses under an initial stress in the *FREQUENCY step {modes[0]} after an "
+                                 f"NLGEOM step: where a truss node is held across the truss (a boundary "
+                                 f"condition, an equation, a plane model), ccx finds the frequencies at which "
+                                 f"the truss swings sideways too high (probed on 2.23 and 2.24: a cable of 10 "
+                                 f"trusses 24.3 for 7.91, exact without such a hold; one of B31 beams 7.91). "
+                                 f"Modes that stretch the trusses are not affected. For a cable, use beams "
+                                 f"with a thin section.", once=True)
+                self._reduces("sideways frequencies of stressed trusses held across their axis")
         if skipped:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ}: {skipped} element(s) have no "
                              f"integration-point mapping (shells/beams/unknown types); set those "
@@ -62311,6 +62365,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # TEMPERATURE-DISPLACEMENT (_explicit_coupled_steps)
         self._td_steps: Dict[int, Block] = {}
         self._ic_ori: Dict[int, Tuple[str, str]] = {}  # element -> its section, orientation (_plan_ic_axes)
+        self._ic_truss_held = False                # a truss node is held across the truss (ditto)
         self._ic_shell: Dict[int, tuple] = {}      # continuum shell / ply solid -> how its axes form (ditto)
         # (id(split composite section), ply group's set) -> ply solid -> its axes (_ply_group_axes)
         self._ply_axes_cache: Dict[Tuple[int, str], "OrderedDict[int, Tuple[Vec, Vec, Vec]]"] = {}

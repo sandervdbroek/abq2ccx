@@ -18,6 +18,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   also gave initial temperatures. The converter now writes initial temperatures of 0 with them.
 * **A boundary condition line with its DOFs the wrong way round is reported.** Abaqus stops on
   `TOP, 3, 1`; CalculiX held nothing and said nothing.
+* **Prestressed cables convert.** An initial stress in truss elements was left out, and
+  CalculiX then stopped; it is now written along the truss.
 
 ### Details
 
@@ -30,6 +32,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 - A `*BOUNDARY` line whose last DOF is below its first (`TOP, 3, 1`), on which Abaqus 2026 stops
   ("The last degree of freedom in a *BOUNDARY definition may not be smaller than the first"), is
   left out with a warning and reduced physics; ccx ran it and constrained nothing.
+- `*INITIAL CONDITIONS, TYPE=STRESS` on `T2D2`, `T3D2` and straight `T3D3` elements: the axial
+  stress is written as global components at each integration point of the brick ccx expands a
+  truss into. A cable under 1000, pushed sideways, moves by 4.939733e-3 as by hand; before, the
+  stress was left out and ccx stopped ("too many cutbacks"). A `*FREQUENCY` step after an
+  `NLGEOM` step warns, with reduced physics, where such a truss is held sideways: ccx finds its
+  sideways frequencies too high. New check `truss_initial_stress`.
 
 ## 1.9.0 (December 2026)
 
