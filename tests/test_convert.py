@@ -8206,9 +8206,11 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
         for second in (ssd, base.format("1.", 2, "DISPLACEMENT"), base.format("0.", 2, "ACCELERATION")):
             assert BASE_ENDS not in run(model + freq.format("") + base.format("1.", 1, "ACCELERATION") + second)[0]
         # trusses: ccx keeps them from turning about their axis with an SPC in DOF 2, which OP=NEW removes after a displacement
+        # (one that releases a support: else it is dropped, test_op_new_in_truss_models)
         again = freq.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n")
         for d, kind, flagged in ((2, "DISPLACEMENT", True), (1, "DISPLACEMENT", False), (2, "ACCELERATION", False)):
-            assert (run(truss + freq.format("") + base.format("1.", d, kind) + again)[1] == [BASE_FLAG]) == flagged, (d, kind)
+            assert (run(truss + "4, 3, 3\n" + freq.format("") + base.format("1.", d, kind) + again)[1] == [BASE_FLAG]) == flagged, (d, kind)
+            assert not run(truss + freq.format("") + base.format("1.", d, kind) + again)[1], (d, kind)
         # another holds their twist, in DOF 1, which any OP=NEW removes: harmless in linear static steps, no longer in a *FREQUENCY step
         held, quick = truss + "*Boundary\n4, 1, 1\n", base.format("1.", 1, "ACCELERATION")
         static = again.replace("*Frequency\n3", "*Static\n1., 1.")
@@ -8782,10 +8784,10 @@ def test_base_motion_before_op_new_in_truss_models():
     # come out right in a static step is a matter of round-off
     freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
     ssd = ssd.replace("3, 2, 1.", "5, 3, 1.")
-    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"
+    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"       # (releases node 5: else it is dropped)
     static, freq0 = "*Step\n*Static\n{}*Cload\n5, 3, 1.\n*End Step\n", freq.format("")
     value, release = static.format("*Boundary\n4, 2, 2, 0.03\n"), static.format(new.replace("4, 2, 2\n", ""))
-    start = BASE_TRUSS + freq0 + base.format("1.", 2, "DISPLACEMENT")
+    start = BASE_TRUSS + "5, 1, 1\n" + freq0 + base.format("1.", 2, "DISPLACEMENT")
     shield = BASE_ENDS + BASE_ZERO.format(2, "ACCELERATION")
     same = [("", True), (static.format(""), True), (ssd, True), (freq0 + static.format(""), True), (freq0 + value, True),
             (release, False), (value + release, False), (static.format("") + value, False), (freq0 + release, False),
@@ -42142,12 +42144,13 @@ def test_op_new_in_truss_models():
     pert = "*STEP, PERTURBATION\n*STATIC\n{}*CLOAD\n2, 2, 1.\n*END STEP\n*STEP\n*STATIC\n*CLOAD\n2, 2, -1.\n*END STEP\n*STEP\n*FREQUENCY\n2\n*END STEP\n"
     head = V.truss_turn_deck(eigen=())
     assert cards(head + pert.format("*BOUNDARY\n2, 1, 1\n"))[:2] == (1, True) and cards(head + pert.format(""))[:2] == (0, False)
-    # a base motion: the cards as they are; an acceleration in DOF 1 keeps ccx's SPC from OP=NEW (probed: 30.25 Hz after it too)
+    # after a base motion too (validated: ssd_after_base_trusses_op_new_*); where it releases a support, an acceleration in DOF 1
+    # keeps ccx's SPC from OP=NEW (probed: 30.25 Hz after it too)
     freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
     again = freq.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n")
     for d, kind, flag in ((1, "ACCELERATION", False), (1, "DISPLACEMENT", True), (2, "ACCELERATION", True)):
-        news, flagged, _ = cards(BASE_AMP + BASE_TRUSS + freq.format("") + base.format("1.", d, kind) + again)
-        assert (news, flagged) == (1, flag), (d, kind)
+        for more, want in (("", (0, False)), ("5, 3, 3\n", (1, flag))):
+            assert cards(BASE_AMP + BASE_TRUSS + more + freq.format("") + base.format("1.", d, kind) + again)[:2] == want, (d, kind)
 
 
 def test_lines_on_empty_sets_go_before_the_post_passes():

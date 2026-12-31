@@ -2328,11 +2328,13 @@ def ssd_load_case_checks(ccx, env, tmp):
     step whose OP=NEW gives the same supports before that static step, which moves one of them (the *FREQUENCY step must end
     the acceleration: in the static step it is too late for the last base motion).  And the bar's *BUCKLE
     factor right after a base motion on a TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the
-    cards stand (supports at 0 would leave the body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
-    without it (an acceleration of 0 there would keep the supports from the 0.03).  An OP=NEW leaves trusses free to turn,
-    in more ways after a displacement, and round-off decides what ccx makes of that: on macOS this deck is right, but up
-    to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve it, though it did
-    solve the deck without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
+    cards stand (supports at 0 would leave the body moving).  On trusses an OP=NEW that gives every support again is
+    left out, with and without the base motion, and the steps after it must be as without that motion.  One that
+    releases a support stays and is flagged, and only the cards are checked there: the steps after the base motion must be as
+    without it (an acceleration of 0 there would keep the supports from the 0.03).  That OP=NEW leaves trusses free to turn,
+    in more ways after a displacement, and round-off decides what ccx makes of that: with such an OP=NEW a deck was right on
+    macOS, but up to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve it, though
+    it did solve the deck without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
     ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of failures."""
     did = {}                                            # tag -> what ccx did with its deck
     hz = {}                                             # tag -> *FREQUENCY step -> its natural frequencies
@@ -2455,6 +2457,10 @@ def ssd_load_case_checks(ccx, env, tmp):
     load = "*CLOAD\n5, 3, 1.\n"
     cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", SSD_TRUSSES + freq + end, swing,
                   swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
+                  ("displacement", "acceleration"), 2, []))
+    cases.append(("trusses_release_", "trusses", "a force's, a static step with OP=NEW that releases a support and one to 0.03",
+                  SSD_TRUSSES + "6, 1, 1\n" + freq + end, swing,
+                  swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
                   ("displacement",), 2, outlasts))
     cases.append(("body_total_time_buckle_", "a bar of C3D8 held at a rigid body at its end, AMPLITUDE on the total time", "a *BUCKLE step",
                   SSD_BODY[:SSD_BODY.index("*BOUNDARY")].replace("NAME=ONE\n", "NAME=ONE, TIME=TOTAL TIME\n") +
@@ -2463,7 +2469,7 @@ def ssd_load_case_checks(ccx, env, tmp):
     for tag, given, then, start, block, later, kinds, dof, flags in cases:
         ref, _, _, plain = ssd_blocks(start + later, f"{tag}no_base_motion")
         ref = ref[:later.count("*NODE PRINT") or 1]     # (a *NODE PRINT card holds in the steps after it too)
-        buckle, loose = "BUCKLE" in later, tag.startswith("trusses")
+        buckle, loose = "BUCKLE" in later, tag.startswith("trusses_release")
         for kind in kinds:
             got, reduced, _, text = ssd_blocks(start + block.format(f"*BASE MOTION, DOF={dof}, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
                                                later, f"base_{tag}{kind}")
