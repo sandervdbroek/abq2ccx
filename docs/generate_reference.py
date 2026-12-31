@@ -663,7 +663,8 @@ TRANSLATED = {
         "shell faces, a `*FILM PROPERTY` table, `AVG` cavity radiation, `...NU` labels.",
     "*CONTACT / *CONTACT INCLUSIONS / *CONTACT EXCLUSIONS / *CONTACT PROPERTY ASSIGNMENT": "Abaqus general contact: commented out (reduced physics); with `--approximate` "
         "written as node-to-surface `*CONTACT PAIR` cards between the model's bodies.",
-    "*CONTACT PAIR": "missing `TYPE` → `NODE TO SURFACE` (the Abaqus/Standard default; the note "
+    "*CONTACT PAIR": "missing `INTERACTION` (Abaqus/Explicit) → a hard, frictionless one is added; "
+        "an undefined name is warned of; missing `TYPE` → `NODE TO SURFACE` (the Abaqus/Standard default; the note "
         "suggests `SURFACE TO SURFACE` if ccx struggles to converge); `TIED` → as a `*TIE` line, its tolerance the pair's `ADJUST` (on solids the converter's "
         "equations, see `*TIE`; on a rigid "
         "master: its slave nodes join the rigid body; on membranes their nodes, see `*TIE`); "
@@ -680,7 +681,7 @@ TRANSLATED = {
     "*SURFACE BEHAVIOR": "no law ccx reads (`PENALTY`, `AUGMENTED LAGRANGE`, `DIRECT`, `NO "
         "SEPARATION`, `SCALE FACTOR`) → `PRESSURE-OVERCLOSURE=HARD`, Abaqus' default, without the "
         "other parameters and the data line; `NO SEPARATION` dropped (reduced physics). "
-        "`TABULAR`: a point far out on the last slope (ccx holds the last "
+        "`TABULAR`: a point far out on the last slope of each temperature's curve (ccx holds the last "
         "pressure); `EXPONENTIAL`: Abaqus' curve as a TABULAR one (ccx's c0 is where p = p0 / 100). "
         "ccx 2.23's face-to-face contact reads no TABULAR table: a line through the origin becomes "
         "`LINEAR`, other curves are reduced physics. On node-to-surface pairs a curve with pressure "
@@ -689,11 +690,19 @@ TRANSLATED = {
                   "it, are written `TYPE=SURFACE TO SURFACE` with all pairs of the deck, or the card is left out, "
                   "warned ([compatibility](compatibility.md#clearance)); `CPSET` and a `TABULAR` list with one value "
                   "become `VALUE`",
+    "*GAP": "blank direction cosines written from the node positions (ccx: a gap that never closes); `GAPSPHER` / "
+            "`GAPCYL` get the clearance and direction their nodes give; one card and element set per direction. A `*FRICTION`, `*SURFACE BEHAVIOR` or "
+            "`*CONTACT DAMPING` after it is commented out (ccx stops on it; reduced physics unless it asks for hard, "
+            "frictionless contact).",
+    "*GAP HEAT GENERATION": "ccx makes no friction heat without a third field, the slip rate: warned, reduced physics, "
+            "where a coupled step has a pair with friction; a rate on the card is kept (none on node-to-surface pairs "
+            "even so); Abaqus' defaults where fields or the data line are missing.",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
-        "beside a `PRESSURE` card.",
+        "beside a `PRESSURE` card; `USER` is commented out (reduced physics).",
     "*FRICTION":"only `mu` emitted (ccx would read Abaqus' slip-rate / mu_k field as its stick "
-        "slope); tables / exponential decay / anisotropy warned; `ROUGH` and `mu<=0` dropped.",
+        "slope); tables / exponential decay / anisotropy / `TAUMAX` warned where they "
+        "change the friction (not where every coefficient is the same, or no contact pressure reaches `TAUMAX`); `ROUGH` and `mu<=0` dropped.",
     "*FIELD": "ccx has no field variables: commented out without loss where nothing reads the field "
         "(no material data depend on it; field-dependent ones are written as copies at each "
         "element's values), else commented out as unsupported.",

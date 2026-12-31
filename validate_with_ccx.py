@@ -27191,6 +27191,208 @@ def check_abaqus_clearance(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def two_pressed_cubes_deck(cards="", pair="", step="*STATIC\n0.25, 1.", el="C3D8", push=-0.03,
+                           material="*ELASTIC\n1E6, 0.", extra="", out="RF", drive=""):
+    """Two unit cubes stacked along z, the upper one pressed down by ``push``; ``cards``: their interaction's."""
+    nodes = "".join(f"{1 + 4 * k + j}, {x}., {y}., {z}.\n" for k, z in enumerate((0, 1, 1, 2))
+                    for j, (x, y) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))))
+    return (f"*NODE, NSET=ALL\n{nodes}*ELEMENT, TYPE={el}, ELSET=LOW\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            f"*ELEMENT, TYPE={el}, ELSET=UP\n2, 9, 10, 11, 12, 13, 14, 15, 16\n*NSET, NSET=BOT\n1, 2, 3, 4\n"
+            "*NSET, NSET=TOP\n13, 14, 15, 16\n*NSET, NSET=FACE\n9, 10, 11, 12\n"
+            f"*MATERIAL, NAME=M\n{material}\n*SOLID SECTION, ELSET=LOW, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=LTOP\nLOW, S2\n*SURFACE, NAME=UBOT\nUP, S1\n"
+            f"{cards}*CONTACT PAIR{pair}\nUBOT, LTOP\n*BOUNDARY\nBOT, 1, 3\nTOP, 1, 2\nFACE, 1, 2\n{extra}"
+            f"*STEP, NLGEOM, INC=1000\n{step}\n*BOUNDARY{drive}\nTOP, 3, 3, {push}\n"
+            f"*NODE PRINT, NSET=BOT, TOTALS=ONLY\n{out}\n*END STEP\n")
+
+
+@check("contact_pair_no_interaction", "an Abaqus/Explicit *CONTACT PAIR without INTERACTION, on which ccx stops: hard "
+       "contact without friction, against the same pair with that interaction written out")
+def check_contact_pair_no_interaction(ccx, env, tmp, shared):
+    explicit = dict(step="*DYNAMIC, EXPLICIT\n, 0.001", material="*ELASTIC\n1E6, 0.\n*DENSITY\n1E-3", push=-10.,
+                    drive=", TYPE=VELOCITY")
+    twin = "*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n"
+    runs = [shared["review_run"](two_pressed_cubes_deck(*how, **explicit), f"nointer_{i}",
+                                 lambda dat: max((t for t in dat_totals(dat)), key=lambda t: abs(t[2])))
+            for i, how in enumerate((("", ""), (twin, ", INTERACTION=I")))]
+    ok = all(runs) and abs(runs[0][2]) > 100.0 and runs[0] == runs[1]
+    print(f"{'PASS' if ok else 'FAIL'}  contact_pair_no_interaction (two cubes pressed together, explicit): largest base "
+          f"force {runs[0] and runs[0][2]}, with the interaction written out {runs[1] and runs[1][2]}")
+    return 0 if ok else 1
+
+
+@check("node_slave_reactions", "RF at the held nodes of a node-based contact slave surface: ccx prints 0 on an S4 patch "
+       "pressed into a block (warned), the block's reaction on a C3D8 one and with an element-based slave")
+def check_node_slave_reactions(ccx, env, tmp, shared):
+    def deck(typ, nodal):
+        z = (1.0, 1.5) if typ == "C3D8" else (1.0,) if nodal else (1.1,)        # (the shell's face touches)
+        plate = [f"{9 + 4 * k + j}, {x}, {y}, {h}" for k, h in enumerate(z)
+                 for j, (x, y) in enumerate(((0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)))]
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "3, 1., 1., 0.", "4, 0., 1., 0.", "5, 0., 0., 1.", "6, 1., 0., 1.",
+            "7, 1., 1., 1.", "8, 0., 1., 1."] + plate + [
+            "*ELEMENT, TYPE=C3D8, ELSET=LOW", "1, 1, 2, 3, 4, 5, 6, 7, 8", f"*ELEMENT, TYPE={typ}, ELSET=UP",
+            "2, " + ", ".join(str(9 + i) for i in range(4 * len(z))), "*SOLID SECTION, ELSET=LOW, MATERIAL=M",
+            "*SHELL SECTION, ELSET=UP, MATERIAL=M\n0.2" if typ == "S4" else "*SOLID SECTION, ELSET=UP, MATERIAL=M",
+            "*MATERIAL, NAME=M", "*ELASTIC", "1E5, 0.3", "*NSET, NSET=BOT", "1, 2, 3, 4", "*NSET, NSET=SN", "9, 10, 11, 12",
+            "*SURFACE, NAME=MS", "LOW, S2", "*SURFACE, NAME=SS" + (", TYPE=NODE\nSN, 1." if nodal else
+                                                                  "\nUP, SNEG" if typ == "S4" else "\nUP, S1"),
+            "*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1E6,",
+            "*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE", "SS, MS", "*BOUNDARY", "BOT, 1, 3", "SN, 1, 2",
+            "*STEP, NLGEOM", "*STATIC", "*BOUNDARY", "SN, 3, 3, -0.01", "*NODE PRINT, NSET=BOT, TOTALS=ONLY", "RF",
+            "*NODE PRINT, NSET=SN, TOTALS=ONLY", "RF", "*END STEP", ""])
+    got = {k: shared["review_run"](deck(*k), f"nodeslave_{k[0]}_{k[1]}", lambda dat: [t[2] for t in dat_totals(dat)[-2:]])
+           for k in (("S4", True), ("S4", False), ("C3D8", True))}
+    src = os.path.join(tmp, "nodeslave_w_src.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(deck("S4", True))
+    warned = "node-based contact slave" in " ".join(convert(src, os.path.join(tmp, "nodeslave_w.inp"))[0].text().split())
+    ok = warned and all(got.values()) and all(v[0] > 100.0 for v in got.values()) and \
+        abs(got["S4", True][1]) < 1e-6 and all(abs(sum(got[k])) < 1e-4 * got[k][0] for k in (("S4", False), ("C3D8", True)))
+    print(f"{'PASS' if ok else 'FAIL'}  node_slave_reactions (block's reaction, RF at the held slave): " + "; ".join(
+        f"{t} {'node' if n else 'element'}-based {v and [float(format(x, '.5g')) for x in v]}" for (t, n), v in got.items())
+        + f"; the first {'' if warned else 'NOT '}warned")
+    return 0 if ok else 1
+
+
+@check("gap_directions", "gap elements whose direction follows from the node positions (GAPUNI without cosines, GAPSPHER, "
+       "GAPCYL): a node on springs stops where Abaqus' clearance is used up")
+def check_gap_directions(ccx, env, tmp, shared):
+    # node 2 at (3, 4, 2) or (3, 4, 0), three springs of 100, loads F: 0.1 of clearance along (0.6, 0.8, 0) in or out
+    def deck(typ, card, z, f):
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", f"2, 3., 4., {z}", "*NSET, NSET=N2", "2", f"*ELEMENT, TYPE={typ}, ELSET=G", "1, 1, 2",
+            "*GAP, ELSET=G", card] + [f"*ELEMENT, TYPE=SPRING1, ELSET=S{d}\n1{d}, 2\n*SPRING, ELSET=S{d}\n{d}\n100."
+                                      for d in (1, 2, 3)] + [
+            "*BOUNDARY", "1, 1, 3", "*STEP, NLGEOM", "*STATIC", "0.25, 1.", "*CLOAD"] + [
+            f"2, {d + 1}, {x}" for d, x in enumerate(f)] + ["*NODE PRINT, NSET=N2", "U", "*END STEP", ""])
+    out, into = (30.0, 40.0, 5.0), (-30.0, -40.0, 5.0)
+    bad, worst = [], 0.0
+    runs = [("GAPUNI", "0.1", 0.0, into), ("GAPUNI", "0.1, 6., 8., 0.", 0.0, into), ("GAPSPHER", "5.1", 0.0, out),
+            ("GAPSPHER", "-4.9", 0.0, into), ("GAPCYL", "5.1, 0., 0., 1.", 2.0, out), ("GAPCYL", "-4.9, 0., 0., 2.", 2.0, into)]
+    for i, (typ, card, z, f) in enumerate(runs):
+        want = (math.copysign(0.06, f[0]), math.copysign(0.08, f[1]), 0.05)
+        got = shared["review_run"](deck(typ, card, z, f), f"gapdir_{i}", dat_displacements)
+        err = max(abs(a - b) for a, b in zip(got[2], want)) if got else math.inf
+        worst = max(worst, err)
+        if not err < 1e-6:
+            bad.append(f"{typ} {card}: {got and got[2]} for {want}")
+    print(f"{'FAIL' if bad else 'PASS'}  gap_directions ({len(runs)} gaps of 0.1 along (0.6, 0.8, 0)): largest deviation of the "
+          f"stopped node {worst:.1e} (0.5 of travel without the gap)" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+@check("gap_options", "*SURFACE BEHAVIOR and *FRICTION after *GAP, on which ccx stops: commented out, the gap closes at 0.3")
+def check_gap_options(ccx, env, tmp, shared):
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n*NSET, NSET=N2\n2\n*ELEMENT, TYPE=GAPUNI, ELSET=G\n1, 1, 2\n"
+            "*GAP, ELSET=G\n0.3, 1., 0., 0.\n*SURFACE BEHAVIOR\n*FRICTION\n0.3\n*ELEMENT, TYPE=SPRING1, ELSET=S\n2, 2\n"
+            "*SPRING, ELSET=S\n1\n100.\n*BOUNDARY\n1, 1, 3\n2, 2, 3\n*STEP, NLGEOM\n*STATIC\n0.25, 1.\n*CLOAD\n"
+            "2, 1, -60.\n*NODE PRINT, NSET=N2\nU\n*END STEP\n")
+    got = shared["review_run"](deck, "gap_options", dat_displacements)
+    ok = bool(got) and abs(got[2][0] + 0.3) < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  gap_options: u1 {got and got[2][0]} for -0.3 (-0.6 without the gap)")
+    return 0 if ok else 1
+
+
+@check("friction_heat", "*GAP HEAT GENERATION, with which ccx makes no heat unless its third field gives the slip rate: a cube "
+       "sliding on another in a steady-state step of one increment and in transient steps runs as without friction heat, and "
+       "is flagged; with the speed on the card the heat is friction force times speed, and nothing is flagged")
+def check_friction_heat(ccx, env, tmp, shared):
+    cards = ("*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.E7\n*FRICTION\n0.1,\n"
+             "*GAP CONDUCTANCE, PRESSURE\n10., 0.\n10., 1000.\n")
+    heat, steady = "*GAP HEAT GENERATION\n", ", STEADY STATE"
+
+    def deck(card, how, inc):
+        text = two_pressed_cubes_deck(
+            cards + card, ", INTERACTION=I, TYPE=SURFACE TO SURFACE",
+            "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=100.\n0.5, 1.", "C3D8T", -0.002,
+            "*ELASTIC\n1.E5, 0.\n*CONDUCTIVITY\n10.\n*SPECIFIC HEAT\n100.\n*DENSITY\n1.E-3", out="RF")
+        text = text.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\nBOT, 11, 11\nTOP, 11, 11\n*INITIAL CONDITIONS, "
+                            "TYPE=TEMPERATURE\nALL, 0.\n").replace("TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
+        return text + (f"*STEP, NLGEOM, INC=1000\n*COUPLED TEMPERATURE-DISPLACEMENT{how}, DELTMX=1000.\n{inc}, 1., 1.E-7, {inc}\n"
+                       "*BOUNDARY\nTOP, 1, 1, 0.05\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF, RFL\n"
+                       "*NODE PRINT, NSET=TOP, TOTALS=ONLY\nRFL\n*END STEP\n")
+
+    def read(dat):
+        with open(dat, encoding="utf-8") as fh:
+            flow = re.findall(r"total heat generation for set (\w+).*\n\s*(\S+)", fh.read())
+        return dat_totals(dat)[-1], [next(abs(float(q)) for s, q in reversed(flow) if s == n) for n in ("TOP", "BOT")]
+    bad, said = [], []
+    for tag, card, how, inc in (("steady state, one increment", heat + "1., 0.3\n", steady, 1.0),
+                                ("transient, 1/20", heat + "1., 0.3\n", "", 0.05), ("transient, 1/100", heat, "", 0.01),
+                                ("steady state, the speed given", heat + "1., 0.3, 0.05\n", steady, 0.05),
+                                ("transient, the speed given", heat + "1., 0.3, 0.05\n", "", 0.05)):
+        name = "frictionheat_" + re.sub(r"\W+", "_", tag)
+        src = os.path.join(tmp, name + "_flag.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck(card, how, inc))
+        flags = convert(src, src[:-4] + "_ccx.inp")[1].reduced_physics
+        got = shared["review_run"](deck(card, how, inc), name, read)
+        if not got:
+            bad.append(tag)
+            continue
+        force, (up, low) = got
+        if "given" in tag:
+            work = 0.05 * abs(force[0])
+            ok = not flags and abs(up + low - work) < 0.015 * work
+            said.append(f"{tag}: heat {up + low:.4f} for {work:.4f}")
+        else:
+            twin = shared["review_run"](deck("", how, inc), name + "_twin", read)
+            ok = flags == ["*GAP HEAT GENERATION (no friction heat in ccx)"] and bool(twin) and up == low == 0.0 and \
+                max(abs(a - b) for a, b in zip(force, twin[0])) < 1e-6 * abs(twin[0][2])
+            said.append(f"{tag}: shear {force[0]:.4f} as without the card, heat {up + low:g}, flagged")
+        if not ok:
+            bad.append(tag)
+    print(f"{'FAIL' if bad else 'PASS'}  friction_heat (a cube sliding at 0.05): {'; '.join(said)}"
+          + (f"; wrong: {', '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+@check("contact_tabular_temperature", "TABULAR pressure-overclosure curves at two temperatures, pressed past their last points: "
+       "at both temperatures and between, against springs in series")
+def check_contact_tabular_temperature(ccx, env, tmp, shared):
+    table = "TABULAR\n0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n300., 0.01, 100.\n"
+    bad, said = [], []
+    flat = "TABULAR\n0., 0., 0.\n100., 0.01, 0.\n100., 0.02, 0.\n0., 0., 100.\n300., 0.01, 100.\n"
+    # (the last: halfway between a curve flat at 100 and one of 3e4 h: 50 + 1.5e4 h)
+    for temp, k, law in ((0, 1e4, table), (50, 2e4, table), (100, 3e4, table), (50, 1.5e4, flat)):
+        got = shared["review_run"](two_pressed_cubes_deck(
+            f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}", ", INTERACTION=I",
+            extra=f"*INITIAL CONDITIONS, TYPE=TEMPERATURE\nALL, {temp}.\n"), f"tabtemp_{temp}_{k:g}",
+            lambda dat: dat_totals(dat)[-1][2])
+        want = (0.03 + (50.0 / k if law is flat else 0.0)) / (1 / k + 2e-6)     # (the contact and two cubes of E 1e6 in series)
+        said.append(f"{temp} degrees{', one curve flat at its end,' if law is flat else ''} {got} for {want:.2f}")
+        if got is None or abs(got / want - 1) > 1e-3:
+            bad.append(temp)
+    print(f"{'FAIL' if bad else 'PASS'}  contact_tabular_temperature (base force): {'; '.join(said)}")
+    return 1 if bad else 0
+
+
+@check("friction_constant_forms", "*FRICTION forms that name one coefficient (equal rows, equal directions, static = kinetic, a "
+       "TAUMAX out of reach): a cube slides at mu times the contact force, as with the plain card, and nothing is flagged")
+def check_friction_constant_forms(ccx, env, tmp, shared):
+    forms = ["*FRICTION\n0.3,", "*FRICTION\n0.3, , 0.\n0.3, , 100.", "*FRICTION, SLIP TOLERANCE=0.005\n0.3, , , 0.",
+             "*FRICTION, TAUMAX=1.E20\n0.3,", "*FRICTION, EXPONENTIAL DECAY\n0.3, 0.3, 2.",
+             "*FRICTION, ANISOTROPIC BEHAVIOR\n0.3, 0.3"]
+    ratios, flags = [], []
+    for i, form in enumerate(forms):
+        deck = two_pressed_cubes_deck(f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.E7\n{form}\n",
+                                      ", INTERACTION=I, TYPE=SURFACE TO SURFACE", push=-0.002)
+        deck = deck.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\n").replace(
+            "TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
+        deck += "*STEP, NLGEOM, INC=1000\n*STATIC\n0.1, 1.\n*BOUNDARY\nTOP, 1, 1, 0.01\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF\n*END STEP\n"
+        src = os.path.join(tmp, f"fricform_{i}_flag.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        flags += convert(src, src[:-4] + "_ccx.inp")[1].reduced_physics
+        got = shared["review_run"](deck, f"fricform_{i}", lambda dat: dat_totals(dat)[-1])
+        ratios.append(abs(got[0] / got[2]) if got and got[2] else math.nan)
+    ok = not flags and all(r == ratios[0] for r in ratios) and abs(ratios[0] / 0.3 - 1) < 0.02
+    print(f"{'PASS' if ok else 'FAIL'}  friction_constant_forms: shear / normal force {ratios[0]:.5f} for 0.3 with the plain card, "
+          f"{', '.join(format(r, '.5f') for r in ratios[1:])} with the others; flagged: {', '.join(flags) or 'nothing'}")
+    return 0 if ok else 1
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

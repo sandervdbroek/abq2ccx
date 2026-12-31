@@ -9,6 +9,70 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Contact pairs without an interaction run.** Abaqus/Explicit allows a contact pair that names no
+  interaction and then uses hard contact without friction. CalculiX stopped on it; the converter
+  now adds that interaction.
+* **Reactions that CalculiX prints as zero are warned of.** Where a contact surface given as a set
+  of nodes on plane, shell, membrane, beam or truss elements is held by supports, CalculiX leaves
+  the contact force out of the reactions there. The solution is right.
+* **Gap elements close where they should.** A gap element without direction cosines, for which
+  Abaqus takes the direction from its two nodes, never closed in CalculiX, without a message. The
+  converter now writes the direction. `GAPSPHER` and `GAPCYL` elements close at the right distance too.
+* **Friction on gap elements no longer stops CalculiX.** It has no friction or other contact law
+  for gap elements; the converter comments such cards out and says what is lost.
+* **Missing friction heat is reported.** `*GAP HEAT GENERATION` makes no heat in CalculiX unless the
+  card also gives the sliding speed, without a message. The converter now says so and marks the
+  deck as reduced physics. Letting CalculiX work out the speed itself was tried: runs stopped or
+  came out several times too hot.
+* **A contact conductance from a user subroutine is reported.** CalculiX then conducted no heat
+  across the contact, without a message. The card is commented out and named as lost.
+* **Contact laws given as a table for several temperatures** went flat past their last point,
+  where Abaqus continues them: the surfaces sank into each other. They now continue.
+* **Friction data that lose nothing are no longer reported as a loss**, such as a table with the
+  same coefficient in every row or a shear stress limit that no contact pressure reaches.
+
+### Details
+
+* **`*CONTACT PAIR` without `INTERACTION`.** A `*SURFACE INTERACTION` with hard contact is written
+  before the first step and named on the pair (a note says so); a name the deck does not define,
+  on which both programs stop, is warned of. New check `contact_pair_no_interaction`.
+* **RF at held nodes of a node-based slave surface.** On elements that ccx expands, its `RF` leaves
+  the contact force out (0 for 3179 on an `S4` patch; right on `C3D8` and with an element-based
+  slave). Warned where the deck asks for `RF` and a held DOF can carry the force; no reduced
+  physics, as the solution is right. New check `node_slave_reactions`.
+* **`*GAP` directions.** Blank cosines are written from the node positions (`GAPUNI`), and `GAPSPHER`
+  and `GAPCYL` get the clearance and direction of Abaqus' definitions (inside for a positive
+  distance, outside for a negative one), one card and element set per direction; cosines of
+  another length than 1 are scaled. Six forms stop at the exact 0.1 (five moved 0.5). Coincident
+  nodes give no direction. Gaps closed at the start in a step that ccx solves linearly, where they
+  could not open again, are left without one. Both are warned, reduced physics. New check `gap_directions`.
+* **`*FRICTION`, `*SURFACE BEHAVIOR` and `*CONTACT DAMPING` after `*GAP`.** ccx stopped on them
+  ("should be preceded by a *SURFACE INTERACTION card"). Commented out; reduced physics, unless the
+  card asks for the hard, frictionless contact ccx's gaps have. New check `gap_options`.
+* **`*GAP HEAT GENERATION`.** ccx reads a third field, the slip rate, a blank one as 0: no heat. Warned,
+  reduced physics, in every coupled temperature-displacement step with friction, also friction by
+  `*CHANGE FRICTION`; on node-to-surface pairs and in uncoupled steps ccx makes none even with a
+  rate. A rate on the card is kept: where surfaces slide at one known speed it gives the heat
+  (0.4896 for 0.4868), though most transient steps stopped with it on meshes. ccx then makes heat
+  wherever there is contact pressure, also where and while nothing slides (a note says so). -1, the
+  rate from the motion, is not written: no heat in a step's first increment, transient runs stopped or ended up to 2.3 times too hot, and 22 of 114 short steady-state
+  slides were off or stopped. Abaqus' defaults 1 and 0.5 are written where they are blank or the data line
+  is missing (ccx stopped). New check `friction_heat`.
+* **`*GAP CONDUCTANCE, USER`.** Passed through until now; a stock ccx sets no conductance with it
+  (a heat flow of 1e-6 for 124). Commented out: warned, reduced physics where a step conducts heat.
+* **`PRESSURE-OVERCLOSURE=TABULAR` with temperatures.** Each temperature's curve now gets the far point on
+  its last slope that a curve without temperatures got before, one that is flat at its end too: two
+  cubes pressed past the last point 319.7, was 64.0. Between two temperatures ccx mixes the curves, exactly here. New check
+  `contact_tabular_temperature`.
+* **`*FRICTION` without a false flag.** One coefficient in every row, both directions (`ANISOTROPIC
+  BEHAVIOR`) or static and kinetic (`EXPONENTIAL DECAY`), and a `TAUMAX` that means none
+  (a million times the friction stress at a contact pressure of the largest stiffness): a note, no
+  reduced physics, so `--strict` passes. The card ccx gets is the plain one. New check `friction_constant_forms`.
+
 ## 1.9.0 (December 2026)
 
 ### Overview

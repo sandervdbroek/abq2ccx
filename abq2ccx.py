@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -1717,7 +1717,7 @@ KEYWORD_ALIASES = {"AMP": "AMPLITUDE"}
 # parameter names, so parse_keyword_line maps ``REFNODE=`` / ``POSITIONTOLERANCE=`` to these.
 MULTIWORD_PARAMS = (
     "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR", "ALL NODES",
-    "ANALYTICAL SURFACE", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
+    "ANALYTICAL SURFACE", "ANISOTROPIC BEHAVIOR", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
     "CONSTRAINT NAME", "CONTACT ELEMENTS", "CONVERSION CRITERION", "CYCLIC SYMMETRY",
     "DAMPING PROJECTION", "DIRECT USER CONTROL", "DISTORTION CONTROL", "DRILL STIFFNESS",
     "ELEMENT BY ELEMENT", "ELEMENT CONVERSION", "ELEMENT DELETION",
@@ -1736,7 +1736,7 @@ MULTIWORD_PARAMS = (
     "SHIFT NODES", "SHOCK SMOOTHING", "SMALL SLIDING", "SOLID INFINITE FORMULATION",
     "SPH FORMULATION", "SPH SMOOTHING LENGTH", "SPH TENSILE INSTABILITY CONTROL",
     "STACK DIRECTION", "STEADY STATE", "STRUCTURAL DAMPING", "SUBSPACE PROJECTION",
-    "TEST DATA INPUT",
+    "TEST DATA", "TEST DATA INPUT",
     "THERMAL NETWORK", "TIE NSET", "TIED NSET", "TIME DELAY", "TIME INTERVAL", "TIME POINTS",
     "TIME RESET", "TOTAL FORCE", "TOTAL TIME AT START", "TWO STEP", "VAN DER WAALS",
     "VISCOUS DAMPING",
@@ -16156,6 +16156,84 @@ class _Mesh:
                          "node-to-surface pairs on a mild closure, 13 % above them (10 % below "
                          "surface-to-surface ones) on a deep one")
 
+    def _plan_pair_interactions(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` where each *CONTACT PAIR (TIED ones become ties) without INTERACTION names
+        one: Abaqus/Explicit then uses its default, hard contact without friction; ccx stops
+        ('nonexistent surface interaction', probed on 2.23 and 2.24).  Its card is written before
+        the pair and before the first step (ccx takes it as model data only);
+        handle_surface_interaction gives it the HARD law.  A name no *SURFACE INTERACTION has
+        stops both programs: warned."""
+        known = {b.uparam("NAME") for b in blocks if b.keyword == "SURFACE INTERACTION"}
+        out: List[Block] = []
+        default, at = "", len(blocks)
+        for i, b in enumerate(blocks):
+            if b.keyword == "STEP":
+                at = min(at, i)
+            if b.keyword == "CONTACT PAIR" and not b.has("TIED") and any(x.strip() for x in b.data):
+                name = b.uparam("INTERACTION")
+                if name and name not in known:
+                    self.report.warn(f"*CONTACT PAIR, INTERACTION={b.param('INTERACTION')}: the deck has no "
+                                     f"*SURFACE INTERACTION of that name; ccx stops on the pair, as "
+                                     f"Abaqus does. Define it or correct the name.", at=b)
+                elif not name and b.uparam("OP") != "DELETE":
+                    if not default:
+                        default, k = "ABQ2CCX_HARD", 1
+                        while default in known:
+                            k += 1
+                            default = f"ABQ2CCX_HARD{k}"
+                        at = min(at, i)
+                        self.report.note(f"*CONTACT PAIR without INTERACTION: given the interaction {default}, "
+                                         f"hard contact without friction, Abaqus/Explicit's default (ccx stops "
+                                         f"on a pair without one).", at=b)
+                    b = Block(b.keyword, OrderedDict([("INTERACTION", default)] + [
+                        (k, v) for k, v in b.params.items() if k != "INTERACTION"]), b.data).placed(b)
+            out.append(b)
+        if default:
+            out.insert(at, Block("SURFACE INTERACTION", OrderedDict([("NAME", default)]), []))
+        return out
+
+    _GAP_OPTIONS = {f"GAP {k}": k for k in ("FRICTION", "SURFACE BEHAVIOR", "CONTACT DAMPING")}
+
+    def _set_gap_options_aside(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` where the *FRICTION, *SURFACE BEHAVIOR and *CONTACT DAMPING cards of a *GAP
+        (Abaqus 2017, "Gap contact elements": nondefault mechanical interactions) go by a keyword of
+        their own (_GAP_OPTIONS): no reader takes them for the last *SURFACE INTERACTION's, and
+        _gap_option comments them out."""
+        out: List[Block] = []
+        gap = False
+        for b in blocks:
+            if b.keyword == "GAP":
+                gap = True
+            elif gap and b.keyword in self._GAP_OPTIONS.values():
+                b = Block(f"GAP {b.keyword}", b.params, b.data).placed(b)
+            else:
+                gap = False
+            out.append(b)
+        return out
+
+    def _gap_option(self, b: Block) -> List[str]:
+        """A mechanical interaction card of a *GAP (_set_gap_options_aside): ccx takes the card after a
+        *SURFACE INTERACTION only and stops ("should be preceded by a *SURFACE INTERACTION card", probed
+        on 2.23 and 2.24); its gaps are hard and frictionless.  Reduced physics, but not where the card
+        asks for that."""
+        card = Block(self._GAP_OPTIONS[b.keyword], b.params, b.data).placed(b)
+        lost = "damping"
+        if card.keyword == "FRICTION":
+            lost = "friction"
+            if not (card.has("ROUGH") or card.has("USER")):
+                try:
+                    if not any(fields_at(r, 1)[0] for r in merged_data_records(card)):
+                        lost = ""
+                except ValueError:
+                    pass
+        elif card.keyword == "SURFACE BEHAVIOR":
+            lost = "" if (card.uparam("PRESSURE-OVERCLOSURE") or "HARD") == "HARD" and \
+                not card.has("NO SEPARATION") else "pressure-overclosure law"
+        return self._commented(card, f"*{card.keyword} of a *GAP: ccx has no such option for gap elements and stops on "
+                                     f"the card; commented out. ccx's gaps are hard and frictionless" +
+                               (f", so the {lost} of these gaps is lost." if lost else ", as the card asks."),
+                               reduces=f"*{card.keyword} of gap elements" if lost else False)
+
     def _plan_self_contact(self, blocks: List[Block]) -> List[Block]:
         """Each *CONTACT PAIR card without its self-contact lines: one surface, or the same
         surface twice (Abaqus: "contact between a single surface and itself"), which
@@ -18261,11 +18339,31 @@ class _Mesh:
         """The interactions with no *SURFACE BEHAVIOR (``_si_missing_behavior``): Abaqus'
         default is hard contact, ccx errors without the card, so handle_surface_interaction
         writes HARD for them.  Also, for handle_surface_behavior and handle_gap_conductance,
-        each interaction's model-data *SURFACE BEHAVIOR and *GAP CONDUCTANCE cards
+        each interaction's model-data *SURFACE BEHAVIOR, *GAP CONDUCTANCE and *GAP HEAT GENERATION cards
         (``_si_cards``; ``_card_si`` the interaction of each) and the contact pairs on it
         that are no ties (``_si_pairs``: "N2F" or "F2F", the slave surface)."""
+        self._stiffest = 0.0                    # (_idle_taumax) the largest stiffness the elastic cards name
+        for blk in blocks:
+            if blk.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM"):
+                for x in (x.strip() for rec in merged_data_records(blk) for x in rec):
+                    try:
+                        size = abs(pf(x)) if x else 0.0         # (a rubber's D: a bulk modulus of 2 / D)
+                        self._stiffest = max(self._stiffest, size,
+                                             2.0 / size if size and blk.keyword != "ELASTIC" else 0.0)
+                    except ValueError:
+                        self._stiffest = math.inf
         self._si_missing_behavior = set()
         self._si_cards, self._card_si, self._si_pairs = {}, {}, {}
+        self._si_rubs = set()                   # interactions with friction, of the model or by *CHANGE FRICTION
+        changed = None
+        for blk in blocks:
+            if blk.keyword == "SURFACE INTERACTION":
+                changed = blk.uparam("NAME")
+            elif blk.keyword == "CHANGE FRICTION":
+                changed = blk.uparam("INTERACTION")
+            elif blk.keyword == "FRICTION" and changed and not blk.has("ROUGH"):
+                if blk.has("USER") or any(self._positive(r[0]) for r in merged_data_records(blk) if r):
+                    self._si_rubs.add(changed)
         cur_si, model = None, True
         for blk in blocks:
             if blk.keyword == "SURFACE INTERACTION":
@@ -18276,7 +18374,7 @@ class _Mesh:
                 self._si_missing_behavior.discard(cur_si)
             if blk.keyword == "STEP":
                 model = False
-            elif blk.keyword in ("SURFACE BEHAVIOR", "GAP CONDUCTANCE") and cur_si and model:
+            elif blk.keyword in ("SURFACE BEHAVIOR", "GAP CONDUCTANCE", "GAP HEAT GENERATION") and cur_si and model:
                 self._si_cards.setdefault(cur_si, []).append(blk)
                 self._card_si[id(blk)] = cur_si
             elif blk.keyword == "CONTACT PAIR" and not blk.has("TIED"):
@@ -18286,19 +18384,28 @@ class _Mesh:
                         self._si_pairs.setdefault(blk.uparam("INTERACTION"), []).append(
                             (kind, rec[0]))
 
+    @staticmethod
+    def _positive(x: str) -> bool:
+        """Whether data field ``x`` may be a number above 0 (one that does not read may)."""
+        try:
+            return pf(x or "0") > 0.0
+        except ValueError:
+            return True
+
     def _si_kinds(self, si: str) -> set:
         """"N2F" / "F2F": how the contact pairs on interaction ``si`` are discretized."""
         return {kind for kind, _ in self._si_pairs.get(si, [])}
 
-    def _tabular_lines(self, pts: Sequence[Tuple[float, float]], slope: float) -> List[str]:
+    def _tabular_lines(self, pts: Sequence[Tuple[float, float]], slope: float, far: Optional[float] = None) -> List[str]:
         """TABULAR (pressure, overclosure) data lines of ``pts``, with a point on ``slope`` past
         the last one at an overclosure of 1000 model sizes: Abaqus continues the curve on its
         last slope, where ccx holds the last pressure ("Outside the interval specified by the
-        user the pressure stays constant", 2.23 manual); exact for any overclosure reached."""
+        user the pressure stays constant", 2.23 manual); exact for any overclosure reached.
+        ``far``: that overclosure, where several curves share one."""
         lines = [f"{short_real(p, 12)}, {short_real(h, 12)}" for p, h in pts]
         if slope > 0.0:
             p1, h1 = (pf(x) for x in lines[-1].split(","))
-            far = pf(short_real(h1 + 1e3 * max(self._model_span(), h1 - pts[0][1]), 12))
+            far = pf(short_real(h1 + 1e3 * max(self._model_span(), h1 - pts[0][1]), 12)) if far is None else far
             lines.append(f"{short_real(p1 + slope * (far - h1), 12)}, {short_real(far, 12)}")
         return lines
 
@@ -18328,7 +18435,7 @@ class _Mesh:
         conductance from that card ("implies the use of a *GAP CONDUCTANCE card", 2.23 manual),
         else from the empty user routine gapcon; Abaqus conducts no heat without one."""
         if not self.steps.procs & CCX_THERMAL_PROCS or any(
-                c.keyword == "GAP CONDUCTANCE" for c in self._si_cards.get(si, [])):
+                c.keyword == "GAP CONDUCTANCE" and not c.has("USER") for c in self._si_cards.get(si, [])):
             return []
         self.report.note(f"*SURFACE INTERACTION {si}: a zero *GAP CONDUCTANCE added after its "
                          f"TABULAR pressure-overclosure (ccx's thermal contact reads its "
@@ -18414,10 +18521,17 @@ class _Mesh:
         head = emit_keyword("SURFACE BEHAVIOR", params)
         try:
             if law == "TABULAR":
-                pts = [tuple(fields_at(r, 2)) for r in recs]
-                if len(pts) < 2 or any(len(r) > 2 for r in recs) or \
-                        any(q[1] <= p[1] for p, q in zip(pts, pts[1:])):
+                # (pressure, overclosure, temperature: a curve per temperature; one curve holds at all)
+                curves: "OrderedDict[float, List[Tuple[float, float]]]" = OrderedDict()
+                for r in recs:
+                    p, h, temp = fields_at(r, 3)
+                    curves.setdefault(temp, []).append((p, h))
+                if any(len(r) > 3 for r in recs) or any(
+                        len(c) < 2 or any(q[1] <= p[1] for p, q in zip(c, c[1:])) for c in curves.values()):
                     return self.passthrough(b)
+                pts = next(iter(curves.values()))
+                if any(c != pts for c in curves.values()):
+                    return self._tabular_by_temperature(si, head, curves)
             else:
                 c0, p0, kmax = fields_at(recs[0], 3)
                 if c0 <= 0.0 or p0 <= 0.0:
@@ -18471,27 +18585,39 @@ class _Mesh:
                                  f"reads no TABULAR table).", once=True)
                 params["PRESSURE-OVERCLOSURE"] = "LINEAR"
                 return [emit_keyword("SURFACE BEHAVIOR", params), short_real(k, 12)]
-            # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
-            # upstream's 2.24 sources do not: probed, a contact force there only)
-            builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
-                      "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
-            self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
-                             f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
-                             f"contact force), so that pair transmits no pressure"
-                             + ("" if not self.ccx_at_least("2.24") else
-                                "; conda-forge's 2.24 build is fixed and reads it") +
-                             f". A NODE TO SURFACE pair reads it"
-                             f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
-                             once=True)
-            if not self.ccx_at_least("2.24"):
-                self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
-                              "(no contact pressure in ccx 2.23)")
+            self._warn_f2f_tabular(si)
+        self._warn_soft_reach(si, [pts])
+        if slope > 0.0:
+            self._note_far_point()
+        return [head] + self._tabular_lines(pts, slope) + self._gap_conductance_guard(si)
+
+    def _warn_f2f_tabular(self, si: str) -> None:
+        """Interaction ``si`` has a TABULAR law and a face-to-face pair, which does not read it."""
+        # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
+        # upstream's 2.24 sources do not: probed, a contact force there only)
+        builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
+                  "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
+        self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
+                         f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
+                         f"contact force), so that pair transmits no pressure"
+                         + ("" if not self.ccx_at_least("2.24") else
+                            "; conda-forge's 2.24 build is fixed and reads it") +
+                         f". A NODE TO SURFACE pair reads it"
+                         f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
+                         once=True)
+        if not self.ccx_at_least("2.24"):
+            self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
+                          "(no contact pressure in ccx 2.23)")
+
+    def _warn_soft_reach(self, si: str, curves: Sequence[Sequence[Tuple[float, float]]]) -> None:
+        """A TABULAR law of interaction ``si`` (``curves``: its points, per temperature) that presses at a
+        clearance past the springs of ccx's node-to-surface contact."""
         # pressure at a clearance (soft contact from a negative overclosure on): up to the
         # point before the first positive pressure; ccx's node-to-surface springs reach less far
-        first = next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)
-        gap = -pts[max(first - 1, 0)][1] if first is not None else 0.0
-        reach = self._n2f_reach(si) if gap > 0.0 and "N2F" in kinds else None
-        if gap > 0.0 and "N2F" in kinds and (reach is None or gap > reach):
+        firsts = [(pts, next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)) for pts in curves]
+        gap = max([-pts[max(first - 1, 0)][1] for pts, first in firsts if first is not None] or [0.0])
+        reach = self._n2f_reach(si) if gap > 0.0 and "N2F" in self._si_kinds(si) else None
+        if gap > 0.0 and "N2F" in self._si_kinds(si) and (reach is None or gap > reach):
             self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si}: "
                              f"Abaqus' curve gives pressure from a clearance of {short_real(gap, 6)} "
                              f"on, but ccx's node-to-surface contact makes a spring only to a "
@@ -18500,11 +18626,90 @@ class _Mesh:
                              f"the pressure at larger clearances is left out.", once=True)
             self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR (no pressure at "
                           "clearances beyond ccx's node-to-surface springs)")
-        if slope > 0.0:
-            self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR: a point added far "
-                             "out on the last slope (Abaqus extrapolates the curve on it, ccx would "
-                             "hold the last pressure).", once=True)
-        return [head] + self._tabular_lines(pts, slope) + self._gap_conductance_guard(si)
+
+    def _note_far_point(self) -> None:
+        self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR: a point added far "
+                         "out on the last slope (Abaqus extrapolates the curve on it, ccx would "
+                         "hold the last pressure).", once=True)
+
+    def _tabular_by_temperature(self, si: str, head: str,
+                                curves: Dict[float, List[Tuple[float, float]]]) -> List[str]:
+        """TABULAR pressure-overclosure curves of interaction ``si`` at several temperatures (temperature
+        -> its points): each with its far point (_tabular_lines; ccx held the last pressure of each:
+        probed, 64 for 320), all at one overclosure, as ccx mixes the curves between their temperatures."""
+        if "F2F" in self._si_kinds(si):
+            self._warn_f2f_tabular(si)
+        self._warn_soft_reach(si, list(curves.values()))
+        far = pf(short_real(max(c[-1][1] for c in curves.values()) + 1e3 * max(
+            self._model_span(), *(c[-1][1] - c[0][1] for c in curves.values())), 12))
+        out, added = [head], False
+        for temp, pts in sorted(curves.items()):
+            (pa, ha), (pb, hb) = pts[-2:]
+            lines = self._tabular_lines(pts, (pb - pa) / (hb - ha), far)
+            added |= len(lines) > len(pts)
+            if len(lines) == len(pts):          # (flat at its end: ccx would end the mixed curve there)
+                lines.append(f"{lines[-1].split(',')[0]}, {short_real(far, 12)}")
+            out += [f"{ln}, {short_real(temp, 12)}" for ln in lines]
+        if added:
+            self._note_far_point()
+        return out + self._gap_conductance_guard(si)
+
+    def handle_gap_heat_generation(self, b: Block) -> List[str]:
+        """``*GAP HEAT GENERATION``: the fraction of the friction work that becomes heat (Abaqus' default
+        1) and the slave surface's share of it (0.5).  ccx reads the slip rate as a third field, a blank one
+        as 0: no heat, without a message (and it stops without a data line: the defaults are written).
+        With -1 it takes the rate from the nodes' velocities (frictionheating.f), which is not written, as
+        no deck could be told beforehand to come out right (probed on 2.23 and 2.24): no heat in a
+        step's first increment, so none in a step of one; transient steps stopped ("too many cutbacks") or
+        ended up to 2.3 times too hot; and steady-state slides of less than a quarter of an element, two
+        blocks of one to three elements a side, were more than 3 % off in 11 of 114 and stopped in 11 (nine
+        of these run again without the heat: all finished).  So the deck runs as without friction heat: warned, reduced
+        physics, wherever Abaqus would make some: a coupled step, a pair with friction in the model or by
+        *CHANGE FRICTION (but no ROUGH one, which does not slip), and in Abaqus/Standard no node-based
+        surface.  A slip rate on the card (ccx's own form) is kept: ccx then makes the heat at that rate,
+        in face-to-face contact and *COUPLED TEMPERATURE-DISPLACEMENT steps only."""
+        if b.has("USER"):
+            return self._commented(b, "*GAP HEAT GENERATION, USER: a user subroutine gives the heat, which ccx has only "
+                                      "where fricheat.f is compiled in; commented out: friction makes no heat in ccx.")
+        rec = next((r for r in map(trimmed_fields, merged_data_records(b)) if r), [])
+        try:
+            eta, share, rate = (pf(x) if x else y for x, y in zip((rec + ["", "", ""])[:3], (1.0, 0.5, 0.0)))
+        except ValueError:
+            return self.passthrough(b)
+        if eta <= 0.0:
+            return self._commented(b, "*GAP HEAT GENERATION with a heat fraction of 0: friction makes no heat; commented "
+                                      "out (ccx stops on 0).", reduces=False)
+        si = self._card_si.get(id(b)) or ""
+        procs = {st.proc for st in self.steps if st.proc in ("COUPLED TEMPERATURE-DISPLACEMENT",
+                                                             "UNCOUPLED TEMPERATURE-DISPLACEMENT")}
+        kinds = {k for k, s in self._si_pairs.get(si, []) if self._explicit_deck or not self._is_node_surface(s)}
+        if procs and kinds and si in self._si_rubs:
+            why = "ccx makes it in SURFACE TO SURFACE contact only, and this is a NODE TO SURFACE pair" if "N2F" in kinds else \
+                "ccx makes none in *UNCOUPLED TEMPERATURE-DISPLACEMENT steps" if any(p.startswith("UN") for p in procs) else \
+                "ccx takes the slip rate from a third field on the card, and none is given" if rate == 0.0 else ""
+            if why:
+                self.report.warn(f"*GAP HEAT GENERATION of interaction {si}: no friction heat in ccx, so the temperatures "
+                                 f"lack it: {why}." + (
+                                     " Where the surfaces slide at one known speed in steady-state steps, give that speed "
+                                     "there (probed: the heat within 3 % in most runs, but up to 2.7 times too large with "
+                                     "increments that cross half an element; heat is then made wherever there is contact pressure, "
+                                     "also where and while the surfaces do not slide); most transient steps stopped with it. -1 (the "
+                                     "speed from the motion) is not written: runs stopped or came out several times too "
+                                     "hot with it." if why.endswith("given") else ""), once=True)
+                self._reduces("*GAP HEAT GENERATION (no friction heat in ccx)")
+            elif rate < 0.0:
+                self.report.warn("*GAP HEAT GENERATION with a negative slip rate: ccx takes the rate from the nodal "
+                                 "velocities, which swing (probed: no heat in a step's first increment, up to 2.3 times too "
+                                 "much at the end of transient steps, and runs that stop). Check the heat against friction "
+                                 "force times speed.", once=True)
+            else:
+                self.report.note(f"*GAP HEAT GENERATION of interaction {si} with a slip rate: ccx makes friction heat at "
+                                 f"that speed wherever there is contact pressure, also where and while the surfaces do not "
+                                 f"slide (probed: a step that only presses made as much as the sliding one).", once=True)
+        if len(rec) > 1 and all(rec[:2]):
+            return self.passthrough(b)
+        return [emit_keyword(b.keyword, b.params), f"{short_real(eta, 12)}, {short_real(share, 12)}" +
+                (f", {short_real(rate, 12)}" if len(rec) > 2 else "")]
 
     def handle_gap_conductance(self, b: Block) -> List[str]:
         """``*GAP CONDUCTANCE`` of a *SURFACE INTERACTION.  Abaqus tabulates k against the
@@ -18523,7 +18728,17 @@ class _Mesh:
         si = self._card_si.get(id(b))
         own = self._si_cards.get(si, []) if si else []
         thermal = bool(self.steps.procs & CCX_THERMAL_PROCS)
-        if si is None or any(c.keyword == "GAP CONDUCTANCE" and c.has("USER") for c in own):
+        if b.has("USER"):
+            # (the data lines, if any, are nothing ccx reads; stock ccx's gapcon sets no conductance:
+            # probed on 2.23 and 2.24, a heat flow of 1e-6 for 124)
+            lost = thermal and (si is None or bool(self._si_pairs.get(si)))
+            rest = "only the interaction's other *GAP CONDUCTANCE is left" if any(
+                c.keyword == "GAP CONDUCTANCE" and not c.has("USER") for c in own) else "the contact conducts no heat in ccx"
+            return self._commented(b, f"*GAP CONDUCTANCE, USER: a user subroutine (GAPCON) gives the conductance, which ccx "
+                                      f"has only where gapcon.f is compiled in; commented out: {rest}. Give the conductance "
+                                      f"as a table to keep it.",
+                                   reduces="*GAP CONDUCTANCE, USER (a user subroutine's conductance)" if lost else False)
+        if si is None:
             return self.passthrough(b)
         rows = material_rows(b, 3)            # k, d or p, temperature, mass flow, fields
         if rows is None:
@@ -28986,8 +29201,16 @@ class _Materials:
                                       "friction, with the data lines as its constants; ccx has no "
                                       "user friction, so this interaction is FRICTIONLESS in ccx.",
                                    reduces="*FRICTION, USER (frictionless in ccx)")
+        const = self._constant_friction(b)
+        same = {"EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR", "TEST DATA"} if const is not None else set()
+        idle = [k for k in b.params if k in same or k == "TAUMAX" and self._idle_taumax(b)]
+        if idle:
+            self.report.note(f"*FRICTION parameter(s) {', '.join(idle)} dropped without loss: "
+                             + ("TAUMAX is a million times the friction stress at a contact pressure of the stiffest "
+                                "material's modulus" if idle == ["TAUMAX"] else
+                                "the coefficients are the same in every state and direction") + ".", once=True)
         for k in b.params:
-            if k not in ("DEPENDENCIES",):
+            if k not in ("DEPENDENCIES",) and k not in idle:
                 level = self.report.warn if k in ("EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR",
                                                   "TAUMAX") else self.report.note
                 why = ("ccx's *FRICTION takes only mu and a stick slope" if k not in (
@@ -29000,7 +29223,9 @@ class _Materials:
                 level(f"*FRICTION parameter {k} dropped ({why}).", once=True)
                 if level == self.report.warn:
                     self._reduces(f"*FRICTION, {k}")
-        if b.has("DEPENDENCIES"):            # rows: mu, slip rate, pressure, T, fields...
+        if const is not None:
+            data = [f"{const!r},"]
+        elif b.has("DEPENDENCIES"):          # rows: mu, slip rate, pressure, T, fields...
             data = self._collapse_dependencies(b, 3) or list(b.data)
         else:
             data = list(b.data)
@@ -29025,6 +29250,44 @@ class _Materials:
                              f"be read as ccx's stick slope.", once=True)
             self._reduces("*FRICTION table reduced to one coefficient")
         return ["*FRICTION", f"{short_real(mu, 12)},"]
+
+    @staticmethod
+    def _constant_friction(b: Block) -> Optional[float]:
+        """The coefficient of *FRICTION ``b`` where it is the same at every slip rate, pressure,
+        temperature and field value and in both directions: one row (which holds at all), or rows that
+        agree; None where it varies or does not read.  By the 2017 keyword page: ANISOTROPIC BEHAVIOR=LEGACY
+        mu1, mu2 in each row, EXPONENTIAL DECAY mu_s, mu_k, d_c (0: mu_s at every rate), with TEST DATA
+        mu_1 / mu_2, rate / mu_inf."""
+        kind = b.uparam("ANISOTROPIC BEHAVIOR")
+        if b.has("ANISOTROPIC BEHAVIOR") and kind not in ("", "LEGACY"):
+            return None                                 # (SURFACE PROPERTY: scale factors elsewhere)
+        try:
+            if b.has("DEPENDENCIES") and int(float(b.param("DEPENDENCIES") or 0)) > 0:
+                rows = material_rows(b, 4 if b.has("ANISOTROPIC BEHAVIOR") else 3)
+            else:
+                rows = merged_data_records(b)
+            rows = [r for r in rows or [] if any(x.strip() for x in r)]
+            if b.has("EXPONENTIAL DECAY") and not b.has("TEST DATA"):
+                if len(rows) != 1:
+                    return None
+                mu, kinetic, decay = fields_at(rows[0], 3)
+                mus = {mu} if decay == 0.0 else {mu, kinetic}
+            else:
+                mus = {x for r in rows for x in fields_at(r, 2 if b.has("ANISOTROPIC BEHAVIOR") else 1)}
+        except ValueError:
+            return None
+        return mus.pop() if len(mus) == 1 else None
+
+    def _idle_taumax(self, b: Block) -> bool:
+        """Whether *FRICTION ``b``'s TAUMAX is out of reach, as the 1e20 that means none: a million times
+        the friction stress at a contact pressure of the largest stiffness the materials name (a confined,
+        nearly incompressible material presses with far more than its modulus: PR #105's review)."""
+        try:
+            top = pf(b.param("TAUMAX") or "")
+            mu = max(fields_at(r, 1)[0] for r in merged_data_records(b) if r)
+        except ValueError:
+            return False
+        return self._stiffest > 0.0 and top >= 1e6 * mu * self._stiffest
 
     def handle_contact_damping(self, b: Block) -> List[str]:
         """``*CONTACT DAMPING``: ccx reads the data value as a damping coefficient (pressure per
@@ -29387,6 +29650,104 @@ class _Materials:
             return (f"its coefficient varies with temperature or field variables while field "
                     f"variable {var} starts away from its ZERO ({zero:g}), so the strain moves with them")
         return None
+
+    def _plan_gap_directions(self, blocks: List[Block]) -> None:
+        """*GAP cards in the one form ccx has, its GAPUNI's: a clearance and a direction n of length 1, the gap
+        open while clearance + n.(u2 - u1) > 0.  ccx reads blank cosines as a zero vector, a gap that never
+        closes, without a message (probed on 2.23 and 2.24), and multiplies the motion by n's length.
+        Abaqus 2017, "Gap contact elements", with e the unit vector from node 1 to node 2, L their distance:
+        * GAPUNI: n as given, else e;
+        * GAPSPHER: the nodes at most d apart (d > 0: clearance d - L, n = -e), or at least -d (d < 0:
+          clearance L + d, n = e);
+        * GAPCYL: the same in the plane square to its axis (the card's cosines).
+        The last two turn n with the nodes; here it stays (they are reduced physics as GAPUNIs anyway).  The
+        elements of a card that differ get an element set and a card each ({elset}_GAP<k>).  Coincident nodes
+        give no direction: left without one, warned, reduced physics.  So are gaps closed at the start in a
+        deck with a general *STATIC / *VISCO step that ccx solves linearly (_solver_steps): with a direction
+        such a gap could not open there (probed: glued at 6e-11 for 0.3), without one it cannot hold."""
+        edits = BlockEdits()
+        stuck = [str(st.no) for st, why in zip(self.steps, self._solver_steps)
+                 if st.proc in ("STATIC", "VISCO") and not st.perturbation and not why]
+        for b in blocks:
+            if b.keyword != "GAP" or not b.data:
+                continue
+            elset = (b.param("ELSET") or "").strip()
+            els = [e for e in self._existing(elset) if self.geom.elements[e][0].upper().startswith("GAP")]
+            fields = trimmed_fields(b.data[0].split(","))
+            try:
+                d, *given = fields_at(fields, 4)
+            except ValueError:
+                continue
+            size = vnorm(tuple(given))
+            forms: "OrderedDict[Tuple[str, ...], List[int]]" = OrderedDict()
+            lost: List[int] = []
+            shut: List[int] = []
+            kinds = set()
+            for e in els:
+                typ, conn = self.geom.elements[e]
+                typ = typ.upper()
+                unit = vunit(tuple(given)) if size > 0.0 else (0.0, 0.0, 0.0)
+                if typ not in ("GAPUNI", "GAPCYL", "GAPSPHER") or len(conn) != 2 or \
+                        any(n not in self.geom.nodes for n in conn):
+                    forms = OrderedDict()
+                    break
+                clear, n = d, unit
+                if typ != "GAPUNI" or not size:
+                    v = vsub(self.geom.nodes[conn[1]], self.geom.nodes[conn[0]])
+                    # (by the nodes' own coordinates: _model_span keeps its first value, too early here)
+                    round_off = 1e-9 * max(abs(x) for n1 in conn for x in self.geom.nodes[n1])
+                    if typ == "GAPCYL":
+                        v = vsub(v, vscale(unit, vdot(v, unit)))
+                    dist = vnorm(v)
+                    if dist <= round_off or (typ == "GAPCYL" and not size):
+                        lost.append(e)
+                        n = (0.0, 0.0, 0.0)
+                    else:
+                        n = vunit(v)
+                        if typ != "GAPUNI":
+                            clear, n = (d - dist, vscale(n, -1.0)) if d > 0.0 else (dist + d, n)
+                        if stuck and clear <= round_off:
+                            shut.append(e)
+                            n = (0.0, 0.0, 0.0)
+                        else:
+                            kinds.add(typ)
+                forms.setdefault((short_real(clear, 12), *(_fmt_component(x) for x in n)), []).append(e)
+            if not forms or not (kinds or lost or shut) and abs(size - 1.0) < 1e-5:
+                continue                                # (as given)
+            if lost:
+                with self.report.about(b):
+                    self.report.warn(f"*GAP, ELSET={elset}: gap element(s) {', '.join(map(str, lost[:8]))}"
+                                     f"{' ...' if len(lost) > 8 else ''} have no direction: it follows from the node "
+                                     f"positions, but the nodes coincide (a GAPCYL's in the plane square to its "
+                                     f"axis, or its axis is blank). ccx has no such gap, so it never closes. "
+                                     f"Use a GAPUNI with direction cosines.", once=True)
+                self._reduces("*GAP without a direction (the gap never closes in ccx)")
+            if shut:
+                with self.report.about(b):
+                    self.report.warn(f"*GAP, ELSET={elset}: gap element(s) {', '.join(map(str, shut[:8]))}"
+                                     f"{' ...' if len(shut) > 8 else ''} are closed at the start and have no direction "
+                                     f"cosines (ccx: a gap that never closes). None written, as ccx solves step(s) "
+                                     f"{', '.join(stuck[:5])}{' ...' if len(stuck) > 5 else ''} (no NLGEOM) linearly, "
+                                     f"where such a gap could then not open: the nodes pass through each other in ccx. "
+                                     f"NLGEOM on the step(s) cures it.", once=True)
+                self._reduces("*GAP closed at the start in a step ccx solves linearly (it does not hold)")
+            if kinds:
+                text = "the direction from node 1 to node 2 written on the card (ccx takes a blank one as none, and " \
+                       "the gap never closes)" if kinds == {"GAPUNI"} else \
+                       "the clearance and direction the node positions give written on the card (ccx has the " \
+                       "GAPUNI's fixed direction only)"
+                self.report.note(f"*GAP, ELSET={elset}: {text}"
+                                 + (f"; {len(forms)} element sets {elset}_GAP<k>, one per direction"
+                                    if len(forms) > 1 else "") + ".", at=b)
+            out: List[Block] = []
+            for k, (form, members) in enumerate(forms.items(), 1):
+                name = elset
+                if len(forms) > 1:
+                    name = self._fresh_name(f"{elset}_GAP{k}")
+                    self.geom.elsets[name] = members
+                out.append(Block("GAP", OrderedDict(b.params, ELSET=name), [", ".join(form)]).placed(b))
+            edits.instead[id(b)] = out
+        edits.apply(blocks)
 
     def _plan_heatless_materials(self, blocks: List[Block]) -> None:
         """In a thermal step (CCX_THERMAL_PROCS) ccx 2.23 gives every element temperature DOFs,
@@ -55466,6 +55827,72 @@ class _Output:
                              f"the totals of sets holding them miss it. The solution is not affected.",
                              once=True)
 
+    def _warn_node_slave_reactions(self, blocks: List[Block]) -> None:
+        """Warn, where the deck asks for RF, of held nodes of a node-based contact slave surface on
+        elements ccx expands (plane, axisymmetric, shell, membrane, beam, truss): ccx's RF there leaves
+        the contact force out.  Probed on 2.23 and 2.24, a held patch pressed into a block: RF 0 for
+        3179 (S4, S4R, M3D4), 3077 (S8R), 1579 (B31, T3D2), 1535 (CPS4, CPE4), the block's
+        reaction right; right as well on C3D8, on a quadratic membrane written as solids (_qmem) and
+        with an element-based slave.  Not where the held DOFs are square to every master face and the
+        pair has no friction: no contact force acts along them."""
+        pairs = [(b, r) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")
+                 for r in map(trimmed_fields, merged_data_records(b)) if len(r) > 1]
+        pairs = [(b, r) for b, r in pairs if self._is_node_surface(r[0]) != self._is_node_surface(r[1])]
+        if not pairs:
+            return
+        expanded, solid = set(), set()
+        for e, (t, conn) in self.geom.elements.items():
+            c = ccx_type(t)
+            if c.startswith("C3D"):
+                solid.update(conn)
+            elif (c in SHELL_TYPES or c in BEAM_TYPES or c.startswith(("M3D", "CPS", "CPE", "CAX"))) and \
+                    e not in self._qmem:
+                expanded.update(conn)
+        fixed: Dict[int, set] = {}
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                for ns, ds, _m in self._bc_records(b):
+                    for n in ns:
+                        fixed.setdefault(n, set()).update({1, 2, 3} & set(ds))
+        rubs, si = set(), ""
+        for b in blocks:
+            if b.keyword == "SURFACE INTERACTION":
+                si = b.uparam("NAME")
+            elif b.keyword == "FRICTION":
+                rubs.add(si)
+        hit: List[int] = []
+        for b, r in pairs:
+            slave, master = r[:2] if self._is_node_surface(r[0]) else (r[1], r[0])
+            along = {1, 2, 3} if b.uparam("INTERACTION") in rubs else self._surface_normal_dofs(master)
+            hit += [n for n in self._contact_nodes(slave) if n in expanded and n not in solid and
+                    fixed.get(n, set()) & ({1, 2, 3} if n in self._transformed else along)]
+        if hit:
+            hit = sorted(set(hit))
+            with self.report.about(pairs[0][0]):
+                self.report.warn(f"RF at held node(s) {', '.join(map(str, hit[:8]))}{' ...' if len(hit) > 8 else ''} "
+                                 f"of a node-based contact slave surface: ccx's RF leaves out the contact force "
+                                 f"on such nodes of plane, axisymmetric, shell, membrane, beam and truss elements "
+                                 f"(probed: 0 for 3179). The solution and the contact force are not affected. Read "
+                                 f"the force at the supports of the other body, or make the slave an "
+                                 f"element-based surface.", once=True)
+
+    def _surface_normal_dofs(self, name: str) -> set:
+        """The global directions (1-3) along which some face of element surface ``name`` has a normal
+        component; all where a face cannot be measured."""
+        out: set = set()
+        for token, face in (self.surfaces.get(name.strip().upper()) or ("", ()))[1]:
+            for e in self._resolve_elements(token):
+                q = self._face_points(e, face) if e in self.geom.elements else []
+                if len(q) == 2:
+                    v = vsub(q[1], q[0])
+                    n = (v[1], -v[0], 0.0)
+                elif len(q) > 2:
+                    n = vcross(vsub(q[1], q[0]), vsub(q[-1], q[0]))
+                else:
+                    return {1, 2, 3}
+                out |= {d + 1 for d in range(3) if abs(n[d]) > 1e-6 * vnorm(n)}
+        return out or {1, 2, 3}
+
     def _deck_constraint_terms(self, blocks: List[Block]) -> List[Tuple[str, set, set]]:
         """(what, its (node, DOF) terms, those where ccx's RF leaves out what it carries) of each
         constraint of the deck whose force ccx's RF at a held node leaves out (a *TIE's and an
@@ -56420,6 +56847,7 @@ class _Output:
                 for r in merged_data_records(b) if r and r[0].strip()
                 for n in self._resolve_nodes(r[0].strip())}
         self._warn_partial_reactions(blocks, held)
+        self._warn_node_slave_reactions(blocks)
         if not (self._rf_ties or self._embed_rows or self._rf_lost):
             return
         ties, carried = self._rf_tie_map()
@@ -62384,6 +62812,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # from ccx 2.24's stable increment (_group_control): that card is marked NEEDS_224_MARK
         self._out_freq_223: Dict[int, int] = {}
         self._si_missing_behavior: set = set()        # (_plan_surface_behavior)
+        self._stiffest = 0.0                           # likewise
+        self._si_rubs: set = set()                     # likewise
         self._si_cards: Dict[str, List[Block]] = {}     # interaction -> its *SURFACE BEHAVIOR /
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
         self._si_pairs: Dict[str, List[Tuple[str, str]]] = {}   # -> (N2F / F2F, slave)
@@ -62860,6 +63290,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         "FRICTION": "handle_friction",
         "SURFACE BEHAVIOR": "handle_surface_behavior",
         "GAP CONDUCTANCE": "handle_gap_conductance",
+        "GAP HEAT GENERATION": "handle_gap_heat_generation",
         "CLEARANCE": "handle_clearance",
         "CONTACT PAIR": "handle_contact_pair",
         "RIGID BODY": "handle_rigid_body",
@@ -62941,6 +63372,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         kw = b.keyword
         if id(b) in self._dp_unused:                  # _plan_deformation_plasticity
             return self._commented(b, self._dp_unused[id(b)], reduces=False)
+        if kw in self._GAP_OPTIONS:
+            return self._gap_option(b)
         if kw not in self._U1_OPTIONS and kw not in ("BEAM SECTION", "BEAM GENERAL SECTION"):
             self.emit.u1_last = False            # (handle_beam_section_option)
         name = self._HANDLERS.get(kw) or \
@@ -63214,7 +63647,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
-        blocks = self._plan_self_contact(blocks)      # before anything reads contact pairs
+        blocks = self._set_gap_options_aside(blocks)      # before anything reads interaction cards
+        blocks = self._plan_pair_interactions(blocks)     # before anything reads contact pairs
+        blocks = self._plan_self_contact(blocks)      # likewise
         blocks = self._order_gap_conductance(blocks)  # before anything reads interaction cards
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)
@@ -63266,6 +63701,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._read_steps(blocks)                # after the last planner that rewrites a step card
         self._plan_mass_scaling_factors(blocks)     # before every planner reading material names
         self._plan_solver_facts(blocks)         # after the step model and _plan_rigid
+        self._plan_gap_directions(blocks)       # after it: the steps ccx solves linearly
         self._plan_moved_starts(blocks)         # after it: the steps ccx solves linearly
         self._plan_s8r_strips(blocks)           # after it: its steps; before the final-type readers
         self._reset_emission()                  # (handle_step advances the step cursor)

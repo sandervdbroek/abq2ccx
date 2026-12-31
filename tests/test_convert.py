@@ -3440,10 +3440,20 @@ def test_gap_conductance_against_clearance():
         assert "*GAP CONDUCTANCE, PRESSURE\n50., 0.\n150., 1000.\n" in cards
         assert "\n** *GAP CONDUCTANCE\n** 100., 0.\n** 0., 0.01\n" in cards
         assert cards.count("\n*GAP CONDUCTANCE") == 1 and conv.reduced_physics == [open_gaps]
-    # a user subroutine: as given
+    # a user subroutine: commented out (stock ccx conducts nothing with it); a TABULAR law still gets
+    # the zero card it needs; nothing lost where no step conducts heat
+    user = "*GAP CONDUCTANCE, USER (a user subroutine's conductance)"
+    body, conv, rep = cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n",
+                            proc=COUPLED_STEADY, el="C3D8T")
+    assert "\n*GAP CONDUCTANCE" not in body and "\n** *GAP CONDUCTANCE, USER\n" in body
+    assert conv.reduced_physics == [user] and "conducts no heat in ccx" in " ".join(rep.text().split())
+    body, conv, _ = cubes("*Surface Behavior, pressure-overclosure=TABULAR\n0., 0.\n1e4, 0.01\n*Gap Conductance, user\n",
+                          proc=COUPLED_STEADY, el="C3D8T")
+    assert "\n*GAP CONDUCTANCE\n0., 0.\n" in body and conv.reduced_physics == [user]
+    assert cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n")[1].reduced_physics == []
     body, conv, _ = cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n"
                           "*Gap Conductance\n100., 0.\n0., 0.01\n", proc=COUPLED_STEADY, el="C3D8T")
-    assert interaction_cards(body).endswith("*GAP CONDUCTANCE\n100., 0.\n0., 0.01\n")
+    assert "\n*GAP CONDUCTANCE\n100., 0.\n" in body and user in conv.reduced_physics
     # a PRESSURE table on a node-to-surface pair: ccx 2.23 reads it at a pressure of its own
     body, conv, rep = cubes("*Surface Behavior, pressure-overclosure=HARD\n" + pressure,
                             proc=COUPLED_STEADY, el="C3D8T")
@@ -42105,6 +42115,209 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def test_contact_pair_without_interaction_gets_the_default():
+    # optional in Abaqus/Explicit (hard contact without friction); ccx stops on such a pair
+    # (validate_with_ccx contact_pair_no_interaction).  In a step too: ccx takes the card in model data only
+    deck = STACKED_CUBES.format(si="", pair="", proc="*Dynamic, explicit", el="C3D8").replace(
+        "0.05, 1.\n", ", 1.\n").replace("*Elastic", "*Density\n1e-3\n*Elastic")
+    named = "*Contact Pair, interaction=SI\nUBOT, LTOP\n"
+    bare = deck.replace(named, "*Contact Pair\nUBOT, LTOP\n")
+    in_step = deck.replace(named, "").replace("*End Step", "*Contact Pair\nUBOT, LTOP\n*End Step")
+    for text in (bare, in_step):
+        body, _, rep = convert_str(text)
+        card = "*SURFACE INTERACTION, NAME=ABQ2CCX_HARD\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n"
+        assert body.count(card) == 1 and body.index(card) < min(body.index("*STEP"), body.index("*CONTACT PAIR"))
+        assert "*CONTACT PAIR, INTERACTION=ABQ2CCX_HARD, TYPE=" in body and "without INTERACTION" in rep.text()
+    body, _, rep = convert_str(deck)
+    assert "ABQ2CCX_HARD" not in body and "of that name" not in rep.text()
+    # a taken name; a name the deck does not define: both programs stop, warned
+    body, _, _ = convert_str(bare.replace("name=SI", "name=abq2ccx_hard"))
+    assert "*CONTACT PAIR, INTERACTION=ABQ2CCX_HARD2" in body
+    body, _, rep = convert_str(deck.replace("interaction=SI", "interaction=NOPE"))
+    assert "INTERACTION=NOPE" in body and "no *SURFACE INTERACTION of that name" in " ".join(rep.text().split())
+
+
+def test_node_based_slave_reactions_are_warned():
+    # ccx's RF at held nodes of a node-based slave surface leaves the contact force out on the elements it
+    # expands, not on solids (validate_with_ccx node_slave_reactions)
+    deck = ("*Node\n1,0.,0.\n2,1.,0.\n3,1.,1.\n4,0.,1.\n11,0.2,1.\n12,0.8,1.\n13,0.8,2.\n14,0.2,2.\n"
+            "*Element, type=CPS4, elset=LOW\n1,1,2,3,4\n*Element, type=CPS4, elset=UP\n2,11,12,13,14\n"
+            "*Solid Section, elset=LOW, material=M\n1.\n*Solid Section, elset=UP, material=M\n1.\n"
+            "*Material, name=M\n*Elastic\n1e4, 0.3\n*Nset, nset=SN\n11, 12\n*Surface, name=MS\nLOW, S3\n"
+            "*Surface, name=SS, type=NODE\nSN, 1.\n*Surface Interaction, name=I\n*Contact Pair, interaction=I\n"
+            "SS, MS\n*Boundary\n1, 1, 2\n2, 1, 2\nSN, 1, 1\n*Step\n*Static\n*Boundary\n{held}, 2, 2, -0.01\n"
+            "*Node Print, nset=SN\nRF\n*End Step\n")
+    said = "of a node-based contact slave surface: ccx's RF leaves out the contact force"
+
+    def warned(text):
+        _, conv, rep = convert_str(text)
+        assert not conv.reduced_physics
+        return said in " ".join(rep.text().split())
+    held = deck.format(held="SN")
+    assert warned(held)
+    assert not warned(deck.format(held="13"))           # held along the face alone: no contact force there
+    assert warned(deck.format(held="13").replace("name=I\n*Contact", "name=I\n*Friction\n0.3,\n*Contact"))
+    assert not warned(held.replace("type=NODE\nSN, 1.", "type=ELEMENT\nUP, S1"))
+
+
+def _gap_deck(typ, card, p2=(3, 4, 2), step="*Step, nlgeom", more=""):
+    return (f"*Node\n1, 0., 0., 0.\n2, {p2[0]}, {p2[1]}, {p2[2]}\n3, 9., 0., 0.\n4, 9., 0., 2.\n"
+            f"*Element, type={typ}, elset=G\n1, 1, 2\n{more}*Gap, elset=G\n{card}\n"
+            "*Element, type=SPRING1, elset=S\n11, 2\n12, 4\n*Spring, elset=S\n1\n100.\n*Boundary\n1, 1, 3\n3, 1, 3\n"
+            f"2, 2, 3\n4, 2, 3\n{step}\n*Static\n0.25, 1.\n*Cload\n2, 1, -60.\n*End Step\n")
+
+
+def _gap_cards(body):
+    lines = body.splitlines()
+    return [(x.split("ELSET=")[1], [float(v) for v in lines[i + 1].split(",")]) for i, x in enumerate(lines)
+            if x.startswith("*GAP,")]
+
+
+def test_gap_direction_from_the_node_positions():
+    # ccx takes blank direction cosines as a zero vector: a gap that never closes (validate_with_ccx
+    # gap_directions).  Abaqus 2017 "Gap contact elements": GAPUNI from node 1 to node 2; GAPSPHER at most d
+    # (d > 0) or at least -d apart; GAPCYL the same square to its axis
+    r = math.sqrt(29.)
+    for typ, card, want in (("GAPUNI", "0.1", [0.1, 3 / r, 4 / r, 2 / r]),
+                            ("GAPUNI", "0.1, 0., 0., 2.", [0.1, 0., 0., 1.]),
+                            ("GAPSPHER", "6.", [6. - r, -3 / r, -4 / r, -2 / r]),
+                            ("GAPSPHER", "-5.", [r - 5., 3 / r, 4 / r, 2 / r]),
+                            ("GAPCYL", "5.1, 0., 0., 1.", [0.1, -0.6, -0.8, 0.]),
+                            ("GAPCYL", "-4.9, 0., 0., 3.", [0.1, 0.6, 0.8, 0.])):
+        (name, got), = _gap_cards(convert_str(_gap_deck(typ, card))[0])
+        assert name == "G" and all(math.isclose(a, b, abs_tol=1e-8) for a, b in zip(got, want)), (typ, card, got)
+    # a unit direction as given, its line untouched
+    assert "\n0.1, 1., 0., 0., 2.\n" in convert_str(_gap_deck("GAPUNI", "0.1, 1., 0., 0., 2."))[0]
+    # one card per direction
+    body, _, _ = convert_str(_gap_deck("GAPUNI", "0.1", more="2, 3, 4\n"))
+    assert [(n, [round(x, 6) for x in v[2:]]) for n, v in _gap_cards(body)] == [
+        ("G_GAP1", [round(4 / r, 6), round(2 / r, 6)]), ("G_GAP2", [0., 1.])]
+    # coincident nodes give none: warned
+    body, conv, rep = convert_str(_gap_deck("GAPSPHER", "0.1", (0, 0, 0)))
+    assert _gap_cards(body)[0][1][1:] == [0., 0., 0.] and "have no direction" in rep.text()
+    assert "*GAP without a direction (the gap never closes in ccx)" in conv.reduced_physics
+
+
+def test_gap_closed_at_the_start_in_a_linear_step():
+    # with a direction it could not open in a step ccx solves in one go: left without one, warned
+    flag = "*GAP closed at the start in a step ccx solves linearly (it does not hold)"
+    body, conv, _ = convert_str(_gap_deck("GAPUNI", "0.", step="*Step"))
+    linear = not conv._solver_steps[0]
+    assert (_gap_cards(body)[0][1][1:] == [0., 0., 0.]) == linear and (flag in conv.reduced_physics) == linear
+    body, conv, _ = convert_str(_gap_deck("GAPUNI", "0."))
+    assert any(_gap_cards(body)[0][1][1:]) and flag not in conv.reduced_physics
+    assert flag not in convert_str(_gap_deck("GAPUNI", "0.1", step="*Step"))[1].reduced_physics
+
+
+def test_gap_interaction_cards_commented_out():
+    # *FRICTION and *SURFACE BEHAVIOR of a *GAP stop ccx (validate_with_ccx gap_options); the last
+    # *SURFACE INTERACTION's own cards stay its own
+    deck = _gap_deck("GAPUNI", "0.1, 1., 0., 0.").replace(
+        "*Element, type=SPRING1", "*Surface Behavior{}\n*Friction\n{}\n*Element, type=SPRING1", 1).replace(
+        "*Element, type=GAPUNI", "*Surface Interaction, name=I\n*Element, type=GAPUNI", 1)
+    body, conv, _ = convert_str(deck.format("", "0.3"))
+    assert "\n*FRICTION" not in body and "\n** *FRICTION\n** 0.3\n" in body and "\n** *SURFACE BEHAVIOR\n" in body
+    assert body.count("\n*SURFACE BEHAVIOR") == 1 and conv.reduced_physics == ["*FRICTION of gap elements"]
+    body, conv, _ = convert_str(deck.format("", "0."))      # what ccx's gaps are anyway
+    assert "\n** *FRICTION\n" in body and conv.reduced_physics == []
+    body, conv, _ = convert_str(deck.format(", pressure-overclosure=LINEAR\n1e3", "0."))
+    assert conv.reduced_physics == ["*SURFACE BEHAVIOR of gap elements"]
+
+
+def test_gap_heat_generation_without_a_slip_rate_makes_no_heat():
+    # ccx reads a blank third field as slip rate 0, no friction heat, and stops without a data line.  -1 (the
+    # rate from the motion) stopped transient runs and gave none in a step's first increment: not written;
+    # warned and flagged wherever Abaqus makes heat (validate_with_ccx friction_heat)
+    card = "*Friction\n{mu}\n*Gap Heat Generation\n{data}"
+    s2s, flag = ", type=SURFACE TO SURFACE", "*GAP HEAT GENERATION (no friction heat in ccx)"
+    transient = "*Coupled Temperature-displacement, deltmx=10."
+
+    def run(data="1., 0.5\n", pair=s2s, proc=COUPLED_STEADY, mu="0.1,", edit=lambda d: d):
+        body, conv, rep = convert_str(edit(STACKED_CUBES.format(si=card.format(mu=mu, data=data), pair=pair, proc=proc,
+                                                                el="C3D8T")))
+        got = body.partition("\n*GAP HEAT GENERATION\n")[2].split("\n")[0]
+        return [float(x) for x in got.split(",")] if got else None, flag in conv.reduced_physics, " ".join(rep.text().split())
+    for data, want in (("0.9, 0.3\n", [0.9, 0.3]), ("", [1., 0.5]), (", 0.2\n", [1., 0.2]), ("0.9, 0.3, 0.\n", [0.9, 0.3, 0.])):
+        for proc in (COUPLED_STEADY, transient):
+            got, flagged, text = run(data, proc=proc)
+            assert got == want and flagged and "no friction heat in ccx" in text, (data, proc)
+    # the speed on the card: ccx makes the heat, but not node to surface or in an uncoupled step
+    assert run("1., 0.5, 2.\n")[:2] == ([1., 0.5, 2.], False) and run(", , 2.\n", proc=transient)[:2] == ([1., 0.5, 2.], False)
+    # ... at that speed also where nothing slides: a note
+    said = "also where and while the surfaces do not slide"
+    assert all(said in run("1., 0.5, 2.\n", proc=p)[2] for p in (COUPLED_STEADY, transient)) and said in run()[2]
+    assert said not in run("1., 0.5, 2.\n", mu="0.,")[2] and said not in run("1., 0.5, -1.\n")[2]
+    assert run("1., 0.5, 2.\n", pair="")[1] and run("1., 0.5, 2.\n", proc="*Uncoupled Temperature-displacement, deltmx=10.")[1]
+    got, flagged, text = run("1., 0.5, -1.\n")
+    assert got == [1., 0.5, -1.] and not flagged and "a negative slip rate" in text
+    # friction that starts with *CHANGE FRICTION
+    change = lambda d: d.replace("*End Step", "*Change Friction, interaction=SI\n*Friction\n0.1,\n*End Step")
+    assert run(mu="0.,", edit=change)[1] and not run(mu="0.,")[1]
+    # nothing lost: no slip, no heat asked for, no step that makes any, a node-based slave (Abaqus/Standard)
+    assert run("0., 0.5\n")[:2] == (None, False) and not run(proc="*Static")[1]
+    assert not run(edit=lambda d: d.replace("*Friction\n0.1,", "*Friction, rough"))[1]
+    assert not run(pair="", edit=lambda d: d.replace("*Surface, name=UBOT\nUP, S1", "*Surface, name=UBOT, type=NODE\n9\n10"))[1]
+
+
+def test_taumax_that_a_confined_rubber_reaches_is_flagged():
+    # PR #105's review: contact pressure 34 for a C10 of 0.5; only a TAUMAX far beyond any pressure is no limit
+    rubber = "*Hyperelastic, neo hooke\n0.5, 0.001\n"
+
+    def flagged(taumax, law):
+        deck = STACKED_CUBES.format(si=f"*Friction, taumax={taumax}\n0.1,\n", pair="", proc="*Static", el="C3D8")
+        return "*FRICTION, TAUMAX" in convert_str(deck.replace("*Elastic\n1e6, 0.\n", law))[1].reduced_physics
+    assert flagged("0.5", rubber) and flagged("1e4", rubber) and not flagged("1e20", rubber)
+    assert flagged("2e6", "*Elastic\n1e6, 0.4999\n") and not flagged("1e20", "*Elastic\n1e6, 0.4999\n")
+
+
+def test_tabular_overclosure_curve_flat_at_its_end_beside_a_rising_one():
+    # ccx ends the mixed curve where the shorter one ends: a far point on the flat curve too
+    body, _, _ = cubes("*Surface Behavior, pressure-overclosure=TABULAR\n0., 0., 0.\n100., 0.01, 0.\n100., 0.02, 0.\n"
+                       "0., 0., 100.\n300., 0.01, 100.\n")
+    rows = [[float(x) for x in ln.split(",")] for ln in interaction_cards(body).splitlines()[2:]]
+    assert [r[2] for r in rows] == [0.] * 4 + [100.] * 3
+    assert rows[3][0] == 100. and rows[3][1] == rows[6][1] > 1e3
+
+
+def test_tabular_overclosure_with_temperatures_continues_on_its_last_slopes():
+    # each temperature's curve gets a far point, all at one overclosure (ccx mixes the curves between their
+    # temperatures; validate_with_ccx contact_tabular_temperature); curves that agree are one
+    head = "*Surface Behavior, pressure-overclosure=TABULAR\n"
+    body, conv, _ = cubes(head + "0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n150., 0.005, 100.\n600., 0.02, 100.\n")
+    rows = [[float(x) for x in ln.split(",")] for ln in interaction_cards(body).splitlines()[2:]]
+    assert [r[2] for r in rows] == [0.] * 3 + [100.] * 4 and rows[2][1] == rows[6][1] > 1e3
+    assert math.isclose(rows[2][0], 1e4 * rows[2][1], rel_tol=1e-9)
+    assert math.isclose(rows[6][0], 3e4 * rows[6][1], rel_tol=1e-9) and conv.reduced_physics == []
+    plain = "0., 0.\n100., 0.01\n300., 0.02\n"
+    same = "".join(f"{ln}, {t}\n" for t in (0, 100) for ln in plain.splitlines())
+    assert interaction_cards(cubes(head + same)[0]) == interaction_cards(cubes(head + plain)[0])
+    # a line through the origin at every temperature, face to face: LINEAR, as without temperatures
+    line = "0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n100., 0.01, 100.\n"
+    assert "PRESSURE-OVERCLOSURE=LINEAR\n10000" in cubes(head + line, ", type=SURFACE TO SURFACE")[0]
+
+
+def test_friction_data_that_lose_nothing_are_not_flagged():
+    # one coefficient in every row and direction, and a TAUMAX no contact pressure reaches: the card ccx gets
+    # is the plain one (validate_with_ccx friction_constant_forms), so nothing is reduced
+    def run(card):
+        body, conv, rep = cubes(card)
+        return re.findall(r"\n\*FRICTION\n(.*)\n", body), conv.reduced_physics, [
+            m for lv, m in rep.entries if lv == "WARNING"]
+    plain = run("*Friction\n0.3,\n")
+    assert len(plain[0]) == 1 and plain[1] == []
+    for card in ("*Friction\n0.3, , 0.\n0.3, , 100.\n", "*Friction, slip tolerance=0.005\n0.3, , , 0.\n",
+                 "*Friction\n0.3, 0.1, 5., 20.\n", "*Friction, taumax=1.e20\n0.3,\n",
+                 "*Friction, exponential decay\n0.3, 0.3, 2.\n", "*Friction, exponential decay\n0.3, 0.1\n",
+                 "*Friction, exponential decay, test data\n0.3\n0.3, 1.\n0.3\n",
+                 "*Friction, anisotropic behavior\n0.3, 0.3\n",
+                 "*Friction, dependencies=1\n0.3, , , , 0.\n0.3, , , , 1.\n"):
+        assert run(card) == plain, card
+    for card in ("*Friction\n0.3, , 0.\n0.2, , 100.\n", "*Friction, taumax=1.e3\n0.3,\n", "*Friction, taumax=1.e6\n0.3,\n",
+                 "*Friction, exponential decay\n0.3, 0.2, 1.\n", "*Friction, anisotropic behavior\n0.3, 0.1\n",
+                 "*Friction, anisotropic behavior=SURFACE PROPERTY\n0.3\n"):
+        assert run(card)[1], card
 
 
 if __name__ == "__main__":
