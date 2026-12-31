@@ -5305,7 +5305,7 @@ def test_section_as_rectangle_midside_nodes_and_knots():
     assert set(conv.summary().knot_beams) == {3} and why in conv.reduced_physics and "node 2)" in rep.text()
     _, conv, _ = convert_str(RECT_BEAM.replace("4.e5", "2.1e5").replace("5.3e5", "4.1e5") % "0." + pull)
     assert set(conv.summary().knot_beams) == {2, 3} and why not in conv.reduced_physics
-    # a force across the beam asks for none
+    # a force across the beam asks for none on a flat section
     _, conv, _ = convert_str(RECT_BEAM % "0." + pull.replace(", 1, 1.", ", 2, 1."))
     assert not conv.summary().knot_beams and why not in conv.reduced_physics
     bent = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", "3, 197., 25., 0.")
@@ -5346,6 +5346,25 @@ def test_section_as_rectangle_midside_nodes_join_no_set():
         assert f"\n{mid}, 1, 5" in body                         # (what is no condition reaches it)
 
 
+def test_section_as_rectangle_nodes_and_ranges_past_the_last_label():
+    # a GENERATE range that ends past the deck's last node or element takes in none of the converter's:
+    # not the midside nodes (a *BOUNDARY on the set would lock the beam), nor the knot beams' nodes and
+    # elements, nor through a set of sets, nor in a part
+    deck = (RECT_BEAM % "0.").replace("*Beam General Section, elset=B", "*Elset, elset=BR, generate\n1, 90, 1\n"
+                                      "*Nset, nset=R, generate\n1, 90, 1\n*Nset, nset=RR\nR\n*Nset, nset=RE, elset=BR\n"
+                                      "*Beam General Section, elset=BR")
+    step = "*Step, nlgeom=YES\n*Static\n*Cload\n%s, 1, 1.\n*Node Print, nset=R\nU\n*End Step\n"
+    model, bc = deck.split("*Boundary\n")
+    part = ("*Part, name=P\n" + model + "*End Part\n*Assembly, name=A\n*Instance, name=I, part=P\n*End Instance\n"
+            "*Nset, nset=TIP, instance=I\n3\n*Nset, nset=ONE, instance=I\n1\n*End Assembly\n*Boundary\nONE, 1, 6\nI.R, 3, 3\n")
+    for text in (deck + "R, 3, 3\n" + step % 3, part + step % "TIP"):
+        body, conv, _ = convert_str(text)
+        assert "TYPE=B32R" in body and len(conv.summary().knot_beams) == 1
+        held = [x for x in conv.geom.nsets if x.upper().split("_")[-1] in ("R", "RR", "RE")]
+        assert len(held) == 3 and all(set(conv.geom.nset(x)) == {1, 2, 3} for x in held), held
+        assert [sorted(ids) for x, ids in conv.geom.elsets.items() if x.upper().endswith("BR")] == [[1, 2]]
+
+
 def test_section_as_rectangle_bounds_the_twist_its_supports_hold():
     # clamps and joints hold the warping of a flat rectangle: a share of its twist, bounded in the report
     for i11, i22, j, flat in (("833000.", "8330.", "32990.", True), ("1.e5", "1.e5", "2.e5", False)):
@@ -5377,12 +5396,15 @@ def test_section_as_rectangle_states_a_bound_for_every_member():
     _, conv, rep = convert_str(deck)
     text = " ".join(rep.text().split())
     want = 48. * 2.1e5 * 4.e5 / (8.e4 * 1000.) * (8.e5 / 4.e5 - 1.)
-    assert f"change by up to {100. * want / 150. ** 2:.0f} % (the bound for its shortest one, length 150," in text, text
-    assert f"longest one (length 3000) by up to {100. * want / 3000. ** 2:.1f} %" in text
+    assert f"(length 3000), loaded in the middle, can change by up to {100. * want / 3000. ** 2:.1f} %" in text, text
+    assert "shortest one (length 150) can be far off" in text       # (224 %: no figure to go by)
+    text = " ".join(convert_str(deck.replace("12, 150.,", "12, 400.,"))[2].text().split())
+    assert f"shortest one (length 400) by up to {100. * want / 400. ** 2:.0f} %" in text, text
     # a force near a support: 12 E I / (G A x^2)
-    near = convert_str(deck.replace("2, 3000., 0., 0.", "2, 3000., 0., 0.\n3, 20., 0., 0.").replace(
+    near = convert_str(deck.replace("12, 150.,", "12, 3000.,").replace(
+        "2, 3000., 0., 0.", "2, 3000., 0., 0.\n3, 200., 0., 0.").replace(
         "1, 1, 2\n", "1, 1, 3\n3, 3, 2\n").replace("*Cload\n", "*Cload\n3, 2, 1.\n"))[2]
-    assert f"change by up to {100. * want / 4. / 20. ** 2:.0f} % (the bound" in " ".join(near.text().split())
+    assert f"(length 3000) by up to {100. * want / 4. / 200. ** 2:.0f} %" in " ".join(near.text().split())
     assert "beam section as a rectangle (another transverse shear stiffness)" in conv.reduced_physics
 
 

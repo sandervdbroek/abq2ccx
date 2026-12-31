@@ -40,7 +40,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   under `NLGEOM`, `*BUCKLE`, `*DYNAMIC`, with a coupling and heated equal to the same `RECT` given
   as a profile, on 2.23 and 2.24 (`validate_with_ccx.py beam_section_rectangle`,
   `beam_section_rectangle_coarse`). In 2-D models the transverse shear is Abaqus' too. In space it
-  follows from J: the report bounds its effect on the deflections, reduced physics above 2 %.
+  follows from J: the report bounds its effect on the deflections, reduced physics above 2 %
+  (in words where the bound is over 50 %).
   Clamps and joints hold the warping of ccx's section, so flat sections twist less near them:
   bounded and flagged in the same way. Sections far too soft in shear (open
   thin-walled ones) are left out as before, or with `--approximate` get Abaqus' shear and too

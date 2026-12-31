@@ -632,6 +632,7 @@ RECT_SHEAR_FLAG, RECT_SHEAR_STOP = 0.02, 0.25
 # ((a^2 - b^2) / (a^2 + b^2))^2 of a rectangle a x b, the largest share of its twist that holding its
 # warping takes away: up to here a knot does no harm inside a beam (a / b = 1.16)
 RECT_WARP = 0.02
+RECT_FIGURE = 0.5                 # a bound over this is no figure to go by: said in words
 RECT_BEND = 0.9903                # the cosine of a bend of 8 degrees (Converter._split_rect_forks)
 U1_PHI = 1e-10                    # 12 E I / (k G A L^2) on every U1 element (at most)
 # Abaqus' 2-node beams, which U1 replaces (a 2-D one in a plane; B31OS without its warping
@@ -3742,6 +3743,15 @@ class SetTable(dict):
             return
         dict.__setitem__(self, name, change(self[name]))
         self.changes[name].append((False, change))
+
+    def settle(self, deck: frozenset) -> None:
+        """The held sets keep the labels they have now, of the ``deck``'s own and those given
+        singly: a GENERATE range that ends past the deck's last label takes in no label the
+        converter makes, now or later."""
+        for name in list(self.held):
+            single = {i for part in self.held[name] if isinstance(part, list) for i in part}
+            single.update(i for added, change in self.changes[name] if added for i in change)
+            self[name] = [i for i in self[name] if i in deck or i in single]
 
     def discard(self, name: str, gone) -> None:
         """Set ``name`` without the labels ``gone``."""
@@ -14555,8 +14565,11 @@ class _Mesh:
         held: Dict[int, set] = {}
 
         def along(n: int, dofs: Iterable[int]) -> bool:
-            """Whether one of the translations ``dofs`` of node ``n`` has a part along a beam there."""
-            return any(d in (1, 2, 3) and (n in turned or abs(self._rect_axes[e][0][d - 1]) > 1e-6)
+            """Whether one of the translations ``dofs`` of node ``n`` has a part along a beam there (on
+            an all but square section, where a knot does no harm, any: a force across a deep one
+            on short elements gives way too, probed: 3 % at a depth of four elements)."""
+            return any(d in (1, 2, 3) and (n in turned or self._rect_warp[e] <= RECT_WARP or
+                                           abs(self._rect_axes[e][0][d - 1]) > 1e-6)
                        for d in dofs for e in at[n])
         for b in blocks:
             if b.keyword == "BOUNDARY":
@@ -22834,6 +22847,9 @@ class _Mesh:
                     return False
             else:
                 plans.append((b, plan))
+        if plans:                       # (no range of the deck may take in what is added from here on)
+            self.geom.nsets.settle(self._deck_ids[0])
+            self.geom.elsets.settle(self._deck_ids[1])
         self._split_rect_forks([plan for _b, plan in plans])
         for b, plan in plans:
             at = next(i for i, x in enumerate(blocks) if x is b)
@@ -23106,21 +23122,26 @@ class _Mesh:
         short, long = plan["lengths"]
         worst, middle = plan["errors"]
         if worst > RECT_SHEAR_FLAG:
+            near = f"a member loaded close to a support, or its shortest one (length {short:.4g})"
             self.report.warn(f"{label} (ELSET={elset}) as a rectangle: its transverse shear stiffness is not the one "
                              f"Abaqus gives the section{' (none: a cubic beam)' if plan['cubic'] else ''}. The "
-                             f"deflections of a member between two joints or supports can change by up to "
-                             f"{percent(worst)} (the bound for its shortest one, length {short:.4g}, clamped at both "
-                             f"ends, and for the force nearest to a support); under a force in the middle of its "
-                             f"longest one (length {long:.4g}) by up to {percent(middle)}. Natural frequencies "
-                             f"change too, the higher ones more.", once=True, at=b)
+                             f"deflections of its longest member between two joints or supports (length {long:.4g}), "
+                             f"loaded in the middle, can change by up to {percent(middle)}; those of {near} "
+                             + (f"by up to {percent(worst)}" if worst <= RECT_FIGURE else
+                                "can be far off, as shear governs over such lengths")
+                             + ". These are bounds, for ends clamped on both sides; most beams stay far below "
+                               "them. Natural frequencies change too, the higher ones more.", once=True, at=b)
             self._reduces("beam section as a rectangle (another transverse shear stiffness)")
         worst, least = plan["twists"]
+        near_twist = f"one twisted close to a support, or its shortest one (length {short:.4g}),"
         if worst > RECT_SHEAR_FLAG:
             self.report.warn(f"{label} (ELSET={elset}) as a rectangle: clamps, joints and knots hold the warping of "
-                             f"ccx's section, which Abaqus' beam leaves free, so its members twist less: by up to "
-                             f"{percent(worst)} (the bound for its shortest one between two joints or supports, length "
-                             f"{short:.4g}, and for the load nearest to a support); its longest one (length "
-                             f"{long:.4g}), loaded far from its ends, by up to {percent(least)}.", once=True, at=b)
+                             f"ccx's section, which Abaqus' beam leaves free, so its members twist less: its longest "
+                             f"one between two joints or supports (length {long:.4g}), loaded far from its ends, by "
+                             f"up to {percent(least)}, {near_twist} "
+                             + (f"by up to {percent(worst)}" if worst <= RECT_FIGURE else
+                                "far less, as the hold reaches over such lengths")
+                             + ". These are bounds; most beams stay far below them.", once=True, at=b)
             self._reduces("beam section as a rectangle (its warping held at joints and supports)")
         if plan["doubts"]:
             self.report.warn(f"[APPROX] {label} (ELSET={elset}) as a rectangle although {'; '.join(plan['doubts'])}: "

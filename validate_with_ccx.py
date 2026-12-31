@@ -11650,7 +11650,7 @@ def check_beam_section_rectangle_coarse(ccx, env, tmp, shared):
 
     def deck(nodes, elems, typ, section, held, load, moved):
         return "\n".join(["*NODE, NSET=ALL"] + [f"{n}, {x}, {y}, 0." for n, (x, y) in nodes.items()]
-                         + [f"*ELEMENT, TYPE={typ}, ELSET=B"] + [", ".join(map(str, e)) for e in elems] + ["*NSET, NSET=ENDS", "1, 2"]
+                         + [f"*ELEMENT, TYPE={typ}, ELSET=B"] + [", ".join(map(str, e)) for e in elems] + ["*NSET, NSET=ENDS", "1, 2", "*NSET, NSET=PAST, GENERATE", "1, 90, 1"]
                          + ["*BEAM GENERAL SECTION, SECTION=GENERAL, ELSET=B", section, "0., 0., -1.", "2.1E5, 8.E4", "*BOUNDARY"]
                          + held + ["*STEP", "*STATIC"] + load + ["*NODE PRINT, NSET=ALL", "U", "*END STEP", "*STEP", "*STATIC",
                                                                  "*BOUNDARY", moved, "*NODE PRINT, NSET=ALL", "U", "*END STEP"]) + "\n"
@@ -11682,10 +11682,11 @@ def check_beam_section_rectangle_coarse(ccx, env, tmp, shared):
                                                             "B33", "1000., 1.E5, 0., 1.E5, 1.8E5", ["1, 1, 6"],
                                                             ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."),
                [(2, 1, 100. * 1000. ** 3 / (3. * ei))], 0.003)]
-    cases += [(f"one {t}, its ends held from turning by one set", deck({1: (0., 0.), 2: (1000., 0.)}, [(1, 1, 2)], t,
-                                                                      "1000., 1.E5, 0., 1.E5, 1.8E5", ["1, 1, 3", "ENDS, 4, 6"],
+    cases += [(f"one {t}, its ends held from turning by {how}", deck({1: (0., 0.), 2: (1000., 0.)}, [(1, 1, 2)], t,
+                                                                      "1000., 1.E5, 0., 1.E5, 1.8E5", ["1, 1, 3", f"{name}, 4, 6"],
                                                                       ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."),
-               [(2, 1, 100. * 1000. ** 3 / (12. * ei))], 0.005) for t in ("B31", "B33")]
+               [(2, 1, 100. * 1000. ** 3 / (12. * ei))], 0.005) for t in ("B31", "B33")
+              for name, how in (("ENDS", "one set"), ("PAST", "a range past the last node"))]
     cases += [("the same two beams, the second numbered towards the node", deck(
         {1: (0., 0.), 2: (1000., 0.), 3: (995., 100.)}, [(1, 1, 2), (2, 3, 1)], "B33", "1000., 1.E5, 0., 1.E5, 1.8E5",
         ["1, 1, 6"], ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."), [(2, 1, 100. * 1000. ** 3 / (3. * ei))], 0.003)]
