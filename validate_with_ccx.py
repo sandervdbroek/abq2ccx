@@ -27849,7 +27849,19 @@ def check_combined_hardening_table(ccx, env, tmp, shared):
         print(f"{'PASS' if ok else 'FAIL'}  combined_hardening_table (a cube pulled 5 %{nl}, *PLASTIC 200 to 300, *CYCLIC HARDENING "
               f"200 to 240): S33 {got or 0:.6g}, the table's {want or 0:.6g} (with both tables as given 268)")
         failures += 0 if ok else 1
-    return failures
+    # the *PLASTIC table ends at 0.02, the yield surface grows on to 0.5: both of one law, the back stress
+    # 80 (1 - exp(-250 eps)).  At 5 % (logarithmic 0.04879) it is saturated: S33 = 280 + the growth, 200 to 220 at
+    # 0.02, 260 at 0.1: S33 = 290 + 500 eps_pl
+    size = [(0., 200.), (0.02, 220.), (0.1, 260.), (0.5, 300.)]
+    rows = "".join(f"{200. + 1000. * e + 80. * (1. - math.exp(-250. * e)):.7g}, {e}\n" for e in (0., .001, .002, .004, .007, .01, .015, .02))
+    material = ("*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=COMBINED\n" + rows + "*CYCLIC HARDENING\n" +
+                "".join(f"{s}, {e}\n" for e, s in size))
+    want = (290. + 500. * math.log(1.05)) / (1. + 500. / 2e5)
+    got = review_run(material_cube(material, pulled((0.05,), inc=0.01, nl=", NLGEOM")), "combined_beyond", last_s33)
+    ok = bool(got) and abs(got / want - 1) < 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  combined_hardening_table (a cube pulled 5 %, a *PLASTIC table to 0.02 and *CYCLIC HARDENING to 0.5): "
+          f"S33 {got or 0:.6g}, the law's {want:.6g} (with both tables as given 333.5)")
+    return failures + (not ok)
 
 
 @check("plastic_material_creeps", "a material with *PLASTIC and *CREEP creeps in ccx above its yield stress only: warned, reduced physics")

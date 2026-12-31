@@ -42156,14 +42156,31 @@ def test_kinematic_hardening_without_nlgeom():
             (_pull(), _KIN, "*Initial Conditions, type=STRESS\nE, 1., 0., 0., 0., 0., 0.\n", "TYPE=STRESS")):
         got = run(_ISO + material, steps, model)
         assert got[:2] == (False, True) and why in got[2], (why, got[2])
+    # a *CREEP card changes nothing in a deck of *STATIC steps
+    assert run(_ISO + _KIN + creep, _pull())[:2] == (True, False)
     # a curved table needs small increments
     curved = "*Plastic, hardening=COMBINED\n200., 0.\n250., 0.01\n270., 0.05\n"
     assert run(_ISO + curved, _pull())[0]
     got = run(_ISO + curved, _pull("*Static\n0.05, 1."))
-    assert not got[0] and "the table is curved" in got[2]
+    assert not got[0] and "the table is curved" in got[2] and "at most 1/20 of each step's period" in got[2]
+    # and says how small: 1 % of 270 in half an increment's strain times the drop of the slope from 5000 to 500
+    small = "up to 1 % too low where an increment strains it plastically by 0.0012"
+    assert small in got[2] and small in run(_ISO + curved, _pull())[2]
+    assert "table is curved" not in run(_ISO + _KIN, _pull())[2]
     # the interpolated stiffness stays the deck's where Poisson's ratio changes with the temperature
     hot = run("*Elastic\n2e5, 0.3, 0.\n1e5, 0.4, 100.\n" + _KIN, _pull())[3]
     assert hot.count(", 0.35, ") >= 1 and "TYPE=ENGINEERING CONSTANTS" in hot
+
+
+def test_kinematic_hardening_says_where_ccx_may_stop():
+    # C3D8R and DIRECT steps ran through while the material softened, and stop with the right hardening
+    def text(etype, card="*Static\n0.05, 1., 1e-6, 0.05", material=_KIN, nl=""):
+        return _material_block(_ISO + material, _pull(card, nl), etype=etype)[2]
+    direct = "*Static, direct\n0.1, 1."
+    assert "use C3D8I or C3D20R there" in text("C3D8R") and "halve the increments" not in text("C3D8R")
+    assert "halve the increments" in text("C3D8I", direct) and "use C3D8I" not in text("C3D8I", direct)
+    for quiet in (text("C3D8I"), text("C3D8R", nl=", nlgeom"), text("C3D8R", direct, _KIN.replace("KINEMATIC", "ISOTROPIC"))):
+        assert "ccx can stop where" not in quiet
 
 
 def test_plastic_material_that_creeps():
@@ -42191,8 +42208,12 @@ def test_combined_hardening_counts_isotropic_part_once():
     size = "200., 0.\n240., 0.1\n"
     for steps in (_pull(), _pull(nl=", nlgeom")):
         assert table("\n200., 0.\n300., 0.1\n", size, steps) == "200., 0.\n260., 0.1\n"
-    # at the strains of either table, each table's end value held
-    assert table("\n200., 0.\n300., 0.05\n", size) == "200., 0.\n280., 0.05\n260., 0.1\n"
+    # at the strains of either table, the yield surface's end value held
+    # but not beyond the *PLASTIC table, where the back stress saturates and the yield surface goes on growing
+    assert table("\n200., 0.\n300., 0.05\n", size) == "200., 0.\n280., 0.05\n"
+    # (each temperature to the end of its own curve: 100 to 150 at 0.05, less a growth of 20, held)
+    assert table("\n200., 0., 0.\n300., 0.1, 0.\n100., 0., 100.\n150., 0.05, 100.\n", size) == \
+        "200., 0., 0.\n230., 0.05, 0.\n260., 0.1, 0.\n100., 0., 100.\n130., 0.05, 100.\n130., 0.1, 100.\n"
     # and at the temperatures of either
     assert table("\n200., 0., 0.\n300., 0.1, 0.\n100., 0., 100.\n150., 0.1, 100.\n", size) == \
         "200., 0., 0.\n260., 0.1, 0.\n100., 0., 100.\n110., 0.1, 100.\n"

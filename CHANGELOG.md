@@ -20,7 +20,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   does not help.
 * **Combined hardening counts isotropic hardening once.** With `*CYCLIC HARDENING`, the first
   loading was up to the isotropic hardening too strong (8 % in the test); it now follows the
-  `*PLASTIC` table.
+  `*PLASTIC` table, and beyond its last strain the growth of the yield surface.
 * **Properties of a pore fluid no longer replace the solid's.** A `*DENSITY`, `*EXPANSION`,
   `*CONDUCTIVITY` or `*SPECIFIC HEAT` with `PORE FLUID` beside the solid's own card gave the solid
   the fluid's value, without a message.
@@ -43,10 +43,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   isotropic `*ELASTIC` is written as `TYPE=ENGINEERING CONSTANTS`, so that ccx takes its
   orthotropic plasticity routine; its isotropic one updates the back stress with the wrong sign
   (2.23 and 2.24). Checked on 27 element types against ccx's `NLGEOM` routine at small strains.
-  Warned and flagged instead: with creep, with `NLGEOM` in some of the steps only, initial
+  Warned and flagged instead: with creep in steps other than `*STATIC`, with `NLGEOM` in some of the steps only, initial
   stresses or plastic strains, a restart, and curved `COMBINED`
   tables with increments above 1/20 of the step. A `KINEMATIC` table keeps its slope beyond its
-  second point, as in Abaqus (ccx holds the last stress). New check
+  second point, as in Abaqus (ccx holds the last stress). With the right hardening ccx can stop
+  where it ran through softening, mostly on `C3D8R` and with `DIRECT`: warned, with what to do. New check
   `kinematic_hardening_linear`.
 * `*PLASTIC, HARDENING=COMBINED` with `*CYCLIC HARDENING` (half-cycle data): the table is written
   less the growth of the yield surface, as Abaqus defines the back stress; ccx adds the two

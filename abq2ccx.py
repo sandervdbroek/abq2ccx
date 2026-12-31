@@ -25504,7 +25504,10 @@ class _Materials:
             self.report.warn("*PLASTIC, HARDENING=COMBINED: Abaqus fits a nonlinear-kinematic "
                              "(Chaboche) model to these data, while ccx reads the table as its own "
                              "combined law (isotropic part from *CYCLIC HARDENING) — verify the "
-                             "response under load reversal.", once=True)
+                             "response under load reversal: ccx reads the back stress against the accumulated "
+                             "plastic strain, so once the table levels off it does not turn round with the "
+                             "load, and the material is far too weak in the other direction (probed: +1 %, "
+                             "then -1 % strain: -149 for -286).", once=True)
             self._reduces("*PLASTIC, HARDENING=COMBINED (Abaqus' nonlinear kinematic fit)")
         try:
             unit_scale = pf((b.param("SCALE STRESS") or "").strip() or "1") == 1.0
@@ -27259,8 +27262,9 @@ class _Materials:
             if elastic and (elastic[-1].param("TYPE") or "ISOTROPIC").strip().upper() not in ("ISOTROPIC", "ISO"):
                 continue                            # ccx takes ortho_plas.f already
             why = None
-            if any(c.keyword == "CREEP" for c in opts):
-                why = "the material creeps"
+            if any(c.keyword == "CREEP" for c in opts) and any(
+                    s.proc in self._LINEAR_YIELD_PROCS and s.proc != "STATIC" for s in self.steps):
+                why = "the material creeps"         # (not in *STATIC steps: probed)
             elif len(elastic) != 1:
                 why = "it needs one *ELASTIC card"
             elif state:
@@ -27273,10 +27277,17 @@ class _Materials:
             elif slopes is None:
                 why = "its hardening table does not read"
             elif any(len(s) > 1 for s in slopes) and not all(map(self._small_increments, linear)):
-                why = ("the table is curved, for which that form needs small increments: with a largest "
-                       "increment of at most 1/20 of each step's period the converter writes it")
+                why = ("the table is curved, for which that form needs small increments: the converter writes it "
+                       "where the largest increment is at most 1/20 of each step's period" +
+                       self._curved_error(curves))
             if why is None:
                 self._elastic_expansion[id(elastic[0])] = ("KINEMATIC", opts[0].param("NAME") or "?")
+                if any(len(s) > 1 for s in slopes or ()):
+                    self.report.warn(f"Material {opts[0].param('NAME')}: the *PLASTIC, HARDENING=COMBINED table is "
+                                     f"curved, and ccx takes the slope of the back stress at each increment's "
+                                     f"end" + self._curved_error(curves) + ". Check the result with smaller "
+                                     f"increments.", at=card)
+                self._warn_hardening_stops(opts[0].param("NAME") or "?", card, blocks, linear)
                 continue
             self.report.warn(f"Material {opts[0].param('NAME')}: *PLASTIC, HARDENING={card.uparam('HARDENING')} "
                              f"softens in ccx {self.ccx_target} where it should harden, once it yields in more "
@@ -27284,6 +27295,42 @@ class _Materials:
                              f"the back stress the wrong way there (probed: 161 for 249 at 5 % strain). An "
                              f"elastic card of another form avoids that, but not here: {why}.", at=card)
             self._reduces(f"*PLASTIC, HARDENING={card.uparam('HARDENING')} without NLGEOM (ccx softens)")
+
+    @staticmethod
+    def _curved_error(curves: Optional["OrderedDict[float, List[Tuple[float, float]]]"]) -> str:
+        """What ortho_plas.f loses on the curved back stress table ``curves``, as the end of a sentence: it
+        takes an increment's back stress from the slope at its end, so over a loading in equal
+        increments of plastic strain d the stress is low by up to d / 2 times the drop of the slope
+        (probed: 200 to 291 at 0.02, a first slope of 21000, d 0.0025: 270.1 for 291, d 0.0005: 286.2)."""
+        limit = math.inf
+        for c in (curves or {}).values():
+            slopes = [(s1 - s0) / (e1 - e0) for (e0, s0), (e1, s1) in zip(c, c[1:])]
+            drop = max(slopes, default=0.0) - min(slopes, default=0.0)
+            if drop > 0.0:
+                limit = min(limit, 0.02 * max(s for _e, s in c) / drop)
+        return "" if limit == math.inf else (f": the stress is up to 1 % too low where an increment strains it "
+                                             f"plastically by {limit:.2g}, and more in proportion")
+
+    def _warn_hardening_stops(self, name: str, card: Block, blocks: List[Block], linear: List[Step]) -> None:
+        """Warn where ccx is known to stop with the right hardening of material ``name`` in decks it ran
+        through, softening, with the wrong one: C3D8R (its hourglass force follows the tangent of its one
+        point, and the iteration jumps as that yields or unloads; of 36 bent beams 13 solved softening,
+        7 hardening, 14 with isotropic hardening; NLGEOM, smaller increments and *CONTROLS do not cure it, and
+        C3D8I and C3D20R solved all) and *STATIC, DIRECT steps, which cannot cut an increment back (two of
+        10 increments stopped, 20 or automatic ones solved)."""
+        types = {self.geom.elements[e][0].upper() for b in blocks if b.keyword.endswith("SECTION") and
+                 b.uparam("MATERIAL") == name.upper() for e in self.geom.elset(b.param("ELSET") or "")
+                 if e in self.geom.elements}
+        what = []
+        if any(t.startswith("C3D8R") for t in types):
+            what.append("with C3D8R elements, where smaller increments or *CONTROLS seldom help (\"increment size "
+                        "smaller than minimum\"): use C3D8I or C3D20R there")
+        if any(s.proc_card is not None and s.proc_card.has("DIRECT") for s in linear):
+            what.append("in steps with DIRECT (\"solution seems to diverge\"): halve the increments, or leave DIRECT out")
+        if what:
+            self.report.warn(f"Material {name}: with its kinematic hardening right, ccx can stop where, with the "
+                             f"softening of an isotropic *ELASTIC card, it ran through to a wrong result: "
+                             f"{'; '.join(what)}.", at=card)
 
     @staticmethod
     def _small_increments(step: Step) -> bool:
@@ -27352,7 +27399,12 @@ class _Materials:
         the yield surface (2017, "Models for metals subjected to cyclic loading").  ccx adds
         the growth of both tables, so with the deck's the isotropic hardening counts twice (200 to
         300 with a size of 200 to 240: 267.7 at 5 % strain for the table's 247.7).  Written: sigma -
-        sigma0(eps) + sigma0(0) at every plastic strain and temperature of either table."""
+        sigma0(eps) + sigma0(0) at every plastic strain and temperature of either table, up to the
+        last strain of the *PLASTIC table: beyond it Abaqus' fitted back stress saturates while the
+        yield surface goes on growing (*CYCLIC HARDENING, against the accumulated strain, usually runs
+        much further), and ccx holds the last value.  (Probed: both tables of one Chaboche law, *PLASTIC to
+        0.02, a cube pulled 5 %: 312.7 for the law's 313.6; both tables as given 333.5, the
+        difference written beyond 0.02 too 298.8.)"""
         sizes = self._hardening_curves(cyclic[0]) if len(cyclic) == 1 and not cyclic[0].has("DEPENDENCIES") else None
         if sizes is None or all(s == c[0][1] for c in sizes.values() for _e, s in c):
             return curves                           # no isotropic hardening (or a card that does not read)
@@ -27366,9 +27418,12 @@ class _Materials:
 
         def at(table: "OrderedDict[float, List[Tuple[float, float]]]", t: float, e: float) -> float:
             return held([(tt, held(c, e)) for tt, c in table.items()], t)
-        strains = sorted({e for table in (curves, sizes) for c in table.values() for e, _s in c})
-        out = OrderedDict((t, [(e, at(curves, t, e) - at(sizes, t, e) + at(sizes, t, 0.0)) for e in strains])
-                          for t in sorted(set(curves) | set(sizes)))
+        temps = sorted(set(curves) | set(sizes))
+        end = {t: held([(tt, c[-1][0]) for tt, c in curves.items()], t) for t in temps}
+        strains = sorted(e for e in {e for table in (curves, sizes) for c in table.values() for e, _s in c} |
+                         set(end.values()) if e <= max(end.values()))
+        out = OrderedDict((t, [(e, at(curves, t, x) - at(sizes, t, x) + at(sizes, t, 0.0))
+                               for e in strains for x in (min(e, end[t]),)]) for t in temps)
         self._set_hardening(card, out)
         mat = self._card_material.get(id(card)) or "?"
         if not self._copied_away(mat):
