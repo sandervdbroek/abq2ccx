@@ -32,7 +32,8 @@ Converter._plan_rigid()   rigid elements -> skin solids of their rigid body, ana
                           surfaces meshed into skins, *RIGID BODY cards -> TIE NSETs, ties to
                           rigid surfaces -> body members, ROTARYI -> point masses
 Converter._plan_u1_beams()   beams under *BEAM GENERAL SECTION / SECTION=I -> ccx's U1 element
-                             (all of them or none: see U1_CARD for what ccx 2.23 allows)
+                             (all of them or none: see U1_CARD for what ccx 2.23 allows), or
+                             ccx's RECT beam with a material that gives the same stiffnesses
 Converter._plan_quadratic_shells()   composite S3 / S4 / S4R (and the linear shells and beams
                                      joined to them by an edge) -> S6 / S8R / B32R with shared
                                      midside nodes

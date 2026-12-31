@@ -17,6 +17,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   (`*BEAM GENERAL SECTION`) or with an I profile got grossly wrong displacements, without a
   message, where a static step prescribed a displacement or rotation other than zero, such as a
   support that settles. The converter no longer writes such beams that way.
+* **General beam sections in every kind of analysis.** Beams given by their section properties, or
+  with an I or hexagonal profile, ran only in small linear models without shells, couplings or
+  large deformation; elsewhere they had no section and CalculiX stopped. They now run there as
+  a rectangular beam with a material chosen so that stretching, bending, twisting and mass are
+  those of the section. The displacements are right, the stresses are not the section's. Open
+  profiles such as I-beams run this way in plane models, and in space only with `--approximate`.
 * **General-section beams with a support released in a later step** (`*BOUNDARY, OP=NEW`) stopped
   CalculiX. They run now.
 * **Moments on general-section beams that do not run along an axis** were lost, without a message:
@@ -26,11 +32,26 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Details
 
+* **Sections as one rectangle.** Where ccx's `U1` cannot carry a `*BEAM GENERAL SECTION` or an `I`,
+  `HEX`, `TRAPEZOID` or `ARBITRARY` profile, or not with the right torsion, the beams now get
+  `SECTION=RECT`, a = √(12 I22/A) by b = √(12 I11/A) about the principal axes, with an orthotropic
+  elastic material on an `*ORIENTATION` along the beam: E A, E I11, E I22, G J and the mass as
+  given. Bending within 0.1 % of theory, frequencies within 0.3 %, and under `NLGEOM`, `*BUCKLE`,
+  `*DYNAMIC`, with a coupling and heated equal to the same `RECT` given as a profile, on 2.23 and
+  2.24 (`validate_with_ccx.py beam_section_rectangle`). In 2-D models the transverse shear is
+  Abaqus' too. In space it follows from J: the report gives the possible effect on the
+  deflections, which is reduced physics above 2 %; above 25 % (open thin-walled sections) the
+  section is left out as before, or with `--approximate` gets Abaqus' shear and too stiff a
+  torsion. This replaces the `--approximate` rectangle of an elastic I-section, whose weak axis
+  was up to 68 times too flexible. `B23` / `B33` become `B32R` there: one element per member
+  bends within 0.4 % (`B31`: 25 % too stiff). A blank G in a 2-D general section is accepted.
+  Yielding materials, sections off their node, heat transfer and explicit steps stay as before
+  ([compatibility](docs/compatibility.md#section-rectangle)).
 * **`U1` beams and prescribed displacements.** ccx takes the load of a linear static step with a
   nonzero `*BOUNDARY` from the elements' nodal forces, which are wrong on its user element `U1`:
   a cantilever's middle moved 36.9 for 0.3125 with its tip moved by 1, and a tip turned by 0.01
-  moved by -986 for 5, silently, on 2.23 and 2.24. Such beams are no longer written as `U1`; the
-  report names the step. This covers rotations, `FIXED`, values still in force from an earlier
+  moved by -986 for 5, silently, on 2.23 and 2.24. Such beams are no longer written as `U1` but as the
+  rectangle above; the report names the step. This covers rotations, `FIXED`, values still in force from an earlier
   step, and motions that reach a beam node through a connector or a pre-tension cut. Motions `U1`
   has right (a rigid shift, a first node pulled along the axis, a `*BASE MOTION`) stay
   (`validate_with_ccx.py beam_u1_moved_support`).

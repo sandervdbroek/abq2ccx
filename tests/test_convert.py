@@ -4985,12 +4985,15 @@ def test_u1_refusals_keep_todays_section_handling():
         "CENTRIF": U1_PLANAR + U1_STEP.replace("*End Step", "*Dload\nB, CENTRIF, 10., 0., 0., 0., 0., 0., 1.\n*End Step"),
     }
     for why, deck in cases.items():
-        body, _, rep = convert_str(deck)
+        body, conv, rep = convert_str(deck)
         assert "TYPE=U1" not in body, why
         assert why in rep.text(), (why, rep.text())
-    # with --approximate the I profile falls back to the RECT there
-    body, _, rep = convert_str(cases["NLGEOM"], approximate=True)
-    assert "SECTION=RECT" in body and "U1 beam, which carries the profile, cannot be used" in rep.text()
+        # ... and run as a rectangle of the same stiffness, but where the material yields
+        assert ("SECTION=RECT, ORIENTATION=" in body) == (why != "*PLASTIC"), why
+        assert ("*BEAM SECTION" in conv.reduced_physics) == (why == "*PLASTIC"), (why, conv.reduced_physics)
+    # with --approximate the I profile falls back to the RECT of its area and strong axis there
+    body, _, rep = convert_str(cases["*PLASTIC"], approximate=True)
+    assert "SECTION=RECT\n" in body and "U1 beam, which carries the profile, cannot be used" in rep.text()
 
 
 
@@ -5038,7 +5041,8 @@ def test_u1_refused_where_the_deck_acts_on_beam_nodes_or_breaks_its_form():
     }
     for why, deck in cases.items():
         body, _, rep = convert_str(deck + U1_STEP)
-        assert "TYPE=U1" not in body and "not run as ccx's U1 beam element either: " in rep.text(), why
+        assert "TYPE=U1" not in body and ("not run as ccx's U1 beam element either: " in rep.text() or
+                                          "its U1 beam element cannot be used" in rep.text()), why
         assert why in rep.text(), (why, rep.text())
     # an *EQUATION on other nodes leaves the beams U1
     body, _, _ = convert_str(U1_PLANAR + "*Node\n50, 5., 5.\n51, 6., 5.\n*Element, type=SPRING2, elset=SP\n"
@@ -5190,6 +5194,74 @@ def test_u1_body_loads_of_the_other_elements_become_nodal_forces():
     # a mass that cannot be had keeps the beams from being U1
     body, _, rep = convert_str((deck % ", GRAV, 10., 0., 0., -1.").replace("8.e-9\n", "8.e-9, 20.\n7.e-9, 100.\n"))
     assert "TYPE=U1\n" not in body and "goes on nodal forces" in rep.text(), rep.text()
+
+
+def test_section_as_rectangle_of_the_same_stiffness():
+    # where U1 cannot run (NLGEOM here), a general section goes to ccx's own beam as one rectangle
+    # with an elastic material: E A, E I11, E I22, G J (with the torsion constant ccx's one-brick
+    # beam has) and the mass of the section, on material axes along the beam
+    deck = ("*Node\n1, 0., 0., 0.\n2, 100., 200., 200.\n3, 200., 400., 400.\n*Element, type=B31, elset=B\n1, 1, 2\n"
+            "2, 2, 3\n*Beam General Section, elset=B, section=GENERAL, density=8.e-9\n1000., 4.e5, 1.5e5, 2.e5, 4.e5\n"
+            "0., 0., 1.\n2.1e5, 8.e4, 1.2e-5\n*Boundary\n1, 1, 6\n*Step, nlgeom=%s\n*Static\n*Cload\n3, 2, 100.\n*End Step\n")
+    body, conv, rep = convert_str(deck % "YES")
+    live = _live(body)
+
+    def after(card, k=1):
+        i = next(i for i, x in enumerate(live) if x.startswith(card))
+        return [float(x) for x in ",".join(live[i + 1:i + 1 + k]).split(",") if x.strip()]
+    e1, e2, e3, n1, n2, n3, g1, g2, g3 = after("*ELASTIC, TYPE=ENGINEERING CONSTANTS", 2)
+    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION") and "SECTION=RECT" in x)
+    a, b = (float(x) for x in live[i + 1].split(","))
+    n1 = [float(x) for x in live[i + 2].split(",")]
+    axes = after("*ORIENTATION")
+    mid, rad = 3.e5, math.hypot(1.e5, 1.5e5)
+    assert e1 == e2 == e3 and (n2, n3) == (0., 0.) and g1 == g2 == g3
+    for got, want in ((e1 * a * b, 2.1e5 * 1000.), (e1 * a ** 3 * b / 12., 2.1e5 * (mid + rad)),
+                      (e1 * a * b ** 3 / 12., 2.1e5 * (mid - rad)), (after("*DENSITY")[0] * a * b, 8.e-6),
+                      (g1 * a ** 3 * b ** 3 / (3. * (a * a + b * b)), 8.e4 * 4.e5), (after("*EXPANSION")[0], 1.2e-5)):
+        assert abs(got / want - 1.) < 1e-9 or {round(got / (2.1e5 * (mid + s * rad)), 9) for s in (1, -1)} & {1.}, (got, want)
+    assert max(abs(x - y) for x, y in zip(axes, [1 / 3, 2 / 3, 2 / 3] + n1)) < 1e-9
+    assert abs(sum(x * y for x, y in zip(axes[:3], n1))) < 1e-9 and "MATERIAL=ABQ2CCX_RECT_GENERAL" in live[i]
+    assert "*BEAM GENERAL SECTION" not in conv.reduced_physics and "S and E are those of the rectangle" in rep.text()
+    # without NLGEOM it is U1 where a Poisson's ratio gives G J, else the rectangle again
+    assert "TYPE=U1\n" in convert_str((deck % "NO").replace("2.e5, 4.e5\n", "2.e5, 5.4e5\n"))[0]
+    for approx in (False, True):                                # (exact, so before an [APPROX] U1)
+        body, conv, _ = convert_str((deck % "NO").replace("2.e5, 4.e5\n", "2.e5, 2.5e5\n"), approximate=approx)
+        assert "TYPE=U1" not in body and "MATERIAL=ABQ2CCX_RECT_GENERAL, SECTION=RECT" in body
+        assert not any("approximate" in x for x in conv.reduced_physics)
+
+
+def test_section_as_rectangle_open_curved_or_yielding():
+    # an open thin-walled section: with its torsion stiffness the rectangle is far too soft in
+    # shear, so the section is left, or (--approximate) has Abaqus' shear and too stiff a torsion
+    deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
+            "*Beam Section, elset=B, material=STEEL, section=I\n0.1, 0.2, 0.1, 0.1, 0.01, 0.01, 0.008\n0., 0., -1.\n"
+            "*Material, name=STEEL\n*Elastic\n2.1e11, 0.3\n*Density\n7850.\n*Boundary\n1, 1, 6\n"
+            "*Step, nlgeom=YES\n*Static\n*Cload\n3, 2, 100.\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert "SECTION=RECT" not in "\n".join(_live(body)) and "too soft in transverse shear" in rep.text()
+    assert "*BEAM SECTION" in conv.reduced_physics
+    body, conv, rep = convert_str(deck, approximate=True)
+    p = A.i_section(0.1, 0.2, 0.1, 0.1, 0.01, 0.01, 0.008)
+    live = _live(body)
+    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION"))
+    a, b = (float(x) for x in live[i + 1].split(","))
+    g = float(live[next(i for i, x in enumerate(live) if x.startswith("*ELASTIC, TYPE=ENG")) + 2])
+    assert abs(g * a * b / (0.44 * 2.1e11 / 2.6 * p.area) - 1.) < 1e-9
+    assert abs(a * a / (12. * p.i22 / p.area) - 1.) < 1e-9 and "[APPROX] *BEAM SECTION, SECTION=I" in rep.text()
+    # in a plane there is no torsion: exact, with Abaqus' transverse shear
+    flat = (U1_PLANAR + U1_STEP).replace("*Step", "*Step, nlgeom=YES")
+    body, conv, _ = convert_str(flat)
+    assert "SECTION=RECT, ORIENTATION=ABQ2CCX_RECT_AXES" in body and not conv.reduced_physics
+    # Abaqus' cubic beams become 3-node ones
+    body, conv, _ = convert_str(flat.replace("B21", "B23"))
+    assert "*ELEMENT, TYPE=B32R\n1, 1, 4, 2\n" in body and not conv.reduced_physics
+    # the beam's own n1 node: its direction goes into the section's line, once
+    own = deck.replace("*Element, type=B31, elset=B\n1, 1, 2\n", "9, 0., 1., 1.\n*Element, type=B31, elset=B\n1, 1, 2, 9\n")
+    body, _, _ = convert_str(own, approximate=True)
+    dirs = [body.splitlines()[i + 2] for i, x in enumerate(body.splitlines()) if x.startswith("*BEAM SECTION")]
+    r = 0.5 ** 0.5
+    assert sorted([round(float(x), 6) for x in d.split(",")] for d in dirs) == [[0., 0., -1.], [0., round(r, 6), round(r, 6)]]
 
 
 def test_u1_moment_in_a_general_direction():

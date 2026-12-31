@@ -11404,14 +11404,11 @@ def u1_cantilever_deck(tail, more="", clamp=True):
 
 
 def u1_displacements(ccx, env, tmp, tag, deck):
-    """(``deck`` converted, "" where its beams have no section; ccx's displacement blocks or None)."""
+    """(``deck`` converted, ccx's displacement blocks or None)."""
     src, inp = os.path.join(tmp, tag + "_src.inp"), os.path.join(tmp, tag + ".inp")
     with open(src, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(deck)
-    try:
-        convert(src, inp)
-    except AssertionError:                          # beams left without a section
-        return "", None
+    convert(src, inp)
     with open(inp, encoding="utf-8") as fh:
         body = fh.read()
     d, status, _ = run_ccx(ccx, env, inp)
@@ -11424,22 +11421,23 @@ def u1_displacements(ccx, env, tmp, tag, deck):
 def check_beam_u1_moved_support(ccx, env, tmp, shared):
     # ccx takes the load of a linear static step with a nonzero *BOUNDARY from the elements' nodal
     # forces, and U1's are wrong: beam theory for a tip moved, turned or stretched, and held where
-    # a load moved it; and a first node pulled along the axis, which U1 has right
+    # a load moved it; and a first node pulled along the axis, which U1 has right (B31 where the tip
+    # is pulled: a B33 becomes a B32R, whose end gives way to a point force: 0.488 for 0.5)
     failures = 0
     step = "*STEP\n*STATIC\n"
     cases = (("tip moved by 1", step + "*BOUNDARY\n11, 2, 2, 1.\nPRINT\n", {(6, 1): 0.3125, (11, 1): 1.}),
              ("tip turned by 0.01", step + "*BOUNDARY\n11, 6, 6, 0.01\nPRINT\n", {(6, 1): 1.25, (11, 1): 5.}),
-             ("tip pulled by 1", step + "*BOUNDARY\n11, 1, 1, 1.\nPRINT\n", {(6, 0): 0.5, (11, 0): 1.}),
+             ("tip pulled by 1, B31", step + "*BOUNDARY\n11, 1, 1, 1.\nPRINT\n", {(6, 0): 0.5, (11, 0): 1.}),
              ("tip loaded, then held", step + "*CLOAD\n11, 2, 100.\nPRINT\n" + step +
               "*BOUNDARY, FIXED\n11, 2, 2\nPRINT\n", {(6, 1): 0.4960317, (11, 1): 1.587302}))
     for k, (what, tail, ref) in enumerate(cases):
-        body, blocks = u1_displacements(ccx, env, tmp, f"u1_moved_{k}", u1_cantilever_deck(tail))
+        body, blocks = u1_displacements(ccx, env, tmp, f"u1_moved_{k}", u1_cantilever_deck(tail).replace(
+            "TYPE=B33", "TYPE=B31" if "B31" in what else "TYPE=B33"))
         got = {k: blocks[-1][k[0]][k[1]] for k in ref} if blocks else {}
-        # (no section, so that ccx stops, is no wrong result)
-        ok = "TYPE=U1\n" not in body and (not got or all(abs(got[k] - v) <= 0.01 * v for k, v in ref.items()))
-        print(f"{'PASS' if ok else 'FAIL'}  beam_u1_moved_support ({what}): "
+        ok = "TYPE=U1\n" not in body and bool(got) and all(abs(got[k] - v) <= 0.005 * v for k, v in ref.items())
+        print(f"{'PASS' if ok else 'FAIL'}  beam_u1_moved_support ({what}, not as U1): "
               + (", ".join(f"node {n} {got[n, c]:.6g} (beam theory {v:.6g})" for (n, c), v in ref.items())
-                 if got else "refused, ccx stops for want of a section"))
+                 if got else "no results"))
         failures += 0 if ok else 1
     body, blocks = u1_displacements(ccx, env, tmp, "u1_moved_first", u1_cantilever_deck(
         step + "*BOUNDARY\n1, 1, 1, 1.\nPRINT\n", "*BOUNDARY\n1, 2, 6\n11, 1, 6\n", clamp=False))
@@ -11529,6 +11527,118 @@ def check_beam_u1_moment(ccx, env, tmp, shared):
           f"tip {', '.join(f'{x:.6g}' for x in got[:3])} (beam theory {', '.join(f'{x:.6g}' for x in ref[:3])}), "
           f"rotations {err:.1e} off or less")
     return 0 if ok else 1
+
+
+def rectangle_deck(section, steps, body=False):
+    """A cantilever of twelve B31 along (1, 2, 2) / 3, 1000 long, then ten B31 along (2, -2, 1) / 3, 500 long
+    (E 2.1e5, density 7.85e-9), under ``section`` cards (ELSET=B), its base clamped; with ``body`` a
+    C3D8 is coupled to its end.  A clamped RECT beam beside it keeps the beams from being U1."""
+    pts = [(0., 0., 0.)]
+    for d, step, n in (((1 / 3., 2 / 3., 2 / 3.), 1000. / 12, 12), ((2 / 3., -2 / 3., 1 / 3.), 50., 10)):
+        for _ in range(n):
+            pts.append(tuple(x + step * y for x, y in zip(pts[-1], d)))
+    lines = ["*NODE, NSET=ALL"] + [f"{k}, " + ", ".join(f"{x:.12g}" for x in p) for k, p in enumerate(pts, 1)]
+    lines += ["*NODE", "81, 0., 500., 0.", "82, 10., 500., 0.", "*ELEMENT, TYPE=B31, ELSET=B"]
+    lines += [f"{k}, {k}, {k + 1}" for k in range(1, len(pts))]
+    lines += ["*ELEMENT, TYPE=B31, ELSET=STUB", "81, 81, 82", "*BEAM SECTION, ELSET=STUB, MATERIAL=ST, SECTION=RECT",
+              "5., 5.", "0., 0., 1.", "*MATERIAL, NAME=ST", "*ELASTIC", "2.1E5, 0.3", "*DENSITY", "7.85E-9"] + section
+    if body:
+        x, y, z = pts[-1]
+        lines += ["*NODE"] + [f"{91 + k}, {x + 10. + 40. * a:.12g}, {y - 20. + 40. * b:.12g}, {z - 20. + 40. * c:.12g}"
+                              for k, (a, b, c) in enumerate(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+                                                             (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)))]
+        lines += ["*ELEMENT, TYPE=C3D8, ELSET=H", "91, 91, 92, 93, 94, 95, 96, 97, 98", "*SOLID SECTION, ELSET=H, MATERIAL=ST",
+                  "*NSET, NSET=FACE", "91, 94, 95, 98", "*SURFACE, NAME=FACE, TYPE=NODE", "FACE",
+                  f"*COUPLING, CONSTRAINT NAME=C, REF NODE={len(pts)}, SURFACE=FACE", "*KINEMATIC"]
+    return "\n".join(lines + ["*BOUNDARY", "1, 1, 6", "81, 1, 6", "82, 1, 6"]) + "\n" + \
+        steps.replace("PRINT\n", "*NODE PRINT, NSET=ALL\nU\n*END STEP\n")
+
+
+@check("beam_section_rectangle", "general sections where U1 cannot run: ccx's beam as one rectangle")
+def check_beam_section_rectangle(ccx, env, tmp, shared):
+    # a rectangle and an elastic material with the section's E A, E I11, E I22, G J and mass
+    failures = 0
+    eig = "E I G E N V A L U E   O U T P U T"
+
+    def run(tag, deck, **kw):
+        src, inp = os.path.join(tmp, tag + "_src.inp"), os.path.join(tmp, tag + ".inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        convert(src, inp, **kw)
+        with open(inp, encoding="utf-8") as fh:
+            rect = "ABQ2CCX_RECT_AXES" in fh.read()
+        d, status, _ = run_ccx(ccx, env, inp)
+        dat = os.path.join(d, "job.dat")
+        got = (dat_node_blocks(dat), dat_eigen_table(dat, eig) or
+               dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T")) if status == "solved" else ([], [])
+        shutil.rmtree(d, ignore_errors=True)
+        return rect, got[0], got[1]
+    # the frame's first member alone (nodes 1 to 13), with I12 /= 0, against unsymmetric bending, the
+    # Euler-Bernoulli frequencies and the first torsional one
+    e_mod, g_mod, area, rho, length = 2.1e5, 8.e4, 1000., 7.85e-9, 1000.
+    i11, i12, i22, tj = 4.e5, 1.5e5, 2.e5, 4.e5
+    sec = ["*BEAM GENERAL SECTION, ELSET=B, SECTION=GENERAL, DENSITY=7.85E-9", f"{area}, {i11}, {i12}, {i22}, {tj}",
+           "0., 0., 1.", f"{e_mod}, {g_mod}, 1.2E-5"]
+    t = (1 / 3., 2 / 3., 2 / 3.)
+    n2 = A.vunit(A.vcross(t, (0., 0., 1.)))
+    n1 = A.vcross(n2, t)
+    f = [30. * a + 20. * b + 5000. * c for a, b, c in zip(n1, n2, t)]
+    steps = ("*STEP\n*STATIC\n*CLOAD\n" + "".join(f"13, {k + 1}, {x:.12g}\n" for k, x in enumerate(f)) + "PRINT\n"
+             "*STEP\n*FREQUENCY\n8\n*END STEP\n")
+    deck = rectangle_deck(sec, steps)
+    keep = deck.split("\n")
+    a, b = keep.index("14, " + deck.split("\n14, ")[1].split("\n")[0]), keep.index("*NODE")
+    keep[a:b] = []
+    keep = [x for x in keep if x not in {f"{k}, {k}, {k + 1}" for k in range(13, 23)}]
+    rect, blocks, freqs = run("rect_straight", "\n".join(keep))
+    det = i11 * i22 - i12 * i12
+    c = length ** 3 / (3. * e_mod * det)
+    ref = (c * (i11 * 30. - i12 * 20.), c * (-i12 * 30. + i22 * 20.), 5000. * length / (e_mod * area))
+    mid, rad = (i11 + i22) / 2., math.hypot((i11 - i22) / 2., i12)
+    f_ref = [1.875104069 ** 2 / (2. * math.pi * length ** 2) * math.sqrt(e_mod * i / (rho * area)) for i in (mid - rad, mid + rad)]
+    twist = math.sqrt(g_mod * tj / (rho * (i11 + i22))) / (4. * length)
+    u = blocks[0].get(13, [math.nan] * 3) if blocks else [math.nan] * 3
+    got = [sum(x * y for x, y in zip(u, d)) for d in (n1, n2, t)]
+    near = min((abs(x / twist - 1.) for x in freqs), default=math.inf)
+    big = max(map(abs, ref))
+    ok = rect and max(abs(x - y) for x, y in zip(got[:2], ref)) < 0.01 * big and abs(got[2] / ref[2] - 1.) < 0.001 and \
+        all(abs(x / y - 1.) < 0.01 for x, y in zip(freqs, f_ref)) and near < 0.003
+    print(f"{'PASS' if ok else 'FAIL'}  beam_section_rectangle (a cantilever along (1, 2, 2), I12 /= 0): tip along n1, n2, t "
+          f"{', '.join(f'{x:.5g}' for x in got)} (beam theory {', '.join(f'{x:.5g}' for x in ref)}); f1, f2 = "
+          f"{', '.join(f'{x:.5g}' for x in freqs[:2])} ({', '.join(f'{x:.5g}' for x in f_ref)}) Hz; the first torsional mode "
+          f"{100. * near:.2g} % from {twist:.5g} Hz")
+    failures += 0 if ok else 1
+    # the section of a 30 x 40 RECT given by numbers, with the torsion constant of ccx's RECT beam
+    # (nu = 0: the material is isotropic then), against that RECT: frame, coupling, every solver
+    a, b = 30., 40.
+    profile = ["*BEAM SECTION, ELSET=B, MATERIAL=M, SECTION=RECT", "30., 40.", "0.3, 0.1, 1.", "*MATERIAL, NAME=M", "*ELASTIC",
+               "2.1E5, 0.", "*DENSITY", "7.85E-9", "*EXPANSION", "1.2E-5"]
+    numbers = ["*BEAM GENERAL SECTION, ELSET=B, SECTION=GENERAL, DENSITY=7.85E-9",
+               f"{a * b}, {a * b ** 3 / 12.}, 0., {a ** 3 * b / 12.}, {a ** 3 * b ** 3 / (3. * (a * a + b * b)):.12g}",
+               "0.3, 0.1, 1.", "2.1E5, 1.05E5, 1.2E-5"]
+    pull = "*CLOAD\n%s, 1, 3000.\n%s, 2, -2000.\n%s, 3, 2500.\nPRINT\n"
+    for tag, what, steps, body in (
+            ("nlgeom", "NLGEOM", "*STEP, NLGEOM\n*STATIC\n0.25, 1.\n" + pull % (23, 23, 23), False),
+            ("coupled", "a kinematic coupling at its end, NLGEOM", "*STEP, NLGEOM\n*STATIC\n0.25, 1.\n" + pull % (92, 97, 93), True),
+            ("coupled_freq", "the same, *FREQUENCY", "*STEP\n*FREQUENCY\n6\n*END STEP\n", True),
+            ("dynamic", "*DYNAMIC", "*STEP\n*DYNAMIC\n0.001, 0.02\n" + pull % (23, 23, 23), False),
+            ("buckle", "*BUCKLE", "*STEP\n*BUCKLE\n2\n*CLOAD\n23, 1, -1000.\n23, 2, -2000.\n23, 3, -2000.\n*END STEP\n", False),
+            ("heated", "heated between its held ends", "*STEP\n*STATIC\n*BOUNDARY\n23, 1, 3\n*TEMPERATURE\nALL, 100.\nPRINT\n", False)):
+        rect, blocks, freqs = run("rect_" + tag, rectangle_deck(numbers, steps, body))
+        _, blocks0, freqs0 = run("rect_" + tag + "_ref", rectangle_deck(profile, steps, body))
+        if blocks0 and blocks:
+            big = max(abs(x) for u in blocks0[-1].values() for x in u[:3])
+            err = max(abs(x - y) for n, u in blocks0[-1].items() for x, y in zip(u[:3], blocks[-1].get(n, [math.inf] * 3))) / big
+            shown = f"max |u| {big:.5g}"
+        elif freqs0 and len(freqs) == len(freqs0):
+            err = max(abs(x / y - 1.) for x, y in zip(freqs, freqs0))
+            shown = f"the first {freqs0[0]:.5g}"
+        else:
+            err, shown = math.inf, "no results"
+        ok = rect and err < 1e-4
+        print(f"{'PASS' if ok else 'FAIL'}  beam_section_rectangle ({what}): {err:.1e} from the RECT given as a profile ({shown})")
+        failures += 0 if ok else 1
+    return failures
 
 
 @check("coupling_shell_plate",
