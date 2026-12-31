@@ -27673,6 +27673,73 @@ def check_abaqus_plane_stress(ccx, env, tmp, shared):
     return failures
 
 
+def tip_ring_deck(typ, quarter=0.5, split=False):
+    """Eight elements ``typ`` (CPE4 to CPS8R, or C3D8 / C3D20 / C3D20R: a layer 0.8 deep, u3 = 0, u1 and u2 as at z = 0), each with one side
+    collapsed to the node 1 in the middle, 0.8 thick, an ellipse 1.3 x 1; the midside nodes of the spokes ``quarter``
+    of them from node 1.  Held at nodes 10, 11 and 30, loaded at 1, 12 and 14.  ``split``: each repeat of a node as one of its own
+    there, tied to it."""
+    solid, quad = typ.startswith("C3D"), typ.rstrip("R").endswith(("8", "20")) and typ != "C3D8"
+
+    def rim(k):
+        return 1.3 * math.cos(math.pi * k / 4), math.sin(math.pi * k / 4)
+    xy = {1: (0.0, 0.0), **{10 + k: rim(k) for k in range(8)}}
+    if quad:
+        xy.update({30 + k: tuple((a + b) / 2 for a, b in zip(rim(k), rim(k + 1))) for k in range(8)})
+        xy.update({50 + k: tuple(quarter * a for a in rim(k)) for k in range(8)})
+    layers = {0: 0.0, 200: 0.8, **({100: 0.4} if quad else {})} if solid else {0: 0.0}
+    nodes = [f"{n + s}, {x:.12g}, {y:.12g}, {z}" for s, z in layers.items() for n, (x, y) in xy.items() if s != 100 or n < 30]
+    rows, own = [], []
+    for k in range(8):
+        c = [1, 1, 10 + k, 10 + (k + 1) % 8]
+        m = [1, 50 + k, 30 + k, 50 + (k + 1) % 8] if quad else []
+        full = c + [n + 200 for n in c] + m + [n + 200 for n in m] + ([n + 100 for n in c] if quad else []) if solid else c + m
+        for i, n in enumerate(full):
+            if split and n in full[:i]:
+                own.append((1000 + len(own), n))
+                nodes.append(f"{own[-1][0]}, 0., 0., {layers[n - 1]}")
+                full[i] = own[-1][0]
+        rows.append(f"{k + 1}, " + ", ".join(map(str, full[:15])) + (",\n" + ", ".join(map(str, full[15:])) if len(full) > 15 else ""))
+    held = [f"{n}, 1, 2" for n in (10, 11) + ((30,) if quad else ())]
+    loads = ["14, 1, 3.", "14, 2, 1.", "12, 2, 2.", "1, 1, 1.5"]
+    ties = [f"*EQUATION\n2\n{n + s}, {d}, 1., {n}, {d}, -1." for s in layers if s for n in xy if s != 100 or n < 30 for d in (1, 2)] + \
+        [f"*EQUATION\n2\n{a}, {d}, 1., {b}, {d}, -1." for a, b in own for d in ((1, 2, 3) if solid else (1, 2))]
+    return "\n".join(["*NODE, NSET=ALL", *nodes, f"*ELEMENT, TYPE={typ}, ELSET=E", *rows, "*SOLID SECTION, ELSET=E, MATERIAL=M"] +
+                     ([] if solid else ["0.8"]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*NSET, NSET=RIM", "12, 13, 14, 15, 16, 17"] + ties + ["*BOUNDARY"] +
+                     held + (["ALL, 3, 3"] if solid else []) + ["*STEP", "*STATIC", "*CLOAD", *loads, "*NODE PRINT, NSET=RIM", "U", "*END STEP", ""])
+
+
+@check("collapsed_elements", "plane quadrilaterals with a side collapsed to a point (crack-tip elements), which ccx runs as other "
+       "elements: CPE4, CPE8 and CPE8R rings round a node against the same bricks, CPS8 and CPS8R rings against an own solution, "
+       "with midside nodes at the middle and at the quarter points; solids whose repeated node is constrained")
+def check_collapsed_elements(ccx, env, tmp, shared):
+    # each repeat of a node gets a node of its own there, tied to it.  ccx's own: 70 to 83 % off.  1e-6: ccx's digits
+    review_run = shared["review_run"]
+    failures = 0
+    own = {("CPS8", 0.5): (0.00576491549, 0.0538687044), ("CPS8", 0.25): (0.00569599745, 0.0410670494),
+           ("CPS8R", 0.5): (0.00577189773, 0.0538912967), ("CPS8R", 0.25): (0.00570406574, 0.0411157101)}     # (u1, u2 of node 14)
+    for typ, brick, q in (("CPE4", "C3D8", 0.5), ("CPE8", "C3D20", 0.5), ("CPE8", "C3D20", 0.25), ("CPE8R", "C3D20R", 0.5),
+                          ("CPE8R", "C3D20R", 0.25), *((t, None, q) for t, q in own)):
+        got = review_run(tip_ring_deck(typ, q), f"tip_{typ}_{q}", dat_displacements)
+        ref = review_run(tip_ring_deck(brick, q, split=True), f"tip_{typ}_{q}_ref", dat_displacements) if brick else {14: own[typ, q]}
+        err = max(abs(a - b) for n in ref for a, b in zip(got[n][:2], ref[n])) / max(abs(a) for u in ref.values() for a in u[:2]) \
+            if got and ref else math.inf
+        ok = err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (8 {typ} round a node, spoke nodes at {q:g}): {err:.1e} of the "
+              f"largest displacement from {'the same ' + brick if brick else 'an own solution of the same elements'}")
+        failures += not ok
+    # solids: right as they are on a free node, not where the node they name twice follows another (here the brick's
+    # u1 and u2 follow the lower face's: the deck as it is 0.6 off)
+    for typ in ("C3D8", "C3D20R"):
+        runs = [review_run(tip_ring_deck(typ, split=s), f"tip_{typ}_split{s:d}", dat_displacements) for s in (False, True)]
+        err = max(abs(a - b) for n in runs[1] for a, b in zip(runs[0][n], runs[1][n])) / max(abs(a) for u in runs[1].values() for a in u) \
+            if all(runs) else math.inf
+        ok = err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (8 {typ} round a node that follows another): {err:.1e} of the largest "
+              f"displacement from the same with a node of its own at each corner")
+        failures += not ok
+    return failures
+
+
 @check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "
        "reference case hydro_zero_level (Abaqus 2026: 0.11383545 and 0.030502117) on springs, walls of six element types")
 def check_abaqus_hydro_level(ccx, env, tmp, shared):

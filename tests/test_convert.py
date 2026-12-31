@@ -17187,6 +17187,8 @@ def test_no_planner_reads_a_fact_only_a_later_planner_writes():
     # (likewise; and _tie_equation_plan returns its dry run before it reads the last two)
     known |= {("_plan_rigid_tie_members", a) for a in ("_kin_dyn", "_kin_twist_eq", "_kin_linked",
                                                        "_held_moves", "_tie_elim")}
+    # (the nodes of these are on the *MPC lines and connectors that _constrained_nodes reads too, or new ones)
+    known |= {("_plan_collapsed_elements", a) for a in ("_mpc_bodies", "_spring_rows", "_amass_rows")}
     assert len(order) > 100 and not found - known, sorted(found - known)
 
 
@@ -42179,6 +42181,48 @@ def test_plane_stress_left_to_ccx():
     assert "elements of material N, whose *ELASTIC is TYPE=ANISO" in " ".join(rep.text().split())
     joined = _plane_stress_deck(other=aniso).replace("3, 7, 8, 9, 10", "3, 5, 8, 9, 6")
     assert "TYPE=CPE4" not in "\n".join(_live(convert_str(joined)[0]))
+
+
+def test_elements_that_name_a_node_twice():
+    # ccx assembles the two places of a node that follows others wrongly: every plane element with a collapsed side
+    # (70-83 % off, silently), a solid whose repeated node is constrained (10-41 %).  Each repeat becomes a node of
+    # its own at the place, tied to it: a cracked plate then agrees with Abaqus 2026 (3e-7; 0.2 before)
+    tip = ("*Node\n1, 0., 0.\n2, 2., 0.\n3, 2., 2.\n4, 0., 2.\n5, 0.5, 0.\n6, 2., 1.\n7, 0.5, 0.5\n8, 1., 2.\n9, 0., 0.5\n"
+           "*Element, type={typ}, elset=E\n1, 1, 1, 2, 3, 1, 5, 6, 7\n2, 3, 4, 1, 1, 8, 9, 1, 7\n*Solid Section, elset=E, material=M\n{t}"
+           "*Material, name=M\n*Elastic\n1000., 0.3\n*Expansion\n1e-3\n*Nset, nset=TIP\n1,\n*Surface, name=S\nE, S3\n{more}"
+           "*Boundary\nTIP, 1, 2\n2, 2, 2\n*Step\n*Static\n*Temperature\nTIP, 5.\n*Dsload\nS, P, 2.\n*Node Print, nset=TIP\nRF\n*End Step\n")
+    for typ in ("CPS8", "CPE8R", "CAX8R"):
+        body, conv, rep = convert_str(tip.format(typ=typ, t="0.5\n" if typ != "CAX8R" else "", more=""))
+        lines = _live(body)
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("*ELEMENT"))
+        assert lines[at + 1:at + 3] == ["1, 1, 10, 2, 3, 11, 5, 6, 7", "2, 3, 4, 1, 12, 8, 9, 13, 7"], typ
+        assert {"10, 0., 0., 0.", "13, 0., 0., 0."} <= {", ".join(f"{float(x):.1f}".replace(".0", ".") if i else x for i, x in enumerate(
+            ln.split(", "))) for ln in lines[:at]}, typ
+        assert sorted(sorted((n, d) for n, d, _c in row) for row in _equation_terms(body)) == sorted(
+            sorted([(new, d), (1, d)]) for new in (10, 11, 12, 13) for d in (1, 2))
+        # the nodes take the temperature, no BC; the reaction is printed over all of them
+        temps = body[body.index("*TEMPERATURE"):]
+        assert all(re.search(rf"^{n}, ?5\b", temps, re.M) for n in (10, 11, 12, 13)), typ
+        assert not any(ln.startswith(("10, 1", "11, 1")) for ln in _card_at(body, "*BOUNDARY"))
+        assert "TIP_RF" in body and "2 element(s) that name a node more than once" in rep.text() and not conv.reduced_physics
+    # heat transfer: DOF 11
+    heat = ("*Node\n1, 0., 0.\n2, 2., 0.\n3, 2., 2.\n*Element, type=DC2D4, elset=E\n1, 1, 2, 3, 3\n*Solid Section, elset=E, material=M\n1.\n"
+            "*Material, name=M\n*Conductivity\n1.\n*Boundary\n1, 11, 11, 5.\n*Step\n*Heat Transfer, steady state\n*Cflux\n2, 11, 1.\n*End Step\n")
+    assert _equation_terms(convert_str(heat)[0]) == [[(4, 11, 1.0), (3, 11, -1.0)]]
+    # a solid: only where the repeated node is constrained; not in a rigid body of elements
+    wedge = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n*Element, type=C3D8, elset=E\n"
+             "1, 1, 2, 3, 3, 5, 6, 7, 7\n*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.3\n{more}*Boundary\n"
+             "1, 1, 3\n2, 1, 3\n5, 1, 2\n*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n")
+    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in convert_str(wedge.format(more=""))[0]
+    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in convert_str(wedge.format(more="*Equation\n2\n6, 1, 1., 5, 1, -1.\n"))[0]
+    body = convert_str(wedge.format(more="*Equation\n2\n7, 1, 1., 3, 1, -1.\n"))[0]
+    assert "\n1, 1, 2, 3, 8, 5, 6, 7, 9\n" in body and len(_equation_terms(body)) == 7
+    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in convert_str(wedge.format(
+        more="*Node\n50, 0., 0., 2.\n*Rigid Body, ref node=50, elset=E\n").replace("1, 1, 3\n2, 1, 3\n5, 1, 2\n", "50, 1, 6\n"))[0]
+    # an 8-node shell: ccx stops on it
+    rep = convert_str(tip.format(typ="S8R", t="0.5\n", more="").replace("*Solid Section", "*Shell Section").replace(
+        "*Surface, name=S\nE, S3\n", "").replace("*Dsload\nS, P, 2.\n", ""))[2]
+    assert "2 quadrilateral shell(s) or membrane(s) collapsed to a triangle (a node given twice, e.g. element 1" in rep.text()
 
 
 if __name__ == "__main__":

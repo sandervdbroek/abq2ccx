@@ -16,6 +16,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Plane stress as in Abaqus.** Plane-stress elements (`CPS3`, `CPS4`, `CPS6`, `CPS8`, `CPS8R`)
   of an elastic material at small strain now give Abaqus' displacements to 0.0001 %. Before, they
   were up to 3 % off, without a message, because CalculiX runs them as a real plate with a thickness.
+* **Collapsed elements.** Elements that name a node more than once, such as the crack-tip elements of
+  fracture models, came out wrong near that node, without a message (20 % on a cracked plate, up to 83 % on
+  small models). They now give Abaqus' result.
 
 ### Details
 
@@ -26,6 +29,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   `CPS6M`). E33 is written as 0. Decks with `NLGEOM`, explicit steps, inelastic materials or an
   `*MPC` card, `CPS4R`, `CPS6M` and `CPS4I` outside the slab form keep the elements they had; a note says so
   and how far off that can be. Check: `abaqus_plane_stress`.
+* **Elements that name a node twice** — CalculiX counts the terms between the two places once
+  where a constraint eliminates the node's DOF: always in plane and axisymmetric elements, in solids
+  where the node is tied, coupled, in an `*EQUATION` or a rigid body or has a `*TRANSFORM`. Each repeat is now a
+  node of its own there, tied by `*EQUATION`. A cracked plate of collapsed `CPS8`: 3e-7 of the
+  largest displacement from Abaqus 2026 (before 0.2). Collapsed 8-node shells and membranes, on
+  which CalculiX stops, are warned. Check: `collapsed_elements`.
 
 ## 1.9.0 (December 2026)
 

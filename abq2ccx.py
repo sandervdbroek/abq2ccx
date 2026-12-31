@@ -11890,6 +11890,8 @@ class _Mesh:
 
         by_type: "OrderedDict[str, List[Tuple[int, List[int]]]]" = OrderedDict()
         for eid, (typ, conn) in self.geom.elements.items():
+            if eid in self._collapsed:              # (_plan_collapsed_elements)
+                conn = self._collapsed[eid]
             if eid in self._qmem:                   # quadratic membranes as solids
                 by_type.setdefault(" " + self._qmem[eid][0], []).append((eid, self._qmem[eid][1]))
             else:
@@ -23055,6 +23057,8 @@ class _Mesh:
         found: Dict[int, Tuple[str, bool, List[int]]] = {}
         other: List[int] = []                   # collapsed 4-node sheets with no triangle here
         for e, (typ, conn) in self.geom.elements.items():
+            if len(conn) == 8 and len(set(conn)) < 8 and ccx_type(typ) in ("S8", "S8R", "M3D8", "M3D8R"):
+                other.append(e)
             if len(conn) != 4 or len(set(conn)) == 4:
                 continue
             got = self._COLLAPSED_SHELLS.get(typ.upper())
@@ -23069,7 +23073,7 @@ class _Mesh:
                     other.append(e)
         if other:
             self.report.warn(f"{len(other)} quadrilateral shell(s) or membrane(s) collapsed to a "
-                             f"triangle (two corner nodes the same, e.g. element {other[0]}, "
+                             f"triangle (a node given twice, e.g. element {other[0]}, "
                              f"{self.geom.elements[other[0]][0].upper()}) left as they are: ccx stops "
                              f"on them ('*ERROR in gen3dnor'). Mesh them as triangles.", once=True)
         if not found:
@@ -23125,6 +23129,75 @@ class _Mesh:
                                 + (" (stiffer in membrane deformation)" if typ == "S4" else
                                    " but a degenerated quadrilateral")
                                 + "; rerun with --approximate to write them as triangles."), once=True)
+
+    def _plan_collapsed_elements(self, blocks: List[Block]) -> None:
+        """Elements that name a node more than once (a side collapsed to a point), where ccx solves another
+        element, without a message.  Its assembly counts the terms between two places of one DOF once
+        instead of twice where a constraint eliminates the DOF (probed on 2.23 and 2.24):
+
+        * a plane or axisymmetric quadrilateral, always: its places follow the 2-D node by ccx's own
+          constraints (a crack-tip CPS8 1, 1, 2, 3, 1, 4, 5, 6; a CPE4 as a triangle; eight such elements
+          round a node: displacements 70-83 % off on CPS4, CPE4, CPE4R, CAX4, CAX4R, CPS8, CPS8R, CPE8,
+          CPE8R, CAX8 and CAX8R; in heat transfer ccx stops);
+        * a solid where the repeated node follows others by an equation, a coupling, a rigid body or a tie
+          (_constrained_nodes) or has a *TRANSFORM, whose BCs ccx makes equations: 10-41 % off on C3D8 and C3D20R; right on a free node.
+
+        So every further place of the node gets a node of its own there, tied to it by *EQUATION, in the
+        element as written: Abaqus' own element (1e-7 from an own solution of the collapsed 8-node
+        quadrilateral, also with midside nodes at the quarter points, and that is 3e-9 from Abaqus 2026's of
+        a cracked plate), which the 6-node triangle of its other nodes is not (4 % off there).  Loads and
+        surfaces name the same sides as before; the new node takes the node's temperatures and *TRANSFORM
+        (_tied_nodes).  Not in a *RIGID BODY, ELSET=, whose nodes are not free to be tied."""
+        kinds: "OrderedDict[str, List[int]]" = OrderedDict()
+        flat: Dict[str, Optional[bool]] = {}            # type -> plane / axisymmetric, a solid (False), neither
+        led: Optional[set] = None                       # the constrained nodes, once needed
+        rigid = {e for b in blocks if b.keyword == "RIGID BODY" and b.param("ELSET")
+                 for e in self.geom.elset(b.param("ELSET").strip())}
+        for e, (typ, conn) in self.geom.elements.items():
+            if len(set(conn)) == len(conn) or e in rigid or any(n not in self.geom.nodes for n in conn):
+                continue
+            if typ not in flat:
+                ct = ccx_type(typ)
+                flat[typ] = None if typ.upper().startswith(("COH", "GK")) else True if re.fullmatch(r"(CPS|CPE|CAX)[48]R?", ct) else False if ct.startswith("C3D") else None
+            if flat[typ] is None or len(set(conn[:4] if flat[typ] else conn)) < (3 if flat[typ] else 4):
+                continue
+            if not flat[typ]:
+                if led is None:
+                    led = self._constrained_nodes(blocks) | set(self._embed_rows) | set(self._rf_ties) | {
+                        n for b in blocks if b.keyword == "TRANSFORM" and b.param("NSET")
+                        for n in self.geom.nset(b.param("NSET").strip())}
+                if not any(n in led for n in conn if conn.count(n) > 1):
+                    continue
+            kinds.setdefault(typ.upper(), []).append(e)
+        for e in [e for es in kinds.values() for e in es]:
+            typ, conn = self.geom.elements[e]
+            own: List[int] = []
+            for n in conn:
+                if n in own:
+                    new = self.geom.top_node() + 1
+                    self.geom.add_node(new, self.geom.nodes[n])
+                    self._tied_nodes.append((n, n, new, 0.0))
+                    self._rf_ties[new] = ("collapsed element corner nodes", {n: 1.0})
+                    self._collapsed_ties.append((new, n, 2 if flat[typ] else 3))
+                    n = new
+                own.append(n)
+            self._collapsed[e] = own
+        if kinds:
+            self.report.note(f"{len(self._collapsed)} element(s) that name a node more than once ({', '.join(kinds)}, e.g. element "
+                             f"{next(iter(self._collapsed))}; a side collapsed to a point): each repeat is a new node at the same "
+                             f"place, tied to it by *EQUATION. ccx solves another element otherwise, without a message (probed: "
+                             f"plane elements round a node 70-83 % off, solids whose repeated node is constrained 10-41 %). "
+                             f"Exact (probed; a cracked plate of Abaqus 2026).", once=True)
+
+    def _collapsed_cards(self) -> List[str]:
+        """The new nodes of _plan_collapsed_elements tied to the deck's nodes at their places."""
+        if not self._collapsed_ties:
+            return []
+        rows = [[(new, k, 1.0), (n, k, -1.0)] for new, n, dim in self._collapsed_ties
+                for k in (range(1, dim + 1) if self._mechanical else ())] + \
+            [[(new, 11, 1.0), (n, 11, -1.0)] for new, n, _dim in self._collapsed_ties if self._mpc_thermal]
+        return ["** abq2ccx: collapsed elements: each repeat of a node is a node of its own, tied to it"] + \
+            self._equation_lines(rows)
 
     def _plan_incompatible_slabs(self, blocks: List[Block]) -> None:
         """CPS4I / CPE4I -> C3D8I, exactly.  ccx 2.23 has no incompatible-mode plane element,
@@ -62201,6 +62274,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._dcoup: Dict[int, List[dict]] = {}    # legacy *DISTRIBUTING COUPLING -> its plans
         self._dist_weighted: set = set()           # node surfaces only those take the weights of
         self._combined_sources: Dict[str, set] = {}     # a *SURFACE, COMBINE built -> its sources
+        self._collapsed: Dict[int, List[int]] = {}     # element as written with a node of its own at each corner
+        self._collapsed_ties: List[Tuple[int, int, int]] = []   # (such a node, the deck's, its translations)
         self._truss_copies: Dict[int, int] = {}    # beam node -> copy its lower trusses end at
         self._truss_hubs: Dict[int, Tuple[int, int]] = {}  # shell node -> (hub, copy) of its trusses
         self._truss_hub_bc: List[str] = []         # the hubs' rotations held (_plan_truss_copies)
@@ -63248,6 +63323,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_quadratic_membranes(blocks)  # M3D6 / M3D8 / M3D8R -> the converter's own solids
         self._note_curved_membranes()           # after it and _plan_one_point_bricks: the final types
         self._plan_shell_density(blocks)        # after the ply split: its stacks and ply materials
+        self._plan_collapsed_elements(blocks)   # after every planner that retypes such elements
         self._transform_new_nodes(blocks)       # after every planner that adds such nodes
         self._check_nonpositive_ids()
         self._plan_free_ref_nodes(blocks)       # before every planner that reads a REF NODE
@@ -63411,6 +63487,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out.extend(self._sheet_cards)
         out.extend(self._node_normal_cards(blocks))
         out.extend(self._truss_copy_cards())
+        out.extend(self._collapsed_cards())
         out.extend(self._dashpot_lines())
         if self._planar_bc:
             out += ["** abq2ccx: planar model: keep the 2-D beams/trusses in their plane (ccx "
@@ -64874,7 +64951,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
     # the plane-stress elements written as plane strain with the plane-stress stiffness (_exact_plane_stress)
     EXACT_PLANE_STRESS = ("CPS3", "CPS4", "CPS6", "CPS8", "CPS8R")
     # deck elements written as one of these types that are another element to Abaqus (reduced physics, said there)
-    _OTHER_PLANE_STRESS = ("CPS6M", "CPS4I")
+    _OTHER_PLANE_STRESS = ("CPS6M", "CPS4I", "GK")
     # the steps ccx solves for small strains of an elastic material (*DYNAMIC: without EXPLICIT)
     _SMALL_STRAIN_STEPS = ("STATIC", "FREQUENCY", "BUCKLE", "MODAL DYNAMIC", "STEADY STATE DYNAMICS", "DYNAMIC", "VISCO",
                            "COMPLEX FREQUENCY", "HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
