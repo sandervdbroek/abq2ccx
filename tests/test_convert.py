@@ -42285,6 +42285,18 @@ def test_assembly_node_set_from_an_element_set():
     assert convert_str(two)[1].geom.nset("X") == list(range(29, 37))
 
 
+def test_part_equation_whose_terms_cancel_in_a_turned_instance():
+    turn = "0., 0., 0.\n0., 0., 0., 0., 0., 1., 90.\n"
+    none = "*EQUATION\n2\n6, 1, 1., 6, 1, -1.\n"
+    body, _, rep = convert_str(_cubes_part(none, place=turn))
+    assert "*EQUATION" not in "\n".join(ln for ln in body.splitlines() if ln[:2] != "**") and not rep.reduced
+    assert "whose terms cancel" in rep.text()
+    # the card's other equations stay
+    both = none + "2\n7, 1, 1., 6, 1, -1.\n"
+    want = convert_str(_cubes_part("*EQUATION\n2\n7, 1, 1., 6, 1, -1.\n", place=turn))[0]
+    assert _cards(convert_str(_cubes_part(both, place=turn))[0], "EQUATION") == _cards(want, "EQUATION") != []
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

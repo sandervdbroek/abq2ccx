@@ -30,6 +30,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   converter gave it all of them, and with them its section and loads. It now keeps its own.
 * **Node sets made from an element set in the assembly.** `*NSET, ELSET=` at assembly level was
   dropped, and CalculiX stopped where a card used the set. It now holds the elements' nodes.
+* **An equation without effect in a turned part.** CalculiX stopped on a part's `*EQUATION` whose
+  terms cancel when the instance is turned. It is now left out, with a note.
 
 ### Details
 
@@ -52,6 +54,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   where the part has a set `ALL` with fewer elements: the two were merged. Check: `part_set_all`.
 * An assembly-level `*NSET, ELSET=` (`Instance.set`, a set of the assembly, or a set of the
   instance with `INSTANCE=`) is expanded to the nodes. Check: `assembly_nset_from_elset`.
+* A part's `*EQUATION` whose terms cancel is left out of a turned instance (it was written with 0
+  terms); the card's other equations stay. Check: `turned_empty_equation`.
 
 ## 1.9.0 (December 2026)
 

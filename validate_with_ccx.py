@@ -28089,6 +28089,26 @@ def check_assembly_nset_from_elset(ccx, env, tmp, shared):
     return failures
 
 
+@check("turned_empty_equation", "a part's *EQUATION whose terms cancel, in an instance turned by 90 degrees, ties nothing: the "
+       "result of the model without it")
+def check_turned_empty_equation(ccx, env, tmp, shared):
+    other = "2\n6, 1, 1., 5, 1, -1.\n"
+    step = "*BOUNDARY\nI1.BOT, 1, 3\nI1.LOW, 1, 3\n*CLOAD\nI1.5, 1, 10.\nI1.15, 1, 10.\n"
+    turn = "0., 0., 0.\n0., 0., 0., 0., 0., 1., 90.\n"
+    failures = 0
+    for name, part, twin in (("alone", "*EQUATION\n2\n5, 1, 1., 5, 1, -1.\n", ""),
+                             ("beside", "*EQUATION\n2\n5, 1, 1., 5, 1, -1.\n" + other, "*EQUATION\n" + other)):
+        runs = [shared["review_run"](two_cubes_deck(part=p, step=step.replace("*CLOAD", "*NODE PRINT, NSET=I1\nU\n*CLOAD"),
+                                                    place=turn), f"empty_eq_{name}{k}", dat_node_blocks)
+                for k, p in (("", part), ("_ref", twin))]
+        err, size = shared["same"](runs) if all(runs) else (math.inf, 0.0)
+        ok = err < 1e-9 * size
+        print(f"{'OK  ' if ok else 'FAIL'}  turned_empty_equation_{name}: largest difference {err:.1e} of {size:.4f} from "
+              f"the model without it")
+        failures += not ok
+    return failures
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

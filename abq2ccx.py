@@ -65954,7 +65954,8 @@ def _turn_equation(b: Block, axes: Tuple[Vec, Vec, Vec],
     """Part-level *EQUATION ``b`` of an instance with axes ``axes`` (R e_j) in global DOFs: a
     term (n, j, c) on DOFs 1-6 becomes the terms (n, k, c R_kj) (zero ones dropped, equal ones
     summed), the largest of the first term's first, except on a node whose DOFs are in the
-    axes of a part-level *TRANSFORM (``local``), which turned with the instance.  (``b``,
+    axes of a part-level *TRANSFORM (``local``), which turned with the instance.  An equation
+    whose terms cancel ties nothing and is left out (ccx stops on one of 0 terms).  (``b``,
     None) where no term changes; (``b``, why) where the card cannot be turned."""
     eqs = Converter._equation_terms(b)
     data: List[str] = []
@@ -65998,6 +65999,8 @@ def _turn_equation(b: Block, axes: Tuple[Vec, Vec, Vec],
         first = max(lead, key=lambda k: abs(terms[k][2] or 0.0))
         rows = [terms[first]] + [t for k, t in terms.items() if k != first]
         rows = [t for t in rows if t[2] is None or abs(t[2]) > 1e-12 * top]
+        if not rows:
+            continue
         data += equation_rows([(t[0], t[1], t[3] if t[3] is not None else short_real(t[2], 12))
                                for t in rows])
     if not changed:
@@ -66135,6 +66138,11 @@ def _turn_instance_dofs(blocks: Sequence[Block], geo, axes: Tuple[Vec, Vec, Vec]
             elif nb is not b:
                 out[id(b)] = nb
                 what.append("*EQUATION terms")
+                if sum(len(trimmed_fields(ln.split(","))) == 1 for ln in nb.data) < \
+                        len(Converter._equation_terms(b)):
+                    report.note(f"*INSTANCE {name}: a part-level *EQUATION whose terms cancel ties "
+                                f"nothing; left out (ccx stops on an equation without terms).",
+                                once=True, at=b)
         elif kw == "KINEMATIC COUPLING" and not b.param("ORIENTATION"):
             nb = _turn_dof_lines(b, axes, 1)
             if nb is not b:
@@ -66533,6 +66541,8 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     sections = PART_PER_INSTANCE - {"ORIENTATION", "DISTRIBUTION", "CONNECTOR SECTION", "SURFACE", "JOINT"}
     for orig in inst_blocks:
         b = turned.get(id(orig), orig)
+        if b is not orig and b.keyword == "EQUATION" and not b.data:
+            continue                                # (its terms cancel: _turn_equation)
         if id(b) in sub_options:
             out.append(Block(b.keyword, OrderedDict(b.params), list(b.data)).placed(b))
         elif b.keyword in sections:
