@@ -42126,6 +42126,9 @@ def test_amplitude_tables_with_blank_fields_read_by_position():
     assert split == ["0, 0, 0.5, 1, 1, 0.25"] and "read from the next line" in " ".join(text.split())
     zero, text = table("0., 0., 0.5\n1., 2.")
     assert zero == ["0, 0, 0.5, 0, 1, 2"] and "is read as 0" in " ".join(text.split())
+    # a blank time that makes the times run backwards: a fault of the deck, warned and left
+    back, text = table("0., .01, .01, .1, , 1., 20.")
+    assert back == ["0., .01, .01, .1, , 1., 20."] and "run backwards (to 0)" in " ".join(text.split())
     # others as the deck has them: numbers in any form, trailing commas, unreadable data
     for same in ("0.D0, 0.D0, 5.D-1, 1.D+0", "0., 0., 1., 1.,", "0.,0.\n1.,1.", "0., 0., 1., X, 2.,"):
         assert table(same)[0] == same.split("\n"), same

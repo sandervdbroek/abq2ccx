@@ -51131,7 +51131,14 @@ class _Loads:
                 self.report.warn("*AMPLITUDE SCALEX/SCALEY could not be applied (non-numeric "
                                  "data); amplitude left unscaled — verify.", once=True)
                 return lines
-            if other:
+            back = next((t1 for (t0, _), (t1, _) in zip(pts, pts[1:]) if t1 < t0), None)
+            if other and back is not None:
+                self.report.warn(f"*AMPLITUDE, NAME={b.param('NAME')}: with its blank fields read as 0 the times "
+                                 f"run backwards (to {back:g}), which Abaqus does not take; ccx skips the "
+                                 f"rest of a line after a blank time or four pairs. Correct the table.")
+                if scale == [1.0, 1.0]:
+                    return lines
+            elif other:
                 self.report.note("*AMPLITUDE table written again, at most four time/amplitude pairs a "
                                  "line: ccx skips the rest of a line after a blank time or four pairs. "
                                  "A blank field is 0, as Abaqus reads it.", once=True)

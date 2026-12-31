@@ -32,7 +32,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   value of the next line's time was taken for it with `SCALEY`, in velocity and acceleration boundary
   conditions (0.010 for 0.005) and in `SMOOTH STEP` (which fell back to a straight table). A table with a
   blank field, more than four pairs on a line or a field longer than 20 characters is written again, four
-  pairs a line; every other table is written as given. A pair split over two lines is warned. A Fourier
+  pairs a line; every other table is written as given. A pair split over two lines is warned, and so is
+  a blank time that makes the times run backwards (the table then stays as given). A Fourier
   coefficient left blank at the end of a `PERIODIC` line is 0. New check `amplitude_blank_fields`.
 * **`*BEAM GENERAL SECTION`: the blank n1 line and several E, G lines.** The blank line keeps its place. A
   `RECT`, `CIRC`, `PIPE` or `BOX` profile gets a material with one line per temperature (one with n1 written
