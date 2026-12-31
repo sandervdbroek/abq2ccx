@@ -17,6 +17,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   later natural frequencies of a truss model zero and its buckling factors close to 1, without a
   message. Where `OP=NEW` removes nothing it is now left out, and the results are right; where it
   does release a support, the wrong steps are named and flagged.
+* **Cards on empty sets no longer do harm.** A boundary condition or load on a set without members is
+  left out as before, but it could keep the converter from repairing the rest of the deck: wrong
+  prescribed displacements beside trusses, equations missed after `OP=NEW`, a crash of CalculiX
+  after a `*BUCKLE` step.
 
 ### Details
 
@@ -29,6 +33,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   10.066 and 9), before 0, 0.01 Hz and 0.97. Some truss models with several `NLGEOM` steps that
   stopped (exit 201) now run. No deck with a `*BASE MOTION` gets other cards; the
   flag is new there. Check `truss_op_new`.
+* **Lines on empty sets** (`*BOUNDARY`, `*CLOAD`, `*DLOAD`, ...) leave the converted deck before the
+  passes that repair it, not after them. Beside trusses a later step's prescribed displacement came
+  out 0.001 for 0.003; on a `*TRANSFORM` node an equation was missed after `OP=NEW` (flagged, without
+  need); a zero body load written on the empty set was lost and ccx aborted after the `*BUCKLE` step
+  (exit 250). A step whose only loads are on empty sets is no longer counted as loaded. Check
+  `empty_set_lines_first`.
 
 ## 1.9.0 (December 2026)
 

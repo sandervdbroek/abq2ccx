@@ -58506,9 +58506,21 @@ class _PostPasses:
                        "DLOAD": "E", "DFLUX": "E", "FILM": "E", "RADIATE": "E", "ELSET": "E",
                        "MODEL CHANGE": "E", "INITIAL CONDITIONS": "NE", "SURFACE": "NE"}
 
-    def _empty_set_lines(self, out: List[str]) -> List[str]:
-        """The converted deck without the lines and cards that name a set of the deck which
-        _emit_set left unwritten, none of its labels naming a node or element of the converted
+    def _empty_set_lines(self, out: List[str], mesh: int = 0) -> Tuple[List[str], int]:
+        """The converted deck without the lines _emptied_lines names, and how many lines are
+        left of its first ``mesh`` (emit_geometry's).  Run before the first post-pass, which
+        would take a line on a set it cannot resolve for a condition or load it does not know
+        (_truss_bc_index and _plan_fixed_helpers then leave the deck unrepaired) or write its
+        own card on that set (_keep_body_loads), and once more on the finished deck."""
+        gone = self._emptied_lines(out)
+        if not gone:
+            return out, mesh
+        return ([ln for i, ln in enumerate(out) if i not in gone],
+                mesh - sum(1 for i in gone if i < mesh))
+
+    def _emptied_lines(self, out: List[str]) -> set:
+        """The numbers of the lines the converted deck goes without: those of the lines and
+        cards that name a set of the deck which _emit_set left unwritten, none of its labels naming a node or element of the converted
         model (Converter._empty_sets: a part's set whose labels lie beyond an instance's, a
         GENERATE range over no label, an element set of connectors alone): ccx stops on such a
         name ('... set X has not yet been defined').  A data line that names it first goes (its
@@ -58519,7 +58531,7 @@ class _PostPasses:
         "Element definition", "Assembly definition" of 2017 are silent), and either way it acts
         on nothing, so no reduced physics."""
         if not self._empty_sets:
-            return out
+            return set()
         defined: set = set()
         for ln in out:
             if ln[:1] == "*" and ln[1:2] != "*":
@@ -58531,7 +58543,7 @@ class _PostPasses:
                         defined.add((key, name))
         empty = {k: why for k, why in self._empty_sets.items() if k not in defined}
         if not empty:
-            return out
+            return set()
         gone: set = set()
         hits: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
         kinds, card, drop_card = "", -1, False
@@ -58562,6 +58574,7 @@ class _PostPasses:
                 if key:
                     gone.add(i)
                     hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
+        self._emptied_names.update(hits)
         for (key, name), what in hits.items():
             kind = "node" if key == "NSET" else "element"
             if name.startswith("ABQ2CCX_"):         # (one the converter made: no Abaqus card names it)
@@ -58575,7 +58588,7 @@ class _PostPasses:
                              f"documentation does not say whether Abaqus stops on it or ignores it.",
                              once=True)
         self._emptied_surface_lines(out, gone)
-        return [ln for i, ln in enumerate(out) if i not in gone]
+        return gone
 
     # the cards whose data lines name a surface: first (a distributed surface load or flux, a
     # *SURFACE line combining surfaces) or in either of the first two fields (a tie, a contact
@@ -58638,6 +58651,7 @@ class _PostPasses:
                         emptied[name].append(f"*{kw} line")
                 if kw in ("TIE", "CONTACT PAIR") and data and all(j in gone for j in data):
                     gone.add(i)
+        self._emptied_names.update(("SURFACE", name) for name in emptied)
         for name, what in emptied.items():
             self.report.warn(f"Surface {name} left out{' with ' + ', '.join(dedup(what)) + ' on it' if what else ''}: "
                              f"every line of it names an empty set, so the converted deck has no "
@@ -59487,7 +59501,8 @@ class _PostPasses:
         zero response.  Fills ``unloaded_steps`` (1-based) and ``source_unloaded`` (the deck
         itself applies no load in any step and has no eigenvalue step).  ccx runs no step from
         the first one it stops at (_no_analysis) on."""
-        src = step_load_audit(blocks, user_loads=True, abaqus=True, explicit_td=self._td_steps)
+        src = step_load_audit([self._acting_loads(b) for b in blocks], user_loads=True, abaqus=True,
+                              explicit_td=self._td_steps)
         dst = step_load_audit(deck.blocks(), user_loads=False, coupled_inertia=bool(self._td_steps))
         self.source_unloaded = bool(src) and all(s == [] for s in src)
         run = min(self.emit.stopped, default=len(src) + 1)
@@ -59526,6 +59541,18 @@ class _PostPasses:
             self.report.note("The Abaqus deck applies no load, prescribed displacement or "
                              "initial velocity in any step, so its solution is zero — in ccx "
                              "as in Abaqus.", once=True)
+
+    def _acting_loads(self, b: Block) -> Block:
+        """Load card ``b`` of the deck without its lines on an empty set or surface
+        (_emptied_lines, warned): they load nothing, in Abaqus either.  Another card as it is
+        (a connector's load too: a set of connectors alone is empty in the converted deck only)."""
+        if not self._emptied_names or b.keyword not in LOAD_CARD_FIELD or b.keyword.startswith("CONNECTOR"):
+            return b
+        kinds = ("SURFACE",) if b.keyword in self._SURFACE_LINE_CARDS else ("NSET", "ELSET")
+        keep = [ln for ln in b.data
+                if not any((k, ln.split(",")[0].strip().strip('"').strip().upper()) in self._emptied_names
+                           for k in kinds)]
+        return b if len(keep) == len(b.data) else Block(b.keyword, b.params, keep).placed(b)
 
     def _steps_of_ignored_bcs(self, blocks: List[Block]) -> set:
         """The steps (1-based) whose *BOUNDARY cards prescribe values other than 0 only on DOFs whose
@@ -62086,6 +62113,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # the deck's sets that _emit_set leaves unwritten, as none of their labels names a node
         # or element of the converted deck: (NSET / ELSET, upper-case name) -> why (_empty_set_lines)
         self._empty_sets: Dict[Tuple[str, str], str] = {}
+        # those a line was left out for, and the surfaces that emptied so ("SURFACE", name)
+        self._emptied_names: set = set()
         self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
         # (imperfection_pass), and what it found per (job, step): the modes, or why none
@@ -63513,6 +63542,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             out[at:at] = ["** abq2ccx: copies of element sets for body loads of one set on two "
                           "amplitudes in a step (ccx keeps one amplitude per set and direction)"] + \
                 [x for name, token in self._body_copy_of.items() for x in (f"*ELSET, ELSET={name}", token)]
+        out, mesh = self._empty_set_lines(out, mesh)    # before every pass that reads sets
         deck = EmittedDeck(out, mesh)
         # the post-passes number the emitted steps as the deck's: one *STEP line each, and an
         # *END STEP (close_open_steps); a pass's edits on another step's cards would mislead ccx
@@ -63573,7 +63603,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._contact_defaults(out)           # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
-        out = self._empty_set_lines(out)            # likewise: every card that names a set
+        out, _ = self._empty_set_lines(out)         # likewise: every card that names a set
         self._needs_224_cards(out)                  # (every card as written)
         # (an unknown keyword's own warning says it, so alone it gets no summary besides)
         if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):

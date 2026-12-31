@@ -42150,6 +42150,24 @@ def test_op_new_in_truss_models():
         assert (news, flagged) == (1, flag), (d, kind)
 
 
+def test_lines_on_empty_sets_go_before_the_post_passes():
+    # a line on an empty set is no condition or load that a pass cannot know (validated: empty_set_lines_first)
+    import validate_with_ccx as V
+    def cards(text):
+        body, conv, rep = convert_str(text)
+        assert not conv.reduced_physics
+        lines = [x for x in body.splitlines() if not x.startswith("**")]
+        return [x for i, x in enumerate(lines) if x != "*BOUNDARY" or not lines[i + 1].startswith("*")], rep.text()
+    for kind in V.GHOST_KINDS:
+        (got, text), (want, _) = cards(V.ghost_deck(kind)), cards(V.ghost_deck(kind, False))
+        assert "the set is empty" in " ".join(text.split()) and "GHOST" not in "".join(got), kind
+        assert [x for x in got if x != "*DLOAD"] == [x for x in want if x != "*DLOAD"], kind
+    # a step loaded on empty sets alone has no load, in Abaqus either: no lost load
+    body, conv, rep = convert_str(V.settle_deck([], [[]]).replace("*SOLID SECTION", "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*SOLID SECTION", 1).split(
+        "*CLOAD")[0] + "*CLOAD\nGHOST, 1, 1.\n*END STEP\n")
+    assert not conv.reduced_physics and "no load survives" not in " ".join(rep.text().split())
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

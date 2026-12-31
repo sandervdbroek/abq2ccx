@@ -27790,6 +27790,81 @@ def check_truss_op_new(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+def settle_deck(eqs, holds, frame=""):
+    """Two C3D8 in a row (nodes 1, 4, 7, 10 clamped) with the *EQUATIONs ``eqs`` ([(node, DOF, coefficient), ...]) and a
+    *STATIC step with *BOUNDARY, OP=NEW for each entry of ``holds`` (its BC lines); ``frame``: the node with a *TRANSFORM."""
+    nodes = [(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1, 2)]
+    text = "*NODE\n" + "".join(f"{i}, {x}, {y}, {z}\n" for i, (x, y, z) in enumerate(nodes, 1)) + \
+        "*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 5, 4, 7, 8, 11, 10\n2, 2, 3, 6, 5, 8, 9, 12, 11\n" \
+        "*NSET, NSET=FREE\n2, 3, 5, 6, 8, 9, 11, 12\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n"
+    if frame:
+        text += f"*NSET, NSET=TURNED\n{frame}\n*TRANSFORM, NSET=TURNED\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+    for eq in eqs:
+        text += f"*EQUATION\n{len(eq)}\n" + ", ".join(f"{n}, {d}, {c}" for n, d, c in eq) + "\n"
+    for s, hold in enumerate(holds, 1):
+        text += "*STEP\n*STATIC\n1., 1.\n*BOUNDARY" + ", OP=NEW" * (s > 1) + "\n1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n" + \
+            "".join(f"{x}\n" for x in hold) + f"*CLOAD, OP=NEW\n5, 1, {100 * s}.\n11, 1, -{200 * s}.\n6, 3, 300.\n8, 2, 150.\n" \
+            "*NODE PRINT, NSET=FREE, GLOBAL=YES\nU\n*END STEP\n"
+    return text
+
+
+GHOST_KINDS = ("truss", "helper", "gravity")
+
+
+def ghost_deck(kind, ghost=True):
+    """settle_deck's cubes with a card on an empty set (``ghost``), and what a post-pass has to do for each ``kind``: "truss"
+    (trusses beside them, a later step's BCs on DOFs held in step 1), "helper" (a *TRANSFORM node with a BC and an equation before an
+    OP=NEW), "gravity" (a *BUCKLE step after a body load)."""
+    def pull(x):
+        return [f"{n}, 1, 1, {x}" for n in (3, 6, 9, 12)] + [f"{n}, 2, 3" for n in (3, 6, 9, 12)]
+    sets = "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*ELSET, ELSET=EGHOST, GENERATE\n900, 910, 1\n" if ghost else ""
+    line = "*BOUNDARY\nGHOST, 1, 3\n" if ghost else ""
+    if kind == "truss":
+        text = settle_deck([], [pull(0.001), pull(0.003)]).replace(", OP=NEW\n1, 1, 3", "\n1, 1, 3")
+        bars = "*NODE\n101, 0., 3., 0.\n102, 1., 3., 0.\n103, 2., 3., 0.\n104, 3., 3., 0.\n*ELEMENT, TYPE=T3D2, ELSET=BARS\n" \
+            "101, 101, 102\n102, 102, 103\n103, 103, 104\n*SOLID SECTION, ELSET=BARS, MATERIAL=M\n0.01\n"
+        line = bars + "*BOUNDARY\n" + "".join(f"{n}, 1, 3\n" for n in (101, 102, 103, 104)) + line
+    elif kind == "helper":
+        text = settle_deck([[(9, 1, 1.0), (12, 1, -1.0)]], [["12, 2, 2, 0.001"], ["12, 1, 1, 0.001"]], "12")
+    else:
+        text = settle_deck([], [[], []])
+        line = "*DENSITY\n7.8E-9\n"
+        head, first, second = text.split("*STEP\n")
+        first = first.replace("*NODE PRINT", "*DLOAD\nEALL, GRAV, 9810., 0., 0., -1.\n" + "EGHOST, GRAV, 9810., 0., 0., -1.\n" * ghost +
+                              "*NODE PRINT")
+        text = "*STEP\n".join([head, first, second.replace("*STATIC\n1., 1.", "*BUCKLE\n2")])
+    return text.replace("*SOLID SECTION", sets + "*SOLID SECTION", 1).replace("*STEP\n", line + "*STEP\n", 1)
+
+
+def twin_check(name, cases, tmp, shared, count=2):
+    """Each deck of ``cases`` (name -> (deck, twin)) solved, without reduced physics, with its twin's displacements (and factors)."""
+    bad, text = 0, []
+    for kind, decks in cases.items():
+        runs = [shared["review_run"](t, f"{name}_{kind}{k}", lambda p: dat_node_blocks(p) + [
+            {0: rows} for rows in [dat_eigen_table(p, "B U C K L I N G   F A C T O R   O U T P U T")] if rows])
+                for k, t in enumerate(decks)]
+        _, conv = convert(os.path.join(tmp, f"{name}_{kind}0_src.inp"), os.path.join(tmp, f"{name}_{kind}_again.inp"))
+        if None in runs or conv.reduced_physics:
+            print(f"FAIL  {name}: {kind} does not solve, or is flagged ({'; '.join(conv.reduced_physics)})")
+            bad += 1
+            continue
+        got, ref = runs
+        errs = [max(abs(a - b) for n, v in r.items() for a, b in zip(g.get(n, [math.inf] * len(v)), v)) /
+                max(abs(x) for v in r.values() for x in v) for g, r in zip(got, ref)]
+        ok = len(got) == len(ref) >= count and max(errs) < 1e-5
+        bad += not ok
+        text.append(f"{kind} {max(errs, default=math.inf):.1e}")
+    print(f"{'FAIL' if bad else 'PASS'}  {name}: the largest difference from the twin deck, of the largest value: {', '.join(text)}")
+    return 1 if bad else 0
+
+
+@check("empty_set_lines_first", "a line on an empty node set, element set or surface keeps no post-pass from its work: trusses with a "
+       "later step's displacements, a *TRANSFORM node before an OP=NEW, a *BUCKLE step after gravity, each vs the "
+       "deck without the line")
+def check_empty_set_lines_first(ccx, env, tmp, shared):
+    return twin_check("empty_set_lines_first", {k: (ghost_deck(k), ghost_deck(k, False)) for k in GHOST_KINDS}, tmp, shared)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
