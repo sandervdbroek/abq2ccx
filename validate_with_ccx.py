@@ -2868,7 +2868,9 @@ def composite_inplane_deck(kind="s4r", plane="XY", n=2):
                     u, v = field(i / n, j / n)
                     lines += [f"{nid(i, j, k)}, {dof[1]}, {dof[1]}, {u:g}",
                               f"{nid(i, j, k)}, {dof[2]}, {dof[2]}, {v:g}"]
-        lines += [f"1, {dof[3]}, {dof[3]}, 0.", "*Node print, nset=XEDGE, totals=ONLY", "RF",
+        # (one layer of nodes can also turn about its own edges)
+        lines += [f"{m}, {dof[3]}, {dof[3]}, 0." for m in ([1, 2, n + 2] if kind == "s4r" else [1])]
+        lines += ["*Node print, nset=XEDGE, totals=ONLY", "RF",
                   "*Node print, nset=YEDGE, totals=ONLY", "RF", "*End Step"]
     return "\n".join(lines) + "\n"
 
@@ -27741,6 +27743,226 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a ring pulled by 10): RF {dat:.6g} in the .dat, times 180 "
           f"{180 * dat:.6g}; the digest {whole:.6g}")
     return failures + (not ok)
+
+
+@check("linear_then_nlgeom", "a small-strain *STATIC step followed by an NLGEOM or heat transfer step on clamped beams and "
+       "shells and on trusses, where ccx stops unless it iterates the first step too: the same as with NLGEOM in both")
+def check_linear_then_nlgeom(ccx, env, tmp, shared):
+    failures = 0
+    head = "*HEADING\n{0}\n*NODE, NSET=NALL\n"
+    beam = head + "".join(f"{i}, {25. * (i - 1)}, 0., 0.\n" for i in range(1, 6)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5)) +
+        "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n")
+    shell = head + "".join(f"{10 * i + j}, {25. * i - 25.}, {10. * j}, 0.\n" for i in range(1, 6) for j in range(3)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{2 * i + j}, {10 * i + j}, {10 * i + j + 10}, {10 * i + j + 11}, "
+                                                 f"{10 * i + j + 1}\n" for i in range(1, 5) for j in range(2)) +
+        "*SHELL SECTION, ELSET=E, MATERIAL=M\n4.\n*BOUNDARY\n10, 1, 6\n11, 1, 6\n12, 1, 6\n")
+    truss = head + ("1, 0., 0., 0.\n2, 50., 20., 0.\n3, 100., 0., 0.\n*ELEMENT, TYPE={0}, ELSET=E\n1, 1, 2\n2, 2, 3\n"
+                    "*SOLID SECTION, ELSET=E, MATERIAL=M\n16.\n*BOUNDARY\n1, 1, 3\n3, 1, 3\n2, 3, 3\n")
+    mat = ("*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n*CONDUCTIVITY\n50.\n")
+
+    def step(node, dof, f, nl):
+        return (f"*STEP{', NLGEOM' if nl else ''}\n*STATIC\n1., 1.\n*CLOAD\n{node}, {dof}, {f}\n*NODE PRINT, NSET=NALL\nU\n"
+                "*END STEP\n")
+    for typ, model, node, dof, load in (("B31", beam, 5, 3, 40.), ("B31R", beam, 5, 3, 40.), ("S4", shell, 51, 3, 100.),
+                                        ("S4R", shell, 51, 3, 100.), ("T3D2", truss, 2, 2, -20000.)):
+        text = model.format(typ) + mat
+        runs = [shared["review_run"](text + "".join(step(node, dof, load * (k + 1), nl) for k, nl in enumerate(which)),
+                                     f"linear_then_{typ}_{len(which)}{which[0]:d}", dat_node_blocks)
+                for which in ((False, True), (True, True), (False,))]
+        if not all(runs) or len(runs[0]) != 2 or len(runs[1]) != 2:
+            failures += 1
+            continue
+        first, big = shared["same"]((runs[0], runs[2]), 0)
+        last, top = shared["same"]((runs[0], runs[1]), 1)
+        ok = first < 2e-6 * big and last < 1e-4 * top       # (7 digits printed; ccx's iterations)
+        print(f"{'PASS' if ok else 'FAIL'}  linear_then_nlgeom ({typ}): step 1 off the linear step alone by {first / big:.0e}, the "
+              f"NLGEOM step off that after an NLGEOM step by {last / top:.0e} of the largest displacement")
+        failures += 0 if ok else 1
+    text = beam.format("B31") + mat + step(5, 3, 40., False) + (
+        "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n1, 11, 11, 10.\n5, 11, 11, 20.\n*NODE PRINT, NSET=NALL\nNT\n*END STEP\n")
+    got = shared["review_run"](text, "linear_then_heat", lambda dat: [r for t in dat_tables(dat, "temperatures") for r in t])
+    mid = {int(r[0]): r[1] for r in got or ()}.get(3, math.inf)
+    ok = abs(mid - 15.) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  linear_then_nlgeom (a heat transfer step on a clamped B31): {mid:.6g} at the middle, 15")
+    return failures + (0 if ok else 1)
+
+
+@check("knots_for_later_steps", "NLGEOM and *DYNAMIC steps after steps that make ccx stop there on clamped beams and shells (*FREQUENCY, "
+       "*BUCKLE, NLGEOM): with knot beams at the clamp, against the same steps without the cause")
+def check_knots_for_later_steps(ccx, env, tmp, shared):
+    failures = 0
+    beam = "*NODE, NSET=NALL\n" + "".join(f"{i}, {25. * (i - 1)}, 0., 0.\n" for i in range(1, 6)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5)) +
+        "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n*NSET, NSET=TIP\n5\n")
+    shell = "*NODE, NSET=NALL\n" + "".join(f"{10 * i + j}, {25. * i - 25.}, {10. * j}, 0.\n" for i in range(1, 6) for j in range(3)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{2 * i + j}, {10 * i + j}, {10 * i + j + 10}, {10 * i + j + 11}, {10 * i + j + 1}\n"
+                                                 for i in range(1, 5) for j in range(2)) +
+        "*SHELL SECTION, ELSET=E, MATERIAL=M\n4.\n*BOUNDARY\n10, 1, 6\n11, 1, 6\n12, 1, 6\n*NSET, NSET=TIP\n51\n")
+    quad = "*NODE, NSET=NALL\n" + "".join(f"{i}, {12.5 * (i - 1)}, 0., 0.\n" for i in range(1, 10)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{i}, {2 * i - 1}, {2 * i}, {2 * i + 1}\n" for i in range(1, 5)) +
+        "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n*NSET, NSET=TIP\n9\n")
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n*DENSITY\n7.8E-9\n"
+
+    def nl(f):
+        return f"*STEP, NLGEOM\n*STATIC\n1., 1.\n*CLOAD\nTIP, 3, {f}\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
+    freq = "*STEP\n*FREQUENCY\n2,\n*END STEP\n"
+    buckle = "*STEP\n*BUCKLE\n1,\n*CLOAD\nTIP, 1, -1.\n*END STEP\n"
+    dyn = ("*STEP{}, INC=1000\n*DYNAMIC\n1.E-5, 1.E-3\n*CLOAD\nTIP, 3, 2.\n*NODE PRINT, NSET=TIP, FREQUENCY=1000\nU\n*END STEP\n")
+    lin = nl(1.).replace(", NLGEOM", "")
+    # (type, steps, the reference's, tolerance: a knot holds the beam's section rigid at the clamp)
+    for typ, model, name, steps, ref, tol in (
+            ("S4", shell, "a *FREQUENCY step, then NLGEOM", freq + nl(1.), nl(1.), 1e-5),
+            ("S4", shell, "NLGEOM, *BUCKLE, NLGEOM", nl(1.) + buckle + nl(2.), nl(1.) + nl(2.), 1e-5),
+            ("B31", beam, "NLGEOM, *FREQUENCY, NLGEOM", nl(1.) + freq + nl(2.), nl(1.) + nl(2.), 0.025),
+            ("S4", shell, "NLGEOM, *BUCKLE, NLGEOM carried on", nl(1.) + buckle + nl(2.).replace(", NLGEOM", ""), nl(1.) + nl(2.), 1e-5),
+            ("B31", beam, "NLGEOM, *FREQUENCY, NLGEOM carried on", nl(1.) + freq + nl(2.).replace(", NLGEOM", ""), nl(1.) + nl(2.), 0.025),
+            ("B32", quad, "*STATIC, *DYNAMIC, *STATIC", lin + dyn.format("") + nl(3.).replace(", NLGEOM", ""),
+             nl(3.).replace(", NLGEOM", ""), 3e-3),
+            ("B31", beam, "NLGEOM *STATIC, then *DYNAMIC", nl(1.) + dyn.format(", NLGEOM"), lin + dyn.format(""), 0.025)):
+        tag = re.sub(r"\W+", "_", f"knots_{typ}_{name}")[:60]
+        got, want = (shared["review_run"](model.format(typ) + mat + s, f"{tag}_{k}", lambda dat: dat_node_blocks(dat)[-1:])
+                     for k, s in enumerate((steps, ref)))
+        if not got or not want:
+            failures += 1
+            continue
+        u, r = (next(iter(x[0].values()))[2] for x in (got, want))
+        ok = abs(u / r - 1.) < tol
+        print(f"{'PASS' if ok else 'FAIL'}  knots_for_later_steps ({typ}: {name}): u3 of the tip {u:.6g}, {r:.6g} without the "
+              f"step that stops ccx ({u / r - 1.:+.1e})")
+        failures += 0 if ok else 1
+    return failures
+
+
+@check("springs_small_strain", "nonlinear springs and gap elements in *STATIC and *VISCO steps without NLGEOM, which ccx solves "
+       "in one linear go unless the converter makes it iterate: against the table and the closed gap by hand, and the "
+       "frequency after it")
+def check_springs_small_strain(ccx, env, tmp, shared):
+    failures = 0
+    table = "-175., -3.\n-50., -0.5\n0., 0.\n50., 0.5\n175., 3.\n"
+    springs = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 0., 1., 0.\n4, 1., 1., 0.\n*NSET, NSET=NALL\n1, 2, 3, 4\n"
+               "*ELEMENT, TYPE=SPRING1, ELSET=S1\n1, 2\n*ELEMENT, TYPE=SPRINGA, ELSET=SA\n2, 3, 4\n*SPRING, ELSET=S1, NONLINEAR\n1\n" +
+               table + "*SPRING, ELSET=SA, NONLINEAR\n\n" + table + "*BOUNDARY\n1, 1, 3\n2, 2, 3\n3, 1, 3\n4, 2, 3\n")
+    # a gap of 0.3 to a held node; node 2 pushed by 60 against a spring of 100; the mass for the frequency step
+    gap = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n4, 2., 0., 0.\n*NSET, NSET=NALL\n1, 2, 4\n*ELEMENT, TYPE=GAPUNI, ELSET=G\n1, 1, 2\n"
+           "*GAP, ELSET=G\n0.3, 1., 0., 0.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n2, 2, 4\n*SPRING, ELSET=S\n\n100.\n"
+           "*BOUNDARY\n1, 1, 3\n4, 1, 3\n2, 2, 3\n")
+
+    def step(proc, loads):
+        return f"*STEP\n*{proc}\n0.25, 1.\n*CLOAD\n{loads}*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
+    for name, text, want in (
+            ("*STATIC, two springs of slope 100 up to 0.5, then 50, pulled by 60", springs + step("STATIC", "2, 1, 60.\n4, 1, 60.\n"),
+             {2: 0.7, 4: 0.7}),
+            ("a SPRING1 alone in a *VISCO step", springs.replace("*ELEMENT, TYPE=SPRINGA, ELSET=SA\n2, 3, 4\n", "").split(
+                "*SPRING, ELSET=SA")[0] + "*BOUNDARY\n2, 2, 3\n1, 1, 3\n3, 1, 3\n4, 1, 3\n" + step("VISCO", "2, 1, 60.\n"), {2: 0.7}),
+            ("unloaded again in a second *STATIC step", springs + step("STATIC", "2, 1, 60.\n4, 1, 60.\n") +
+             step("STATIC", "2, 1, 30.\n4, 1, 30.\n"), {2: 0.3, 4: 0.3}),
+            ("a gap of 0.3 in a *STATIC step, pushed by 60 against a spring of 100", gap + step("STATIC", "2, 1, -60.\n"), {2: -0.3})):
+        u = shared["review_run"](text, "springs_small_" + re.sub(r"\W+", "_", name)[:30], dat_displacements)
+        if not u:
+            failures += 1
+            continue
+        err = max(abs(u[n][0] - v) for n, v in want.items())
+        ok = err < 5e-3                                     # (ccx's force residual: 0.5 %)
+        print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain ({name}): u1 {', '.join(f'{u[n][0]:.4f}' for n in want)}, "
+              f"by hand {', '.join(f'{v:g}' for v in want.values())}")
+        failures += 0 if ok else 1
+    mass = "*ELEMENT, TYPE=MASS, ELSET=MM\n11, 2\n12, 4\n*MASS, ELSET=MM\n1.\n"
+    text = springs + mass + step("STATIC", "2, 1, 60.\n4, 1, 60.\n") + "*STEP\n*FREQUENCY\n1,\n*END STEP\n"
+    rows = shared["review_run"](text, "springs_small_freq", lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T"))
+    lam = (2. * math.pi * rows[0]) ** 2 if rows else math.nan
+    ok = abs(lam - 50.) < 1e-2
+    print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain (*FREQUENCY after it, a mass of 1): eigenvalue {lam:.6g}, 50 by the "
+          f"slope of the table there")
+    failures += 0 if ok else 1
+
+    # beside a gap that never closes or a bump stop: other models, whose results the iterations must not change.  A
+    # beam's *FREQUENCY, its *DYNAMIC step, a truss, a frame's corner and a rigid body before an NLGEOM step stay linear
+    # (each stopped ccx or gave another result iterated); solids and shells iterate, before other steps too
+    far = ("*NODE\n900, 0., 0., -10.\n901, 0., 0., -11.\n*ELEMENT, TYPE=GAPUNI, ELSET=G\n900, 901, 900\n*GAP, ELSET=G\n5., 0., 0., 1.\n"
+           "*ELEMENT, TYPE=SPRING1, ELSET=SG\n902, 900\n*SPRING, ELSET=SG\n3\n1.\n*BOUNDARY\n901, 1, 3\n900, 1, 2\n")
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n*DENSITY\n7.8E-9\n"
+    sect = "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n"
+    beam = "*NODE\n" + "".join(f"{i}, {12.5 * (i - 1)}, 0., 0.\n" for i in range(1, 10)) + "*ELEMENT, TYPE=B32, ELSET=E\n" + "".join(
+        f"{i}, {2 * i - 1}, {2 * i}, {2 * i + 1}\n" for i in range(1, 5)) + "*NSET, NSET=TIP\n9\n" + mat + sect
+    frame = "*NODE\n" + "".join(f"{i}, 0., 0., {10. * (i - 1)}\n" for i in range(1, 11)) + "".join(
+        f"{i}, {10. * (i - 10)}, 0., 90.\n" for i in range(11, 20)) + "*ELEMENT, TYPE=B31, ELSET=E\n" + "".join(
+        f"{i}, {i}, {i + 1}\n" for i in range(1, 19)) + "*NSET, NSET=TIP\n19\n" + mat + sect
+    truss = ("*NODE\n1, 0., 0., 0.\n2, 50., 20., 0.\n3, 100., 0., 0.\n*ELEMENT, TYPE=T3D2, ELSET=E\n1, 1, 2\n2, 2, 3\n*NSET, NSET=TIP\n2\n" +
+             mat + "*SOLID SECTION, ELSET=E, MATERIAL=M\n16.\n*BOUNDARY\n1, 1, 3\n3, 1, 3\n2, 3, 3\n")
+    brick = "*NODE\n" + "".join(f"{4 * i + k + 1}, {25. * i}, {y}, {z}\n" for i in range(5) for k, (y, z) in enumerate(
+        ((0., 0.), (4., 0.), (4., 4.), (0., 4.)))) + "*ELEMENT, TYPE=C3D8I, ELSET=E\n" + "".join(
+        f"{i + 1}, {', '.join(str(4 * i + n) for n in (1, 5, 6, 2, 4, 8, 7, 3))}\n" for i in range(4)) + (
+        "*NSET, NSET=TIP\n17\n*NSET, NSET=END\n17, 18, 19, 20\n" + mat + "*SOLID SECTION, ELSET=E, MATERIAL=M\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n")
+    body = brick + "*NODE\n50, 100., 2., 2.\n*RIGID BODY, REF NODE=50, TIE NSET=END\n"
+    stop = "*SPRING, ELSET=S, NONLINEAR\n{}\n-100., -1.5\n-1., -.5\n0., 0.\n1., .5\n100., 1.5\n"
+
+    def go(load, nl="", proc="STATIC\n1., 1."):
+        return f"*STEP, INC=1000{nl}\n*{proc}\n*CLOAD\n{load}\n*NODE PRINT, NSET=TIP, FREQUENCY=1000\nU\n*END STEP\n"
+    dyn, freq = "DYNAMIC\n1.E-5, 1.E-3, , 1.E-4", "*STEP\n*FREQUENCY\n2,\n*END STEP\n"
+    last = lambda dat: [max(abs(x) for x in dat_node_blocks(dat)[-1][n]) for n in dat_node_blocks(dat)[-1]]
+    freqs = lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")
+    for name, model, steps, extra, read, want in (
+            ("B32, then *FREQUENCY", beam, go("9, 3, 5.") + freq, far, freqs, None),
+            ("B32, *DYNAMIC, *STATIC", beam, go("9, 3, 5.") + go("9, 3, 10.", proc=dyn) + go("9, 3, 15."), far, last, None),
+            ("T3D2, *FREQUENCY, *STATIC", truss, go("2, 2, -2000.") + freq + go("2, 2, -6000."), far, last, None),
+            ("a B31 corner", frame, go("19, 3, -50."), far, last, None),
+            ("a rigid body, then NLGEOM", body, go("50, 5, 5000.") + go("50, 5, 5000.", ", NLGEOM"), far, lambda dat: [
+                dat_node_blocks(dat)[0][17][2]], None),
+            ("C3D8I, *FREQUENCY, *STATIC", brick, go("17, 3, 5.") + freq + go("17, 3, 10."), far, last, None),
+            ("C3D8I, a SPRINGA bump stop", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n" + stop.format("") +
+             "*BOUNDARY\n901, 1, 3\n", go("17, 3, 20."), "", last, 0.6101),
+            ("C3D8I, a SPRINGA that only pulls", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n*SPRING, "
+             "ELSET=S, NONLINEAR\n\n0., -9.\n0., 0.\n100., 1.\n*BOUNDARY\n901, 1, 3\n", go("17, 3, -20."), "", last, 1.5062),
+            ("the bump stop in a *VISCO step", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n" +
+             stop.format("") + "*BOUNDARY\n901, 1, 3\n", go("17, 3, 20.", proc="VISCO\n0.5, 1."), "", last, 0.6101)):
+        tag = "springs_beside_" + re.sub(r"\W+", "_", name)[:24]
+        got = shared["review_run"](model + extra + steps, tag, read)
+        ref = [want] if want else shared["review_run"](model + steps, tag + "_ref", read)      # (without the gap)
+        ok = bool(got) and bool(ref) and max(abs(a / b - 1.) for a, b in zip(got, ref)) < (2e-3 if want else 2e-5)
+        print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain ({name}): {', '.join(f'{x:.6g}' for x in got or ())}, "
+              f"{'by hand' if want else 'without the open gap'} {', '.join(f'{x:.6g}' for x in ref or ())}")
+        failures += 0 if ok else 1
+    # a SPRING1 that stiffens: ccx never gets to the balance (2.23 and 2.24), so the step stays linear and is flagged
+    text = brick + "*ELEMENT, TYPE=SPRING1, ELSET=S\n501, 17\n" + stop.format(3) + go("17, 3, 20.")
+    u = shared["review_run"](text, "springs_bump_stop", last)
+    flag = any("initial slope" in r for r in A.convert_text(text, ccx_version=TARGET).reduced_physics)
+    ok = bool(u) and flag and abs(u[0] - 1.309) < 1e-3
+    print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain (C3D8I, a SPRING1 bump stop): runs, linear ({u[0] if u else math.nan:.4g}; by "
+          f"hand 0.6101), flagged: {flag}")
+    return failures + (0 if ok else 1)
+
+
+@check("abaqus_dynamic_increments", "implicit *DYNAMIC steps without a maximum increment, which Abaqus caps at the period / 100, or / 10 "
+       "with MODERATE DISSIPATION: reference cases dynamic_increments, dynamic_increments_contact and dynamic_quasi_static against Abaqus 2026")
+def check_abaqus_dynamic_increments(ccx, env, tmp, shared):
+    failures = 0
+    # a truss of stiffness 1000 with a mass at its end, pulled by a step load of 1 for ten periods of 10
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*NSET, NSET=TIP\n2\n*ELEMENT, TYPE=T3D2, ELSET=E\n1, 1, 2\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.E-6\n"
+            "*ELEMENT, TYPE=MASS, ELSET=EM\n2, 2\n*MASS, ELSET=EM\n2533.029591\n*BOUNDARY\n1, 1, 1\nNALL, 2, 3\n*STEP, INC=5000\n"
+            "*DYNAMIC{}\n0.1, 100.\n*CLOAD\nTIP, 1, 1.\n*NODE PRINT, NSET=TIP, FREQUENCY=1\nU\n*END STEP\n")
+
+    def history(dat):
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        times = [float(t) for t in re.findall(r"displacements .*? time +(\S+)", text)]
+        return list(zip(times, (r[0] for r in dat_displacement_history(dat, 2))))
+    # (the largest increment over the period; the largest u1 of the last period over the static one; Abaqus 2026's)
+    for app, cap, late in (("", 0.01, 1.93121), (", APPLICATION=MODERATE DISSIPATION", 0.1, 1.07588),
+                           (", APPLICATION=QUASI-STATIC", 0.2919, 1.0)):
+        rows = shared["review_run"](deck.format(app), f"dynamic_increments_{app[14:19].strip()}", history)
+        if not rows:
+            failures += 1
+            continue
+        t = [0.0] + [r[0] for r in rows]
+        most = max(b - a for a, b in zip(t, t[1:])) / 100.
+        peak = max(u for x, u in rows if x > 90.) / 1e-3
+        ok = abs(most - cap) < 1e-3 and abs(peak - late) < 0.01
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_dynamic_increments (*DYNAMIC{app}): the largest increment {most:.4g} of the period, "
+              f"Abaqus {cap:g}; the last swing {peak:.4f} times the static displacement, Abaqus {late:.4f}")
+        failures += 0 if ok else 1
+    return failures
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")

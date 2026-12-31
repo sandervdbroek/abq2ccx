@@ -9,6 +9,66 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **A linear step followed by a nonlinear one.** A model with clamped shells or beams, or with
+  trusses, whose first step is geometrically linear and a later one is not (`NLGEOM`) stopped
+  CalculiX, without a word from the converter. It now runs, with the results Abaqus' procedure
+  asks for. The same stop after a `*FREQUENCY` or `*BUCKLE` step, and that of a `*DYNAMIC` step
+  after an `NLGEOM` one on clamped beams, is avoided too. For trusses the converter says so.
+* **Nonlinear springs and gaps in small-strain steps.** In a static step without `NLGEOM`,
+  CalculiX took a nonlinear spring's stiffness at zero and let nodes pass through a closed gap
+  element. The gap gave no message at all. The converted deck now makes CalculiX iterate such
+  steps, and both are right. Where that would spoil something else (most frames with other kinds
+  of steps, rigid bodies before an `NLGEOM` step, bump stops as `SPRING1`), the step stays as it was
+  and the converter warns.
+* **Implicit dynamics with Abaqus' largest increment.** Without a maximum increment on the data
+  line Abaqus takes at most a hundredth of the step (a tenth in models with contact). CalculiX
+  took up to 0.29 of it and lost much of a vibration. The converter now writes Abaqus' limit, so
+  such steps take more increments and are more accurate.
+* **Models without supports.** CalculiX runs a static model that nothing holds to the end and
+  gives meaningless displacements, without a message. The converter now says so, and names the
+  directions in which the model can move or turn.
+
+* **Steps without an initial increment.** CalculiX stops on a dynamic, visco or heat transfer
+  step that does not give one. The converter now says so. A steady-state step gets its period.
+
+### Details
+
+- **Blank initial increments.** Of implicit `*DYNAMIC`, `*VISCO`, `*HEAT TRANSFER` and
+  temperature-displacement steps: warned, or the time period in a steady-state step.
+- **Static and buckling steps of unsupported models.** Warned where the boundary conditions in
+  force, equations and grounded springs leave a rigid body motion of the whole model.
+- **Maximum increment of implicit `*DYNAMIC` steps.** Written where the deck gives none: the period
+  / 100, or / 10 with `APPLICATION=MODERATE DISSIPATION` or, without `APPLICATION`, in a model with
+  contact (whose stronger numerical damping in Abaqus is warned of). A vibration of ten periods ends at 1.93 times the
+  static displacement (Abaqus 2026: 1.93; before: 1.50). `INC` grows with it. Check:
+  `abaqus_dynamic_increments`.
+- **Nonlinear springs and gap elements without `NLGEOM`.** The unused material of the next entry
+  is also written where a `*SPRING, NONLINEAR` or a `GAPUNI` element acts in a small-strain
+  `*STATIC` or `*VISCO` step: 0.70 for 0.60 on a softening spring, -0.30 for -0.60 on a gap of
+  0.3. Models whose other results the iterations would change stay linear with a warning and reduced
+  physics, now for gap elements too: beams and trusses with other than static steps, frame corners,
+  given rotations and moments, rigid constraints before an `NLGEOM` step, spring tables ccx does not
+  get through (a bump stop as `SPRING1`; as a `SPRINGA` to a held node it is right), steps after a `*FREQUENCY` or `*BUCKLE` step, and some more
+  (docs/compatibility.md). Check: `springs_small_strain`.
+- **`*DYNAMIC` and `NLGEOM` steps after other steps, on clamped beams and shells.** An implicit
+  `*DYNAMIC` step after an `NLGEOM` `*STATIC` one ran out of increments on beams with rotational
+  boundary conditions or moments, and `NLGEOM` steps after a `*FREQUENCY` or `*BUCKLE` step stopped on
+  beams and shells. Those nodes now get a force-free knot beam: exact on S4, S4R, S3 and S8R, 2.1 %
+  stiffer on a clamped B31 cantilever of four elements, 0.2 % on B32R. Trusses, which no form helps,
+  are warned of. Check: `knots_for_later_steps`.
+- **Linear steps before an iterated step.** ccx stops ('MPC has wrong number of terms', 'too many
+  cutbacks') at an `NLGEOM`, temperature-displacement or heat transfer step after a linear
+  `*STATIC` or `*VISCO` first step, where shells or beams have rotational boundary conditions or
+  moments, or trusses move. The converter now writes a material that nothing uses with `*PLASTIC`,
+  which makes ccx iterate the linear steps too: B31, B31R, S4, S4R and T3D2 models give the linear
+  step's results to all digits printed, and those of `NLGEOM` in every step to 3e-5. The earlier warning of a
+  heat transfer step after a linear one is gone where the material cures it. Check:
+  `linear_then_nlgeom`.
+
 ## 1.9.0 (December 2026)
 
 ### Overview

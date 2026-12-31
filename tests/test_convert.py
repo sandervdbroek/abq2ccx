@@ -66,6 +66,11 @@ def convert_str(text, **overrides):
         os.unlink(path)
 
 
+def held_warnings(rep):
+    """The number of warnings beside the one of a model that nothing holds (most small models here)."""
+    return rep.text().count("[WARNING]") - rep.text().count("[WARNING] Nothing stops the model")
+
+
 def deck_error(text, **overrides):
     """The message of the DeckError ``text``'s conversion stops with."""
     try:
@@ -2327,7 +2332,7 @@ def test_rigid_body_reference_node_of_its_own_body_gets_a_free_node():
     tr = next(l for l in lines if l.startswith("*TRANSFORM")).split("NSET=")[1]
     assert geom.nset(out) == [9] and geom.nset(tr) == [9]       # (node 8, a member, keeps no axes)
     assert sorted(geom.nset("ALL")) == list(range(1, 10))     # output of a set beside node 8
-    assert "8 -> 9" in rep.text() and rep.n_warnings == 0
+    assert "8 -> 9" in rep.text() and held_warnings(rep) == 0
     # a shell reference node in the PIN NSET joins the TIE members (its rotations are the body's)
     shell = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=S4, "
              "elset=P\n1, 1, 2, 3, 4\n*Nset, nset=PN\n1, 2, 3, 4\n*Rigid Body, ref node=1, pin nset=PN\n")
@@ -2878,7 +2883,7 @@ def test_shell_and_membrane_pressure_sides():
     assert card("M3D4", "SNEG")[0] == ["e, P1, 2.5", "ABQ2CCX_TOP_E, P, -2.5"]
     assert card("M3D4")[0] == ["e, P1, 2.5", "ABQ2CCX_TOP_E, P, -2.5"]
     for typ, face in (("S4", "SPOS"), ("S4", None), ("M3D4", None)):
-        assert card(typ, face)[1].n_warnings == 0, card(typ, face)[1].text()
+        assert held_warnings(card(typ, face)[1]) == 0, card(typ, face)[1].text()
 
 
 SHEET_PAIR = ("*Node\n1,0.,0.,0.\n2,1.,0.,0.\n3,1.,1.,0.\n4,0.,1.,0.\n5,2.,0.,0.\n6,2.,1.,0.\n"
@@ -4377,7 +4382,7 @@ def test_circ_beam_explicit_increment_capped():
 def test_circ_beam_explicit_increment_left_alone_or_warned():
     # implicit dynamics and other sections keep their data line
     body, conv, _ = convert_str(CIRC_EXPLICIT + "*Step\n*Dynamic\n1e-4, 0.001\n*End Step\n")
-    assert "*DYNAMIC\n1e-4, 0.001\n" in body and conv._circ_explicit is None
+    assert "*DYNAMIC\n1e-05, 0.001, , 1e-05\n" in body and conv._circ_explicit is None
     rect = CIRC_EXPLICIT.replace("section=CIRC\n0.05", "section=RECT\n0.1, 0.1")
     body, _, rep = convert_str(rect + explicit_step(", 0.001"))
     assert "*DYNAMIC, EXPLICIT\n, 0.001\n" in body and "set for the circular-section" not in rep.text()
@@ -6277,7 +6282,7 @@ def test_material_and_procedure_options_ccx_lacks():
     # default, hard); *RESTART keeps the parameters ccx reads but OVERLAY, with which ccx 2.23
     # writes no restart file (task 182)
     assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
-    assert "*STATIC\n" in body and "\n*DYNAMIC\n0.1, 1.\n" in body
+    assert "*STATIC\n" in body and "\n*DYNAMIC\n0.01, 1., , 0.01\n" in body
     assert "*STATIC STABILIZE dropped" in rep.text() and "OVERLAY dropped: with it ccx 2.23 errors" in rep.text()
     assert conv.reduced_physics == ["*CREEP, LAW=HYPERBOLIC SINE", "*SURFACE BEHAVIOR, NO SEPARATION",
                                     "*STATIC automatic stabilization (STABILIZE) dropped in a nonlinear step",
@@ -6323,7 +6328,7 @@ def test_step_and_procedure_options_ccx_lacks():
     assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS1, S2\n" in live
     # *STEP AMPLITUDE only RAMP / STEP; DIRECT=NO STOP is ccx's DIRECT, which in a model with
     # contact pairs becomes automatic increments capped at the fixed one; HHT for any APPLICATION
-    assert "\n*STEP\n*STATIC\n0.1, 1., 1e-05, 0.1\n" in live and "\n*STEP\n*DYNAMIC\n0.01, 0.1\n" in live
+    assert "\n*STEP\n*STATIC\n0.1, 1., 1e-05, 0.1\n" in live and "\n*STEP, INC=300\n*DYNAMIC\n0.001, 0.1, , 0.001\n" in live
     text = rep.text()
     for msg in ("Bare *SYSTEM (reset to global coordinates) dropped", "*UNIT SYSTEM is unsupported by ccx",
                 "*SURFACE parameter PROPERTY dropped", "*CONTACT PAIR SMALL SLIDING dropped for SURFACE TO SURFACE",
@@ -7088,23 +7093,52 @@ def test_nonlinear_dashpot_as_its_slope_at_zero():
     assert "ABQ2CCX_CONN_SPRINGA" not in body and "*CONNECTOR ELASTICITY, NONLINEAR" in rep.text() and rep.reduced
 
 
-def test_nonlinear_spring_in_a_linear_static_step_is_flagged():
-    # ccx 2.23 never iterates for a spring: a small-strain *STATIC / *VISCO step springs the
-    # table's slope at zero (0.6 where 0.7 is right) -> warned, reduced physics; not where ccx
-    # follows the table (NLGEOM) or Abaqus is linear too (a perturbation step), nor for a table
-    # that is one straight line through zero
-    tab = "-50., -0.5\n0., 0.\n50., 0.5\n100., 1.5\n"
+def test_nonlinear_springs_and_gaps_make_ccx_iterate_small_strain_steps():
+    # ccx never iterates for a spring or a gap: a small-strain *STATIC / *VISCO step springs the table's slope at
+    # zero (0.6 where 0.7 is right) and leaves a gap open -> an unused material with *PLASTIC makes it iterate; not
+    # where ccx follows the table (NLGEOM), Abaqus is linear too (a perturbation step) or the table is one straight
+    # line through zero; warned, reduced physics, where the iterations would spoil something or do not help
+    tab = "-100., -1.5\n-50., -0.5\n0., 0.\n50., 0.5\n100., 1.5\n"
     deck = ("*Node\n1, 0., 0., 0.\n2, -10., 0., 0.\n*Element, type=SPRING1, elset=K\n1, 1\n"
             "*Spring, elset=K, nonlinear\n1\n{tab}*Element, type=SPRINGA, elset=KA\n2, 1, 2\n"
-            "*Spring, elset=KA, nonlinear\n\n{tab}*Boundary\n1, 2, 3\n2, 1, 3\n{step}*Cload\n1, 1, 60.\n*End Step\n")
-    for step in ("*Step\n*Static\n", "*Step\n*Visco\n0.1, 1.\n"):
+            "*Spring, elset=KA, nonlinear\n\n{tab}*Element, type=MASS, elset=MA\n3, 1\n*Mass, elset=MA\n1.\n"
+            "*Boundary\n1, 2, 3\n2, 1, 3\n{step}")
+    load = "*Cload\n1, 1, 60.\n*End Step\n"
+    static, freq = "*Step\n*Static\n" + load, "*Step\n*Frequency\n1,\n*End Step\n"
+    made = "*MATERIAL, NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n"
+    for step in (static, static + freq):
         body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert made in body and "ccx iterates here" in rep.text() and not rep.reduced and "[WARNING]" not in rep.text(), step
+    for step in ("*Step, nlgeom\n*Static\n0.1, 1.\n" + load, "*Step, perturbation\n*Static\n" + load):
+        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert made not in body and "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    body, conv, rep = convert_str(deck.format(tab="-200, -1\n0, 0\n200, 1\n", step=static))
+    assert made not in body and "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    # a step after a *FREQUENCY one stays linear in ccx; so do all beside a static perturbation step
+    for step, n, on in ((static + freq + static, "3", True), (static + "*Step, perturbation\n*Static\n" + load, "1", False)):
+        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert (made in body) == on and f"*VISCO step(s) {n}, which ccx solves linearly" in " ".join(rep.text().split())
         assert rep.text().count("*SPRING, NONLINEAR (ELSET=") == 2 and "initial slope" in " ".join(rep.reduced)
-    for step in ("*Step, nlgeom\n*Static\n0.1, 1.\n", "*Step, perturbation\n*Static\n"):
-        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
-        assert "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
-    body, conv, rep = convert_str(deck.format(tab="-200, -1\n0, 0\n200, 1\n", step="*Step\n*Static\n"))
-    assert "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    # an S8R strip one element wide drifts in the iterations: linear as before
+    strip = ("*Node\n11, 0., 0., 0.\n12, 1., 0., 0.\n13, 1., 1., 0.\n14, 0., 1., 0.\n15, .5, 0., 0.\n16, 1., .5, 0.\n"
+             "17, .5, 1., 0.\n18, 0., .5, 0.\n*Element, type=S8R, elset=SH\n11, 11, 12, 13, 14, 15, 16, 17, 18\n"
+             "*Material, name=M\n*Elastic\n1000., 0.3\n*Shell Section, elset=SH, material=M\n0.1\n*Boundary\n11, 1, 3\n14, 1, 3\n12, 3\n")
+    body, conv, rep = convert_str(deck.format(tab=tab, step=strip + static))
+    assert made not in body and "initial slope" in " ".join(rep.reduced)
+    # a SPRINGA whose node can move across it: its line turns in ccx's iterations
+    body, conv, rep = convert_str(deck.format(tab=tab, step=static).replace("1, 2, 3\n2, 1, 3", "1, 3, 3\n2, 1, 3"))
+    assert made in body and "SPRINGA or gap element(s) (e.g. element 2)" in " ".join(rep.text().split())
+    # gaps: likewise
+    gap = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=GAPUNI, elset=G\n1, 1, 2\n*Gap, elset=G\n0.3, 1., 0., 0.\n"
+           "*Element, type=SPRING1, elset=K\n2, 2\n*Spring, elset=K\n1\n100.\n*Element, type=MASS, elset=MA\n3, 2\n"
+           "*Mass, elset=MA\n1.\n*Boundary\n1, 1, 3\n2, 2, 3\n")
+    gload = "*Cload\n2, 1, -60.\n*End Step\n"
+    body, conv, rep = convert_str(gap + "*Step\n*Static\n" + gload)
+    assert made in body and "because of the gap elements" in " ".join(rep.text().split()) and not rep.reduced
+    body, conv, rep = convert_str(gap + freq + "*Step\n*Static\n" + gload)
+    assert "1 gap element(s) (e.g. element 1)" in " ".join(rep.text().split()) and rep.reduced == [
+        "gap elements that never close in a step ccx solves linearly"]
+    assert made not in convert_str(gap + "*Step, nlgeom\n*Static\n" + gload)[0]
 
 
 def test_rotational_springs_act_through_helper_nodes():
@@ -9718,15 +9752,15 @@ def test_energy_requested_from_the_first_step():
     # an *EL FILE then gets an empty one, which clears it in ccx
     for step1, cards, step2 in (("*Frequency\n3\n", "*NODE FILE\nU\n", "*EL FILE\nS, E\n"),
                                 ("*Static\n" + load + "*Output, field, frequency=0\n*Node "
-                                 "Output\nU\n", load.upper(), "0.01, 1.\n*EL FILE\n"),
+                                 "Output\nU\n", load.upper(), "0.01, 1., , 0.01\n*EL FILE\n"),
                                 ("*Static\n" + load + "*Output, history, frequency=5\n*Element "
                                  "Output, elset=EALL\nS\n", "*EL PRINT, ELSET=EALL, FREQUENCY=5\nS\n",
-                                 "0.01, 1.\n*EL FILE\n")):
+                                 "0.01, 1., , 0.01\n*EL FILE\n")):
         body, _, rep = convert_str(HEX + STEEL + "*Step\n" + step1 + "*End Step\n" + dyn)
         assert _step(body, 1).endswith(cards + "*EL FILE\nENER\n"), _step(body, 1)
         assert _step(body, 2).endswith(step2), _step(body, 2)
         assert "*EL FILE ENER added to step 1" in rep.text()
-        assert ("and an empty *EL FILE to step 2" in rep.text()) == (step2 == "0.01, 1.\n*EL FILE\n")
+        assert ("and an empty *EL FILE to step 2" in rep.text()) == (step2 == "0.01, 1., , 0.01\n*EL FILE\n")
     # a transient coupled step and a later energy request in a nonlinear step stop ccx alike
     for step2, why in (("*Coupled Temperature-displacement\n0.1, 1.\n",
                         "step 2, a transient *COUPLED TEMPERATURE-DISPLACEMENT,"),
@@ -15035,7 +15069,7 @@ def test_surface_elements_leave_the_mesh_and_carry_their_loads():
     assert list(geom.elements) == [1] and geom.elsets["BOTH"] == [1] and "SKIN" not in geom.elsets
     assert "SFM3D4" not in body and "SURFACE" not in body and "*EL PRINT" not in body
     assert _cloads(body) == [{(n, 3): -1.0 for n in TOP4}]
-    assert not conv.unloaded_steps and rep.n_warnings == 0 and rep.n_commented == 0
+    assert not conv.unloaded_steps and held_warnings(rep) == 0 and rep.n_commented == 0
     assert "1 surface element(s) (SFM3D4) left out of the ccx mesh" in rep.text()
 
 
@@ -16411,7 +16445,7 @@ def test_connector_rotation_node_of_a_transformed_solid_node_gets_its_axes():
     assert rot in conv._conn_rot and rot in _emitted_transforms(body)
     assert _close(_emitted_transforms(body)[rot][1], [0., 1., 0., -1., 0., 0.])
     assert f"{rot}, 1, 1." in body and "local axes (a rectangular *TRANSFORM)" in rep.text()
-    assert rep.n_warnings == 0
+    assert held_warnings(rep) == 0
 
 
 def test_transform_spherical_rigid_example():
@@ -19038,9 +19072,9 @@ def test_default_amplitude_ramps_displacement_bcs_where_ccx_steps_them():
     for step, proc, ramped, head in (
             ("*Step", "*Static", False, "*STEP\n"),
             ("*Step, amplitude=STEP", "*Static", True, "*STEP, AMPLITUDE=STEP\n"),
-            ("*Step", "*Dynamic", True, "*STEP, AMPLITUDE=STEP\n"),
+            ("*Step", "*Dynamic", True, "*STEP, INC=300, AMPLITUDE=STEP\n"),
             ("*Step", "*Dynamic, application=QUASI-STATIC", False, "*STEP, AMPLITUDE=RAMP\n"),
-            ("*Step, amplitude=RAMP", "*Dynamic", False, "*STEP, AMPLITUDE=RAMP\n"),
+            ("*Step, amplitude=RAMP", "*Dynamic", False, "*STEP, AMPLITUDE=RAMP, INC=300\n"),
             ("*Step", "*Visco, cetol=0.001", True, "*STEP, AMPLITUDE=STEP\n"),
             ("*Step", "*Coupled temperature-displacement", True, "*STEP, AMPLITUDE=STEP\n"),
             ("*Step", "*Coupled temperature-displacement, steady state", False, "*STEP\n"),
@@ -19075,11 +19109,11 @@ def test_default_amplitude_ramp_only_where_it_changes_something():
                                        "TOP, 3, 3\n6, 1, 3\n8, ENCASTRE\n1, ENCASTRE\n*End Step\n"
                                        "*Step\n*Dynamic\n0.1, 1.\n*Boundary\n6, 1, 2\n*End Step\n")
     s1, s2, s3 = (_without_output("*STEP" + _step(body, k)) for k in (1, 2, 3))
-    assert s1.startswith("*STEP, AMPLITUDE=STEP\n") and \
+    assert s1.startswith("*STEP, INC=300, AMPLITUDE=STEP\n") and \
         f"{RAMP}\nTOP, 3, 3, 0.1\n*BOUNDARY\n1, 1, 3\n6, 1, 2\n" in s1
-    assert s2.startswith("*STEP, AMPLITUDE=STEP\n") and \
+    assert s2.startswith("*STEP, INC=300, AMPLITUDE=STEP\n") and \
         f"{RAMP}\nTOP, 3, 3\n*BOUNDARY\n6, 1, 2\n{RAMP}\n6, 3, 3\n8, 1, 3\n*BOUNDARY\n1, 1, 3\n" in s2
-    assert s3.startswith("*STEP\n") and "*BOUNDARY\n6, 1, 2\n" in s3 and RAMP not in s3
+    assert s3.startswith("*STEP, INC=300\n") and "*BOUNDARY\n6, 1, 2\n" in s3 and RAMP not in s3
     # the card's OP=NEW goes with its first piece; a midside node of an upgraded beam ramps
     # with the end node that moves it (the card's own interpolation, kept in one piece)
     deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=BEAM\n1, 1, 2\n"
@@ -19169,7 +19203,7 @@ def test_default_amplitude_on_transformed_nodes():
                                          "*Dynamic\n0.1, 1.\n*Boundary\nTOP, 1, 1, 0.03\n*End Step\n")
     s1, s2, s3 = (_without_output("*STEP" + _step(body, k)) for k in (1, 2, 3))
     assert f"{RAMP}\nTOP, 1, 1, 0.01\nTOP, 2, 2\n" in s1
-    assert s2.startswith("*STEP\n") and "*BOUNDARY\nTOP, 3, 3, -0.005\nTOP, 1, 1, 0.02\n" in s2
+    assert s2.startswith("*STEP, INC=300\n") and "*BOUNDARY\nTOP, 3, 3, -0.005\nTOP, 1, 1, 0.02\n" in s2
     assert f"{RAMP}\nTOP, 1, 1, 0.03\n" in s3            # DOF 1 had a BC: ccx ramps from it
     text = rep.text()
     assert "zero displacement BCs in that step are written ramped too" in text
@@ -25562,7 +25596,7 @@ def test_quadratic_membrane_output_distributions_and_shared_supports():
                                   "*Membrane Section, elset=SKIN, material=M\n0.01\n" + QM_STEP)
     assert "2 node(s) held by a *BOUNDARY take forces through *EQUATIONs (quadratic membrane " \
         "solid nodes)" in rep.text()
-    assert not conv.reduced_physics and rep.n_warnings == 0
+    assert not conv.reduced_physics and held_warnings(rep) == 0
 
 
 def test_nine_node_membranes_lose_their_centre_node():
@@ -28010,13 +28044,17 @@ def test_static_then_heat_transfer_run_type():
     for text in (cube + ic + static + heat, cube + heat + static):
         out, _, rep = convert_str(text)
         assert "ABQ2CCX_INITIAL_T" not in out, text
-    # an S4 strip with rotational BCs: the stop warned
+    # an S4 strip with rotational BCs: ccx iterates the static step (test_linear_step_before_an_iterated_one),
+    # but not a frequency step, which stops the heat step: warned
     strip = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=S4, elset=E\n"
              "1, 1, 2, 3, 4\n*Material, name=M\n*Elastic\n1000., 0.\n*Conductivity\n50.\n*Shell Section, "
              "elset=E, material=M\n0.01\n*Boundary\n1, 1, 6\n4, 1, 6\n")
-    warn = "ccx writes those as mean-rotation MPCs and stops"
-    _, _, rep = convert_str(strip + static.replace("7, 3", "3, 3") + heat)
-    assert warn in " ".join(rep.text().split()), rep.text()
+    made = "*MATERIAL, NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n"
+    out, _, rep = convert_str(strip + static.replace("7, 3", "3, 3") + heat)
+    assert made in out and "meanrotmpc" not in rep.text(), rep.text()
+    out, _, rep = convert_str(strip.replace("*Conduct", "*Density\n1.\n*Conduct") + "*Step\n*Frequency\n2,\n*End Step\n" + heat)
+    assert made not in out and "*HEAT TRANSFER (step 2) after the *FREQUENCY step 1: ccx stops at it" in \
+        " ".join(rep.text().split()), rep.text()
     # not after a step ccx solves through its nonlinear solver (NLGEOM, *DYNAMIC: ccx runs the
     # heat step then; PR #35 review), nor without a mechanical step before the heat step
     for text in (strip + static.replace("*Step\n", "*Step, nlgeom\n").replace("7, 3", "3, 3") + heat,
@@ -28024,10 +28062,10 @@ def test_static_then_heat_transfer_run_type():
                  strip + heat, strip + heat + static.replace("7, 3", "3, 3")):
         _, _, rep = convert_str(text)
         assert "meanrotmpc" not in rep.text(), text
-    # a moment on a plain shell node (gen3dforc's mean-rotation MPC) stops it too: warned
+    # a moment on a plain shell node (gen3dforc's mean-rotation MPC) stops it too
     plate = strip.replace("*Boundary\n1, 1, 6\n4, 1, 6\n", "*Boundary\n1, 1, 3\n4, 1, 3\n")
-    _, _, rep = convert_str(plate + static.replace("7, 3, 1.", "2, 5, 0.1") + heat)
-    assert warn in " ".join(rep.text().split()), rep.text()
+    assert made in convert_str(plate + static.replace("7, 3, 1.", "2, 5, 0.1") + heat)[0]
+    assert made not in convert_str(plate + static.replace("7, 3, 1.", "2, 3, 0.1") + heat)[0]
 
 
 def test_heat_transfer_run_gets_a_static_card_for_its_knots():
@@ -32805,7 +32843,7 @@ def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
     assert "** abq2ccx: unknown keyword *BOUNDRY: commented out\n** *BOUNDRY\n" in body
     assert rep.n_commented == 1 and "no CalculiX equivalent" not in rep.text()
     # one warning, its own; beside other reduced physics the summary names it too
-    assert rep.n_warnings == 1 and "Reduced physics" not in rep.text(), rep.text()
+    assert held_warnings(rep) == 1 and "Reduced physics" not in rep.text(), rep.text()
     both = convert_str(deck.replace("*Step\n", "*Include, input=nowhere.inc\n*Step\n"))[2]
     assert both.n_warnings >= 3 and "Reduced physics" in both.text(), both.text()
     # a keyword Abaqus has that ccx lacks is not unknown; a card of an instance is flagged too
@@ -32823,7 +32861,7 @@ def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
             code, err, out = _cli([path, "--json"] + extra)
             doc = json.loads(out)
             assert code == want and doc["exit_code"] == want and not doc["ok"], (extra, code)
-            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 1
+            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 2
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -40561,7 +40599,7 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
         eqs = _equation_terms(body)
         ends, least, most = _ccx_cascade(eqs)
         assert ends is not None and least > 1e-3 and most < 100, (one, ends, least, most)
-        assert max(map(len, eqs)) < 60 and not conv.reduced_physics and "[WARN" not in rep.text()
+        assert max(map(len, eqs)) < 60 and not conv.reduced_physics and held_warnings(rep) == 0
     # 36, 49 and 81 nodes a surface: the circle ran through the MPC that ccx makes for the joined
     # reference node, a member of the link's *RIGID BODY, which the check did not see (36 nodes:
     # 100 % off, 81: 63 %, no message)
@@ -40574,7 +40612,7 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
             assert any(eq[0][:2] == ((9001 if "9001, 9002" in link else 9002), 1) for eq in mpcs)
             ends, least, most = _ccx_cascade(mpcs)
             assert ends is not None and least > 1e-3, (n, link, ends, least)
-            assert not conv.reduced_physics and "[WARN" not in rep.text()
+            assert not conv.reduced_physics and held_warnings(rep) == 0
     # the same constraints as the two couplings' own: on 25 nodes a surface, written out here
     for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
         deck, surface = _facing_plates(4, link, one)
@@ -41026,7 +41064,7 @@ def test_condition_on_a_node_that_a_connector_and_an_mpc_beam_share():
         deck = deck.replace("*MPC\nBEAM, {}, {}\n".format(*ends), "")
         body, conv, rep = convert_str(deck)
         ok, ranks = _same_constraints(body, rows + [{(n, d): 1.0} for n, ds in held.items() for d in ds], coupled, True)
-        assert ok and not conv.reduced_physics and "[WARN" not in rep.text(), (first, second, held, ranks)
+        assert ok and not conv.reduced_physics and held_warnings(rep) == 0, (first, second, held, ranks)
     text = convert_str(deck.replace("*BOUNDARY\n", "*BOUNDARY\n902, 1, 1, 0.01\n"))[2].text()
     assert "node 902 DOF 1" in text and "an *MPC BEAM (its first node)" in text, text
 
@@ -41048,7 +41086,7 @@ def test_rotation_tie_without_a_free_dof_is_flagged():
     _, conv, rep = convert_str(deck.format("*BOUNDARY\n1, 1, 3\n2, 2, 3\n4, 3\n"))
     assert flag in conv.reduced_physics and "the BC governs it" not in rep.text()
     body, conv, rep = convert_str(deck.format(""))
-    assert not conv.reduced_physics and "[WARN" not in rep.text()
+    assert not conv.reduced_physics and held_warnings(rep) == 0
     assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
 
 
@@ -42105,6 +42143,267 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def test_linear_step_before_an_iterated_one():
+    # ccx stops at the first step it iterates after one it solved linearly where shells or beams have
+    # rotational BCs or moments, or trusses move ('MPC has wrong number of terms'): an unused material with
+    # *PLASTIC makes it iterate the linear step too; where a *FREQUENCY or *BUCKLE step is the cause, or a
+    # *DYNAMIC step stops, knot beams on those nodes; trusses there: a warning
+    def deck(typ, steps, clamp="1, 1, 6\n", extra=""):
+        sec = ("*Solid Section, elset=E, material=M\n1.\n" if typ[0] == "T" else
+               "*Beam Section, elset=E, material=M, section=rect\n1., 1.\n0., 1., 0.\n")
+        load = "*Cload\n3, 1, 1.\n*End Step\n"
+        cards = {"S": "*Step\n*Static\n" + load, "N": "*Step, nlgeom\n*Static\n" + load, "O": "*Step, nlgeom=no\n*Static\n" + load,
+                 "P": "*Step, perturbation\n*Static\n" + load, "D": "*Step\n*Dynamic\n0.1, 1.\n" + load,
+                 "F": "*Step\n*Frequency\n1,\n*End Step\n", "X": "*Step\n*Dynamic, explicit\n, 1e-3\n" + load,
+                 "B": "*Step\n*Buckle\n1,\n" + load}
+        return ("*Node\n1, 0., 0., 0.\n2, 10., 0., 0.\n3, 20., 0., 0.\n*Element, type=" + typ + ", elset=E\n1, 1, 2\n"
+                "2, 2, 3\n*Material, name=M\n*Elastic\n1000., 0.\n*Density\n1.\n" + sec + extra + "*Boundary\n" + clamp +
+                "".join(cards[c] for c in steps))
+
+    def run(*args, **kw):
+        body, conv, rep = convert_str(deck(*args, **kw))
+        hit = re.search(r"\(step (\d)\) after the \*([A-Z]+) step (\d): ccx stops at it", " ".join(rep.text().split()))
+        return ("NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n*STEP\n" in body or
+                bool(conv.summary().knot_beams) and "knots"), hit and hit.groups()
+    assert run("B31", "SN") == run("B31", "SSN") == run("B31", "PN") == run("B31", "SNS") == (True, None)
+    # (nothing to cure: no step iterates, the first one does, or no rotation is held)
+    for steps in ("S", "SS", "N", "NN", "NS", "SD", "SF", "DN", "DFN"):
+        assert run("B31", steps) == (False, None), steps
+    assert run("B31", "SN", clamp="1, 1, 3\n3, 1, 3\n") == (False, None)
+    for steps in ("FN", "SFN", "SBN", "NFN", "SNFN", "ND", "SND"):
+        assert run("B31", steps) == ("knots", None), steps
+        assert run("B31", steps, clamp="1, 1, 3\n3, 1, 3\n") == (False, None), steps
+    # not in a deck with an explicit step, whose solver stops on knot beams
+    assert run("B31", "FNX") == (False, ("2", "FREQUENCY", "1"))
+    # trusses: the nodes that move
+    held = "1, 1, 3\n2, 1, 3\n3, 1, 3\n"
+    assert run("T3D2", "SN", clamp="1, 1, 3\n2, 2, 3\n3, 2, 3\n") == (True, None)
+    assert run("T3D2", "SN", clamp=held) == (False, None) and run("T3D2", "SD", clamp=held) == (True, None)
+    loose = "1, 1, 3\n2, 2, 3\n3, 2, 3\n"
+    for steps, stop in (("FN", ("2", "FREQUENCY", "1")), ("NFN", ("3", "FREQUENCY", "2")), ("SD", ("2", "STATIC", "1")),
+                        ("DD", ("2", "DYNAMIC", "1")), ("D", None), ("DN", None)):
+        assert run("T3D2", steps, clamp=loose) == (False, stop), steps
+    assert run("T3D2", "SN", clamp=held.replace("3, 1, 3", "3, 1, 3, 0.1")) == (True, None)
+    # a second conversion reports each thing once, and the note says why
+    body, conv, rep = convert_str(deck("B31", "SN"))
+    assert body.count("\n*PLASTIC\n") == 1 and rep.text().count("Step 1 (no NLGEOM): ccx iterates it here") == 1
+    assert not conv.reduced_physics and conv._solver_steps[0] == "a *STATIC step the converter makes ccx iterate"
+    # a moment turns the mean rotation finitely in the iterated linear step: said
+    body, conv, rep = convert_str(deck("B31", "SN", extra="*Nset, nset=TIP\n3,\n").replace("3, 1, 1.\n", "TIP, 5, 1.\n"))
+    assert "without NLGEOM: ccx turns them with the finite rotation" in " ".join(rep.text().split()) and conv.reduced_physics
+
+
+def test_implicit_dynamic_gets_abaqus_maximum_increment():
+    # Abaqus caps an automatic implicit increment at the period / 100, / 10 with contact in the model or
+    # MODERATE DISSIPATION (measured in Abaqus 2026); ccx has no limit.  INC= grows by the increments this can add
+    def step(card, line="0.001, 2.\n", inc="", model=HEX + STEEL):
+        body, _, rep = convert_str(model + f"*Step{inc}\n{card}\n{line}*Cload\n5, 3, 1.\n*End Step\n")
+        return "*STEP" + _step(body, 1).split("*CLOAD")[0], " ".join(rep.text().split())
+    s, text = step("*Dynamic")
+    assert s == "*STEP, INC=300\n*DYNAMIC\n0.001, 2., , 0.02\n" and "0.02 written, Abaqus' default" in text
+    assert step("*Dynamic", inc=", inc=5000")[0].startswith("*STEP, INC=5200\n")
+    assert step("*Dynamic", "0.5, 2., 1e-6\n")[0].endswith("\n0.02, 2., 1e-6, 0.02\n")      # (Abaqus cuts it too)
+    assert step("*Dynamic, application=MODERATE DISSIPATION")[0] == \
+        "*STEP, INC=120\n*DYNAMIC, ALPHA=-0.3333\n0.001, 2., , 0.2\n"
+    # a maximum given, a fixed increment, a quasi-static or an explicit step: as they are
+    assert step("*Dynamic", "0.001, 2., , 0.5\n")[0] == "*STEP\n*DYNAMIC\n0.001, 2., , 0.5\n"
+    assert step("*Dynamic, direct")[0] == "*STEP\n*DYNAMIC, DIRECT\n0.001, 2.\n"
+    assert "\n0.001, 2.\n" in step("*Dynamic, application=QUASI-STATIC")[0]
+    assert "INC=10000000" in step("*Dynamic, explicit", ", 2.\n")[0] and "0.02" not in step("*Dynamic, explicit", ", 2.\n")[0]
+    # contact in the model: MODERATE DISSIPATION is the default
+    contact = HEX + STEEL + ("*Node\n11, 0., 0., 1.5\n12, 1., 0., 1.5\n13, 1., 1., 1.5\n14, 0., 1., 1.5\n15, 0., 0., 2.5\n"
+                             "16, 1., 0., 2.5\n17, 1., 1., 2.5\n18, 0., 1., 2.5\n*Element, type=C3D8, elset=UP\n"
+                             "11, 11, 12, 13, 14, 15, 16, 17, 18\n*Solid Section, elset=UP, material=STEEL\n*Surface, name=A1\nEALL, S2\n"
+                             "*Surface, name=B1\nUP, S1\n*Surface Interaction, name=I\n*Surface Behavior\n*Contact Pair, interaction=I\nB1, A1\n")
+    s, text = step("*Dynamic", model=contact)
+    # (ccx's own damping stays: it can stop on contact with more; said)
+    assert s == "*STEP, INC=120\n*DYNAMIC\n0.001, 2., , 0.2\n" and "with more numerical damping than ccx's default" in text
+    assert "ALPHA=-0.1\n0.001, 2., , 0.2\n" in step("*Dynamic, alpha=-0.1", model=contact)[0]
+
+
+def test_model_that_nothing_holds_is_warned():
+    # ccx gives a static model without supports displacements of 1e15 and exits 0: the rigid body modes that the BCs in
+    # force, equations and grounded springs leave are named
+    def loose(bc, step="*Static\n", model=HEX + STEEL, more=""):
+        _, _, rep = convert_str(model + bc + f"*Step\n{step}*Cload\n5, 3, 1.\n*End Step\n" + more)
+        m = re.search(r"Nothing stops the model from (.*?) in (steps? .*?): no", " ".join(rep.text().split()))
+        return m and m.groups()
+    everything = "moving along x, moving along y, moving along z, turning about x, turning about y and turning about z"
+    assert loose("") == loose("", "*Buckle\n1,\n") == (everything, "step 1")
+    assert loose("", "*Dynamic\n0.01, 1.\n") is None and loose("", "*Frequency\n1,\n") is None
+    # (three nodes in statically determinate supports hold a cube; a missing one is named)
+    assert loose("*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n") is None
+    assert loose("*Boundary\n1, 1, 3\n2, 3\n4, 3\n") == ("turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 3\n") == ("turning about x, turning about y and turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 3\n2, 3\n4, 3\n*Transform, nset=N7\n0., 1., 0., -1., 0., 0.\n*Nset, nset=N7\n7,\n"
+                 "*Boundary\n7, 1\n") is None
+    # in the step they act in, an OP=NEW step that releases them included
+    held = "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n"
+    more = "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 3\n*End Step\n"
+    assert loose(held, more=more) == ("turning about x, turning about y and turning about z", "step 2")
+    # an equation that a rigid motion does not satisfy, and a grounded spring, hold; one between nodes does not
+    base = "*Boundary\n1, 1, 3\n2, 3\n4, 3\n"
+    assert loose("*Equation\n1\n7, 1, 1.\n" + base) is None
+    assert loose("*Equation\n2\n7, 1, 1., 6, 1, 1.\n" + base) is None
+    assert loose("*Equation\n2\n7, 1, 1., 3, 1, -1.\n" + base) == ("turning about z", "step 1")
+    assert loose("*Element, type=SPRING1, elset=K\n90, 7\n*Spring, elset=K\n1\n5.\n" + base) is None
+    # plane and axisymmetric models, a pinned beam (its turn about its own line is no motion of a node)
+    quad = ("*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n5, 1., 1.\n*Element, type={}, elset=E\n1, 1, 2, 3, 5\n*Solid Section, elset=E, "
+            "material=M\n1.\n*Material, name=M\n*Elastic\n1000., 0.3\n")
+    assert loose("*Boundary\n1, 1, 2\n", model=quad.format("CPS4")) == ("turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 2\n2, 2\n", model=quad.format("CPE4")) is None
+    assert loose("*Boundary\n1, 1\n", model=quad.format("CAX4")) == ("moving along y", "step 1")
+    assert loose("*Boundary\n1, 2\n", model=quad.format("CAX4")) is None
+    beam = ("*Node\n1, 0., 0., 0.\n5, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=E\n1, 1, 5\n2, 5, 3\n*Beam Section, "
+            "elset=E, material=M, section=rect\n.1, .1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n")
+    assert loose("*Boundary\n1, 1, 3\n3, 1, 3\n", model=beam) is None and loose("*Boundary\n1, 1, 6\n", model=beam) is None
+
+
+def test_blank_initial_increment_is_warned():
+    # ccx reads a blank or zero initial increment as 0 and stops; Abaqus 2026 rejects such a *DYNAMIC step
+    thermal = HEX + STEEL.replace("*Density", "*Conductivity\n50.\n*Specific Heat\n1.\n*Density")
+    def run(card, line):
+        body, _, rep = convert_str(thermal + f"*Step\n{card}\n{line}\n*End Step\n")
+        return body, " ".join(rep.text().split())
+    for card in ("*Dynamic", "*Dynamic, direct", "*Visco, cetol=1.", "*Heat Transfer, deltmx=5.", "*Coupled Temperature-Displacement, deltmx=5."):
+        for line in (", 1.", "0., 1."):
+            assert "without an initial time increment (blank or 0): ccx reads 0 and stops" in run(card, line)[1], (card, line)
+        assert "initial time increment" not in run(card, "0.1, 1.")[1], card
+    assert "Abaqus 2026 rejects the step" in run("*Dynamic", ", 1.")[1] and "Abaqus 2026" not in run("*Visco, cetol=1.", ", 1.")[1]
+    assert "initial time increment" not in run("*Dynamic, explicit", ", 1.")[1] + run("*Static", ", 1.")[1]
+    # a steady state does not depend on it: the period
+    body, text = run("*Heat Transfer, steady state", ", 2.")
+    assert "\n2., 2.\n" in body and "[WARNING]" not in text and "steady-state solution does not depend on it" in text
+
+
+def test_springs_and_gaps_iterate_only_where_the_rest_of_the_model_allows():
+    # review of PR 106: iterated, beams and trusses gave other frequencies or stopped in a later step, frame corners
+    # and rigid bodies turned finitely, and a SPRING1 that stiffens never converged: such decks stay linear, flagged
+    made = "NAME=ABQ2CCX_ITERATE"
+    gap = ("*Node\n90, 0., 0., -10.\n91, 0., 0., -11.\n*Element, type=GAPUNI, elset=G\n90, 91, 90\n*Gap, elset=G\n5., 0., 0., 1.\n"
+           "*Boundary\n91, 1, 3\n90, 1, 3\n")
+    mat = "*Material, name=M\n*Elastic\n1000., 0.\n*Density\n1.\n"
+    line = ("*Node\n1, 0., 0., 0.\n2, 10., 0., 0.\n3, 20., 0., {}\n*Element, type={}, elset=E\n1, 1, 2\n2, 2, 3\n" + mat)
+    beam = "*Beam Section, elset=E, material=M, section=rect\n1., 1.\n0., 1., 0.\n*Boundary\n1, 1, 6\n"
+    straight, corner = line.format("0.", "B31") + beam, line.format("10.", "B31") + beam
+    truss = line.format("0.", "T3D2") + "*Solid Section, elset=E, material=M\n1.\n*Boundary\n1, 1, 3\n2, 2, 3\n3, 2, 3\n"
+    load = "*Cload\n3, 1, 1.\n*End Step\n"
+    static, freq = "*Step\n*Static\n" + load, "*Step\n*Frequency\n1,\n*End Step\n"
+    buckle, dyn, nl = "*Step\n*Buckle\n1,\n" + load, "*Step\n*Dynamic\n0.1, 1.\n" + load, "*Step, nlgeom\n*Static\n" + load
+
+    def run(deck, want, what="gap elements that never close"):
+        body, conv, rep = convert_str(deck)
+        assert (made in body) == want and any(what in r for r in conv.reduced_physics) == (not want), (deck[-300:], conv.reduced_physics)
+        return rep.text()
+    for model in (straight, truss):
+        run(model + gap + static, True)
+        for later in (freq, buckle, dyn, static + freq):
+            text = run(model + gap + static + later, False)
+            assert text.count("gap element(s) (e.g. element 90)") == 1
+    run(corner + gap + static, False)
+    solid = HEX + STEEL + "*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n" + gap
+    for later in ("", freq, dyn, nl):
+        run(solid + static.replace("3, 1", "7, 1") + later.replace("3, 1", "7, 1"), True)
+    # a rigid body: linear equations in a deck without NLGEOM, RIGID MPCs that turn before an NLGEOM step
+    rigid = solid + "*Node\n50, 0.5, 0.5, 2.\n*Nset, nset=TOP5\n5, 6, 7, 8\n*Rigid Body, ref node=50, tie nset=TOP5\n"
+    turn = static.replace("3, 1", "50, 5")
+    run(rigid + turn, True)
+    run(rigid + turn + nl.replace("3, 1", "50, 1"), False)
+    # tables: SPRING1 / SPRING2 near the slope at zero; a falling SPRINGA; one on a node nothing else holds
+    spring = solid.replace("*Boundary", "*Element, type={}, elset=K\n60, {}\n*Spring, elset=K, nonlinear\n{}\n{}*Boundary", 1)
+    stop, soft = "-100., -1.5\n-1., -.5\n0., 0.\n1., .5\n100., 1.5\n", "-4., -3.\n-2., -1.\n0., 0.\n2., 1.\n4., 3.\n"
+    ends = {"SPRING1": ("7", "3"), "SPRING2": ("7, 91", "3, 3"), "SPRINGA": ("7, 91", "")}
+    s7 = static.replace("3, 1", "7, 1")
+
+    def table(typ, pts, want, deck=spring):
+        body, conv, rep = convert_str(deck.format(typ, *ends[typ], pts).replace(gap, gap.split("*Element")[0] + "*Boundary\n91, 1, 3\n90, 1, 3\n") + s7)
+        assert (made in body) == want and any("initial slope" in r for r in conv.reduced_physics) == (not want), (typ, pts)
+    for typ in ("SPRING1", "SPRING2"):
+        table(typ, stop, False)
+        table(typ, soft, True)
+        table(typ, "-2.1, -3.\n-2., -1.\n0., 0.\n2., 1.\n2.1, 3.\n", False)
+    table("SPRINGA", stop, True)
+    table("SPRINGA", "-1., -3.\n-2., -1.\n0., 0.\n2., 1.\n1., 3.\n", False)
+    alone = ("*Node\n1, 0., 0., 0.\n2, -10., 0., 0.\n*Element, type=SPRINGA, elset=K\n1, 1, 2\n*Spring, elset=K, nonlinear\n\n"
+             "-75., -1.\n-50., -.5\n0., 0.\n50., .5\n75., 1.\n*Boundary\n1, 2, 3\n2, 1, 3\n*Step{}\n*{}\n0.1, 1.\n*Cload\n1, 1, {}\n*End Step\n")
+    for args, want in ((("", "Static", "60."), True), (("", "Static", "80."), False), (("", "Visco", "60."), False),
+                       ((", amplitude=step", "Static", "60."), False)):
+        assert (made in convert_str(alone.format(*args))[0]) == want, args
+
+
+def test_dynamic_steps_and_carried_nlgeom_between_steps_that_stop():
+    # review of PR 106: ccx makes the mean-rotation MPCs anew for a *DYNAMIC step, so nothing is needed for the steps after
+    # it (iterated, B32 stopped there); NLGEOM carries on to a step whose card does not repeat it
+    deck = ("*Node\n1, 0., 0., 0.\n2, 10., 0., 0.\n3, 20., 0., 0.\n*Element, type={}, elset=E\n1, 1, 2{}\n*Material, name=M\n*Elastic\n"
+            "1000., 0.\n*Density\n1.\n{}{}")
+    beam = "*Beam Section, elset=E, material=M, section=rect\n1., 1.\n0., 1., 0.\n*Boundary\n1, 1, 6\n"
+    load = "*Cload\n3, 3, 1.\n*End Step\n"
+    static, nl, dyn = "*Step\n*Static\n" + load, "*Step, nlgeom\n*Static\n" + load, "*Step\n*Dynamic\n0.1, 1.\n" + load
+    for steps in (static + dyn + static, static + dyn + nl):
+        body, conv, rep = convert_str(deck.format("B32", ", 3", beam, steps))
+        assert "ABQ2CCX_ITERATE" not in body and not conv.summary().knot_beams and "ccx stops at it" not in rep.text()
+    for between in ("*Step\n*Frequency\n1,\n*End Step\n", "*Step\n*Buckle\n1,\n" + load):
+        body, conv, rep = convert_str(deck.format("B31", "\n2, 2, 3", beam, nl + between + static))
+        assert sorted(conv.summary().knot_beams) == [1] and body.count("*STEP, NLGEOM") == 2
+    # trusses stop at a *DYNAMIC step after another; not with a *TRANSFORM, but for a linear first step
+    truss = "*Solid Section, elset=E, material=M\n1.\n{}*Boundary\n1, 1, 3\n2, 2, 3\n3, 2, 3\n"
+    turned = "*Nset, nset=N1\n1,\n*Transform, nset=N1\n0., 1., 0., -1., 0., 0.\n"
+    for tr, want in (("", True), (turned, False)):
+        text = convert_str(deck.format("T3D2", "\n2, 2, 3", truss.format(tr), (nl + dyn).replace("3, 3, 1.", "3, 1, 1.")))[2].text()
+        assert ("ccx stops at it" in " ".join(text.split())) == want
+    explicit = nl + dyn.replace("*Dynamic\n0.1, 1.", "*Dynamic, explicit\n, 1e-3")
+    text = convert_str(deck.format("T3D2", "\n2, 2, 3", truss.format(""), explicit.replace("3, 3, 1.", "3, 1, 1.")))[2].text()
+    assert "ccx can stop at it" in " ".join(text.split())
+
+
+def test_loose_model_on_a_pin_or_twisted_about_its_line_is_warned():
+    # the rotations of a node held in all six DOFs turn nothing where only an *MPC PIN or a JOIN joins it to the model,
+    # and the model turns about the node it is pinned at; beams on one line can turn about it
+    turning = "from turning about x, turning about y and turning about z in step 1"
+    held = "*Node\n100, 0.5, 0.5, 4.\n{}*Boundary\n100, 1, 6\n*Step\n*Static\n*Cload\n5, 3, 1.\n*End Step\n"
+    join = "*Element, type=CONN3D2, elset=J\n77, 100, 7\n*Connector Section, elset=J\nJOIN,\n"
+    for link in ("*MPC\nPIN, 7, 100\n", join):
+        assert turning in " ".join(convert_str(HEX + STEEL + held.format(link))[2].text().split()), link
+    assert "Nothing stops" not in convert_str(HEX + STEEL + held.format("*MPC\nBEAM, 7, 100\n"))[2].text()
+    beam = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=E\n1, 1, 2\n2, 2, 3\n*Beam Section, elset=E, "
+            "material=M, section=rect\n.1, .1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n*Boundary\n1, 1, 3\n3, 1, 3\n"
+            "*Step\n*Static\n*Cload\n2, {}, 1.\n*End Step\n")
+    assert "from turning about x in step 1" in " ".join(convert_str(beam.format(4))[2].text().split())
+    assert "Nothing stops" not in convert_str(beam.format(3))[2].text()
+
+
+def test_spring_to_a_held_node_is_no_spring_alone():
+    # re-review of PR 106: the held end of a SPRINGA counted as a node nothing else holds, so a tension-only table, an
+    # *AMPLITUDE or a *VISCO step kept the model linear (-0.177 for -1.506 on a brick cantilever)
+    made = "NAME=ABQ2CCX_ITERATE"
+    deck = (HEX + STEEL + "*Node\n90, 1., 1., -5.\n91, 0., 0., -5.\n92, 5., 0., -5.\n*Element, type=SPRINGA, elset=K\n60, 90, 7\n*Spring, elset=K, "
+            "nonlinear\n\n{}{}*Amplitude, name=A\n0., 0., 1., 1.\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n{}*Step\n*{}\n0.1, 1.\n"
+            "*Cload{}\n7, 3, 20.\n*End Step\n")
+    slack, stop = "0., -9.\n0., 0.\n100., 1.\n", "-100., -1.5\n-1., -.5\n0., 0.\n1., .5\n100., 1.5\n"
+    held = "90, 1, 3\n"
+    # (another spring on the same ground, whose other end is loose, is not joined to this one)
+    loose = "*Element, type=SPRINGA, elset=L\n61, 90, 91\n*Spring, elset=L\n\n5.\n"
+    for args in ((slack, "", held, "Static", ""), (stop, "", held, "Static", ", amplitude=A"), (stop, "", held, "Visco", ""),
+                 (slack, loose, held + "91, 1, 2\n", "Static", "")):
+        body, conv, _ = convert_str(deck.format(*args))
+        assert made in body and not conv.reduced_physics, args
+    # held in some directions only, or released in a later step: it can move
+    part = deck.format(slack, "", "90, 1, 2\n", "Static", "")
+    freed = deck.format(slack, "", held, "Static", "") + "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n*End Step\n"
+    chain = deck.format(slack, "*Element, type=SPRINGA, elset=L\n61, 91, 90\n*Spring, elset=L\n\n5.\n", "91, 1, 3\n90, 1, 2\n", "Static", "")
+    for text in (part, freed, chain):
+        body, conv, rep = convert_str(text)
+        assert made not in body and any("initial slope" in r for r in conv.reduced_physics), text
+        assert "With NLGEOM on the step ccx can stop on this table" in " ".join(rep.text().split())
+    # a SPRING1 bump stop to the ground: NLGEOM is no way out
+    one = deck.format(stop, "", held, "Static", "").replace("SPRINGA, elset=K\n60, 90, 7", "SPRING1, elset=K\n60, 7").replace(
+        "nonlinear\n\n", "nonlinear\n3\n")
+    body, conv, rep = convert_str(one)
+    text = " ".join(rep.text().split())
+    assert made not in body and "NLGEOM on the step does not help" in text and "as a SPRINGA to a held node" in text
+    assert "makes ccx follow the table" not in text
 
 
 if __name__ == "__main__":
