@@ -59556,6 +59556,28 @@ class _PostPasses:
                              f"2.5 after a 0.5 modal dynamic step where Abaqus reads 2.0).")
         return deck.edited()
 
+    def _warn_undefined_amplitudes(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn of the cards that name an amplitude the deck does not define: ccx stops at the
+        first ('nonexistent amplitude', exit 201; probed on every card that takes one), and so does
+        Abaqus.  One the converter commented out is warned of there (_amplitude_out)."""
+        known = {b.uparam("NAME") for b in list(blocks) + deck.cards if b.keyword == "AMPLITUDE"} | \
+            {"", self.CCX_RAMP}
+        users: "OrderedDict[str, List[str]]" = OrderedDict()
+        for c in deck.cards:
+            if c.opaque or c.keyword in ("AMPLITUDE", "STEP"):
+                continue
+            for k in c.params:
+                if k.endswith("AMPLITUDE") and c.params[k] and c.params[k].strip().upper() not in known:
+                    users.setdefault(c.params[k].strip(), []).append(f"*{c.keyword}" + (
+                        "" if k == "AMPLITUDE" else f", {k}") + (f" in step {c.step}" if c.step > 0 else ""))
+        for name, cards in users.items():
+            cards = dedup(cards)
+            self.report.warn(f"AMPLITUDE={name} is not defined in the deck ({', '.join(cards[:4])}"
+                             f"{', ...' if len(cards) > 4 else ''}): ccx stops at the first card that names "
+                             f"it ('nonexistent amplitude'), as Abaqus does. Add the *AMPLITUDE, or correct the "
+                             f"name.")
+            self._reduces(f"undefined amplitude {name} (ccx stops)")
+
     def _keep_body_loads(self, deck: EmittedDeck) -> EmittedDeck:
         """ccx 2.23 aborts (SIGABRT: it frees its body-load table twice) at the end of a step
         that holds no *DLOAD body load (GRAV, CENTRIF, NEWTON) once an earlier step held one,
@@ -63930,6 +63952,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._initial_gradients_back(deck)   # after the audit: the initial state is no load
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
+        self._warn_undefined_amplitudes(blocks, deck)
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
         self._check_223(lambda: self._warn_223_modal_steps(deck))        # (the equations and loads as written)
         self._warn_structural_base_motion(deck)

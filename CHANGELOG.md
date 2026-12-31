@@ -21,6 +21,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Two pressures or heat fluxes on one face, with a film condition between them.** CalculiX
   kept only the second one when a `*FILM` or `*RADIATE` card stood between the two load cards.
   They now add up, as in Abaqus.
+* **A misspelt or missing amplitude is named.** A load or boundary condition on an `*AMPLITUDE`
+  that the deck does not define stops CalculiX. The report now says which name and which cards.
 
 ### Details
 
@@ -41,6 +43,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   flux again (2.5 for 3.0). Where a line after such a card loads a face ccx has in its table,
   the step's `*DLOAD` and `*DFLUX` cards now stand before it (`_loads_before_films`). Check
   `loads_around_films`.
+* **Undefined amplitudes** — a card whose `AMPLITUDE` or `FILM AMPLITUDE` names no `*AMPLITUDE` of the deck
+  stops ccx ("nonexistent amplitude", exit 201) and passed without a word; it is now warned of and
+  flagged, on every card that takes one (`_warn_undefined_amplitudes`).
 
 ## 1.9.0 (December 2026)
 

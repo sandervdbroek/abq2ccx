@@ -42203,6 +42203,27 @@ def test_loads_and_fluxes_before_the_films_of_their_step():
     assert got == ["DFLUX", "FILM", "DFLUX"] and LATER_LOADS in body.split("*STEP")[1]
 
 
+def test_undefined_amplitude_warned_on_every_card():
+    # ccx stops at the first card that names an amplitude the deck lacks ('nonexistent amplitude', probed)
+    heat = ("*Cflux, amplitude={}\n9, 11, 1.\n", "*Dflux, amplitude={}\nE1, BF, 1.\n", "*Film, amplitude={}\nE1, F6, 10., 1.\n",
+            "*Film, film amplitude={}\nE1, F6, 10., 1.\n")
+    model = BAR3.replace("*Elastic", "*Conductivity\n1.\n*Elastic")
+    for cards in ("*Cload, amplitude={}\n9, 1, 1.\n", "*Boundary, amplitude={}\n9, 1, 1, 0.1\n", "*Dload, amplitude={}\nE1, P6, 1.\n",
+                  "*Dload, amplitude={}\nE1, GRAV, 1., 0., 0., 1.\n", "*Dsload, amplitude={}\nSB, P, 1.\n",
+                  "*Dsload, amplitude={}\nSB, TRVEC, 1., 1., 0., 0.\n", "*Temperature, amplitude={}\n9, 1.\n") + heat:
+        proc = "*Heat transfer, steady state\n1., 1.\n" if cards in heat else "*Static\n"
+        for name in ("a", "NOPE"):
+            _, conv, rep = convert_str(model + _load_steps(cards.format(name), proc=proc, head=""))
+            said = "AMPLITUDE=NOPE is not defined in the deck (*" in rep.text()
+            assert said == (name == "NOPE") == any("undefined amplitude NOPE" in w for w in conv.reduced_physics), (cards, name)
+    # not twice: one the converter leaves out itself has its own warning, and the converter's own names are known
+    _, conv, rep = convert_str(BAR3 + "*Amplitude, name=U, definition=USER\n" + _load_steps("*Cload, amplitude=U\n9, 1, 1.\n"))
+    assert "is not defined in the deck" not in rep.text() and conv.reduced_physics
+    _, conv, rep = convert_str(BAR3 + _load_steps("*Cload\n9, 1, 1.\n", "*Step\n*Frequency\n1\n*End Step\n", "*Boundary\n9, 2, 2, 0.1\n",
+                                                  proc="*Dynamic\n0.1, 1.\n"))
+    assert "is not defined in the deck" not in rep.text()
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

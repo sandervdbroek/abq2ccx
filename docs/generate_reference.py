@@ -794,8 +794,8 @@ TRANSLATED = {
     "*AMPLITUDE": "keeps `NAME`/`TIME`/`SHIFTX`/`SHIFTY`; `SCALEX`/`SCALEY` applied to the data; "
         "`SMOOTH STEP` sampled, `EQUALLY SPACED` expanded, `PERIODIC` / `MODULATED` / `DECAY` "
         "sampled over the steps' time (200 points a period), `VALUE=ABSOLUTE` warned, "
-        "`DEFINITION=USER` (Abaqus `UAMP`) commented, naming ccx's `uamplitude.f`. (`*AMP` alias "
-        "accepted.)",
+        "`DEFINITION=USER` (Abaqus `UAMP`) commented, naming ccx's `uamplitude.f`; a card on a "
+        "name the deck does not define is warned of and flagged (ccx stops there). (`*AMP` alias accepted.)",
     "*RESTART": "keeps `WRITE`/`READ`/`FREQUENCY`/`STEP`; other params dropped.",
     "*CONTROLS": "`ANALYSIS=DISCONTINUOUS` → `PARAMETERS=TIME INCREMENTATION` with I0 = 8, IR = 10, "
         "the values Abaqus sets (numerical only); `PARAMETERS=FIELD` for a field other than the "
