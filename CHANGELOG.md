@@ -16,6 +16,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Initial velocities reach shells, beams, trusses, membranes and 2-D elements.** CalculiX
   started such elements at rest, or with a wrong velocity, without a message, unless the deck
   also gave initial temperatures. The converter now writes initial temperatures of 0 with them.
+* **A boundary condition line with its DOFs the wrong way round is reported.** Abaqus stops on
+  `TOP, 3, 1`; CalculiX held nothing and said nothing.
 
 ### Details
 
@@ -25,6 +27,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   ccx leaves the bricks' own nodes at rest. A free element with a velocity of 2 moved by 0 in
   0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
   check `initial_velocity_expanded`.
+- A `*BOUNDARY` line whose last DOF is below its first (`TOP, 3, 1`), on which Abaqus 2026 stops
+  ("The last degree of freedom in a *BOUNDARY definition may not be smaller than the first"), is
+  left out with a warning and reduced physics; ccx ran it and constrained nothing.
 
 ## 1.9.0 (December 2026)
 

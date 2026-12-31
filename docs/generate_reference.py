@@ -326,7 +326,8 @@ TRANSLATED = {
         "a line without one as the DOF line and stops; a `SPRINGA` card's DOF line (Abaqus: blank) "
         "left out. `SPRING1` / `SPRING2` DOFs at a node with a `*TRANSFORM` are Abaqus' local ones, ccx "
         "springs the global DOF → the spring on a new node tied to the local DOF (exact).",
-    "*BOUNDARY": "named types (`ENCASTRE`/`PINNED`/`*SYMM`) expanded to DOFs; `TYPE=VELOCITY`/"
+    "*BOUNDARY": "named types (`ENCASTRE`/`PINNED`/`*SYMM`) expanded to DOFs; a line whose last DOF is "
+        "below its first (`T, 3, 1`) left out, warned and flagged (Abaqus stops on it); `TYPE=VELOCITY`/"
         "`ACCELERATION` → a displacement BC whose generated amplitude integrates the history from "
         "the DOF's state at the step start (continued in later steps that keep it). Without "
         "`AMPLITUDE` a displacement (DOFs 1-6) follows Abaqus, not the procedure's default: "

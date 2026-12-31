@@ -26748,6 +26748,27 @@ def test_boundary_line_with_a_non_numeric_last_dof():
     assert conv._rate_lines(card)[0][1] == []
 
 
+def test_boundary_line_with_a_reversed_dof_range():
+    # Abaqus 2026 stops on "T, 3, 1"; ccx would constrain nothing, without a message
+    def conv_with(card, line="TOP, 3, 1, 0.01"):
+        body, _, rep = convert_str(HEX + (
+            "*NSET, NSET=TOP\n5, 6, 7, 8\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*SOLID SECTION, ELSET=EALL, "
+            f"MATERIAL=M\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n*STEP\n*STATIC\n{card}\n{line}\n"
+            "*CLOAD\n5, 3, 1.\n*END STEP\n"))
+        return body, rep
+    body, rep = conv_with("*BOUNDARY")
+    assert "TOP, 3, 1" not in body and body.count("\n*BOUNDARY") == 1       # (no card without a line)
+    assert "1 *BOUNDARY line(s) give a last DOF below the first (first: 'TOP, 3, 1, 0.01')" in rep.text()
+    assert "('TOP, 1, 3, 0.01')" in rep.text()
+    assert "*BOUNDARY line with its last DOF below the first left out" in rep.reduced
+    body, rep = conv_with("*BOUNDARY", "TOP, 3, 1\n5, 1, 2")
+    assert "TOP, 3, 1" not in body and "\n5, 1, 2" in body
+    # OP=NEW still releases what the card gives no line for
+    assert "\n*BOUNDARY, OP=NEW" in conv_with("*BOUNDARY, OP=NEW")[0]
+    for line in ("TOP, 1, 3", "TOP, 3, 3", "TOP, 3", "TOP, 3, , 0.01"):
+        assert "below the first" not in conv_with("*BOUNDARY", line)[1].text()
+
+
 def test_membrane_mass_copy_and_the_ccx_thermal_steps():
     # a membrane's section DENSITY becomes a material copy unless ccx runs a step in which the
     # copy's heat capacity acts (CCX_THERMAL_PROCS); Abaqus' thermal-electrical step is not one

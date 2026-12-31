@@ -44890,24 +44890,44 @@ class _Loads:
 
     def _bc_dofs_in_range(self, blocks: List[Block]) -> List[Block]:
         """``blocks`` with the DOFs above 30 left out of every *BOUNDARY line (Abaqus numbers
-        its DOFs 1-30), before any planner expands a line's DOF range, per node in places."""
+        its DOFs 1-30), before any planner expands a line's DOF range, per node in places.  A
+        line whose last DOF is below its first (T, 3, 1) goes: Abaqus stops on it (measured on
+        2026), ccx loops from the first to the last and constrains nothing, without a message,
+        and a planner would take the DOFs between them for held (bc_dof_range)."""
         out: List[Block] = []
         cut: List[str] = []
+        backwards: List[Tuple[str, Block]] = []
         for b in blocks:
             if b.keyword != "BOUNDARY":
                 out.append(b)
                 continue
-            data, before = [], len(cut)
+            data, before = [], len(cut) + len(backwards)
             for rec in merged_data_records(b):
                 f = [x.strip() for x in rec]
                 rng = bc_dof_range(f)
+                if rng and len(f) > 2 and f[2] and int(f[2]) < int(f[1]):
+                    backwards.append((", ".join(f), b))
+                    continue
                 if rng and rng[1] > 30:
                     cut.append(", ".join(f))
                     if rng[0] > 30:
                         continue
                     f = [f[0], str(rng[0]), "30"] + f[3:]
                 data.append(", ".join(f))
-            out.append(Block(b.keyword, b.params, data).placed(b) if len(cut) > before else b)
+            if len(cut) + len(backwards) == before:
+                out.append(b)
+            elif data or not backwards or backwards[-1][1] is not b or b.uparam("OP") == "NEW":
+                out.append(Block(b.keyword, b.params, data).placed(b))
+        if backwards:
+            line, b = backwards[0]
+            g = line.split(", ")
+            self.report.warn(f"{len(backwards)} *BOUNDARY line(s) give a last DOF below the first (first: "
+                             f"'{line}'). Abaqus stops on such a line ('THE LAST DEGREE OF FREEDOM IN A "
+                             f"*BOUNDARY DEFINITION MAY NOT BE SMALLER THAN THE FIRST'); ccx would hold "
+                             f"nothing, without a message. Left out: the converted deck does not hold or "
+                             f"move these DOFs. If the DOFs between the two are meant, write the smaller "
+                             f"one first ('{', '.join([g[0], g[2], g[1]] + g[3:])}').", at=b)
+            self._reduces("*BOUNDARY line with its last DOF below the first left out")
         if cut:
             self.report.warn(f"{len(cut)} *BOUNDARY line(s) name DOFs above 30, which Abaqus does "
                              f"not have (first: '{cut[0]}'): those DOFs are left out.")
