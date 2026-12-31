@@ -22,6 +22,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Gap elements close where they should.** A gap element without direction cosines, for which
   Abaqus takes the direction from its two nodes, never closed in CalculiX, without a message. The
   converter now writes the direction. `GAPSPHER` and `GAPCYL` elements close at the right distance too.
+* **Friction on gap elements no longer stops CalculiX.** It has no friction or other contact law
+  for gap elements; the converter comments such cards out and says what is lost.
 
 ### Details
 
@@ -38,6 +40,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   another length than 1 are scaled. Six forms stop at the exact 0.1 instead of moving 0.5. Coincident
   nodes give no direction (warned, reduced physics); so are gaps closed at the start in a step that
   ccx solves linearly, where they could not open again. New check `gap_directions`.
+* **`*FRICTION`, `*SURFACE BEHAVIOR` and `*CONTACT DAMPING` after `*GAP`.** ccx stopped on them
+  ("should be preceded by a *SURFACE INTERACTION card"). Commented out; reduced physics, unless the
+  card asks for the hard, frictionless contact ccx's gaps have. New check `gap_options`.
 
 ## 1.9.0 (December 2026)
 

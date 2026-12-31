@@ -16192,6 +16192,48 @@ class _Mesh:
             out.insert(at, Block("SURFACE INTERACTION", OrderedDict([("NAME", default)]), []))
         return out
 
+    _GAP_OPTIONS = {f"GAP {k}": k for k in ("FRICTION", "SURFACE BEHAVIOR", "CONTACT DAMPING")}
+
+    def _set_gap_options_aside(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` where the *FRICTION, *SURFACE BEHAVIOR and *CONTACT DAMPING cards of a *GAP
+        (Abaqus 2017, "Gap contact elements": nondefault mechanical interactions) go by a keyword of
+        their own (_GAP_OPTIONS): no reader takes them for the last *SURFACE INTERACTION's, and
+        _gap_option comments them out."""
+        out: List[Block] = []
+        gap = False
+        for b in blocks:
+            if b.keyword == "GAP":
+                gap = True
+            elif gap and b.keyword in self._GAP_OPTIONS.values():
+                b = Block(f"GAP {b.keyword}", b.params, b.data).placed(b)
+            else:
+                gap = False
+            out.append(b)
+        return out
+
+    def _gap_option(self, b: Block) -> List[str]:
+        """A mechanical interaction card of a *GAP (_set_gap_options_aside): ccx takes the card after a
+        *SURFACE INTERACTION only and stops ("should be preceded by a *SURFACE INTERACTION card", probed
+        on 2.23 and 2.24); its gaps are hard and frictionless.  Reduced physics, but not where the card
+        asks for that."""
+        card = Block(self._GAP_OPTIONS[b.keyword], b.params, b.data).placed(b)
+        lost = "damping"
+        if card.keyword == "FRICTION":
+            lost = "friction"
+            if not (card.has("ROUGH") or card.has("USER")):
+                try:
+                    if not any(fields_at(r, 1)[0] for r in merged_data_records(card)):
+                        lost = ""
+                except ValueError:
+                    pass
+        elif card.keyword == "SURFACE BEHAVIOR":
+            lost = "" if (card.uparam("PRESSURE-OVERCLOSURE") or "HARD") == "HARD" and \
+                not card.has("NO SEPARATION") else "pressure-overclosure law"
+        return self._commented(card, f"*{card.keyword} of a *GAP: ccx has no such option for gap elements and stops on "
+                                     f"the card; commented out. ccx's gaps are hard and frictionless" +
+                               (f", so the {lost} of these gaps is lost." if lost else ", as the card asks."),
+                               reduces=f"*{card.keyword} of gap elements" if lost else False)
+
     def _plan_self_contact(self, blocks: List[Block]) -> List[Block]:
         """Each *CONTACT PAIR card without its self-contact lines: one surface, or the same
         surface twice (Abaqus: "contact between a single surface and itself"), which
@@ -63142,6 +63184,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         kw = b.keyword
         if id(b) in self._dp_unused:                  # _plan_deformation_plasticity
             return self._commented(b, self._dp_unused[id(b)], reduces=False)
+        if kw in self._GAP_OPTIONS:
+            return self._gap_option(b)
         if kw not in self._U1_OPTIONS and kw not in ("BEAM SECTION", "BEAM GENERAL SECTION"):
             self.emit.u1_last = False            # (handle_beam_section_option)
         name = self._HANDLERS.get(kw) or \
@@ -63415,6 +63459,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
+        blocks = self._set_gap_options_aside(blocks)      # before anything reads interaction cards
         blocks = self._plan_pair_interactions(blocks)     # before anything reads contact pairs
         blocks = self._plan_self_contact(blocks)      # likewise
         blocks = self._order_gap_conductance(blocks)  # before anything reads interaction cards

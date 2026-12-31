@@ -42201,6 +42201,21 @@ def test_gap_closed_at_the_start_in_a_linear_step():
     assert flag not in convert_str(_gap_deck("GAPUNI", "0.1", step="*Step"))[1].reduced_physics
 
 
+def test_gap_interaction_cards_commented_out():
+    # *FRICTION and *SURFACE BEHAVIOR of a *GAP stop ccx (validate_with_ccx gap_options); the last
+    # *SURFACE INTERACTION's own cards stay its own
+    deck = _gap_deck("GAPUNI", "0.1, 1., 0., 0.").replace(
+        "*Element, type=SPRING1", "*Surface Behavior{}\n*Friction\n{}\n*Element, type=SPRING1", 1).replace(
+        "*Element, type=GAPUNI", "*Surface Interaction, name=I\n*Element, type=GAPUNI", 1)
+    body, conv, _ = convert_str(deck.format("", "0.3"))
+    assert "\n*FRICTION" not in body and "\n** *FRICTION\n** 0.3\n" in body and "\n** *SURFACE BEHAVIOR\n" in body
+    assert body.count("\n*SURFACE BEHAVIOR") == 1 and conv.reduced_physics == ["*FRICTION of gap elements"]
+    body, conv, _ = convert_str(deck.format("", "0."))      # what ccx's gaps are anyway
+    assert "\n** *FRICTION\n" in body and conv.reduced_physics == []
+    body, conv, _ = convert_str(deck.format(", pressure-overclosure=LINEAR\n1e3", "0."))
+    assert conv.reduced_physics == ["*SURFACE BEHAVIOR of gap elements"]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

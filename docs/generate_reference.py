@@ -691,7 +691,9 @@ TRANSLATED = {
                   "warned ([compatibility](compatibility.md#clearance)); `CPSET` and a `TABULAR` list with one value "
                   "become `VALUE`",
     "*GAP": "blank direction cosines written from the node positions (ccx: a gap that never closes); `GAPSPHER` / "
-            "`GAPCYL` get the clearance and direction their nodes give; one card and element set per direction.",
+            "`GAPCYL` get the clearance and direction their nodes give; one card and element set per direction. A `*FRICTION`, `*SURFACE BEHAVIOR` or "
+            "`*CONTACT DAMPING` after it is commented out (ccx stops on it; reduced physics unless it asks for hard, "
+            "frictionless contact).",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card.",

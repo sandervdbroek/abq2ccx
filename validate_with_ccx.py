@@ -27282,6 +27282,18 @@ def check_gap_directions(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+@check("gap_options", "*SURFACE BEHAVIOR and *FRICTION after *GAP, on which ccx stops: commented out, the gap closes at 0.3")
+def check_gap_options(ccx, env, tmp, shared):
+    deck = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n*NSET, NSET=N2\n2\n*ELEMENT, TYPE=GAPUNI, ELSET=G\n1, 1, 2\n"
+            "*GAP, ELSET=G\n0.3, 1., 0., 0.\n*SURFACE BEHAVIOR\n*FRICTION\n0.3\n*ELEMENT, TYPE=SPRING1, ELSET=S\n2, 2\n"
+            "*SPRING, ELSET=S\n1\n100.\n*BOUNDARY\n1, 1, 3\n2, 2, 3\n*STEP, NLGEOM\n*STATIC\n0.25, 1.\n*CLOAD\n"
+            "2, 1, -60.\n*NODE PRINT, NSET=N2\nU\n*END STEP\n")
+    got = shared["review_run"](deck, "gap_options", dat_displacements)
+    ok = bool(got) and abs(got[2][0] + 0.3) < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  gap_options: u1 {got and got[2][0]} for -0.3 (-0.6 without the gap)")
+    return 0 if ok else 1
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):
