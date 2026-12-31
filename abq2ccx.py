@@ -27516,7 +27516,8 @@ class _Materials:
             self.report.note(f"Material {mat}: isotropic *ELASTIC written as TYPE={target} with the same "
                              f"stiffness: in steps without NLGEOM ccx moves the back stress of kinematic "
                              f"hardening the wrong way for an isotropic elastic card, and the right way "
-                             f"for this one."
+                             f"for this one. ccx can take more increments with it: raise *STEP, INC= where it "
+                             f"reaches that number."
                              + (f" {added} temperature row(s) added between the given ones, so that the "
                                 f"interpolated stiffness stays the deck's." if added else ""), once=True)
             return lines
