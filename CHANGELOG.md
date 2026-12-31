@@ -38,11 +38,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   values: a cube loaded to half its yield stress ended with nine times its displacement, a ramped transient flux
   gave 5.46 for 0.505, a film 29.7 for 3.70, a radiation condition 216 for 0.02. `LoadTables` follows
   ccx's tables through the converted deck; where a ramp would start wrong, the first step gets the
-  later loads at zero (`_start_later_loads`). `*BUCKLE` and `*STEADY STATE DYNAMICS` empty the tables but
-  not the start values: a nonlinear static step after one gets its distributed loads on an amplitude
-  from 0 to 1, and the `*BUCKLE` step's own load ends at once. What is left is warned, and flagged where
-  the end results depend on the way there. Decks whose loads keep their places are written as
-  before. Check `later_load_ramps`.
+  later loads at zero (`_start_later_loads`). `*BUCKLE` empties the tables, `*STEADY STATE DYNAMICS` that of the
+  faces, but not the start values. Loads whose ramps then start wrong get an amplitude from their value
+  at the end of the last general step to the new one (`_ramps_from_own_values`); a `*BUCKLE` step's
+  own pressure ends at once. Loads that ccx ramps right keep its ramp. The same goes for a pressure on a
+  face at 45 degrees about x that a `*FREQUENCY` step precedes, where a zero line would stop ccx.
+  What is left is warned, and flagged where the end results depend on the way there: a load whose old value the
+  converter cannot work out, films and radiation conditions after such steps, cavity radiation. Decks whose loads
+  keep their places, or whose later steps are linear, are written as before. Check `later_load_ramps`.
 * **`*FILM` / `*RADIATE` between two load cards** — `loadaddt.f` sorts its entry in without moving the marks
   (`idefload`) of the faces the step has loaded, so a second `*DLOAD` / `*DFLUX` line on a face replaced the
   first one (-2e-6 for -4e-6; a flux 0.5 for 1.0), also where the converter gave an earlier step's
@@ -64,7 +67,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   warned of and flagged.
 * **`tests/check_load_ramps.py`** compares random load histories with a hand model of Abaqus' load
   rules in every increment, not only at the end of a step (docs/testing.md). Of 260 decks 1.9.0
-  gives 154 wrong without a word, this version none.
+  gives 174 wrong without a word, this version none.
 
 ## 1.9.0 (December 2026)
 

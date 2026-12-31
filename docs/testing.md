@@ -490,13 +490,13 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 ### Random decks, every increment — `tests/check_load_ramps.py`
 
 The checks above compare the end of a step. This script compares every increment: random decks of
-five separate cubes with three or four steps, their loads on amplitudes, `OP=NEW`, several names for one
-face, prescribed displacements, `*FREQUENCY` and `*BUCKLE` steps or heat loads in between, against
-a hand model of Abaqus' load rules. It found that ccx starts the ramps of a step from
-other loads' values once a step adds a load.
+five separate cubes or plates with three or four steps: loads on amplitudes, `OP=NEW`, several names for one
+face, sets that overlap, prescribed displacements, `*FREQUENCY`, `*BUCKLE` and steady-state dynamics steps in
+between, faces at 45 degrees, or heat loads, against a hand model of Abaqus' load rules. It found that ccx starts
+the ramps of a step from other loads' values once a step adds a load.
 
 ```bash
-python3 tests/check_load_ramps.py                      # 30 decks, about 10 s; needs ccx
+python3 tests/check_load_ramps.py                      # 60 decks, about 20 s; needs ccx
 python3 tests/check_load_ramps.py --seed 500 --decks 300 --mode amp,bc --keep failed
 ```
 

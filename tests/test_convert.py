@@ -31279,12 +31279,14 @@ def test_base_state_restore_gives_the_heat_loads_back():
     body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
                              STEADY_COUPLED_STEP.format(""))
     step = _step(body, 3)
-    assert "*CFLUX\nTOP, 11, 2.5\n" in step and "*DFLUX\nEALL, S2, 1.\n" in step
+    assert "*CFLUX\nTOP, 11, 2.5\n" in step and "*DFLUX, AMPLITUDE=ABQ2CCX_HOLD\nEALL, S2, 1.\n" in step
+    # (at once: ccx would ramp it from what the *BUCKLE step left in its place)
     # a source the step gives again itself is not given twice
     body, _, _ = convert_str(FLUX_HEX + "*Step\n*Buckle\n2\n*Cload\nTOP, 3, -1.\n*End Step\n" +
                              STEADY_COUPLED_STEP.format("*Cflux\nTOP, 11, 3.\n"))
     step = _step(body, 3)
-    assert step.count("*CFLUX") == 1 and "TOP, 11, 2.5" not in step and "*DFLUX\nEALL, S2, 1.\n" in step
+    assert step.count("*CFLUX") == 1 and "TOP, 11, 2.5" not in step and \
+        "*DFLUX, AMPLITUDE=ABQ2CCX_HOLD\nEALL, S2, 1.\n" in step
 
 
 def test_modal_dynamic_initial_velocity_warned():
@@ -42269,6 +42271,76 @@ def test_cflux_on_further_shell_temperatures_left_out():
                      ("*Physical constants, absolute zero=0., stefan boltzmann=5.67e-8\n", True)):
         _, conv, rep = convert_str(solid + card + rad)
         assert ("without a Stefan-Boltzmann constant" in rep.text()) == (not ok) == bool(conv.reduced_physics)
+    # it names the deck's step, not that of a zero line
+    _, _, rep = convert_str(solid + _load_steps("*Dflux\n3, S4, 1.\n", "*Radiate\nE1, R6, 10., 1.\n*Dflux\nE1, BF, 1.\n",
+                                                proc="*Heat transfer, deltmx=10.\n0.1, 1.\n", head=", amplitude=RAMP"))
+    assert "*RADIATE (step 2) without" in rep.text()
+
+
+def _amplitude_of(body, line, step):
+    """The points of the amplitude the card of data line ``line`` is on in ``step`` of the converted deck ("": none)."""
+    card = re.search(r"\n(\*[^*\n]*)\n(?:[^*\n]*\n)*?" + re.escape(line) + r"\n", body.split("*STEP")[step]).group(1)
+    name = re.search("AMPLITUDE=(.*)", card)
+    return re.search(rf"\*AMPLITUDE, NAME={re.escape(name.group(1))}\n(.*)\n", body).group(1) if name else ""
+
+
+def test_ramps_after_a_buckle_step_start_from_the_last_general_steps_loads():
+    # PR 100's review: a pressure raised after a *BUCKLE step, which ccx ramped from its old value, was put on an
+    # amplitude from 0 for the sake of another load; one ccx starts elsewhere goes from its old value
+    buckle = "*Step\n*Buckle\n1\n*Dload\nE1, {}, 1.\n*End Step\n"
+    deck = BAR3 + _load_steps("*Dload\nALL, GRAV, 60., 0., 0., 1.\nE1, P6, 20.\n", buckle.format("P6"), "*Dload\nE1, P6, 30.\n")
+    assert _amplitude_of(convert_str(deck)[0], "E1, P6, 30.", 3) == ""
+    body = convert_str(BAR3 + _load_steps("*Dload\nE1, P6, 1.\nE23, P4, 2.\n", buckle.format("P5"),
+                                          "*Dload\nE1, P6, 4.\nE23, P4, 0.\n"))[0]
+    assert _amplitude_of(body, "E1, P6, 4.", 3) == "0., 0.25, 1., 1."
+    assert _amplitude_of(body, "E23, P4, 2.", 3) == "0., 1., 1., 0."          # (off along its own ramp)
+    assert _amplitude_of(body, "E1, P5, 0.", 3) == "0., 1., 1., 1."         # (the *BUCKLE step's own: at once)
+    # a load on a step-time amplitude ended at half its size
+    body = convert_str(BAR3 + "*Amplitude, name=H\n0., 0., 1., 0.5\n" + _load_steps(
+        "*Dload, amplitude=H\nE1, P6, 4.\n*Dload\n3, P4, 1.\n", buckle.format("P5"), "*Dload\nE1, P6, 4.\n"))[0]
+    assert _amplitude_of(body, "E1, P6, 4.", 3) == "0., 0.5, 1., 1."
+    # ccx keeps the places of the body loads through a steady-state dynamics step
+    ssd = "*Step\n*Frequency\n2\n*End Step\n*Step\n*Steady state dynamics\n1., 2., 2\n*Dload\n3, P4, 1.\n*End Step\n"
+    body = convert_str(BAR3 + _load_steps("*Dload\nE23, GRAV, 4., 0., 0., 1.\n", ssd, "*Dload\nE1, GRAV, 2., 0., 0., 1.\n"))[0]
+    assert _amplitude_of(body, "E1, GRAV, 2., 0., 0., 1.", 4) == "0., 0., 1., 1."
+
+
+def test_zero_lines_for_a_part_of_a_set():
+    # a shell's pressure is two lines, its top half on a surface: both parts get their zero lines, as sets
+    shell = ("*Node\n" + "".join(f"{10 * j + i}, {i}., {j}., 0.\n" for j in (0, 1) for i in (1, 2, 3, 4)) +
+             "*Element, type=S4, elset=ALL\n1, 1, 2, 12, 11\n2, 2, 3, 13, 12\n3, 3, 4, 14, 13\n*Elset, elset=PART\n2\n"
+             "*Shell section, elset=ALL, material=M\n0.1\n*Material, name=M\n*Elastic\n1000., 0.3\n*Boundary\n1, 1, 6\n11, 1, 6\n")
+    body, conv, rep = convert_str(shell + _load_steps("*Dload\nPART, P, 1.\n", "*Dload, op=NEW\nALL, P, 1.5\n"))
+    one = body.split("*STEP")[1]
+    assert one.split(LATER_LOADS)[1].startswith("*DLOAD\nABQ2CCX_PART, P, 0.\nABQ2CCX_PART_FACES, P, 0.\n")
+    assert "*ELSET, ELSET=ABQ2CCX_PART\n1, 3\n" in body and re.search(
+        r"\*ELSET, ELSET=(ABQ2CCX_PART~1)\n1, 3\n\*SURFACE, NAME=ABQ2CCX_PART_FACES, TYPE=ELEMENT\n\1, S2\n", body)
+    assert "from other loads' values:" not in rep.text()
+
+
+def test_no_zero_line_on_a_face_ccx_divides_by_zero_on():
+    # a pressure of 0 on a face at 45 degrees about x stops ccx in a *FREQUENCY step (exit 255, probed): such a load
+    # gets no zero line before one, its step an amplitude
+    def turned(a):
+        c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+        return "*Node\n" + "".join(f"{10 * b + k}, {3 * b + x}, {y * c - z * s!r}, {y * s + z * c!r}\n" for b in (0, 1) for k, (x, y, z) in enumerate(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1)) + (
+            "*Element, type=C3D8, elset=ALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n*Solid section, elset=ALL, material=M\n"
+            "*Material, name=M\n*Elastic\n1000., 0.\n*Density\n1.\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n11, 1, 3\n12, 1, 3\n13, 1, 3\n")
+    freq = "*Step\n*Frequency\n2\n*End Step\n"
+    for a, face, zero in ((45, "P2", False), (45, "P4", True), (25, "P2", True)):
+        body, _, rep = convert_str(turned(a) + _load_steps("*Dload\n2, BX, 1.\n", freq, f"*Dload\n1, {face}, 2.\n2, BX, 3.\n"))
+        assert (f"\n1, {face}, 0.\n" in body) == zero and "from other loads' values:" not in rep.text()
+        assert _amplitude_of(body, f"1, {face}, 2.", 3) == ("" if zero else "0., 0., 1., 1.")
+        assert _amplitude_of(body, "2, BX, 3.", 3) == ("" if zero else "0., 0.333333333333, 1., 1.")
+    # (without the *FREQUENCY step the zero line does no harm)
+    assert "\n1, P2, 0.\n" in convert_str(turned(45) + _load_steps("*Dload\n2, BX, 1.\n", "*Dload\n1, P2, 2.\n"))[0]
+
+
+def test_no_zero_lines_for_linear_steps():
+    # one increment: the ramp's start does not matter
+    deck = BAR3 + _load_steps("*Dload\n3, P4, 1.\n", "*Dload\nE1, P6, 2.\n")
+    assert LATER_LOADS in convert_str(deck)[0] and LATER_LOADS not in convert_str(deck.replace(", nlgeom", ""))[0]
 
 
 if __name__ == "__main__":

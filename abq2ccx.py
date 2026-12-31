@@ -8798,22 +8798,25 @@ class LoadTables:
     _PLANE_FACE = {"1": "3", "2": "4", "3": "5", "4": "6", "5": "1", "6": "2", "N": "1", "P": "2"}
 
     def __init__(self, deck: EmittedDeck, sets: EmittedSets, elements: Dict[int, tuple],
-                 constant: str, ramp: str) -> None:
+                 constant: str, ramp: str, ends: Callable[[str, int], Optional[float]]) -> None:
         self.deck, self.sets, self.elements = deck, sets, elements
         self.constant, self.ramp = constant, ramp
+        self.ends = ends                        # (amplitude, step) -> its value at the step's end, None: unknown
         self.total = {c.uparam("NAME") for c in deck.cards if c.keyword == "AMPLITUDE" and
                       (c.params.get("TIME") or "").upper().replace(" ", "") == "TOTALTIME"}
         self.faces: Dict[int, List[tuple]] = {}         # element -> its entries, in ccx's order
         self.bodies: List[tuple] = []
-        self.body_line: Dict[tuple, List[str]] = {}     # a body load's entry -> the fields of its first line
+        self.origin: Dict[tuple, Tuple[str, List[str]]] = {}    # an entry -> the line that added it
         self._memo: Dict[Tuple[str, str, str], list] = {}
         # per step (1-based): (keyword, data line fields) of its lines -> the entries each adds
         self.added: Dict[int, List[Tuple[str, List[str], List[tuple]]]] = {}
         # the steps with a *DLOAD / *DFLUX line on an entry of the table after a *FILM or *RADIATE card that
         # added one: ccx may take it for the step's first or second line there wrongly (_loads_before_films)
         self.unmarked: set = set()
-        self.stale: Dict[int, List[tuple]] = {}         # step after a *BUCKLE or steady-state
-        # dynamics one -> the entries it does not load that ramp from another's value to 0
+        # per step with ramps that start wrong: its entries -> (the load each should start from, the load it
+        # goes to, whether the step gives it); a load the converter does not know is a text
+        self.wrong: Dict[int, Dict[tuple, Tuple[object, object, bool]]] = {}
+        self.stale: set = set()                 # the general steps right after a *BUCKLE or steady-state dynamics one
 
     def _shell(self, elem: int) -> bool:
         return elem in self.elements and ccx_type(self.elements[elem][0]) in SHELL_TYPES
@@ -8860,7 +8863,7 @@ class LoadTables:
             else:
                 # (a surface's faces, S1 to S6; on a shell ccx keeps S2, its top face, where an
                 # element's own line loads the bottom face whatever its number)
-                self._memo[key] = [
+                self._memo[key] = [             # (in the order of EmittedSets.faces)
                     (e, lab if self._shell(e) else self._label(e, kw, lab))
                     for e, f in self.sets.faces(token) or []
                     for lab in [label[:1] + {"SPOS": "2", "SNEG": "1"}.get(f, f[1:]) + label[2:]]]
@@ -8890,6 +8893,14 @@ class LoadTables:
         except ValueError:
             return text
 
+    def _end(self, v: object, name: str, step: int) -> object:
+        """The value a load ``v`` on amplitude ``name`` has at the end of ``step`` (a text where the
+        converter does not know it, the same one for every load of that size on it)."""
+        if not name or name in (self.constant, self.ramp) or v == 0.0:
+            return v
+        end = self.ends(name, step) if isinstance(v, float) else None
+        return f"{v} on {name} in {step}" if end is None else v * end
+
     def run(self) -> List[Tuple[int, List[tuple]]]:
         """(step, the entries whose ramp starts from another entry's value) per such step."""
         zero = (0.0, 0.0)
@@ -8899,19 +8910,25 @@ class LoadTables:
         old: List[tuple] = []                   # xloadold, by place
         old_body: List[tuple] = []              # xbodyold, by place
         res: List[Tuple[int, List[tuple]]] = []
-        stale = False                           # (*BUCKLE and steady-state dynamics empty the tables
-                                                # when ccx reads them, not the start values)
+        # *BUCKLE empties both tables when ccx reads it, *STEADY STATE DYNAMICS that of the faces; it keeps the body
+        # loads' places, the CENTRIF ones in force, the GRAV ones as entries of no type (buckles.f,
+        # steadystatedynamicss.f).  The start values stay
+        stale = False
         base: Dict[tuple, tuple] = {}           # entry -> its value in the last step before that
         for st in self.deck.steps:
             proc = st.proc.keyword if st.proc is not None else ""
             if proc in ("BUCKLE", "STEADY STATE DYNAMICS"):
                 base = base if stale else start
-                self.faces, self.bodies = {}, []
-                value, amp, start = {}, {}, {}
+                self.faces = {}
+                self.bodies = [] if proc == "BUCKLE" else [
+                    k if k[2] != "GRAV" else ("b", k[1], "", (), "") for k in self.bodies]
+                kept = {k for k in self.bodies if k[2]}
+                value, amp, start = ({k: v for k, v in d.items() if k in kept} for d in (value, amp, start))
                 stale = True
             default = st.head.uparam("AMPLITUDE")
             static = proc == "STATIC" or \
                 proc in TEMPERATURE_DOF_PROCS and st.proc is not None and st.proc.has("STEADY STATE")
+            held = len(old_body)
             fresh: set = set()
             wiped: set = set()
             added = self.added.setdefault(st.number, [])
@@ -8945,13 +8962,13 @@ class LoadTables:
                         if k not in value:
                             self._add(kw, k)
                             new.append(k)
+                            self.origin.setdefault(k, (kw, rec))
                             if k[0] == "b":
                                 # (bodyadd.f moves the values behind its place along, and leaves
                                 # the one in it to the new entry)
                                 i, n = self.bodies.index(k), len(self.bodies) - 1
                                 old_body += [zero] * (n + 1 - len(old_body))
                                 old_body[i + 1:n + 1] = old_body[i:n]
-                                self.body_line[k] = rec
                         elif k in fresh and not other and isinstance(v, float) and \
                                 isinstance(value[k][0], float):
                             value[k] = (value[k][0] + v, v2)
@@ -8962,35 +8979,44 @@ class LoadTables:
                         added.append((kw, rec, new))
                         films = films or other
             order = self._order()
-            wrong: List[tuple] = []
+            wrong: Dict[tuple, tuple] = {}      # entry -> what its ramp starts from
+
+            # (right after an eigenvalue step: the loads at the end of the last general one)
+            own = base if stale else start
 
             def off(k: tuple, has: tuple) -> bool:
                 """Whether a ramp of ``k`` starts from ``has``, not from its own value."""
-                own = start.get(k, zero)
-                return any((a == self.ramp or static and not a) and has[j] != own[j]
-                           for j, a in enumerate(amp[k]))
+                mine = own.get(k, zero)
+                return any((a == self.ramp or static and not a) and has[j] != mine[j]
+                           for j, a in enumerate(amp[k][:2 if k[2][:1] in ("F", "R") else 1]))
 
             if proc not in self._KEEP:
-                wrong = [k for i, k in enumerate(order) if off(k, old[i] if i < len(old) else zero)]
-                wrong += [k for k, has in zip(self.bodies, old_body) if off(k, has)]
-            if stale:                           # (right by its place, or from 0 as a new load)
-                wrong = [k for k in wrong if base.get(k, zero) != (
-                    old[order.index(k)] if k[0] == "f" else old_body[self.bodies.index(k)])]
-                self.stale[st.number] = [k for k in wrong if k not in fresh]
+                old += [zero] * (len(order) - len(old))
+                wrong = {k: has for k, has in zip(order, old) if off(k, has)}
+                wrong.update((k, has) for k, has in zip(self.bodies, old_body) if k[2] and off(k, has))
+                if stale:
+                    self.stale.add(st.number)
+                self.wrong[st.number] = {k: (own.get(k, zero)[0], value[k][0], k in fresh) for k in wrong}
             if wrong:
-                res.append((st.number, wrong))
+                res.append((st.number, list(wrong)))
             for k, both in amp.items():
                 if any(both):
-                    # (its value at the step's end: not worked out, but the same for one line's)
-                    value[k] = tuple(
-                        v if not a or a in (self.constant, self.ramp) or v == 0.0 else
-                        f"{v} on {a} in {st.number}" for v, a in zip(value[k], both))
+                    value[k] = tuple(self._end(v, a, st.number) for v, a in zip(value[k], both))
                     amp[k] = tuple(a if a in self.total else "" for a in both)
             if proc not in self._KEEP:
                 start, stale = dict(value), False
                 old = [value[k] for k in order]
-                old_body = [value[k] for k in self.bodies]
-            del old_body[len(self.bodies):]     # (CalculiX.c clears what is behind the entries in use)
+                old_body = [value.get(k, zero) for k in self.bodies]
+            n, m = len(order), len(self.bodies)
+            if proc == "BUCKLE" and st.perturbation:
+                # CalculiX.c drops the body loads at the end of such a step, and does not clear the start values
+                # behind this step's entries: they hold what the memory held (probed: old values, or 0)
+                lost = ("?", "?")
+                old[n:], old_body[m:] = [lost] * (len(old) - n), [lost] * (held - m)
+                self.bodies = []
+                value, amp = ({k: v for k, v in d.items() if k[0] == "f"} for d in (value, amp))
+            else:                               # (cleared behind the entries in use)
+                del old[n:], old_body[m:]
         return res
 
 
@@ -48033,6 +48059,10 @@ class _Loads:
                          "O((t/R)^2), also under NLGEOM (probed).", once=True)
         return out
 
+    def _note_load_surface(self, name: str) -> None:
+        """Another surface that *DLOAD lines name (_load_part): one for _surfaces_last."""
+        self._sheet_surfaces.add(name)
+
     def _surfaces_last(self, lines: List[str]) -> List[str]:
         """The data lines of one ccx *DLOAD card with those on the top-face surfaces
         (_plan_sheet_pressure) moved to the end, each part in order: dloads.f never resets its
@@ -59601,7 +59631,9 @@ class _PostPasses:
     def _warn_no_stefan_boltzmann(self, deck: EmittedDeck) -> None:
         """Warn of a *RADIATE card in a deck without the Stefan-Boltzmann constant: ccx stops on it
         (radiates.f; probed)."""
-        card = next((c for c in deck.cards if c.keyword == "RADIATE" and c.step > 0), None)
+        cards = [c for c in deck.cards if c.keyword == "RADIATE" and c.step > 0]
+        # (not the zero lines of _start_later_loads, where the deck's own card is a later one)
+        card = next((c for c in cards if any(len(r) < 4 or r[3] != "0." for r in c.records())), cards[0] if cards else None)
         if card is None:
             return
         for c in deck.model:
@@ -59751,21 +59783,21 @@ class _PostPasses:
         that step, and the later ramps are those of the same deck with the faces in another
         order).  Only for entries the step does not load itself: ccx adds a step's lines up, and
         stops where their amplitudes differ.  *BUCKLE and *STEADY STATE DYNAMICS steps empty
-        the tables, so each part of the deck after one gets its own zero lines."""
+        the tables, so each part of the deck after one gets its own zero lines.  Not where a *FREQUENCY
+        step in between would divide by zero on the face, whatever its pressure (_zero_divides).
+        The ramps that then still start wrong get an amplitude (_ramps_from_own_values)."""
         if sum(any(c.keyword in LoadTables.KW and c.rows for c in st.cards) for st in deck.steps) < 2:
             return deck
 
+        self._ramp_names, self._start_ramps = {}, {}
+
         def tables(d: EmittedDeck) -> Tuple[LoadTables, List[Tuple[int, List[tuple]]]]:
-            t = LoadTables(d, self._mesh_sets.read(d), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP)
-            return t, t.run()
+            t = self._load_tables(d)
+            return t, [(n, wrong) for n, wrong in t.run() if self._load_path_bears(d, d.steps[n - 1])]
 
         t, found = tables(deck)
         if not found:
             return deck
-        held = any(c.keyword == "AMPLITUDE" and c.uparam("NAME") == self.HOLD_AMP for c in deck.model)
-        deck, eased = self._ramps_after_eigen_steps(deck, t, held)
-        if eased:
-            t, found = tables(deck)
         firsts: Dict[int, int] = {}             # step -> the step its zero lines go to
         first, empty = 0, True
         for st in deck.steps:
@@ -59780,28 +59812,25 @@ class _PostPasses:
         for n, _ in found:
             if firsts[n] and firsts[n] < n:
                 last[firsts[n]] = n
+        news: List[str] = []                    # the model cards of the lines written
         for first, n in last.items():
             lines: "OrderedDict[str, List[str]]" = OrderedDict()
+            modes = False                       # (a *FREQUENCY step on the way)
             for k in range(first + 1, n + 1):
+                proc = deck.steps[k - 1].proc
+                modes = modes or proc is not None and proc.keyword in ("FREQUENCY", "COMPLEX FREQUENCY")
                 for kw, rec, new in t.added.get(k, []):
-                    row = self._zero_load_line(kw, rec)
-                    if not row:
+                    if not self._zero_load_line(kw, rec) or modes and any(self._zero_divides(t, kw, rec, new)):
                         continue
-                    whole = {e[:3] for e in t.entries(kw, rec, "")}
-                    if len({e[:3] for e in new}) == len(whole):
-                        lines.setdefault(kw, []).append(row)
-                    else:                       # (the step loads the rest of the set itself)
-                        face = rec[1].upper()
-                        for e in new:
-                            lab = self._element_face_label(t, kw, e, rec[0], face)
-                            if lab:
-                                lines.setdefault(kw, []).append(f"{e[1]}, {lab}" + row[row.index(",", row.index(",") + 1):])
+                    lines.setdefault(kw, []).append(self._zero_load_line(kw, self._load_part(t, kw, rec, new, news)))
+            if not lines:
+                continue
             st = deck.steps[first - 1]
             # (in a step after a *BUCKLE one a zero line without amplitude would ramp too, from
             # the value left in its place)
-            hold = OrderedDict([("AMPLITUDE", self.HOLD_AMP)]) if first in t.stale and held else OrderedDict()
+            hold = OrderedDict([("AMPLITUDE", self._start_ramp(deck, st, 1.0, news))]) if first in t.stale else OrderedDict()
             for kws in (("DLOAD", "DFLUX"), ("FILM", "RADIATE")):
-                out = [x for kw in kws if kw in lines for x in [emit_keyword(kw, hold)] + dedup(lines[kw])]
+                out = [x for kw in kws if kw in lines for x in [emit_keyword(kw, hold)] + self._surfaces_last(lines[kw])]
                 if not out:
                     continue
                 own = [c for c in st.cards if c.keyword in kws]
@@ -59818,8 +59847,14 @@ class _PostPasses:
                              "the loads it has and then starts the later step's ramps from other "
                              "loads' values (probed on 2.23 and 2.24: an element loaded to half its "
                              "yield stress yielded). The zero lines load nothing.", once=True)
+            deck.insert_before(deck.steps[0].head, news)
             deck = deck.edited()
-            _, found = tables(deck)
+            t, found = tables(deck)
+        for _ in range(4):                      # (a line moved to a card of its own can shift another body load)
+            deck, eased = self._ramps_from_own_values(deck, t, [n for n, _ in found])
+            if not eased:
+                break
+            t, found = tables(deck)
         for n, wrong in found:
             how = self._load_path_bears(deck, deck.steps[n - 1])
             if not how:
@@ -59852,7 +59887,7 @@ class _PostPasses:
                           c.keyword in ("DLOAD", "DFLUX")]
         if not any(late(st)[1] for st in deck.steps):
             return deck
-        t = LoadTables(deck, self._mesh_sets.read(deck), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP)
+        t = self._load_tables(deck)
         t.run()
         for n in sorted(t.unmarked):
             film, cards = late(deck.steps[n - 1])
@@ -59871,60 +59906,156 @@ class _PostPasses:
                          "nothing in Abaqus.", once=True)
         return deck.edited()
 
-    def _ramps_after_eigen_steps(self, deck: EmittedDeck, t: LoadTables, held: bool
-                                 ) -> Tuple[EmittedDeck, bool]:
-        """In the first general step after a *BUCKLE or *STEADY STATE DYNAMICS step ccx ramps the
-        loads it has in its tables from what other loads left in their places (LoadTables.run:
-        ``stale``).  The step's own face loads without an amplitude get one that goes from 0 to
-        1 over the step, which ccx follows without a start value (from 0, as where nothing
-        was left: _warn_reset's note), and the eigenvalue step's own, which ccx still takes off
-        along a ramp, a zero line on the constant amplitude."""
+    def _load_tables(self, deck: EmittedDeck) -> LoadTables:
+        def ends(name: str, step: int) -> Optional[float]:
+            if name in self._start_ramps:
+                return self._start_ramps[name]
+            name, _, delay = name.partition("+")
+            curve = self._amp_curves.get(name)
+            at = self.steps.steps[step - 1] if step <= len(self.steps.steps) else None
+            if curve is None or at is None:
+                return None
+            return held_factor(curve, delay or None, at.period, None if at.t_start is None or at.period is None
+                               else at.t_start + at.period)
+        return LoadTables(deck, self._mesh_sets.read(deck), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP, ends)
+
+    def _start_ramp(self, deck: EmittedDeck, st: EmittedStep, start: float, news: List[str], end: float = 1.0) -> str:
+        """The amplitude that goes from ``start`` to ``end`` over ``st`` (its *AMPLITUDE card into
+        ``news``); the constant HOLD_AMP where the deck has it and both are 1."""
+        if start == end == 1.0 and any(c.keyword == "AMPLITUDE" and c.uparam("NAME") == self.HOLD_AMP
+                                       for c in deck.model):
+            return self.HOLD_AMP
+        f = (st.proc.records() or [[]])[0] if st.proc is not None else []    # (the 2nd field: the step's period)
+        period = pf(f[1]) if len(f) > 1 and f[1] else 1.0
+        card = f"0., {short_real(start, 12)}, {short_real(period, 12)}, {short_real(end, 12)}"
+        if card not in self._ramp_names:
+            name = self._ramp_names[card] = self._fresh_name("ABQ2CCX_RAMP")
+            self._start_ramps[name] = end
+            news += [f"** abq2ccx: a load's own ramp in step {st.number} (ccx's would start from another load's value)",
+                     f"*AMPLITUDE, NAME={name}", card]
+        return self._ramp_names[card]
+
+    def _load_part(self, t: LoadTables, kw: str, rec: List[str], part: Sequence[tuple], news: List[str]) -> List[str]:
+        """The fields of the ``kw`` line ``rec`` for its entries ``part`` alone: itself where it
+        has no others, else on an element number or a new set or surface of theirs (its cards
+        into ``news``)."""
+        every = t.entries(kw, rec, "")
+        want = {k[:3] for k in part}
+        if part[0][0] == "b" or all(k[:3] in want for k in every):
+            return rec
+        faces = t.sets.faces(rec[0]) if t.sets.members("ELSET", rec[0]) is None else None
+        groups: "OrderedDict[str, List[int]]" = OrderedDict()   # face ("": the line's label has it) -> elements
+        for i, k in enumerate(every):
+            if k[:3] in want:
+                groups.setdefault(faces[i][1] if faces is not None else "", []).append(k[1])
+        if faces is None and len(set(groups[""])) == 1:
+            return [str(groups[""][0])] + rec[1:]
+        made = []
+        for face, ids in groups.items():
+            ids = sorted(set(ids))
+            name = self._fresh_name("ABQ2CCX_PART")
+            self.geom.elsets[name] = ids
+            news += [f"*ELSET, ELSET={name}"] + reflow([str(e) for e in ids])
+            made.append(f"{name}, {face}")
+        if faces is None:
+            return [name] + rec[1:]
+        name = self._fresh_name("ABQ2CCX_PART_FACES")
+        news += [f"*SURFACE, NAME={name}, TYPE=ELEMENT"] + made
+        self._note_load_surface(name)
+        return [name] + rec[1:]
+
+    def _zero_divides(self, t: LoadTables, kw: str, rec: List[str], part: Sequence[tuple]) -> Iterator[bool]:
+        """Per face of ``part`` with a pressure: whether ccx may divide by zero on it in a *FREQUENCY
+        step, whatever the pressure (_load_stiffness_points; probed: exit 255 with a value of 0)."""
+        if kw != "DLOAD" or not rec[1].upper().startswith("P"):
+            return
+        want = {k[:3] for k in part}
+        faces = t.sets.faces(rec[0]) if t.sets.members("ELSET", rec[0]) is None else None
+        for i, k in enumerate(t.entries(kw, rec, "")):
+            if k[:3] in want:
+                face = "1" if faces is None and t._shell(k[1]) else \
+                    {"SPOS": "2", "SNEG": "1"}.get(faces[i][1], faces[i][1][1:]) if faces is not None else rec[1][1:2] or "1"
+                got = self._load_stiffness_points(k[1], face)
+                yield got is None or got[1]
+
+    def _ramps_from_own_values(self, deck: EmittedDeck, t: LoadTables, steps: Sequence[int]
+                               ) -> Tuple[EmittedDeck, bool]:
+        """The distributed loads and fluxes whose ramps start wrong in ``steps`` (LoadTables.wrong) on
+        an amplitude, which ccx follows without a start value: from the load each has at the
+        step's start, over its new one, to 1 (from 1 to 0 on the old one, where it ends).  After a *BUCKLE or
+        steady-state dynamics step the start is the last general step's end; loads of that step's own
+        are off at once.  A load the step does not give is given again.  Only the entries that start wrong:
+        the others of a line keep ccx's ramp, on a line of their own.  Loads the converter does not
+        know the value of, films and radiation conditions stay (warned by the caller)."""
+        news: List[str] = []
         done = []
-        for n, off in t.stale.items():
+        for n in steps:
             st = deck.steps[n - 1]
-            default = st.head.uparam("AMPLITUDE")
-            if not self._load_path_bears(deck, st) or st.proc.keyword != "STATIC" and default != "RAMP":
+            if st.proc is None:
                 continue
-            if off and held and all(k[0] == "b" or k[2][:1] in "PBS" and len(k[2]) == 2 for k in off) and \
-                    not any(k[-1] for k in off):
-                rows = [("DLOAD", self._zero_load_line("DLOAD", t.body_line[e])) for e in off if e[0] == "b"]
-                rows += [(kw, f"{e[1]}, {lab}, 0.") for e in off if e[0] == "f"
-                         for kw in ["DFLUX" if e[2][0] == "S" or e[2] == "BF" else "DLOAD"]
-                         for lab in [self._own_face_label(t, kw, e)] if lab]
-                for kw in dict.fromkeys(kw for kw, _ in rows):
-                    deck.insert_before(st.end, ["** abq2ccx: loads of an eigenvalue step off at once (ccx "
-                                                "ramps them down)", f"*{kw}, AMPLITUDE={self.HOLD_AMP}"] +
-                                       [row for k, row in rows if k == kw])
-                    done.append(n)
-            plain = [c for c in st.cards if c.keyword in ("DLOAD", "DFLUX") and c.rows and
-                     not c.has("AMPLITUDE")]
-            if not plain or default == "STEP":  # (ccx's own step amplitude takes no start value either)
+            how: Dict[tuple, Tuple[str, Optional[float]]] = {}   # entry -> (amplitude, its load; None: as given)
+            carried: "OrderedDict[tuple, List[tuple]]" = OrderedDict()      # (amplitude, load, line) -> entries
+            for k, (own, to, given) in t.wrong.get(n, {}).items():
+                kw, rec = t.origin[k]
+                if kw not in ("DLOAD", "DFLUX") or k[-1] or not self._zero_load_line(kw, rec) or \
+                        not isinstance(own, float) or not isinstance(to, float):
+                    continue
+                name = self._start_ramp(deck, st, own / to, news) if to else self._start_ramp(deck, st, 1.0, news) \
+                    if not own else self._start_ramp(deck, st, 1.0, news, 0.0)
+                how[k] = (name, None if to else own)
+                if not given:
+                    carried.setdefault((name, to or own, kw, tuple(rec)), []).append(k)
+            if not how:
                 continue
-            f = (st.proc.records() or [[]])[0]  # (*STATIC, *DYNAMIC and the heat transfer steps: the 2nd)
-            try:
-                period = pf(f[1]) if len(f) > 1 and f[1] else 1.0
-            except ValueError:
-                continue
-            name = self._fresh_name("ABQ2CCX_RAMP")
-            deck.insert_before(deck.steps[0].head, [
-                f"** abq2ccx: a ramp from 0 over step {n} (ccx's own starts from other loads' values "
-                f"there)", f"*AMPLITUDE, NAME={name}", f"0., 0., {short_real(period, 12)}, 1."])
-            for c in plain:
-                deck.set_keyword(c, OrderedDict(list(c.params.items()) + [("AMPLITUDE", name)]))
+            gave: set = set()                   # (entries that end: the first line on one carries the old load)
+            for c in st.cards:
+                if c.keyword not in ("DLOAD", "DFLUX") or c.has("AMPLITUDE") or len(c.records()) != len(c.rows):
+                    continue
+                own_ramps: "OrderedDict[str, List[str]]" = OrderedDict()        # amplitude -> lines
+                left = 0
+                for row, rec in zip(c.rows, c.records()):
+                    parts: "OrderedDict[Optional[tuple], List[tuple]]" = OrderedDict()
+                    for k in t.entries(c.keyword, rec, c.uparam("LOAD CASE")) if len(rec) > 1 and rec[0] else ():
+                        to = how.get(k)
+                        if to is not None and to[1] is not None:
+                            to = (to[0], 0.0 if k in gave else to[1])
+                            gave.add(k)
+                        parts.setdefault(to, []).append(k)
+                    if not any(parts):
+                        left += 1
+                        continue
+                    stay: List[str] = []
+                    for to, ks in parts.items():
+                        line = list(self._load_part(t, c.keyword, rec, ks, news))
+                        if to is None:
+                            stay.append(", ".join(line))
+                            continue
+                        if to[1] is not None:
+                            line[2:3] = [short_real(to[1], 12)]
+                        own_ramps.setdefault(to[0], []).append(", ".join(line))
+                    left += len(stay)
+                    deck.swap(row, stay)
+                if not left and own_ramps and not c.op_new():
+                    deck.swap(c.line, [])
+                for name, lines in own_ramps.items():
+                    deck.insert_after(c, [f"*{c.keyword}, AMPLITUDE={name}"] + self._surfaces_last(lines))
+            again: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
+            for (name, load, kw, rec), ks in carried.items():
+                line = list(self._load_part(t, kw, list(rec), ks, news))
+                line[2:3] = [short_real(load, 12)]
+                again.setdefault((kw, name), []).append(", ".join(line))
+            for (kw, name), lines in again.items():
+                deck.insert_before(st.end, ["** abq2ccx: loads of earlier steps, given again for their start value",
+                                            f"*{kw}, AMPLITUDE={name}"] + self._surfaces_last(lines))
             done.append(n)
         if not done:
             return deck, False
-        self.report.note(f"Step {', '.join(map(str, sorted(set(done))))}: after a *BUCKLE or steady-state "
-                         f"dynamics step ccx starts the ramps of the step's distributed loads from the "
-                         f"values other loads had before it (probed), so these loads get an amplitude "
-                         f"from 0 to 1 over the step, and the eigenvalue step's own loads end at once.", once=True)
+        self.report.note(f"Step{'s' if len(done) > 1 else ''} {', '.join(map(str, done))}: ccx would start the ramps of some distributed loads from the "
+                         f"values other loads had (probed), so these loads get an amplitude that goes from the load at the "
+                         f"start of the step to the new one, as Abaqus ramps them. A load of a *BUCKLE or steady-state "
+                         f"dynamics step before ends at once.", once=True)
+        deck.insert_before(deck.steps[0].head, news)
         return deck.edited(), True
-
-    @staticmethod
-    def _own_face_label(t: LoadTables, kw: str, entry: tuple) -> str:
-        """The label under which a ``kw`` line on its element names ``entry`` ("": none found)."""
-        return next((lab for lab in [entry[2]] + [f"{entry[2][0]}{i}" for i in range(1, 7)]
-                     if t._label(entry[1], kw, lab) == entry[2]), "")
 
     def _zero_load_line(self, kw: str, rec: List[str]) -> str:
         """A ``kw`` data line at zero ("" where no zero line loads nothing: a cavity radiation
@@ -59937,18 +60068,6 @@ class _PostPasses:
             return f"{rec[0]}, {rec[1]}, 0."
         if kw in ("FILM", "RADIATE") and not re.search(r"NU|FC|CR", label):
             return f"{rec[0]}, {rec[1]}, 0., 0."
-        return ""
-
-    @staticmethod
-    def _element_face_label(t: LoadTables, kw: str, entry: tuple, token: str, label: str) -> str:
-        """The label under which a line on its element alone names ``entry``, which a line on
-        ``token`` with ``label`` added ("": none found)."""
-        faces = [f for e, f in t.sets.faces(token) or [] if e == entry[1]] \
-            if t.sets.members("ELSET", token) is None else [""]
-        for f in faces:
-            lab = label[:1] + f[1:] + label[2:] if f else label
-            if t._label(entry[1], kw, lab) == entry[2]:
-                return lab
         return ""
 
     @staticmethod
@@ -62942,6 +63061,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._shell_sec: Dict[int, Tuple[float, float]] = {}    # shell -> (thickness, OFFSET); decks with ties
         self._shell_tie_unbounded: set = set()      # shell -> NODAL THICKNESS, not bounded by _shell_sec
         self._beam_n1: Dict[int, Optional[Vec]] = {}    # beam -> approximate n1 of its section
+        self._ramp_names: Dict[str, str] = {}       # the amplitude cards _start_ramp wrote -> their names
+        self._start_ramps: Dict[str, float] = {}    # those names -> the values they end at
         self._deck_cloads: Dict[Tuple[int, int], set] = {}   # deck *CLOAD (node, DOF) -> _cload_amp
         # tractions carried into an NLGEOM step as pressures (_plan_carried_tractions): step ->
         # its cards, id(card) -> the step that gave it

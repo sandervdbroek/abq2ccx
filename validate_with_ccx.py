@@ -27882,6 +27882,40 @@ def check_later_load_ramps(ccx, env, tmp, shared):
                      "later_load_ramps_buckle", tops(5))
     failures += same("after a *BUCKLE step", "uz in each increment", got and got[-4:],
                      [0.5 * k / 4000.0 for k in range(1, 5)], 1e-6)
+    # self weight and a pressure, *BUCKLE, the pressure raised: from 20 to 30 (after it was 22.5e-6 at first), and body loads
+    # after a steady-state dynamics step, which keeps their places (1.75e-6 at first)
+    unit = solid.format("").replace("1000.", "1E6")
+    quarter = lambda text: text.replace("0.1, 1., 1E-5, 0.1", "0.25, 1., 1E-5, 0.25")
+    for tag, deck, ref in (
+            ("self weight, a pressure raised after a *BUCKLE step", quarter(
+                step.format(", NLGEOM", "EALL, GRAV, 60., 0., 0., 1.\nE1, P2, 20.")) +
+             "*STEP\n*BUCKLE\n2\n*DLOAD\nE1, P2, 1.\n*END STEP\n" + quarter(step.format(", NLGEOM", "E1, P2, 30.")),
+             [7.5e-6, 5e-6, 2.5e-6, 0.0]),
+            ("gravity after a *STEADY STATE DYNAMICS step", quarter(step.format(", NLGEOM", "E2, GRAV, 4., 0., 0., 1.")) +
+             "*STEP\n*FREQUENCY\n3\n*END STEP\n*STEP\n*STEADY STATE DYNAMICS\n1., 2., 2\n*DLOAD\nE2, P2, 1.\n*END STEP\n" +
+             quarter(step.format(", NLGEOM", "E1, GRAV, 2., 0., 0., 1.")), [0.25e-6, 0.5e-6, 0.75e-6, 1e-6])):
+        got = review_run(unit + deck, "later_load_ramps_eigen", tops(5))
+        failures += same(tag, "uz in each increment", got and got[-4:], ref, 1e-9)
+    # three plates of one shell set, the middle one loaded first (half of the pressure's zero lines was missing), and a
+    # cube turned by 45 degrees about x, where a zero line stops the *FREQUENCY step: a new load's first quarter
+    plates = "*NODE\n" + "".join(f"{10 * c + k}, {3 * c + x}, {y}, 0.\n" for c in range(3) for k, (x, y) in enumerate(
+        [(0, 0), (1, 0), (1, 1), (0, 1)], 1)) + "*ELEMENT, TYPE=S4, ELSET=EALL\n" + "".join(
+            f"{c + 1}, {10 * c + 1}, {10 * c + 2}, {10 * c + 3}, {10 * c + 4}\n" for c in range(3)) + (
+        "*ELSET, ELSET=E2\n2\n*NSET, NSET=TOP\n3, 4, 13, 14, 23, 24\n*SHELL SECTION, ELSET=EALL, MATERIAL=M\n0.1\n"
+        "*MATERIAL, NAME=M\n*ELASTIC\n1E6, 0.3\n*BOUNDARY\n1, 1, 6\n2, 1, 6\n11, 1, 6\n12, 1, 6\n21, 1, 6\n22, 1, 6\n")
+    bars = "*NODE\n" + "".join(f"{10 * c + k}, {3 * c + x}, {y - z}, {y + z}\n" for c in (0, 1) for k, (x, y, z) in enumerate(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1)) + \
+        unit[unit.index("*NSET, NSET=BOT"):].replace("TOP, 1, 2\n", "")
+    for tag, deck, node in (
+            ("pressure on one plate, then on all of the set", plates + quarter(
+                step.format(", NLGEOM", "E2, P, 1E-3") + step.format(", NLGEOM", "EALL, P, 1.5E-3")), 3),
+            ("a face at 45 degrees, *FREQUENCY in between", bars + quarter(
+                step.format(", NLGEOM", "E2, BX, 1.") + "*STEP\n*FREQUENCY\n2\n*END STEP\n" +
+                step.format(", NLGEOM", "E1, P2, 1.\nE2, BX, 2.")), 5)):
+        got = review_run(deck, "later_load_ramps_part", tops(node))
+        end = got[-1] if got else math.nan
+        failures += same(tag, "uz of the new load over the last one", got and end and [u / end for u in got[-4:]],
+                         [0.25, 0.5, 0.75, 1.0], 1e-3)
     # heat: the first cube, its faces insulated, takes a flux q t (T = q t^2 / 2), a film h (T0 - T) with the sink's
     # T0 = 10 t (T = 10 (t - 1 + exp(-t))), a radiation too weak to feel its own heat (e s T0^4, T0 = 10 t: T = 2000 t^5 e s)
     heat = solid.split("*ELASTIC")[0].replace("C3D8", "DC3D8") + (
