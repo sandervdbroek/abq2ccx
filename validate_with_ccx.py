@@ -11472,6 +11472,40 @@ def check_beam_u1_released(ccx, env, tmp, shared):
     return failures
 
 
+@check("beam_u1_body_loads", "GRAV and CENTRIF on solids and point masses beside general-section beams")
+def check_beam_u1_body_loads(ccx, env, tmp, shared):
+    # ccx stops on any GRAV or CENTRIF of a deck with U1 beams; their nodal forces against beam
+    # theory (own weight and a point mass at the tip) and, on a C3D8, ccx's own body load in the
+    # same deck without the beams
+    failures = 0
+    solid = ("*NODE, NSET=ALL\n21, 2000., 0., 0.\n22, 2100., 0., 0.\n23, 2100., 100., 0.\n24, 2000., 100., 0.\n"
+             "25, 2000., 0., 100.\n26, 2100., 0., 100.\n27, 2120., 90., 110.\n28, 2000., 100., 100.\n"
+             "*ELEMENT, TYPE=C3D8, ELSET=H\n31, 21, 22, 23, 24, 25, 26, 27, 28\n*SOLID SECTION, ELSET=H, MATERIAL=ST\n"
+             "*MATERIAL, NAME=ST\n*ELASTIC\n2.1E5, 0.3\n*DENSITY\n7.85E-9\n*BOUNDARY\n21, 1, 3\n22, 1, 3\n23, 1, 3\n24, 1, 3\n")
+    mass = "*ELEMENT, TYPE=MASS, ELSET=PM\n41, 11\n*MASS, ELSET=PM\n0.01,\n"
+    ei, g, rho_a = 2.1e10, 9810., 7.85e-6
+    tip = rho_a * g * 1000. ** 4 / (8 * ei) + 0.01 * g * 1000. ** 3 / (3 * ei)
+    for k, (what, line, bends) in enumerate((("GRAV on the whole model", ", GRAV, 9810., 0., -1., 0.", True),
+                                             ("CENTRIF on the solid", "H, CENTRIF, 1.E4, 2000., 0., 0., 0., 0., 1.", False),
+                                             ("CENT on the solid", "H, CENT, 1.E-4, 2000., 0., 0., 0., 0., 1.", False))):
+        step = f"*STEP\n*STATIC\n*DLOAD\n{line}\nPRINT\n"
+        body, blocks = u1_displacements(ccx, env, tmp, f"u1_body_{k}", u1_cantilever_deck(step, solid + mass))
+        _, alone = u1_displacements(ccx, env, tmp, f"u1_body_{k}_alone",
+                                    solid + step.replace("PRINT\n", "*NODE PRINT, NSET=ALL\nU\n*END STEP\n"))
+        if not blocks or not alone:
+            print(f"FAIL  beam_u1_body_loads ({what}): no results")
+            failures += 1
+            continue
+        big = max(abs(x) for u in alone[-1].values() for x in u[:3])
+        err = max(abs(a - b) for n in range(21, 29) for a, b in zip(blocks[-1].get(n, (math.inf,) * 3), alone[-1][n])) / big
+        got = -blocks[-1][11][1]
+        ok = "TYPE=U1\n" in body and err < 1e-5 and abs(got - (tip if bends else 0.)) < 1e-5 * tip
+        print(f"{'PASS' if ok else 'FAIL'}  beam_u1_body_loads ({what}): beam tip {got:.6g} (beam theory "
+              f"{tip if bends else 0.:.6g}), the solid {err:.1e} off its own deck")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("coupling_shell_plate",
        "rigid coupling on shell nodes vs the same plate as solids under *Rigid Body")
 def check_coupling_shell_plate(ccx, env, tmp, shared):

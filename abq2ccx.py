@@ -617,7 +617,8 @@ SECTION_BEAM_UPGRADE = ("CIRC", "PIPE", "THICK PIPE", "BOX")
 #   force at the second): RF at its nodes is wrong, and a step ccx iterates (a plastic or
 #   contact part elsewhere) diverges, and a linear static step with a displacement or rotation
 #   other than 0 prescribed is grossly wrong (Converter._u1_motion_obstacle);
-# * GRAV and CENTRIF stop ccx ('no body forces'); *DLOAD P1 / P2 on it apply nothing;
+# * GRAV and CENTRIF anywhere in the deck stop ccx ('no body forces', from the count of body
+#   loads); *DLOAD P1 / P2 on it apply nothing;
 # * S holds section forces (N, the moments about n2 and n1, the shear forces along n1 and
 #   n2, and the torque times k), E the matching strains; the .frd holds its own nodes;
 # * its mass matrix converges to the Euler-Bernoulli beam with rotary inertia, at O(h^2);
@@ -22242,7 +22243,7 @@ class _Mesh:
         material with another Poisson's ratio where ccx takes one; otherwise the beams are U1
         only under --approximate ([APPROX]: torsion too stiff) — or in a 2-D model, whose
         out-of-plane DOFs 3-5 are held at every node (_plan_planar_constraint).  Fills _u1
-        (element -> plan), _u1_cards (id(section card) -> its ccx cards) and _u1_rest."""
+        (element -> plan), _u1_cards (id(section card) -> its ccx cards) and _u1_masses."""
         cards = [b for b in blocks if self._u1_section(b)]
         if not cards:
             return
@@ -22286,21 +22287,6 @@ class _Mesh:
                          "elements holds section forces — N, the moments about n2 and n1, the "
                          "shear forces along n1 and n2, then the torque times the section's "
                          "shear factor k (given in each card's comment) — not stresses.", once=True)
-        # a GRAV line on U1 elements and others: ccx's GRAV stops on U1, whose share becomes
-        # nodal forces (handle_dload); the others keep the line on a set of their own
-        for b in blocks:
-            if b.keyword != "DLOAD":
-                continue
-            for rec in merged_data_records(b):
-                g = [x.strip() for x in rec]
-                if len(g) < 2 or g[1].upper() != "GRAV" or g[0].upper() in self._u1_rest:
-                    continue
-                eids = self._load_elements(g[0]) if g[0] else list(self.geom.elements)
-                rest = [e for e in eids if e not in self._u1 and e in self.geom.elements]
-                if rest and len(rest) < len(eids):
-                    name = self._u1_name(f"ABQ2CCX_U1_REST{len(self._u1_rest) + 1}")
-                    self.geom.elsets[name] = rest
-                    self._u1_rest[g[0].upper()] = name
 
     def _u1_name(self, name: str) -> str:
         """``name``, or ``name`` with a suffix, so that no node / element set or material of the
@@ -22412,7 +22398,7 @@ class _Mesh:
                             f"where U1's wrong nodal forces stop it converging")
         thermal = any(b.keyword == "TEMPERATURE" or (b.keyword == "INITIAL CONDITIONS" and
                       b.uparam("TYPE") == "TEMPERATURE") for b in blocks)
-        loaded = self._u1_load_obstacle(blocks, member)
+        loaded = self._u1_load_obstacle(blocks, member) or self._u1_mass_obstacle(blocks, member)
         if loaded:
             return [], loaded
         planar = all(e in self._planar_elems for e in member)
@@ -22462,6 +22448,59 @@ class _Mesh:
                 names = [x.strip().upper() for r in merged_data_records(b) for x in r[:1]]
                 if any(surf_elems.get(n, set()) & set(member) for n in names):
                     return f"a *{b.keyword} names their element faces, which U1 has none of"
+        return None
+
+    def _u1_mass_obstacle(self, blocks: List[Block], member: Dict[int, Block]) -> Optional[str]:
+        """Fills _u1_masses for the elements beside the U1 candidates ``member`` that a GRAV,
+        CENTRIF or CENT line names: element -> the item of _to_nodal_forces with its density (a
+        point mass: its mass) as the scale, None for one without mass.  ccx stops on any GRAV
+        or CENTRIF of the deck in a model with U1 beams, on whichever elements (e_c3d_u1.f
+        tests the number of body loads: 'no body forces for this type of element'; probed on
+        2.23 and 2.24), so handle_dload writes them all as nodal forces: exact, as the model
+        has no NLGEOM.  The reason where an element's mass cannot be had."""
+        named: Dict[int, None] = {}
+        for b in blocks:
+            for rec in merged_data_records(b) if b.keyword == "DLOAD" else []:
+                g = [x.strip() for x in rec]
+                if len(g) > 1 and g[1].upper() in ("GRAV", "CENTRIF", "CENT"):
+                    named.update(dict.fromkeys(self._load_elements(g[0]) if g[0] else self.geom.elements))
+        others = [e for e in named if e not in member and e in self.geom.elements]
+        if not others:
+            return None
+        section: Dict[int, Block] = {}
+        masses: Dict[int, Optional[float]] = {}
+        for b in blocks:
+            if b.keyword in ("SOLID SECTION", "SHELL SECTION"):
+                section.update(dict.fromkeys(self.geom.elset((b.param("ELSET") or "").strip()), b))
+            elif b.keyword == "MASS":
+                recs = [trimmed_fields(rec) for rec in merged_data_records(b) if any(x.strip() for x in rec)]
+                try:
+                    m = pf(recs[0][0]) if recs and recs[0][0] and not b.param("TYPE") else None
+                except ValueError:
+                    m = None
+                masses.update(dict.fromkeys(self.geom.elset((b.param("ELSET") or "").strip()), m))
+        opts = self._material_options(blocks)
+        rhos: Dict[int, Tuple[float, str]] = {}
+        what = "a GRAV or CENTRIF load acts beside them, which goes on nodal forces (ccx stops on one in a " \
+               "model with U1 beams), but "
+        for e in others:
+            typ, conn = self.geom.elements[e]
+            if e in self._carriers or ccx_type(typ).startswith(("SPRING", "DASHPOT")):
+                self._u1_masses[e] = None
+            elif typ.upper() == "MASS":
+                if masses.get(e) is None:
+                    return f"{what}the mass of element {e} is not one number"
+                self._u1_masses[e] = ([conn[0]], "point", masses[e], False, False, None, None)
+            elif typ.upper().startswith("C3D") and len(conn) in (4, 6, 8, 10, 15, 20) and e in section:
+                sb = section[e]
+                if id(sb) not in rhos:
+                    rhos[id(sb)] = self._section_rho(sb, opts)
+                rho, why = rhos[id(sb)]
+                if why:
+                    return f"{what}{why} (element {e})"
+                self._u1_masses[e] = (list(conn), "volume", rho, False, False, None, None)
+            else:
+                return f"{what}the mass of element {e} ({typ}) is not known here"
         return None
 
     def _u1_motion_obstacle(self, blocks: List[Block], member: Dict[int, Block],
@@ -47452,19 +47491,20 @@ class _Loads:
                 g = [g[0], label] + g[2:]
                 self.report.note("*DLOAD BR / BZ on axisymmetric elements (the radial / axial body "
                                  "force) -> BX / BY, ccx's radial and axial directions there.", once=True)
-            if label == "GRAV" and self._u1:
-                # ccx's GRAV stops on U1 ('no body forces'): its share becomes nodal forces,
-                # the line stays for the other elements (on a set of their own)
-                eids = self._load_elements(g[0]) if g[0] else list(self.geom.elements)
-                u1 = [e for e in eids if e in self._u1]
-                if u1:
-                    lines_u1 = [([c[0], c[-1]], "line", self._u1[e]["mass"], False,
-                                 self._u1[e]["planar"], None, None)
-                                for e in u1 for c in [self.geom.elements[e][1]]]
-                    side += self._to_nodal_forces(b, "DLOAD", g, lines_u1, None)
-                    if g[0].upper() not in self._u1_rest:
-                        continue
-                    g = [self._u1_rest[g[0].upper()]] + g[1:]
+            if label in ("GRAV", "CENTRIF") and self._u1:
+                # ccx stops on either in a model with U1 beams, on any elements: nodal forces
+                # (_u1_mass_obstacle; on U1 beams GRAV only: _u1_load_obstacle)
+                eids = [e for e in dedup(self._load_elements(g[0]) if g[0] else list(self.geom.elements))
+                        if e in self.geom.elements]
+                items = [([c[0], c[-1]], "line", self._u1[e]["mass"], False, self._u1[e]["planar"], None, None)
+                         for e in eids if e in self._u1 for c in [self.geom.elements[e][1]]]
+                rest = [e for e in eids if e not in self._u1]
+                lost = [e for e in rest if e not in self._u1_masses]
+                items += [x for x in map(self._u1_masses.get, rest) if x is not None]
+                side += self._to_nodal_forces(b, "DLOAD", g, items, None if not lost else
+                                              f"ccx stops on it in a model with U1 beams, and the mass "
+                                              f"of element {lost[0]} is not known here")
+                continue
             # surface elements on the line (no element set: the whole model) are not in the ccx
             # mesh: a pressure or a body force on them (BX / BY / BZ: per unit area there, Abaqus
             # 2017 general surface element library) becomes nodal forces, a mass-proportional
@@ -48370,7 +48410,7 @@ class _Loads:
                 if label == "ROTA":
                     if rho:
                         plan["items"].append(item[:2] + (item[2] * rho,) + item[3:])
-                elif centrif:
+                elif centrif and not self._u1:         # (ccx stops on a CENTRIF beside U1 beams)
                     groups.setdefault(centrif, []).append(e)
                     nodal[e] = item[:2] + (cent,) + item[3:]
                 else:
@@ -49528,7 +49568,9 @@ class _Loads:
                           "the given magnitude at one level to zero at the zero-pressure level, zero "
                           "above it)")
         elif base == "GRAV":
-            what, lack = "gravity (GRAV) on U1 beams", "ccx stops on GRAV on U1 elements"
+            what, lack = "gravity (GRAV) in a model with U1 beams", "ccx stops on GRAV beside a U1 element"
+        elif base == "CENTRIF":
+            what, lack = "CENTRIF in a model with U1 beams", "ccx stops on CENTRIF beside a U1 element"
         elif base == "ROTA":
             what, lack = ("rotary accelerations (ROTA: -rho alpha n x (x - x0) per unit volume)",
                           "ccx has no such load")
@@ -62788,7 +62830,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._u1: Dict[int, dict] = {}
         self._u1_cards: Dict[int, List[str]] = {}
         self._u1_damping: Dict[str, Block] = {}  # a U1 copy's *DAMPING (_u1_lines): its line there
-        self._u1_rest: Dict[str, str] = {}
+        self._u1_masses: Dict[int, Optional[tuple]] = {}
         self._u1_refused: Optional[str] = None
         self._u1_node_set: Optional[set] = None    # (_u1_nodes)
         self._u1_taken: set = set()                # names given to U1 sets and materials

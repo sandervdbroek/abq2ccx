@@ -5078,8 +5078,9 @@ def test_u1_line_load_and_gravity_become_nodal_forces_with_end_moments():
 
 
 def test_u1_gravity_beside_solids_and_long_set_names():
-    # U1 beside a C3D8: the GRAV line keeps the solid on a set of its own; a section set
-    # name longer than 20 characters (ccx reads 20 there) gets a short alias
+    # U1 beside a C3D8: ccx stops on any GRAV of the deck then, so the solid's share goes on
+    # nodal forces too; a section set name longer than 20 characters (ccx reads 20 there)
+    # gets a short alias
     deck = (U1_PLANAR.replace("B21", "B31").replace("elset=B", "elset=A_VERY_LONG_BEAM_SET_NAME")
             .replace("0., 0., -1.", "0., 0., 1.") + HEX.replace("1, 1,2,3,4,5,6,7,8", "9, 11,12,13,14,15,16,17,18")
             .replace("*NODE\n1, ", "*NODE\n11, ").replace("\n2, ", "\n12, ").replace("\n3, ", "\n13, ")
@@ -5089,7 +5090,10 @@ def test_u1_gravity_beside_solids_and_long_set_names():
             "*Step\n*Static\n*Dload\n, GRAV, 9.81, 0., -1., 0.\n*End Step\n")
     body, conv, rep = convert_str(deck.replace("B31", "B33"), approximate=True)
     assert "*ELEMENT, TYPE=U1" in body, rep.text()
-    assert "ABQ2CCX_U1_REST1, GRAV" in body and conv.geom.elset("ABQ2CCX_U1_REST1") == [9]
+    assert not any(", GRAV" in x for x in _live(body))
+    solid = [float(x.split(",")[2]) for x in _live(body)
+             if re.fullmatch(r"1[1-8],\s*2,\s*-[\d.e+-]+", x)]
+    assert len(solid) == 8 and abs(sum(solid) + 7850. * 9.81) < 1e-6 * 7850. * 9.81, solid
     (data, _n1), = _u1_sections(body)
     assert "ELSET=ABQ2CCX_U1," in body and conv.geom.elset("ABQ2CCX_U1") == [1, 2]
 
@@ -5150,6 +5154,42 @@ def test_u1_node_released_by_op_new_gets_no_knot():
     head, rest = deck.split("*Beam General")
     body, conv, _ = convert_str(head + rect + "*Boundary" + rest.split("*Boundary", 1)[1])
     assert conv.summary().knot_beams == [1] or set(conv.summary().knot_beams) == {1}
+
+
+def test_u1_body_loads_of_the_other_elements_become_nodal_forces():
+    # ccx stops on any GRAV or CENTRIF of a deck with U1 beams ('no body forces for this type of
+    # element'), on whichever elements: a solid's and a point mass' share go on nodal forces
+    deck = (U1_SPACE + "*Node\n11, 0., 50., 0.\n12, 10., 50., 0.\n13, 10., 60., 0.\n14, 0., 60., 0.\n"
+            "15, 0., 50., 10.\n16, 10., 50., 10.\n17, 10., 60., 10.\n18, 0., 60., 10.\n"
+            "*Element, type=C3D8, elset=H\n9, 11, 12, 13, 14, 15, 16, 17, 18\n*Element, type=MASS, elset=PM\n8, 3\n"
+            "*Mass, elset=PM\n0.5,\n*Solid Section, elset=H, material=M\n*Material, name=M\n*Elastic\n2.e5, 0.3\n"
+            "*Density\n8.e-9\n*Boundary\n1, 1, 6\n11, 1, 3\n12, 1, 3\n13, 1, 3\n14, 1, 3\n"
+            "*Step\n*Static\n*Dload\n%s\n*End Step\n")
+
+    def loads(line):
+        body, conv, rep = convert_str(deck % line)
+        live = _live(body)
+        assert "TYPE=U1\n" in body and not any(k in x for x in live for k in (", GRAV", ", CENTRIF")), rep.text()
+        assert not conv.reduced_physics
+        out = {}
+        for x in live[live.index("*CLOAD") + 1:]:
+            if x.startswith("*"):
+                break
+            n, d, v = x.split(",")
+            out[(int(n), int(d))] = float(v)
+        return out
+    got = loads(", GRAV, 10., 0., 0., -1.")
+    m = 8.e-9 * 1000.
+    assert abs(sum(v for (n, d), v in got.items() if n > 10 and d == 3) + 10. * m) < 1e-9 * m
+    beam = 7.85e-9 * 1000. * 100. / 2.                  # half of the last beam's mass, at its end
+    assert abs(got[(3, 3)] + 10. * (0.5 + beam)) < 1e-9
+    assert loads("PM, GRAV, 10., 0., 0., -1.") == {(3, 3): -5.}
+    # CENTRIF: rho w^2 r over the solid, r from an axis along z through (0, 50)
+    got = loads("H, CENTRIF, 4., 0., 50., 0., 0., 0., 1.")
+    assert all(abs(sum(v for (n, d), v in got.items() if d == k) - 4. * m * 5.) < 1e-9 for k in (1, 2))
+    # a mass that cannot be had keeps the beams from being U1
+    body, _, rep = convert_str((deck % ", GRAV, 10., 0., 0., -1.").replace("8.e-9\n", "8.e-9, 20.\n7.e-9, 100.\n"))
+    assert "TYPE=U1\n" not in body and "goes on nodal forces" in rep.text(), rep.text()
 
 
 def test_u1_n1_projected_per_element_direction():
