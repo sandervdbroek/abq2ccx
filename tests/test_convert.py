@@ -3676,7 +3676,7 @@ def test_aniso_expansion_shear_halved():
     assert expansion_card(body, "FIELD") == ("*EXPANSION, TYPE=ANISO",
                                              ["1e-5, 2e-5, 4e-5, 1e-06, 0., 0., 0."])
     assert expansion_card(body, "DIST")[1] == ["EXPDIST"]          # a distribution name
-    assert expansion_card(body, "USERX")[1] == ["1., 2., 3., 4., 5."]  # VUEXPAN properties
+    assert "** *EXPANSION, TYPE=ANISO, USER\n** 1., 2., 3., 4., 5.\n" in body     # VUEXPAN's properties
     text = rep.text()
     assert "Material TURNED: the shear coefficients alpha12, alpha13, alpha23 of its " \
            "*EXPANSION, TYPE=ANISO halved" in text and "Material FIELD: the shear" in text
@@ -3923,13 +3923,12 @@ def test_shell_material_axes_are_the_shells_own():
 
 
 def test_aniso_expansion_with_shear_kept():
-    # a shear coefficient in any row, data that are no coefficients, or USER: left as ANISO
+    # a shear coefficient in any row, or data that are no coefficients: left as ANISO
     for exp in (SHEARED_EXPANSION,
                 "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., 20.\n"
                 "1e-3, 2e-3, 4e-3, 0., 0., 1e-6, 120.\n",
                 "*Expansion, type=ANISO\nEXPDIST\n",
-                "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., nan\n",
-                "*Expansion, type=ANISO, user\n1., 2., 3.\n"):
+                "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., nan\n"):
         body, rep = heated_cube(exp)
         assert expansion_card(body, "M")[0].startswith("*EXPANSION, TYPE=ANISO")
         assert elastic_card(body, "M")[0] == "*ELASTIC, TYPE=ANISO"
@@ -31319,11 +31318,20 @@ def test_cards_with_another_meaning_in_ccx():
     assert "** *CONTROLS, PARAMETERS=FIELD, FIELD=ROTATION" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD, FIELD=DISPLACEMENT\n0.005, 0.01\n" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD\n0.006, 0.01\n" in body and not conv.reduced_physics
-    # *STATIC, LONG TERM: the answer changes with *VISCOELASTIC; a note without one
+    # *STATIC, LONG TERM: the message on the *VISCOELASTIC says whether the answer changes (not with long-term
+    # moduli, the default); the long-term response of two-layer viscoplasticity ccx lacks
     visco = deck.replace("*Density", "*Viscoelastic, time=PRONY\n0.5, 0.5, 1.\n*Density")
     _, conv, rep = convert_str(visco.format("").replace("*Static", "*Static, long term"))
-    assert "*STATIC, LONG TERM dropped: Abaqus solves with the fully relaxed" in rep.text() and \
-        "*STATIC, LONG TERM" in conv.reduced_physics
+    assert "*STATIC, LONG TERM dropped (not a ccx parameter)" in rep.text() and "the same answers" in rep.text() and \
+        "with the instantaneous ones" not in rep.text() and not conv.reduced_physics
+    for card, moduli in (("time=PRONY\n0.5, 0.5, 1.", ", moduli=INSTANTANEOUS"), ("frequency=TABULAR\n0.1, 0.1, 0.1, 0.1, 1.",
+                                                                                 ", moduli=INSTANTANEOUS")):
+        text = visco.replace("time=PRONY\n0.5, 0.5, 1.", card).replace("*Elastic", "*Elastic" + moduli)
+        _, conv, rep = convert_str(text.format("").replace("*Static", "*Static, long term"))
+        assert any("(the instantaneous moduli kept)" in r for r in conv.reduced_physics), (card, conv.reduced_physics)
+    _, conv, rep = convert_str(deck.replace("*Density", "*Viscous\n1e-9, 3., 0., 0.5\n*Density").format("").replace(
+        "*Static", "*Static, long term"))
+    assert "*STATIC, LONG TERM" in conv.reduced_physics
     _, conv, rep = convert_str(deck.format("").replace("*Static", "*Static, long term"))
     assert "no card it acts on here" in rep.text() and not conv.reduced_physics
     # *CONTACT DAMPING with a fraction of critical damping
@@ -42105,6 +42113,212 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def _material_cube(material, steps, model=""):
+    """A brick (elements E) of a material M with the cards ``material``, clamped, its upper face the nodes TOP."""
+    return ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n*Element, type=C3D8R, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+            f"*Solid Section, elset=E, material=M\n*Material, name=M\n{material}{model}*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
+            + steps)
+
+
+def _pull(card="*Static\n0.05, 1., 1e-6, 0.05", nl=""):
+    return f"*Step{nl}\n{card}\n*Boundary\nTOP, 3, 3, 0.01\n*End Step\n"
+
+
+_ISO = "*Elastic\n2e5, 0.3\n"
+_KIN = "*Plastic, hardening=KINEMATIC\n200., 0.\n300., 0.1\n"
+
+
+def test_kinematic_hardening_without_nlgeom():
+    # ccx's linear routine moves the back stress the wrong way for an isotropic *ELASTIC card, not for this form
+    eng = "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n200000, 200000, 200000, 0.3, 0.3, 0.3, 76923.0769231, 76923.0769231\n76923.0769231\n"
+    flag = "*PLASTIC, HARDENING=KINEMATIC without NLGEOM (ccx softens)"
+    nl, creep = ", nlgeom=YES", "*Creep, law=TIME\n1e-20, 3., 0.\n"
+
+    def run(material, steps, model=""):
+        body, conv, rep = convert_str(_material_cube(material, steps, model))
+        return eng in body, flag in conv.reduced_physics, " ".join(rep.text().split()), body
+    for card in ("*Static\n0.1, 1.", "*Static", "*Dynamic\n0.1, 1.", "*Visco\n0.1, 1."):
+        assert run(_ISO + _KIN + "*Density\n1.\n", _pull(card))[:2] == (True, False), card
+    # Abaqus keeps the slope beyond the second point, under NLGEOM too; a flat table has none
+    for step in (_pull(), _pull(nl=nl)):
+        assert "*PLASTIC, HARDENING=KINEMATIC\n200., 0.\n10200., 10.\n" in run(_ISO + _KIN, step)[3]
+    for steps, material in ((_pull(nl=nl), _KIN), (_pull(), _KIN.replace("300.", "200.")), (_pull(), _KIN.replace("KINEMATIC", "ISOTROPIC")),
+                            ("*Step\n*Frequency\n2\n*End Step\n", _KIN), (_pull("*Dynamic, explicit\n, 1."), _KIN)):
+        assert run(_ISO + material + "*Density\n1.\n", steps)[:2] == (False, False), (steps, material)
+    for expansion in ("type=ORTHO\n1e-5, 2e-5, 3e-5", "type=ANISO\n1e-5, 2e-5, 3e-5, 1e-6, 0., 0."):
+        assert run(_ISO + _KIN + f"*Expansion, {expansion}\n", _pull())[:2] == (True, False), expansion
+    # where that form is not right, or not known to be: warned and flagged
+    for steps, material, model, why in (
+            (_pull() + _pull(nl=nl), _KIN, "", "step 2 runs with NLGEOM"), (_pull("*Visco, cetol=1e-3\n0.1, 1."), _KIN + creep, "", "the material creeps"),
+            (_pull(), _KIN, "*Initial Conditions, type=STRESS\nE, 1., 0., 0., 0., 0., 0.\n", "TYPE=STRESS")):
+        got = run(_ISO + material, steps, model)
+        assert got[:2] == (False, True) and why in got[2], (why, got[2])
+    # a *CREEP card changes nothing in a deck of *STATIC steps
+    assert run(_ISO + _KIN + creep, _pull())[:2] == (True, False)
+    # a curved table needs small increments
+    curved = "*Plastic, hardening=COMBINED\n200., 0.\n250., 0.01\n270., 0.05\n"
+    assert run(_ISO + curved, _pull())[0]
+    got = run(_ISO + curved, _pull("*Static\n0.05, 1."))
+    assert not got[0] and "the table is curved" in got[2] and "at most 1/20 of each step's period" in got[2]
+    # and says how small: 1 % of 270 in half an increment's strain times the drop of the slope from 5000 to 500
+    small = "up to 1 % too low where an increment strains it plastically by 0.0012"
+    assert small in got[2] and small in run(_ISO + curved, _pull())[2]
+    assert "table is curved" not in run(_ISO + _KIN, _pull())[2]
+    # the interpolated stiffness stays the deck's where Poisson's ratio changes with the temperature
+    hot = run("*Elastic\n2e5, 0.3, 0.\n1e5, 0.4, 100.\n" + _KIN, _pull())[3]
+    assert hot.count(", 0.35, ") >= 1 and "TYPE=ENGINEERING CONSTANTS" in hot
+
+
+def test_kinematic_hardening_says_where_ccx_may_stop():
+    # C3D8R and DIRECT steps ran through while the material softened, and stop with the right hardening
+    def text(etype, card="*Static\n0.05, 1., 1e-6, 0.05", material=_KIN, nl=""):
+        return _material_block(_ISO + material, _pull(card, nl), etype=etype)[2]
+    direct = "*Static, direct\n0.1, 1."
+    assert "use C3D8I or C3D20R there" in text("C3D8R") and "halve the increments" not in text("C3D8R")
+    assert "halve the increments" in text("C3D8I", direct) and "use C3D8I" not in text("C3D8I", direct)
+    for quiet in (text("C3D8I"), text("C3D8R", nl=", nlgeom"), text("C3D8R", direct, _KIN.replace("KINEMATIC", "ISOTROPIC"))):
+        assert "ccx can stop where" not in quiet
+
+
+def test_plastic_material_that_creeps():
+    flag = "*PLASTIC with *CREEP (no creep below the yield stress)"
+    plastic, creep = "*Plastic\n200., 0.\n300., 0.1\n", "*Creep, law=TIME\n1e-13, 5., 0.\n"
+    static, visco = _pull(), _pull("*Visco, cetol=1e-3\n0.1, 1.")
+    other = "*Material, name=N\n" + _ISO + plastic + creep
+    for material, steps, want in (
+            (plastic + creep, static + visco, True), (creep + plastic, visco, True), (plastic + creep, static, False), (creep, visco, False), (plastic, visco, False), (creep + other, visco, False),
+            (plastic.replace("Plastic", "Plastic, hardening=USER") + creep, visco, False)):
+        _, conv, rep = convert_str(_material_cube(_ISO + "*Density\n1.\n" + material, steps))
+        assert (flag in conv.reduced_physics) == want == ("has *PLASTIC and *CREEP" in rep.text()), (material, steps)
+    # Abaqus' *DYNAMIC has no creep, ccx's a rate-dependent yield stress
+    _, conv, rep = convert_str(_material_cube(_ISO + "*Density\n1.\n" + plastic + creep, _pull("*Dynamic\n0.1, 1.")))
+    assert "*PLASTIC with *CREEP (ccx yields at the creep rate only)" in conv.reduced_physics and "Take the *CREEP card out" in " ".join(
+        rep.text().split())
+
+
+def test_combined_hardening_counts_isotropic_part_once():
+    # Abaqus' half-cycle table is the whole first loading, ccx adds the growth of the two tables
+    def table(plastic, cyclic, steps=_pull(nl=", nlgeom")):
+        body = convert_str(_material_cube(_ISO + "*Plastic, hardening=COMBINED" + plastic + "*Cyclic Hardening\n" + cyclic, steps))[0]
+        assert "*CYCLIC HARDENING\n" + cyclic in body          # (the size of the yield surface stays the deck's)
+        return body.split("*PLASTIC, HARDENING=COMBINED\n")[1].split("*")[0]
+    size = "200., 0.\n240., 0.1\n"
+    for steps in (_pull(), _pull(nl=", nlgeom")):
+        assert table("\n200., 0.\n300., 0.1\n", size, steps) == "200., 0.\n260., 0.1\n"
+    # at the strains of either table, the yield surface's end value held
+    # but not beyond the *PLASTIC table, where the back stress saturates and the yield surface goes on growing
+    assert table("\n200., 0.\n300., 0.05\n", size) == "200., 0.\n280., 0.05\n"
+    # (each temperature to the end of its own curve: 100 to 150 at 0.05, less a growth of 20, held)
+    assert table("\n200., 0., 0.\n300., 0.1, 0.\n100., 0., 100.\n150., 0.05, 100.\n", size) == \
+        "200., 0., 0.\n230., 0.05, 0.\n260., 0.1, 0.\n100., 0., 100.\n130., 0.05, 100.\n130., 0.1, 100.\n"
+    # and at the temperatures of either
+    assert table("\n200., 0., 0.\n300., 0.1, 0.\n100., 0., 100.\n150., 0.1, 100.\n", size) == \
+        "200., 0., 0.\n260., 0.1, 0.\n100., 0., 100.\n110., 0.1, 100.\n"
+    # a yield surface that keeps its size, and data of a stabilized cycle, stay as given
+    assert table("\n200., 0.\n300., 0.1\n", "200., 0.\n200., 0.1\n") == "200., 0.\n300., 0.1\n"
+    assert table(", data type=STABILIZED\n200., 0., 0.02\n300., 0.1, 0.02\n", size).startswith("200., 0., 0.02")
+
+
+def _material_block(material, steps=None, model="", etype="C3D8R", **options):
+    """(the lines of material M in the converted cube, the converter, the report's text)."""
+    deck = _material_cube(material, steps or _pull(), model).replace("type=C3D8R", f"type={etype}")
+    body, conv, rep = convert_str(deck, **options)
+    lines = body.split("*MATERIAL, NAME=M\n")[1].split("\n*BOUNDARY")[0].splitlines()
+    return [ln for ln in lines if not ln.startswith("**")], conv, " ".join(rep.text().split())
+
+
+def test_pore_fluid_cards_are_not_the_solids():
+    # ccx ignored PORE FLUID, and the last card of a keyword wins: the fluid's value became the solid's
+    for card, own, fluid in (("*DENSITY", "2.", "1."), ("*EXPANSION", "1e-5", "2e-4"), ("*CONDUCTIVITY", "3.", "4."), ("*SPECIFIC HEAT", "5.", "6.")):
+        for first in (True, False):
+            cards = [f"{card}\n{own}\n", f"{card}, PORE FLUID\n{fluid}\n"]
+            lines, conv, text = _material_block(_ISO + "".join(cards if first else cards[::-1]))
+            assert lines[2:] == [card, own] and "fluid in its pores" in text and "[WARNING]" not in text, (card, first, lines)
+            assert not conv.reduced_physics
+        _, conv, text = _material_block(_ISO + "".join(cards), etype="C3D8RP")
+        assert f"{card} of the pore fluid" in conv.reduced_physics and conv.report.n_commented == 1
+    # a copy of the material carries the card: a membrane's or a mass's; the planners do not take it for the solid's
+    lines, _, _ = _material_block(_ISO + "*Expansion, liquid\n1e-4\n")
+    assert lines[2:] == []
+
+
+def test_material_values_from_a_user_subroutine():
+    # *EXPANSION, USER ran in ccx without any thermal strain, and without a word
+    heat = "*Conductivity\n1.\n*Specific Heat\n1.\n"
+    for card, say in (("*Expansion, user, type=ORTHO", "no thermal strain in ccx"), ("*Conductivity, user", "conducts no heat"),
+                      ("*Specific Heat, user", "stores no heat"), ("*Elastic, user", "no elastic constants")):
+        lines, conv, text = _material_block(("" if "Elastic" in card else _ISO) + card + "\n1., 2.\n")
+        kw = card.split(",")[0].upper()
+        assert not any(ln.startswith(kw) for ln in lines) and f"{kw}, USER" in conv.reduced_physics and say in text, card
+    _, conv, text = _material_block(_ISO + "*Material, name=N\n" + _ISO + "*Expansion, user\n")
+    assert "No section uses material N" in text and not conv.reduced_physics and "[WARNING]" not in text
+    # the yield surface's size from UHARD: the *PLASTIC table stays whole
+    lines, conv, text = _material_block(_ISO + "*Plastic, hardening=COMBINED\n200., 0.\n300., 0.1\n*Cyclic Hardening, user\n" + heat)
+    assert "300., 0.1" in lines and "*CYCLIC HARDENING, USER" in conv.reduced_physics
+
+
+def test_material_parameters_ccx_does_not_read_are_said():
+    mohr = "*Mohr Coulomb{}\n30., 10.\n*Mohr Coulomb Hardening\n10., 0.\n"
+    for cards, flag in ((_ISO.replace("*Elastic", "*Elastic, compression factor=0.5"), "*ELASTIC, COMPRESSION FACTOR"),
+                        (_ISO.replace("*Elastic", "*Elastic, compression factor=1."), None),
+                        (_ISO + mohr.format(", eccentricity=0.2"), "*MOHR COULOMB, ECCENTRICITY"), (_ISO + mohr.format(", eccentricity=0."), None),
+                        (_ISO + mohr.format(", deviatoric eccentricity=0.6"), "*MOHR COULOMB, DEVIATORIC ECCENTRICITY"),
+                        (_ISO + "*Specific Heat, constantvolume\n1.\n", None), (_ISO + "*Density, nonsense=3\n1.\n", None)):
+        lines, conv, text = _material_block(cards)
+        assert ("dropped (not a ccx parameter)" in text) and (conv.reduced_physics == ([flag] if flag else [])), (cards, conv.reduced_physics)
+        assert not any("," in ln for ln in lines if ln.startswith("*"))
+
+
+def test_plastic_curves_per_strain_rate():
+    # ccx stopped on the second *PLASTIC card: the lowest rate's curve stays
+    slow, fast, faster = ("*Plastic{}\n200., 0.\n300., 0.1\n", "*Plastic, rate=0.1\n220., 0.\n330., 0.1\n", "*Plastic, rate=10.\n240., 0.\n")
+    for cards in ((slow.format(""), fast, faster), (faster, slow.format(", rate=0."), fast), (fast, slow.format(", rate=1e-3"))):
+        lines, conv, text = _material_block(_ISO + "".join(cards))
+        assert lines[2:] == ["*PLASTIC", "200., 0.", "300., 0.1"] and "*PLASTIC, RATE" in conv.reduced_physics, cards
+        assert "keeps the curve of the lowest rate given" in text
+
+
+def test_van_der_waals_hyperelasticity_commented_out():
+    # ccx reads the card, has no such law and dies without a message (exit 255)
+    for etype in ("C3D8R", "C3D8"):
+        lines, conv, text = _material_block("*Hyperelastic, van der waals\n1., 10., 0.3, 0., 0.01\n", etype=etype)
+        assert lines == [] and "*HYPERELASTIC" in conv.reduced_physics and "does not have the model" in text
+
+
+# a data line for each material card, and the cards before it that it needs
+_MATERIAL_CARDS = {
+    "ELASTIC": ("", "2e5, 0.3"), "PLASTIC": (_ISO, "200., 0.\n300., 0.1"), "DENSITY": (_ISO, "1."), "EXPANSION": (_ISO, "1e-5"),
+    "CONDUCTIVITY": (_ISO, "1."), "SPECIFIC HEAT": (_ISO, "1."), "CREEP": (_ISO, "1e-20, 3., 0."),
+    "CYCLIC HARDENING": (_ISO + "*Plastic, hardening=COMBINED\n200., 0.\n300., 0.1\n", "200., 0.\n240., 0.1"),
+    "HYPERELASTIC": ("", "1., 0.1"), "HYPERFOAM": ("", "1., 2., 0."), "DEPVAR": ("*User Material, constants=2\n1., 2.\n", "3"),
+    "USER MATERIAL": ("", "1., 2."), "MOHR COULOMB": (_ISO, "30., 10.\n*Mohr Coulomb Hardening\n10., 0."),
+    "MOHR COULOMB HARDENING": (_ISO + "*Mohr Coulomb\n30., 10.\n", "10., 0."), "DAMPING": (_ISO, ""),
+    "DAMAGE INITIATION": (_ISO + "*Plastic\n200., 0.\n300., 0.1\n", "1., 2., 3."),
+    "RATE DEPENDENT": (_ISO + "*Plastic\n200., 0.\n300., 0.1\n", "40., 5."), "DEFORMATION PLASTICITY": ("", "2e5, 0.3, 200., 5., 0.4")}
+
+
+def test_no_material_option_survives_that_ccx_does_not_read():
+    # every parameter and value Abaqus has on a material card, one cube each: what ccx does not read it takes for
+    # nothing, with a warning in its own output only
+    assert set(_MATERIAL_CARDS) == set(A.CCX_MATERIAL_PARAMS)
+    cases = 0
+    for kw, (before, data) in _MATERIAL_CARDS.items():
+        given = {("USER", None), ("NO SUCH OPTION", None)} | {
+            (k, v) for k, vals in (A.ABAQUS_PARAMS.get(kw) or {}).items() for v in (vals or ("1",))}
+        for k, v in sorted(given, key=str):
+            card = f"*{kw}, {k}" + (f"={v}" if v else "") + (", CONSTANTS=2" if kw == "USER MATERIAL" and k != "CONSTANTS" else "")
+            lines, conv, text = _material_block(f"{before}{card}\n{data}\n")
+            for ln in lines:
+                name, params = A.parse_keyword_line(ln) if ln.startswith("*") else ("", {})
+                left = set(params) - A.CCX_MATERIAL_PARAMS.get(name, set(params))
+                assert not left, f"{card} -> {ln}: ccx reads no {', '.join(left)}"
+            gone = not any(A.parse_keyword_line(ln)[0] == kw for ln in lines if ln.startswith("*"))
+            assert k in text or k in A.CCX_MATERIAL_PARAMS[kw] or gone and f"*{kw}" in text, f"{card}: the report does not name {k}"
+            cases += 1
+    assert cases > 120
 
 
 if __name__ == "__main__":

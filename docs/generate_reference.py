@@ -190,8 +190,9 @@ TRANSLATED = {
         "earlier steps gave such loads, which ccx 2.23 applies there too); `*END STEP` ensured.",
     "*STATIC": "`RIKS` commented out by default, with `*NO ANALYSIS` in its place: ccx stops at "
         "that step (it would silently run it as plain static; reduced physics; `--approximate` "
-        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM`, "
-        "`ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
+        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM` dropped "
+        "(reduced physics with `*VISCOUS`; with `*VISCOELASTIC`, that card's message says whether "
+        "ccx keeps the moduli the step uses); `ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
         "each acts on.",
     "*DYNAMIC TEMPERATURE-DISPLACEMENT": "commented out, with `*NO ANALYSIS` in its place: ccx 2.23 "
         "has no explicit coupled step (reduced physics). `--approximate` → ccx's transient `*COUPLED "
@@ -701,13 +702,18 @@ TRANSLATED = {
         "DEPENDENT, TYPE=JOHNSON COOK` card ccx needs to switch it on (C = 0 if the deck has "
         "none); `HARDENING=USER` and `DATATYPE=PARAMETERS` commented (ccx would silently skip "
         "them; reduced physics: ccx 2.23 has no user hardening, and its tabulated hardening cannot "
-        "reproduce Chaboche back-stresses); `DEPENDENCIES` as on `*ELASTIC`. Johnson-Cook "
+        "reproduce Chaboche back-stresses); `HARDENING=KINEMATIC` and `COMBINED` in steps without "
+        "`NLGEOM`: the isotropic `*ELASTIC` written as `ENGINEERING CONSTANTS`, without which ccx "
+        "softens, or warned, reduced physics ([compatibility](compatibility.md#kinematic-hardening)); of "
+        "`RATE=` cards the lowest rate's curve kept, the others commented out (reduced physics); a "
+        "`KINEMATIC` table's slope carried on beyond its second point, as in Abaqus; `DEPENDENCIES` as on `*ELASTIC`. Johnson-Cook "
         "materials whose names agree in their first 9 characters (CAE's `Material-1`, "
         "`Material-2`) are renamed `M<k>_<name>` but the first, on every card that names them: "
         "ccx finds such a material by those 9 characters.",
     "*CYCLIC HARDENING": "kept in tabular form after a kept `*PLASTIC, HARDENING=COMBINED` of its "
         "material; the `PARAMETERS` form (Q_inf, b) is commented out (reduced physics), and so is "
-        "a card without that `*PLASTIC` (an error in ccx).",
+        "a card without that `*PLASTIC` (an error in ccx). Its isotropic hardening is taken out of "
+        "the `*PLASTIC` table (half-cycle data), which ccx would add to it.",
     "*NODAL THICKNESS / *NORMAL": "kept; a midside node the converter adds between two nodes "
         "that both have a value (an upgraded beam or shell) gets their interpolation (a normal: "
         "the normalised mean).",
@@ -737,7 +743,10 @@ TRANSLATED = {
         "the analysis long; reduced physics where they differ, vary through a shell or beam "
         "section, or change in a step. `*EXPANSION, FIELD=n` (field expansion; ccx would read it as "
         "a thermal expansion) is commented out: exact where field n keeps its initial values, else "
-        "reduced physics. A linear-elastic `*ELASTIC` less anisotropic than its "
+        "reduced physics. Cards with `PORE FLUID` or `LIQUID` are commented out (ccx would take "
+        "them for the solid's; reduced physics with pore-pressure elements), and so are cards with `USER` "
+        "(values from an Abaqus subroutine: reduced physics). `*ELASTIC, COMPRESSION FACTOR` and `*MOHR "
+        "COULOMB`'s `ECCENTRICITY`, `DEVIATORIC ECCENTRICITY` are dropped, warned, reduced physics. A linear-elastic `*ELASTIC` less anisotropic than its "
         "material's `*EXPANSION` (isotropic beside `ORTHO`, isotropic / orthotropic / engineering "
         "constants beside `ANISO`) is written as `ENGINEERING CONSTANTS` / `ANISO` with the same "
         "stiffness, since ccx 2.23 otherwise uses a wrong stiffness in linear steps once the deck has "
@@ -752,7 +761,7 @@ TRANSLATED = {
         "densities are divided and the specific heats multiplied by 10³⁰ (see there).",
     "*HYPERELASTIC": "no model keyword → `POLYNOMIAL` (Abaqus default); the model keyword written "
         "before `N` (ccx applies the parameters in order, a model keyword resetting N to 1); "
-        "`MODULI` dropped; `DEPENDENCIES` collapsed as on `*ELASTIC`; `TEST DATA INPUT` commented.",
+        "`MODULI` dropped; `DEPENDENCIES` collapsed as on `*ELASTIC`; `TEST DATA INPUT`, `MARLOW`, `VAN DER WAALS` and `USER` commented out (reduced physics).",
     "*DEFORMATION PLASTICITY": "passed through. Reading it, ccx 2.23 runs the whole model under "
         "NLGEOM, the law in the logarithmic strain and the Cauchy stress, so a small-strain step "
         "(no `NLGEOM`) with it is reduced physics: Abaqus takes the small strain. An explicit "
@@ -787,7 +796,8 @@ TRANSLATED = {
         "strain hardening with m ≠ 0); other laws → `LAW=USER`. `DEPENDENCIES` collapsed as on "
         "`*ELASTIC`; `TIME` dropped (ccx's law uses the total time, Abaqus' default `TIME=TOTAL`); "
         "`TIME=CREEP` warned with the factor, and flagged, where a step without creep runs before a "
-        "creep step.",
+        "creep step. Beside a `*PLASTIC` card, in a step that creeps in ccx: warned, reduced physics (ccx "
+        "creeps above the yield stress only: [compatibility](compatibility.md#plastic-creep)).",
     "*VISCO": "without `CETOL` → `DIRECT, CETOL=1.E30` (Abaqus' fixed increments; ccx needs a "
         "`CETOL`); where a creep increment would stop ccx its increments are capped; "
         "stabilization parameters dropped (warned).",

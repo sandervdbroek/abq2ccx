@@ -27743,6 +27743,154 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+def material_cube(material, steps, typ="C3D8", model=""):
+    """A free unit cube (one ``typ`` brick, elements ALL, its upper face the nodes TOP) of a material M with the
+    cards ``material``, held on three faces so that its stress is uniaxial, along z; ``model``: more model data."""
+    return ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            f"7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE={typ}, ELSET=ALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n*NSET, NSET=X0\n1, 4, 5, 8\n*NSET, NSET=Y0\n1, 2, 5, 6\n"
+            f"*SOLID SECTION, ELSET=ALL, MATERIAL=M\n*MATERIAL, NAME=M\n{material}{model}*BOUNDARY\nBOT, 3, 3\nX0, 1, 1\n"
+            f"Y0, 2, 2\n{steps}")
+
+
+def pulled(us, inc=0.1, nl="", proc="*STATIC"):
+    """Steps that move the nodes TOP of material_cube to each of ``us`` in turn, along z."""
+    return "".join(f"*STEP, INC=1000{nl}\n{proc}\n{inc}, 1., 1.E-6, {inc}\n*BOUNDARY\nTOP, 3, 3, {u}\n"
+                   "*EL PRINT, ELSET=ALL, FREQUENCY=1000\nS\n*NODE PRINT, NSET=TOP, FREQUENCY=1000\nU\n*END STEP\n" for u in us)
+
+
+def last_s33(dat):
+    """S33 of the last row of a .dat file's stresses."""
+    return (dat_el_stress(dat, 1) or [None] * 3)[2]
+
+
+KINEMATIC_STRIP = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, .5, 0., 0.\n3, 1., 0., 0.\n4, 0., .4, 0.\n5, .5, .4, 0.\n6, 1., .4, 0.\n"
+                   "*ELEMENT, TYPE=S4R, ELSET=ALL\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n*NSET, NSET=TIP\n3, 6\n"
+                   "*SHELL SECTION, ELSET=ALL, MATERIAL=M\n0.1\n*MATERIAL, NAME=M\n*ELASTIC\n2.E5, 0.3\n"
+                   "*PLASTIC, HARDENING=KINEMATIC\n2., 0.\n3., 1.E-4\n*BOUNDARY\n1, 1, 6\n4, 1, 6\n")
+
+
+@check("kinematic_hardening_linear", "kinematic hardening in steps without NLGEOM, where ccx moves the back stress the wrong way")
+def check_kinematic_hardening_linear(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
+    # +1 %, then -1 %: the tangent Et = E C / (E + C), 200 + 0.009 Et, and back over the elastic range 400.  The
+    # table ends at a plastic strain of 0.001: Abaqus keeps its slope
+    et = 2e5 * 1000. / 201000.
+    top = 200. + 0.009 * et
+    want = top - 400. - (0.02 - 400. / 2e5) * et
+    card = "*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=KINEMATIC\n200., 0.\n201., 0.001\n"
+    for typ in ("C3D8", "C3D8R"):
+        got = review_run(material_cube(card, pulled((0.01, -0.01)), typ), f"kinematic_cube_{typ}", last_s33)
+        ok = bool(got) and abs(got / want - 1) < 1e-4
+        print(f"{'PASS' if ok else 'FAIL'}  kinematic_hardening_linear (a {typ} pulled 1 %, then pushed 1 %, HARDENING="
+              f"KINEMATIC): S33 {got or 0:.6g}, by hand {want:.6g} (with an isotropic *ELASTIC card ccx gives -195.0)")
+        failures += 0 if ok else 1
+    # a clamped shell strip pulled and bent forth and back at strains near 1e-4, against the same under NLGEOM, whose
+    # routine is right
+    def steps(nl):
+        return "".join(f"*STEP, INC=1000{nl}\n*STATIC\n0.05, 1., 1.E-6, 0.05\n*BOUNDARY\nTIP, 1, 1, {a * 5e-5}\nTIP, 3, 3, "
+                       f"{a * 2e-4}\n*NODE PRINT, NSET=TIP, TOTALS=ONLY, FREQUENCY=1000\nRF\n*END STEP\n" for a in (1, -1))
+    rf = [review_run(KINEMATIC_STRIP + steps(nl), f"kinematic_strip{k}", lambda p: dat_totals(p) or None)
+          for k, nl in (("", ""), ("_nl", ", NLGEOM"))]
+    ok = all(rf)
+    if ok:                                  # (peak, end): the end of the first and of the second step
+        a, b = ((max(x[0] for x in r), r[-1][0]) for r in rf)
+        ok = max(abs(x - y) for x, y in zip(a, b)) < 0.005 * b[0] and b[0] > 0.01
+        print(f"{'PASS' if ok else 'FAIL'}  kinematic_hardening_linear (a clamped S4R strip pulled and bent forth and back): "
+              f"the pull's reactions {a[0]:.5g}, {a[1]:.5g}, under NLGEOM {b[0]:.5g}, {b[1]:.5g}")
+    else:
+        print(f"FAIL  kinematic_hardening_linear (strip): {rf}")
+    return failures + (not ok)
+
+
+@check("plastic_rate_curves", "*PLASTIC, RATE= once per strain rate: the lowest rate's curve, flagged")
+def check_plastic_rate_curves(ccx, env, tmp, shared):
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC\n200., 0.\n300., 0.1\n*PLASTIC, RATE=1.\n250., 0.\n350., 0.1\n"
+    got = shared["review_run"](material_cube(material, pulled((0.05,))), "plastic_rates", last_s33)
+    want = (200. + 1000. * 0.05) / (1. + 1000. / 2e5)
+    ok = bool(got) and abs(got / want - 1) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  plastic_rate_curves (a cube pulled 5 %, a curve at rate 0 and one at rate 1): S33 {got or 0:.6g}, "
+          f"by hand at rate 0 {want:.6g} (with both cards ccx stops)")
+    return 0 if ok else 1
+
+
+@check("pore_fluid_cards", "a material's *DENSITY and *EXPANSION beside those of its pore fluid: the solid's act")
+def check_pore_fluid_cards(ccx, env, tmp, shared):
+    steps = ("*STEP\n*STATIC\n1., 1.\n*DLOAD\nALL, GRAV, 10., 0., 0., -1.\n*TEMPERATURE\nNALL, 100.\n*NODE PRINT, NSET=TOP\nU\n"
+             "*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF\n*END STEP\n")
+    material = "*ELASTIC\n2.E5, 0.3\n*DENSITY\n2.\n*DENSITY, PORE FLUID\n1.\n*EXPANSION\n1.E-5\n*EXPANSION, PORE FLUID\n2.E-4\n"
+    deck = material_cube(material, steps, model="*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, 50.\n")
+    got = shared["review_run"](deck, "pore_fluid", lambda p: (dat_totals(p), dat_displacements(p)))
+    # by hand: ccx's RF is the internal force, without the half of the weight 2 x 10 that acts on the held nodes
+    # themselves; the height grows by 1e-5 x 50, less the weight's rho g h^2 / 2E
+    rf, u3 = (got[0][-1][2], got[1][5][2]) if got and got[0] else (math.nan, math.nan)
+    want = 5e-4 - 2. * 10. / (2 * 2e5)
+    ok = abs(rf - 10.) < 1e-3 and abs(u3 - want) < 1e-3 * want
+    print(f"{'PASS' if ok else 'FAIL'}  pore_fluid_cards (a heavy cube heated by 50, solid and fluid cards): RF3 {rf:.6g}, by hand "
+          f"10 (before: 5); U3 {u3:.6g}, by hand {want:.6g}")
+    return 0 if ok else 1
+
+
+@check("combined_hardening_table", "HARDENING=COMBINED with *CYCLIC HARDENING: the first loading follows the *PLASTIC table")
+def check_combined_hardening_table(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
+    # by hand, 5 % strain: 200 + 1000 eps_pl with eps_pl = 0.05 - S33 / E.  Under NLGEOM the same table as isotropic
+    # hardening, which follows it
+    tables = "\n200., 0.\n300., 0.1\n"
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=COMBINED" + tables + "*CYCLIC HARDENING\n200., 0.\n240., 0.1\n"
+    want = (200. + 1000. * 0.05) / (1. + 1000. / 2e5)
+    for nl in ("", ", NLGEOM"):
+        if nl:
+            want = review_run(material_cube("*ELASTIC\n2.E5, 0.3\n*PLASTIC" + tables, pulled((0.05,), nl=nl)), "combined_ref", last_s33)
+        got = review_run(material_cube(material, pulled((0.05,), nl=nl)), f"combined{len(nl)}", last_s33)
+        ok = bool(got and want) and abs(got / want - 1) < 4e-3
+        print(f"{'PASS' if ok else 'FAIL'}  combined_hardening_table (a cube pulled 5 %{nl}, *PLASTIC 200 to 300, *CYCLIC HARDENING "
+              f"200 to 240): S33 {got or 0:.6g}, the table's {want or 0:.6g} (with both tables as given 268)")
+        failures += 0 if ok else 1
+    # the *PLASTIC table ends at 0.02, the yield surface grows on to 0.5: both of one law, the back stress
+    # 80 (1 - exp(-250 eps)).  At 5 % (logarithmic 0.04879) it is saturated: S33 = 280 + the growth, 200 to 220 at
+    # 0.02, 260 at 0.1: S33 = 290 + 500 eps_pl
+    size = [(0., 200.), (0.02, 220.), (0.1, 260.), (0.5, 300.)]
+    rows = "".join(f"{200. + 1000. * e + 80. * (1. - math.exp(-250. * e)):.7g}, {e}\n" for e in (0., .001, .002, .004, .007, .01, .015, .02))
+    material = ("*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=COMBINED\n" + rows + "*CYCLIC HARDENING\n" +
+                "".join(f"{s}, {e}\n" for e, s in size))
+    want = (290. + 500. * math.log(1.05)) / (1. + 500. / 2e5)
+    got = review_run(material_cube(material, pulled((0.05,), inc=0.01, nl=", NLGEOM")), "combined_beyond", last_s33)
+    ok = bool(got) and abs(got / want - 1) < 0.01
+    print(f"{'PASS' if ok else 'FAIL'}  combined_hardening_table (a cube pulled 5 %, a *PLASTIC table to 0.02 and *CYCLIC HARDENING to 0.5): "
+          f"S33 {got or 0:.6g}, the law's {want:.6g} (with both tables as given 333.5)")
+    return failures + (not ok)
+
+
+@check("plastic_material_creeps", "a material with *PLASTIC and *CREEP creeps in ccx above its yield stress only: warned, reduced physics")
+def check_plastic_material_creeps(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    # pulled to 250 (yield stress 200, 300 at 0.1) in a *STATIC step, then held in a *VISCO step: the hold adds the creep
+    # strain A q^n t = 1e-13 250^5 = 0.0977 to 0.00125 + 0.05
+    pull = "*DLOAD\nALL, P2, -250.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n"
+    steps = "*STEP, INC=1000\n*STATIC\n0.1, 1., 1.E-5, 0.1\n" + pull + "*STEP, INC=1000\n*VISCO, CETOL=1.E-4\n0.1, 1., 1.E-8, 0.1\n" + pull
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC\n200., 0.\n300., 0.1\n*CREEP, LAW=TIME\n1.E-13, 5., 0.\n"
+    u = review_run(material_cube(material, steps), "plastic_creep", dat_displacements)
+    _rep, conv = convert(os.path.join(tmp, "plastic_creep_src.inp"), os.path.join(tmp, "plastic_creep_flag.inp"))
+    flagged = any("*PLASTIC with *CREEP" in r for r in conv.reduced_physics)
+    # the remedy the warning names
+    with open(os.path.join(tmp, "plastic_creep_flag.inp"), encoding="utf-8") as fh:
+        head, _, visco = fh.read().rpartition("*DLOAD")
+    with open(os.path.join(tmp, "plastic_creep_flag.inp"), "w", encoding="utf-8") as fh:
+        fh.write(head + "*CHANGE MATERIAL, NAME=M\n*CHANGE PLASTIC\n0., 0.\n0., 1.\n*DLOAD" + visco)
+    d, status, _out = run_ccx(ccx, env, os.path.join(tmp, "plastic_creep_flag.inp"))
+    v = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+    shutil.rmtree(d, ignore_errors=True)
+    got, cured = (x.get(5, [math.nan] * 3)[2] if x else math.nan for x in (u, v))
+    want = 0.00125 + 0.05 + 1e-13 * 250. ** 5
+    ok = flagged and abs(got - 0.05125) < 1e-3 * want and abs(cured - want) < 1e-3 * want
+    print(f"{'PASS' if ok else 'FAIL'}  plastic_material_creeps (a cube pulled to 250, held in a *VISCO step): U3 {got:.6g}, by hand "
+          f"{want:.6g}; {'flagged' if flagged else 'NOT flagged'}; with the *CHANGE PLASTIC the warning names {cured:.6g}")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

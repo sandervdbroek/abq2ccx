@@ -9,6 +9,69 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Kinematic hardening hardens.** In steps without `NLGEOM`, CalculiX moves the yield surface of
+  a `*PLASTIC, HARDENING=KINEMATIC` or `COMBINED` material the wrong way: at 5 % strain a cube
+  carried 161 instead of 249, without a message. The converter now writes the elastic constants
+  in another form of the same stiffness, for which CalculiX is right, and warns where that form
+  does not help.
+* **Combined hardening counts isotropic hardening once.** With `*CYCLIC HARDENING`, the first
+  loading was up to the isotropic hardening too strong (8 % in the test); it now follows the
+  `*PLASTIC` table, and beyond its last strain the growth of the yield surface.
+* **Properties of a pore fluid no longer replace the solid's.** A `*DENSITY`, `*EXPANSION`,
+  `*CONDUCTIVITY` or `*SPECIFIC HEAT` with `PORE FLUID` beside the solid's own card gave the solid
+  the fluid's value, without a message.
+* **Material values from a user subroutine are reported.** `*EXPANSION, USER` ran without any
+  thermal strain and without a message, and other material options that CalculiX does not read
+  were passed on in silence. All are now named in the report.
+* **Hardening curves per strain rate no longer stop CalculiX.** Of several `*PLASTIC, RATE=` cards
+  the curve of the lowest rate is kept, with a warning.
+* **`*HYPERELASTIC, VAN DER WAALS` is reported.** CalculiX accepts the card, lacks the model and
+  stops without a message.
+* **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
+  `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
+  now says so, with a remedy for the common case.
+* **No false warning on `*STATIC, LONG TERM`.** With long-term moduli, the default, such a step of
+  a viscoelastic model is converted exactly; it was flagged as reduced physics.
+
+### Details
+
+* `*PLASTIC, HARDENING=KINEMATIC` and `COMBINED` in steps without `NLGEOM`: the material's
+  isotropic `*ELASTIC` is written as `TYPE=ENGINEERING CONSTANTS`, so that ccx takes its
+  orthotropic plasticity routine; its isotropic one updates the back stress with the wrong sign
+  (2.23 and 2.24). Checked on 27 element types against ccx's `NLGEOM` routine at small strains.
+  Warned and flagged instead: with creep in steps other than `*STATIC`, with `NLGEOM` in some of the steps only, initial
+  stresses or plastic strains, a restart, and curved `COMBINED`
+  tables with increments above 1/20 of the step. A `KINEMATIC` table keeps its slope beyond its
+  second point, as in Abaqus (ccx holds the last stress). With the right hardening ccx can stop
+  where it ran through softening, mostly on `C3D8R` and with `DIRECT`: warned, with what to do. New check
+  `kinematic_hardening_linear`.
+* `*PLASTIC, HARDENING=COMBINED` with `*CYCLIC HARDENING` (half-cycle data): the table is written
+  less the growth of the yield surface, as Abaqus defines the back stress; ccx adds the two
+  tables. New check `combined_hardening_table`.
+* Material cards with `PORE FLUID` (`*EXPANSION, LIQUID` too) are commented out: ccx ignores the
+  parameter and keeps the last card of a keyword. A note, or reduced physics in a deck with
+  pore-pressure elements. New check `pore_fluid_cards`.
+* `USER` on `*EXPANSION`, `*ELASTIC`, `*CONDUCTIVITY`, `*SPECIFIC HEAT` and `*CYCLIC HARDENING`: the
+  card is commented out, warned, reduced physics. Parameters of material cards that ccx does not
+  read are dropped with a message; `*ELASTIC, COMPRESSION FACTOR`, `*MOHR COULOMB, ECCENTRICITY`,
+  `DEVIATORIC ECCENTRICITY` and `*CYCLIC HARDENING, RATE` are flagged.
+* `*PLASTIC` (and `*CYCLIC HARDENING`) given once per `RATE=`: the lowest rate's card is kept, the
+  others are commented out, reduced physics. New check `plastic_rate_curves`.
+* `*HYPERELASTIC, VAN DER WAALS` is commented out, reduced physics, as `MARLOW` is.
+* A new test converts one cube for every parameter and value of every material card: none that ccx
+  does not read may be left on the card, or out of the report.
+* `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
+  rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
+  exactly where the material does not yield in the creeping step. New check
+  `plastic_material_creeps`.
+* `*STATIC, LONG TERM` is no longer flagged by itself in a deck with `*VISCOELASTIC`: the message on
+  that card tells which moduli each step uses. A `*VISCOUS` material (two-layer viscoplasticity)
+  still flags it.
+
 ## 1.9.0 (December 2026)
 
 ### Overview
