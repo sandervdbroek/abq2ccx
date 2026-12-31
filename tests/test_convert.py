@@ -8750,8 +8750,8 @@ def test_base_motion_after_supports_changed_since_the_modes():
 
 
 def test_base_motion_after_changes_of_supports_ccx_has_no_equation_for():
-    # DOFs 4 to 6 at a solid node, and DOF 3 of linear plane stress and axisymmetric elements, have no column in the matrices:
-    # a clamp given as 1, 6 and then as 1, 3 changes nothing (solved: the base motion is right).  DOF 3 of plane strain has one.
+    # DOFs 4 to 6 at a solid node have no column in the matrices, and DOF 3 of plane elements ccx holds itself:
+    # a clamp given as 1, 6 and then as 1, 3 changes nothing (solved: the base motion is right)
     # The held end of a spring or dashpot has columns too, those of the other end's free DOFs (solved: 6.32 for 1.043)
     freq, base, flag = BASE_STEPS["freq"], BASE_STEPS["base"], A.BaseMotionEnds.FLAG_CHANGED
     static = "*Step\n*Static\n*Boundary, op=NEW\n{}*Cload\n3, 2, 1.\n*End Step\n"
@@ -8784,6 +8784,10 @@ def test_base_motion_after_changes_of_supports_ccx_has_no_equation_for():
         _, reduced, _ = _base_run(strain + "*Boundary\n1, 1, 2\n4, 1, 2\n" + freq.format("") + static.replace(", op=NEW", "").format("1, 3, 3\n") +
                                   base.format("1.", 1, "DISPLACEMENT"), ver)
         assert flag not in reduced
+        # nor one that an OP=NEW takes away and a later one gives again
+        body, reduced, _ = _base_run(strain + "*Boundary\n1, 1, 3\n4, 1, 2\n*Step\n*Static\n*Cload\n3, 2, 1.\n*End Step\n" + freq.format("*Boundary, op=NEW\n1, 1, 2\n4, 1, 2\n") +
+                                     static.format("1, 1, 3\n4, 1, 2\n") + base.format("1.", 1, "DISPLACEMENT"), ver)
+        assert flag not in reduced and body.upper().count("*BOUNDARY, OP=NEW") == 2
 
 
 def test_base_motion_with_an_mpc_card_between_the_supports():

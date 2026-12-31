@@ -10406,10 +10406,8 @@ class BaseMotionEnds:
         # _read_columns: node of an SPC -> the nodes of its elements; the DOFs in constraints, (node, 0): all of a node's
         self.beside: Dict[int, frozenset] = {}
         self.tied: set = set()
-        # the nodes of plane elements alone -> whether DOF 3 has a column; those of solids or plane elements alone
-        self.level: Dict[int, bool] = {}
-        self.thick: set = set()
-        self.early = {*self.order, *(self.own[0] if self.own else ())}     # the SPCs known by the first step
+        self.level: set = set()                         # the nodes of plane elements alone
+        self.thick: set = set()                         # ... of solids or plane elements alone
         self.body: Dict[int, int] = {}                  # a rigid body's rotation node -> its reference node
         self.first = self.order                         # the model's SPCs
         self.flat: Optional[bool] = None                # whether all elements with a face are plane or axisymmetric
@@ -10722,13 +10720,10 @@ class BaseMotionEnds:
     def _acts(self, key: tuple) -> bool:
         """Whether an SPC holds a DOF that ccx has in its equations: one of a node of an element, but for a rotation
         at one of solids or plane elements alone, or one that a constraint ties (another has no column in the
-        matrices, or an empty one, held or not).  DOF 3 at a node of plane elements alone: no column with linear
-        plane stress or axisymmetric ones; with the others ccx holds it itself, and takes no other SPC there, unless
-        the first step had one (gen3dfrom2d.f, bounadd.f)."""
+        matrices, or an empty one, held or not).  DOF 3 at one of plane elements alone ccx holds itself, whatever
+        SPC of the deck comes or goes there (gen3dfrom2d.f)."""
         n, d = key
-        if n in self.level and d == 3:
-            return self.level[n] and key in self.early
-        return (n in self.beside and not (d > 3 and n in self.thick)) or (
+        return (n in self.beside and not (d > 3 and n in self.thick) and not (d == 3 and n in self.level)) or (
             n not in self.idle and (key in self.tied or (n, 0) in self.tied))
 
     def _read_columns(self) -> None:
@@ -10737,8 +10732,7 @@ class BaseMotionEnds:
         at = self.conv._elements_at({n for own in (self.first, *self.own) for n, d in own if d})
         self.beside = {n: frozenset(m for e in es for m in elements[e][1]) for n, es in at.items()}
         plane = ("CPS", "CPE", "CAX")
-        self.level = {n: not all(ccx_type(elements[e][0])[:3] != "CPE" and len(elements[e][1]) <= 4 for e in es)
-                      for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(plane) for e in es)}
+        self.level = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(plane) for e in es)}
         self.thick = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(
             ("C3D", "DC3D") + plane + EDGELESS_TYPES) for e in es)}
         self.flat = all(ccx_type(t).startswith(plane + EDGELESS_TYPES) for t, _ in elements.values())
