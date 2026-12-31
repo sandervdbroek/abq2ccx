@@ -42241,6 +42241,13 @@ def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_ccx_keywords_that_the_list_lacked_pass():
+    # ccx 2.23 and 2.24 read both (calinput.f); they were commented out as unknown
+    body, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n*Random Field\n1., 1.\n*Use Refined Mesh\n")
+    assert "\n*RANDOM FIELD\n1., 1.\n" in body and "\n*USE REFINED MESH" in body and "unknown" not in rep.text()
+    assert "** *BOUNDARYF" in convert_str(HEX + STEEL + "*BoundaryF\n1, 1\n*Step\n*Static\n*End Step\n")[0]
+
+
 @_keeps_ccx_caches
 def test_run_verdicts():
     # what --run makes of each way a ccx run can end, with a stand-in ccx: the status, the exit code

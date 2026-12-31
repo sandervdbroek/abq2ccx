@@ -24,6 +24,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Where a run stopped.** When CalculiX stops part-way, `--run` now names the step and the time
   it reached, and still shows the results of the steps that had finished. Where the converter
   itself told CalculiX to stop, at a step that CalculiX cannot do, it says so.
+* **Documentation.** The guide says when `--run` fails and when it only warns. Two CalculiX keywords
+  that were missing from the converter's list are now passed through.
 
 ### Details
 
@@ -49,6 +51,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*NO ANALYSIS` for, such as `*STATIC, RIKS`, is named with its card. `run.error` in `--json` is
   now the text of stderr, and `run.stopped` holds the step, the increments and the time. A
   `--summary` row still shows a digest only for a solved run.
+* **Keywords.** `*RANDOM FIELD` and `*USE REFINED MESH`, which ccx 2.23 and 2.24 read, are passed
+  through; they were commented out as unknown.
 
 ## 1.9.0 (December 2026)
 
