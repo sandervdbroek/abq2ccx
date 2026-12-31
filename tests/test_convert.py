@@ -8708,6 +8708,47 @@ def test_base_motion_after_two_accelerations_in_plane_strain():
             assert BASE_ENDS + BASE_ZERO.format(1, kind) in _step(body, 4) and BASE_FLAG not in reduced, kind
 
 
+def test_base_motion_after_supports_changed_since_the_modes():
+    # ccx reads the values of the last *FREQUENCY step's matrices by the supports as they are now: after one is added or released
+    # a base motion moves the model wrongly, and after an OP=NEW with another order in which columns of another length (nodes of
+    # other elements) change places, in any direction behind them.  With an earlier base motion or without
+    freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
+    model, flag = MODAL.split("*Step")[0], A.BaseMotionEnds.FLAG_CHANGED
+    static = "*Step\n*Static\n*Boundary, op=NEW\n{}*Cload\n3, 2, 1.\n*End Step\n"
+    same, turned, added, less = "1, 1, 3\n2, 2, 3\n4, 3, 3\n", "4, 3, 3\n2, 2, 3\n1, 1, 3\n", "3, 3, 3\n1, 1, 3\n2, 2, 3\n4, 3, 3\n", "1, 1, 3\n2, 2, 3\n"
+    for ver in ("2.23", "2.24"):
+        for kind in ("DISPLACEMENT", "ACCELERATION"):
+            for earlier in ("", base.format("1.", 1, "DISPLACEMENT") + ssd):
+                for given, last, why in ((same, 3, ""), (turned, 3, "in another order"), (added, 3, "a support was added"), (same + "3, 3, 3\n", 1, "a support was added"),
+                                         (less, 3, "released a support"), (less, 1, "released a support"), (less + "4, 3, 3, 0.01\n", 3, "")):
+                    start, move = model + freq.format("") + earlier + static.format(given), base.format("1.", last, kind)
+                    body, reduced, text = _base_run(start + move, ver)
+                    number = 5 if earlier else 3
+                    assert reduced == [flag] * bool(why) and (f"*STEADY STATE DYNAMICS step {number}: ccx does not move the supports in "
+                                                             f"DOF {last} as its *BASE MOTION says" in text) == bool(why), (given, last)
+                    assert why in text, (given, last, text)
+                    # the way out: modes with the changed supports; no base motion
+                    assert not _base_run(start + freq.format("") + move, ver)[1] and not _base_run(start + ssd, ver)[1], (given, last)
+        # no support in the motion's direction: nothing moves, as it should; nor does one matter on a node of no element
+        flat = MODAL.split("*Boundary\n")[0] + "*Node\n9, 5., 0., 0.\n*Boundary\n"
+        for held, given, tie, why in (("1, 2, 3\n", "1, 2, 3\n2, 3, 3\n", "", ""), ("1, 1, 3\n9, 1, 1\n", "1, 1, 3\n", "", ""),
+                                      ("1, 1, 3\n9, 1, 1\n", "1, 1, 3\n", "*Equation\n2\n7, 1, 1., 9, 1, -1.\n", "released a support")):
+            body, reduced, text = _base_run(flat.replace("*Boundary", tie + "*Boundary") + held + freq.format("") + static.format(given) +
+                                            base.format("1.", 1, "DISPLACEMENT"), ver)
+            assert reduced == [flag] * bool(why) and why in text, (held, given, tie)
+        # a bar of two elements: nodes of one element may change places, not one of them with a node of the other; behind both it
+        # does not matter
+        two = model.replace("1, 1, 3\n2, 2, 3\n4, 3, 3\n", "{}").replace("*Material", "*Node\n9, 0., 0., 2.\n10, 1., 0., 2.\n11, 1., 1., 2.\n"
+                                                                    "12, 0., 1., 2.\n*Element, type=C3D8, elset=EALL\n2, 5, 6, 7, 8, 9, 10, 11, 12\n*Material", 1)
+        first = ["1, 1, 1\n", "2, 1, 1\n", "9, 1, 1\n", "5, 1, 1\n", "1, 2, 2\n", "2, 3, 3\n", "4, 3, 3\n"]
+        for order, off in (((0, 1, 2, 3, 4, 5, 6), ()), ((1, 0, 2, 3, 4, 5, 6), ()), ((2, 1, 0, 3, 4, 5, 6), (1,)), ((0, 3, 2, 1, 4, 5, 6), (1,)),
+                           ((4, 1, 2, 3, 0, 5, 6), (1, 2)), ((0, 1, 2, 4, 3, 5, 6), (1, 2)), ((0, 1, 2, 3, 4, 6, 5), ())):
+            for d in (1, 2, 3):
+                body, reduced, _ = _base_run(two.format("".join(first)) + freq.format("") + static.format("".join(first[k] for k in order)) +
+                                             base.format("1.", d, "DISPLACEMENT"), ver)
+                assert reduced == [flag] * (d in off), (order, d)
+
+
 def test_base_motion_with_an_mpc_card_between_the_supports():
     # ccx's own SPCs of an *MPC stand where the card does.  Between the supports, those of step 1 counted, a base motion of 0
     # that ends an acceleration would put the ones before the card behind them.  The LINK's own SPC sits in direction 1: a later
