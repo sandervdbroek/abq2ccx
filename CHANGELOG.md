@@ -56,6 +56,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   before, an equation off by two thirds of the largest displacement), and gets no equation where the
   condition has moved elsewhere (ccx stopped: "SPC in node ... cannot be converted in MPC"). Same check.
 * The highest node number is read once for all helper nodes.
+* `docs/architecture.md` lists the passes over the converted deck, in order and with the reason for
+  it. A new test runs each of them again on the finished deck, where it must change nothing.
 
 ## 1.9.0 (December 2026)
 

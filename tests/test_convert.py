@@ -42229,6 +42229,49 @@ def test_helper_nodes_are_numbered_from_one_reading():
         A.Converter._emitted_top_node = read
 
 
+def test_post_passes_leave_the_finished_deck_alone():
+    # a pass run again on the finished deck changes nothing: else a later pass undid or needed its work, or it did not
+    # know the deck it was given.  One that adds cards by design has only to stay idle where it was idle
+    import inspect
+    import validate_with_ccx as V
+    source = inspect.getsource(A.Converter._convert)
+    passes = list(dict.fromkeys(re.findall(r"^        deck = self\.(_\w+)\(", source, re.M)))
+    texts = list(dict.fromkeys(re.findall(r"^        out(?:, _)? = self\.(_\w+)\(out\)", source, re.M)))
+    adds = {"_truss_bc_index"}
+    assert len(passes) > 20 and len(texts) > 3 and adds < set(passes)
+
+    def lines(x):
+        return list(x.lines if isinstance(x, A.EmittedDeck) else x[0] if isinstance(x, tuple) else x)
+
+    def again(name, blocks):
+        conv = A.Converter(A.Report(), A.Options())
+        first, given, idle = {}, {}, {}
+
+        def watch(p):
+            def run(*args):
+                res = first[p](*args)
+                before = args[-1] if p in passes else args[0]
+                given[p], idle[p] = args[:-1] if p in passes else (), lines(res) == lines(before)
+                return res
+            return run
+        for p in passes + texts:
+            first[p] = getattr(conv, p)
+            setattr(conv, p, watch(p))
+        out = conv.convert(blocks)
+        for p in given:
+            if idle[p] or p not in adds:
+                res = lines(first[p](*given[p], A.EmittedDeck(list(out)) if p in passes else list(out)))
+                assert res == out, (name, p, [x for x in res if x not in out][:3])
+    decks = {**{k: d[0] for k, d in V.settle_cases().items()}, **{k: V.ghost_deck(k) for k in V.GHOST_KINDS},
+             "truss": V.truss_turn_deck()}
+    for name, text in decks.items():
+        again(name, A.read_blocks(name, A.Report(), text=text))
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples")
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".inp"):
+            again(name, A.read_blocks(os.path.join(folder, name), A.Report()))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
