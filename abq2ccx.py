@@ -68005,6 +68005,9 @@ _YIELDING_CARDS = {"SPRING", "SURFACE BEHAVIOR", "PLASTIC", "CREEP", "MOHR COULO
                    "DEFORMATION PLASTICITY", "USER ELEMENT"}
 # ... and elements with one integration point across a thickness, whose bending gives no stress (a
 # cantilever of S4R 1000 times as long as thick: |U| 7e5 times what its Mises stress suggests)
+# ... under forces, whose shear gives some; a couple at its end gives none at all, so with these cards,
+# which can bring one, |U| is not bounded
+_COUPLE_CARDS = {"RIGID BODY", "EQUATION", "MPC", "COUPLING", "KINEMATIC", "DISTRIBUTING", "TEMPERATURE"}
 _ONE_POINT_TYPES = {"C3D8R", "S4R", "B31R", "CPS4R", "CPE4R", "CAX4R", "M3D4R"}
 
 
@@ -68021,7 +68024,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     translation a *BOUNDARY prescribes, times the largest amplitude value above 1; ``young``,
     the smallest Young's modulus of the materials that sections name, None where one gives none
     that can be read here, and ``density``, their smallest; ``yields``: something |U| can grow in
-    without stress in proportion (_YIELDING_CARDS, _ONE_POINT_TYPES).  None
+    without stress in proportion (_YIELDING_CARDS; _ONE_POINT_TYPES with a couple, by a moment or
+    _COUPLE_CARDS), and ``one_point``: it has some of these types.  None
     if the deck cannot be read.  A step with *NO ANALYSIS has ``instead``, the Abaqus card
     commented out for it ("" if none)."""
     try:
@@ -68044,7 +68048,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     max_node, kw, params, cur, ecur, etype, need = 0, "", OrderedDict(), None, None, "", 0
     in_step = 0
     low, high = [math.inf] * 3, [-math.inf] * 3      # the box around the nodes
-    moved, amplitude, elastic, yields = 0.0, 1.0, 0, False
+    moved, amplitude, elastic, yields, one_point, couple = 0.0, 1.0, 0, False, False, False
     material, used, composite = "", set(), False
     young: Dict[str, float] = {}                     # material -> its smallest modulus, 0 if unknown
     density: Dict[str, float] = {}
@@ -68073,7 +68077,8 @@ def _deck_steps(path: str) -> Optional[dict]:
                 ecur = elsets.setdefault(ename, []) if kw in ("ELSET", "ELEMENT") and ename else None
                 etype = (params.get("TYPE") or "").strip().upper() if kw == "ELEMENT" else ""
                 axi = axi or etype.startswith("CAX")
-                yields = yields or etype in _ONE_POINT_TYPES
+                one_point = one_point or etype in _ONE_POINT_TYPES
+                couple = couple or kw in _COUPLE_CARDS
                 need = 0
                 if kw in ("STEP", "END STEP", "BOUNDARY"):
                     bc_cards.append(Block(kw, params))
@@ -68139,6 +68144,8 @@ def _deck_steps(path: str) -> Optional[dict]:
                 given[id(bc_cards[-1])].append(((f[0].upper(), int(f[1]), d2), True))
                 if int(f[1]) <= 3 and len(f) > 3:
                     moved = max([moved] + _magnitudes(f[3:4]))
+            elif kw == "CLOAD":
+                couple = couple or len(f) > 1 and f[1] in ("4", "5", "6")
             elif kw == "AMPLITUDE":
                 amplitude = max([amplitude] + _magnitudes(f[1::2]))
             elif kw == "ELASTIC" and elastic:
@@ -68175,7 +68182,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     return {"steps": steps, "max_node": max_node, "members": members,
             "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
             "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
-            "moved": moved * amplitude, "yields": yields,
+            "moved": moved * amplitude, "yields": yields or one_point and couple, "one_point": one_point,
             **{key: low if low and low != math.inf else None for key, low in (
                 (key, min((of.get(m, 0.0) for m in used), default=0.0))
                 for key, of in (("young", young), ("density", density)))}}
@@ -68388,7 +68395,8 @@ def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict],
     The two differ in size.  A stress s makes one of about s / (rho size^2) times the part of the
     load above the buckling load (columns: 2 to 4 times it at 2.6 times their buckling load), and
     round-off is 1e-9 of E / (rho size^2) at most on the free models probed (steel, 1e-13).
-    ``stress``: the largest Mises stress of the last step before.  Warned: beyond 1e-2 of the
+    ``stress``: the largest Mises stress of the last step before (of a printed set, if the .frd has
+    none).  Warned: beyond 1e-2 of the
     first and 1e-8 of the second, and not 1e4 times below the next mode clear of the rigid-body
     ones (100 times it).  Nothing is said where the stress, a density or a modulus is not known,
     nor without a step before."""
@@ -68402,8 +68410,9 @@ def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict],
     modes = [str(k) for k, x in enumerate(eigenvalues, 1) if x < 1e-4 * low]
     return (f"mode{'s' if len(modes) > 1 else ''} {', '.join(modes)}, shown with the frequency 0, "
             f"ha{'ve' if len(modes) > 1 else 's'} a negative eigenvalue ({low:.4g} rad^2/time^2): the "
-            f"load of the steps before is above a buckling load, so the model is unstable and does not "
-            f"vibrate in {'these modes' if len(modes) > 1 else 'this mode'}.")
+            f"load of the steps before is above a buckling load"
+            f"{'' if info['held'] else ', or turns over the body, which nothing holds'}, so the model "
+            f"is unstable and does not vibrate in {'these modes' if len(modes) > 1 else 'this mode'}.")
 
 
 # The steps without inertia, where a part that nothing holds has no equilibrium position (in a
@@ -68427,9 +68436,10 @@ def unheld_warning(entry: dict, deck: dict) -> Optional[str]:
     10 times the model's size and the motion the deck prescribes (a part carried along or grown
     by heat has no stress either).  So the thinnest shells are missed.
 
-    Stresses do not bound |U| on springs, in soft contact, in a material that flows, or in the
-    bending of elements with one integration point across the thickness (``yields``): there |U|
-    must also exceed 1e8 times both, and without a modulus or the stresses of the whole model
+    Elements with one integration point across the thickness show no bending stress, only the
+    shear: 8e6 times it on a held S4R strip of 800 elements, 5e10 or more on loose ones; 1e9 is
+    their limit.  Stresses do not bound |U| on springs, in soft contact, in a material that flows,
+    or in such elements bent by a couple (``yields``; a held S4R strip: 1e12 times): there |U| must also exceed 1e8 times both, and without a modulus or the stresses of the whole model
     1e10 times."""
     u, size = entry.get("max_u"), deck["size"]
     if not u or not size or entry.get("procedure") not in _QUASI_STATIC_PROCS:
@@ -68437,7 +68447,7 @@ def unheld_warning(entry: dict, deck: dict) -> Optional[str]:
     mises = entry.get("max_mises")
     known = mises is not None and "set" not in mises and deck["young"] is not None
     if u["value"] <= (1e10 if not known else 1e8 if deck["yields"] else 10.0) * max(size, deck["moved"]) or \
-            known and u["value"] / size <= 1e6 * mises["value"] / deck["young"]:
+            known and u["value"] / size <= (1e9 if deck["one_point"] else 1e6) * mises["value"] / deck["young"]:
         return None
     return (f"the largest |U| is {u['value'] / size:.1e} times the size of the model"
             + (", far more than its strains can give" if known else "")
@@ -68515,7 +68525,7 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
                 entry["frequencies"] = [r[3] for r in eigen if len(r) == 5]
                 warning = unstable_preload_warning([r[1] for r in eigen if len(r) == 5], info, next(
                     (e["max_mises"]["value"] for e in reversed(digest)
-                     if "max_mises" in e and "set" not in e["max_mises"]), None), deck) if deck else None
+                     if "max_mises" in e), None), deck) if deck else None
                 if warning:
                     entry["warning"] = warning
         elif proc == "BUCKLE" or (not proc and buckle):

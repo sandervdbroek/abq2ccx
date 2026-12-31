@@ -42110,7 +42110,7 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
 def test_digest_warns_where_a_part_is_not_held():
     # ccx solves a model that nothing holds like any other, its zero pivot being round-off: the
     # digest warns.  Numbers of ccx 2.23 and 2.24 runs of the kinds named; model size 10, E 1000
-    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0, "yields": False}
+    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0, "yields": False, "one_point": False}
 
     def warned(u, mises, proc="STATIC", **of):
         entry = {"procedure": proc, "max_u": {"value": u, "node": 1}}
@@ -42129,6 +42129,11 @@ def test_digest_warns_where_a_part_is_not_held():
     for u, mises, of in ((2.0, 0.0076, {"size": 0.15, "young": 2.1e11}), (1.2e5, 5.0, {"young": 2.1e5}),
                          (6.6e7, 17.0, {"young": 2e5})):
         assert warned(u, mises, yields=True, **of) is None and warned(u, mises, **of), (u, mises)
+    # S4R: loose strips and plates (max |U| 3e9, 8.3e7), and held ones under a force and under a couple
+    for u, mises, of in ((3e9, 0.11, {"size": 100.0}), (6.9e7, 0.03, {"size": 141.0}), (8.3e7, 0.012, {"size": 141.0})):
+        assert warned(u, mises, young=2.1e5, one_point=True, **of), (u, mises)
+    assert warned(6.5e7, 1732.0, size=1000.0, young=2e5, one_point=True) is None
+    assert warned(3.3e5, 5e-5, size=1000.0, young=2e5, one_point=True, yields=True) is None
     assert warned(1.19e13, 15.67, yields=True) and warned(1e10, 1e12, yields=True) is None
     # right: a load of 1e12; a unit load on a strip of slenderness 1e5 (|U| 1.4e5 lengths); a part
     # carried by its supports or turned (no stress); one flying off in a dynamic step
@@ -42159,7 +42164,10 @@ def test_digest_warns_where_a_part_is_not_held():
         soft = "*MATERIAL, NAME=SOFT\n*ELASTIC\n1e-6, 0.\n*DENSITY\n3.\n"
         assert facts(mat + soft) == (5.0, 100.0, 20.0)
         assert facts(mat + soft + "*SHELL SECTION, ELSET=G, COMPOSITE\n0.1, , SOFT\n") == (5.0, 100.0, 1e-6)
-        for card, want in (("*SPRING, ELSET=K\n1\n5.\n", True), ("*ELEMENT, TYPE=S4R, ELSET=E\n", True),
+        for card, want in (("*SPRING, ELSET=K\n1\n5.\n", True), ("*ELEMENT, TYPE=S4R, ELSET=E\n", False),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*CLOAD\n5, 3, 1.\n", False),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*CLOAD\n5, 5, 1.\n", True),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*RIGID BODY, NSET=N, REF NODE=1, ROT NODE=2\n", True),
                            ("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.\n", True), ("*ELEMENT, TYPE=S4\n", False)):
             facts(mat + card)
             assert A._deck_steps(os.path.join(tmp, "job.inp"))["yields"] == want, card
@@ -42434,6 +42442,7 @@ def test_digest_warns_of_negative_eigenvalues_under_a_preload():
     assert "above a buckling load" in text
     # only the unstable modes asked for; no mode 100 times beyond (far above the buckling load)
     assert warn([-0.0469]).startswith("mode 1, shown") and warn([-0.31, -0.31, 2.5, 9.4, 24.0]).startswith("modes 1, 2")
+    assert "nothing holds" not in text and "or turns over the body, which nothing holds" in warn([-0.12, -0.12, 4.4], free)
     # beside one, a rigid-body mode's round-off is not counted, with a body set free too
     assert warn([-0.12, -0.12, -7e-9, 5e-3, 4.4], free).startswith("modes 1, 2, ")
     # round-off of rigid-body modes (ccx 2.23 and 2.24), of either sign and in any order, one to six of

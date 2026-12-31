@@ -35,15 +35,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   model's size with the largest strain, and warns beyond 1e6 times it (right results tried: at most
   15,000; solids without a hold: over 1e11; thin beams: 1e7 and more). Shells without a hold that are
   a thousandth of their length thick or less can go unnoticed. In a model with springs, contact,
-  plasticity, creep or elements with one integration point (`S4R`, `C3D8R`) |U| must also exceed 1e8
-  times the size, because stresses do not bound it there. Parts carried by a prescribed motion and
+  plasticity or creep |U| must also exceed 1e8 times the size, because stresses do not bound it
+  there. Elements with one integration point (`S4R`, `C3D8R`) show little stress in bending: the
+  limit is 1e9 times the strain with them, and the 1e8 sizes hold too where a moment, temperatures
+  or a rigid body or other constraint can bend them. Parts carried by a prescribed motion and
   dynamic steps are left alone. The exit code
   stays 0.
 * **Negative eigenvalues.** ccx writes the frequency 0 for a mode with a negative eigenvalue, as for
   a rigid-body mode (a column 13 % above its buckling load: eigenvalue -0.047, frequency 0). The
   digest warns in a `*FREQUENCY` step about a preload, and names the modes. It tells them from the
   round-off of rigid-body modes by the stress of the step before, so it says nothing without such a
-  step, or where the results lack stresses.
+  step, or where the results hold no stresses or a material has no density, and can miss a model whose
+  mass is mostly point masses.
 * **ccx's messages.** The reason `--run` gives for a failure, and its list of ccx's messages, take in
   the indented lines that follow an `*ERROR` or `*WARNING` line: `*ERROR reading *CLOAD. Card image:
   *CLOAD,AMPLITUDE=NOPE`. Messages that differ only in the numbers of those lines are listed once,

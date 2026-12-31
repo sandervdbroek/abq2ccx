@@ -195,7 +195,8 @@ strip pushed along its supports can also snap through, which stops solids too
   show what moves.
 * **Frequencies of 0 after a loaded step.** ccx gives a mode with a negative eigenvalue the
   frequency 0. The load is then above a buckling load (`--run` says so where the results hold the
-  stresses of that step; the `.dat` lists the eigenvalue).
+  stresses of that step and every material has a density, but can miss it where most of the mass is
+  point masses; the `.dat` lists the eigenvalue).
 * **S11 and S22 are swapped where the model turns.** Under NLGEOM Abaqus' components follow the
   material (with an `*ORIENTATION`, and in shells), ccx's keep the undeformed axes. Compare
   Mises or principal stresses.
