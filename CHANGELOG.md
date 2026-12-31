@@ -20,6 +20,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Shell thicknesses given element by element in a part.** A part's `*DISTRIBUTION` of shell
   thicknesses was lost: the shells got the section's one thickness. With an offset or a ply
   thickness CalculiX stopped. All three now reach CalculiX.
+* **Connector loads named by an instance's element.** `*CONNECTOR LOAD` and `*CONNECTOR MOTION`
+  on an element such as `Part-1-1.2` could act on another connector, without a message.
 
 ### Details
 
@@ -31,6 +33,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * A part's `*DISTRIBUTION` named by `SHELL THICKNESS=`, `OFFSET=`, the thickness field of a ply
   line or the additional rotation of an `*ORIENTATION` is found by each instance's copy of the
   card. Check: `part_distributions`.
+* `*CONNECTOR LOAD`, `*CONNECTOR MOTION`, `*FOUNDATION` and the first field of an assembly-level
+  `*NORMAL` read `Instance.<number>` as an element label (it was read as a node's). Check:
+  `part_connector_labels`.
 
 ## 1.9.0 (December 2026)
 

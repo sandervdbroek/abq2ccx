@@ -27996,6 +27996,27 @@ def check_part_distributions(ccx, env, tmp, shared):
     return failures
 
 
+@check("part_connector_labels", "*CONNECTOR LOAD and *CONNECTOR MOTION on an instance's connector label (I2.2) act on that "
+       "connector: 50 on a spring of 100 moves its end 0.5, and the others' ends stay")
+def check_part_connector_labels(ccx, env, tmp, shared):
+    deck = ("*HEADING\n*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n5, 4., 0., 0.\n"
+            "6, 5., 0., 0.\n*ELEMENT, TYPE=CONN3D2, ELSET=C\n2, 1, 2\n4, 3, 4\n*CONNECTOR SECTION, ELSET=C, BEHAVIOR=B\n"
+            "CARTESIAN,\n*ELEMENT, TYPE=MASS, ELSET=MS\n1, 2\n3, 4\n*MASS, ELSET=MS\n1.\n*END PART\n*ASSEMBLY, NAME=A\n"
+            "*INSTANCE, NAME=I1, PART=P\n*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n0., 5., 0.\n*END INSTANCE\n"
+            "*END ASSEMBLY\n*CONNECTOR BEHAVIOR, NAME=B\n" +
+            "".join(f"*CONNECTOR ELASTICITY, COMPONENT={i}\n100.\n" for i in (1, 2, 3)) +
+            "*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\nI2.1, 1, 3\nI1.3, 1, 3\nI2.3, 1, 3\n{}*NODE PRINT, NSET=I1\nU\n"
+            "*NODE PRINT, NSET=I2\nU\n*END STEP\n")
+    failures = 0
+    for name, card in (("load", "*CONNECTOR LOAD\nI2.2, 1, 50.\n"), ("motion", "*CONNECTOR MOTION\nI2.2, 1, 0.5\n")):
+        u = shared["review_run"](deck.format(card), f"part_connector_{name}", dat_displacements)
+        ends = [u.get(n, [math.inf])[0] for n in (2, 4, 8, 10)] if u else []   # (nodes 2 and 4 of I1, of I2)
+        ok = bool(ends) and all(abs(a - b) < 1e-6 for a, b in zip(ends, (0.0, 0.0, 0.5, 0.0)))
+        print(f"{'OK  ' if ok else 'FAIL'}  part_connector_{name}: the connectors' ends move {ends} (right 0, 0, 0.5, 0)")
+        failures += not ok
+    return failures
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

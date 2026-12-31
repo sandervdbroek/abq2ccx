@@ -42204,6 +42204,28 @@ def test_distributions_of_a_part_reach_its_sections():
     assert same and "*DISTRIBUTION" in body
 
 
+def test_qualified_element_labels_of_connector_loads_foundations_and_normals():
+    # I2.<label> on these cards is an element's: its offset, not the nodes'
+    two = "*INSTANCE, NAME=I2, PART=P\n0., 5., 0.\n*END INSTANCE\n"
+    part = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n5, 4., 0., 0.\n"
+            "*ELEMENT, TYPE=CONN3D2, ELSET=C\n2, 1, 2\n4, 3, 4\n*CONNECTOR SECTION, ELSET=C, BEHAVIOR=B\nCARTESIAN,\n"
+            "*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n*END INSTANCE\n" + two + "*END ASSEMBLY\n"
+            "*CONNECTOR BEHAVIOR, NAME=B\n" +
+            "".join(f"*CONNECTOR ELASTICITY, COMPONENT={i}\n100.\n" for i in (1, 2, 3)))
+    step = "*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\nI2.1, 1, 3\nI1.3, 1, 3\nI2.3, 1, 3\n{}*END STEP\n"
+    for card in ("*CONNECTOR LOAD\n{}, 1, 50.\n", "*CONNECTOR MOTION\n{}, 1, 0.5\n"):
+        # (element 2 of I2: joins its nodes 1 and 2, now 6 and 7)
+        by_label, by_set = (convert_str(p + step.format(card.format(name)))[0] for p, name in (
+            (part, "I2.2"), (part.replace("*END PART", "*ELSET, ELSET=ONE\n2\n*END PART"), "I2.ONE")))
+        acts = [[_cards(x, kw) for kw in ("CLOAD", "BOUNDARY", "EQUATION", "ELEMENT")] for x in (by_label, by_set)]
+        assert acts[0] == acts[1], card
+    shells = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*ELEMENT, TYPE=S4, ELSET=E\n"
+              "7, 1, 2, 3, 4\n*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, "
+              "PART=P\n*END INSTANCE\n" + two + "*NORMAL\nI2.7, I2.2, 0.1, 0., 1.\n*END ASSEMBLY\n*MATERIAL, NAME=M\n"
+              "*ELASTIC\n1000., 0.\n*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\n*END STEP\n")
+    assert any(ln.startswith("14,6,") for ln in _cards(convert_str(shells)[0], "NORMAL"))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

@@ -65539,10 +65539,12 @@ PART_CONSTRAINT_KW = {"EQUATION", "MPC", "RIGID BODY", "NODAL THICKNESS", "TRANS
 
 # Keywords whose members are elements, so a bare instance-qualified id (``I2.7``) takes
 # the element offset, not the node offset.  Covers element/face-based loads (*DLOAD,
-# *DSLOAD, *DFLUX, *DFILM, *FILM, *RADIATE), the element sections, element output and the
-# element labels of a *DISTRIBUTION.
+# *DSLOAD, *DFLUX, *FILM, *RADIATE, *DECHARGE, *FOUNDATION), connector loads and motions, the
+# element sections, element output and the element labels of a *DISTRIBUTION.  (*NORMAL names
+# an element, then a node: _resolve_qualified_refs.)
 # (Nodal loads/BCs — *CLOAD, *CFLUX, *BOUNDARY — are absent, so they take the node offset.)
-ELEM_REF_KW = {"DLOAD", "ELSET", "DSLOAD", "DFLUX", "DFILM", "FILM", "RADIATE",
+ELEM_REF_KW = {"DLOAD", "ELSET", "DSLOAD", "DFLUX", "FILM", "RADIATE", "DECHARGE",
+               "FOUNDATION", "CONNECTOR LOAD", "CONNECTOR MOTION",
                "SOLID SECTION", "SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION",
                "MEMBRANE SECTION", "EL PRINT", "EL FILE", "ELEMENT OUTPUT", "DISTRIBUTION"}
 # ... and the *INITIAL CONDITIONS types whose data lines start with an element or element set
@@ -66809,7 +66811,8 @@ def _resolve_qualified_refs(out: List[Block], maps, namer) -> None:
         for line in blk.data:
             fields = list(map(str.strip, line.split(",")))
             if "." in line:                     # (a field without a dot stays as it is)
-                fields = [_resolve_field(p, maps, entity, namer) for p in fields]
+                fields = [_resolve_field(p, maps, "elem" if blk.keyword == "NORMAL" and not i else entity, namer)
+                          for i, p in enumerate(fields)]
             joined = ", ".join(fields)
             changed = changed or joined != line
             rewritten.append(joined)
