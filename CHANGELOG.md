@@ -15,8 +15,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 * **Truss models with `*BOUNDARY, OP=NEW`.** A step that gave its supports again with `OP=NEW` made
   later natural frequencies of a truss model zero and its buckling factors close to 1, without a
-  message. Where `OP=NEW` removes nothing it is now left out, and the results are right; where it
-  does release a support, the wrong steps are named and flagged.
+  message. Where `OP=NEW` removes nothing it is now left out, and the results are those of the deck
+  without it; where it does release a support, the wrong steps are named and flagged. (With or
+  without `OP=NEW`, CalculiX lets a slender truss buckle as a column, far below the load at which
+  the frame itself does.)
 * **Cards on empty sets no longer do harm.** A boundary condition or load on a set without members is
   left out as before, but it could keep the converter from repairing the rest of the deck: wrong
   prescribed displacements beside trusses, equations missed after `OP=NEW`, a crash of CalculiX
@@ -32,7 +34,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`*BOUNDARY, OP=NEW` in truss models** (`T2D2`, `T3D2`, `T3D3`). ccx holds each truss' turn about
   its axis with a boundary condition of its own, which `OP=NEW` deletes for the rest of the run. An
   `OP=NEW` that re-specifies every condition in effect is dropped (noted), the converter's own after
-  a perturbation step too; one that releases a condition stays, and `*FREQUENCY` and `*BUCKLE` steps
+  a perturbation step too. Rotations held on nodes that only trusses use (`ENCASTRE`, `XSYMM`, DOFs
+  4 to 6) do not count: the converter writes none there. One that releases a condition stays, and `*FREQUENCY` and `*BUCKLE` steps
   from it on are warned and flagged as reduced physics (a `*FREQUENCY` step not where the trusses
   have no density). A braced post: 0.5033 and 10.066 Hz and a factor of 8.996 (by hand 0.5033,
   10.066 and 9), before 0, 0.01 Hz and 0.97. Some truss models with several `NLGEOM` steps that
@@ -42,7 +45,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   passes that repair it, not after them. Beside trusses a later step's prescribed displacement came
   out 0.001 for 0.003; on a `*TRANSFORM` node an equation was missed after `OP=NEW` (flagged, without
   need); a zero body load written on the empty set was lost and ccx aborted after the `*BUCKLE` step
-  (exit 250). A step whose only loads are on empty sets is no longer counted as loaded. Check
+  (exit 250). A step whose only loads are on empty sets is no longer counted as loaded. A node set
+  filled from connector elements (`*NSET, ELSET=`) is not empty in Abaqus: loads and conditions on
+  it are still lost, now with a warning that says so and flagged as reduced physics. Check
   `empty_set_lines_first`.
 * **`*MODEL CHANGE, TYPE=CONTACT PAIR`** on a pair whose surface is left out for want of members goes
   with it; ccx stopped ("contact pair does not exist").

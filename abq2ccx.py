@@ -11781,6 +11781,7 @@ class _Mesh:
                              f"no nodes are taken from one.", once=True)
         elif kind == "N" and b.has("ELSET"):
             src = b.param("ELSET")
+            self._nset_elsets.setdefault(name.upper(), set()).add(src)
             for eid in self.geom.elset(src):
                 if eid in self.geom.elements:
                     ids.extend(self.geom.elements[eid][1])
@@ -11807,6 +11808,8 @@ class _Mesh:
                         ids.append(int(tok))
                     else:
                         inner = (kind, tok.upper())
+                        if kind == "N" and tok.upper() in self._nset_elsets:
+                            self._nset_elsets.setdefault(name.upper(), set()).update(self._nset_elsets[tok.upper()])
                         if inner != key and inner in self.geom.generated:
                             # (the gaps of its ranges are this set's too)
                             self.geom.generated.setdefault(key, []).extend(self.geom.generated[inner])
@@ -53318,6 +53321,12 @@ class _Loads:
         if not self._rot_nodes and not trusses:
             return
         based = any(b.keyword == "BASE MOTION" for b in blocks)
+        # (the rotations of truss nodes, of an ENCASTRE say, that handle_boundary writes nowhere: _no_rot)
+        idle = self._no_rot - self._rot_nodes - set(self._knots) - set(self._rb_rot) if trusses and not based else set()
+
+        def written(pairs: set) -> set:
+            return {(n, d) for n, d in pairs if not (4 <= d <= 6 and n in idle)} if idle else pairs
+
         planar = self._boundary_dofs([mkblock("BOUNDARY", data=self._planar_bc[1:])]) \
             if self._planar_bc else set()
         state = set(planar)                        # (node, DOF) pairs in effect
@@ -53358,11 +53367,12 @@ class _Loads:
         kept_turn: List[int] = []   # the steps whose OP=NEW is dropped for the trusses alone
         for k, cards in enumerate(steps):
             if new[k] and k and (built or trusses and not based):
-                if state <= given[k] and k + 1 in self._restore_pairs:
+                again = written(state) <= given[k]
+                if again and k + 1 in self._restore_pairs:
                     # the restore's OP=NEW (the step's own cards have none, maybe no card at
                     # all: _plan_base_restore) removes nothing either: the restore leaves it out
                     self._restore_new.discard(k + 1)
-                elif state <= given[k]:
+                elif again:
                     self._op_new_drop.update({id(c): None for c in cards})
                     self._op_new_drop[id(cards[0])] = (
                         "** abq2ccx: OP=NEW dropped: this step re-specifies every boundary "
@@ -58574,13 +58584,24 @@ class _PostPasses:
                 if key:
                     gone.add(i)
                     hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
-        self._emptied_names.update(hits)
+        lost = {k for k in hits if k[0] == "NSET" and any(
+            e in self._conn for src in self._nset_elsets.get(k[1], ()) for e in self.geom.elset(src))}
+        self._emptied_names.update(k for k in hits if k not in lost)
         for (key, name), what in hits.items():
             kind = "node" if key == "NSET" else "element"
             if name.startswith("ABQ2CCX_"):         # (one the converter made: no Abaqus card names it)
                 self.report.note(f"{', '.join(dedup(what))} on the converter's {kind} set {name} left "
                                  f"out: the model has no {kind} for it, and ccx stops on a set it does "
                                  f"not know.", once=True)
+                continue
+            if (key, name) in lost:             # (not empty in Abaqus)
+                self.report.warn(f"{', '.join(dedup(what))} on node set {name} left out: Abaqus fills the set with "
+                                 f"the nodes of connector elements (*NSET, ELSET=), which the converter writes as "
+                                 f"constraints and does not take nodes from, so the converted deck has no *NSET "
+                                 f"{name}. What these cards prescribe or load is lost. List the nodes by number "
+                                 f"in the *NSET.", once=True)
+                if any(w.endswith(" line") for w in what):
+                    self._reduces("conditions or loads on a node set of connector elements' nodes (left out)")
                 continue
             self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
                              f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
@@ -62135,7 +62156,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # the deck's sets that _emit_set leaves unwritten, as none of their labels names a node
         # or element of the converted deck: (NSET / ELSET, upper-case name) -> why (_empty_set_lines)
         self._empty_sets: Dict[Tuple[str, str], str] = {}
-        # those a line was left out for, and the surfaces that emptied so ("SURFACE", name)
+        # an *NSET, ELSET=' name -> the element sets it takes nodes from (_register_set)
+        self._nset_elsets: Dict[str, set] = {}
+        # those a line was left out for, and the surfaces that emptied so ("SURFACE", name); not a
+        # node set that is empty for want of a connector's nodes alone (_emptied_lines)
         self._emptied_names: set = set()
         self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass

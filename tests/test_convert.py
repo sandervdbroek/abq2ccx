@@ -42272,6 +42272,50 @@ def test_post_passes_leave_the_finished_deck_alone():
             again(name, A.read_blocks(os.path.join(folder, name), A.Report()))
 
 
+def test_node_sets_of_connector_elements_are_not_empty_in_abaqus():
+    # *NSET, ELSET=<connectors>: the converter finds no nodes for it, and a load on it is lost, not without effect
+    cube = FIXED_TR_HEX.split("*Transform")[0] if "*Transform" in FIXED_TR_HEX else FIXED_TR_HEX
+    link = "*Node\n21, 1., 1., 2.\n*Element, type=CONN3D2, elset=XX\n11, 7, 21\n*Connector Section, elset=XX\nJOIN\n" \
+        "*Nset, nset=NX, elset=XX\n*Nset, nset=NY\nNX\n*Boundary\n21, 1, 3\n"
+    flag = "conditions or loads on a node set of connector elements' nodes (left out)"
+    for name in ("NX", "NY"):
+        for other in ("", "7, 1, 1.\n"):
+            _, conv, rep = convert_str(cube + link + f"*Step\n*Static\n*Cload\n{name}, 3, 10.\n{other}*End Step\n")
+            text = " ".join(rep.text().split())
+            assert flag in conv.reduced_physics and "applies no load" not in text and "acts on nothing" not in text, (name, other)
+            assert ("no load survives the conversion" in text) == (not other), (name, other)
+    # an output request alone loses no physics; a set that is empty in Abaqus too acts on nothing
+    _, conv, _ = convert_str(cube + link + "*Step\n*Static\n*Cload\n7, 1, 1.\n*Node print, nset=NX\nU\n*End Step\n")
+    assert flag not in conv.reduced_physics
+    _, conv, rep = convert_str(cube + link + "*Elset, elset=NONE, generate\n900, 910\n*Nset, nset=NZ, elset=NONE\n"
+                               "*Step\n*Static\n*Cload\nNZ, 3, 10.\n*End Step\n")
+    assert flag not in conv.reduced_physics and "acts on nothing" in " ".join(rep.text().split())
+
+
+def test_op_new_in_truss_models_after_rotations_no_node_has():
+    # ENCASTRE and the like on nodes that only trusses use hold no rotation: OP=NEW with the translations releases nothing
+    # (probed: 3.969 Hz, 0.0051 with the OP=NEW kept)
+    import validate_with_ccx as V
+    old = "1, 1, 3\n3, 1, 3\n"
+    def cards(first, again, more=""):
+        text = V.truss_turn_deck(eigen=()).replace("1, 1, 2\n3, 1, 2\nALLN, 3, 3\n", first + "2, 3, 3\n").replace("*STEP", more + "*STEP")
+        body, conv, _ = convert_str(text + f"*STEP\n*FREQUENCY\n2\n*BOUNDARY, OP=NEW\n{again}2, 3, 3\n*END STEP\n")
+        return body.count("*BOUNDARY, OP=NEW"), TURN_FLAG in conv.reduced_physics
+    for kind in ("ENCASTRE", "PINNED", "XSYMM", "YSYMM", "ZSYMM", "XASYMM", "YASYMM", "ZASYMM", "1, 6"):
+        assert cards(f"1, {kind}\n3, {kind}\n", old) == (0, False), kind
+    # a support that goes, or a rotation a beam, a shell or a coupling has at the node: still released
+    assert cards("1, ENCASTRE\n3, ENCASTRE\n2, 1, 1\n", old) == (1, True)
+    more = {"beam": "*NODE\n11, 0., -1., 0.\n*ELEMENT, TYPE=B31, ELSET=B\n21, 1, 11\n*BEAM SECTION, ELSET=B, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n",
+            "shell": "*NODE\n11, 0., -1., 0.\n12, -1., -1., 0.\n13, -1., 0., 0.\n*ELEMENT, TYPE=S4, ELSET=B\n21, 1, 11, 12, 13\n"
+                     "*SHELL SECTION, ELSET=B, MATERIAL=M\n0.1\n",
+            "coupling": "*NODE\n11, 0., -1., 0.\n12, -1., -1., 0.\n13, -1., -1., 1.\n14, 0., -2., 0.\n*ELEMENT, TYPE=C3D4, ELSET=B\n21, 11, 12, 13, 14\n"
+                        "*SOLID SECTION, ELSET=B, MATERIAL=M\n*SURFACE, NAME=CS, TYPE=NODE\n11\n12\n13\n"
+                        "*COUPLING, CONSTRAINT NAME=C, REF NODE=1, SURFACE=CS\n*KINEMATIC\n1, 6\n"}
+    for kind, text in more.items():
+        assert cards("1, ENCASTRE\n3, ENCASTRE\n", old, text) == (1, True), kind
+        assert cards("1, ENCASTRE\n3, ENCASTRE\n", "1, 1, 6\n3, 1, 3\n", text) == (0, False), kind
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
