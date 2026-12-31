@@ -13,7 +13,22 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **A linear step followed by a nonlinear one.** A model with clamped shells or beams, or with
+  trusses, whose first step is geometrically linear and a later one is not (`NLGEOM`) stopped
+  CalculiX, without a word from the converter. It now runs, with the results Abaqus' procedure
+  asks for. Where a `*FREQUENCY` or `*BUCKLE` step causes the same stop, the converter says so.
+
 ### Details
+
+- **Linear steps before an iterated step.** ccx stops ('MPC has wrong number of terms', 'too many
+  cutbacks') at an `NLGEOM`, temperature-displacement or heat transfer step after a linear
+  `*STATIC` or `*VISCO` first step, where shells or beams have rotational boundary conditions or
+  moments, or trusses move. The converter now writes a material that nothing uses with `*PLASTIC`,
+  which makes ccx iterate the linear steps too: B31, B31R, S4, S4R and T3D2 models give the linear
+  step's results to all digits printed, and those of `NLGEOM` in every step to 3e-5. A
+  `*FREQUENCY` or `*BUCKLE` step that makes ccx stop later is warned of. The earlier warning of a
+  heat transfer step after a linear one is gone where the material cures it. Check:
+  `linear_then_nlgeom`.
 
 ## 1.9.0 (December 2026)
 

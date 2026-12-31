@@ -27743,6 +27743,49 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("linear_then_nlgeom", "a small-strain *STATIC step followed by an NLGEOM or heat transfer step on clamped beams and "
+       "shells and on trusses, where ccx stops unless it iterates the first step too: the same as with NLGEOM in both")
+def check_linear_then_nlgeom(ccx, env, tmp, shared):
+    failures = 0
+    head = "*HEADING\n{0}\n*NODE, NSET=NALL\n"
+    beam = head + "".join(f"{i}, {25. * (i - 1)}, 0., 0.\n" for i in range(1, 6)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5)) +
+        "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n")
+    shell = head + "".join(f"{10 * i + j}, {25. * i - 25.}, {10. * j}, 0.\n" for i in range(1, 6) for j in range(3)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{2 * i + j}, {10 * i + j}, {10 * i + j + 10}, {10 * i + j + 11}, "
+                                                 f"{10 * i + j + 1}\n" for i in range(1, 5) for j in range(2)) +
+        "*SHELL SECTION, ELSET=E, MATERIAL=M\n4.\n*BOUNDARY\n10, 1, 6\n11, 1, 6\n12, 1, 6\n")
+    truss = head + ("1, 0., 0., 0.\n2, 50., 20., 0.\n3, 100., 0., 0.\n*ELEMENT, TYPE={0}, ELSET=E\n1, 1, 2\n2, 2, 3\n"
+                    "*SOLID SECTION, ELSET=E, MATERIAL=M\n16.\n*BOUNDARY\n1, 1, 3\n3, 1, 3\n2, 3, 3\n")
+    mat = ("*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n*CONDUCTIVITY\n50.\n")
+
+    def step(node, dof, f, nl):
+        return (f"*STEP{', NLGEOM' if nl else ''}\n*STATIC\n1., 1.\n*CLOAD\n{node}, {dof}, {f}\n*NODE PRINT, NSET=NALL\nU\n"
+                "*END STEP\n")
+    for typ, model, node, dof, load in (("B31", beam, 5, 3, 40.), ("B31R", beam, 5, 3, 40.), ("S4", shell, 51, 3, 100.),
+                                        ("S4R", shell, 51, 3, 100.), ("T3D2", truss, 2, 2, -20000.)):
+        text = model.format(typ) + mat
+        runs = [shared["review_run"](text + "".join(step(node, dof, load * (k + 1), nl) for k, nl in enumerate(which)),
+                                     f"linear_then_{typ}_{len(which)}{which[0]:d}", dat_node_blocks)
+                for which in ((False, True), (True, True), (False,))]
+        if not all(runs) or len(runs[0]) != 2 or len(runs[1]) != 2:
+            failures += 1
+            continue
+        first, big = shared["same"]((runs[0], runs[2]), 0)
+        last, top = shared["same"]((runs[0], runs[1]), 1)
+        ok = first < 2e-6 * big and last < 1e-4 * top       # (7 digits printed; ccx's iterations)
+        print(f"{'PASS' if ok else 'FAIL'}  linear_then_nlgeom ({typ}): step 1 off the linear step alone by {first / big:.0e}, the "
+              f"NLGEOM step off that after an NLGEOM step by {last / top:.0e} of the largest displacement")
+        failures += 0 if ok else 1
+    text = beam.format("B31") + mat + step(5, 3, 40., False) + (
+        "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n*BOUNDARY\n1, 11, 11, 10.\n5, 11, 11, 20.\n*NODE PRINT, NSET=NALL\nNT\n*END STEP\n")
+    got = shared["review_run"](text, "linear_then_heat", lambda dat: [r for t in dat_tables(dat, "temperatures") for r in t])
+    mid = {int(r[0]): r[1] for r in got or ()}.get(3, math.inf)
+    ok = abs(mid - 15.) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  linear_then_nlgeom (a heat transfer step on a clamped B31): {mid:.6g} at the middle, 15")
+    return failures + (0 if ok else 1)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
