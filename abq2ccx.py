@@ -52848,7 +52848,8 @@ class _Loads:
         starts every node at 0, and ccx reads a *TEMPERATURE card only after thermal
         *INITIAL CONDITIONS (verified on 2.23: a free heated cube then strains alpha T
         exactly).  The same for a deck with a transient heat transfer or coupled step and no
-        initial temperatures, which ccx 2.23 stops on."""
+        initial temperatures, which ccx 2.23 stops on, and for initial velocities on elements
+        ccx expands (_velocity_needs_temperatures)."""
         if self._temp_ic_default == "transient":
             self.report.note(f"Transient step with temperature degrees of freedom and no *INITIAL "
                              f"CONDITIONS, TYPE=TEMPERATURE: every node starts at 0, the Abaqus "
@@ -52857,6 +52858,17 @@ class _Loads:
                              f"conditions for the temperature').", once=True)
             return ["** abq2ccx: initial temperatures: the Abaqus default, 0, at every node (ccx "
                     "needs them for a transient step with temperature DOFs)",
+                    "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{ALL_NODES_SET}, 0."]
+        if self._temp_ic_default == "velocity":
+            self.report.note(f"*INITIAL CONDITIONS, TYPE=VELOCITY on shells, membranes, beams, trusses or "
+                             f"plane or axisymmetric elements: every node also gets the initial "
+                             f"temperature 0, the Abaqus default ({ALL_NODES_SET}, 0. added before the "
+                             f"first step). ccx expands these elements into bricks and gives the bricks' "
+                             f"nodes the initial velocities only in a model with initial temperatures; "
+                             f"without them the elements start at rest or with a wrong velocity. "
+                             f"Temperatures that stay 0 change nothing else.", once=True)
+            return ["** abq2ccx: initial temperatures: the Abaqus default, 0, at every node (ccx "
+                    "gives expanded elements their initial velocities only with them)",
                     "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{ALL_NODES_SET}, 0."]
         self.report.note(f"*TEMPERATURE with no *INITIAL CONDITIONS, TYPE=TEMPERATURE: every node "
                          f"starts at 0, the Abaqus default, so thermal strains count from 0 "
@@ -52944,8 +52956,42 @@ class _Loads:
                     x.keyword in TEMPERATURE_DOF_PROCS and not x.has("STEADY STATE")
                     for s in steps for x in s):
                 self._temp_ic_default = "transient"
+            # ... and without them ccx leaves the initial velocities of the elements it expands
+            # at the deck's own nodes (_velocity_needs_temperatures)
+            if not self._temp_ic_default and not any(b.has("FILE") for b in temps) and \
+                    self._velocity_needs_temperatures(blocks):
+                self._temp_ic_default = "velocity"
         if self._temp_ic_fill or self._temp_ic_default:
             self.geom.nsets.setdefault(ALL_NODES_SET, list(self.geom.nodes))
+
+    # the ccx elements that are expanded into bricks with nodes of their own
+    _EXPANDED_ELEMENTS = ("CPS", "CPE", "CAX", "S3", "S4", "S6", "S8", "M3D", "B", "T2D", "T3D")
+
+    def _velocity_needs_temperatures(self, blocks: List[Block]) -> bool:
+        """Whether an initial velocity of the deck acts in a *DYNAMIC step on a node of an
+        element ccx expands (shells, membranes, beams, trusses, plane and axisymmetric
+        elements).  ccx copies a node's initial velocity to the nodes of the expanded bricks in
+        gen3dtemp.f, which gen3delem.f calls only in a model with initial temperatures; without
+        them those nodes start at rest, so the velocity is lost, or wrong on trusses and
+        membranes (probed on 2.23 and 2.24: a free element given a velocity of 2 moves by 0, or
+        by 0.038 and -0.0127 for 0.02).  Zero initial temperatures, Abaqus' default, make the
+        motion exact and change nothing else: a temperature that stays 0 strains nothing, and
+        both programs read the material data at 0."""
+        if not any(step.proc == "DYNAMIC" for step in self.steps):
+            return False
+        moving: set = set()
+        for b in blocks:
+            if b.keyword != "INITIAL CONDITIONS" or b.uparam("TYPE") != "VELOCITY":
+                continue
+            for rec in merged_data_records(b):
+                try:
+                    if len(rec) > 2 and 1 <= int(rec[1]) <= 3 and pf(rec[2]) != 0.0:
+                        moving.update(self._resolve_nodes(rec[0]))
+                except ValueError:
+                    continue
+        return bool(moving) and any(
+            not moving.isdisjoint(conn) and ccx_type(typ).startswith(self._EXPANDED_ELEMENTS)
+            for typ, conn in self.geom.elements.values())
 
     def _plan_load_facts(self, blocks: List[Block]) -> None:
         """What loads as nodal forces need: beam n1, the deck's *CLOAD DOFs (the plane-section

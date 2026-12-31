@@ -42107,6 +42107,38 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def _velocity_deck(typ, sec, conn="1, 1, 2, 3, 4", step="*Dynamic\n0.001, 0.01\n", line="ALLN, 1, 2.", ic=""):
+    return ("*Node, nset=ALLN\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+            "*Node\n9, 5., 0., 0.\n10, 6., 0., 0.\n"
+            f"*Element, type={typ}, elset=E\n{conn}\n{sec}*Element, type=T3D2, elset=T\n9, 9, 10\n"
+            "*Solid Section, elset=T, material=M\n0.01\n*Material, name=M\n*Elastic\n1e6, 0.3\n*Density\n1.\n"
+            f"{ic}*Initial Conditions, type=VELOCITY\n{line}\n*Step\n{step}*Node Print, nset=ALLN\nU\n*End Step\n")
+
+
+def test_initial_velocities_of_expanded_elements_need_temperatures():
+    # ccx copies a node's initial velocity to the nodes of an expanded element only in a model
+    # with initial temperatures (gen3dtemp.f): the Abaqus default, 0, is written for them
+    card = "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nABQ2CCX_ALL_NODES, 0.\n"
+    shell = "*Shell Section, elset=E, material=M\n0.1\n"
+    solid = "*Solid Section, elset=E, material=M\n1.\n"
+    beam = "*Beam Section, elset=E, material=M, section=RECT\n0.1, 0.1\n"
+    for typ, sec, conn in (("S4", shell, "1, 1, 2, 3, 4"), ("S3", shell, "1, 1, 2, 3"), ("CPE4", solid, "1, 1, 2, 3, 4"),
+                           ("CAX3", solid, "1, 1, 2, 3"), ("B31", beam, "1, 1, 2"), ("B21", beam, "1, 1, 2"),
+                           ("T3D2", solid, "1, 1, 2"), ("M3D4", shell.replace("Shell", "Membrane"), "1, 1, 2, 3, 4")):
+        body, _, rep = convert_str(_velocity_deck(typ, sec, conn))
+        assert body.count(card) == 1 and body.index(card) < body.index("*STEP"), typ
+        assert "only in a model with initial temperatures" in rep.text()
+    # nothing where no velocity acts on such an element (here on a brick; the truss is at rest), in
+    # a deck without a *DYNAMIC step, with zero velocities, or with initial temperatures of its own
+    brick = ("*Node, nset=ALLN\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n" + solid.replace("1.\n", ""))
+    assert "TEMPERATURE" not in convert_str(_velocity_deck("C3D8", brick, "1, 1, 2, 3, 4, 5, 6, 7, 8"))[0]
+    assert "TEMPERATURE" in convert_str(_velocity_deck("C3D8", brick, "1, 1, 2, 3, 4, 5, 6, 7, 8", line="9, 1, 2."))[0]
+    assert "TEMPERATURE" not in convert_str(_velocity_deck("S4", shell, step="*Static\n1., 1.\n"))[0]
+    assert "TEMPERATURE" not in convert_str(_velocity_deck("S4", shell, line="ALLN, 1, 0."))[0]
+    own = convert_str(_velocity_deck("S4", shell, ic="*Initial Conditions, type=TEMPERATURE\nALLN, 20.\n"))[0]
+    assert own.count("TYPE=TEMPERATURE") == 1
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

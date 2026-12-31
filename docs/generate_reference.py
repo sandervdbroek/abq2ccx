@@ -771,7 +771,9 @@ TRANSLATED = {
         "turned out of an orientation's axes, or a continuum shell's own, into the global ones ccx "
         "reads (at each integration point on a cylindrical or spherical system), in ccx's component "
         "order and shear measure; `TYPE=STRESS, GEOSTATIC` computed at each integration point from "
-        "its elevation; `REBAR` and `SECTION POINTS` records and unknown types commented "
+        "its elevation; `TYPE=VELOCITY` in a `*DYNAMIC` step on shells, membranes, beams, trusses, "
+        "plane or axisymmetric elements: initial temperatures of 0 written with it where the deck "
+        "has none (ccx passes the velocity to the expanded elements only then); `REBAR` and `SECTION POINTS` records and unknown types commented "
         "(`TYPE=FIELD` and `*FIELD` without reducing anything where no card left reads field values: "
         "see `*ELASTIC`).",
     "*HYPERFOAM": "`N=1` written as `N=2` with µ1 halved in both terms (the same strain energy; ccx "

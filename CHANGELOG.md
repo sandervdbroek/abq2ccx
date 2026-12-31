@@ -13,7 +13,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Initial velocities reach shells, beams, trusses, membranes and 2-D elements.** CalculiX
+  started such elements at rest, or with a wrong velocity, without a message, unless the deck
+  also gave initial temperatures. The converter now writes initial temperatures of 0 with them.
+
 ### Details
+
+- `*INITIAL CONDITIONS, TYPE=VELOCITY` on an element ccx expands into bricks (shells, membranes,
+  beams, trusses, plane and axisymmetric elements), in a deck with a `*DYNAMIC` step and no
+  initial temperatures: initial temperatures of 0 (Abaqus' default) are written, without which
+  ccx leaves the bricks' own nodes at rest. A free element with a velocity of 2 moved by 0 in
+  0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
+  check `initial_velocity_expanded`.
 
 ## 1.9.0 (December 2026)
 

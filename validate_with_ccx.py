@@ -27743,6 +27743,55 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("initial_velocity_expanded", "initial velocities on elements ccx expands into bricks (shells, membranes, beams, trusses, "
+       "plane and axisymmetric elements): free flight u = v t, and a bar's first quarter period")
+def check_initial_velocity_expanded(ccx, env, tmp, shared):
+    # ccx gives the bricks' nodes the velocities only in a model with initial temperatures. A free element moves by
+    # v t = (0.02, 0, 0.01), in the plane (0.02, 0.01), along the axis 0.01 (1e-6: the .dat's 7 digits)
+    quad = "*NODE, NSET=N\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n"
+    line = "*NODE, NSET=N\n1, 1., 0.\n2, 2., 0.\n"
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n{}, {}\n*DENSITY\n1.\n"
+    beam = "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n"
+    failures, err, types = 0, 0.0, []
+    for typ, nodes, sec, dofs in (
+            ("S4", quad, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("S3", quad, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("M3D4", quad, "*MEMBRANE SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("B31", line, beam + "0., 0., 1.\n", (2.0, 0.0, 1.0)), ("B21", line, beam, (2.0, 1.0)),
+            ("T3D2", line, "*SOLID SECTION, ELSET=E, MATERIAL=M\n0.01\n", (2.0, 0.0, 1.0)),
+            ("CPE4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n", (2.0, 1.0)),
+            ("CPS4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n", (2.0, 1.0)),
+            ("CAX4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n", (0.0, 1.0))):
+        n = {"S3": 3}.get(typ, 4 if nodes is quad else 2)
+        used = "".join(ln + "\n" for ln in nodes.splitlines()[:n + 1])
+        vel = "".join(f"N, {d}, {v}\n" for d, v in enumerate(dofs, 1) if v)
+        u = shared["review_run"](
+            f"{used}*ELEMENT, TYPE={typ}, ELSET=E\n1, {', '.join(map(str, range(1, n + 1)))}\n{sec}{mat.format('1E6', 0.3)}"
+            f"*INITIAL CONDITIONS, TYPE=VELOCITY\n{vel}*STEP\n*DYNAMIC, DIRECT\n0.001, 0.01\n*NODE PRINT, NSET=N\nU\n"
+            "*END STEP\n", f"initial_velocity_{typ}", dat_displacements)
+        if not u or len(u) != n:
+            failures += 1
+            continue
+        types.append(typ)
+        err = max([err] + [abs(a - 0.01 * v) / 0.02 for x in u.values() for a, v in zip(x, dofs + (0.0,) * (3 - len(dofs)))])
+    ok = err < 1e-6 and not failures
+    print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded (free flight): {', '.join(types)} move by v t "
+          f"({err:.0e} of it; without initial temperatures by 0, trusses and membranes by 1.9 times it)")
+    failures += not ok
+    # a membrane strip of length, modulus and density 1, held at one end, the other started at 0.01: one linear
+    # element with a consistent mass has omega^2 = 3 and swings to 0.01 / sqrt 3 in a quarter period (1e-4: the increments)
+    u = shared["review_run"](
+        f"{quad}*ELEMENT, TYPE=M3D4, ELSET=E\n1, 1, 2, 3, 4\n*MEMBRANE SECTION, ELSET=E, MATERIAL=M\n0.1\n{mat.format('1.', 0)}"
+        "*BOUNDARY\nN, 2, 3\n1, 1\n4, 1\n*INITIAL CONDITIONS, TYPE=VELOCITY\n2, 1, 0.01\n3, 1, 0.01\n"
+        "*STEP, INC=1000\n*DYNAMIC, DIRECT, ALPHA=0.\n0.009069, 0.9069\n*NODE PRINT, NSET=N\nU\n*END STEP\n",
+        "initial_velocity_bar", dat_displacements)
+    got = u[2][0] if u else float("nan")
+    ok = abs(got * math.sqrt(3) / 0.01 - 1) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded (a bar's quarter period): {got:.6g}, by hand "
+          f"{0.01 / math.sqrt(3):.6g} (without initial temperatures 7.1e-5)")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
