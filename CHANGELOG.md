@@ -21,6 +21,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Combined hardening counts isotropic hardening once.** With `*CYCLIC HARDENING`, the first
   loading was up to the isotropic hardening too strong (8 % in the test); it now follows the
   `*PLASTIC` table.
+* **Properties of a pore fluid no longer replace the solid's.** A `*DENSITY`, `*EXPANSION`,
+  `*CONDUCTIVITY` or `*SPECIFIC HEAT` with `PORE FLUID` beside the solid's own card gave the solid
+  the fluid's value, without a message.
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
@@ -41,6 +44,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * `*PLASTIC, HARDENING=COMBINED` with `*CYCLIC HARDENING` (half-cycle data): the table is written
   less the growth of the yield surface, as Abaqus defines the back stress; ccx adds the two
   tables. New check `combined_hardening_table`.
+* Material cards with `PORE FLUID` (`*EXPANSION, LIQUID` too) are commented out: ccx ignores the
+  parameter and keeps the last card of a keyword. A note, or reduced physics in a deck with
+  pore-pressure elements. New check `pore_fluid_cards`.
 * `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check

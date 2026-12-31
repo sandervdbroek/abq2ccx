@@ -1728,7 +1728,7 @@ MULTIWORD_PARAMS = (
     "MAX DEGRADATION", "MECHANICAL CONSTRAINT",
     "MEMBRANE THICKNESS", "MODE LIST", "NEO HOOKE", "NEW SET", "NO ROTATION", "NO SEPARATION",
     "NO THICKNESS", "NODAL THICKNESS", "NUMBER INTERVAL", "OLD SET", "OUTPUT ALL",
-    "PARTIAL EMBED", "PARTICLE THICKNESS", "PIN NSET", "POSITION TOLERANCE", "PROJECT ORIENTATION",
+    "PARTIAL EMBED", "PARTICLE THICKNESS", "PIN NSET", "PORE FLUID", "POSITION TOLERANCE", "PROJECT ORIENTATION",
     "PROPERTY EVALUATION", "PUBLIC NODES", "RAMP INITIAL STRESS",
     "REDUCED POLYNOMIAL", "REF NODE", "REF NODE MOTION", "RELATIVE TO ABSOLUTE", "ROT NODE",
     "ROUNDOFF TOLERANCE", "SCALE FACTOR",
@@ -25117,6 +25117,66 @@ class _Materials:
         if id(b) in self._card_material:
             self._card_material[id(new)] = self._card_material[id(b)]
         return new
+
+    # the keyword of a material card that is no data of the ccx material (_unread_material_cards)
+    _UNREAD_CARD = "UNREAD MATERIAL CARD"
+
+    def _unread_material_cards(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` with each material card that ccx would read as something else set aside:
+        in its place a card _UNREAD_CARD, which no planner takes for the material's data, with the
+        deck's card as its data and its keyword and parameters in CARD and WHY (so that a copy of the
+        material carries it), commented out at emission (_handle_unread_card).  ccx
+        ignores an unknown parameter with a warning, and a later card of a keyword replaces an
+        earlier one:
+        * PORE FLUID (*DENSITY, *EXPANSION, *CONDUCTIVITY, *SPECIFIC HEAT) and LIQUID (*EXPANSION): a
+          second card, for the fluid in the pores, whose value became the solid's (probed on
+          2.23 and 2.24: density 2, fluid 1: the weight of 1)."""
+        out: List[Block] = []
+        for group in self._unread_groups(blocks):
+            for b in group:
+                why = self._why_unread(b, group)
+                out.append(b if why is None else Block(self._UNREAD_CARD, OrderedDict(
+                    [("CARD", b.keyword), ("WHY", why)]), [emit_keyword(b.keyword, b.params)] + list(b.data)).placed(b))
+        return out
+
+    @classmethod
+    def _unread_groups(cls, blocks: List[Block]) -> List[List[Block]]:
+        """``blocks`` cut into materials (_material_groups) and the cards between them."""
+        groups: List[List[Block]] = [[]]
+        for b in blocks:
+            if cls._ends_material(b.keyword):
+                groups.append([])
+            groups[-1].append(b)
+        return groups
+
+    def _why_unread(self, b: Block, group: List[Block]) -> Optional[str]:
+        """Why card ``b`` of the cards ``group`` (_unread_groups) is no data of its ccx material (a key of
+        _handle_unread_card), or None."""
+        if not group or group[0].keyword != "MATERIAL":
+            return None
+        if b.keyword in ("DENSITY", "EXPANSION", "CONDUCTIVITY", "SPECIFIC HEAT") and (
+                b.has("PORE FLUID") or b.keyword == "EXPANSION" and b.has("LIQUID")):
+            return "FLUID"
+        return None
+
+    def _handle_unread_card(self, b: Block) -> List[str]:
+        """A card _unread_material_cards set aside, as comment lines, reported."""
+        kw, why = b.param("CARD") or "", b.param("WHY")
+        mat = self._card_material.get(id(b)) or "?"
+        reduces: Union[bool, str] = True
+        card = b.data[0]
+        if why == "FLUID":
+            msg = (f"{card} of material {mat} is the property of the fluid in its pores, which ccx does not have: "
+                   f"it would take the value for the solid's own.")
+            if self._pore_nodes:
+                reduces = f"*{kw} of the pore fluid"
+            else:
+                reduces = False
+                msg += " No element of the deck has pore fluid, so this changes nothing."
+        if reduces is not False and mat.upper() not in self._used_materials:
+            reduces = False
+            msg += f" No section uses material {mat}, so this changes nothing."
+        return self._comment_out(msg + " Commented out.", b.data, reduces, warn=reduces is not False, at=b)
 
     def _collapse_dependencies(self, b: Block, nvals: Optional[int]) -> Optional[List[str]]:
         """Data lines of a ``DEPENDENCIES=n`` material card reduced to a single field-
@@ -63191,6 +63251,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
     def _translate_one(self, b: Block) -> List[str]:
         kw = b.keyword
+        if kw == self._UNREAD_CARD:
+            return self._handle_unread_card(b)
         if id(b) in self._dp_unused:                  # _plan_deformation_plasticity
             return self._commented(b, self._dp_unused[id(b)], reduces=False)
         if kw not in self._U1_OPTIONS and kw not in ("BEAM SECTION", "BEAM GENERAL SECTION"):
@@ -63466,6 +63528,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
+        blocks = self._unread_material_cards(blocks)  # before anything reads material cards
         blocks = self._plan_self_contact(blocks)      # before anything reads contact pairs
         blocks = self._order_gap_conductance(blocks)  # before anything reads interaction cards
         self._plan_deck_facts(blocks)

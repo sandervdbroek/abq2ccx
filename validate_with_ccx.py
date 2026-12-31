@@ -27804,6 +27804,23 @@ def check_kinematic_hardening_linear(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("pore_fluid_cards", "a material's *DENSITY and *EXPANSION beside those of its pore fluid: the solid's act")
+def check_pore_fluid_cards(ccx, env, tmp, shared):
+    steps = ("*STEP\n*STATIC\n1., 1.\n*DLOAD\nALL, GRAV, 10., 0., 0., -1.\n*TEMPERATURE\nNALL, 100.\n*NODE PRINT, NSET=TOP\nU\n"
+             "*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF\n*END STEP\n")
+    material = "*ELASTIC\n2.E5, 0.3\n*DENSITY\n2.\n*DENSITY, PORE FLUID\n1.\n*EXPANSION\n1.E-5\n*EXPANSION, PORE FLUID\n2.E-4\n"
+    deck = material_cube(material, steps, model="*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, 50.\n")
+    got = shared["review_run"](deck, "pore_fluid", lambda p: (dat_totals(p), dat_displacements(p)))
+    # by hand: ccx's RF is the internal force, without the half of the weight 2 x 10 that acts on the held nodes
+    # themselves; the height grows by 1e-5 x 50, less the weight's rho g h^2 / 2E
+    rf, u3 = (got[0][-1][2], got[1][5][2]) if got and got[0] else (math.nan, math.nan)
+    want = 5e-4 - 2. * 10. / (2 * 2e5)
+    ok = abs(rf - 10.) < 1e-3 and abs(u3 - want) < 1e-3 * want
+    print(f"{'PASS' if ok else 'FAIL'}  pore_fluid_cards (a heavy cube heated by 50, solid and fluid cards): RF3 {rf:.6g}, by hand "
+          f"10 (before: 5); U3 {u3:.6g}, by hand {want:.6g}")
+    return 0 if ok else 1
+
+
 @check("combined_hardening_table", "HARDENING=COMBINED with *CYCLIC HARDENING: the first loading follows the *PLASTIC table")
 def check_combined_hardening_table(ccx, env, tmp, shared):
     review_run = shared["review_run"]

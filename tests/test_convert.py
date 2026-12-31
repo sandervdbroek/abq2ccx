@@ -42201,6 +42201,29 @@ def test_combined_hardening_counts_isotropic_part_once():
     assert table(", data type=STABILIZED\n200., 0., 0.02\n300., 0.1, 0.02\n", size).startswith("200., 0., 0.02")
 
 
+def _material_block(material, steps=None, model="", etype="C3D8R", **options):
+    """(the lines of material M in the converted cube, the converter, the report's text)."""
+    deck = _material_cube(material, steps or _pull(), model).replace("type=C3D8R", f"type={etype}")
+    body, conv, rep = convert_str(deck, **options)
+    lines = body.split("*MATERIAL, NAME=M\n")[1].split("\n*BOUNDARY")[0].splitlines()
+    return [ln for ln in lines if not ln.startswith("**")], conv, " ".join(rep.text().split())
+
+
+def test_pore_fluid_cards_are_not_the_solids():
+    # ccx ignored PORE FLUID, and the last card of a keyword wins: the fluid's value became the solid's
+    for card, own, fluid in (("*DENSITY", "2.", "1."), ("*EXPANSION", "1e-5", "2e-4"), ("*CONDUCTIVITY", "3.", "4."), ("*SPECIFIC HEAT", "5.", "6.")):
+        for first in (True, False):
+            cards = [f"{card}\n{own}\n", f"{card}, PORE FLUID\n{fluid}\n"]
+            lines, conv, text = _material_block(_ISO + "".join(cards if first else cards[::-1]))
+            assert lines[2:] == [card, own] and "fluid in its pores" in text and "[WARNING]" not in text, (card, first, lines)
+            assert not conv.reduced_physics
+        _, conv, text = _material_block(_ISO + "".join(cards), etype="C3D8RP")
+        assert f"{card} of the pore fluid" in conv.reduced_physics and conv.report.n_commented == 1
+    # a copy of the material carries the card: a membrane's or a mass's; the planners do not take it for the solid's
+    lines, _, _ = _material_block(_ISO + "*Expansion, liquid\n1e-4\n")
+    assert lines[2:] == []
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
