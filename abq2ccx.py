@@ -15134,41 +15134,117 @@ class _Mesh:
             live.add(name)
         self._axes_unused = axes - live
 
+    _GAP_TYPES = ("GAPUNI", "GAPSPHER", "GAPCYL")
+
+    def _bent_springs(self, blocks: List[Block]) -> List[Block]:
+        """The *SPRING, NONLINEAR cards of elements whose table is not one straight line through zero."""
+        def straight(pts: List[Tuple[float, float]]) -> bool:
+            """The points (force, displacement) lie on one line through zero."""
+            top = max(pts, key=lambda p: abs(p[1]))
+            if top[1] == 0.0:
+                return False
+            big = max(abs(p[0]) for p in pts) or 1.0
+            return all(abs(fo - top[0] / top[1] * d) <= 1e-9 * big for fo, d in pts)
+        bent = []
+        for b in blocks:
+            if b.keyword == "SPRING" and b.has("NONLINEAR") and self._elset_types(b):
+                groups = self._spring_table(b)
+                if groups and not all(straight(pts) for pts in groups.values()):
+                    bent.append(b)
+        return bent
+
+    def _gap_elements(self) -> List[int]:
+        return [e for e, (t, _conn) in self.geom.elements.items() if t.upper() in self._GAP_TYPES]
+
+    def _springs_iterate(self, blocks: List[Block]) -> bool:
+        """Whether ccx is to iterate the small-strain *STATIC and *VISCO steps for the springs and gaps
+        (_iterating_material).  A *SPRING, NONLINEAR or a GAPUNI never makes ccx iterate (springs.f,
+        gaps.f): it solves such a step in one go with the table's slope at zero, and with the gap open
+        (probed: 0.6 for 0.7, and -0.6 through a gap of 0.3 for -0.3).  Iterated, both are right.
+
+        Not where the iterations would spoil what the linear solution has right: a static perturbation
+        step (Abaqus keeps the springs' slopes of the base state in it), an S8R strip one element wide
+        (_plan_s8r_strips: it drifts), knots of a shell with a section OFFSET (its held nodes move,
+        docs/compatibility.md#offset-knots-iterated), U1 beams (ccx runs them in linear steps only).
+        There, and in the steps after a *FREQUENCY or *BUCKLE step, _warn_linear_nonlinear_springs warns."""
+        steps = self.steps.steps
+        first = next((k for k, st in enumerate(steps) if st.proc in ("FREQUENCY", "BUCKLE")), len(steps))
+        static = [st for st in steps[:first] if st.proc in ("STATIC", "VISCO")]
+        if any(st.perturbation for st in static) or not any(not st.ccx_nlgeom for st in static):
+            return False
+        if not self._gap_elements() and not self._bent_springs(blocks):
+            return False
+        return not (self._u1 or self._s8r_strip_elements() or
+                    any(b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks))
+
     def _warn_linear_nonlinear_springs(self, blocks: List[Block]) -> None:
-        """A *SPRING, NONLINEAR whose table is not one straight line through zero, in a deck with
-        a *STATIC or *VISCO step that ccx 2.23 solves linearly (no NLGEOM and nothing it iterates,
-        _solver_steps; not a linear perturbation step, which Abaqus solves linearly too): ccx's
-        springs never turn its nonlinear solver on (springs.f), so there it springs the table's
-        slope at zero (probed: a SPRING1 of slope 100 up to 0.5 and 50 beyond, pulled by 60,
-        moved 0.6 where 0.7 is right; a SPRINGA and a *VISCO step alike).  Warned, reduced
-        physics."""
+        """A *SPRING, NONLINEAR whose table is not one straight line through zero, or a gap element, in
+        a deck with a *STATIC or *VISCO step that ccx solves linearly (no NLGEOM and nothing it iterates,
+        _solver_steps: _springs_iterate makes it iterate most; not a linear perturbation step, which
+        Abaqus solves linearly too): ccx springs the table's slope at zero there (probed: a SPRING1 of
+        slope 100 up to 0.5 and 50 beyond, pulled by 60, moved 0.6 where 0.7 is right; a SPRINGA and a
+        *VISCO step alike), and a gap stays open.  Warned, reduced physics.  Where the converter makes
+        ccx iterate for them: a note, and what that does to the direction of a SPRINGA or gap."""
+        bent = [b for b in self._bent_springs(blocks) if id(b) not in self._joint_cards]
+        gaps = self._gap_elements()
+        if not bent and not gaps:
+            return
+        made = [str(st.no) for st, why in zip(self.steps, self._solver_steps) if "converter makes" in why]
+        if self._iterating == "springs" and made:
+            what = " and ".join(["nonlinear springs"] * bool(bent) + ["gap elements"] * bool(gaps))
+            self.report.note(
+                f"Step{'s' * (len(made) > 1)} {_listed(made, 6)} (no NLGEOM): ccx iterates here, as an unused material "
+                f"with *PLASTIC in the deck makes it do, because of the {what}: in one linear solution it would take a "
+                f"spring's stiffness at zero and leave a gap open (probed: right with the iterations).", once=True)
+            aside = self._lines_aside(blocks)
+            if aside:
+                self.report.warn(
+                    f"{len(aside)} SPRINGA or gap element(s) (e.g. element {aside[0]}) in a step without NLGEOM that ccx "
+                    f"iterates: ccx turns their line of action with their nodes, Abaqus keeps it. The results agree as long "
+                    f"as the nodes move little across the line (a sideways motion v over a length L stretches it by "
+                    f"v^2 / (2 L); probed: 0.692 for 0.7 at v = 0.3 L).", once=True)
+        turned = [str(st.no) for st in self.steps if st.perturbation and str(st.no) in made]
+        if turned:                              # (iterated for the mean rotations: _plan_rotation_stops)
+            self.report.warn(f"Static perturbation step(s) {_listed(turned, 6)}, which ccx iterates here, with nonlinear springs "
+                             f"or gap elements: they follow their tables and close there, where Abaqus keeps their stiffness "
+                             f"of the base state.", once=True)
+            self._reduces("nonlinear springs or gaps in a static perturbation step that ccx iterates")
         steps = [st.no for st, why in zip(self.steps, self._solver_steps)
                  if st.proc in ("STATIC", "VISCO") and not why and not st.ccx_nlgeom and not st.perturbation]
         if not steps:
             return
-        for b in blocks:
-            if b.keyword != "SPRING" or not b.has("NONLINEAR") or id(b) in self._joint_cards or \
-                    not self._elset_types(b):
-                continue
-            groups = self._spring_table(b)
-
-            def straight(pts: List[Tuple[float, float]]) -> bool:
-                """The points (force, displacement) lie on one line through zero."""
-                top = max(pts, key=lambda p: abs(p[1]))
-                if top[1] == 0.0:
-                    return False
-                big = max(abs(p[0]) for p in pts) or 1.0
-                return all(abs(fo - top[0] / top[1] * d) <= 1e-9 * big for fo, d in pts)
-            if not groups or all(straight(pts) for pts in groups.values()):
-                continue
+        at = f"{', '.join(map(str, steps[:5]))}{' ...' if len(steps) > 5 else ''}"
+        for b in bent:
             self.report.warn(f"*SPRING, NONLINEAR (ELSET={b.param('ELSET') or ''}) in a deck with "
-                             f"small-strain *STATIC / *VISCO step(s) {', '.join(map(str, steps[:5]))}"
-                             f"{' ...' if len(steps) > 5 else ''}, which ccx 2.23 solves linearly: its "
+                             f"small-strain *STATIC / *VISCO step(s) {at}, which ccx solves linearly: its "
                              f"springs never turn on its nonlinear solver, so there it springs the "
                              f"table's slope at zero (probed: a table softening from 100 to 50 at 0.5, "
                              f"pulled by 60: 0.6 where 0.7 is right); NLGEOM on the step makes ccx "
                              f"follow the table.", at=b)
             self._reduces("*SPRING, NONLINEAR at its initial slope in a step ccx solves linearly")
+        if gaps:
+            self.report.warn(f"{len(gaps)} gap element(s) (e.g. element {gaps[0]}) in a deck with small-strain *STATIC / "
+                             f"*VISCO step(s) {at}, which ccx solves linearly: a gap never turns on its nonlinear solver, "
+                             f"so it stays open and the nodes pass through it (probed: 0.6 through a gap of 0.3); NLGEOM "
+                             f"on the step closes it.", once=True)
+            self._reduces("gap elements that never close in a step ccx solves linearly")
+
+    def _lines_aside(self, blocks: List[Block]) -> List[int]:
+        """The SPRINGA and gap elements with a node that can move across their line: no *BOUNDARY of 0
+        holds it there in every step."""
+        lines = [(e, conn) for e, (t, conn) in self.geom.elements.items()
+                 if t.upper() in ("SPRINGA", *self._GAP_TYPES) and len(conn) == 2 and
+                 all(n in self.geom.nodes for n in conn)]
+        states = self._bc_states(blocks, {n for _e, conn in lines for n in conn})[0] if lines else []
+        aside = []
+        for e, (a, b) in lines:
+            d = vsub(self.geom.nodes[b], self.geom.nodes[a])
+            along = [k + 1 for k in range(3) if abs(d[k]) > 1e-6 * (vnorm(d) or 1.0)]
+            across = [k for k in (1, 2, 3) if len(along) != 1 or k != along[0]]
+            if any(st.get((n, k), (0, None, None, None))[3] != "disp" or st[(n, k)][1] != 0.0
+                   for st in states for n in (a, b) for k in across):
+                aside.append(e)
+        return aside
 
     def _plan_anisotropic_masses(self, blocks: List[Block]) -> None:
         """*MASS, TYPE=ANISOTROPIC: principal masses M11, M22, M33 along the axes v_i of its
@@ -64210,7 +64286,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
           transfer, (un)coupled), up to a *FREQUENCY or *BUCKLE step, after which ccx runs a
           *STATIC step linearly again;
         * the *STATIC and *VISCO steps before the first *FREQUENCY or *BUCKLE step where the
-          converter writes the unused material of _iterating_material (``_iterating``).
+          converter writes the unused material of _iterating_material (``_iterating``: for the
+          mean rotations of _plan_rotation_stops, or for springs and gaps, _springs_iterate).
         ``contact`` False: the output planners, for which a contact model counts as linear
         (where a pair ends up empty, ccx may not keep it: ELKE and SDV would segfault a linear
         step, so they err on that side)."""
@@ -64260,7 +64337,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         (_rigid_body_lines).  ``_dyn_before_nl``: such a step runs before the first NLGEOM
         step, where ccx turns the RIGID MPCs those decks keep.  After _read_steps (the NLGEOM
         ccx runs) and _plan_rigid (its unmeshed analytical surfaces)."""
-        self._iterating = "rotations" if self._iterate_first else ""
+        self._iterating = "rotations" if self._iterate_first else "springs" if self._springs_iterate(blocks) else ""
         solver = self._ccx_iterated_steps(blocks)
         self._solver_steps = solver
         self._linear_rigid = not self._nl_any and any(solver)

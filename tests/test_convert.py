@@ -7088,23 +7088,52 @@ def test_nonlinear_dashpot_as_its_slope_at_zero():
     assert "ABQ2CCX_CONN_SPRINGA" not in body and "*CONNECTOR ELASTICITY, NONLINEAR" in rep.text() and rep.reduced
 
 
-def test_nonlinear_spring_in_a_linear_static_step_is_flagged():
-    # ccx 2.23 never iterates for a spring: a small-strain *STATIC / *VISCO step springs the
-    # table's slope at zero (0.6 where 0.7 is right) -> warned, reduced physics; not where ccx
-    # follows the table (NLGEOM) or Abaqus is linear too (a perturbation step), nor for a table
-    # that is one straight line through zero
+def test_nonlinear_springs_and_gaps_make_ccx_iterate_small_strain_steps():
+    # ccx never iterates for a spring or a gap: a small-strain *STATIC / *VISCO step springs the table's slope at
+    # zero (0.6 where 0.7 is right) and leaves a gap open -> an unused material with *PLASTIC makes it iterate; not
+    # where ccx follows the table (NLGEOM), Abaqus is linear too (a perturbation step) or the table is one straight
+    # line through zero; warned, reduced physics, where the iterations would spoil something or do not help
     tab = "-50., -0.5\n0., 0.\n50., 0.5\n100., 1.5\n"
     deck = ("*Node\n1, 0., 0., 0.\n2, -10., 0., 0.\n*Element, type=SPRING1, elset=K\n1, 1\n"
             "*Spring, elset=K, nonlinear\n1\n{tab}*Element, type=SPRINGA, elset=KA\n2, 1, 2\n"
-            "*Spring, elset=KA, nonlinear\n\n{tab}*Boundary\n1, 2, 3\n2, 1, 3\n{step}*Cload\n1, 1, 60.\n*End Step\n")
-    for step in ("*Step\n*Static\n", "*Step\n*Visco\n0.1, 1.\n"):
+            "*Spring, elset=KA, nonlinear\n\n{tab}*Element, type=MASS, elset=MA\n3, 1\n*Mass, elset=MA\n1.\n"
+            "*Boundary\n1, 2, 3\n2, 1, 3\n{step}")
+    load = "*Cload\n1, 1, 60.\n*End Step\n"
+    static, freq = "*Step\n*Static\n" + load, "*Step\n*Frequency\n1,\n*End Step\n"
+    made = "*MATERIAL, NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n"
+    for step in (static, "*Step\n*Visco\n0.1, 1.\n" + load, static + freq):
         body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert made in body and "ccx iterates here" in rep.text() and not rep.reduced and "[WARNING]" not in rep.text(), step
+    for step in ("*Step, nlgeom\n*Static\n0.1, 1.\n" + load, "*Step, perturbation\n*Static\n" + load):
+        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert made not in body and "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    body, conv, rep = convert_str(deck.format(tab="-200, -1\n0, 0\n200, 1\n", step=static))
+    assert made not in body and "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    # a step after a *FREQUENCY one stays linear in ccx; so do all beside a static perturbation step
+    for step, n, on in ((static + freq + static, "3", True), (static + "*Step, perturbation\n*Static\n" + load, "1", False)):
+        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
+        assert (made in body) == on and f"*VISCO step(s) {n}, which ccx solves linearly" in " ".join(rep.text().split())
         assert rep.text().count("*SPRING, NONLINEAR (ELSET=") == 2 and "initial slope" in " ".join(rep.reduced)
-    for step in ("*Step, nlgeom\n*Static\n0.1, 1.\n", "*Step, perturbation\n*Static\n"):
-        body, conv, rep = convert_str(deck.format(tab=tab, step=step))
-        assert "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
-    body, conv, rep = convert_str(deck.format(tab="-200, -1\n0, 0\n200, 1\n", step="*Step\n*Static\n"))
-    assert "*SPRING, NONLINEAR (ELSET=" not in rep.text() and not rep.reduced
+    # an S8R strip one element wide drifts in the iterations: linear as before
+    strip = ("*Node\n11, 0., 0., 0.\n12, 1., 0., 0.\n13, 1., 1., 0.\n14, 0., 1., 0.\n15, .5, 0., 0.\n16, 1., .5, 0.\n"
+             "17, .5, 1., 0.\n18, 0., .5, 0.\n*Element, type=S8R, elset=SH\n11, 11, 12, 13, 14, 15, 16, 17, 18\n"
+             "*Material, name=M\n*Elastic\n1000., 0.3\n*Shell Section, elset=SH, material=M\n0.1\n*Boundary\n11, 1, 3\n14, 1, 3\n12, 3\n")
+    body, conv, rep = convert_str(deck.format(tab=tab, step=strip + static))
+    assert made not in body and "initial slope" in " ".join(rep.reduced)
+    # a SPRINGA whose node can move across it: its line turns in ccx's iterations
+    body, conv, rep = convert_str(deck.format(tab=tab, step=static).replace("1, 2, 3\n2, 1, 3", "1, 3, 3\n2, 1, 3"))
+    assert made in body and "SPRINGA or gap element(s) (e.g. element 2)" in " ".join(rep.text().split())
+    # gaps: likewise
+    gap = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=GAPUNI, elset=G\n1, 1, 2\n*Gap, elset=G\n0.3, 1., 0., 0.\n"
+           "*Element, type=SPRING1, elset=K\n2, 2\n*Spring, elset=K\n1\n100.\n*Element, type=MASS, elset=MA\n3, 2\n"
+           "*Mass, elset=MA\n1.\n*Boundary\n1, 1, 3\n2, 2, 3\n")
+    gload = "*Cload\n2, 1, -60.\n*End Step\n"
+    body, conv, rep = convert_str(gap + "*Step\n*Static\n" + gload)
+    assert made in body and "because of the gap elements" in " ".join(rep.text().split()) and not rep.reduced
+    body, conv, rep = convert_str(gap + freq + "*Step\n*Static\n" + gload)
+    assert "1 gap element(s) (e.g. element 1)" in " ".join(rep.text().split()) and rep.reduced == [
+        "gap elements that never close in a step ccx solves linearly"]
+    assert made not in convert_str(gap + "*Step, nlgeom\n*Static\n" + gload)[0]
 
 
 def test_rotational_springs_act_through_helper_nodes():

@@ -27786,6 +27786,48 @@ def check_linear_then_nlgeom(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("springs_small_strain", "nonlinear springs and gap elements in *STATIC and *VISCO steps without NLGEOM, which ccx solves "
+       "in one linear go unless the converter makes it iterate: against the table and the closed gap by hand, and the "
+       "frequency after it")
+def check_springs_small_strain(ccx, env, tmp, shared):
+    failures = 0
+    table = "-175., -3.\n-50., -0.5\n0., 0.\n50., 0.5\n175., 3.\n"
+    springs = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 0., 1., 0.\n4, 1., 1., 0.\n*NSET, NSET=NALL\n1, 2, 3, 4\n"
+               "*ELEMENT, TYPE=SPRING1, ELSET=S1\n1, 2\n*ELEMENT, TYPE=SPRINGA, ELSET=SA\n2, 3, 4\n*SPRING, ELSET=S1, NONLINEAR\n1\n" +
+               table + "*SPRING, ELSET=SA, NONLINEAR\n\n" + table + "*BOUNDARY\n1, 1, 3\n2, 2, 3\n3, 1, 3\n4, 2, 3\n")
+    # a gap of 0.3 to a held node; node 2 pushed by 60 against a spring of 100; the mass for the frequency step
+    gap = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n4, 2., 0., 0.\n*NSET, NSET=NALL\n1, 2, 4\n*ELEMENT, TYPE=GAPUNI, ELSET=G\n1, 1, 2\n"
+           "*GAP, ELSET=G\n0.3, 1., 0., 0.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n2, 2, 4\n*SPRING, ELSET=S\n\n100.\n"
+           "*BOUNDARY\n1, 1, 3\n4, 1, 3\n2, 2, 3\n")
+
+    def step(proc, loads):
+        return f"*STEP\n*{proc}\n0.25, 1.\n*CLOAD\n{loads}*NODE PRINT, NSET=NALL\nU\n*END STEP\n"
+    for name, text, want in (
+            ("*STATIC, two springs of slope 100 up to 0.5, then 50, pulled by 60", springs + step("STATIC", "2, 1, 60.\n4, 1, 60.\n"),
+             {2: 0.7, 4: 0.7}),
+            ("the same in a *VISCO step", springs + step("VISCO", "2, 1, 60.\n4, 1, 60.\n"), {2: 0.7, 4: 0.7}),
+            ("unloaded again in a second *STATIC step", springs + step("STATIC", "2, 1, 60.\n4, 1, 60.\n") +
+             step("STATIC", "2, 1, 30.\n4, 1, 30.\n"), {2: 0.3, 4: 0.3}),
+            ("a gap of 0.3 in a *STATIC step, pushed by 60 against a spring of 100", gap + step("STATIC", "2, 1, -60.\n"), {2: -0.3})):
+        u = shared["review_run"](text, "springs_small_" + re.sub(r"\W+", "_", name)[:30], dat_displacements)
+        if not u:
+            failures += 1
+            continue
+        err = max(abs(u[n][0] - v) for n, v in want.items())
+        ok = err < 5e-3                                     # (ccx's force residual: 0.5 %)
+        print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain ({name}): u1 {', '.join(f'{u[n][0]:.4f}' for n in want)}, "
+              f"by hand {', '.join(f'{v:g}' for v in want.values())}")
+        failures += 0 if ok else 1
+    mass = "*ELEMENT, TYPE=MASS, ELSET=MM\n11, 2\n12, 4\n*MASS, ELSET=MM\n1.\n"
+    text = springs + mass + step("STATIC", "2, 1, 60.\n4, 1, 60.\n") + "*STEP\n*FREQUENCY\n1,\n*END STEP\n"
+    rows = shared["review_run"](text, "springs_small_freq", lambda dat: dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T"))
+    lam = (2. * math.pi * rows[0]) ** 2 if rows else math.nan
+    ok = abs(lam - 50.) < 1e-2
+    print(f"{'PASS' if ok else 'FAIL'}  springs_small_strain (*FREQUENCY after it, a mass of 1): eigenvalue {lam:.6g}, 50 by the "
+          f"slope of the table there")
+    return failures + (0 if ok else 1)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -17,9 +17,19 @@ entries. The GitHub release notes use the same section. A version with many chan
   trusses, whose first step is geometrically linear and a later one is not (`NLGEOM`) stopped
   CalculiX, without a word from the converter. It now runs, with the results Abaqus' procedure
   asks for. Where a `*FREQUENCY` or `*BUCKLE` step causes the same stop, the converter says so.
+* **Nonlinear springs and gaps in small-strain steps.** In a static step without `NLGEOM`,
+  CalculiX took a nonlinear spring's stiffness at zero and let nodes pass through a closed gap
+  element. The gap gave no message at all. The converted deck now makes CalculiX iterate such
+  steps, and both are right. Where that would spoil something else, the converter warns.
 
 ### Details
 
+- **Nonlinear springs and gap elements without `NLGEOM`.** The unused material of the next entry
+  is also written where a `*SPRING, NONLINEAR` or a `GAPUNI` element acts in a small-strain
+  `*STATIC` or `*VISCO` step: 0.70 for 0.60 on a softening spring, -0.30 for -0.60 on a gap of
+  0.3. Steps after a `*FREQUENCY` or `*BUCKLE` step, and decks with static perturbation steps,
+  `S8R` strips, shells with an `OFFSET` or `U1` beams, stay linear with a warning and reduced
+  physics, now for gap elements too. Check: `springs_small_strain`.
 - **Linear steps before an iterated step.** ccx stops ('MPC has wrong number of terms', 'too many
   cutbacks') at an `NLGEOM`, temperature-displacement or heat transfer step after a linear
   `*STATIC` or `*VISCO` first step, where shells or beams have rotational boundary conditions or
