@@ -651,7 +651,10 @@ TRANSLATED = {
         "(see `*BUCKLE`).",
     "*FILM / *DFLUX / *CFLUX / *RADIATE": "passed through, except loads from an Abaqus user "
         "subroutine (`USER`, a `...NU` label): commented, naming ccx's `film.f` / `dflux.f` / "
-        "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead).",
+        "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead), and `*CFLUX` lines on a "
+        "shell's further temperatures (DOFs 12 to 30): left out, ccx has DOF 11 only. A step's fluxes are written "
+        "before its films where ccx would lose one otherwise; `*RADIATE` without a Stefan-Boltzmann constant is "
+        "warned of (ccx stops).",
     "*FILM PROPERTY": "a table with one film coefficient is written into the `*FILM` / `*SFILM` lines that "
         "name it; one whose coefficient varies is commented out with those lines (reduced "
         "physics). One that no `*FILM`, `*SFILM` or `*CFILM` line names changes nothing (a note).",
@@ -794,8 +797,8 @@ TRANSLATED = {
     "*AMPLITUDE": "keeps `NAME`/`TIME`/`SHIFTX`/`SHIFTY`; `SCALEX`/`SCALEY` applied to the data; "
         "`SMOOTH STEP` sampled, `EQUALLY SPACED` expanded, `PERIODIC` / `MODULATED` / `DECAY` "
         "sampled over the steps' time (200 points a period), `VALUE=ABSOLUTE` warned, "
-        "`DEFINITION=USER` (Abaqus `UAMP`) commented, naming ccx's `uamplitude.f`. (`*AMP` alias "
-        "accepted.)",
+        "`DEFINITION=USER` (Abaqus `UAMP`) commented, naming ccx's `uamplitude.f`; a card on a "
+        "name the deck does not define is warned of and flagged (ccx stops there). (`*AMP` alias accepted.)",
     "*RESTART": "keeps `WRITE`/`READ`/`FREQUENCY`/`STEP`; other params dropped.",
     "*CONTROLS": "`ANALYSIS=DISCONTINUOUS` → `PARAMETERS=TIME INCREMENTATION` with I0 = 8, IR = 10, "
         "the values Abaqus sets (numerical only); `PARAMETERS=FIELD` for a field other than the "

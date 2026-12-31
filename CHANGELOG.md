@@ -9,6 +9,69 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Loads added in a later step start from the right value.** CalculiX keeps a list of all
+  pressures, body forces, heat fluxes, films and radiation conditions. When a later step added
+  one, loads of that step could start their ramp from another load's value. The end values were
+  right, the way there was not, so a part could yield that stays elastic in Abaqus, or a heated
+  part could end far too hot. There was no message. The converter now avoids this.
+* **Two pressures or heat fluxes on one face, with a film condition between them.** CalculiX
+  kept only the second one when a `*FILM` or `*RADIATE` card stood between the two load cards.
+  They now add up, as in Abaqus.
+* **A misspelt or missing amplitude is named.** A load or boundary condition on an `*AMPLITUDE`
+  that the deck does not define stops CalculiX. The report now says which name and which cards.
+* **Out-of-phase tractions and beam loads in steady-state dynamics.** Loads that the converter
+  writes as nodal forces (surface tractions, hydrostatic pressure, beam line loads) lost their
+  `IMAGINARY` parameter and acted in phase with the other loads. They now act out of phase.
+* **Two more heat loads that stopped CalculiX are reported.** A `*CFLUX` on the second or a
+  further temperature of a shell is left out with a warning, and a `*RADIATE` in a deck without
+  the Stefan-Boltzmann constant is named.
+
+### Details
+
+* **Distributed loads a later step adds** — ccx sorts a `*DLOAD`, `*DFLUX`, `*FILM` or `*RADIATE`
+  line of a later step in among the entries it has and leaves their start-of-step values in place
+  (`loadadd.f`, `loadaddt.f`, `bodyadd.f`; probed on 2.23 and 2.24), so ramps started from other entries'
+  values: a cube loaded to half its yield stress ended with nine times its displacement, a ramped transient flux
+  gave 5.46 for 0.505, a film 29.7 for 3.70, a radiation condition 216 for 0.02. `LoadTables` follows
+  ccx's tables through the converted deck; where a ramp would start wrong, the first step gets the
+  later loads at zero (`_start_later_loads`). `*BUCKLE` empties the tables, `*STEADY STATE DYNAMICS` that of the
+  faces, but not the start values. Loads whose ramps then start wrong get an amplitude from their value
+  at the end of the last general step to the new one (`_ramps_from_own_values`); a `*BUCKLE` step's
+  own pressure ends at once, and a load that the step takes off (`OP=NEW`) ramps down, as in Abaqus. Loads that
+  ccx ramps right keep its ramp. The warning that a load given again after such a step ramps from 0 now names
+  `*CLOAD`s only. The same goes for a pressure on a
+  face at 45 degrees about x that a `*FREQUENCY` step precedes, where a zero line would stop ccx.
+  What is left is warned, and flagged where the end results depend on the way there: a load whose old value the
+  converter cannot work out, a load whose place another one on an amplitude takes, a pressure taken off a face at
+  45 degrees about x with a `*FREQUENCY` step to come, films and radiation conditions after such steps, cavity radiation. Decks whose loads
+  keep their places, or whose later steps are linear, are written as before. Check `later_load_ramps`.
+* **`*FILM` / `*RADIATE` between two load cards** — `loadaddt.f` sorts its entry in without moving the marks
+  (`idefload`) of the faces the step has loaded, so a second `*DLOAD` / `*DFLUX` line on a face replaced the
+  first one (-2e-6 for -4e-6; a flux 0.5 for 1.0), also where the converter gave an earlier step's
+  flux again (2.5 for 3.0). Where a line after such a card loads a face ccx has in its table,
+  the step's `*DLOAD` and `*DFLUX` cards now stand before it (`_loads_before_films`). Check
+  `loads_around_films`.
+* **Undefined amplitudes** — a card whose `AMPLITUDE` or `FILM AMPLITUDE` names no `*AMPLITUDE` of the deck
+  stops ccx ("nonexistent amplitude", exit 201) and passed without a word; it is now warned of and
+  flagged, on every card that takes one (`_warn_undefined_amplitudes`).
+* **`IMAGINARY` loads written as nodal forces** — `TRVEC`, `TRSHR`, `HP`, beam `PX` / `PY` / `PZ` / `P1` / `P2`, `P` on surface
+  elements and body forces on some elements became a plain `*CLOAD` in `*STEADY STATE DYNAMICS` and added to the in-phase loads (a
+  cube 1.259e-5 / -2.9e-7 for 4.389e-6 / 8.298e-6, real and imaginary part). They are `*CLOAD, LOAD
+  CASE=2` now. Such a load no longer clashes with an in-phase `*CLOAD` of the deck on the
+  same nodes either. Check `ssd_imaginary_nodal_loads`.
+* **`*CFLUX` on DOFs 12 to 30 and `*RADIATE` without `*PHYSICAL CONSTANTS`** stop ccx (exit 201). The flux
+  line is left out: warned and flagged where a shell or beam has the DOF, else a note (Abaqus
+  ignores it). A flux or film card with `OP=NEW` whose lines all go now stays as a bare
+  card, which takes the earlier steps' loads off. The missing Stefan-Boltzmann constant is
+  warned of and flagged.
+* **`tests/check_load_ramps.py`** compares random load histories with a hand model of Abaqus' load
+  rules in every increment, not only at the end of a step (docs/testing.md). Of 344 decks 1.9.0
+  gives 221 wrong without a word, this version none.
+
 ## 1.9.0 (December 2026)
 
 ### Overview
