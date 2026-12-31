@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -324,6 +324,9 @@ ELEMENT_IP_COUNT = {
     "CPE3": 2, "CPE4": 8, "CPE4R": 1, "CPE6": 9, "CPE8": 27, "CPE8R": 8,
     "CAX3": 2, "CAX4": 8, "CAX4R": 1, "CAX6": 9, "CAX8": 27, "CAX8R": 8,
 }
+
+# The same of the bricks ccx expands trusses into (C3D8I, C3D20).
+TRUSS_IP_COUNT = {"T2D2": 8, "T3D2": 8, "T3D3": 27}
 
 
 def is_johnson_cook(value: Optional[str]) -> bool:
@@ -6987,12 +6990,15 @@ def step_load_audit(blocks: Sequence[Block], user_loads: bool, abaqus: bool = Fa
                 apply(b, state)
             elif kw == "INITIAL CONDITIONS":
                 typ = b.uparam("TYPE")
-                # the values: node, DOF, velocity | node set, angular velocity, axis ... |
+                # the values: node, DOF, velocity | node set, angular velocity, vx, vy, vz |
                 # element, stress components
-                lo, hi = {"VELOCITY": (2, 3), "ROTATING VELOCITY": (1, 2)}.get(typ, (1, None))
+                lo, hi = {"VELOCITY": (2, 3), "ROTATING VELOCITY": (1, 5)}.get(typ, (1, None))
                 typ = "VELOCITY" if typ == "ROTATING VELOCITY" else typ
                 if typ in initial:
-                    nums = [x for r in merged_data_records(b) for x in r[lo:hi] if x.strip()]
+                    rows = merged_data_records(b)
+                    if b.uparam("TYPE") == "ROTATING VELOCITY":     # (each second line: the axis)
+                        rows = rows[::2]
+                    nums = [x for r in rows for x in r[lo:hi] if x.strip()]
                     try:
                         moving = any(pf(x) != 0.0 for x in nums)
                     except ValueError:
@@ -9100,6 +9106,8 @@ class EmitState:
         # *DYNAMIC, and the steps where ccx segfaults
         self.eigen_since = False
         self.yield_segv: set = set()
+        # (TYPE, node, DOF) -> the initial velocity or displacement given so far (_midside_records)
+        self.ic_dofs: Dict[Tuple[str, int, int], float] = {}
         # what a *DLOAD line's key loads (_dl_faces), for the whole conversion
         self.dl_memo: Dict[tuple, frozenset] = {}
         # distributed loads emitted as consistent nodal forces (see _flush_nodal_loads):
@@ -19005,7 +19013,8 @@ class _Mesh:
         (by id or through a set), the new node gets the linear interpolation, which is what the
         Abaqus element sees between its nodes.  ``layout`` is ``"boundary"`` (node, first
         DOF[, last DOF[, magnitude]] or a named type), ``"dof"`` (node, DOF, value) or
-        ``"field"`` (node, values..., a shorter line's missing ones 0).  Appended after the
+        ``"field"`` (node, values..., a shorter line's missing ones 0).  A "dof" card that gives a
+        DOF at one end only: the other end has its earlier card's value (EmitState.ic_dofs), or 0.  Appended after the
         card's own lines, they override what a set gave the new node; a value the card already
         gives it is not repeated.  A *BOUNDARY on nodes whose *TRANSFORM axes differ (a
         cylindrical or spherical system along a curved edge) is interpolated in global
@@ -19064,6 +19073,15 @@ class _Mesh:
                             if law is not None:
                                 rx[d] = v
                                 via_held.add(d)
+            elif layout == "dof" and (a in recs or c in recs) and (only is None or m in only):
+                # an initial velocity the card gives at one end: the other end's is that of an
+                # earlier card, or 0
+                ra, rc = dict(recs.get(a, {})), dict(recs.get(c, {}))
+                for x, rx, ry in ((a, ra, recs.get(c, {})), (c, rc, recs.get(a, {}))):
+                    for d in set(ry) - set(rx):
+                        before = self.emit.ic_dofs.get((b.uparam("TYPE"), x, d))
+                        if before is not None or ry[d]:
+                            rx[d] = before or 0.0
             elif a not in recs or c not in recs or (only is not None and m not in only):
                 continue
             else:
@@ -31799,6 +31817,93 @@ class _Axes:
         pre.append(f"3, {fmt_num(total)}")
         return name
 
+    def _rotating_velocities(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` with every *INITIAL CONDITIONS, TYPE=ROTATING VELOCITY card, which ccx does
+        not have, written as TYPE=VELOCITY: V + w x (x - a) at each node, in global axes.  A
+        record is two lines (Keywords *INITIAL CONDITIONS): node or set, angular velocity w about
+        the axis from a to b, Vx, Vy, Vz | the points a and b, or their node numbers with
+        DEFINITION=NODES.  A reference node of a rigid body or coupling gets the angular velocity
+        too, on DOFs 4-6 (_ic_rotation_lines moves it to the body's ROT NODE); at a shell or
+        beam node ccx takes none, and the spin of the section itself starts at rest there.  A
+        velocity out of the plane of a node of plane or axisymmetric elements, which have no such
+        DOF, is left out with a warning (a ring turning about its axis).  A card that cannot be
+        read stays, for handle_initial_conditions to comment out."""
+        if not any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "ROTATING VELOCITY" for b in blocks):
+            return blocks
+        refs: set = set()
+        for b in blocks:
+            if b.keyword in ("RIGID BODY", "COUPLING") and b.param("REF NODE"):
+                refs.update(self._resolve_nodes((b.param("REF NODE") or "").strip()))
+        flat: set = set()                           # nodes of plane elements only
+        solid: set = set()
+        for typ, conn in self.geom.elements.values():
+            (flat if typ.startswith((*PLANE_ELEM_PREFIXES, "CGAX", "SAX", "MAX", "RAX", "R2D")) or
+             typ in PLANAR_LINE_TYPES else solid).update(conn)
+        flat -= solid
+        out: List[Block] = []
+        for b in blocks:
+            typ = b.uparam("TYPE") if b.keyword == "INITIAL CONDITIONS" else ""
+            if typ != "ROTATING VELOCITY":
+                out.append(b)
+                continue
+            data: List[str] = []
+            lost = 0
+            why = ""
+            rows = [r for r in merged_data_records(b) if any(r)]
+            how = b.uparam("DEFINITION") or "COORDINATES"
+            if how not in ("COORDINATES", "NODES") or not rows or len(rows) % 2:
+                why = "its data are not pairs of lines (node or set, angular velocity, velocity | axis)"
+            for head, axis in zip(rows[::2], rows[1::2]) if not why else ():
+                nodes = [n for n in self._resolve_nodes(head[0]) if n in self.geom.nodes]
+                try:
+                    w, *v = (pf(x) if x else 0.0 for x in (head[1:5] + [""] * 4)[:4])
+                    if how == "NODES":
+                        p, q = (self.geom.nodes[int(x)] for x in axis[:2])
+                    else:
+                        c = [pf(x) if x else 0.0 for x in (axis + [""] * 6)[:6]]
+                        p, q = tuple(c[:3]), tuple(c[3:])
+                except (KeyError, ValueError):
+                    why = f"its record '{', '.join(head)}' / '{', '.join(axis)}' cannot be read"
+                    break
+                span = vsub(q, p)
+                if not nodes or (w and not vdot(span, span)):
+                    why = f"'{head[0]}' names no node of the model" if not nodes else \
+                        f"the two points of its axis ('{', '.join(axis)}') are one"
+                    break
+                spin = vscale(vunit(span), w) if w else (0.0, 0.0, 0.0)
+                top = max(map(abs, (*v, w)))
+                for n in nodes:
+                    vel = vadd(tuple(v), vcross(spin, vsub(self.geom.nodes[n], p)))
+                    size = max(top, *map(abs, vel))
+                    if n in flat and abs(vel[2]) > 1e-9 * size:
+                        lost += 1
+                    for d, x in enumerate(vel + (tuple(spin) if n in refs else ()), 1):
+                        x = 0.0 if abs(x) <= 1e-12 * size else x
+                        if d == 3 and n in flat:
+                            continue
+                        data.append(f"{n}, {d}, {short_real(x, 12)}")
+            if why:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY: {why}, so the card was not "
+                                 f"turned into the nodes' velocities.", once=True, at=b)
+                out.append(b)
+                continue
+            if lost:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY gives {lost} node(s) of plane "
+                                 f"or axisymmetric elements a velocity out of their plane, which ccx's (and "
+                                 f"most of Abaqus') plane elements have no degree of freedom for: that part "
+                                 f"is left out. Give a ring that turns about its axis the *DLOAD CENTRIF of "
+                                 f"its spin instead.", once=True, at=b)
+                self._reduces("*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY out of the plane of the elements")
+            self.report.note("*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY written as TYPE=VELOCITY, V + w x r "
+                             "at each node (ccx has no rotating velocity); a rigid body's or coupling's "
+                             "reference node gets the angular velocity too. The nodes of shells and beams "
+                             "move exactly so; only the turning of their sections about themselves starts "
+                             "at rest (ccx takes no such value), a share of (thickness / size of the "
+                             "turning part) squared of the spin.", once=True, at=b)
+            if data:
+                out.append(Block(b.keyword, OrderedDict([("TYPE", "VELOCITY")]), data).placed(b))
+        return out
+
     def _plan_ic_axes(self, blocks: List[Block]) -> None:
         """In a deck with initial stresses or plastic strains, which Abaqus reads in an element's
         material axes (_ic_rows): the section, and the orientation it names, of each element
@@ -31829,6 +31934,75 @@ class _Axes:
             elif name:
                 for e in self.geom.elset(elset):
                     self._ic_ori[e] = (b.keyword, name)
+        bars = {n: typ for typ, conn in self.geom.elements.values() if ccx_type(typ) in TRUSS_IP_COUNT for n in conn}
+        if bars:
+            held = self._bc_dofs_by_node(blocks)
+            self._ic_truss_held = any(
+                0 < len(held.get(n, set()) & {1, 2, 3}) < 3 for n in bars) or any(
+                not bars.keys().isdisjoint(self._resolve_nodes(x)) for b in blocks if b.keyword == "EQUATION"
+                for rec in merged_data_records(b) if len(rec) > 1 for x in rec[::3])
+
+    def _warn_ic_stress_materials(self, blocks: List[Block]) -> None:
+        """Initial stresses (*INITIAL CONDITIONS, TYPE=STRESS) under NLGEOM in a material ccx does
+        not give them rightly (probed on 2.23 and 2.24, a held T3D2 and C3D8 under 800):
+        * isotropic *ELASTIC with *PLASTIC or *CREEP: twice the stress (1600), because incplas.f
+          takes the residual stress into the trial stress and adds it again at the end; right
+          without NLGEOM (incplas_lin.f) and with orthotropic elasticity.  Half the stress is no
+          cure: it is right below yield only;
+        * *HYPERELASTIC, *DEFORMATION PLASTICITY and Johnson-Cook *PLASTIC: no stress at all,
+          without NLGEOM too.
+        Warned, reduced physics.  Mohr-Coulomb and Drucker-Prager are right."""
+        cards = [b for b in blocks if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS"
+                 and not (b.has("USER") or b.has("REBAR") or b.has("SECTION POINTS"))]
+        if not cards:
+            return
+        kinds: Dict[str, str] = {}
+        for m, opts in self._material_options(blocks).items():
+            by = {c.keyword: c for c in opts[1:]}
+            plastic = by.get("PLASTIC")
+            if "HYPERELASTIC" in by or "DEFORMATION PLASTICITY" in by or \
+                    plastic is not None and is_johnson_cook(plastic.param("HARDENING")):
+                kinds[m] = "lost"
+            elif self._nl_any and (plastic is not None or "CREEP" in by) and "ELASTIC" in by and \
+                    by["ELASTIC"].uparam("TYPE") in ("", None, "ISO", "ISOTROPIC") and \
+                    not by.keys() & {"DRUCKER PRAGER", "CAP PLASTICITY", "MOHR COULOMB"}:
+                kinds[m] = "twice"
+        if not kinds:
+            return
+        of: Dict[int, str] = {}
+        for b in blocks:
+            if b.keyword == "SOLID SECTION" and (b.uparam("MATERIAL") or "") in kinds:
+                of.update((e, b.uparam("MATERIAL")) for e in self.geom.elset((b.param("ELSET") or "").strip()))
+        hit: Dict[str, Tuple[int, str]] = {}
+        for b in cards:
+            for rec in merged_data_records(b):
+                tok = rec[0] if rec else ""
+                try:
+                    if not tok or not any(pf(x) for x in rec[1:] if x):
+                        continue
+                except ValueError:
+                    pass
+                for e in [int(tok)] if _INT_TOKEN(tok) else self.geom.elset(tok):
+                    ctype = ccx_type(self.geom.elements[e][0]) if e in of and e in self.geom.elements else ""
+                    if ctype in ELEMENT_IP_COUNT or ctype in TRUSS_IP_COUNT:
+                        hit.setdefault(kinds[of[e]], (e, of[e]))
+        if "twice" in hit:
+            e, m = hit["twice"]
+            self.report.warn(f"*INITIAL CONDITIONS, TYPE=STRESS in material {m} (e.g. element {e}), which has "
+                             f"*PLASTIC or *CREEP, with NLGEOM: ccx counts the initial stress twice there "
+                             f"(probed on 2.23 and 2.24: a held bar under 800 shows 1600; right without "
+                             f"NLGEOM, and in an elastic material). No other form of the card is right once "
+                             f"the material yields. Leave NLGEOM out if the displacements are small, leave "
+                             f"*PLASTIC / *CREEP out if the material stays elastic, or give the stress by a "
+                             f"load or a temperature in a first step.", once=True)
+            self._reduces("initial stress in a plastic or creeping material under NLGEOM (ccx counts it twice)")
+        if "lost" in hit:
+            e, m = hit["lost"]
+            self.report.warn(f"*INITIAL CONDITIONS, TYPE=STRESS in material {m} (e.g. element {e}): ccx ignores "
+                             f"the initial stress of a hyperelastic, deformation plasticity or "
+                             f"Johnson-Cook material (probed on 2.23 and 2.24: a held bar under 800 shows "
+                             f"0). Give the stress by a load or a temperature in a first step.", once=True)
+            self._reduces("initial stress in a material whose initial stress ccx ignores")
 
     def _stack_axis(self, b: Block, conn: Sequence[int]) -> Optional[Vec]:
         """For STACK DIRECTION=ORIENTATION, the axis of section ``b``'s orientation that
@@ -37066,6 +37240,29 @@ class _Constraints:
                                  "deck.", once=True, at=b)
                 self._reduces("initial velocities of a *MODAL DYNAMIC step (ccx starts it at rest)")
                 return
+
+    def _warn_velocity_after_first_step(self, blocks: List[Block]) -> None:
+        """Initial velocities in a deck whose first *DYNAMIC step follows another step: ccx has
+        dropped them by then, on bricks too (probed on 2.23 and 2.24 after *STATIC, with NLGEOM
+        and as a perturbation, *VISCO, *FREQUENCY and *BUCKLE; a transient heat transfer step
+        keeps them), so the *DYNAMIC step starts without them.  Warned, reduced physics."""
+        procs = [st.proc for st in self.steps if st.proc]
+        if "DYNAMIC" not in procs or procs[0] not in ("STATIC", "VISCO", "FREQUENCY", "BUCKLE"):
+            return
+        for b in blocks:
+            if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "VELOCITY":
+                try:
+                    moving = any(pf(r[2]) != 0.0 for r in merged_data_records(b) if len(r) > 2 and r[2])
+                except ValueError:
+                    moving = True
+                if moving:
+                    self.report.warn(f"*INITIAL CONDITIONS, TYPE=VELOCITY with a *{procs[0]} step before the "
+                                     f"first *DYNAMIC step: ccx drops the initial velocities in the first "
+                                     f"step, so the *DYNAMIC step starts without them (probed on 2.23 and "
+                                     f"2.24). If they are meant for it, make it the first step, or give the "
+                                     f"motion by a *BOUNDARY or a load.", once=True, at=b)
+                    self._reduces(f"initial velocities of a *DYNAMIC step after a *{procs[0]} step (ccx drops them)")
+                    return
 
     def _warn_massless_frequency(self, blocks: List[Block]) -> None:
         """ccx 2.23 extracts eigenvalues with ARPACK on 5 x the requested number of Lanczos
@@ -44890,24 +45087,45 @@ class _Loads:
 
     def _bc_dofs_in_range(self, blocks: List[Block]) -> List[Block]:
         """``blocks`` with the DOFs above 30 left out of every *BOUNDARY line (Abaqus numbers
-        its DOFs 1-30), before any planner expands a line's DOF range, per node in places."""
+        its DOFs 1-30), before any planner expands a line's DOF range, per node in places.  A
+        line whose last DOF is below its first (T, 3, 1) goes: Abaqus stops on it (measured on
+        2026), ccx loops from the first to the last and constrains nothing, without a message,
+        and a planner would take the DOFs between them for held (bc_dof_range)."""
         out: List[Block] = []
         cut: List[str] = []
+        backwards: List[Tuple[str, Block]] = []
         for b in blocks:
             if b.keyword != "BOUNDARY":
                 out.append(b)
                 continue
-            data, before = [], len(cut)
+            data, before = [], len(cut) + len(backwards)
             for rec in merged_data_records(b):
                 f = [x.strip() for x in rec]
                 rng = bc_dof_range(f)
+                if rng and len(f) > 2 and f[2] and int(f[2]) < int(f[1]):
+                    backwards.append((", ".join(f), b))
+                    continue
                 if rng and rng[1] > 30:
                     cut.append(", ".join(f))
                     if rng[0] > 30:
                         continue
                     f = [f[0], str(rng[0]), "30"] + f[3:]
                 data.append(", ".join(f))
-            out.append(Block(b.keyword, b.params, data).placed(b) if len(cut) > before else b)
+            if len(cut) + len(backwards) == before:
+                out.append(b)
+            elif data or not backwards or backwards[-1][1] is not b or b.uparam("OP") == "NEW":
+                out.append(Block(b.keyword, b.params, data).placed(b))
+        if backwards:
+            line, b = backwards[0]
+            g = line.split(", ")
+            meant = f" If the DOFs between the two are meant, write the smaller one first ('{', '.join([g[0], g[2], g[1]] + g[3:])}')." \
+                if int(g[2]) > 0 else f" If DOF {g[1]} alone is meant, leave the last DOF blank ('{', '.join([g[0], g[1]] + ([''] + g[3:] if g[3:] else []))}')."
+            self.report.warn(f"{len(backwards)} *BOUNDARY line(s) give a last DOF below the first (first: "
+                             f"'{line}'). Abaqus stops on such a line ('THE LAST DEGREE OF FREEDOM IN A "
+                             f"*BOUNDARY DEFINITION MAY NOT BE SMALLER THAN THE FIRST'); ccx would hold "
+                             f"nothing, without a message. Left out: the converted deck does not hold or "
+                             f"move these DOFs.{meant}", at=b)
+            self._reduces("*BOUNDARY line with its last DOF below the first left out")
         if cut:
             self.report.warn(f"{len(cut)} *BOUNDARY line(s) name DOFs above 30, which Abaqus does "
                              f"not have (first: '{cut[0]}'): those DOFs are left out.")
@@ -51474,6 +51692,28 @@ class _Loads:
             out += [f"*MODEL CHANGE, TYPE=ELEMENT, {how}", name]
         return out
 
+    def _truss_ic_row(self, eid: int, v: List[float]) -> Optional[List[str]]:
+        """The global stress components xx, yy, zz, xy, xz, yz of truss ``eid`` under the axial
+        initial stress ``v[0]`` (Abaqus: S11, along the truss), sigma t t with t the unit vector
+        along its nodes: the same at each integration point of the brick ccx expands it into
+        (probed on 2.23 and 2.24, along and off the global axes).  None where its nodes do not
+        lie on one line (a curved 3-node truss, whose axis turns)."""
+        try:
+            pts = [self.geom.nodes[n] for n in self.geom.elements[eid][1]]
+        except KeyError:
+            return None
+        span = vsub(pts[-1], pts[0])
+        size = math.sqrt(vdot(span, span))
+        if not size:
+            return None
+        t = vscale(span, 1.0 / size)
+        for p in pts[1:-1]:
+            off = vcross(vsub(p, pts[0]), t)
+            if math.sqrt(vdot(off, off)) > 1e-6 * size:
+                return None
+        row = [v[0] * t[i] * t[j] for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))]
+        return [short_real(x if abs(x) > 1e-12 * abs(v[0]) else 0.0, 12) for x in row]
+
     def _ic_rows(self, typ: str, eid: int, ctype: str, v: List[float], n: int,
                  unrotated: Dict[Tuple[str, str], int]) -> Optional[List[List[str]]]:
         """The values ccx is to read at each of the ``n`` integration points of element ``eid``
@@ -51633,6 +51873,13 @@ class _Loads:
                     self._check_node_target(f"INITIAL CONDITIONS, TYPE={typ}", rec[0].strip())
         midside = (self._midside_temperatures(b, None) if typ == "TEMPERATURE" else
                    self._midside_records(b, layout)) + self._qmem_records(b, layout) if layout else []
+        for rec in merged_data_records(b) if layout == "dof" else ():
+            if len(rec) > 1 and _INT_TOKEN(rec[1]):
+                try:
+                    v0 = pf(rec[2]) if len(rec) > 2 and rec[2] else 0.0
+                except ValueError:
+                    continue
+                self.emit.ic_dofs.update(((typ, n, int(rec[1])), v0) for n in self._resolve_nodes(rec[0]))
         if typ == "TEMPERATURE":
             fill = self._temperature_ic_fill(b.params)
             if fill:
@@ -51665,7 +51912,7 @@ class _Loads:
                                    reduces=f"*INITIAL CONDITIONS, TYPE={typ}, SECTION POINTS")
         head = emit_keyword("INITIAL CONDITIONS", b.params)
         out: List[str] = [head]
-        expanded = skipped = 0
+        expanded = skipped = trusses = 0
         # fields by position: Abaqus reads a blank value as 0
         records = [r for r in merged_data_records(b) if any(r)]
         if typ == "SOLUTION":
@@ -51695,6 +51942,13 @@ class _Loads:
                     ctypes[info[0]] = ccx_element_type(info[0], self.report)
                 ctype = ctypes[info[0]] if info else ""
                 n = ELEMENT_IP_COUNT.get(ctype)
+                bar = self._truss_ic_row(eid, v) if not n and typ == "STRESS" and v and \
+                    ctype in TRUSS_IP_COUNT else None
+                if bar:
+                    trusses += 1
+                    for k in range(1, TRUSS_IP_COUNT[ctype] + 1):
+                        out.extend(reflow([str(eid), str(k)] + bar, MAX_ENTRIES_PER_LINE))
+                    continue
                 if not n:
                     skipped += 1
                     continue
@@ -51723,6 +51977,21 @@ class _Loads:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ} expanded to ccx's per-integration-"
                              f"point format. The value is uniform per element; 2D elements use the "
                              f"internally-expanded 3D point counts.", once=True)
+        if trusses:
+            self.report.note(f"*INITIAL CONDITIONS, TYPE=STRESS on {trusses} truss element(s): the axial "
+                             f"stress written as the global stress tensor sigma t t (t: the truss axis) at "
+                             f"each integration point of the brick ccx expands a truss into. Exact in an "
+                             f"elastic material.", once=True)
+            modes = [s.no for s in self.steps if s.proc == "FREQUENCY" and s.no > self.steps.nl_before]
+            if modes and (self._ic_truss_held or self._planar_bc):
+                self.report.warn(f"Trusses under an initial stress in the *FREQUENCY step {modes[0]} after an "
+                                 f"NLGEOM step: where a truss node is held across the truss (a boundary "
+                                 f"condition, an equation, a plane model), ccx finds the frequencies at which "
+                                 f"the truss swings sideways too high (probed on 2.23 and 2.24: a cable of 10 "
+                                 f"trusses 24.3 for 7.91, exact without such a hold; one of B31 beams 7.91). "
+                                 f"Modes that stretch the trusses are not affected. For a cable, use beams "
+                                 f"with a thin section.", once=True)
+                self._reduces("sideways frequencies of stressed trusses held across their axis")
         if skipped:
             self.report.warn(f"*INITIAL CONDITIONS TYPE={typ}: {skipped} element(s) have no "
                              f"integration-point mapping (shells/beams/unknown types); set those "
@@ -52848,7 +53117,8 @@ class _Loads:
         starts every node at 0, and ccx reads a *TEMPERATURE card only after thermal
         *INITIAL CONDITIONS (verified on 2.23: a free heated cube then strains alpha T
         exactly).  The same for a deck with a transient heat transfer or coupled step and no
-        initial temperatures, which ccx 2.23 stops on."""
+        initial temperatures, which ccx 2.23 stops on, and for initial velocities on elements
+        ccx expands (_velocity_needs_temperatures)."""
         if self._temp_ic_default == "transient":
             self.report.note(f"Transient step with temperature degrees of freedom and no *INITIAL "
                              f"CONDITIONS, TYPE=TEMPERATURE: every node starts at 0, the Abaqus "
@@ -52857,6 +53127,16 @@ class _Loads:
                              f"conditions for the temperature').", once=True)
             return ["** abq2ccx: initial temperatures: the Abaqus default, 0, at every node (ccx "
                     "needs them for a transient step with temperature DOFs)",
+                    "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{ALL_NODES_SET}, 0."]
+        if self._temp_ic_default == "velocity":
+            self.report.note(f"*INITIAL CONDITIONS, TYPE=VELOCITY on shells, membranes, beams, trusses or "
+                             f"plane or axisymmetric elements: every node also gets the initial "
+                             f"temperature 0, the Abaqus default ({ALL_NODES_SET}, 0. added before the "
+                             f"first step). ccx expands these elements into bricks and gives the bricks' "
+                             f"nodes the initial velocities only in a model with initial temperatures; "
+                             f"without them the elements start at rest or with a wrong velocity.", once=True)
+            return ["** abq2ccx: initial temperatures: the Abaqus default, 0, at every node (ccx "
+                    "gives expanded elements their initial velocities only with them)",
                     "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{ALL_NODES_SET}, 0."]
         self.report.note(f"*TEMPERATURE with no *INITIAL CONDITIONS, TYPE=TEMPERATURE: every node "
                          f"starts at 0, the Abaqus default, so thermal strains count from 0 "
@@ -52944,8 +53224,43 @@ class _Loads:
                     x.keyword in TEMPERATURE_DOF_PROCS and not x.has("STEADY STATE")
                     for s in steps for x in s):
                 self._temp_ic_default = "transient"
+            # ... and without them ccx leaves the initial velocities of the elements it expands
+            # at the deck's own nodes (_velocity_needs_temperatures)
+            if not self._temp_ic_default and not any(b.has("FILE") for b in temps) and \
+                    self._velocity_needs_temperatures(blocks):
+                self._temp_ic_default = "velocity"
         if self._temp_ic_fill or self._temp_ic_default:
             self.geom.nsets.setdefault(ALL_NODES_SET, list(self.geom.nodes))
+
+    # the ccx elements that are expanded into bricks with nodes of their own
+    _EXPANDED_ELEMENTS = ("CPS", "CPE", "CAX", "S3", "S4", "S6", "S8", "M3D", "B", "T2D", "T3D")
+
+    def _velocity_needs_temperatures(self, blocks: List[Block]) -> bool:
+        """Whether an initial velocity of the deck acts in a *DYNAMIC step on a node of an
+        element ccx expands (shells, membranes, beams, trusses, plane and axisymmetric
+        elements).  Only where that is the first step: after any other one ccx has dropped the
+        velocities, on bricks too (probed: static, perturbation, frequency, buckling, creep).  ccx copies a node's initial velocity to the nodes of the expanded bricks in
+        gen3dtemp.f, which gen3delem.f calls only in a model with initial temperatures; without
+        them those nodes start at rest, so the velocity is lost, or wrong on trusses and
+        membranes (probed on 2.23 and 2.24: a free element given a velocity of 2 moves by 0, or
+        by 0.038 and -0.0127 for 0.02).  Zero initial temperatures, Abaqus' default, make the
+        motion exact; with more steps _initial_gradients_back gives them again in the first, or
+        ccx heats the elements from the second step on."""
+        if next((step.proc for step in self.steps if step.proc), None) != "DYNAMIC":
+            return False
+        moving: set = set()
+        for b in blocks:
+            if b.keyword != "INITIAL CONDITIONS" or b.uparam("TYPE") != "VELOCITY":
+                continue
+            for rec in merged_data_records(b):
+                try:
+                    if len(rec) > 2 and 1 <= int(rec[1]) <= 3 and pf(rec[2]) != 0.0:
+                        moving.update(self._resolve_nodes(rec[0]))
+                except ValueError:
+                    continue
+        return bool(moving) and any(
+            not moving.isdisjoint(conn) and ccx_type(typ).startswith(self._EXPANDED_ELEMENTS)
+            for typ, conn in self.geom.elements.values())
 
     def _plan_load_facts(self, blocks: List[Block]) -> None:
         """What loads as nodal forces need: beam n1, the deck's *CLOAD DOFs (the plane-section
@@ -57923,7 +58238,14 @@ class _PostPasses:
 
     def _initial_gradients_back(self, deck: EmittedDeck) -> EmittedDeck:
         """The initial temperatures (*INITIAL CONDITIONS, TYPE=TEMPERATURE as written) given
-        again as a *TEMPERATURE card where ccx 2.23 loses a shell's or beam's gradient:
+        again as a *TEMPERATURE card where ccx loses them:
+        * in the first of several steps, in a model with elements ccx expands: a node no
+          *TEMPERATURE names keeps ccx's 'undefined' marker 1.2357, which checktemp.f replaces
+          on the bricks' nodes in the first step only and gen3dtemp.f copies there again in the
+          next one (probed on 2.23 and 2.24: an S4 strip at a constant 20 shrank by alpha 18.76
+          in step 2).  Not in a *BUCKLE or perturbation step, nor before a *TEMPERATURE,
+          OP=NEW, which set every node to its initial temperature themselves;
+        and where ccx 2.23 loses a shell's or beam's gradient:
         * in the first step that takes temperatures, where an initial line has a gradient and
           the step's lines do not name every initial line's target: without a *TEMPERATURE
           there for a node, ccx gives its outer expanded nodes the
@@ -57951,7 +58273,10 @@ class _PostPasses:
             t = BaseStateRestore.temperature(rec)
             return bool(t and any(t[1:]))
         seen = any(graded(r) for r in recs)
-        first, why = seen, {}
+        # (elements ccx expands take their nodes' temperatures anew in each step after the first)
+        marked = len(deck.steps) > 1 and any(ccx_type(t).startswith(self._EXPANDED_ELEMENTS)
+                                             for t in {t for t, _conn in self.geom.elements.values()})
+        first, why = seen or marked, {}
         for st in deck.steps:
             proc = st.proc.keyword if st.proc is not None else ""
             if not proc or proc == "NO ANALYSIS":
@@ -57964,10 +58289,13 @@ class _PostPasses:
                                         not first and seen and st.acting("TEMPERATURE") is not None):
                 at = temps[0] if temps else st.end
                 op = at is not None and at.keyword == "TEMPERATURE" and at.op_new()
-                why.setdefault("op" if op and not first else "first", st.number)
+                if op and not seen:             # (ccx sets every node to its initial temperature)
+                    first = False
+                    continue
+                why.setdefault("op" if op and not first else "first" if seen else "marked", st.number)
                 v = "2.23" if op and not first else self.ccx_target    # (2.24 resets on OP=NEW)
-                deck.insert_before(at, [f"** abq2ccx: the initial temperatures again (ccx {v} loses a "
-                                        f"shell's or beam's gradient otherwise)",
+                deck.insert_before(at, [f"** abq2ccx: the initial temperatures again (ccx {v} loses "
+                                        + ("a shell's or beam's gradient" if seen else "them in later steps") + " otherwise)",
                                         "*TEMPERATURE" + (", OP=NEW" if op else "")] +
                                    [", ".join(r) for r in recs])
                 if op:
@@ -57980,6 +58308,11 @@ class _PostPasses:
                              f"takes temperatures — without a *TEMPERATURE for a node there, ccx {self.ccx_target} "
                              f"gives its outer expanded nodes the 'undefined' marker 1.2357 -/+ the "
                              f"gradient's share (probed: spurious thermal strain).", once=True)
+        if "marked" in why:
+            self.report.note(f"Initial temperatures given again as *TEMPERATURE in step {why['marked']}: "
+                             f"without it ccx heats or cools shells, membranes, beams, trusses, plane and "
+                             f"axisymmetric elements to 1.2357, its marker for 'undefined', from the next "
+                             f"step on (probed on 2.23 and 2.24). Exact.", once=True)
         if "op" in why:
             self.report.note(f"*TEMPERATURE, OP=NEW after temperature gradients (step {why['op']}): "
                              f"the initial temperatures and gradients written first on the OP=NEW "
@@ -62245,6 +62578,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # TEMPERATURE-DISPLACEMENT (_explicit_coupled_steps)
         self._td_steps: Dict[int, Block] = {}
         self._ic_ori: Dict[int, Tuple[str, str]] = {}  # element -> its section, orientation (_plan_ic_axes)
+        self._ic_truss_held = False                # a truss node is held across the truss (ditto)
         self._ic_shell: Dict[int, tuple] = {}      # continuum shell / ply solid -> how its axes form (ditto)
         # (id(split composite section), ply group's set) -> ply solid -> its axes (_ply_group_axes)
         self._ply_axes_cache: Dict[Tuple[int, str], "OrderedDict[int, Tuple[Vec, Vec, Vec]]"] = {}
@@ -63219,6 +63553,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)
         self._check_element_nodes()             # before any planner reads an element's nodes
+        blocks = self._rotating_velocities(blocks)  # before any planner reads the velocities
         self._deck_ids = (frozenset(self.geom.nodes), frozenset(self.geom.elements))
         blocks = self._split_coupling_refs(blocks)
         self._plan_embedded(blocks)             # before anything reads node coordinates
@@ -63346,6 +63681,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_member_mass_tets(blocks)     # after _plan_rot_nodes: the *MPC BEAM bodies
         self._warn_massless_frequency(blocks)   # after it: its massless tetrahedra
         self._warn_modal_initial_velocity(blocks)
+        self._warn_velocity_after_first_step(blocks)
         self._warn_two_d_mass(blocks)           # after the mesh planners: the final element types
         self._plan_surface_heat(blocks)
         self._plan_load_cases(blocks)
@@ -63357,6 +63693,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_distributions(blocks)
         self._plan_shell_axes(blocks)           # after the distributions: their axes
         self._plan_ic_axes(blocks)
+        self._warn_ic_stress_materials(blocks)
         self._plan_sheet_pressure(blocks)       # after _plan_distributions resets the used names
         self._plan_shell_body_forces(blocks)    # after the density planners' material copies
         self._plan_two_by_two_body_loads(blocks)    # likewise; after _plan_section_thick
@@ -63481,8 +63818,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_dynamic_knot_amplitude(blocks, deck)
         self._warn_strain_free_adds(deck)       # (reads the cards as written)
         self._warn_truss_heat_mass(deck)
-        deck = self._initial_gradients_back(deck)   # after the audit: the initial state is no load
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
+        deck = self._initial_gradients_back(deck)   # after it: the zeros it writes; after the audit
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
         self._check_223(lambda: self._warn_223_modal_steps(deck))        # (the equations and loads as written)

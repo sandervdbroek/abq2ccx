@@ -27743,6 +27743,164 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("initial_velocity_expanded", "initial velocities on elements ccx expands into bricks (shells, membranes, beams, trusses, "
+       "plane and axisymmetric elements): free flight u = v t, a bar's first quarter period, and no heating in later steps")
+def check_initial_velocity_expanded(ccx, env, tmp, shared):
+    same = shared["same"]
+    # ccx gives the bricks' nodes the velocities only in a model with initial temperatures. A free element moves by
+    # v t = (0.02, 0, 0.01), in the plane (0.02, 0.01), along the axis 0.01 (1e-6: the .dat's 7 digits)
+    quad = "*NODE, NSET=N\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n"
+    line = "*NODE, NSET=N\n1, 1., 0.\n2, 2., 0.\n"
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n{}, {}\n*DENSITY\n1.\n"
+    beam = "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n"
+    failures, err, types = 0, 0.0, []
+    for typ, nodes, sec, dofs in (
+            ("S4", quad, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("S3", quad, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("M3D4", quad, "*MEMBRANE SECTION, ELSET=E, MATERIAL=M\n0.1\n", (2.0, 0.0, 1.0)),
+            ("B31", line, beam + "0., 0., 1.\n", (2.0, 0.0, 1.0)), ("B21", line, beam, (2.0, 1.0)),
+            ("T3D2", line, "*SOLID SECTION, ELSET=E, MATERIAL=M\n0.01\n", (2.0, 0.0, 1.0)),
+            ("CPE4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n", (2.0, 1.0)),
+            ("CPS4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n", (2.0, 1.0)),
+            ("CAX4", quad, "*SOLID SECTION, ELSET=E, MATERIAL=M\n", (0.0, 1.0))):
+        n = {"S3": 3}.get(typ, 4 if nodes is quad else 2)
+        used = "".join(ln + "\n" for ln in nodes.splitlines()[:n + 1])
+        vel = "".join(f"N, {d}, {v}\n" for d, v in enumerate(dofs, 1) if v)
+        u = shared["review_run"](
+            f"{used}*ELEMENT, TYPE={typ}, ELSET=E\n1, {', '.join(map(str, range(1, n + 1)))}\n{sec}{mat.format('1E6', 0.3)}"
+            f"*INITIAL CONDITIONS, TYPE=VELOCITY\n{vel}*STEP\n*DYNAMIC, DIRECT\n0.001, 0.01\n*NODE PRINT, NSET=N\nU\n"
+            "*END STEP\n", f"initial_velocity_{typ}", dat_displacements)
+        if not u or len(u) != n:
+            failures += 1
+            continue
+        types.append(typ)
+        err = max([err] + [abs(a - 0.01 * v) / 0.02 for x in u.values() for a, v in zip(x, dofs + (0.0,) * (3 - len(dofs)))])
+    ok = err < 1e-6 and not failures
+    print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded (free flight): {', '.join(types)} move by v t "
+          f"({err:.0e} of it; without initial temperatures by 0, trusses and membranes by 1.9 times it)")
+    failures += not ok
+    # a membrane strip of length, modulus and density 1, held at one end, the other started at 0.01: one linear
+    # element with a consistent mass has omega^2 = 3 and swings to 0.01 / sqrt 3 in a quarter period (1e-4: the increments)
+    u = shared["review_run"](
+        f"{quad}*ELEMENT, TYPE=M3D4, ELSET=E\n1, 1, 2, 3, 4\n*MEMBRANE SECTION, ELSET=E, MATERIAL=M\n0.1\n{mat.format('1.', 0)}"
+        "*BOUNDARY\nN, 2, 3\n1, 1\n4, 1\n*INITIAL CONDITIONS, TYPE=VELOCITY\n2, 1, 0.01\n3, 1, 0.01\n"
+        "*STEP, INC=1000\n*DYNAMIC, DIRECT, ALPHA=0.\n0.009069, 0.9069\n*NODE PRINT, NSET=N\nU\n*END STEP\n",
+        "initial_velocity_bar", dat_displacements)
+    got = u[2][0] if u else float("nan")
+    ok = abs(got * math.sqrt(3) / 0.01 - 1) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded (a bar's quarter period): {got:.6g}, by hand "
+          f"{0.01 / math.sqrt(3):.6g} (without initial temperatures 7.1e-5)")
+    failures += not ok
+    # several steps with an *EXPANSION at a constant temperature: every step as without the *EXPANSION (to the last digit).
+    # ccx heats the elements by its 'undefined' marker 1.2357 from step 2 on unless step 1 gives their temperatures
+    def strip(typ, expansion, start, procs):
+        dim, sec = (2, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n") if typ == "CPE4" else (3, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n")
+        nodes = "".join(f"{2 * i + j + 1}, {i}., {j}.{', 0.' if dim == 3 else ''}\n" for i in range(4) for j in (0, 1))
+        load = f"*CLOAD\n8, {dim}, 0.05\n*NODE PRINT, NSET=N\nU\n*END STEP\n"
+        return (f"*NODE, NSET=N\n{nodes}*ELEMENT, TYPE={typ}, ELSET=E\n1, 1, 3, 4, 2\n2, 3, 5, 6, 4\n3, 5, 7, 8, 6\n{sec}"
+                f"*MATERIAL, NAME=M\n*ELASTIC\n1.E6, 0.3\n{expansion}*DENSITY\n1.\n*BOUNDARY\n1, 1, {6 if dim == 3 else 2}\n"
+                f"2, 1, {6 if dim == 3 else 2}\n{start}" + "".join(f"*STEP\n{p}{load}" for p in procs))
+    dyn, stat = "*DYNAMIC, DIRECT\n0.002, 0.02\n", "*STATIC\n1., 1.\n"
+    vel = "*INITIAL CONDITIONS, TYPE=VELOCITY\n7, {0}, 2.\n8, {0}, 2.\n"
+    for typ, d in (("S4", 3), ("CPE4", 1)):
+        for name, start, procs in (("a velocity, dynamic + dynamic + static", vel.format(d), (dyn, dyn, stat)),
+                                   ("a velocity, static + dynamic", vel.format(d), (stat, dyn)),
+                                   ("initial temperatures 20, static + static", "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nN, 20.\n",
+                                    (stat, stat))):
+            u = [shared["review_run"](strip(typ, x, start, procs), f"constant_temperature_{typ}{k}", dat_node_blocks)
+                 for k, x in enumerate(("*EXPANSION\n1.E-3\n", ""))]
+            err, size = same(u) if all(u) else (math.inf, 1.0)
+            ok = err <= 1e-6 * size
+            print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded ({typ}, *EXPANSION, {name}): within {err / size:.0e} of the "
+                  f"deck without *EXPANSION in every step")
+            failures += not ok
+    return failures
+
+
+@check("truss_initial_stress", "initial stress in trusses: a prestressed cable pushed sideways, along and off the global "
+       "axes, and trusses that relax against a block")
+def check_truss_initial_stress(ccx, env, tmp, shared):
+    # two halves of length 1 under the stress 1000, the middle pushed sideways by F = 0.1: with the strain u^2 / 2 of
+    # each half, 2 A (1000 + E u^2 / 2) u = F (1e-6: the .dat's 7 digits)
+    want = 0.005
+    for _ in range(50):
+        want -= (0.02 * (1e3 + 5e5 * want ** 2) * want - 0.1) / (0.02 * (1e3 + 1.5e6 * want ** 2))
+    failures = 0
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n1.E6, 0.\n"
+    for typ, t, side, hold in (("T3D2", (1., 0., 0.), (0., 0., 1.), "*BOUNDARY\n2, 2\n"),
+                               ("T3D2", (1 / 3, 2 / 3, 2 / 3), (0., -0.5 ** 0.5, 0.5 ** 0.5),
+                                "*EQUATION\n3\n2, 1, 4., 2, 2, -1., 2, 3, -1.\n"),
+                               ("T2D2", (0.6, 0.8), (-0.8, 0.6), "")):
+        dim = len(t)
+        nodes = "".join(f"{i + 1}, " + ", ".join(f"{i * x:.14g}" for x in t) + "\n" for i in range(3))
+        push = "".join(f"2, {i}, {0.1 * x:.14g}\n" for i, x in enumerate(side, 1) if x)
+        u = shared["review_run"](
+            f"*NODE\n{nodes}*ELEMENT, TYPE={typ}, ELSET=E\n1, 1, 2\n2, 2, 3\n*SOLID SECTION, ELSET=E, MATERIAL=M\n0.01\n"
+            f"{mat}*NSET, NSET=MID\n2,\n*BOUNDARY\n1, 1, {dim}\n3, 1, {dim}\n{hold}*INITIAL CONDITIONS, TYPE=STRESS\nE, 1000.\n"
+            f"*STEP, NLGEOM\n*STATIC\n0.1, 1.\n*CLOAD\n{push}*NODE PRINT, NSET=MID\nU\n*END STEP\n",
+            f"truss_stress_{typ}_{failures}{int(9 * t[0])}", dat_displacements)
+        got = sum(a * b for a, b in zip(u[2], side)) if u else float("nan")
+        ok = abs(got / want - 1) < 2e-6
+        print(f"{'PASS' if ok else 'FAIL'}  truss_initial_stress ({typ} along {', '.join(f'{x:.3g}' for x in t)}): {got:.7g}, by hand "
+              f"{want:.7g} (the stress was left out, and ccx stopped)")
+        failures += not ok
+    # four trusses of area 0.01 under 1000 along the edges of a unit cube: it shortens by 40 / (E + 0.04 E)
+    u = shared["review_run"](
+        "*NODE, NSET=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+        "8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=S\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*ELEMENT, TYPE=T3D2, ELSET=T\n11, 1, 2\n"
+        "12, 4, 3\n13, 5, 6\n14, 8, 7\n*SOLID SECTION, ELSET=S, MATERIAL=M\n*SOLID SECTION, ELSET=T, MATERIAL=M\n0.01\n"
+        f"{mat}*BOUNDARY\n1, 1, 3\n4, 1\n4, 3\n5, 1, 2\n8, 1\n*INITIAL CONDITIONS, TYPE=STRESS\nT, 1000.\n*STEP\n*STATIC\n1., 1.\n"
+        "*NODE PRINT, NSET=N\nU\n*END STEP\n", "truss_stress_block", dat_displacements)
+    want = -40 / 1.04e6
+    err = max(abs(u[n][0] / want - 1) for n in (2, 3, 6, 7)) if u else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  truss_initial_stress (tight trusses on the edges of a block): {u[2][0] if u else math.nan:.7g}, "
+          f"by hand {want:.7g} ({err:.0e})")
+    return failures + (not ok)
+
+
+@check("rotating_velocity", "*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY: free bodies turn and fly as a rigid body does "
+       "(a brick, a rigid body given it at its reference node, a shell, a plane element, a circular beam)")
+def check_rotating_velocity(ccx, env, tmp, shared):
+    # after 0.1 s of w = 3 about an axis through a principal direction of the body and V: u = (R - 1) (x - c) + v_c t,
+    # v_c = V + w x (c - a). 3e-6: the .dat's 7 digits and the stretching (rho w^2 r^2 / E); the beam 1e-3: its
+    # sections start without the spin about themselves, (0.1 / 2)^2 of its inertia
+    def exact(x, c, a, b, v, t=0.1, w=3.0):
+        e = _unit(tuple(q - p for p, q in zip(a, b)))
+        r = tuple(p - q for p, q in zip(x, c))
+        vc = tuple(p + w * q for p, q in zip(v, _cross(e, tuple(p - q for p, q in zip(c, a)))))
+        return tuple(p - q + s * t for p, q, s in zip(_rotate(r, e, w * t), r, vc))
+    flat = {1: (0., 0., 0.), 2: (1., 0., 0.), 3: (1., 1., 0.), 4: (0., 1., 0.)}
+    cube = {**flat, **{n + 4: (x, y, 1.) for n, (x, y, _) in flat.items()}}
+    solid = "*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+    brick = "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n" + solid
+    o, z = (0., 0., 0.), (0., 0., 1.)
+    failures = 0
+    for name, nodes, body, target, c, b, v, tol in (
+            ("a brick", cube, brick, "N", (.5, .5, .5), (1., 2., 2.), (.5, 0., -1.), 3e-6),
+            ("a rigid body", {**cube, 9: (.5, .5, .5)}, brick + "*RIGID BODY, REF NODE=9, ELSET=E\n", "9", (.5, .5, .5),
+             (1., 2., 2.), (.5, 0., -1.), 3e-6),
+            ("a shell", flat, "*ELEMENT, TYPE=S4, ELSET=E\n1, 1, 2, 3, 4\n*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", "N",
+             (.5, .5, 0.), z, (.5, 0., -1.), 3e-6),
+            ("a plane element", flat, "*ELEMENT, TYPE=CPE4, ELSET=E\n1, 1, 2, 3, 4\n" + solid + "1.\n", "N", (.5, .5, 0.), z,
+             (.5, -1., 0.), 3e-6),
+            ("a beam", {1: o, 2: (1., 0., 0.), 3: (2., 0., 0.)}, "*ELEMENT, TYPE=B31, ELSET=E\n1, 1, 2\n2, 2, 3\n"
+             "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=CIRC\n0.05\n0., 0., 1.\n", "N", (1., 0., 0.), (0., 1., 1.),
+             (.5, 0., -1.), 1e-3)):
+        dim = 2 if name == "a plane element" else 3
+        u = shared["review_run"](
+            "*NODE, NSET=N\n" + "".join(f"{n}, {', '.join(map(str, p[:dim]))}\n" for n, p in nodes.items()) + body +
+            "*MATERIAL, NAME=M\n*ELASTIC\n1.E7, 0.3\n*DENSITY\n1.\n*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY\n"
+            f"{target}, 3., {v[0]}, {v[1]}, {v[2]}\n{', '.join(map(str, o + b))}\n*STEP, NLGEOM, INC=1000\n*DYNAMIC, DIRECT, ALPHA=0.\n"
+            "0.001, 0.1\n*NODE PRINT, NSET=N, FREQUENCY=100\nU\n*END STEP\n", "rotating_" + name.split()[-1], dat_displacements)
+        err = max(abs(p - q) for n, x in nodes.items() for p, q in zip(u[n], exact(x, c, o, b, v))) if u else math.inf
+        ok = err < tol
+        print(f"{'PASS' if ok else 'FAIL'}  rotating_velocity ({name}, turned by 0.3 in 0.1 s): within {err:.1e} of the rigid "
+              f"motion (the velocity was left out)")
+        failures += not ok
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

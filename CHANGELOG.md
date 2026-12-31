@@ -9,6 +9,59 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Initial velocities reach shells, beams, trusses, membranes and 2-D elements.** CalculiX
+  started such elements at rest, or with a wrong velocity, without a message, unless the deck
+  also gave initial temperatures. The converter now writes initial temperatures of 0 with them.
+* **No false heating in later steps.** With `*EXPANSION`, initial temperatures and more than one
+  step, CalculiX could heat or cool shells, beams, trusses, membranes and 2-D elements from the
+  second step on although the deck changed no temperature. The converter prevents it.
+* **A boundary condition line with its DOFs the wrong way round is reported.** Abaqus stops on
+  `TOP, 3, 1`; CalculiX held nothing and said nothing.
+* **Prestressed cables convert.** An initial stress in truss elements was left out, and
+  CalculiX then stopped; it is now written along the truss.
+* **A rotating initial velocity converts.** `*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY`, which
+  CalculiX does not have, was left out; each node now gets its velocity.
+
+### Details
+
+- `*INITIAL CONDITIONS, TYPE=VELOCITY` on an element ccx expands into bricks (shells, membranes,
+  beams, trusses, plane and axisymmetric elements), in a deck with a `*DYNAMIC` step and no
+  initial temperatures: initial temperatures of 0 (Abaqus' default) are written, without which
+  ccx leaves the bricks' own nodes at rest. A free element with a velocity of 2 moved by 0 in
+  0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
+  check `initial_velocity_expanded`. Only where the `*DYNAMIC` step is the first: after another
+  one ccx has dropped the velocities, on bricks too, which is now warned of, with reduced physics.
+- Initial temperatures, the deck's own and the zeros written for temperature-dependent data too,
+  are given again as `*TEMPERATURE` in the first of
+  several steps where the model has such elements. ccx otherwise takes its "undefined" marker,
+  1.2357, for their temperature from the second step on: an S4 strip kept at 20 with
+  `*EXPANSION` shrank by 0.058 in a second `*STATIC` step, now by 0.
+- An initial stress under `NLGEOM` in an elastic material with `*PLASTIC` or `*CREEP` is warned
+  of, with reduced physics: ccx counts it twice (1600 for 800). So is one in a hyperelastic,
+  deformation plasticity or Johnson-Cook material, with or without `NLGEOM`: ccx ignores it.
+- A `*BOUNDARY` line whose last DOF is below its first (`TOP, 3, 1`), on which Abaqus 2026 stops
+  ("The last degree of freedom in a *BOUNDARY definition may not be smaller than the first"), is
+  left out with a warning and reduced physics; ccx ran it and constrained nothing.
+- `*INITIAL CONDITIONS, TYPE=STRESS` on `T2D2`, `T3D2` and straight `T3D3` elements: the axial
+  stress is written as global components at each integration point of the brick ccx expands a
+  truss into. A cable under 1000, pushed sideways, moves by 4.939733e-3 as by hand; before, the
+  stress was left out and ccx stopped ("too many cutbacks"). A `*FREQUENCY` step after an
+  `NLGEOM` step warns, with reduced physics, where such a truss is held sideways: ccx finds its
+  sideways frequencies too high. New check `truss_initial_stress`.
+- `*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY` (axis by coordinates or nodes) is written as
+  `TYPE=VELOCITY`, V + w x r at each node, with the angular velocity at the reference node of a
+  rigid body or coupling. Free bodies turned by 0.3 rad follow the rigid motion within 1e-6 (a
+  beam within 4e-4: ccx takes no spin of its sections about themselves). A part out of the plane
+  of plane or axisymmetric elements is left out, with a warning and reduced physics. New check
+  `rotating_velocity`.
+- A node the converter puts between two (the midside node of a beam written as `B32R`) gets
+  half the initial velocity of an end where the card names only that end, as the linear element
+  has it; it started at rest.
+
 ## 1.9.0 (December 2026)
 
 ### Overview
