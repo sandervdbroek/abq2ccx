@@ -152,8 +152,9 @@ a different model without saying so. With it, these reframings are made, each wi
 * I, T, trapezoidal, arbitrary and general beam sections in space whose torsion ccx's `U1`
   beam cannot match (no Poisson's ratio ccx accepts gives G J, the shear centre is off the
   centroid, or Abaqus computes J numerically) → `U1` all the same (bending exact);
-  `SECTION=I` where `U1` cannot run (a deck with shells, NLGEOM, plasticity, …) → the
-  rectangle with the same area and strong-axis inertia;
+  where `U1` cannot run (a deck with shells, NLGEOM, …) → a rectangle with an elastic material
+  that has the section's stiffnesses but too stiff a torsion; `SECTION=I` with a material that
+  yields → the rectangle with the same area and strong-axis inertia;
 * surface tractions under NLGEOM that follow the surface or act per current area (but a
   follower `TRVEC` normal to flat faces, a pressure), beam line loads, `*DLOAD ROTA`, and
   `CENT` where it becomes nodal forces, under NLGEOM → fixed nodal forces from the undeformed

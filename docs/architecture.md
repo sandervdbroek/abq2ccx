@@ -32,7 +32,8 @@ Converter._plan_rigid()   rigid elements -> skin solids of their rigid body, ana
                           surfaces meshed into skins, *RIGID BODY cards -> TIE NSETs, ties to
                           rigid surfaces -> body members, ROTARYI -> point masses
 Converter._plan_u1_beams()   beams under *BEAM GENERAL SECTION / SECTION=I -> ccx's U1 element
-                             (all of them or none: see U1_CARD for what ccx 2.23 allows)
+                             (all of them or none: see U1_CARD for what ccx 2.23 allows), or
+                             ccx's RECT beam with a material that gives the same stiffnesses
 Converter._plan_quadratic_shells()   composite S3 / S4 / S4R (and the linear shells and beams
                                      joined to them by an edge) -> S6 / S8R / B32R with shared
                                      midside nodes
@@ -387,7 +388,7 @@ line in the changelog's "Unreleased" overview and an entry in its details.
 
 ## Releasing
 
-Between releases `main` carries a `.devN` version (`1.8.2.dev0`). To release, set
+Between releases `main` carries a `.devN` version (`1.9.1.dev0`). To release, set
 `__version__` and the changelog heading (the version's section opens with an overview in
 plain language, then the detailed entries: see the top of the changelog), then publish a GitHub
 release tagged `v` + `__version__` (`v1.2.0`) with that section as its notes.

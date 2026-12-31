@@ -9,6 +9,77 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Beams with general sections and moved supports.** A beam given by its section properties
+  (`*BEAM GENERAL SECTION`) or with an I profile got grossly wrong displacements, without a
+  message, where a static step prescribed a displacement or rotation other than zero, such as a
+  support that settles. The converter no longer writes such beams that way.
+* **General beam sections in every kind of analysis.** Beams given by their section properties, or
+  with an I or hexagonal profile, ran only in small linear models without shells, couplings or
+  large deformation; elsewhere they had no section and CalculiX stopped. They now run there as
+  a rectangular beam with a material chosen so that stretching, bending, twisting and mass are
+  those of the section. The displacements are right, the stresses are not the section's. Open
+  profiles such as I-beams run this way in plane models, and in space only with `--approximate`.
+* **General-section beams with a support released in a later step** (`*BOUNDARY, OP=NEW`) stopped
+  CalculiX. They run now.
+* **Moments on general-section beams that do not run along an axis** were lost, without a message:
+  the beam did not move. They act now.
+* **Gravity on solids and point masses beside general-section beams** stopped CalculiX, and so did
+  centrifugal loads. They run now.
+
+### Details
+
+* **Sections as one rectangle.** Where ccx's `U1` cannot carry a `*BEAM GENERAL SECTION` or an `I`,
+  `HEX`, `TRAPEZOID` or `ARBITRARY` profile, or not with the right torsion, the beams now get
+  `SECTION=RECT`, a = √(12 I22/A) by b = √(12 I11/A) about the principal axes, with an orthotropic
+  elastic material on an `*ORIENTATION` along the beam: E A, E I11, E I22, G J and the mass as
+  given. Static results are within 0.5 % of beam theory with one element per member too, and
+  under `NLGEOM`, `*BUCKLE`, `*DYNAMIC`, with a coupling and heated equal to the same `RECT` given
+  as a profile, on 2.23 and 2.24 (`validate_with_ccx.py beam_section_rectangle`,
+  `beam_section_rectangle_coarse`). In 2-D models the transverse shear is Abaqus' too. In space it
+  follows from J: the report bounds its effect on the deflections, reduced physics above 2 %
+  (in words where the bound is over 50 %).
+  Clamps and joints hold the warping of ccx's section, so flat sections twist less near them:
+  bounded and flagged in the same way. Sections far too soft in shear (open
+  thin-walled ones) are left out as before, or with `--approximate` get Abaqus' shear and too
+  stiff a torsion. This replaces the `--approximate` rectangle of an elastic I-section, whose weak axis
+  was up to 68 times too flexible. 2-node beams become `B32R` there, since one ccx `B31`
+  between two ends that do not turn hardly bends (285 times too stiff), and beam ends that a force
+  can pull along the beam get a knot beam (inside a beam only a nearly square section does; the
+  others are flagged). Of two beams that meet within 20 degrees one rectangle is given by its
+  other axis, or ccx would join them stiffly. Line loads `P1` / `P2` keep the deck's axes where the
+  rectangle lies along turned principal axes; ccx's section forces do not, which the report says
+  with the angle. A blank G in a 2-D general section is accepted.
+  Yielding materials, sections off their node, heat transfer and explicit steps stay as before
+  ([compatibility](docs/compatibility.md#section-rectangle)).
+* **`U1` beams and prescribed displacements.** ccx takes the load of a linear static step with a
+  nonzero `*BOUNDARY` from the elements' nodal forces, which are wrong on its user element `U1`:
+  a cantilever's middle moved 36.9 for 0.3125 with its tip moved by 1, and a tip turned by 0.01
+  moved by -986 for 5, silently, on 2.23 and 2.24. Such beams are no longer written as `U1` but as the
+  rectangle above; the report names the step. This covers rotations, `FIXED`, values still in force from an earlier
+  step, and motions that reach a beam node through a connector or a pre-tension cut. Motions `U1`
+  has right (a rigid shift, a first node pulled along the axis, a `*BASE MOTION`) stay
+  (`validate_with_ccx.py beam_u1_moved_support`).
+* **`U1` beams and `*BOUNDARY, OP=NEW`.** Where a later step released a DOF, the converter put a
+  knot beam on the `U1` nodes whose rotations were held, as on other beams; ccx stops on a `B31`
+  beside `U1` ("first thickness in node 1 of element 1 is zero"). `U1` nodes have rotations of
+  their own, which `OP=NEW` releases, and get no knot now
+  (`validate_with_ccx.py beam_u1_released`).
+* **`U1` beams and moments in general directions.** For a moment or a rotational condition on a
+  beam node off the global axes the converter writes a `*TRANSFORM` along the section's axes; on a
+  `U1` node ccx drops the moment there, silently (2.23 and 2.24), and where some rotations were
+  free a knot beam stopped it. `U1` nodes have rotations of their own about any axis: their cards
+  now stay as written (`validate_with_ccx.py beam_u1_moment`).
+* **Body loads beside `U1` beams.** ccx stops on any `GRAV` or `CENTRIF` of a deck with `U1`
+  elements, whichever elements it acts on ("no body forces for this type of element"). The
+  converter now writes the shares of solids and point masses as nodal forces too, as it did
+  those of the beams: exact, as such decks have no `NLGEOM`. So also `CENT`, which became
+  `CENTRIF`. Where an element has no single density the beams are not written as `U1`, with the
+  reason (`validate_with_ccx.py beam_u1_body_loads`).
+
 ## 1.9.0 (December 2026)
 
 ### Overview

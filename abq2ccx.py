@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -615,8 +615,10 @@ SECTION_BEAM_UPGRADE = ("CIRC", "PIPE", "THICK PIPE", "BOX")
 #   and *DYNAMIC stop ('no second order', 'no buckling', 'no initial strains allowed').  Its
 #   nodal forces are wrong (the axial force has the wrong sign at the first node, the shear
 #   force at the second): RF at its nodes is wrong, and a step ccx iterates (a plastic or
-#   contact part elsewhere) diverges;
-# * GRAV and CENTRIF stop ccx ('no body forces'); *DLOAD P1 / P2 on it apply nothing;
+#   contact part elsewhere) diverges, and a linear static step with a displacement or rotation
+#   other than 0 prescribed is grossly wrong (Converter._u1_motion_obstacle);
+# * GRAV and CENTRIF anywhere in the deck stop ccx ('no body forces', from the count of body
+#   loads); *DLOAD P1 / P2 on it apply nothing;
 # * S holds section forces (N, the moments about n2 and n1, the shear forces along n1 and
 #   n2, and the torque times k), E the matching strains; the .frd holds its own nodes;
 # * its mass matrix converges to the Euler-Bernoulli beam with rotary inertia, at O(h^2);
@@ -624,6 +626,14 @@ SECTION_BEAM_UPGRADE = ("CIRC", "PIPE", "THICK PIPE", "BOX")
 #   expands (beams, trusses, shells, membranes, plane elements) besides U1, even an
 #   unconnected one; solids, springs, dashpots and point masses mix with it.
 U1_CARD = "*USER ELEMENT, TYPE=U1, INTEGRATION POINTS=2, MAXDOF=6, NODES=2"
+# a rectangle in the place of a section (Converter._plan_rect_beams): how far its transverse shear
+# stiffness may move the deflections before that is reduced physics, and before it is left
+RECT_SHEAR_FLAG, RECT_SHEAR_STOP = 0.02, 0.25
+# ((a^2 - b^2) / (a^2 + b^2))^2 of a rectangle a x b, the largest share of its twist that holding its
+# warping takes away: up to here a knot does no harm inside a beam (a / b = 1.16)
+RECT_WARP = 0.02
+RECT_FIGURE = 0.5                 # a bound over this is no figure to go by: said in words
+RECT_BEND = 0.9903                # the cosine of a bend of 8 degrees (Converter._split_rect_forks)
 U1_PHI = 1e-10                    # 12 E I / (k G A L^2) on every U1 element (at most)
 # Abaqus' 2-node beams, which U1 replaces (a 2-D one in a plane; B31OS without its warping
 # DOF); the cubic B23 / B33 are Euler-Bernoulli beams like U1, the others shear-flexible
@@ -3733,6 +3743,15 @@ class SetTable(dict):
             return
         dict.__setitem__(self, name, change(self[name]))
         self.changes[name].append((False, change))
+
+    def settle(self, deck: frozenset) -> None:
+        """The held sets keep the labels they have now, of the ``deck``'s own and those given
+        singly: a GENERATE range that ends past the deck's last label takes in no label the
+        converter makes, now or later."""
+        for name in list(self.held):
+            single = {i for part in self.held[name] if isinstance(part, list) for i in part}
+            single.update(i for added, change in self.changes[name] if added for i in change)
+            self[name] = [i for i in self[name] if i in deck or i in single]
 
     def discard(self, name: str, gone) -> None:
         """Set ``name`` without the labels ``gone``."""
@@ -9178,6 +9197,7 @@ class EmitState:
         self.out_tp_cards: List[str] = []
         # the card before
         self.u1_last = False                        # the last beam section card became U1
+        self.rect_last = False                      # ... or a rectangle (_plan_rect_beams)
         self.last_coupling: Optional[dict] = None   # the last *COUPLING's plan (its *KINEMATIC, ...)
         self.last_planar = False                    # ... all its members are 2-D
         self.last_turns = True                      # ... a member has rotations (_rot_nodes)
@@ -12248,6 +12268,7 @@ class _Mesh:
         if self.emit.u1_last:
             self._note_dropped_params(b, ("ELSET", "MATERIAL", "SECTION"))
             return self._u1_lines(b)
+        self.emit.rect_last = id(b) in self._rect_cards
         # ccx 2.22 beam profiles: RECT, CIRC (ellipse), PIPE, BOX.  Anything else is a
         # hard "unknown section" error, so comment it out with the escape hatches.
         if sec not in ("", "RECT", "CIRC", "PIPE", "BOX", "THICK PIPE"):
@@ -12257,6 +12278,8 @@ class _Mesh:
                     return approx
             u1 = (f" It is not run as ccx's U1 beam element either: {self._u1_refused}."
                   if self._u1_refused and self._u1_section(b) else "")
+            u1 += f" Nor as a rectangle of the same stiffness: {self._rect_refused[id(b)]}." \
+                if id(b) in self._rect_refused else ""
             return self._commented(b, f"*BEAM SECTION SECTION={sec} is not a ccx profile (ccx has "
                                       f"RECT, CIRC, PIPE, BOX; GENERAL only with user element U1)."
                                       f"{u1} Remodel with an equivalent BOX/RECT, or use beam-like "
@@ -12299,7 +12322,7 @@ class _Mesh:
                 self.report.warn("*BEAM SECTION SECTION=CIRC: no readable radius on the first data "
                                  "line; ccx expects the two section diameters (2r, 2r) there — "
                                  "set it by hand.", once=True)
-        if sec == "RECT" and not self._planar_beams:
+        if sec == "RECT" and not self._planar_beams and id(b) not in self._rect_cards:
             # probed on 2.23 (cantilevers under a tip torque, 2-40 elements, L 5-50 times the
             # section): the ratio does not depend on the mesh or the length; one brick across
             # the section warps only as y z, whose torsion constant is the Ritz value
@@ -12367,8 +12390,10 @@ class _Mesh:
                                       f"have no section.")
         why = self._u1_refused if self._u1_refused and self._u1_section(b) else \
             f"SECTION={sec} has no ccx form"
+        rect = f", nor as a rectangle of the same stiffness: {self._rect_refused[id(b)]}" \
+            if id(b) in self._rect_refused else ""
         return self._commented(b, f"*BEAM GENERAL SECTION has no ccx card, and its beams are not "
-                                  f"run as ccx's U1 beam element: {why}. The beams have no section.")
+                                  f"run as ccx's U1 beam element: {why}{rect}. The beams have no section.")
 
     def _general_as_beam_section(self, b: Block, sec: str) -> Union[List[str], str]:
         """A *BEAM GENERAL SECTION with a profile of ccx's expanded beams (GENERAL_EXPANDED) as
@@ -12430,6 +12455,13 @@ class _Mesh:
         centroid and shear centre are on the beam axis there, U1 is an Euler-Bernoulli beam
         (the shear stiffness is part of what the elements' conversion drops) and section
         points only place stress output."""
+        if self.emit.rect_last:
+            why = {"CENTROID": "the centroid is on the beam axis",
+                   "SHEAR CENTER": "the rectangle has its shear centre on the beam axis",
+                   "TRANSVERSE SHEAR STIFFNESS": "the rectangle has its own (see the section's warnings)",
+                   "SECTION POINTS": "the rectangle's stresses are not the section's"}[b.keyword]
+            return self._commented(b, f"*{b.keyword} after a beam section written as a rectangle: {why}.",
+                                   reduces=b.keyword == "TRANSVERSE SHEAR STIFFNESS")
         if not self.emit.u1_last:
             return self.passthrough(b)
         what = {"CENTROID": "the centroid is on the beam axis",
@@ -14501,6 +14533,113 @@ class _Mesh:
                 second.append(cut["node"])
         self._add_knot_beams(knots + second, blocks)
         self._add_knot_beams(second, blocks, along=(1.0, 1.0, -1.0))
+
+    def _plan_rect_knots(self, blocks: List[Block]) -> None:
+        """Knot beams at the nodes where a force can act along a beam _plan_rect_beams gave a
+        rectangle: a *CLOAD with a component along it, a *BOUNDARY on a translation with one, or
+        another element (but a point mass).  On a node that is no knot ccx puts such a force on
+        single nodes of the expanded section, which gives way: a B32R pulled at its tip
+        stretched up to 9 % too far, and the nodes beside a force in mid-length were up to 8 %
+        off, both ways (probed on 2.23 and 2.24); a knot holds the section rigid: exact.  It holds
+        the section's warping too, which stiffens a flat section in torsion (probed: knots at
+        15 inner nodes of a 10 x 100 strip: 50 % too stiff), so a node:
+        * at the end of one beam gets one, unless it is fully clamped (_rect_twist bounds what
+          the ends hold);
+        * between two elements in line gets one only where the section is all but square
+          (RECT_WARP); else it stays, warned and reduced physics;
+        * where beams meet at an angle is a knot of ccx's own, or, up to 20 degrees, one expansion,
+          with which a knot made a frame 37 % too stiff (probed): none."""
+        if not self._rect_beams:
+            return
+        mine = set(self._rect_beams)
+        at: Dict[int, List[int]] = {}
+        for e in self._rect_beams:
+            conn = self.geom.elements[e][1]
+            for n in (conn[0], conn[-1]):
+                at.setdefault(n, []).append(e)
+        pulled: set = {n for e, (t, conn) in self.geom.elements.items()
+                       if e not in mine and t.upper() not in ("MASS", "ROTARYI") for n in conn}
+        pulled |= {n for _t, a, c in self._conn.values() for n in (a, c) if n is not None}
+        turned = {n for b in blocks if b.keyword == "TRANSFORM"
+                  for n in self._resolve_nodes((b.param("NSET") or "").strip())}
+        held: Dict[int, set] = {}
+
+        def along(n: int, dofs: Iterable[int]) -> bool:
+            """Whether one of the translations ``dofs`` of node ``n`` has a part along a beam there (on
+            an all but square section, where a knot does no harm, any: a force across a deep one
+            on short elements gives way too, probed: 3 % at a depth of four elements)."""
+            return any(d in (1, 2, 3) and (n in turned or self._rect_warp[e] <= RECT_WARP or
+                                           abs(self._rect_axes[e][0][d - 1]) > 1e-6)
+                       for d in dofs for e in at[n])
+        for b in blocks:
+            if b.keyword == "BOUNDARY":
+                for ns, ds, _m in self._bc_records(b, rot=True):
+                    for n in ns:
+                        if n in at:
+                            held.setdefault(n, set()).update(ds)
+            elif b.keyword == "CLOAD":
+                for rec in merged_data_records(b):
+                    if len(rec) > 1:
+                        pulled.update(n for n in self._resolve_nodes(rec[0].strip())
+                                      if n in at and along(n, [dof_number(rec[1]) or 0]))
+            elif b.keyword in self._U1_CONSTRAINTS + ("EQUATION",):
+                for rec in merged_data_records(b):
+                    for x in rec:
+                        pulled.update(n for n in self._resolve_nodes(x.strip()) if n in at)
+        ends: List[int] = []
+        left: List[int] = []
+        for n, es in at.items():
+            clamp = held.get(n, set()) >= ({1, 2, 6} if es[0] in self._planar_elems else {1, 2, 3, 4, 5, 6})
+            if len(es) > 2 or len(es) == 1 and clamp or n not in pulled and not along(n, held.get(n, ())):
+                continue
+            if len(es) == 2:
+                u, v = (self._rect_axes[e] for e in es)
+                if abs(vdot(u[0], v[0])) < 1.0 - 1e-6 or abs(vdot(u[1], v[1])) < 1.0 - 1e-6:
+                    continue
+                if any(self._rect_warp[e] > RECT_WARP for e in es) and es[0] not in self._planar_elems:
+                    left.append(n)
+                    continue
+            ends.append(n)
+        if left:
+            self.report.warn(f"{len(left)} node(s) inside beams with a rectangle in the place of their section (e.g. "
+                             f"node {left[0]}), where a force or a support acts along the beam: ccx puts it on "
+                             f"single nodes of the section, so the displacements along the beam at that node and the "
+                             f"next ones are off by up to the stretch of one section depth of beam under that "
+                             f"force; the others are right (probed). A knot beam there would hold the section's "
+                             f"warping, which is worse on a flat section.", once=True)
+            self._reduces("force along a beam with a rectangle in the place of its section, inside the beam")
+        if not ends:
+            return
+        self._add_knot_beams(sorted(ends), blocks)
+        self.report.note(f"{len(ends)} node(s) of the beams with a rectangle in the place of their section, where "
+                         f"a force or a support can act along the beam, got a force-free knot beam (elset/material "
+                         f"{KNOT_SET}, no density): it holds the section rigid there, which without it gives way "
+                         f"(probed: a tip pulled along the beam moved up to a tenth too far).", once=True)
+
+    def _warn_rect_modes(self, blocks: List[Block]) -> None:
+        """Warn where a *FREQUENCY step asks a model of nothing but beams _plan_rect_beams gave a
+        rectangle for more modes than it can have: ccx integrates a B32R's mass at 8 points, so
+        the matrix has far fewer modes than unknowns, and past them ccx's eigensolver returns
+        noise, negative eigenvalues listed first (probed on 2.23 and 2.24: a frame of 15 beams
+        with 217 unknowns, right up to 49 modes, 3 negative ones with 50; the same with a plain
+        SECTION=RECT, from 60 on)."""
+        n = len(self._rect_beams)
+        if not n or any(e not in set(self._rect_beams) and not t.upper().startswith(("SPRING", "DASHPOT")) and
+                        e not in self.geom.elsets.get(KNOT_SET, ()) for e, (t, _c) in self.geom.elements.items()):
+            return
+        for b in blocks:
+            if b.keyword != "FREQUENCY":
+                continue
+            try:
+                asked = int(pf(merged_data_records(b)[0][0]))
+            except (IndexError, ValueError, OverflowError):
+                continue
+            if asked > 3 * n:
+                self.report.warn(f"*FREQUENCY asks for {asked} modes of a model of {n} beam element(s): ccx's mass "
+                                 f"matrix of such beams has few modes per element, and when it is asked for more it "
+                                 f"lists false ones, negative eigenvalues first (probed: 3 of 50 on 15 elements, none "
+                                 f"of 49). Leave those out, or ask for fewer modes or give more elements.",
+                                 once=True, at=b)
 
     def _plan_truss_copies(self, blocks: List[Block]) -> None:
         """Trusses numbered below every beam (and shell) at a node they share with a beam.
@@ -18780,7 +18919,8 @@ class _Mesh:
         ``SECTION=PIPE``/``BOX`` (and THICK PIPE, emitted as PIPE) run only on B32R, which every
         3-node beam is written as anyway.  A 2-node element gets a midside node at the
         midpoint of its end nodes (new ids above the highest node; flattened coordinates are
-        already global, so the instance transform is included), in ccx's end, middle, end
+        already global, so the instance transform is included; also the beams that
+        _plan_rect_beams gave a rectangle, ``_rect_beams``), in ccx's end, middle, end
         order (probed on 2.23: end, end, middle stops with a nonpositive jacobian).  Element
         ids and element sets are unchanged; node sets, node surfaces and coupling lines take
         the midside node as _extend_edge_sets says.  Under --approximate also B31 / B31R
@@ -18795,6 +18935,7 @@ class _Mesh:
             for e in self.geom.elset((b.param("ELSET") or "").strip()):
                 if table.get(e, "CIRC") == "CIRC":
                     table[e] = sec
+        table.update((e, "RECTANGLE") for e in self._rect_beams)
         grad = self._gradient_beams(blocks, table) if self._approx else set()
         table.update((e, "") for e in grad)
         if not table:
@@ -18802,9 +18943,10 @@ class _Mesh:
         nodes = self.geom.nodes
         next_id = max(nodes, default=0)
         sections: set = set()                          # the Abaqus sections involved
-        # "TYPE -> new type" counts and the new midside nodes: for a section, for gradients
-        kinds: Tuple["OrderedDict[str, int]", "OrderedDict[str, int]"] = (OrderedDict(), OrderedDict())
-        mids: Tuple[List[int], List[int]] = ([], [])
+        # "TYPE -> new type" counts and the new midside nodes: for a section, for gradients, for
+        # a rectangle (_plan_rect_beams)
+        kinds: List["OrderedDict[str, int]"] = [OrderedDict(), OrderedDict(), OrderedDict()]
+        mids: List[List[int]] = [[], [], []]
         for eid, (typ, conn) in list(self.geom.elements.items()):
             new = QUADRATIC_UPGRADE.get(ccx_type(typ)) if eid in table else None
             if new is None or len(conn) != 2 or not all(n in nodes for n in conn):
@@ -18816,7 +18958,7 @@ class _Mesh:
             self._elem_types.add(new)
             sections.add(table[eid])
             kind = f"{typ.upper()} -> {new}"
-            k = 0 if table[eid] else 1
+            k = {"": 1, "RECTANGLE": 2}.get(table[eid], 0)
             kinds[k][kind] = kinds[k].get(kind, 0) + 1
             mids[k].append(next_id)
         if not self._midside:
@@ -18827,7 +18969,7 @@ class _Mesh:
             why = []
             if "CIRC" in sections:
                 why.append("stops on linear beams with a circular section")
-            if sections - {"CIRC", ""}:
+            if sections - {"CIRC", "", "RECTANGLE"}:
                 why.append("accepts PIPE and BOX sections only on B32R")
             self.report.warn(f"SECTION={label} beams: {len(mids[0])} 2-node element(s) emitted as "
                              f"3-node beams ({', '.join(f'{k}: {v}' for k, v in kinds[0].items())}), "
@@ -18837,6 +18979,17 @@ class _Mesh:
                              f"midside node. The quadratic beam is closer to beam theory than the "
                              f"linear one, so results can differ slightly from Abaqus.", once=True)
             self._reduces(f"element {', '.join(kinds[0])} (SECTION={label} needs a 3-node beam in ccx)")
+        if mids[2]:
+            self.report.warn(f"2-node beams under a section that goes to ccx as a rectangle: {len(mids[2])} "
+                             f"element(s) emitted as 3-node beams "
+                             f"({', '.join(f'{k}: {v}' for k, v in kinds[2].items())}), each with a new midside "
+                             f"node at its midpoint ({spans[2]}): one 2-node beam of ccx between two ends that do "
+                             f"not turn hardly bends (probed: 285 times too stiff; the 3-node beam is right), and "
+                             f"ccx has no cubic beam (B23, B33). Temperatures on both end nodes also reach the "
+                             f"midside node, boundary conditions do not.", once=True)
+            cubic = [x for x in kinds[2] if x.startswith(("B23", "B33"))]
+            if self.steps.inertia and cubic:
+                self._reduces(f"element {', '.join(cubic)} (its mass matrix)")
         if mids[1]:
             self.report.warn(f"[APPROX] B31 / B31R beams whose temperatures change the gradients "
                              f"across them: {len(mids[1])} element(s) emitted as 3-node beams "
@@ -18847,7 +19000,9 @@ class _Mesh:
                              f"initial conditions on both end nodes also reach the midside node; the "
                              f"quadratic beam is closer to beam theory than Abaqus' linear one.",
                              once=True)
-        self._extend_edge_sets(blocks, list(self._midside.values()), beam=True)
+        # (the midside nodes under a rectangle join no node set: a *BOUNDARY on it would hold them)
+        free = self._rect_mids()
+        self._extend_edge_sets(blocks, [x for x in self._midside.values() if x[2] not in free], beam=True)
 
     def _gradient_beams(self, blocks: List[Block], taken: Dict[int, str]) -> set:
         """The B31 / B31R elements of a *BEAM SECTION, SECTION=RECT (ccx's own 2-node beam
@@ -18897,6 +19052,12 @@ class _Mesh:
                              f"members of 2-4 elements under large rotations ('too many cutbacks', "
                              f"an out-of-plane instability of its reduced integration); refine such "
                              f"members if it does.", once=True)
+
+    def _rect_mids(self) -> frozenset:
+        """The midside nodes of the beams _plan_rect_beams gave a rectangle: they take no *BOUNDARY
+        of their ends, between which Abaqus' beam is free (one element held from turning at both
+        ends locked: probed, 0.0014 for 0.397)."""
+        return frozenset(self._midside[e][2] for e in self._rect_beams if e in self._midside)
 
     def _between(self) -> List[Tuple[int, int, int, float]]:
         """Every node the converter put on the segment between two nodes, as (a, c, node, s)
@@ -19045,9 +19206,12 @@ class _Mesh:
         out: List[str] = []
         kinds: set = set()
         beam_mids = {m for _, _, m in self._midside.values()}
+        free = self._rect_mids() if layout == "boundary" else frozenset()
         turn = layout == "boundary" and b.keyword == "BOUNDARY" and bool(self._transformed)
         loose = False
         for a, c, m, s in self._between() + (self._tied_nodes if layout != "boundary" else []):
+            if m in free:
+                continue
             via_held: set = set()                # DOFs an end's BC in force gives
             if held is not None and layout == "field" and (a in recs or c in recs) and \
                     (only is None or m in only):
@@ -22241,14 +22405,26 @@ class _Mesh:
         material with another Poisson's ratio where ccx takes one; otherwise the beams are U1
         only under --approximate ([APPROX]: torsion too stiff) — or in a 2-D model, whose
         out-of-plane DOFs 3-5 are held at every node (_plan_planar_constraint).  Fills _u1
-        (element -> plan), _u1_cards (id(section card) -> its ccx cards) and _u1_rest."""
+        (element -> plan), _u1_cards (id(section card) -> its ccx cards) and _u1_masses."""
         cards = [b for b in blocks if self._u1_section(b)]
         if not cards:
             return
-        plans, why = self._u1_plans(blocks, cards)
+        sets, taken = set(self.geom.elsets), set(self._u1_taken)
+        plans, why = self._u1_plans(blocks, cards, False)
         if why:
+            # not exact as U1: (--approximate) U1 all the same, exact in bending; else ccx's RECT beam
+            for name in set(self.geom.elsets) - sets:
+                del self.geom.elsets[name]
+            self._u1_taken = taken
             self._u1_refused = why
-            return
+            if self._approx:
+                plans, why = self._u1_plans(blocks, cards, True)
+            if why:
+                self._u1_refused = why
+                if not self._plan_rect_beams(blocks, cards, False) and self._approx:
+                    self._plan_rect_beams(blocks, cards, True)
+                return
+            self._u1_refused = None
         kinds: "OrderedDict[str, int]" = OrderedDict()
         for b, plan in plans:
             for e in plan["elements"]:
@@ -22285,21 +22461,6 @@ class _Mesh:
                          "elements holds section forces — N, the moments about n2 and n1, the "
                          "shear forces along n1 and n2, then the torque times the section's "
                          "shear factor k (given in each card's comment) — not stresses.", once=True)
-        # a GRAV line on U1 elements and others: ccx's GRAV stops on U1, whose share becomes
-        # nodal forces (handle_dload); the others keep the line on a set of their own
-        for b in blocks:
-            if b.keyword != "DLOAD":
-                continue
-            for rec in merged_data_records(b):
-                g = [x.strip() for x in rec]
-                if len(g) < 2 or g[1].upper() != "GRAV" or g[0].upper() in self._u1_rest:
-                    continue
-                eids = self._load_elements(g[0]) if g[0] else list(self.geom.elements)
-                rest = [e for e in eids if e not in self._u1 and e in self.geom.elements]
-                if rest and len(rest) < len(eids):
-                    name = self._u1_name(f"ABQ2CCX_U1_REST{len(self._u1_rest) + 1}")
-                    self.geom.elsets[name] = rest
-                    self._u1_rest[g[0].upper()] = name
 
     def _u1_name(self, name: str) -> str:
         """``name``, or ``name`` with a suffix, so that no node / element set or material of the
@@ -22333,10 +22494,10 @@ class _Mesh:
         return f"*{b.keyword}" + ("" if b.keyword == "BEAM GENERAL SECTION" and sec == "GENERAL"
                                   else f", SECTION={sec}")
 
-    def _u1_plans(self, blocks: List[Block], cards: List[Block]
+    def _u1_plans(self, blocks: List[Block], cards: List[Block], approx: bool
                   ) -> Tuple[List[Tuple[Block, dict]], Optional[str]]:
-        """The U1 plan of each section card (see _plan_u1_beams), or why the deck's beams cannot
-        be U1 — the first obstacle found."""
+        """The U1 plan of each section card (see _plan_u1_beams; ``approx``: with a wrong torsion
+        too), or why the deck's beams cannot be U1 — the first obstacle found."""
         self._u1_taken |= {b.uparam("NAME")
                            for b in blocks if b.keyword == "MATERIAL"}
         member: "OrderedDict[int, Block]" = OrderedDict()
@@ -22411,12 +22572,15 @@ class _Mesh:
                             f"where U1's wrong nodal forces stop it converging")
         thermal = any(b.keyword == "TEMPERATURE" or (b.keyword == "INITIAL CONDITIONS" and
                       b.uparam("TYPE") == "TEMPERATURE") for b in blocks)
-        loaded = self._u1_load_obstacle(blocks, member)
+        loaded = self._u1_load_obstacle(blocks, member) or self._u1_mass_obstacle(blocks, member)
         if loaded:
             return [], loaded
         planar = all(e in self._planar_elems for e in member)
         if not planar and any(e in self._planar_elems for e in member):
             return [], "2-D and 3-D beams are mixed"
+        moved = self._u1_motion_obstacle(blocks, member, planar)
+        if moved:
+            return [], moved
         if planar:
             pts = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes]
             size = max(max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)) if pts else 0.0
@@ -22428,7 +22592,7 @@ class _Mesh:
             if id(b) not in ids:
                 continue
             eids = [e for e, c in member.items() if c is b]
-            plan = self._u1_card_plan(blocks, i, eids, groups, planar, thermal)
+            plan = self._u1_card_plan(blocks, i, eids, groups, planar, thermal, approx)
             if isinstance(plan, str):
                 return [], plan
             plans.append((b, plan))
@@ -22460,19 +22624,543 @@ class _Mesh:
                     return f"a *{b.keyword} names their element faces, which U1 has none of"
         return None
 
-    def _u1_card_plan(self, blocks: List[Block], i: int, eids: List[int],
-                      groups: Dict[str, List[Block]], planar: bool,
-                      thermal: bool) -> Union[dict, str]:
-        """The U1 plan of section card ``blocks[i]`` over its elements ``eids``: the ccx cards
-        (material copy, one *BEAM SECTION per n1 direction) and what the loads need (the mass
-        per length); or why the card cannot be U1."""
+    def _u1_mass_obstacle(self, blocks: List[Block], member: Dict[int, Block]) -> Optional[str]:
+        """Fills _u1_masses for the elements beside the U1 candidates ``member`` that a GRAV,
+        CENTRIF or CENT line names: element -> the item of _to_nodal_forces with its density (a
+        point mass: its mass) as the scale, None for one without mass.  ccx stops on any GRAV
+        or CENTRIF of the deck in a model with U1 beams, on whichever elements (e_c3d_u1.f
+        tests the number of body loads: 'no body forces for this type of element'; probed on
+        2.23 and 2.24), so handle_dload writes them all as nodal forces: exact, as the model
+        has no NLGEOM.  The reason where an element's mass cannot be had."""
+        named: Dict[int, None] = {}
+        for b in blocks:
+            for rec in merged_data_records(b) if b.keyword == "DLOAD" else []:
+                g = [x.strip() for x in rec]
+                if len(g) > 1 and g[1].upper() in ("GRAV", "CENTRIF", "CENT"):
+                    named.update(dict.fromkeys(self._load_elements(g[0]) if g[0] else self.geom.elements))
+        others = [e for e in named if e not in member and e in self.geom.elements]
+        if not others:
+            return None
+        section: Dict[int, Block] = {}
+        masses: Dict[int, Optional[float]] = {}
+        for b in blocks:
+            if b.keyword in ("SOLID SECTION", "SHELL SECTION"):
+                section.update(dict.fromkeys(self.geom.elset((b.param("ELSET") or "").strip()), b))
+            elif b.keyword == "MASS":
+                recs = [trimmed_fields(rec) for rec in merged_data_records(b) if any(x.strip() for x in rec)]
+                try:
+                    m = pf(recs[0][0]) if recs and recs[0][0] and not b.param("TYPE") else None
+                except ValueError:
+                    m = None
+                masses.update(dict.fromkeys(self.geom.elset((b.param("ELSET") or "").strip()), m))
+        opts = self._material_options(blocks)
+        rhos: Dict[int, Tuple[float, str]] = {}
+        what = "a GRAV or CENTRIF load acts beside them, which goes on nodal forces (ccx stops on one in a " \
+               "model with U1 beams), but "
+        for e in others:
+            typ, conn = self.geom.elements[e]
+            if e in self._carriers or ccx_type(typ).startswith(("SPRING", "DASHPOT")):
+                self._u1_masses[e] = None
+            elif typ.upper() == "MASS":
+                if masses.get(e) is None:
+                    return f"{what}the mass of element {e} is not one number"
+                self._u1_masses[e] = ([conn[0]], "point", masses[e], False, False, None, None)
+            elif typ.upper().startswith("C3D") and len(conn) in (4, 6, 8, 10, 15, 20) and e in section:
+                sb = section[e]
+                if id(sb) not in rhos:
+                    rhos[id(sb)] = self._section_rho(sb, opts)
+                rho, why = rhos[id(sb)]
+                if why:
+                    return f"{what}{why} (element {e})"
+                self._u1_masses[e] = (list(conn), "volume", rho, False, False, None, None)
+            else:
+                return f"{what}the mass of element {e} ({typ}) is not known here"
+        return None
+
+    def _u1_motion_obstacle(self, blocks: List[Block], member: Dict[int, Block],
+                            planar: bool) -> Optional[str]:
+        """Why a displacement or rotation other than 0 prescribed in a *STATIC step keeps the
+        beams ``member`` from being U1, or None.  ccx starts a linear static step from the
+        prescribed values with every free DOF at zero and takes the elements' nodal forces
+        there as the load; U1's are wrong (U1_CARD; probed on 2.23 and 2.24: a cantilever's tip
+        moved by 1, its middle by 36.9 for 0.3125; a tip turned by 0.01, its tip by -986 for
+        5).  Right all the same, so no obstacle: an element that this state does not strain,
+        one whose nodes have no DOF free, and one that it only stretches while its first node
+        is held along the axis (the axial force is wrong at the first node alone; the bolt of a
+        pre-tension cut, held after tightening).  Not in the other steps U1 runs: ccx takes no
+        nodal forces there, a *BASE MOTION included (probed).  The state holds what reaches a
+        beam node through the equations of a pre-tension cut or of a connector."""
+        static = {st.no for st in self.steps.steps if st.proc == "STATIC"}
+        if not static or not any(b.keyword in ("BOUNDARY", "CONNECTOR MOTION") for b in blocks):
+            return None
+        step_of = {id(b): st for st in self.steps.steps for b in st.cards}
+        before: Dict[Tuple[int, int], float] = {}
+
+        def at(_b: Block, active: dict) -> None:
+            nonlocal before
+            before = active
+
+        def entries(b: Block) -> List[Tuple[Tuple[int, int], float]]:
+            st = step_of.get(id(b))
+            still = st is None or st.no == 1            # (nothing has moved before it)
+            kept = b.has("FIXED") or st is not None and st.proc != "STATIC"
+            unknown = b.has("USER") or b.has("SUBMODEL")
+            rate = b.uparam("TYPE") in ("VELOCITY", "ACCELERATION")
+            out = []
+            for ns, ds, mag in self._bc_records(b, rot=True):
+                for n in ns:
+                    for d in ds:
+                        if d > 6:
+                            continue
+                        # (a value the deck does not tell: one that matches no other)
+                        some = 1.0 + (0.618034 * n + 0.414214 * d) % 1.0
+                        v = some if unknown or math.isnan(mag) else mag
+                        if kept or rate and mag == 0.0:     # where the step finds it
+                            v = before.get((n, d), 0.0 if still else some)
+                        out.append(((n, d), v))
+            return out
+        ends = {e: self.geom.elements[e][1] for e in member}
+        own = {n for c in ends.values() for n in c}
+        joined: Dict[int, List[int]] = {}           # the node at a connector's other end -> beam nodes
+        moving_conn: set = set()                    # beam nodes of a connector with a *CONNECTOR MOTION
+        driven = {e for b in blocks if b.keyword == "CONNECTOR MOTION"
+                  for rec in merged_data_records(b) if rec and rec[0].strip()
+                  for e in self._load_elements(rec[0].strip())}
+        for b in blocks:
+            if b.keyword != "CONNECTOR SECTION":
+                continue
+            recs = merged_data_records(b)
+            words = {x.strip().upper() for x in (recs[0] if recs else []) if x.strip()}
+            for e in self.geom.elset((b.param("ELSET") or "").strip()):
+                conn = [n for n in self._conn.get(e, ("",))[1:] if n is not None]
+                if e in driven:
+                    moving_conn.update(own & set(conn))
+                if len(conn) == 2 and not words <= CONN_UNCONSTRAINED | {"BUSHING"}:
+                    for x, y in (conn, conn[::-1]):
+                        if y in own:
+                            joined.setdefault(x, []).append(y)
+        for no, st in enumerate(self.steps.states(entries, skip=self.steps.lc2, blocks=blocks, at=at), 1):
+            if no not in static:
+                continue
+            moved = {k: v for k, v in st.items() if v}
+            what = f"step {no} prescribes a displacement or rotation other than 0"
+            tail = ("from which ccx builds a wrong load (it takes U1's nodal forces, which are wrong; "
+                    "probed: the middle of a cantilever moved by 37 times its tip's prescribed value)")
+            if moving_conn:
+                return f"step {no} moves a connector on their nodes, {tail}"
+            if any(n in joined for n, _ in moved):
+                return f"{what} on a node that a connector joins to them, {tail}"
+            for cut in self._pt_cuts.values():              # u(copy) = u(node) + n u(pt, 1)
+                v = moved.get((cut["pt"], 1))
+                if v and cut["copy"] in own:
+                    for k in range(3):
+                        if cut["normal"][k]:
+                            key = (cut["copy"], k + 1)
+                            moved[key] = moved.get(key, 0.0) + v * cut["normal"][k]
+            hit = {n for n, _ in moved}
+            for e, c in ends.items():
+                if (c[0] in hit or c[-1] in hit) and self._u1_start_force(e, st, moved, planar):
+                    return f"{what} on their nodes (element {e}), {tail}"
+        return None
+
+    def _u1_start_force(self, e: int, held: dict, moved: Dict[Tuple[int, int], float], planar: bool) -> bool:
+        """Whether U1 element ``e`` puts a wrong nodal force on a free DOF in the state a linear
+        step starts from (_u1_motion_obstacle): ``moved``, the values other than 0 there;
+        ``held``, the DOFs with a *BOUNDARY."""
+        conn = self.geom.elements[e][1]
+        a, b = conn[0], conn[-1]
+        axis = vsub(self.geom.nodes[b], self.geom.nodes[a])
+        length = vnorm(axis)
+        if length == 0.0:
+            return False                                    # (_u1_card_plan refuses it)
+        t = vscale(axis, 1.0 / length)
+        dofs = (1, 2, 6) if planar else (1, 2, 3, 4, 5, 6)
+        vals = {(n, d): moved.get((n, d), 0.0) for n in (a, b) for d in dofs}
+        free = [(n, d) for n, d in vals if (n, d) not in held]
+        if not free:
+            return False
+
+        def vec(n: int, first: int) -> Vec:
+            return (vals.get((n, first), 0.0), vals.get((n, first + 1), 0.0), vals.get((n, first + 2), 0.0))
+        ra, rb = vec(a, 4), vec(b, 4)
+        rel = vsub(vsub(vec(b, 1), vec(a, 1)), vcross(ra, axis))        # past a's rigid motion
+        turn = vsub(rb, ra)
+        tol = 1e-9 * max(max(abs(v) for (_, d), v in vals.items() if d < 4),
+                         length * max((abs(v) for (_, d), v in vals.items() if d > 3), default=0.0))
+        stretch, twist = vdot(rel, t), vdot(turn, t)
+        if vnorm(vsub(rel, vscale(t, stretch))) > tol or \
+                length * vnorm(vsub(turn, vscale(t, twist))) > tol:
+            return True                                     # bent: shear and moments
+        if length * abs(twist) > tol and any(d > 3 and abs(t[d - 4]) > 1e-9 for _, d in free):
+            return True
+        return abs(stretch) > tol and any(n == a and d < 4 and abs(t[d - 1]) > 1e-9 for n, d in free)
+
+    # shear factors k of Abaqus' profiles: transverse shear stiffness k G A (Abaqus 2017, "Choosing
+    # a beam element"; a general section's 1)
+    _SHEAR_FACTORS = {"I": 0.44, "HEX": 0.53, "TRAPEZOID": 0.822}
+
+    def _plan_rect_beams(self, blocks: List[Block], cards: List[Block], approx: bool) -> bool:
+        """The section cards ``cards`` (_u1_section), whose beams cannot run as U1, as ccx's own
+        beam with SECTION=RECT, where a rectangle and an elastic material give the section's
+        stiffnesses.  Before every planner that reads sections, so that the cards put in
+        ``blocks`` in their place are the deck's for all of them: couplings, NLGEOM, shells
+        beside them and every procedure as for a RECT beam.  Per card and direction of its axes:
+
+        * a = sqrt(12 I22 / A) along n1 and b = sqrt(12 I11 / A) along n2 about the principal
+          axes, with E' = E A / (a b): E' a b = E A, E' a^3 b / 12 = E I22, E' a b^3 / 12 =
+          E I11, and with the density scaled alike the mass and the rotary inertia;
+        * nu = 0 and G' = G J / J', J' = a^3 b^3 / (3 (a^2 + b^2)), the torsion constant ccx's
+          expanded beam has (see handle_beam_section): *ELASTIC, TYPE=ENGINEERING CONSTANTS,
+          no isotropic material, so on an *ORIENTATION along the beam (without it a beam
+          in a general direction was 17 % too soft);
+        * a 2-D beam bends about one axis and does not twist: a = A / b, E' = E, and G' = k G, the
+          transverse shear Abaqus gives it (a cubic beam, which has none: 100 G); nu = 0 here too
+          (with nu = 0.3 a planar B32R cantilever is 1.5 % too stiff, probed).
+
+        Probed on 2.23 and 2.24 (cantilevers of ten elements, in a general direction too):
+        stretching exact, bending within 0.3 % of beam theory, torsion within 0.1 %,
+        frequencies within 0.4 %.  What is left is the transverse shear stiffness, G' a b: J / Je
+        times G A, Je = 4 I11 I22 / (I11 + I22) (an ellipse's J), so about right for solid and
+        closed sections and far too soft for open ones.  ``shear_error``: its share
+        in the deflection of the longest member, one end held, the other guided: over
+        RECT_SHEAR_STOP the card is left, or with ``approx`` G' = k G A / (a b)
+        (Abaqus' transverse shear, the torsion too stiff).  The report states four times that,
+        the bound for a span clamped at both ends (48 E I / (G A L^2)), for the shortest member
+        between joints and supports, or 12 E I / (G A x^2) for a force at x from an end if that is
+        more, and the first for the longest; over RECT_SHEAR_FLAG it is
+        reduced physics.  2-node beams become B32R (_upgrade_section_beams: one B31 between ends
+        held from turning locks), with knot beams where a force acts along them
+        (_plan_rect_knots); against direct-stiffness solutions of random space frames of one to
+        four elements per member they are then within 0.5 %, 0.8 % with a bend of 20 degrees.
+        P1 and P2 keep the deck's n1 (_rect_n1).  Not: a section off its node, a material that is not
+        linear elastic, heat transfer, explicit dynamics.  All of the cards or, unless
+        ``approx``, none; whether it wrote any."""
+        groups = {g[0].uparam("NAME"): g for g in self._material_groups(blocks)}
+        plans: List[Tuple[Block, dict]] = []
+        for i, b in enumerate(blocks):
+            if not any(b is c for c in cards):
+                continue
+            plan = self._rect_card_plan(blocks, i, groups, approx)
+            if isinstance(plan, str):
+                self._rect_refused[id(b)] = plan
+                if not approx:
+                    return False
+            else:
+                plans.append((b, plan))
+        if plans:                       # (no range of the deck may take in what is added from here on)
+            self.geom.nsets.settle(self._deck_ids[0])
+            self.geom.elsets.settle(self._deck_ids[1])
+        self._split_rect_forks([plan for _b, plan in plans])
+        for b, plan in plans:
+            at = next(i for i, x in enumerate(blocks) if x is b)
+            blocks[at:at + 1] = self._rect_card_blocks(b, plan, groups)
+        return bool(plans)
+
+    def _rect_card_plan(self, blocks: List[Block], i: int, groups: Dict[str, List[Block]],
+                        approx: bool) -> Union[dict, str]:
+        """The rectangle of section card ``blocks[i]`` (_plan_rect_beams), or why there is none."""
+        b = blocks[i]
+        label = self._u1_label(b)
+        eids = [e for e in dedup(self.geom.elset((b.param("ELSET") or "").strip())) if e in self.geom.elements]
+        if not eids:
+            return f"{label} names no element"
+        kinds = {self.geom.elements[e][0].upper() for e in eids}
+        odd = sorted(t for t in kinds if not t.startswith(("B2", "B3")) or t.endswith("OS"))
+        if odd:
+            return f"it does not write {odd[0]} elements so"
+        flat = [e in self._planar_elems for e in eids]
+        planar = all(flat)
+        if any(flat) and not planar:
+            return "2-D and 3-D beams share the section"
+        if self._explicit_deck or self.steps.procs & CCX_THERMAL_PROCS:
+            return f"the deck has {'an explicit dynamic' if self._explicit_deck else 'a heat transfer'} step"
+        nodes = {n for e in eids for n in self.geom.elements[e][1]}
+        if set(self._node_normals) & nodes:
+            return "normals redefine the beams' n2 axes"
+        facts = self._beam_card_facts(blocks, i, groups, planar, "ccx's RECT beam")
+        if isinstance(facts, str):
+            return facts
+        extra = [g.keyword for g in groups.get(facts["material"].upper(), [])[1:]
+                 if g.keyword not in U1_MATERIAL_CARDS and
+                 (g.keyword in MATERIAL_OPTION_CARDS or g.keyword in U1_NONLINEAR_CARDS)]
+        if extra:
+            return f"material {facts['material']} has *{extra[0]}: the rectangle has the section's " \
+                   f"stiffness, not its stresses"
+        p, e_mod, g_mod = facts["section"], facts["e"], facts["g"]
+        unread = "its section or material data are not finite numbers"
+        try:
+            given_data = [p.area, p.i11, e_mod, g_mod] + ([] if planar else [p.i22, p.j]) + \
+                [1.0 + abs(pf(x.split(",")[0])) for x in (facts["density"], facts["alpha"]) if x]
+        except ValueError:
+            return unread
+        if not all(1e-100 < x < 1e100 for x in given_data):
+            return unread
+        doubts = [] if planar else \
+            (["its shear centre lies off the centroid, and the rectangle couples no torsion with bending"]
+             if facts["twisted"] else []) + \
+            (["Abaqus computes its torsion constant numerically, which J here only approximates"]
+             if not p.exact_j else []) + \
+            (["its shear centre is not computed here"] if not p.shear_known else [])
+        if doubts and not approx:
+            return "; ".join(doubts)
+        alpha, ia, ib = (0.0, 0.0, p.i11) if planar else principal_section(p)
+        side_b = math.sqrt(12.0 * ib / p.area)
+        side_a = p.area / side_b if planar else math.sqrt(12.0 * ia / p.area)
+        scale = p.area / (side_a * side_b)
+        cubic = all(t.rstrip("H") in ("B23", "B33") for t in kinds)
+        k = 0.0 if cubic else self._SHEAR_FACTORS.get(self._u1_section(b) or "", 1.0)
+        g_rect = g_mod * (k or 100.0) if planar else \
+            g_mod * p.j * 3.0 * (side_a ** 2 + side_b ** 2) / (side_a * side_b) ** 3
+        short, length = self._member_lengths(eids, blocks, False)
+        parts = self._member_lengths(eids, blocks, True)
+        if length <= 0.0:
+            return "an element has zero length"
+
+        def shear_error(g: float) -> float:
+            """The change of 12 E I / (shear stiffness L^2), the shear's share of the deflection of
+            the longest member with one end held and the other guided."""
+            real = 1.0 / (k * g_mod * p.area) if k else 0.0
+            return 12.0 * e_mod * max(ia, ib) / length ** 2 * abs(1.0 / (g * side_a * side_b) - real)
+        error, stiff = shear_error(g_rect), 1.0
+        if error > RECT_SHEAR_STOP and not planar:
+            if not approx:
+                return (f"the rectangle that has its torsion stiffness is "
+                        f"{g_mod * p.area / (g_rect * side_a * side_b):.3g} times too soft in transverse shear "
+                        f"(an open thin-walled section?), which can move the deflections of a member of length "
+                        f"{length:.4g} by {100.0 * error:.3g} %; rerun with --approximate to have the shear right "
+                        f"and the torsion too stiff")
+            stiff = (k or 1.0) * g_mod * p.area / (g_rect * side_a * side_b)
+            g_rect = (k or 1.0) * g_mod * p.area / (side_a * side_b)
+            error = shear_error(g_rect)
+            doubts.append(f"its torsion stiffness is {stiff:.3g} times the section's")
+        warp = 0.0 if planar else ((side_a ** 2 - side_b ** 2) / (side_a ** 2 + side_b ** 2)) ** 2
+        reach = 0.0 if planar else math.sqrt(e_mod * scale * (side_a * side_b) ** 3 / 144.0 *
+                                             3.0 * (side_a ** 2 + side_b ** 2) / (side_a * side_b) ** 3 / g_rect)
+
+        def twist_error(x: float) -> float:
+            """A bound of the share of its twist a member of length ``x`` loses where its ends hold the
+            warping of the rectangle (u = psi y z, psi decaying over ``reach``), as a clamp, a
+            joint or a knot does and Abaqus' beam does not: each takes ``warp * reach`` off the
+            length its torque twists, and a torque spread over the member has twice its mean there
+            (probed: strips of one to 16 elements, the same on each mesh)."""
+            return warp * min(1.0, 4.0 * reach / x)
+        if abs(math.sin(2.0 * alpha)) > 1e-9 and self._gradient_changes(blocks, nodes):
+            return "temperature gradients act on it, which would follow the rectangle's turned axes"
+        given: Vec = (0.0, 0.0, -1.0)
+        if not planar:
+            try:
+                given = beam_section_n1(b)
+            except ValueError:
+                return "its n1 direction does not read as numbers"
+        c, s = math.cos(alpha), math.sin(alpha)
+        dirs: "OrderedDict[Tuple[float, ...], Tuple[Vec, Vec, List[int]]]" = OrderedDict()
+        for e in eids:
+            conn = self.geom.elements[e][1]
+            t = vunit(vsub(self.geom.nodes[conn[-1]], self.geom.nodes[conn[0]]))
+            if len(conn) == 3:
+                off = vsub(self.geom.nodes[conn[1]], self.geom.nodes[conn[0]])
+                if vnorm(vcross(t, off)) > 1e-3 * vnorm(off):
+                    return f"element {e} is curved, and its material axes are straight"
+            g = (not planar and self._onode_n1(e)) or given
+            n2 = vcross(t, g)
+            if vnorm(n2) < 1e-6 * max(vnorm(g), 1e-300):
+                return f"n1 is parallel to the axis of element {e}"
+            n2 = vunit(n2)
+            d = vadd(vscale(vcross(n2, t), c), vscale(n2, s))
+            key = tuple(round(x, 9) + 0.0 for x in t + d)
+            dirs.setdefault(key, (t, d, []))[2].append(e)
+        return {"dirs": [x + (False,) for x in dirs.values()], "a": side_a, "b": side_b, "scale": scale, "planar": planar,
+                "g": g_rect, "facts": facts, "lengths": (short, length), "doubts": doubts,
+                "errors": (error * length ** 2 * max(4.0 / short ** 2, 1.0 / parts[0] ** 2), 4.0 * error),
+                "warp": warp, "twists": (twist_error(min(short, 4.0 * parts[0])), twist_error(length)), "stiff": stiff != 1.0,
+                "cubic": not k, "turn": math.degrees(alpha)}
+
+    def _split_rect_forks(self, plans: List[dict]) -> None:
+        """Two beams that leave a node side by side, within 20 degrees and with like section axes,
+        get one expansion from ccx there (gen3dnor), whose shared section holds them far too
+        stiff (probed: a fork of 11 degrees moved 20 % too little), however they are numbered;
+        so do two in one line with a bend there, which is 0.8 % off at 20 degrees (left as it
+        is up to 8, RECT_BEND: an arc of many elements; but not where a third beam makes the node
+        a knot, 1.4 % off at 2 degrees).  One of them has its
+        rectangle described by its other axis instead (a and b change places, n1 is the old n2):
+        the same beam, which ccx then joins to the other by a rigid knot (exact)."""
+        axes = {e: (t, d) for plan in plans for t, d, members, _turned in plan["dirs"] for e in members}
+        at: Dict[int, List[Tuple[int, float]]] = {}         # node -> its beams, 1 (or -1) leaving (entering) it
+        for e in axes:
+            conn = self.geom.elements[e][1]
+            at.setdefault(conn[0], []).append((e, 1.0))
+            at.setdefault(conn[-1], []).append((e, -1.0))
+        # (other shells and beams at a node make it a knot, as a third beam does)
+        crowd = {n for e, (typ, conn) in self.geom.elements.items() if e not in axes and
+                 not ccx_type(typ).startswith(("C3D", "MASS", "SPRING", "DASHPOT")) for n in conn if n in at}
+        near = 0.93                                         # (ccx: 0.939693)
+        turned: set = set()
+        for n, es in at.items():
+            line = 0.999962 if len(es) > 2 or n in crowd else RECT_BEND      # (ccx: in one line)
+            for i, (e, way) in enumerate(es):
+                t, d = axes[e]
+                if any((c > near or -line < c < -near) and abs(vdot(d, axes[x][1])) > near
+                       for x, other in es[:i] for c in [way * other * vdot(t, axes[x][0])]):
+                    axes[e] = (t, vcross(t, d))
+                    turned.add(e)
+        for plan in plans if turned else ():
+            dirs = []
+            for t, d, members, _turned in plan["dirs"]:
+                dirs += [(t, x, m, f) for x, m, f in (
+                    (d, [e for e in members if e not in turned], False),
+                    (vcross(t, d), [e for e in members if e in turned], True)) if m]
+            plan["dirs"] = dirs
+
+    def _member_lengths(self, eids: List[int], blocks: List[Block], loads: bool) -> Tuple[float, float]:
+        """The shortest and the longest length of a run of the beams ``eids`` that goes on through
+        nodes where only two of them meet, at up to 8 degrees, without a *BOUNDARY (but one
+        that every node has) or, with ``loads``, a *CLOAD.  (0, 0) where an element has no
+        length."""
+        at: Dict[int, List[int]] = {}
+        mine = set(eids)
+        for e, (_t, conn) in self.geom.elements.items():
+            for n in (conn[0], conn[-1]) if e in mine else conn:
+                at.setdefault(n, []).append(e)
+        for _t, x, y in self._conn.values():
+            for n in (x, y):
+                if n is not None:
+                    at.setdefault(n, []).append(-1)
+        given: Dict[int, set] = {n: set() for e in eids for n in self.geom.elements[e][1]}
+        forced: set = set()
+        for b in blocks:
+            if b.keyword == "BOUNDARY":
+                for ns, ds, _m in self._bc_records(b, rot=True):
+                    for n in ns:
+                        if n in given:
+                            given[n].update(d for d in ds if d <= 6)
+            elif b.keyword == "CLOAD" and loads:
+                forced.update(n for rec in merged_data_records(b) for n in self._resolve_nodes(rec[0].strip()))
+        plane = set.intersection(*given.values())       # (a frame held in its plane at every node)
+        held = {n for n, ds in given.items() if ds - plane} | forced
+
+        def axis(e: int) -> Vec:
+            conn = self.geom.elements[e][1]
+            return vsub(self.geom.nodes[conn[-1]], self.geom.nodes[conn[0]])
+        root = {e: e for e in eids}
+
+        def find(e: int) -> int:
+            while root[e] != e:
+                root[e] = root[root[e]]
+                e = root[e]
+            return e
+        for n, es in at.items():
+            if len(es) == 2 and es[0] != es[1] and mine.issuperset(es) and n not in held:
+                u, v = axis(es[0]), axis(es[1])
+                if abs(vdot(u, v)) > RECT_BEND * vnorm(u) * vnorm(v):
+                    root[find(es[0])] = find(es[1])
+        total: Dict[int, float] = {}
+        for e in eids:
+            size = vnorm(axis(e))
+            if size == 0.0:
+                return 0.0, 0.0
+            total[find(e)] = total.get(find(e), 0.0) + size
+        return min(total.values()), max(total.values())
+
+    def _rect_card_blocks(self, b: Block, plan: dict, groups: Dict[str, List[Block]]) -> List[Block]:
+        """The cards of _plan_rect_beams in the place of section card ``b``, with its report."""
+        label, facts, planar = self._u1_label(b), plan["facts"], plan["planar"]
+        mat, elset, scale = facts["material"], (b.param("ELSET") or "").strip(), plan["scale"]
+        out: List[Block] = []
+        name = self._u1_name(f"ABQ2CCX_RECT_{(mat or 'GENERAL')[:60]}")
+        e_mod, g = short_real(facts["e"] * scale, 12), short_real(plan["g"], 12)
+        out += [mkblock("MATERIAL", [("NAME", name)]),
+                mkblock("ELASTIC", [("TYPE", "ENGINEERING CONSTANTS")],
+                        [f"{e_mod}, {e_mod}, {e_mod}, 0., 0., 0., {g}, {g}", g])]
+        if facts["density"]:
+            out.append(mkblock("DENSITY", [], ["%.12g" % (pf(facts["density"].split(",")[0]) * scale)]))
+        elif self._zero_density:                    # (_plan_massless_materials)
+            out.append(mkblock("DENSITY", [], ["0."]))
+        for g_card in groups[mat.upper()][1:] if mat else []:
+            if g_card.keyword in ("EXPANSION", "DAMPING"):
+                out.append(deepcopy(g_card))
+        if not mat and facts["expansion"]:
+            zero = b.param("ZERO")
+            out.append(mkblock("EXPANSION", [("ZERO", zero)] if zero else [], [facts["alpha"]]))
+        many = len(plan["dirs"]) > 1
+        for t, d, members, turned in plan["dirs"]:
+            a, z = (plan["b"], plan["a"]) if turned else (plan["a"], plan["b"])
+            size = f"{short_real(a, 12)}, {short_real(z, 12)}"
+            target = elset
+            if many:
+                target = self._u1_name("ABQ2CCX_RECT")
+                self.geom.elsets[target] = members
+            for e in members:
+                self._rect_n1[e] = (0.0, 0.0, -1.0) if planar else self._onode_n1(e) or beam_section_n1(b)
+                self.geom.onodes.pop(e, None)       # (the section's n1 below holds its direction)
+                self._rect_beams.append(e)
+                self._rect_axes[e] = (t, d)
+                self._rect_warp[e] = plan["warp"]
+            axes = self._u1_name("ABQ2CCX_RECT_AXES")
+            keep = [("ELSET", target), ("MATERIAL", name), ("SECTION", "RECT"), ("ORIENTATION", axes)]
+            out.append(mkblock("ORIENTATION", [("NAME", axes), ("SYSTEM", "RECTANGULAR")],
+                               [", ".join(short_real(x, 12) for x in t + d)]))
+            out.append(mkblock("BEAM SECTION", keep, [size, ", ".join(short_real(x, 12) for x in d)]))
+            self._rect_cards.add(id(out[-1]))
+        self._note_dropped_params(b, ("ELSET", "MATERIAL", "SECTION", "DENSITY", "ZERO"))
+        what = "E A, E I11 and k G A" if planar else "E A, E I11 and E I22" if plan["stiff"] else \
+            "E A, E I11, E I22 and G J"
+        self.report.warn(
+            f"{label} (ELSET={elset}) -> ccx's own beam with SECTION=RECT, {plan['a']:.4g} x {plan['b']:.4g}, "
+            + f"and an elastic material ({name}: E times {scale:.4g}, nu = 0, its own G) with the section's "
+              f"stiffnesses {what} and its mass"
+            + f": ccx has no such section, and its U1 beam element cannot be used ({self._u1_refused}). The "
+              f"displacements, frequencies and section forces are the beam's; S and E are those of the "
+              f"rectangle, not of the section (do not judge the strength by them)."
+            + (f" The rectangle lies along the section's principal axes, {plan['turn']:.4g} degrees from n1 towards "
+               f"n2, and ccx's section forces (SF, SM) are in those axes, not in n1 and n2."
+               if abs(plan["turn"]) > 1e-6 else "")
+            + (f" On {sum(len(x[2]) for x in plan['dirs'] if x[3])} element(s) that meet another within "
+               f"20 degrees they are turned by 90 degrees more (the rectangle is given by its other axis, or "
+               f"ccx would join the two)." if any(x[3] for x in plan["dirs"]) else ""), once=True, at=b)
+        def percent(x: float) -> str:
+            return f"{100.0 * x:.{0 if x > 0.1 else 1}f} %"
+        short, long = plan["lengths"]
+        worst, middle = plan["errors"]
+        if worst > RECT_SHEAR_FLAG:
+            near = f"a member loaded close to a support, or its shortest one (length {short:.4g})"
+            self.report.warn(f"{label} (ELSET={elset}) as a rectangle: its transverse shear stiffness is not the one "
+                             f"Abaqus gives the section{' (none: a cubic beam)' if plan['cubic'] else ''}. The "
+                             f"deflections of its longest member between two joints or supports (length {long:.4g}), "
+                             f"loaded in the middle, can change by up to {percent(middle)}; those of {near} "
+                             + (f"by up to {percent(worst)}" if worst <= RECT_FIGURE else
+                                "can be far off, as shear governs over such lengths")
+                             + ". These are bounds, for ends clamped on both sides; most beams stay far below "
+                               "them. Natural frequencies change too, the higher ones more.", once=True, at=b)
+            self._reduces("beam section as a rectangle (another transverse shear stiffness)")
+        worst, least = plan["twists"]
+        near_twist = f"one twisted close to a support, or its shortest one (length {short:.4g}),"
+        if worst > RECT_SHEAR_FLAG:
+            self.report.warn(f"{label} (ELSET={elset}) as a rectangle: clamps, joints and knots hold the warping of "
+                             f"ccx's section, which Abaqus' beam leaves free, so its members twist less: its longest "
+                             f"one between two joints or supports (length {long:.4g}), loaded far from its ends, by "
+                             f"up to {percent(least)}, {near_twist} "
+                             + (f"by up to {percent(worst)}" if worst <= RECT_FIGURE else
+                                "far less, as the hold reaches over such lengths")
+                             + ". These are bounds; most beams stay far below them.", once=True, at=b)
+            self._reduces("beam section as a rectangle (its warping held at joints and supports)")
+        if plan["doubts"]:
+            self.report.warn(f"[APPROX] {label} (ELSET={elset}) as a rectangle although {'; '.join(plan['doubts'])}: "
+                             f"the torsion differs from Abaqus'. Verify.", once=True, at=b)
+        return out
+
+    def _beam_card_facts(self, blocks: List[Block], i: int, groups: Dict[str, List[Block]],
+                         planar: bool, who: str) -> Union[dict, str]:
+        """What section card ``blocks[i]`` (_u1_section) gives its beams: the BeamSection, E, G,
+        nu, the density, whether the material expands with temperature, the material's name (""
+        for a general section) and whether its shear centre lies off the centroid; or why
+        ``who`` ("U1", "ccx's RECT beam") cannot have it."""
         b = blocks[i]
         label = self._u1_label(b)
         sec = self._u1_section(b) or ""
         recs = [[x.strip() for x in r] for r in merged_data_records(b)]
         for k in ("OFFSET1", "OFFSET2", "ORIENTATION", "DEPENDENCIES", "TAPER"):
             if b.has(k):
-                return f"{label} has {k}, which U1 cannot take"
+                return f"{label} has {k}, which {who} cannot take"
         p = beam_section_properties(sec, recs)
         if isinstance(p, str):
             return f"{label}: {p}"
@@ -22491,16 +23179,16 @@ class _Mesh:
                 if nb.keyword == "SHEAR CENTER" and sec == "GENERAL":
                     p.s1, p.s2 = off                # (any general section may have it)
                 elif nb.keyword != "SHEAR CENTER" and any(abs(x) > 1e-6 * size for x in off):
-                    return f"a *{nb.keyword} moves a section off the beam axis, which U1 cannot"
+                    return f"a *{nb.keyword} moves a section off the beam axis, which {who} cannot"
         if math.hypot(p.c1, p.c2) > 1e-6 * size:     # (the given digits of a centroid)
             return (f"{label}: the beam node is not at the section's centroid (offset "
-                    f"{p.c2:.4g} along n2), and U1 has no offset")
+                    f"{p.c2:.4g} along n2), and {who} has no offset")
         # Abaqus measures the torque about the shear centre: off the centroid it couples
-        # torsion with bending in space, which U1 cannot (a 2-D model has no torsion)
+        # torsion with bending in space, which neither beam does (a 2-D model has no torsion)
         twisted = not planar and p.shear_known and math.hypot(p.s1 - p.c1, p.s2 - p.c2) > 1e-6 * size
         # the material: E, nu (G for the general section) and the density
         density: Optional[str] = None
-        expansion = False
+        expansion, alpha = False, ""
         if b.keyword == "BEAM SECTION":
             mat = (b.param("MATERIAL") or "").strip()
             group = groups.get(mat.upper())
@@ -22511,7 +23199,7 @@ class _Mesh:
             typ = (elastic[0].param("TYPE") or "ISOTROPIC").strip().upper() if elastic else ""
             if len(elastic) != 1 or typ not in ("ISO", "ISOTROPIC") or len(rows) != 1:
                 return (f"material {mat} is not one isotropic, temperature-independent *ELASTIC "
-                        f"(U1 takes no other)")
+                        f"({who} takes no other)")
             try:
                 e_mod = pf(rows[0][0])
                 nu = pf(rows[0][1]) if len(rows[0]) > 1 and rows[0][1].strip() else 0.0
@@ -22537,12 +23225,31 @@ class _Mesh:
             except ValueError:
                 return f"{label}: E, G do not read as numbers"
             e_mod, g_mod = (vals + [0.0, 0.0])[:2]
+            if planar and g_mod <= 0:               # (not used in a plane, so often blank)
+                g_mod = e_mod / 2.0
             nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else 0.0
             expansion = len(vals) > 2 and vals[2] != 0.0
+            alpha = lines[0][2] if expansion else ""
             density = b.param("DENSITY")
         if e_mod <= 0 or g_mod <= 0:
             return f"{label}: Young's and shear moduli must be positive"
-        if expansion and thermal:
+        return {"section": p, "e": e_mod, "g": g_mod, "nu": nu, "density": density, "expansion": expansion,
+                "alpha": alpha, "material": mat, "twisted": twisted}
+
+    def _u1_card_plan(self, blocks: List[Block], i: int, eids: List[int],
+                      groups: Dict[str, List[Block]], planar: bool,
+                      thermal: bool, accept: bool) -> Union[dict, str]:
+        """The U1 plan of section card ``blocks[i]`` over its elements ``eids``: the ccx cards
+        (material copy, one *BEAM SECTION per n1 direction) and what the loads need (the mass
+        per length); or why the card cannot be U1."""
+        b = blocks[i]
+        label = self._u1_label(b)
+        facts = self._beam_card_facts(blocks, i, groups, planar, "U1")
+        if isinstance(facts, str):
+            return facts
+        p, e_mod, g_mod, nu = facts["section"], facts["e"], facts["g"], facts["nu"]
+        density, mat, twisted = facts["density"], facts["material"], facts["twisted"]
+        if facts["expansion"] and thermal:
             return ("the beams' material expands with temperature and the deck sets temperatures: "
                     "ccx 2.23 gets U1's thermal strain wrong (n times too large on n elements)")
         # the Poisson's ratio of U1's material: G (I11 + I22) = G J (3-D), as given (2-D)
@@ -22563,7 +23270,7 @@ class _Mesh:
                         "section), which J here only approximates"] if not p.exact_j else []
                 why += ["its shear centre, which Abaqus takes the torque about, is not computed "
                         "here"] if not p.shear_known else []
-                if not self._approx:
+                if not accept:
                     return (f"{label}: {'; '.join(why)}; rerun with --approximate to accept "
                             f"that")
                 approx = "; ".join(why)
@@ -33176,7 +33883,9 @@ class _Dofs:
         4-1 element cantilevers).  A deck with an explicit step, whose solver stops on knot
         beams, is warned.  Left alone: knots, nodes with a *TRANSFORM
         (_plan_transformed_rotations), reference nodes, decks whose mechanical steps are all
-        *DYNAMIC ones.  Runs after the planners that add knot beams or fill _untr."""
+        *DYNAMIC ones; U1 beams, whose rotations are DOFs 4-6 of their own about any axis, and on
+        which ccx drops a moment at a node with a *TRANSFORM without a message (probed).  Runs
+        after the planners that add knot beams or fill _untr."""
         self._sect_axes, self._still_knots = {}, set()
         if getattr(self.opt, "solid_dof", False) or not self._mechanical:
             return
@@ -33184,7 +33893,7 @@ class _Dofs:
             return
         beams_at: Dict[int, List[int]] = {}
         for e, (typ, conn) in self.geom.elements.items():
-            if ccx_type(typ) in ("B31", "B31R", "B32", "B32R"):
+            if ccx_type(typ) in ("B31", "B31R", "B32", "B32R") and e not in self._u1:
                 for m in conn:
                     beams_at.setdefault(m, []).append(e)
         own = set(beams_at) - set(self._transformed) - set(self._knots) - set(self._rb_rot) - \
@@ -46332,7 +47041,10 @@ class _Loads:
                 (_turned_midside_weights, as _midside_records does).  Not on the node's DOFs in
                 ``driven`` or ``skip``."""
                 kinds: set = set()
+                free = self._rect_mids()
                 for a, c, m, frac in self._between():
+                    if m in free:
+                        continue
                     frames = self._turned_frames(a, c, m)
                     if frames is None:
                         rows = [(d, [(1.0 - frac, (a, d)), (frac, (c, d))], True) for d in range(1, 7)
@@ -47330,19 +48042,20 @@ class _Loads:
                 g = [g[0], label] + g[2:]
                 self.report.note("*DLOAD BR / BZ on axisymmetric elements (the radial / axial body "
                                  "force) -> BX / BY, ccx's radial and axial directions there.", once=True)
-            if label == "GRAV" and self._u1:
-                # ccx's GRAV stops on U1 ('no body forces'): its share becomes nodal forces,
-                # the line stays for the other elements (on a set of their own)
-                eids = self._load_elements(g[0]) if g[0] else list(self.geom.elements)
-                u1 = [e for e in eids if e in self._u1]
-                if u1:
-                    lines_u1 = [([c[0], c[-1]], "line", self._u1[e]["mass"], False,
-                                 self._u1[e]["planar"], None, None)
-                                for e in u1 for c in [self.geom.elements[e][1]]]
-                    side += self._to_nodal_forces(b, "DLOAD", g, lines_u1, None)
-                    if g[0].upper() not in self._u1_rest:
-                        continue
-                    g = [self._u1_rest[g[0].upper()]] + g[1:]
+            if label in ("GRAV", "CENTRIF") and self._u1:
+                # ccx stops on either in a model with U1 beams, on any elements: nodal forces
+                # (_u1_mass_obstacle; on U1 beams GRAV only: _u1_load_obstacle)
+                eids = [e for e in dedup(self._load_elements(g[0]) if g[0] else list(self.geom.elements))
+                        if e in self.geom.elements]
+                items = [([c[0], c[-1]], "line", self._u1[e]["mass"], False, self._u1[e]["planar"], None, None)
+                         for e in eids if e in self._u1 for c in [self.geom.elements[e][1]]]
+                rest = [e for e in eids if e not in self._u1]
+                lost = [e for e in rest if e not in self._u1_masses]
+                items += [x for x in map(self._u1_masses.get, rest) if x is not None]
+                side += self._to_nodal_forces(b, "DLOAD", g, items, None if not lost else
+                                              f"ccx stops on it in a model with U1 beams, and the mass "
+                                              f"of element {lost[0]} is not known here")
+                continue
             # surface elements on the line (no element set: the whole model) are not in the ccx
             # mesh: a pressure or a body force on them (BX / BY / BZ: per unit area there, Abaqus
             # 2017 general surface element library) becomes nodal forces, a mass-proportional
@@ -48248,7 +48961,7 @@ class _Loads:
                 if label == "ROTA":
                     if rho:
                         plan["items"].append(item[:2] + (item[2] * rho,) + item[3:])
-                elif centrif:
+                elif centrif and not self._u1:         # (ccx stops on a CENTRIF beside U1 beams)
                     groups.setdefault(centrif, []).append(e)
                     nodal[e] = item[:2] + (cent,) + item[3:]
                 else:
@@ -48741,7 +49454,8 @@ class _Loads:
             if any(k not in self.geom.nodes for k in conn):
                 return [], f"beam {e} has an undefined node"
             nodes = [conn[0], conn[-1]] + ([conn[1]] if len(conn) == 3 else [])
-            n1 = (0.0, 0.0, -1.0) if self._planar_beams else self._beam_n1.get(e)
+            # (a section written as a rectangle: the deck's n1, not the rectangle's turned one)
+            n1 = (0.0, 0.0, -1.0) if self._planar_beams else self._rect_n1.get(e) or self._beam_n1.get(e)
             if label in ("P1", "P2"):
                 if self._has_normal:
                     return [], "the deck's *NORMAL cards redefine the beams' local axes"
@@ -49406,7 +50120,9 @@ class _Loads:
                           "the given magnitude at one level to zero at the zero-pressure level, zero "
                           "above it)")
         elif base == "GRAV":
-            what, lack = "gravity (GRAV) on U1 beams", "ccx stops on GRAV on U1 elements"
+            what, lack = "gravity (GRAV) in a model with U1 beams", "ccx stops on GRAV beside a U1 element"
+        elif base == "CENTRIF":
+            what, lack = "CENTRIF in a model with U1 beams", "ccx stops on CENTRIF beside a U1 element"
         elif base == "ROTA":
             what, lack = ("rotary accelerations (ROTA: -rho alpha n x (x - x0) per unit volume)",
                           "ccx has no such load")
@@ -53307,6 +54023,7 @@ class _Loads:
           step only gets a warning: the massless knot beams stop ccx's explicit solver."""
         if not self._rot_nodes:
             return
+        own = self._u1_nodes()      # (rotations of their own, which OP=NEW releases: no knots)
         planar = self._boundary_dofs([mkblock("BOUNDARY", data=self._planar_bc[1:])]) \
             if self._planar_bc else set()
         state = set(planar)                        # (node, DOF) pairs in effect
@@ -53358,8 +54075,10 @@ class _Loads:
                         "after it)")
                     dropped.append(k + 1)
                 else:
-                    removing.append(k + 1)
-                    knots |= (built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])
+                    broken = ((built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])) - own
+                    if broken or not own:
+                        removing.append(k + 1)
+                    knots |= broken
             state = given[k] if new[k] else state | given[k]
             if procs[k] != "DYNAMIC":               # a *DYNAMIC step makes knots instead
                 built |= rotations(state)
@@ -53396,7 +54115,8 @@ class _Loads:
             by_node: Dict[int, set] = {}
             for n, d in pairs:
                 by_node.setdefault(n, set()).add(d)
-            pairs |= {(m, d) for a, c, m, _s in self._between()
+            free = self._rect_mids()
+            pairs |= {(m, d) for a, c, m, _s in self._between() if m not in free
                       for d in by_node.get(a, set()) & by_node.get(c, set())}
         return pairs
 
@@ -62663,8 +63383,16 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._u1: Dict[int, dict] = {}
         self._u1_cards: Dict[int, List[str]] = {}
         self._u1_damping: Dict[str, Block] = {}  # a U1 copy's *DAMPING (_u1_lines): its line there
-        self._u1_rest: Dict[str, str] = {}
+        self._u1_masses: Dict[int, Optional[tuple]] = {}
         self._u1_refused: Optional[str] = None
+        # ids of the *BEAM SECTION cards _plan_rect_beams wrote for section cards, and why it
+        # did not (id(section card) -> reason)
+        self._rect_cards: set = set()
+        self._rect_refused: Dict[int, str] = {}
+        self._rect_beams: List[int] = []           # its elements (_upgrade_section_beams)
+        self._rect_axes: Dict[int, Tuple[Vec, Vec]] = {}       # ... along each, and the rectangle's n1
+        self._rect_warp: Dict[int, float] = {}     # ... and what holding its warping can cost (RECT_WARP)
+        self._rect_n1: Dict[int, Vec] = {}         # ... and the n1 the deck gives each (_beam_lines)
         self._u1_node_set: Optional[set] = None    # (_u1_nodes)
         self._u1_taken: set = set()                # names given to U1 sets and materials
         self._u1_pairs: Optional[set] = None       # the U1 elements' end-node pairs (lazy)
@@ -62942,7 +63670,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         if id(b) in self._dp_unused:                  # _plan_deformation_plasticity
             return self._commented(b, self._dp_unused[id(b)], reduces=False)
         if kw not in self._U1_OPTIONS and kw not in ("BEAM SECTION", "BEAM GENERAL SECTION"):
-            self.emit.u1_last = False            # (handle_beam_section_option)
+            self.emit.u1_last = self.emit.rect_last = False      # (handle_beam_section_option)
         name = self._HANDLERS.get(kw) or \
             ("handle_beam_section_option" if kw in self._U1_OPTIONS else None)
         if name:
@@ -63243,8 +63971,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_rigid(blocks)                # rigid elements / analytical surfaces -> skins
         self._find_planar_elements()            # before the beam upgrades below retype them
         self._plan_pretension_cuts(blocks)      # before the beam upgrades and _plan_pretension_twins
-        self._upgrade_section_beams(blocks)
         self._plan_u1_beams(blocks)
+        self._upgrade_section_beams(blocks)     # after it: its rectangles
+        self._plan_rect_knots(blocks)
+        self._warn_rect_modes(blocks)
         self._plan_truss_copies(blocks)         # after U1 and the pre-tension cuts
         self._plan_pretension_knots(blocks)     # after U1 (its beams need none); not planar
         self._plan_plastic_shells(blocks)       # plastic sections (--approximate: layered)
