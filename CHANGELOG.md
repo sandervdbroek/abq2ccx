@@ -40,7 +40,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   have no density). A braced post: 0.5033 and 10.066 Hz and a factor of 8.996 (by hand 0.5033,
   10.066 and 9), before 0, 0.01 Hz and 0.97. Some truss models with several `NLGEOM` steps that
   stopped (exit 201) now run. The same after a
-  `*BASE MOTION`, where such an `OP=NEW` also left the static steps after it to round-off (flagged): they
+  `*BASE MOTION` (unless an `OP=NEW` behind it changes which DOFs are held: then all stay), where such an `OP=NEW` also left the static steps after it to round-off (flagged): they
   now equal an exact pin-jointed solution. Checks `truss_op_new`, `ssd_load_case`.
 * **Lines on empty sets** (`*BOUNDARY`, `*CLOAD`, `*DLOAD`, ...) leave the converted deck before the
   passes that repair it, not after them. Beside trusses a later step's prescribed displacement came

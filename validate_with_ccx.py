@@ -2455,7 +2455,11 @@ def ssd_load_case_checks(ccx, env, tmp):
                   ("acceleration",), 1, []))
     held = SSD_TRUSSES[SSD_TRUSSES.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
     load = "*CLOAD\n5, 3, 1.\n"
-    cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", SSD_TRUSSES + freq + end, swing,
+    # (the trusses in an order in which ccx is 2 % off with that OP=NEW, on macOS)
+    listed = SSD_TRUSSES[SSD_TRUSSES.index("1, 1, 5\n"):SSD_TRUSSES.index("*NSET, NSET=NP")]
+    mixed = SSD_TRUSSES.replace(listed, "".join(f"{k}, {ends}\n" for k, ends in enumerate(
+        ("3, 6", "5, 6", "3, 5", "1, 6", "1, 5", "4, 5", "2, 5", "2, 6"), 1)))
+    cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", mixed + freq + end, swing,
                   swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
                   ("displacement", "acceleration"), 2, []))
     cases.append(("trusses_release_", "trusses", "a force's, a static step with OP=NEW that releases a support and one to 0.03",

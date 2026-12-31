@@ -8806,6 +8806,37 @@ def test_base_motion_before_op_new_in_truss_models():
         for d in (1, 3):
             body, reduced, _ = _base_run(start.replace("Motion, dof=2", f"Motion, dof={d}") + static.format(new) + value, ver)
             assert "ABQ2CCX_ZERO" not in body and not reduced, d
+        # one that gives every support again is no OP=NEW for ccx: nothing to shield or flag
+        for step in (static.format(new), freq.format(new)):
+            body, reduced, _ = _base_run(start.replace("5, 1, 1\n", "") + step + value, ver)
+            assert body.upper().count("*BOUNDARY, OP=NEW") == 0 and not reduced, step
+
+
+def test_op_new_in_truss_models_stays_where_one_behind_a_base_motion_changes_the_supports():
+    # after an acceleration ccx keeps a support in its direction that an OP=NEW releases until a later one takes it: that one
+    # stays though it "gives every support again" (probed, 2.23 and 2.24: the static step right with it, 42 % off without)
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    ssd = BASE_STEPS["ssd"].replace("3, 2, 1.", "5, 3, 1.")
+    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"
+    static = "*Step\n*Static\n{}*Cload\n5, 3, 1.\n*End Step\n"
+    for ver in ("2.23", "2.24"):
+        def kept(*steps, held="5, 1, 1\n"):
+            body = _base_run(BASE_TRUSS + held + freq.format("") + "".join(steps), ver)[0].upper()
+            return [k for k, x in enumerate(re.split(r"\n\*STEP", body)) if "*BOUNDARY, OP=NEW" in x], body
+        moved = base.format("1.", 1, "ACCELERATION")
+        for release in (static.format(new), freq.format(new)):
+            assert kept(moved, release, static.format(new))[0] == [3, 4]
+            assert kept(moved, release, freq.format(""), static.format(new))[0] == [3, 5]
+        # the first OP=NEW gives the same supports, the second releases one: the acceleration of 0 before the first also shields
+        # the trusses from the second (probed: with the first dropped the last step gets modes near 0 Hz)
+        same = static.format(new + "5, 1, 1\n")
+        steps, body = kept(base.format("1.", 2, "DISPLACEMENT"), ssd, same, freq.format(new))
+        assert steps == [4, 5] and (BASE_ENDS + BASE_ZERO.format(2, "ACCELERATION")).upper() in body
+        # one that adds a support changes the order the later base motions read: it and the others stay, with the flag
+        assert kept(moved, static.format(new + "5, 1, 1\n"), static.format(new + "5, 1, 1\n"), held="")[0] == [3, 4]
+        # before the base motion a release does no harm to those after it; the same supports only: none stays
+        assert kept(static.format(new), freq.format(""), moved, static.format(new))[0] == [2]
+        assert kept(moved, same, same)[0] == []
 
 
 def test_op_new_ends_a_base_motion_on_a_total_time_amplitude():

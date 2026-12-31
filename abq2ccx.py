@@ -53314,7 +53314,8 @@ class _Loads:
         deletes it for the rest of the run: linear static steps stay right (the turn takes no
         load), NLGEOM ones may stop (exit 201, probed), *FREQUENCY finds modes of 0 Hz and *BUCKLE factors near 1, without a message (probed on
         2.23 and 2.24: T2D2, T3D2, T3D3).  The first rule holds there too, also after
-        a *BASE MOTION, which makes more of ccx's own conditions ordinary ones that OP=NEW deletes
+        a *BASE MOTION (where no OP=NEW behind it changes which DOFs are held), which makes more of
+        ccx's own conditions ordinary ones that OP=NEW deletes
         (BaseMotionEnds; probed against an exact pin-jointed solution: right with OP=NEW dropped,
         a matter of round-off with it); a step that does remove BCs keeps OP=NEW
         (_warn_truss_turns)."""
@@ -53366,8 +53367,19 @@ class _Loads:
         removing: List[int] = []
         knots: set = set()
         kept_turn: List[int] = []   # the steps whose OP=NEW is dropped for the trusses alone
+        # not where an OP=NEW behind a *BASE MOTION changes which DOFs are held: the ones that do not
+        # then act on the steps after it all the same.  After an acceleration ccx keeps a support that
+        # OP=NEW releases until a later OP=NEW takes it, and the acceleration of 0 that BaseMotionEnds
+        # writes before one shields the trusses from those after it (probed: a support still held, a
+        # static step 42 % off; three modes near 0 Hz)
+        moved = mixed = False
+        now = set(state)
+        for k, step in enumerate(self.steps):
+            moved = moved or any(b.keyword == "BASE MOTION" for b in step.cards)
+            mixed = mixed or moved and new[k] and written(now) != written(given[k])
+            now = set(given[k]) if new[k] else now | given[k]
         for k, cards in enumerate(steps):
-            if new[k] and k and (built or trusses):
+            if new[k] and k and (built or trusses and not mixed):
                 again = written(state) <= given[k]
                 if again and k + 1 in self._restore_pairs:
                     # the restore's OP=NEW (the step's own cards have none, maybe no card at
