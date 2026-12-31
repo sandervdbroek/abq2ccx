@@ -45382,6 +45382,14 @@ class _Loads:
                                  f"limit up to 100, ccx's default, becomes 1000, a larger one ten times itself; not in steps with "
                                  f"DIRECT. It changes no result, but a step that would have ended at a small INC on purpose "
                                  f"runs on.", once=True)
+        if proc == "DYNAMIC" and self._dynamic_cap(proc_block)[1]:
+            # (the cap's increments come on top of those the deck allows: a run that ended before does now)
+            try:
+                inc = int(float(params.get("INC") or 100))
+            except ValueError:
+                inc = 100
+            most = min(inc + (200 if self._dynamic_cap(proc_block)[0] == "TRANSIENT FIDELITY" else 20), 2147483647)
+            params["INC"] = str(max(inc, most))
         if proc == "VISCO":                         # (handle_visco writes the capped card)
             self._visco_capped = (proc_block, self._creep_visco(proc_block, params))
         if proc == "DYNAMIC" and proc_block is not None and "AMPLITUDE" not in params and \
@@ -51498,6 +51506,29 @@ class _Loads:
                                     f"ccx counterpart; commented out. {why}",
                                  f"*{b.keyword} step (no ccx counterpart)")
 
+    def _dynamic_cap(self, b: Optional[Block]) -> Tuple[str, str]:
+        """(the APPLICATION of an implicit *DYNAMIC card, Abaqus' default for it included; the maximum
+        increment to write where the card gives none, or "").  Abaqus' default is the period / 100
+        for TRANSIENT FIDELITY (the default without contact in the model), / 10 for MODERATE
+        DISSIPATION (the default with contact) and the period for QUASI-STATIC (2017 Keywords *DYNAMIC;
+        Abaqus 2026 runs: 0.01, 0.1 and no limit, a longer initial increment cut to it); ccx has none.
+        Not with DIRECT, nor where the period does not read."""
+        if b is None or b.has("EXPLICIT"):
+            return "", ""
+        app = b.uparam("APPLICATION") or ("MODERATE DISSIPATION" if self._out_contact["abaqus"] else "TRANSIENT FIDELITY")
+        parts = {"MODERATE": 10.0, "TRANSIENT": 100.0}
+        n = next((v for k, v in parts.items() if app.startswith(k)), 0.0)
+        recs = merged_data_records(b)
+        if not n or b.has("DIRECT") or b.has("DIRECT USER CONTROL") or not recs:
+            return app, ""
+        rec = recs[0] + [""] * 4
+        try:
+            period = pf(rec[1]) if rec[1] else 0.0
+            given = pf(rec[3]) if rec[3] else 0.0
+        except ValueError:
+            return app, ""
+        return app, short_real(period / n, 12) if period > 0.0 and given == 0.0 else ""
+
     def handle_dynamic(self, b: Block) -> List[str]:
         """``*DYNAMIC``: ccx runs implicit (HHT-alpha) and explicit (``EXPLICIT``, central
         difference) direct integration natively; its card knows only EXPLICIT, DIRECT,
@@ -51505,7 +51536,9 @@ class _Loads:
         note (``DIRECT USER CONTROL`` = ccx DIRECT: a fixed, user-given increment); the
         data line (initial increment, period, min, max) has the same layout in both.  An
         explicit step in a deck with circular-section beams gets a maximum increment
-        (_circ_explicit_increment)."""
+        (_circ_explicit_increment), an implicit one without a maximum increment Abaqus' default
+        (_dynamic_cap)."""
+        app, cap = self._dynamic_cap(b)
         keep: "OrderedDict[str, Optional[str]]" = OrderedDict()
         for k, v in b.params.items():
             if k in ("EXPLICIT", "DIRECT"):
@@ -51536,7 +51569,23 @@ class _Loads:
                 self._reduces("adiabatic heating (*DYNAMIC, ADIABATIC)")
             else:
                 self.report.note(f"*DYNAMIC parameter {k} dropped (Abaqus-only).", once=True)
+        if app.startswith("MODERATE") and not b.has("APPLICATION") and "ALPHA" not in b.params:
+            keep["ALPHA"] = "-0.3333"
+            self.report.note("*DYNAMIC without APPLICATION in a model with contact -> ALPHA=-0.3333: Abaqus' default "
+                             "is APPLICATION=MODERATE DISSIPATION there, whose numerical damping this is ccx's "
+                             "nearest to.", once=True)
         data = list(b.data)
+        if cap:
+            rec = (merged_data_records(b)[0] + [""] * 4)[:4]
+            start = pf(rec[0]) if rec[0] and re.fullmatch(r"[-+.\dEeDd]+", rec[0]) else 0.0
+            if start > pf(cap):
+                rec[0] = cap
+            rec[3] = cap
+            data = [", ".join(rec)]
+            self.report.note(f"*DYNAMIC without a maximum increment: {cap} written, Abaqus' default (the period / "
+                             f"{'100' if app.startswith('TRANSIENT') else '10'} for APPLICATION={app}); ccx has no limit, "
+                             f"and its increments grew to 0.29 of the period (probed: a vibration of ten periods lost a "
+                             f"quarter of its height). *STEP INC= raised by the increments this can add.", once=True)
         if "EXPLICIT" in keep:
             data = self._circ_explicit_increment(keep, data)
             dt = self._sms_target.get(self.emit.no)

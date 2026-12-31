@@ -4377,7 +4377,7 @@ def test_circ_beam_explicit_increment_capped():
 def test_circ_beam_explicit_increment_left_alone_or_warned():
     # implicit dynamics and other sections keep their data line
     body, conv, _ = convert_str(CIRC_EXPLICIT + "*Step\n*Dynamic\n1e-4, 0.001\n*End Step\n")
-    assert "*DYNAMIC\n1e-4, 0.001\n" in body and conv._circ_explicit is None
+    assert "*DYNAMIC\n1e-05, 0.001, , 1e-05\n" in body and conv._circ_explicit is None
     rect = CIRC_EXPLICIT.replace("section=CIRC\n0.05", "section=RECT\n0.1, 0.1")
     body, _, rep = convert_str(rect + explicit_step(", 0.001"))
     assert "*DYNAMIC, EXPLICIT\n, 0.001\n" in body and "set for the circular-section" not in rep.text()
@@ -6277,7 +6277,7 @@ def test_material_and_procedure_options_ccx_lacks():
     # default, hard); *RESTART keeps the parameters ccx reads but OVERLAY, with which ccx 2.23
     # writes no restart file (task 182)
     assert "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n" in body and "*RESTART, WRITE, FREQUENCY=5\n" in body
-    assert "*STATIC\n" in body and "\n*DYNAMIC\n0.1, 1.\n" in body
+    assert "*STATIC\n" in body and "\n*DYNAMIC\n0.01, 1., , 0.01\n" in body
     assert "*STATIC STABILIZE dropped" in rep.text() and "OVERLAY dropped: with it ccx 2.23 errors" in rep.text()
     assert conv.reduced_physics == ["*CREEP, LAW=HYPERBOLIC SINE", "*SURFACE BEHAVIOR, NO SEPARATION",
                                     "*STATIC automatic stabilization (STABILIZE) dropped in a nonlinear step",
@@ -6323,7 +6323,7 @@ def test_step_and_procedure_options_ccx_lacks():
     assert "*CONTACT PAIR, INTERACTION=I, TYPE=SURFACE TO SURFACE\nS1, S2\n" in live
     # *STEP AMPLITUDE only RAMP / STEP; DIRECT=NO STOP is ccx's DIRECT, which in a model with
     # contact pairs becomes automatic increments capped at the fixed one; HHT for any APPLICATION
-    assert "\n*STEP\n*STATIC\n0.1, 1., 1e-05, 0.1\n" in live and "\n*STEP\n*DYNAMIC\n0.01, 0.1\n" in live
+    assert "\n*STEP\n*STATIC\n0.1, 1., 1e-05, 0.1\n" in live and "\n*STEP, INC=300\n*DYNAMIC\n0.001, 0.1, , 0.001\n" in live
     text = rep.text()
     for msg in ("Bare *SYSTEM (reset to global coordinates) dropped", "*UNIT SYSTEM is unsupported by ccx",
                 "*SURFACE parameter PROPERTY dropped", "*CONTACT PAIR SMALL SLIDING dropped for SURFACE TO SURFACE",
@@ -9747,15 +9747,15 @@ def test_energy_requested_from_the_first_step():
     # an *EL FILE then gets an empty one, which clears it in ccx
     for step1, cards, step2 in (("*Frequency\n3\n", "*NODE FILE\nU\n", "*EL FILE\nS, E\n"),
                                 ("*Static\n" + load + "*Output, field, frequency=0\n*Node "
-                                 "Output\nU\n", load.upper(), "0.01, 1.\n*EL FILE\n"),
+                                 "Output\nU\n", load.upper(), "0.01, 1., , 0.01\n*EL FILE\n"),
                                 ("*Static\n" + load + "*Output, history, frequency=5\n*Element "
                                  "Output, elset=EALL\nS\n", "*EL PRINT, ELSET=EALL, FREQUENCY=5\nS\n",
-                                 "0.01, 1.\n*EL FILE\n")):
+                                 "0.01, 1., , 0.01\n*EL FILE\n")):
         body, _, rep = convert_str(HEX + STEEL + "*Step\n" + step1 + "*End Step\n" + dyn)
         assert _step(body, 1).endswith(cards + "*EL FILE\nENER\n"), _step(body, 1)
         assert _step(body, 2).endswith(step2), _step(body, 2)
         assert "*EL FILE ENER added to step 1" in rep.text()
-        assert ("and an empty *EL FILE to step 2" in rep.text()) == (step2 == "0.01, 1.\n*EL FILE\n")
+        assert ("and an empty *EL FILE to step 2" in rep.text()) == (step2 == "0.01, 1., , 0.01\n*EL FILE\n")
     # a transient coupled step and a later energy request in a nonlinear step stop ccx alike
     for step2, why in (("*Coupled Temperature-displacement\n0.1, 1.\n",
                         "step 2, a transient *COUPLED TEMPERATURE-DISPLACEMENT,"),
@@ -19067,9 +19067,9 @@ def test_default_amplitude_ramps_displacement_bcs_where_ccx_steps_them():
     for step, proc, ramped, head in (
             ("*Step", "*Static", False, "*STEP\n"),
             ("*Step, amplitude=STEP", "*Static", True, "*STEP, AMPLITUDE=STEP\n"),
-            ("*Step", "*Dynamic", True, "*STEP, AMPLITUDE=STEP\n"),
+            ("*Step", "*Dynamic", True, "*STEP, INC=300, AMPLITUDE=STEP\n"),
             ("*Step", "*Dynamic, application=QUASI-STATIC", False, "*STEP, AMPLITUDE=RAMP\n"),
-            ("*Step, amplitude=RAMP", "*Dynamic", False, "*STEP, AMPLITUDE=RAMP\n"),
+            ("*Step, amplitude=RAMP", "*Dynamic", False, "*STEP, AMPLITUDE=RAMP, INC=300\n"),
             ("*Step", "*Visco, cetol=0.001", True, "*STEP, AMPLITUDE=STEP\n"),
             ("*Step", "*Coupled temperature-displacement", True, "*STEP, AMPLITUDE=STEP\n"),
             ("*Step", "*Coupled temperature-displacement, steady state", False, "*STEP\n"),
@@ -19104,11 +19104,11 @@ def test_default_amplitude_ramp_only_where_it_changes_something():
                                        "TOP, 3, 3\n6, 1, 3\n8, ENCASTRE\n1, ENCASTRE\n*End Step\n"
                                        "*Step\n*Dynamic\n0.1, 1.\n*Boundary\n6, 1, 2\n*End Step\n")
     s1, s2, s3 = (_without_output("*STEP" + _step(body, k)) for k in (1, 2, 3))
-    assert s1.startswith("*STEP, AMPLITUDE=STEP\n") and \
+    assert s1.startswith("*STEP, INC=300, AMPLITUDE=STEP\n") and \
         f"{RAMP}\nTOP, 3, 3, 0.1\n*BOUNDARY\n1, 1, 3\n6, 1, 2\n" in s1
-    assert s2.startswith("*STEP, AMPLITUDE=STEP\n") and \
+    assert s2.startswith("*STEP, INC=300, AMPLITUDE=STEP\n") and \
         f"{RAMP}\nTOP, 3, 3\n*BOUNDARY\n6, 1, 2\n{RAMP}\n6, 3, 3\n8, 1, 3\n*BOUNDARY\n1, 1, 3\n" in s2
-    assert s3.startswith("*STEP\n") and "*BOUNDARY\n6, 1, 2\n" in s3 and RAMP not in s3
+    assert s3.startswith("*STEP, INC=300\n") and "*BOUNDARY\n6, 1, 2\n" in s3 and RAMP not in s3
     # the card's OP=NEW goes with its first piece; a midside node of an upgraded beam ramps
     # with the end node that moves it (the card's own interpolation, kept in one piece)
     deck = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=BEAM\n1, 1, 2\n"
@@ -19198,7 +19198,7 @@ def test_default_amplitude_on_transformed_nodes():
                                          "*Dynamic\n0.1, 1.\n*Boundary\nTOP, 1, 1, 0.03\n*End Step\n")
     s1, s2, s3 = (_without_output("*STEP" + _step(body, k)) for k in (1, 2, 3))
     assert f"{RAMP}\nTOP, 1, 1, 0.01\nTOP, 2, 2\n" in s1
-    assert s2.startswith("*STEP\n") and "*BOUNDARY\nTOP, 3, 3, -0.005\nTOP, 1, 1, 0.02\n" in s2
+    assert s2.startswith("*STEP, INC=300\n") and "*BOUNDARY\nTOP, 3, 3, -0.005\nTOP, 1, 1, 0.02\n" in s2
     assert f"{RAMP}\nTOP, 1, 1, 0.03\n" in s3            # DOF 1 had a BC: ccx ramps from it
     text = rep.text()
     assert "zero displacement BCs in that step are written ramped too" in text
@@ -42179,6 +42179,33 @@ def test_linear_step_before_an_iterated_one():
     # a moment turns the mean rotation finitely in the iterated linear step: said
     body, conv, rep = convert_str(deck("B31", "SN", extra="*Nset, nset=TIP\n3,\n").replace("3, 1, 1.\n", "TIP, 5, 1.\n"))
     assert "without NLGEOM: ccx turns them with the finite rotation" in " ".join(rep.text().split()) and conv.reduced_physics
+
+
+def test_implicit_dynamic_gets_abaqus_maximum_increment():
+    # Abaqus caps an automatic implicit increment at the period / 100, / 10 with contact in the model or
+    # MODERATE DISSIPATION (measured in Abaqus 2026); ccx has no limit.  INC= grows by the increments this can add
+    def step(card, line="0.001, 2.\n", inc="", model=HEX + STEEL):
+        body, _, rep = convert_str(model + f"*Step{inc}\n{card}\n{line}*Cload\n5, 3, 1.\n*End Step\n")
+        return "*STEP" + _step(body, 1).split("*CLOAD")[0], " ".join(rep.text().split())
+    s, text = step("*Dynamic")
+    assert s == "*STEP, INC=300\n*DYNAMIC\n0.001, 2., , 0.02\n" and "0.02 written, Abaqus' default" in text
+    assert step("*Dynamic", inc=", inc=5000")[0].startswith("*STEP, INC=5200\n")
+    assert step("*Dynamic", "0.5, 2., 1e-6\n")[0].endswith("\n0.02, 2., 1e-6, 0.02\n")      # (Abaqus cuts it too)
+    assert step("*Dynamic, application=MODERATE DISSIPATION")[0] == \
+        "*STEP, INC=120\n*DYNAMIC, ALPHA=-0.3333\n0.001, 2., , 0.2\n"
+    # a maximum given, a fixed increment, a quasi-static or an explicit step: as they are
+    assert step("*Dynamic", "0.001, 2., , 0.5\n")[0] == "*STEP\n*DYNAMIC\n0.001, 2., , 0.5\n"
+    assert step("*Dynamic, direct")[0] == "*STEP\n*DYNAMIC, DIRECT\n0.001, 2.\n"
+    assert "\n0.001, 2.\n" in step("*Dynamic, application=QUASI-STATIC")[0]
+    assert "INC=10000000" in step("*Dynamic, explicit", ", 2.\n")[0] and "0.02" not in step("*Dynamic, explicit", ", 2.\n")[0]
+    # contact in the model: MODERATE DISSIPATION is the default
+    contact = HEX + STEEL + ("*Node\n11, 0., 0., 1.5\n12, 1., 0., 1.5\n13, 1., 1., 1.5\n14, 0., 1., 1.5\n15, 0., 0., 2.5\n"
+                             "16, 1., 0., 2.5\n17, 1., 1., 2.5\n18, 0., 1., 2.5\n*Element, type=C3D8, elset=UP\n"
+                             "11, 11, 12, 13, 14, 15, 16, 17, 18\n*Solid Section, elset=UP, material=STEEL\n*Surface, name=A1\nEALL, S2\n"
+                             "*Surface, name=B1\nUP, S1\n*Surface Interaction, name=I\n*Surface Behavior\n*Contact Pair, interaction=I\nB1, A1\n")
+    s, text = step("*Dynamic", model=contact)
+    assert s == "*STEP, INC=120\n*DYNAMIC, ALPHA=-0.3333\n0.001, 2., , 0.2\n" and "in a model with contact" in text
+    assert "ALPHA=-0.1\n0.001, 2., , 0.2\n" in step("*Dynamic, alpha=-0.1", model=contact)[0]
 
 
 if __name__ == "__main__":

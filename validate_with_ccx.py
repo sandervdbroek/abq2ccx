@@ -27828,6 +27828,38 @@ def check_springs_small_strain(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("abaqus_dynamic_increments", "implicit *DYNAMIC steps without a maximum increment, which Abaqus caps at the period / 100, or / 10 "
+       "with MODERATE DISSIPATION: reference cases dynamic_increments, dynamic_increments_contact and dynamic_quasi_static against Abaqus 2026")
+def check_abaqus_dynamic_increments(ccx, env, tmp, shared):
+    failures = 0
+    # a truss of stiffness 1000 with a mass at its end, pulled by a step load of 1 for ten periods of 10
+    deck = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*NSET, NSET=TIP\n2\n*ELEMENT, TYPE=T3D2, ELSET=E\n1, 1, 2\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*DENSITY\n1.E-6\n"
+            "*ELEMENT, TYPE=MASS, ELSET=EM\n2, 2\n*MASS, ELSET=EM\n2533.029591\n*BOUNDARY\n1, 1, 1\nNALL, 2, 3\n*STEP, INC=5000\n"
+            "*DYNAMIC{}\n0.1, 100.\n*CLOAD\nTIP, 1, 1.\n*NODE PRINT, NSET=TIP, FREQUENCY=1\nU\n*END STEP\n")
+
+    def history(dat):
+        with open(dat, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        times = [float(t) for t in re.findall(r"displacements .*? time +(\S+)", text)]
+        return list(zip(times, (r[0] for r in dat_displacement_history(dat, 2))))
+    # (the largest increment over the period; the largest u1 of the last period over the static one; Abaqus 2026's)
+    for app, cap, late in (("", 0.01, 1.93121), (", APPLICATION=MODERATE DISSIPATION", 0.1, 1.07588),
+                           (", APPLICATION=QUASI-STATIC", 0.2919, 1.0)):
+        rows = shared["review_run"](deck.format(app), f"dynamic_increments_{app[14:19].strip()}", history)
+        if not rows:
+            failures += 1
+            continue
+        t = [0.0] + [r[0] for r in rows]
+        most = max(b - a for a, b in zip(t, t[1:])) / 100.
+        peak = max(u for x, u in rows if x > 90.) / 1e-3
+        ok = abs(most - cap) < 1e-3 and abs(peak - late) < 0.01
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_dynamic_increments (*DYNAMIC{app}): the largest increment {most:.4g} of the period, "
+              f"Abaqus {cap:g}; the last swing {peak:.4f} times the static displacement, Abaqus {late:.4f}")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

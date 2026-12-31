@@ -21,9 +21,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   CalculiX took a nonlinear spring's stiffness at zero and let nodes pass through a closed gap
   element. The gap gave no message at all. The converted deck now makes CalculiX iterate such
   steps, and both are right. Where that would spoil something else, the converter warns.
+* **Implicit dynamics with Abaqus' largest increment.** Without a maximum increment on the data
+  line Abaqus takes at most a hundredth of the step (a tenth in models with contact). CalculiX
+  took up to 0.29 of it and lost much of a vibration. The converter now writes Abaqus' limit, so
+  such steps take more increments and are more accurate.
 
 ### Details
 
+- **Maximum increment of implicit `*DYNAMIC` steps.** Written where the deck gives none: the period
+  / 100, or / 10 with `APPLICATION=MODERATE DISSIPATION` or, without `APPLICATION`, in a model with
+  contact (which then gets `ALPHA=-0.3333` too). A vibration of ten periods ends at 1.93 times the
+  static displacement (Abaqus 2026: 1.93; before: 1.50). `INC` grows with it. Check:
+  `abaqus_dynamic_increments`.
 - **Nonlinear springs and gap elements without `NLGEOM`.** The unused material of the next entry
   is also written where a `*SPRING, NONLINEAR` or a `GAPUNI` element acts in a small-strain
   `*STATIC` or `*VISCO` step: 0.70 for 0.60 on a softening spring, -0.30 for -0.60 on a gap of
