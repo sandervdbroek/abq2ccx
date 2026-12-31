@@ -43,8 +43,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * A part's `*DISTRIBUTION` named by `SHELL THICKNESS=`, `OFFSET=`, the thickness field of a ply
   line or the additional rotation of an `*ORIENTATION` is found by each instance's copy of the
   card. Check: `part_distributions`.
-* `*CONNECTOR LOAD`, `*CONNECTOR MOTION`, `*FOUNDATION` and the first field of an assembly-level
-  `*NORMAL` read `Instance.<number>` as an element label (it was read as a node's). Check:
+* `*CONNECTOR LOAD`, `*CONNECTOR MOTION` and the first field of an assembly-level `*NORMAL` read
+  `Instance.<number>` as an element label (it was read as a node's). Check:
   `part_connector_labels`.
 * A `*TIE` in a `*PART` is copied for each instance with its surfaces, name and `TIED NSET`; one
   in an `*INSTANCE` is no longer left out. Check: `part_tie`.
@@ -54,6 +54,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   where the part has a set `ALL` with fewer elements: the two were merged. Check: `part_set_all`.
 * An assembly-level `*NSET, ELSET=` (`Instance.set`, a set of the assembly, or a set of the
   instance with `INSTANCE=`) is expanded to the nodes. Check: `assembly_nset_from_elset`.
+  An `*NSET, ELSET=` naming an element set that is not defined before it, on which Abaqus stops,
+  is warned of and marked as reduced physics, with or without parts: cards on it do not act.
 * A part's `*EQUATION` whose terms cancel is left out of a turned instance (it was written with 0
   terms); the card's other equations stay. Check: `turned_empty_equation`.
 

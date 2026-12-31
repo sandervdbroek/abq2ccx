@@ -3822,6 +3822,8 @@ class Geometry:
         self.nodes: Dict[int, Tuple[float, float, float]] = {}
         self.elements: Dict[int, Tuple[str, List[int]]] = {}
         self.unsorted: set = set()          # node sets declared UNSORTED (keep listing order)
+        # node set -> the ELSET= of its *NSET card, an element set not defined before the card
+        self.no_elset: Dict[str, str] = {}
         # a beam in space -> the extra node on its element line, which gives its n1 direction
         # (Converter._onode_n1); not in its connectivity
         self.onodes: Dict[int, int] = {}
@@ -11800,8 +11802,11 @@ class _Mesh:
             for eid in self.geom.elset(src):
                 if eid in self.geom.elements:
                     ids.extend(self.geom.elements[eid][1])
-            self.report.note(f"*NSET {name}, ELSET={src} expanded to the element set's nodes "
-                             f"(ccx has no NSET-from-ELSET).", once=True)
+            if src.strip().upper() not in self.geom.elsets:
+                self.geom.no_elset[name.upper()] = src.strip()          # (_emit_set warns)
+            else:
+                self.report.note(f"*NSET {name}, ELSET={src} expanded to the element set's nodes "
+                                 f"(ccx has no NSET-from-ELSET).", once=True)
         for rec in merged_data_records(b):
             f = [x for x in rec if x != ""]
             if not f:
@@ -11972,10 +11977,18 @@ class _Mesh:
                              f"{'nodes' if kw == 'NSET' else 'elements'} and were removed "
                              f"(Abaqus tolerates gappy GENERATE ranges; ccx may not). If the count "
                              f"is unexpected, check for a renumbering error upstream.", once=True)
+        source = self.geom.no_elset.get(name.upper()) if kw == "NSET" and record is not None else None
+        if source:
+            self.report.warn(f"*NSET {name}, ELSET={source}: the deck does not define element set {source} "
+                             f"before this card (Abaqus stops on it), so the node set "
+                             f"{'lacks its nodes' if ids else 'is empty'}: loads, supports and constraints "
+                             f"on it do not act there, though ccx may run to the end.", once=True)
+            self._reduces(f"*NSET {name}: its element set {source} is not defined, so cards on it do not act")
         if not ids:
             if record is not None:
                 what = "node" if kw == "NSET" else "element"
                 self._empty_sets[(kw, name.upper())] = (
+                    f"its card names element set {source}, which the deck does not define before it" if source else
                     "its elements are all connector elements, which the converter writes as "
                     "constraints" if whole and not raw else
                     f"none of its labels names {'an' if what == 'element' else 'a'} {what} of "
@@ -58579,8 +58592,11 @@ class _PostPasses:
                 continue
             self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
                              f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
-                             f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
-                             f"documentation does not say whether Abaqus stops on it or ignores it.",
+                             f"ccx stops on a name it does not know. " + (
+                                 "Abaqus stops on such a set; ccx solves the model without the card."
+                                 if key == "NSET" and name in self.geom.no_elset else
+                                 "The card acts on nothing; Abaqus' documentation does not say whether "
+                                 "Abaqus stops on it or ignores it."),
                              once=True)
         self._emptied_surface_lines(out, gone)
         return [ln for i, ln in enumerate(out) if i not in gone]
@@ -66492,6 +66508,8 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
                 own = _own_labels([i + off for i in ids], off, span, kw, renamed[sname],
                                   inst["name"], report, inst.get("card"))
                 out.append(set_block(kw, renamed[sname], own, listed))
+            if kw == "NSET" and sname in geo.no_elset:      # (the flat mesh warns of it)
+                out.append(mkblock(kw, [(kw, renamed[sname]), ("ELSET", namer(inst["name"], geo.no_elset[sname]))]))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
     # build_geometry call above does): an independent instance can carry its own mesh while

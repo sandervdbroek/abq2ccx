@@ -42297,6 +42297,21 @@ def test_part_equation_whose_terms_cancel_in_a_turned_instance():
     assert _cards(convert_str(_cubes_part(both, place=turn))[0], "EQUATION") == _cards(want, "EQUATION") != []
 
 
+def test_node_set_from_an_undefined_element_set_is_warned_of_and_flagged():
+    for card, name in (("*BOUNDARY\n{}, 1, 3\n", "*BOUNDARY"), ("*CLOAD\n{}, 3, 0.5\n", "*CLOAD")):
+        asm = _cubes_part(assembly="*NSET, NSET=X, ELSET=I1.NOPE\n", step=card.format("X"))
+        part = _cubes_part("*NSET, NSET=X, ELSET=NOPE\n", step=card.format("I1.X"))
+        later = _as_flat(asm).replace("*MATERIAL", "*ELSET, ELSET=NOPE\n1\n*MATERIAL", 1)
+        for deck in (asm, part, _as_flat(asm), later):
+            _, _, rep = convert_str(deck)
+            text = " ".join(rep.text().split())
+            assert "does not define element set" in text and "NOPE" in text and f"{name} line on node set" in text, deck
+            assert [r for r in rep.reduced if "NOPE is not defined" in r] and "expanded to the element" not in text
+    # defined before the card: neither
+    good = _cubes_part("*ELSET, ELSET=NOPE\n1\n", "*NSET, NSET=X, ELSET=I1.NOPE\n", "*CLOAD\nX, 3, 0.5\n")
+    assert not convert_str(good)[2].reduced and not convert_str(_as_flat(good))[2].reduced
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
