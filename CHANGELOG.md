@@ -41,8 +41,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   stored, but looks for them by the supports as they are now. After a support was added or released,
   every direction is wrong, or there are no results; after `*BOUNDARY, OP=NEW` with the same supports
   in another order, only some (a bar moved by 24 for 0.01). Orders that make no difference are not
-  flagged. The base motion step is right before the change of supports, or behind another `*FREQUENCY` step.
-  `validate_with_ccx.py` has a new check, `ssd_base_after_op_new`.
+  flagged, nor are DOFs CalculiX has no equation for, such as a solid's clamp given as `1, 6` and then
+  as `1, 3`. The held end of a spring or dashpot counts like any support. The base motion step is right before the change of supports, or behind another `*FREQUENCY` step.
+  `validate_with_ccx.py` has three new checks, `ssd_base_after_op_new`, `ssd_base_after_solid_clamp`
+  and `ssd_base_after_spring_end`.
 
 ## 1.9.0 (December 2026)
 

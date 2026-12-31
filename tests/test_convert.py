@@ -8749,6 +8749,43 @@ def test_base_motion_after_supports_changed_since_the_modes():
                 assert reduced == [flag] * (d in off), (order, d)
 
 
+def test_base_motion_after_changes_of_supports_ccx_has_no_equation_for():
+    # DOFs 4 to 6 at a solid node, and DOF 3 of linear plane stress and axisymmetric elements, have no column in the matrices:
+    # a clamp given as 1, 6 and then as 1, 3 changes nothing (solved: the base motion is right).  DOF 3 of plane strain has one.
+    # The held end of a spring or dashpot has columns too, those of the other end's free DOFs (solved: 6.32 for 1.043)
+    freq, base, flag = BASE_STEPS["freq"], BASE_STEPS["base"], A.BaseMotionEnds.FLAG_CHANGED
+    static = "*Step\n*Static\n*Boundary, op=NEW\n{}*Cload\n3, 2, 1.\n*End Step\n"
+    solid = MODAL.split("*Boundary\n")[0]
+    plane = ("*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n*Element, type={}, elset=E\n1, 1, 2, 3, 4\n*Solid Section, elset=E, "
+             "material=M\n1.\n*Material, name=M\n*Elastic\n1e4, 0.3\n*Density\n1e-3\n")
+    clamp = "".join(f"{n}, 1, {{0}}\n" for n in (1, 2, 3, 4))
+    ends = "*Node\n9, 0.5, 0.5, 3.\n*Element, type={}, elset=SP\n90, 7, 9\n{}, elset=SP\n{}\n10.\n"
+    body = "*Node\n9, 0.5, 0.5, 1.5\n*Nset, nset=TIP\n5, 6, 7, 8\n*Rigid body, ref node=9, tie nset=TIP\n"
+    held, same = "9, 1, 3\n", clamp.format(3)
+    cases = [(solid, clamp.format(6), same, False), (solid, same, same + "7, 4, 6\n", False),
+             (solid, "7, 4, 6\n" + same, same + "7, 4, 6\n", False), (solid, "7, 1, 1\n7, 4, 6\n" + same, same + "7, 4, 6\n", True),
+             (solid + body, same + "9, 1, 3\n9, 4, 6\n", same + "9, 4, 6\n9, 1, 3\n", False),
+             (solid + body, same + "9, 1, 3\n9, 4, 6\n", "9, 1, 3\n9, 4, 6\n" + same, True)]
+    for typ, card, dofs in (("SPRINGA", "*Spring", ""), ("SPRING2", "*Spring", "1, 1"), ("DASHPOTA", "*Dashpot", "")):
+        model = solid + ends.format(typ, card, dofs)
+        cases += [(model, held + same, same + held, True), (model, held + same, "9, 2, 3\n" + same, True), (model, held + same, held + same, False),
+                  (model, "9, 1, 6\n" + same, held + same, False)]
+    for typ, column in (("CPS4", False), ("CPS4R", False), ("CAX4", False), ("CPE4", True)):
+        cases += [(plane.format(typ), "1, 1, 3\n4, 1, 3\n", "1, 1, 2\n4, 1, 2\n", column), (plane.format(typ), "1, 1, 6\n4, 1, 2\n", "1, 1, 3\n4, 1, 2\n", column)]
+    # (plane strain: ccx holds DOF 3 itself; a later support there is none, whichever stands with it)
+    strain = plane.format("CPE4")
+    # (a membrane's rotations have one; plane strain: ccx's own supports, behind the deck's before, come in front)
+    sheet = plane.format("M3D4").replace("0.\n2, 2., 0.", "0., 0.\n2, 2., 0., 0.").replace("*Solid Section", "*Membrane Section")
+    cases += [(sheet, clamp.format(6), clamp.format(3), True)]
+    for ver in ("2.23", "2.24"):
+        for model, first, then, flagged in cases:
+            _, reduced, text = _base_run(model + "*Boundary\n" + first + freq.format("") + static.format(then) + base.format("1.", 1, "DISPLACEMENT"), ver)
+            assert (flag in reduced) == ("ccx does not move the supports" in text) == flagged, (model[-120:], first, then)
+        _, reduced, _ = _base_run(strain + "*Boundary\n1, 1, 2\n4, 1, 2\n" + freq.format("") + static.replace(", op=NEW", "").format("1, 3, 3\n") +
+                                  base.format("1.", 1, "DISPLACEMENT"), ver)
+        assert flag not in reduced
+
+
 def test_base_motion_with_an_mpc_card_between_the_supports():
     # ccx's own SPCs of an *MPC stand where the card does.  Between the supports, those of step 1 counted, a base motion of 0
     # that ends an acceleration would put the ones before the card behind them.  The LINK's own SPC sits in direction 1: a later
@@ -8772,6 +8809,11 @@ def test_base_motion_with_an_mpc_card_between_the_supports():
                 assert (BASE_FLAG in reduced, BASE_LATE.format(5) in text) == (held, held), (head, line, last)
                 assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
                     "DOF 2 as given" in text and "step 5 after a *BASE MOTION" not in text, (head, line)
+        # the warning names the later step that the base motion of 0 would harm, not one before it in another direction
+        start = model + "*Boundary\n" + first + card + "*Boundary\n" + others + bent.format("") + freq.format("") + base.format("1.", 2, "ACCELERATION")
+        text = _base_run(start + static.format("*Boundary, op=NEW\n1, 2, 2, 0.01\n" + first.replace("1, 2, 2\n", "") + others) +
+                         base.format("1.", 3, "DISPLACEMENT") + base.format("1.", 1, "DISPLACEMENT"), ver)[2]
+        assert BASE_LATE.format(6) in text and BASE_LATE.format(5) not in text, text
 
 
 def test_base_motion_in_place_only_behind_whole_blocks_of_supports():

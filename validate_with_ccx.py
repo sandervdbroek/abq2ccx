@@ -2335,7 +2335,8 @@ def ssd_load_case_checks(ccx, env, tmp):
     solve the deck without the base motion.  The row says what it did with each.  With an *MPC LINK card
     between the bar's supports a static step that moves one must be right, and so a later base motion in another direction.
     A base motion after an OP=NEW with the supports in another order must be flagged (ccx reads the stored matrices by the
-    order they have now), and right behind another *FREQUENCY step.  A *STEADY STATE DYNAMICS, DIRECT step (no
+    order they have now), and right behind another *FREQUENCY step; likewise with the held end of a spring in another place,
+    but a clamp of solids given as 1, 6 and then as 1, 3 changes nothing: right, no flag.  A *STEADY STATE DYNAMICS, DIRECT step (no
     ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of failures."""
     did = {}                                            # tag -> what ccx did with its deck
     hz = {}                                             # tag -> *FREQUENCY step -> its natural frequencies
@@ -2518,6 +2519,23 @@ def ssd_load_case_checks(ccx, env, tmp):
           f"order, a *STEADY STATE DYNAMICS step with a *BASE MOTION): |u| {offs[0]:.1e} off the step right behind its *FREQUENCY step, "
           f"as ccx has it; {offs[1]:.1e} with a *FREQUENCY step between; reduced: {flagged}")
     failures += 0 if ok else 1
+    # ... and where only DOFs change that ccx has no equation for, or the held end of a spring changes its place
+    spring = bar.replace("*NSET, NSET=NP", "*NODE\n51, 4., 3., 2.\n*ELEMENT, TYPE=SPRINGA, ELSET=SP\n90, 19, 51\n*SPRING, ELSET=SP\n\n10.\n*NSET, NSET=NP", 1)
+    clamp = bar[bar.index("*BOUNDARY\n") + 10:]
+    for tag, given, model, first, then, want in (
+            ("solid_clamp", "whose clamp is given as 1, 6 and then as 1, 3", bar, clamp.replace(", 1, 3", ", 1, 6"), clamp, []),
+            ("spring_end", "with a spring to a held node, which comes first and then last", spring, "51, 1, 3\n" + clamp, clamp + "51, 1, 3\n", outlasts)):
+        start = model[:model.index("*BOUNDARY\n") + 10] + first + freq + end
+        ref, clean, _, _ = ssd_blocks(start + shaken, f"{tag}_alone")
+        moved, reduced, _, _ = ssd_blocks(start + static.format("*BOUNDARY, OP=NEW\n" + then + "*CLOAD\n10, 2, 1.\n" + end) + shaken, tag)
+        off = math.inf
+        if len(ref) == len(moved) == 1:
+            off = max(abs(a - b) for gb, rb in zip(moved[0], ref[0]) for n in rb for a, b in zip(gb[n], rb[n])) / max(
+                abs(x) for blk in ref[0] for u in blk.values() for x in u)
+        ok = clean == [] and reduced == want and (off > 1e-2 if want else off <= 1e-6)
+        print(f"{'PASS' if ok else 'FAIL'}  ssd_base_after_{tag} (a bar of C3D8 {given}, in a static step with OP=NEW before a *BASE "
+              f"MOTION): |u| {off:.1e} off the step right behind its *FREQUENCY step; reduced: {reduced}")
+        failures += 0 if ok else 1
     got, reduced, status, text = ssd_blocks(SSD_CUBE + step.format(", DIRECT", force), "direct")
     ok = got == [] and status != "solved" and "\n*NO ANALYSIS\n" in text and \
         "\n*STEADY STATE DYNAMICS" not in text and reduced == ["*STEADY STATE DYNAMICS, DIRECT step (no ccx counterpart)"]

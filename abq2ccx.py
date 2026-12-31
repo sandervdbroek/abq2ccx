@@ -10403,13 +10403,17 @@ class BaseMotionEnds:
         # earlier base motion
         self.stored: Tuple[tuple, ...] = ()
         self.plain = self.order, self.stored
-        # _once: the tuples and sets of SPCs seen, their ids, and what was found for them (_found)
-        # node of an SPC -> the nodes of its elements; the DOFs in constraints, (node, 0): all of a node's
-        # (_read_columns)
+        # _read_columns: node of an SPC -> the nodes of its elements; the DOFs in constraints, (node, 0): all of a node's
         self.beside: Dict[int, frozenset] = {}
         self.tied: set = set()
+        # the nodes of plane elements alone -> whether DOF 3 has a column; those of solids or plane elements alone
+        self.level: Dict[int, bool] = {}
+        self.thick: set = set()
+        self.early = {*self.order, *(self.own[0] if self.own else ())}     # the SPCs known by the first step
+        self.body: Dict[int, int] = {}                  # a rigid body's rotation node -> its reference node
         self.first = self.order                         # the model's SPCs
-        self.flat: Optional[bool] = None                # whether all elements are plane or axisymmetric
+        self.flat: Optional[bool] = None                # whether all elements with a face are plane or axisymmetric
+        # _once: the tuples and sets of SPCs seen, their ids, and what was found for them (_found)
         self.seen: Dict[Any, Any] = {}
         self.seen_ids: set = set()
         self.found: Dict[tuple, Any] = {}
@@ -10707,29 +10711,42 @@ class BaseMotionEnds:
     def _rows(self, order: Iterable[tuple]) -> Dict[tuple, Tuple[Any, int]]:
         """SPC -> the rows of its column in ccx's matrices, as far as the mesh gives them, and their number: the
         free DOFs of the nodes it shares elements with.  A coupling's or body's reference node: its own."""
-        held = Counter(n for n, d in order if d)
+        held = Counter(k[0] for k in order if k[1] and self._acts(k) and not (self.flat and k[1] == 3))
         nodes: Dict[Any, Tuple[Any, int]] = {}
-        for n in held:
+        for n in {n for n, d in order if d}:
             near = self.beside.get(n, frozenset())
             free = sum(max((6 if m in self.turning else 2 if self.flat else 3) - held[m], 0) for m in near)
-            nodes[n] = (near, free) if near else (n, self.FAR)
+            nodes[n] = (near, free) if near else (self.body.get(n, n), self.FAR)
         return {k: nodes[k[0]] if self._acts(k) else ((), 0) for k in order if k[1]}
 
     def _acts(self, key: tuple) -> bool:
-        """Whether ccx has the DOF of an SPC in its equations: that of a node of an element, but for those of springs
-        and dashpots alone, or one that a constraint ties (another has no column in the matrices, held or not)."""
-        n = key[0]
-        return n in self.beside or (n not in self.idle and (key in self.tied or (n, 0) in self.tied))
+        """Whether an SPC holds a DOF that ccx has in its equations: one of a node of an element, but for a rotation
+        at one of solids or plane elements alone, or one that a constraint ties (another has no column in the
+        matrices, or an empty one, held or not).  DOF 3 at a node of plane elements alone: no column with linear
+        plane stress or axisymmetric ones; with the others ccx holds it itself, and takes no other SPC there, unless
+        the first step had one (gen3dfrom2d.f, bounadd.f)."""
+        n, d = key
+        if n in self.level and d == 3:
+            return self.level[n] and key in self.early
+        return (n in self.beside and not (d > 3 and n in self.thick)) or (
+            n not in self.idle and (key in self.tied or (n, 0) in self.tied))
 
     def _read_columns(self) -> None:
-        """``beside``, ``flat`` and ``tied``, for the first step that asks."""
+        """``beside``, ``level``, ``thick``, ``flat``, ``tied`` and ``body``, for the first step that asks."""
         elements = self.conv.geom.elements
         at = self.conv._elements_at({n for own in (self.first, *self.own) for n, d in own if d})
-        self.beside = {n: frozenset(m for e in es for m in elements[e][1]) for n, es in at.items() if not all(
-            ccx_type(elements[e][0]).startswith(("SPRING", "DASHPOT")) for e in es)}
-        self.flat = all(ccx_type(t).startswith(("CPS", "CPE", "CAX")) for t, _ in elements.values())
+        self.beside = {n: frozenset(m for e in es for m in elements[e][1]) for n, es in at.items()}
+        plane = ("CPS", "CPE", "CAX")
+        self.level = {n: not all(ccx_type(elements[e][0])[:3] != "CPE" and len(elements[e][1]) <= 4 for e in es)
+                      for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(plane) for e in es)}
+        self.thick = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(
+            ("C3D", "DC3D") + plane + EDGELESS_TYPES) for e in es)}
+        self.flat = all(ccx_type(t).startswith(plane + EDGELESS_TYPES) for t, _ in elements.values())
         self.tied = {(n, d) for _, terms in self.conv._emitted_equations(self.deck) for n, d, _ in terms}
         for c in self.deck.cards:
+            if c.keyword == "RIGID BODY":                   # (the rotation node's columns have the rows of the reference node's)
+                pair = c.uparam("ROT NODE"), c.uparam("REF NODE")
+                self.body.update({int(pair[0]): int(pair[1])} if all(n.isdecimal() for n in pair) else {})
             names = {c.uparam("REF NODE"), c.uparam("ROT NODE")} if c.keyword in ("RIGID BODY", "COUPLING") else {
                 f.upper() for rec in c.records() for f in trimmed_fields(rec)} if c.keyword == "MPC" else set()
             for f in names:
@@ -10981,8 +10998,10 @@ class BaseMotionEnds:
         spoils = self._spoils(i, got)
         if spoils:
             if every and not self._spoils(i, every, kw == "FREQUENCY"):
-                got = every
-            elif kw == "FREQUENCY" or not self.sits or self._spoils(i, got, by_place=True):
+                got, spoils = every, set()
+            elif self.sits and kw != "FREQUENCY":
+                spoils = self._spoils(i, got, by_place=True)
+            if spoils:
                 self.spoiling[i] = min(spoils)
                 # (``got`` stays where the SPCs that change places with an *MPC card's are in no later motion's direction)
                 got = set()
