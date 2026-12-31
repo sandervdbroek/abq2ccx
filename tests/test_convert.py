@@ -42374,6 +42374,38 @@ def test_loose_model_on_a_pin_or_twisted_about_its_line_is_warned():
     assert "Nothing stops" not in convert_str(beam.format(3))[2].text()
 
 
+def test_spring_to_a_held_node_is_no_spring_alone():
+    # re-review of PR 106: the held end of a SPRINGA counted as a node nothing else holds, so a tension-only table, an
+    # *AMPLITUDE or a *VISCO step kept the model linear (-0.177 for -1.506 on a brick cantilever)
+    made = "NAME=ABQ2CCX_ITERATE"
+    deck = (HEX + STEEL + "*Node\n90, 1., 1., -5.\n91, 0., 0., -5.\n92, 5., 0., -5.\n*Element, type=SPRINGA, elset=K\n60, 90, 7\n*Spring, elset=K, "
+            "nonlinear\n\n{}{}*Amplitude, name=A\n0., 0., 1., 1.\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n{}*Step\n*{}\n0.1, 1.\n"
+            "*Cload{}\n7, 3, 20.\n*End Step\n")
+    slack, stop = "0., -9.\n0., 0.\n100., 1.\n", "-100., -1.5\n-1., -.5\n0., 0.\n1., .5\n100., 1.5\n"
+    held = "90, 1, 3\n"
+    # (another spring on the same ground, whose other end is loose, is not joined to this one)
+    loose = "*Element, type=SPRINGA, elset=L\n61, 90, 91\n*Spring, elset=L\n\n5.\n"
+    for args in ((slack, "", held, "Static", ""), (stop, "", held, "Static", ", amplitude=A"), (stop, "", held, "Visco", ""),
+                 (slack, loose, held + "91, 1, 2\n", "Static", "")):
+        body, conv, _ = convert_str(deck.format(*args))
+        assert made in body and not conv.reduced_physics, args
+    # held in some directions only, or released in a later step: it can move
+    part = deck.format(slack, "", "90, 1, 2\n", "Static", "")
+    freed = deck.format(slack, "", held, "Static", "") + "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n*End Step\n"
+    chain = deck.format(slack, "*Element, type=SPRINGA, elset=L\n61, 91, 90\n*Spring, elset=L\n\n5.\n", "91, 1, 3\n90, 1, 2\n", "Static", "")
+    for text in (part, freed, chain):
+        body, conv, rep = convert_str(text)
+        assert made not in body and any("initial slope" in r for r in conv.reduced_physics), text
+        assert "With NLGEOM on the step ccx can stop on this table" in " ".join(rep.text().split())
+    # a SPRING1 bump stop to the ground: NLGEOM is no way out
+    one = deck.format(stop, "", held, "Static", "").replace("SPRINGA, elset=K\n60, 90, 7", "SPRING1, elset=K\n60, 7").replace(
+        "nonlinear\n\n", "nonlinear\n3\n")
+    body, conv, rep = convert_str(one)
+    text = " ".join(rep.text().split())
+    assert made not in body and "NLGEOM on the step does not help" in text and "as a SPRINGA to a held node" in text
+    assert "makes ccx follow the table" not in text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

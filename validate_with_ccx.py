@@ -27911,7 +27911,11 @@ def check_springs_small_strain(ccx, env, tmp, shared):
                 dat_node_blocks(dat)[0][17][2]], None),
             ("C3D8I, *FREQUENCY, *STATIC", brick, go("17, 3, 5.") + freq + go("17, 3, 10."), far, last, None),
             ("C3D8I, a SPRINGA bump stop", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n" + stop.format("") +
-             "*BOUNDARY\n901, 1, 3\n", go("17, 3, 20."), "", last, 0.6101)):
+             "*BOUNDARY\n901, 1, 3\n", go("17, 3, 20."), "", last, 0.6101),
+            ("C3D8I, a SPRINGA that only pulls", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n*SPRING, "
+             "ELSET=S, NONLINEAR\n\n0., -9.\n0., 0.\n100., 1.\n*BOUNDARY\n901, 1, 3\n", go("17, 3, -20."), "", last, 1.5062),
+            ("the bump stop in a *VISCO step", brick + "*NODE\n901, 100., 0., -10.\n*ELEMENT, TYPE=SPRINGA, ELSET=S\n501, 901, 17\n" +
+             stop.format("") + "*BOUNDARY\n901, 1, 3\n", go("17, 3, 20.", proc="VISCO\n0.5, 1."), "", last, 0.6101)):
         tag = "springs_beside_" + re.sub(r"\W+", "_", name)[:24]
         got = shared["review_run"](model + extra + steps, tag, read)
         ref = [want] if want else shared["review_run"](model + steps, tag + "_ref", read)      # (without the gap)

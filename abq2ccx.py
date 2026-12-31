@@ -15213,7 +15213,7 @@ class _Mesh:
             if min(values) < 0.0:
                 return False
             if free is None:
-                free = self._sprung_only(card) if "SPRINGA" in types else set()
+                free = self._sprung_only(card, blocks) if "SPRINGA" in types else set()
             if free:
                 loads = [math.fsum(abs(v) for b in st.cards if b.keyword == "CLOAD"
                                    for f, v in zip(b.data, self._line_values(b, 2))
@@ -15224,9 +15224,10 @@ class _Mesh:
                     return False
         return True
 
-    def _sprung_only(self, card: Block) -> set:
+    def _sprung_only(self, card: Block, blocks: List[Block]) -> set:
         """The nodes of ``card``'s springs that only springs, gaps, masses and the like touch, and those joined to
-        them by such elements alone."""
+        them by such elements alone.  Not a node held in DOFs 1-3 in every step, a spring's end on the ground:
+        nothing else needs to hold it, and it joins no two springs."""
         elastic: set = set()
         joined: Dict[int, set] = {}
         for t, conn in self.geom.elements.values():
@@ -15237,10 +15238,13 @@ class _Mesh:
                 elastic.update(conn)
         todo = [n for e in self.geom.elset((card.param("ELSET") or "").strip()) if e in self.geom.elements
                 for n in self.geom.elements[e][1] if n not in elastic]
+        states = self._bc_states(blocks, set(joined) - elastic)[0] if todo else []
+        ground = {n for n in joined if states and all(
+            st.get((n, d), (0, None, None, None))[3] == "disp" for st in states for d in (1, 2, 3))}
         out: set = set()
         while todo:
             n = todo.pop()
-            if n not in out:
+            if n not in out and n not in ground:
                 out.add(n)
                 todo += [m for m in joined.get(n, ()) if m not in elastic]
         return out
@@ -15304,14 +15308,21 @@ class _Mesh:
                              f"small-strain *STATIC / *VISCO step(s) {at}, which ccx solves linearly: its "
                              f"springs never turn on its nonlinear solver, so there it springs the "
                              f"table's slope at zero (probed: a table softening from 100 to 50 at 0.5, "
-                             f"pulled by 60: 0.6 where 0.7 is right); NLGEOM on the step makes ccx "
-                             f"follow the table.", at=b)
+                             f"pulled by 60: 0.6 where 0.7 is right). " + (
+                                 "NLGEOM on the step makes ccx follow the table." if self._table_iterates(b, blocks) else
+                                 "NLGEOM on the step does not help: ccx iterates with the slope at zero for a SPRING1 or "
+                                 "SPRING2 and stops on slopes far from it (probed). Write the spring as a SPRINGA to a "
+                                 "held node, along the direction it acts in." if
+                                 self._elset_types(b) & {"SPRING1", "SPRING2"} else
+                                 "With NLGEOM on the step ccx can stop on this table: it falls, or the spring alone holds a "
+                                 "node that is loaded past the table, on a flat part or at once."), at=b)
             self._reduces("*SPRING, NONLINEAR at its initial slope in a step ccx solves linearly")
         if gaps:
             self.report.warn(f"{len(gaps)} gap element(s) (e.g. element {gaps[0]}) in a deck with small-strain *STATIC / "
                              f"*VISCO step(s) {at}, which ccx solves linearly: a gap never turns on its nonlinear solver, "
-                             f"so it stays open and the nodes pass through it (probed: 0.6 through a gap of 0.3); NLGEOM "
-                             f"on the step closes it.", once=True)
+                             f"so it stays open and the nodes pass through it (probed: 0.6 through a gap of 0.3). The results are "
+                             f"right if the gaps stay open: compare how far the nodes approach each other with the clearance. "
+                             f"NLGEOM on the step closes a gap.", once=True)
             self._reduces("gap elements that never close in a step ccx solves linearly")
 
     def _lines_aside(self, blocks: List[Block]) -> List[int]:

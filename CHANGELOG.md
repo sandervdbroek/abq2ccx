@@ -52,7 +52,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   0.3. Models whose other results the iterations would change stay linear with a warning and reduced
   physics, now for gap elements too: beams and trusses with other than static steps, frame corners,
   given rotations and moments, rigid constraints before an `NLGEOM` step, spring tables ccx does not
-  get through, steps after a `*FREQUENCY` or `*BUCKLE` step, and some more
+  get through (a bump stop as `SPRING1`; as a `SPRINGA` to a held node it is right), steps after a `*FREQUENCY` or `*BUCKLE` step, and some more
   (docs/compatibility.md). Check: `springs_small_strain`.
 - **`*DYNAMIC` and `NLGEOM` steps after other steps, on clamped beams and shells.** An implicit
   `*DYNAMIC` step after an `NLGEOM` `*STATIC` one ran out of increments on beams with rotational
