@@ -35,7 +35,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
   check `initial_velocity_expanded`. Only where the `*DYNAMIC` step is the first: after another
   one ccx has dropped the velocities, on bricks too.
-- Initial temperatures, the deck's own too, are given again as `*TEMPERATURE` in the first of
+- Initial temperatures, the deck's own and the zeros written for temperature-dependent data too,
+  are given again as `*TEMPERATURE` in the first of
   several steps where the model has such elements. ccx otherwise takes its "undefined" marker,
   1.2357, for their temperature from the second step on: an S4 strip kept at 20 with
   `*EXPANSION` shrank by 0.058 in a second `*STATIC` step, now by 0.

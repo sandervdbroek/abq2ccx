@@ -42275,6 +42275,10 @@ def test_initial_temperatures_given_again_where_elements_are_expanded():
     # after another first step ccx has dropped the velocities, on bricks too: no temperatures
     for other in (stat, "*Frequency\n2\n", "*Buckle\n1\n", "*Visco\n0.1, 1.\n"):
         assert "TEMPERATURE" not in "".join(deck([other, dyn]))
+    # so do the zeros written for temperature-dependent data (_table_temperatures)
+    body = convert_str(_velocity_deck("S4", shell, step="*Static\n1., 1.\n").replace(
+        "1e6, 0.3\n", "1e6, 0.3, 0.\n2e6, 0.3, 100.\n").replace("*End Step\n", "*End Step\n*Step\n*Static\n1., 1.\n*End Step\n"))[0]
+    assert "*TEMPERATURE\nABQ2CCX_TABLE_T, 0.\n" in body.split("*END STEP")[0]
     # the deck's own initial temperatures likewise, unless its first step gives or resets them
     own = "*Initial Conditions, type=TEMPERATURE\nALLN, 20.\n9, 20.\n10, 20.\n"
     _, first, rest = deck([stat, stat], own, False)
