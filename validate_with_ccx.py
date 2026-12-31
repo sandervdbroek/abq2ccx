@@ -27294,6 +27294,39 @@ def check_gap_options(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("friction_heat", "*GAP HEAT GENERATION, which made no heat in ccx without its third field: a cube sliding on another in "
+       "a steady-state step, the heat into both against friction force times speed")
+def check_friction_heat(ccx, env, tmp, shared):
+    cards = ("*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.E7\n*FRICTION\n0.1,\n"
+             "*GAP CONDUCTANCE, PRESSURE\n1.E-6, 0.\n1.E-6, 1000.\n*GAP HEAT GENERATION\n{}")
+    bad, said = [], []
+    for tag, data, share in (("given", "1., 0.3\n", 0.3), ("default", "", 0.5)):
+        deck = two_pressed_cubes_deck(
+            cards.format(data), ", INTERACTION=I, TYPE=SURFACE TO SURFACE",
+            "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=100.\n0.5, 1.", "C3D8T", -0.002,
+            "*ELASTIC\n1.E5, 0.\n*CONDUCTIVITY\n10.\n*SPECIFIC HEAT\n1.\n*DENSITY\n1.E-3", out="RF")
+        deck = deck.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\nBOT, 11, 11\nTOP, 11, 11\n*INITIAL CONDITIONS, "
+                            "TYPE=TEMPERATURE\nALL, 0.\n").replace("TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
+        deck += ("*STEP, NLGEOM, INC=1000\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=1000.\n0.05, 1., 1.E-5, 0.05\n"
+                 "*BOUNDARY\nTOP, 1, 1, 0.05\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF, RFL\n"
+                 "*NODE PRINT, NSET=TOP, TOTALS=ONLY\nRFL\n*END STEP\n")
+
+        def read(dat):
+            with open(dat, encoding="utf-8") as fh:
+                heat = re.findall(r"total heat generation for set (\w+).*\n\s*(\S+)", fh.read())
+            return abs(dat_totals(dat)[-1][0]), *(next(abs(float(q)) for s, q in reversed(heat) if s == n) for n in ("BOT", "TOP"))
+        got = shared["review_run"](deck, f"frictionheat_{tag}", read)
+        if not got:
+            return 1
+        force, low, up = got
+        work = 0.05 * force
+        said.append(f"{tag}: {up:.4f} into the slave and {low:.4f} into the master for {share * work:.4f} and {(1 - share) * work:.4f}")
+        if not (force > 9.0 and abs(up - share * work) < 0.01 * work and abs(low - (1 - share) * work) < 0.01 * work):
+            bad.append(tag)
+    print(f"{'FAIL' if bad else 'PASS'}  friction_heat (sliding at 0.05, steady state): " + "; ".join(said))
+    return 1 if bad else 0
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

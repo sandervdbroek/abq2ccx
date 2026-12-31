@@ -18339,7 +18339,7 @@ class _Mesh:
         """The interactions with no *SURFACE BEHAVIOR (``_si_missing_behavior``): Abaqus'
         default is hard contact, ccx errors without the card, so handle_surface_interaction
         writes HARD for them.  Also, for handle_surface_behavior and handle_gap_conductance,
-        each interaction's model-data *SURFACE BEHAVIOR and *GAP CONDUCTANCE cards
+        each interaction's model-data *SURFACE BEHAVIOR, *GAP CONDUCTANCE and friction cards
         (``_si_cards``; ``_card_si`` the interaction of each) and the contact pairs on it
         that are no ties (``_si_pairs``: "N2F" or "F2F", the slave surface)."""
         self._si_missing_behavior = set()
@@ -18354,7 +18354,8 @@ class _Mesh:
                 self._si_missing_behavior.discard(cur_si)
             if blk.keyword == "STEP":
                 model = False
-            elif blk.keyword in ("SURFACE BEHAVIOR", "GAP CONDUCTANCE") and cur_si and model:
+            elif blk.keyword in ("SURFACE BEHAVIOR", "GAP CONDUCTANCE", "GAP HEAT GENERATION", "FRICTION") and \
+                    cur_si and model:
                 self._si_cards.setdefault(cur_si, []).append(blk)
                 self._card_si[id(blk)] = cur_si
             elif blk.keyword == "CONTACT PAIR" and not blk.has("TIED"):
@@ -18583,6 +18584,51 @@ class _Mesh:
                              "out on the last slope (Abaqus extrapolates the curve on it, ccx would "
                              "hold the last pressure).", once=True)
         return [head] + self._tabular_lines(pts, slope) + self._gap_conductance_guard(si)
+
+    def handle_gap_heat_generation(self, b: Block) -> List[str]:
+        """``*GAP HEAT GENERATION``: the fraction of the friction work that becomes heat (Abaqus' default
+        1) and the slave surface's share of it (0.5).  ccx reads the slip rate as a third field, a blank one
+        as 0: no heat, without a message; -1 lets it take the rate from the nodes' velocities
+        (frictionheating.f), and without a data line it stops.  Probed on 2.23 and 2.24, two cubes sliding
+        at 0.05 under friction 9.74: 0.4878 of 0.4868 in a steady-state step.  In a transient step ccx's
+        velocities swing from increment to increment: at a twentieth of the period the heat was up to 3
+        times too large, at a hundredth within 1 % once the start had died out; a slide of a whole element
+        stopped with too many cutbacks: warned.  Node-to-surface contact makes no heat in ccx (its manual;
+        probed): warned, reduced physics; nor does Abaqus with a node-based surface."""
+        if b.has("USER"):
+            return self._commented(b, "*GAP HEAT GENERATION, USER: a user subroutine gives the heat, which ccx has only "
+                                      "where fricheat.f is compiled in; commented out: friction makes no heat in ccx.")
+        rec = next((r for r in map(trimmed_fields, merged_data_records(b)) if r), [])
+        try:
+            eta, share = (pf(x) if x else y for x, y in zip((rec + ["", ""])[:2], (1.0, 0.5)))
+        except ValueError:
+            return self.passthrough(b)
+        if eta <= 0.0:
+            return self._commented(b, "*GAP HEAT GENERATION with a heat fraction of 0: friction makes no heat; commented "
+                                      "out (ccx stops on 0).", reduces=False)
+        si = self._card_si.get(id(b))
+        steps = [st for st in self.steps if st.proc in ("COUPLED TEMPERATURE-DISPLACEMENT",
+                                                        "UNCOUPLED TEMPERATURE-DISPLACEMENT")]
+        rubs = any(c.keyword == "FRICTION" and (c.has("ROUGH") or c.has("USER") or any(
+            r and r[0] and r[0].strip("0.+-") for r in merged_data_records(c))) for c in self._si_cards.get(si or "", []))
+        pairs = [(k, s) for k, s in self._si_pairs.get(si or "", []) if not self._is_node_surface(s)]
+        if steps and rubs and any(k == "N2F" for k, _s in pairs):
+            self.report.warn(f"*GAP HEAT GENERATION of interaction {si} on a NODE TO SURFACE pair: ccx makes friction "
+                             f"heat in SURFACE TO SURFACE contact only, so none there. Give the pairs "
+                             f"TYPE=SURFACE TO SURFACE.", once=True)
+            self._reduces("*GAP HEAT GENERATION on a node-to-surface pair (no friction heat in ccx)")
+        elif rubs and any(k == "F2F" for k, _s in pairs) and any(
+                not any(c.keyword == st.proc and c.has("STEADY STATE") for c in st.cards) for st in steps):
+            self.report.warn("*GAP HEAT GENERATION in a transient step: ccx takes the slip rate from nodal velocities that "
+                             "swing between increments, so the friction heat is off where the increments are large "
+                             "(probed: up to 3 times too much at 1/20 of the period, 1 % at 1/100), and long slides "
+                             "can stop with too many cutbacks. Keep the increments small and check the heat; a "
+                             "steady-state step is right.", once=True)
+        if len(rec) > 2:                                # (ccx's own form: with the slip rate)
+            return self.passthrough(b)
+        self.report.note("*GAP HEAT GENERATION: -1 written as the slip rate, ccx's third field, so that ccx takes the "
+                         "rate from the motion (a blank one is 0: no heat).", once=True)
+        return [emit_keyword(b.keyword, b.params), f"{short_real(eta, 12)}, {short_real(share, 12)}, -1."]
 
     def handle_gap_conductance(self, b: Block) -> List[str]:
         """``*GAP CONDUCTANCE`` of a *SURFACE INTERACTION.  Abaqus tabulates k against the
@@ -63103,6 +63149,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         "FRICTION": "handle_friction",
         "SURFACE BEHAVIOR": "handle_surface_behavior",
         "GAP CONDUCTANCE": "handle_gap_conductance",
+        "GAP HEAT GENERATION": "handle_gap_heat_generation",
         "CLEARANCE": "handle_clearance",
         "CONTACT PAIR": "handle_contact_pair",
         "RIGID BODY": "handle_rigid_body",

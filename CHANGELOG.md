@@ -24,6 +24,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   converter now writes the direction. `GAPSPHER` and `GAPCYL` elements close at the right distance too.
 * **Friction on gap elements no longer stops CalculiX.** It has no friction or other contact law
   for gap elements; the converter comments such cards out and says what is lost.
+* **Friction makes heat.** In coupled temperature-displacement steps, the friction heat of
+  `*GAP HEAT GENERATION` was silently zero in CalculiX. It is now right in steady-state steps; in
+  transient steps it needs small increments, and the converter says so.
 
 ### Details
 
@@ -43,6 +46,11 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`*FRICTION`, `*SURFACE BEHAVIOR` and `*CONTACT DAMPING` after `*GAP`.** ccx stopped on them
   ("should be preceded by a *SURFACE INTERACTION card"). Commented out; reduced physics, unless the
   card asks for the hard, frictionless contact ccx's gaps have. New check `gap_options`.
+* **`*GAP HEAT GENERATION`.** ccx reads a third field, the slip rate, a blank one as 0: no heat. The
+  converter writes -1 (ccx takes the rate from the motion), and Abaqus' defaults 1 and 0.5 where they are
+  blank or the data line is missing (ccx stopped). A cube sliding on another: 0.4878 for 0.4868, was 0. In
+  transient steps ccx's nodal velocities swing between increments: warned. On node-to-surface
+  pairs ccx makes no friction heat: warned, reduced physics. New check `friction_heat`.
 
 ## 1.9.0 (December 2026)
 

@@ -42216,6 +42216,28 @@ def test_gap_interaction_cards_commented_out():
     assert conv.reduced_physics == ["*SURFACE BEHAVIOR of gap elements"]
 
 
+def test_gap_heat_generation_takes_the_slip_rate_from_the_motion():
+    # ccx reads a blank third field as slip rate 0: no friction heat; without data lines it stops
+    # (validate_with_ccx friction_heat)
+    card = "*Friction\n0.1,\n*Gap Heat Generation\n{}"
+    s2s = ", type=SURFACE TO SURFACE"
+
+    def lines(data, pair=s2s, proc=COUPLED_STEADY):
+        body, conv, rep = cubes(card.format(data), pair, proc=proc, el="C3D8T")
+        got = body.partition("\n*GAP HEAT GENERATION\n")[2].split("\n")[0]
+        return [float(x) for x in got.split(",")] if got else None, conv.reduced_physics, " ".join(rep.text().split())
+    for data, want in (("0.9, 0.3\n", [0.9, 0.3, -1.]), ("", [1., 0.5, -1.]), (", 0.2\n", [1., 0.2, -1.]),
+                       ("0.9, 0.3, 2.\n", [0.9, 0.3, 2.])):
+        got, reduced, text = lines(data)
+        assert got == want and reduced == [] and "in a transient step" not in text, data
+    assert lines("0., 0.5\n")[:2] == (None, [])
+    assert "in a transient step" in lines("", proc="*Coupled Temperature-displacement, deltmx=10.")[2]
+    assert lines("", pair="")[1] == ["*GAP HEAT GENERATION on a node-to-surface pair (no friction heat in ccx)"]
+    # no step that conducts heat: nothing lost
+    body, conv, _ = cubes(card.format(""), "")
+    assert conv.reduced_physics == []
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
