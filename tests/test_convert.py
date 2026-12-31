@@ -42224,6 +42224,32 @@ def test_undefined_amplitude_warned_on_every_card():
     assert "is not defined in the deck" not in rep.text()
 
 
+def test_imaginary_loads_as_nodal_forces_keep_their_phase():
+    # an IMAGINARY traction, hydrostatic pressure or beam line load became a plain *CLOAD, in phase with the rest
+    freq = "*Step\n*Frequency\n2\n*End Step\n"
+
+    def last(cards, model=BAR3, steps=freq, proc="*Steady state dynamics\n1., 2., 2\n"):
+        body, conv, rep = convert_str(model + steps + _load_steps(cards, proc=proc, head=""))
+        step = body.split("*STEP")[-1]
+        return re.findall(r"^\*CLOAD.*\n(?:\d.*\n)+", step, re.M), conv, rep
+    both = "*Dsload, real\nSB, TRVEC, 4., 0., 0., 1.\n*Dsload, imaginary\nSB, TRVEC, 8., 0., 0., 1.\n"
+    got, conv, _ = last(both)
+    assert [x.split("\n")[0] for x in got] == ["*CLOAD", "*CLOAD, LOAD CASE=2"] and not conv.reduced_physics
+    values = [[(f[0], f[1], float(f[2])) for f in (ln.split(", ") for ln in x.split("\n")[1:-1])] for x in got]
+    assert [(n, k, 2.0 * v) for n, k, v in values[0]] == values[1] and sum(v for _, _, v in values[1]) == 24.0
+    # on an amplitude of its own, and beside a real *CLOAD of the deck on the same nodes: ccx keeps the parts apart
+    got, conv, _ = last("*Cload\n9, 3, 1.\n*Dsload, imaginary, amplitude=A\nSB, TRVEC, 8., 0., 0., 1.\n")
+    assert [x.split("\n")[0] for x in got] == ["*CLOAD", "*CLOAD, LOAD CASE=2, AMPLITUDE=A"] and not conv.reduced_physics
+    # ... not beside an imaginary one (as a real load beside a real one: left out, flagged)
+    _, conv, rep = last("*Cload, imaginary\n9, 3, 1.\n*Dsload, imaginary\nSB, TRVEC, 8., 0., 0., 1.\n")
+    assert conv.reduced_physics and "node 9 DOF 3 would share the entry" in " ".join(rep.text().split())
+    # the next step is without them, and outside steady-state dynamics Abaqus does not read the parameter
+    got, _, _ = last(both.split("*Dsload, imag")[0], steps=freq + _load_steps(both, proc="*Steady state dynamics\n1., 2., 2\n", head=""))
+    assert [x.split("\n")[0] for x in got] == ["*CLOAD"]
+    got, _, _ = last(both, steps="", proc="*Static\n")
+    assert [x.split("\n")[0] for x in got] == ["*CLOAD"] and "LOAD CASE" not in got[0]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

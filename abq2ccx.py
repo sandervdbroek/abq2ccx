@@ -15608,7 +15608,8 @@ class _Mesh:
                 if st.explicit or st.nlgeom or pert or not own or coef.get(e) is None or \
                         vnorm(axis) == 0.0 or any(x in tied or x in self._transformed for x in (a, z)) or \
                         any(moving[k] is None for k in p) or None in held.values() or \
-                        any(k in self._deck_cloads for k, ts in own.items() if ts or kick[k]):
+                        any((k[0], k[1] + part) in self._deck_cloads for k, ts in own.items() if ts or kick[k]
+                            for part in (0, self._IMAGINARY)):
                     hit.append(a if any(k[0] == a for k in list(p) + list(held)) else z)
                     continue
                 for k, ts in own.items():
@@ -49584,7 +49585,11 @@ class _Loads:
                 return self._drop_load_line(b, g, why)
             forces = {k: v for k, v in forces.items() if abs(v) > 1e-12 * big}
         amp = self._cload_amp(b)
-        key = (card, g[0].upper(), label)
+        key: tuple = (card, g[0].upper(), label)
+        out_of_phase = b.has("IMAGINARY") and self._ssd_part(b, "IMAGINARY") == "2"
+        if out_of_phase:                        # (ccx keeps the two parts of a node DOF's force apart)
+            key += ("IMAGINARY",)
+            forces = {(n, k + self._IMAGINARY): v for (n, k), v in forces.items()}
         clash = self._nodal_load_clash(key, forces, amp)
         if clash and fallback is not None:
             fallback.append(clash)
@@ -49661,7 +49666,7 @@ class _Loads:
                              "in space.", once=True)
         return [f"** abq2ccx: {', '.join(g)} -> nodal forces on "
                 f"{n_loaded} node(s), resultant ({', '.join('%.6g' % x for x in res)}),"
-                f" in the *CLOAD at the end of this step"
+                f" in the *CLOAD{', LOAD CASE=2' if out_of_phase else ''} at the end of this step"
                 + (f"; in the local axes of the {len(local)} with a *TRANSFORM" if local else "")]
 
     def _rot_refused(self, b: Block, n: int, why: Optional[str]) -> List[str]:
@@ -49716,7 +49721,7 @@ class _Loads:
         for nd in forces:
             amps = self._deck_cloads.get(nd)
             if amps is not None and (self._n_steps > 1 or amps != {amp}):
-                return (f"its nodal force on node {nd[0]} DOF {nd[1]} would share the entry of the "
+                return (f"its nodal force on node {nd[0]} DOF {nd[1] % self._IMAGINARY} would share the entry of the "
                         f"deck's own *CLOAD there (ccx keeps one value and amplitude per node and "
                         f"DOF, and a later step replaces it)")
         if key in self.emit.nodal_fresh and key in self.emit.nodal_loads and \
@@ -49805,6 +49810,10 @@ class _Loads:
         for k in [k for k in self.emit.nodal_loads if k[0] == card and k not in self.emit.nodal_fresh]:
             del self.emit.nodal_loads[k]
 
+    # added to the DOF of an imaginary (out-of-phase) force of a steady-state dynamics step in
+    # EmitState.nodal_loads and _deck_cloads: ccx keeps it apart from the real one, as *CLOAD, LOAD CASE=2
+    _IMAGINARY = 1000
+
     # the comment before the generated *CLOAD (_restore_base_states tells them by it)
     _NODAL_FORCES = "** abq2ccx: consistent nodal forces of the distributed loads converted above"
 
@@ -49820,7 +49829,7 @@ class _Loads:
         for n, axes in self._sect_axes.items():
             # a node with a *TRANSFORM along its section axes (_plan_beam_section_axes): the
             # forces (moments) in its local components
-            for o in (0, 3):
+            for o in (0, 3, self._IMAGINARY, self._IMAGINARY + 3):
                 got = [(n, o + k) for k in (1, 2, 3) if (n, o + k) in sums]
                 if got:
                     v = tuple(sums.get((n, o + k), 0.0) for k in (1, 2, 3))
@@ -49849,20 +49858,21 @@ class _Loads:
         held = {} if self.emit.cload_new else self.emit.nodal_emitted
         anew = {n for k in self.emit.nodal_fresh if k in self.emit.nodal_loads and
                 self._step_amp(self.emit.nodal_loads[k][1]) for n, _ in self.emit.nodal_loads[k][0]}
-        groups: "OrderedDict[Optional[tuple], List[str]]" = OrderedDict()
+        groups: "OrderedDict[tuple, List[str]]" = OrderedDict()      # (part, amplitude) -> lines
         for nd in sorted(set(target) | set(held)):
             new = target.get(nd, ("0", None))
             if (nd not in held and new[0] == "0") or \
                     (held.get(nd) == new and not (nd[0] in anew and self._step_amp(new[1]))):
                 continue
-            groups.setdefault(new[1], []).append(f"{nd[0]}, {nd[1]}, {new[0]}")
+            part, dof = divmod(nd[1], self._IMAGINARY)
+            groups.setdefault((part, new[1]), []).append(f"{nd[0]}, {dof}, {new[0]}")
         self.emit.nodal_emitted = {nd: v for nd, v in target.items() if v[0] != "0"}
         out: List[str] = []
         if groups:
             out.append(self._NODAL_FORCES + " (tractions, beam line loads, pressures on surface "
                        "elements)")
-        for amp, data in groups.items():
-            out.append("*CLOAD" + (f", AMPLITUDE={amp[0]}" if amp else "") +
+        for (part, amp), data in groups.items():
+            out.append("*CLOAD" + (", LOAD CASE=2" if part else "") + (f", AMPLITUDE={amp[0]}" if amp else "") +
                        (f", TIME DELAY={amp[1]}" if amp and amp[1] else ""))
             out.extend(data)
         return out
@@ -53169,6 +53179,8 @@ class _Loads:
         # distributed loads that become nodal forces need the beams' n1 directions and the
         # DOFs the deck's own *CLOADs act on
         self._beam_n1, self._deck_cloads = {}, {}
+        imaginary = {id(c) for st in self.steps.steps if st.proc == "STEADY STATE DYNAMICS"
+                     for c in st.cards if c.has("IMAGINARY")}
         self._has_normal = any(b.keyword == "NORMAL" for b in blocks)
         self._plan_sheet_facts(blocks)
         # Abaqus models are 2-D or 3-D throughout: 2-D beams make every beam planar
@@ -53202,10 +53214,11 @@ class _Loads:
                     self._beam_n1[e] = self._onode_n1(e) or n1
             elif b.keyword == "CLOAD":
                 amp = self._cload_amp(b)
+                part = self._IMAGINARY if id(b) in imaginary else 0
                 for r in recs:
                     if len(r) > 1 and re.fullmatch(r"[-+]?\d+", r[1]):
                         for n in self._resolve_nodes(r[0]):
-                            self._deck_cloads.setdefault((n, int(r[1])), set()).add(amp)
+                            self._deck_cloads.setdefault((n, int(r[1]) + part), set()).add(amp)
 
     def _plan_load_cases(self, blocks: List[Block]) -> None:
         """*BOUNDARY, LOAD CASE.  Abaqus reads it only in *BUCKLE steps (*BOUNDARY, Keywords

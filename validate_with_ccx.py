@@ -27806,6 +27806,44 @@ def check_loads_around_films(ccx, env, tmp, shared):
     return failures
 
 
+@check("ssd_imaginary_nodal_loads", "IMAGINARY tractions, hydrostatic pressures and beam loads in "
+       "*STEADY STATE DYNAMICS: out of phase, as nodal forces too")
+def check_ssd_imaginary_nodal_loads(ccx, env, tmp, shared):
+    # these loads become a *CLOAD, which had no LOAD CASE: the imaginary part acted in phase.  A cube with a
+    # traction of 4 (real) and 8 (imaginary) on its top against the same nodal forces as *CLOAD; a cantilever
+    # and a cube under one imaginary load: i times the answer to the same load in phase
+    review_run = shared["review_run"]
+    cube = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=TOP\n5, 6, 7, 8\n*NSET, NSET=P\n7\n"
+            "*SURFACE, NAME=ST\nE, S2\n*SURFACE, NAME=SX\nE, S4\n*SOLID SECTION, ELSET=E, MATERIAL=M\n")
+    beam = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*ELEMENT, TYPE=B31, ELSET=E\n1, 1, 2\n2, 2, 3\n*NSET, NSET=P\n3\n"
+            "*BEAM SECTION, SECTION=RECT, ELSET=E, MATERIAL=M\n0.1, 0.2\n0., 0., -1.\n")
+    rest = ("*MATERIAL, NAME=M\n*ELASTIC\n1E6, 0.3\n*DENSITY\n1.\n*BOUNDARY\n{}\n*STEP\n*FREQUENCY\n4\n*END STEP\n*STEP\n"
+            "*STEADY STATE DYNAMICS\n50., 60., 2\n*MODAL DAMPING, MODAL=DIRECT\n1, 4, 0.05\n{}*NODE PRINT, NSET=P\nU\n*END STEP\n")
+
+    def parts(dat):                             # (ccx prints the real part, then the imaginary one, per frequency)
+        return [rows[0][1:4] for rows in dat_tables(dat, "displacements")]
+    failures = 0
+    base = "1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3"
+    for tag, model, held, cards, twin, turned in (
+            ("traction, real and imaginary", cube, base, "*DSLOAD, REAL\nST, TRVEC, 4., 0., 0., 1.\n*DSLOAD, IMAGINARY\n"
+             "ST, TRVEC, 8., 0., 0., 1.\n", "*CLOAD\nTOP, 3, 1.\n*CLOAD, IMAGINARY\nTOP, 3, 2.\n", False),
+            ("beam line load PY", beam, "1, 1, 6", "*DLOAD, IMAGINARY\nE, PY, 3.\n", "*DLOAD\nE, PY, 3.\n", True),
+            ("hydrostatic pressure", cube, base, "*DSLOAD, IMAGINARY\nSX, HP, 3., 1., 0.\n", "*DSLOAD\nSX, HP, 3., 1., 0.\n", True)):
+        got = review_run(model + rest.format(held, cards), "ssd_imaginary_nodal_loads", parts)
+        ref = review_run(model + rest.format(held, twin), "ssd_imaginary_nodal_loads_twin", parts)
+        if ref and turned:                      # (i (a + i b) = -b + i a)
+            ref = [x for re_, im in zip(ref[::2], ref[1::2]) for x in ([-v for v in im], re_)]
+        size = max((abs(v) for row in ref or [] for v in row), default=0.0)
+        err = max(abs(a - b) for x, y in zip(got, ref) for a, b in zip(x, y)) / size \
+            if got and ref and len(got) == len(ref) and size else math.inf
+        ok = err < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  ssd_imaginary_nodal_loads ({tag}): {len(got or [])} printed values, "
+              f"largest difference from the twin {err:.1e}")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("later_load_ramps", "distributed loads, fluxes, films and radiation a later step adds: every "
        "increment starts from the load's own value")
 def check_later_load_ramps(ccx, env, tmp, shared):

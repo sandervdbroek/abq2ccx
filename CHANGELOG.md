@@ -23,6 +23,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   They now add up, as in Abaqus.
 * **A misspelt or missing amplitude is named.** A load or boundary condition on an `*AMPLITUDE`
   that the deck does not define stops CalculiX. The report now says which name and which cards.
+* **Out-of-phase tractions and beam loads in steady-state dynamics.** Loads that the converter
+  writes as nodal forces (surface tractions, hydrostatic pressure, beam line loads) lost their
+  `IMAGINARY` parameter and acted in phase with the other loads. They now act out of phase.
 
 ### Details
 
@@ -46,6 +49,11 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Undefined amplitudes** — a card whose `AMPLITUDE` or `FILM AMPLITUDE` names no `*AMPLITUDE` of the deck
   stops ccx ("nonexistent amplitude", exit 201) and passed without a word; it is now warned of and
   flagged, on every card that takes one (`_warn_undefined_amplitudes`).
+* **`IMAGINARY` loads written as nodal forces** — `TRVEC`, `TRSHR`, `HP`, beam `PX` / `PY` / `PZ` / `P1` / `P2`, `P` on surface
+  elements and body forces on some elements became a plain `*CLOAD` in `*STEADY STATE DYNAMICS` and added to the in-phase loads (a
+  cube 1.259e-5 / -2.9e-7 for 4.389e-6 / 8.298e-6, real and imaginary part). They are `*CLOAD, LOAD
+  CASE=2` now. Such a load no longer clashes with an in-phase `*CLOAD` of the deck on the
+  same nodes either. Check `ssd_imaginary_nodal_loads`.
 
 ## 1.9.0 (December 2026)
 
