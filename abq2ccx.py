@@ -67965,8 +67965,11 @@ def _deck_steps(path: str) -> Optional[dict]:
     written as linear equations, _linear_rigid_lines), at each node (``held``) and per target node set or node
     (``targets``: {node: DOFs}); the nodes with a *TRANSFORM, set members and the highest
     node label; ``rows``, the .dat rows per element that hold its integration points where
-    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  None if the deck
-    cannot be read."""
+    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  For
+    unheld_warning: ``size``, the diagonal of the box around the nodes; ``moved``, the largest
+    translation a *BOUNDARY prescribes, times the largest amplitude value above 1; ``young``,
+    the smallest Young's modulus, None where a material gives none that can be read here.  None
+    if the deck cannot be read."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -67983,6 +67986,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     transforms: List[str] = []
     max_node, kw, params, cur, ecur, etype, need = 0, "", OrderedDict(), None, None, "", 0
     in_step = 0
+    low, high = [math.inf] * 3, [-math.inf] * 3      # the box around the nodes
+    moved, amplitude, young, unknown, elastic = 0.0, 1.0, math.inf, False, 0
     with fh:
         for raw in fh:
             ln = raw.strip()
@@ -68017,10 +68022,21 @@ def _deck_steps(path: str) -> Optional[dict]:
                     rot.add(int(params["ROT NODE"]))
                 elif kw == "TRANSFORM" and name:
                     transforms.append(name)
+                elif kw == "ELASTIC":           # the moduli at the head of each line, or of the first
+                    typ = (params.get("TYPE") or "ISO").strip().upper()
+                    elastic = 1 if typ.startswith("ISO") else 3 if typ == "ENGINEERING CONSTANTS" else 0
+                    unknown = unknown or not elastic
+                elif kw in ("HYPERELASTIC", "HYPERFOAM", "USER MATERIAL"):
+                    unknown = True
                 continue
             f = [x.strip() for x in ln.split(",")]
             if kw == "NODE" and f[0].isdigit():
                 max_node = max(max_node, int(f[0]))
+                try:
+                    for k, c in enumerate(fields_at(f[1:4], 3)):
+                        low[k], high[k] = min(low[k], c), max(high[k], c)
+                except ValueError:
+                    pass
                 if cur is not None:
                     cur.append(int(f[0]))
             elif kw == "ELEMENT":
@@ -68044,6 +68060,13 @@ def _deck_steps(path: str) -> Optional[dict]:
             elif kw == "BOUNDARY" and len(f) > 1 and f[1].isdigit():
                 d2 = int(f[2]) if len(f) > 2 and f[2].isdigit() else int(f[1])
                 given[id(bc_cards[-1])].append(((f[0].upper(), int(f[1]), d2), True))
+                if int(f[1]) <= 3 and len(f) > 3:
+                    moved = max([moved] + _magnitudes(f[3:4]))
+            elif kw == "AMPLITUDE":
+                amplitude = max([amplitude] + _magnitudes(f[1::2]))
+            elif kw == "ELASTIC" and elastic:
+                young = min([young] + [e for e in _magnitudes(f[:elastic]) if e])
+                elastic = 0 if elastic == 3 else elastic
     memo: Dict[Tuple[int, str], List[int]] = {}
 
     def members(name: str, of: Dict[str, list] = sets) -> List[int]:
@@ -68067,7 +68090,20 @@ def _deck_steps(path: str) -> Optional[dict]:
                     held.setdefault(n, set()).update(dofs)
         steps.append({"procedure": proc, "held": held, "targets": targets})
     return {"steps": steps, "max_node": max_node, "members": members,
-            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi}
+            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
+            "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
+            "moved": moved * amplitude, "young": None if unknown or young == math.inf else young}
+
+
+def _magnitudes(fields: Sequence[str]) -> List[float]:
+    """The absolute values of the ``fields`` that are numbers."""
+    out = []
+    for x in fields:
+        try:
+            out.append(abs(float(x)))
+        except ValueError:
+            pass
+    return out
 
 
 def _deck_nearest(path: str, points: Dict[int, List[float]],
@@ -68256,6 +68292,41 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
             f"the last number on the *BUCKLE data line." + (f" And {why}" if why else ""))
 
 
+# The steps without inertia, where a part that nothing holds has no equilibrium position (in a
+# *DYNAMIC or *MODAL DYNAMIC step it flies off, as it should)
+_QUASI_STATIC_PROCS = ("STATIC", "VISCO", "COUPLED TEMPERATURE-DISPLACEMENT",
+                       "UNCOUPLED TEMPERATURE-DISPLACEMENT")
+
+
+def unheld_warning(entry: dict, deck: dict) -> Optional[str]:
+    """The digest's warning on the ``entry`` of a step whose displacements are those of a part
+    nothing holds, or None.  ccx solves such a model like any other: the pivot that should be
+    zero is round-off, so the part moves by its load over that, with the right stresses, "Job
+    finished" and exit 0 (probed: a bar of length 10 without supports moves by 1.2e13).
+
+    A size alone does not tell: a unit load on a thin strip can bend it by 1e5 times its length in
+    a linear step, rightly.  So |U| over the model's size is compared with the largest strain (max
+    Mises over the smallest modulus): 6500 times it at most on right results (a strip 1e6
+    times as long as thick included), 1.5e11 times or more where round-off holds a part, on both
+    ccx versions.  Warned: beyond 1e9 times, with |U| past 10 times the model's size and the
+    motion the deck prescribes (a part carried along or grown by heat has no stress either).
+    Without a modulus or the stresses of the whole model: |U| beyond 1e8 times both."""
+    u, size = entry.get("max_u"), deck["size"]
+    if not u or not size or entry.get("procedure") not in _QUASI_STATIC_PROCS:
+        return None
+    far = u["value"] / max(size, deck["moved"])
+    mises = entry.get("max_mises")
+    known = mises is not None and "set" not in mises and deck["young"] is not None
+    if far <= (10.0 if known else 1e8) or \
+            known and u["value"] / size <= 1e9 * mises["value"] / deck["young"]:
+        return None
+    return (f"the largest |U| is {u['value'] / size:.1e} times the size of the model"
+            + (", far more than its strains can give" if known else "")
+            + ": a part of the model is not held (it can move or turn freely), and ccx does not say "
+              "so. These displacements are round-off, not a solution. Check the supports, and what "
+              "connects the parts.")
+
+
 def ccx_results_digest(job: str, instances: Sequence[dict] = (),
                        model: Optional[Tuple[int, int]] = None,
                        expanded: Optional[Dict[int, int]] = None,
@@ -68266,7 +68337,8 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
     * a *FREQUENCY step: ``frequencies`` (cycles/time); a *BUCKLE step:
       ``buckling_factors``, and a ``warning`` where they may not be the lowest
       (buckle_factor_warning); both from the .dat's tables;
-    * any other step, at its last increment: ``time`` (the total time, as ccx writes it);
+    * any other step, at its last increment: ``time`` (the total time, as ccx writes it); a
+      ``warning`` where a part of the model is not held (unheld_warning);
       ``max_u`` and ``max_mises``, the largest |U| and von Mises stress and their node,
       from the .frd, else from the .dat prints (with the ``set``; an ``element`` for a
       stress); ``rf``, for each *BOUNDARY target and each set printed with RF, the sum of
@@ -68330,6 +68402,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         elif proc not in ("COMPLEX FREQUENCY", "STEADY STATE DYNAMICS"):
             _digest_step(entry, frd, [b for b in index if b[0] == s], final.get(s, []), info, deck,
                          keep, keep_element)
+            unheld = deck and unheld_warning(entry, deck)
+            if unheld:
+                entry["warning"] = unheld
             if "rf" in entry and s in (loaded or {}):
                 entry["rf_note"] = (f"ccx's RF leaves out the loads on the held nodes themselves "
                                     f"({loaded[s]}); Abaqus' RF contains them")
@@ -68383,14 +68458,15 @@ def format_results_digest(digest: Sequence[dict], sums: int = 3, values: int = 8
                 v = e[key]
                 lines.append(f"{head}: {len(v)} {what} " + ", ".join(g(x) for x in v[:values])
                              + (", ..." if len(v) > values else ""))
-        if "warning" in e:
-            lines.append(f"    WARNING: {e['warning']}")
+        warning = [f"    WARNING: {e['warning']}"] if "warning" in e else []
         if "frequencies" in e or "buckling_factors" in e:
+            lines += warning
             continue
         parts = [f"{label} {g(e[key]['value'])}" + (where(e[key]) if e[key]["value"] else "")
                  for key, label in (("max_u", "max |U|"), ("max_mises", "max Mises")) if key in e]
         lines.append(head + (f", time {g(e['time'])}" if "time" in e else "")
                      + (": " + "; ".join(parts) if parts else ""))
+        lines += warning
         rf = e.get("rf", [])
         sums_txt = [(f"node {r['node']}" if "node" in r else r["set"])
                     + (f" [{r['abaqus']}]" if "abaqus" in r else "")

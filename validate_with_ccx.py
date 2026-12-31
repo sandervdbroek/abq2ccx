@@ -27743,6 +27743,55 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("unheld_model", "a model that nothing holds, or that can turn, is not reported as solved without a warning; right "
+       "results of the same size are: a unit load on a thin strip, a bar carried 200 times its length, a free bar in a "
+       "dynamic step")
+def check_unheld_model(ccx, env, tmp, shared):
+    # what ccx makes of a singular system is luck (round-off, or a stop): only a solve without a warning fails
+    def bar(bc, load, step="*STATIC\n1., 1.", typ="C3D8", length=10.0, depth=1.0, young=1000.0):
+        n, lines = 5, ["*NODE, NSET=ALL"]
+        for i in range(n + 1):
+            for k, (y, z) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))[:4 if typ == "C3D8" else 2]):
+                lines.append(f"{4 * i + k + 1}, {i * length / n:.9g}, {y * depth:.9g}, {z * depth:.9g}")
+        lines.append(f"*ELEMENT, TYPE={typ}, ELSET=E")
+        for i in range(n):
+            a = 4 * i
+            nodes = ([a + 1, a + 5, a + 6, a + 2, a + 4, a + 8, a + 7, a + 3] if typ == "C3D8" else
+                     [a + 1, a + 5, a + 6, a + 2])
+            lines.append(", ".join(map(str, [i + 1] + nodes)))
+        lines += ["*SOLID SECTION, ELSET=E, MATERIAL=M"] if typ == "C3D8" else [
+            "*SHELL SECTION, ELSET=E, MATERIAL=M", "1e-5"]
+        lines += ["*MATERIAL, NAME=M", "*ELASTIC", f"{young}, 0.3", "*DENSITY", "1e-9", *bc, "*STEP", step, *load,
+                  "*NODE FILE", "U", "*EL FILE", "S", "*END STEP", ""]
+        return "\n".join(lines)
+    pull = ["*CLOAD"] + [f"{n}, 1, 2.5" for n in (21, 22, 23, 24)]
+    root = ["*BOUNDARY", "1, 1, 3", "2, 1, 3"]
+    failures = 0
+    for tag, held, deck in (
+            ("a bar without supports", False, bar([], pull)),
+            ("a bar on a hinge", False, bar(root, ["*CLOAD", "23, 3, 0.01", "24, 3, 0.01"])),
+            ("a unit load on a strip 1e5 times as long as thick", True,
+             bar(["*BOUNDARY", "1, 1, 6", "2, 1, 6"], ["*CLOAD", "21, 3, 0.5", "22, 3, 0.5"], typ="S4", length=1.0,
+                 depth=0.01, young=1e9)),
+            ("a bar carried by its supports", True, bar([], ["*BOUNDARY", *(f"{n}, 1, 1, 2000." for n in (1, 2, 3, 4)),
+                                                        *(f"{n}, 2, 3" for n in (1, 2, 3, 4))])),
+            ("a free bar in a dynamic step", True, bar([], pull, "*DYNAMIC\n1., 1."))):
+        src, inp = os.path.join(tmp, "unheld_src.inp"), os.path.join(tmp, "unheld.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        rep, conv = convert(src, inp)
+        d, status, _out = run_ccx(ccx, env, inp)
+        dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        warned = "is not held" in (dg[0].get("warning") or "") if dg else None
+        ok = not dg and status != "solved" or warned if not held else warned is False
+        u = f"|U| {dg[0]['max_u']['value']:.3g}" if dg and "max_u" in dg[0] else status
+        print(f"{'PASS' if ok else 'FAIL'}  unheld_model ({tag}): {u}, "
+              f"{'warned of' if warned else 'no warning'} in the digest")
+        failures += not ok
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

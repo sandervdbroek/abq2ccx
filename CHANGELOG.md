@@ -13,7 +13,19 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **`--run` warns of a model that is not held.** CalculiX solves a model without supports, or
+  with a part that can still move or turn, as if nothing were wrong, and `--run` called it
+  solved. The digest now says that the displacements of such a step mean nothing.
+
 ### Details
+
+* **Models that are not held.** ccx prints nothing where a part has no support: a bar of length 10
+  pulled without one moves by 1.2e13, with "Job finished" and exit code 0. The digest of `--run` (and
+  `warning` in `--json`) says so at `*STATIC`, `*VISCO` and coupled steps. It compares |U| over the
+  model's size with the largest strain: at most 6500 times it on the right results tried (unit loads
+  on strips 1e6 times as long as thick, models in micrometres), over 1e11 times on those without a
+  hold. Parts carried by a prescribed motion and dynamic steps are left alone. The exit code
+  stays 0.
 
 ## 1.9.0 (December 2026)
 

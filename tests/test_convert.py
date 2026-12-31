@@ -42107,6 +42107,60 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def test_digest_warns_where_a_part_is_not_held():
+    # ccx solves a model that nothing holds like any other, its zero pivot being round-off: the
+    # digest warns.  Numbers of ccx 2.23 and 2.24 runs of the kinds named; model size 10, E 1000
+    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0}
+
+    def warned(u, mises, proc="STATIC", **of):
+        entry = {"procedure": proc, "max_u": {"value": u, "node": 1}}
+        if mises is not None:
+            entry["max_mises"] = {"value": mises, "node": 1, **of.pop("at", {})}
+        return A.unheld_warning(entry, {**deck, **of})
+    for u, mises in ((1.19e13, 15.67), (3.09e10, 0.242), (1e4, 1e-9)):      # free, on a hinge, a light load
+        assert "is not held" in warned(u, mises) and "than its strains can give" in warned(u, mises)
+    assert warned(1.19e13, 15.67).startswith("the largest |U| is 1.2e+12 times the size of the model")
+    assert warned(1.19e13, 15.67, "VISCO") and warned(1.19e13, None) and warned(1.19e13, 1.0, young=None)
+    assert warned(1.19e13, 0.0, at={"set": "TIP"})
+    # right: a load of 1e12; a unit load on a strip of slenderness 1e5 (|U| 1.4e5 lengths); a part
+    # carried by its supports or turned (no stress); one flying off in a dynamic step
+    for args, of in (((1e10, 1e12), {}), ((1.386e5, 6.93e10), {"size": 1.0, "young": 1e9}),
+                     ((2000.0, 7e-9), {"moved": 2000.0}), ((20.0, 1e-7), {}), ((5e8, 9.0, "DYNAMIC"), {}),
+                     ((5e8, 9.0, "DYNAMIC, EXPLICIT"), {}), ((1e8, 1.0), {"young": None}), ((1.0, 0.0), {"size": 0.0}),
+                     ((1e8, 0.0), {"at": {"set": "TIP"}})):
+        assert warned(*args, **of) is None, (args, of)
+    entry = {"step": 1, "procedure": "STATIC", "max_u": {"value": 1e13, "node": 4}, "warning": "x",
+             "rf": [{"set": "B", "rf": [1.0, 0.0, 0.0]}]}
+    assert A.format_results_digest([entry]) == [
+        "  step 1 *STATIC: max |U| 1e+13 at node 4", "    WARNING: x", "    sum of RF: B (1, 0, 0)"]
+    # what it reads from the deck: the nodes' box, the largest motion times the amplitude, the smallest modulus
+    with tempfile.TemporaryDirectory() as tmp:
+        def facts(text):
+            with open(os.path.join(tmp, "job.inp"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            d = A._deck_steps(os.path.join(tmp, "job.inp"))
+            return d["size"], d["moved"], d["young"]
+        mat = ("*NODE\n1, 1., 0., 0.\n2, 4., 4.\n*AMPLITUDE, NAME=A\n0., 0., 1., -50.\n*MATERIAL, NAME=M\n*ELASTIC\n"
+               "200., 0.3, 0.\n100., 0.3, 900.\n*MATERIAL, NAME=O\n*ELASTIC, TYPE=ENGINEERING CONSTANTS\n"
+               "300., 20., 30., 0.1, 0.1, 0.1, 5., 5.\n5., 0.\n*STEP\n*STATIC\n*BOUNDARY, AMPLITUDE=A\n1, 1, 1, -2.\n"
+               "1, 4, 4, 9.\n2, 1, 3\n*END STEP\n")
+        assert facts(mat) == (5.0, 100.0, 20.0)
+        assert facts(mat + "*HYPERELASTIC, NEO HOOKE\n1., 0.\n") == (5.0, 100.0, None)
+        assert facts("*STEP\n*STATIC\n*END STEP\n") == (0.0, 0.0, None)
+        for ext in (".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            text = fh.read()
+        facts(text)
+        assert not any("warning" in e for e in A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2)))
+        tiny = re.sub(r"(?m)^(\d+), ([\d.]+), ([\d.]+), ([\d.]+)$", r"\1, \2e-9, \3e-9, \4e-9", text)
+        free = tiny.replace("TOP, 3, 3, 0.1", "TOP, 3, 3")
+        for deck_text, modulus, want in ((free, "1e12", True), (free, "1e3", False), (tiny, "1e12", False)):
+            facts(deck_text + f"*ELASTIC\n{modulus}, 0.\n")         # (tiny: the deck moves TOP by 0.1 itself)
+            got = A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))
+            assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
