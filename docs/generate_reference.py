@@ -1314,7 +1314,7 @@ def gen_output():
                  ("`warning`", "at a static or other step without inertia: a part of the model is not "
                   "held. ccx solves such a model without a message, and its displacements are round-off "
                   "(a bar of length 10 without supports: 1.2e13). Told by \\|U\\|, over the model's size "
-                  "1e9 times what the strains can give. Or: a `*FREQUENCY` step lists as 0 a mode with a "
+                  "1e6 times what the strains can give; very thin shells can go unnoticed. Or: a `*FREQUENCY` step lists as 0 a mode with a "
                   "negative eigenvalue, because the preload is above a buckling load. Or: a `*BUCKLE` step's factors may not be the lowest: one is below 1, or "
                   "all lie within 5 % of 1 (ccx 2.23 returns those nearest 1, and shows a free "
                   "rigid-body mode as factors near 1; "

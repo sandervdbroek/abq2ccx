@@ -67440,6 +67440,7 @@ class _CcxStream:
         self.counts = {"*ERROR": 0, "*WARNING": 0}
         self.open: Optional[Tuple[str, List[str]]] = None       # the message being read
         self.known: Dict[tuple, Tuple[str, str]] = {}           # its text without numbers -> its key
+        self.distinct = {"*ERROR": 0, "*WARNING": 0}            # those kept, at most 100 of a kind
         self.varied: set = set()    # the keys whose later messages had other numbers
         self.error: Optional[BaseException] = None
         self.idle: Optional[float] = None   # since when the reader waits on an empty pipe
@@ -67479,8 +67480,11 @@ class _CcxStream:
         if len(text) > _CCX_MESSAGE_LENGTH:
             text = text[:_CCX_MESSAGE_LENGTH - 3] + "..."
         same = (kind, first, re.sub(r"[-+]?[\d.]+(?:[EeDd][-+]?\d+)?", "#", " ".join(rest)))
-        if same in self.known or len(self.known) < 100:
-            key = self.known.setdefault(same, (kind, text))
+        if same not in self.known and self.distinct[kind] < 100:
+            self.distinct[kind] += 1
+            self.known[same] = (kind, text)
+        if same in self.known:
+            key = self.known[same]
             self.messages[key] += 1
             if key[1] != text:
                 self.varied.add(key)
@@ -67729,7 +67733,7 @@ class CcxRun:
                        None when it could not be opened (``log_error``: why);
     * ``messages``   - ccx's distinct *ERROR and *WARNING messages, ``(kind, text)``, the text
                        with the lines the message goes on in (blanks squeezed, 400 characters;
-                       the first 100 of each stream) with how often each came, in order;
+                       the first 100 of each kind and stream) with how often each came, in order;
                        ``counts`` all of them by kind; ``varied`` those that came with other
                        numbers later."""
 
@@ -67995,6 +67999,15 @@ def displacement_normalized(mode: Dict[int, Vec]) -> Dict[int, Vec]:
     return {n: (v[0] / big, v[1] / big, v[2] / big) for n, v in mode.items()} if big else dict(mode)
 
 
+# Cards with which displacements are not bounded by elastic strains: springs, contact, plastic flow
+# and creep, user elements (ccx gives no stress of theirs)
+_YIELDING_CARDS = {"SPRING", "SURFACE BEHAVIOR", "PLASTIC", "CREEP", "MOHR COULOMB",
+                   "DEFORMATION PLASTICITY", "USER ELEMENT"}
+# ... and elements with one integration point across a thickness, whose bending gives no stress (a
+# cantilever of S4R 1000 times as long as thick: |U| 7e5 times what its Mises stress suggests)
+_ONE_POINT_TYPES = {"C3D8R", "S4R", "B31R", "CPS4R", "CPE4R", "CAX4R", "M3D4R"}
+
+
 def _deck_steps(path: str) -> Optional[dict]:
     """What the results digest reads from a ccx deck: per step its procedure, whether it has
     PERTURBATION, and the DOFs
@@ -68006,7 +68019,9 @@ def _deck_steps(path: str) -> Optional[dict]:
     ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  For
     unheld_warning: ``size``, the diagonal of the box around the nodes; ``moved``, the largest
     translation a *BOUNDARY prescribes, times the largest amplitude value above 1; ``young``,
-    the smallest Young's modulus, None where a material gives none that can be read here.  None
+    the smallest Young's modulus of the materials that sections name, None where one gives none
+    that can be read here, and ``density``, their smallest; ``yields``: something |U| can grow in
+    without stress in proportion (_YIELDING_CARDS, _ONE_POINT_TYPES).  None
     if the deck cannot be read.  A step with *NO ANALYSIS has ``instead``, the Abaqus card
     commented out for it ("" if none)."""
     try:
@@ -68029,7 +68044,10 @@ def _deck_steps(path: str) -> Optional[dict]:
     max_node, kw, params, cur, ecur, etype, need = 0, "", OrderedDict(), None, None, "", 0
     in_step = 0
     low, high = [math.inf] * 3, [-math.inf] * 3      # the box around the nodes
-    moved, amplitude, young, unknown, elastic = 0.0, 1.0, math.inf, False, 0
+    moved, amplitude, elastic, yields = 0.0, 1.0, 0, False
+    material, used, composite = "", set(), False
+    young: Dict[str, float] = {}                     # material -> its smallest modulus, 0 if unknown
+    density: Dict[str, float] = {}
     with fh:
         for raw in fh:
             ln = raw.strip()
@@ -68055,6 +68073,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                 ecur = elsets.setdefault(ename, []) if kw in ("ELSET", "ELEMENT") and ename else None
                 etype = (params.get("TYPE") or "").strip().upper() if kw == "ELEMENT" else ""
                 axi = axi or etype.startswith("CAX")
+                yields = yields or etype in _ONE_POINT_TYPES
                 need = 0
                 if kw in ("STEP", "END STEP", "BOUNDARY"):
                     bc_cards.append(Block(kw, params))
@@ -68076,9 +68095,16 @@ def _deck_steps(path: str) -> Optional[dict]:
                 elif kw == "ELASTIC":           # the moduli at the head of each line, or of the first
                     typ = (params.get("TYPE") or "ISO").strip().upper()
                     elastic = 1 if typ.startswith("ISO") else 3 if typ == "ENGINEERING CONSTANTS" else 0
-                    unknown = unknown or not elastic
+                    if not elastic:
+                        young[material] = 0.0
                 elif kw in ("HYPERELASTIC", "HYPERFOAM", "USER MATERIAL"):
-                    unknown = True
+                    young[material] = 0.0
+                elif kw == "MATERIAL":
+                    material = (params.get("NAME") or "").strip().upper()
+                yields = yields or kw in _YIELDING_CARDS
+                composite = kw == "SHELL SECTION" and "COMPOSITE" in params
+                if kw.endswith("SECTION") and params.get("MATERIAL"):
+                    used.add(params["MATERIAL"].strip().upper())
                 continue
             f = [x.strip() for x in ln.split(",")]
             if kw == "NODE" and f[0].isdigit():
@@ -68116,8 +68142,12 @@ def _deck_steps(path: str) -> Optional[dict]:
             elif kw == "AMPLITUDE":
                 amplitude = max([amplitude] + _magnitudes(f[1::2]))
             elif kw == "ELASTIC" and elastic:
-                young = min([young] + [e for e in _magnitudes(f[:elastic]) if e])
+                young[material] = min([young.get(material, math.inf)] + [e for e in _magnitudes(f[:elastic]) if e])
                 elastic = 0 if elastic == 3 else elastic
+            elif kw == "DENSITY":
+                density[material] = min([density.get(material, math.inf)] + [r for r in _magnitudes(f[:1]) if r])
+            elif composite and len(f) > 2 and f[2]:
+                used.add(f[2].upper())
     memo: Dict[Tuple[int, str], List[int]] = {}
 
     def members(name: str, of: Dict[str, list] = sets) -> List[int]:
@@ -68145,7 +68175,10 @@ def _deck_steps(path: str) -> Optional[dict]:
     return {"steps": steps, "max_node": max_node, "members": members,
             "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
             "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
-            "moved": moved * amplitude, "young": None if unknown or young == math.inf else young}
+            "moved": moved * amplitude, "yields": yields,
+            **{key: low if low and low != math.inf else None for key, low in (
+                (key, min((of.get(m, 0.0) for m in used), default=0.0))
+                for key, of in (("young", young), ("density", density)))}}
 
 
 def _magnitudes(fields: Sequence[str]) -> List[float]:
@@ -68345,25 +68378,32 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
             f"the last number on the *BUCKLE data line." + (f" And {why}" if why else ""))
 
 
-def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict]) -> Optional[str]:
+def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict],
+                             stress: Optional[float], deck: dict) -> Optional[str]:
     """The digest's warning on the ``eigenvalues`` (rad^2/time^2) of a *FREQUENCY step (``info``:
     its _deck_steps entry), or None.  ccx gives a mode with a negative one the frequency 0, like a
-    rigid-body mode's.  Without PERTURBATION no preload enters, so a negative one is round-off.
-    With it, a preload above a buckling load makes one; a rigid-body mode's round-off differs in
-    size: 6e4 times below the next mode at least on the free models probed (a column 13 %
-    above its buckling load: 200 times).  A model with no support at all may list its six
-    rigid-body modes alone, which tell nothing."""
+    rigid-body mode's.  With PERTURBATION, a preload above a buckling load makes one; else it is
+    the round-off of a rigid-body mode, of either sign and any order.
+
+    The two differ in size.  A stress s makes one of about s / (rho size^2) times the part of the
+    load above the buckling load (columns: 2 to 4 times it at 2.6 times their buckling load), and
+    round-off is 1e-9 of E / (rho size^2) at most on the free models probed (steel, 1e-13).
+    ``stress``: the largest Mises stress of the last step before.  Warned: beyond 1e-2 of the
+    first and 1e-8 of the second, and not 1e4 times below the next mode clear of the rigid-body
+    ones (100 times it).  Nothing is said where the stress, a density or a modulus is not known,
+    nor without a step before."""
     low = min(eigenvalues, default=0.0)
-    if low >= 0 or not info or not info["perturbation"] or not info["held"] and len(eigenvalues) <= 6:
+    if low >= 0 or not info or not info["perturbation"] or not stress or not (
+            deck["young"] and deck["density"] and deck["size"]):
         return None
-    if min((x for x in eigenvalues if x > -low), default=0.0) > -1e4 * low:
+    if -low * deck["density"] * deck["size"] ** 2 <= max(1e-2 * stress, 1e-8 * deck["young"]) or \
+            min((x for x in eigenvalues if x > -100 * low), default=0.0) > -1e4 * low:
         return None
     modes = [str(k) for k, x in enumerate(eigenvalues, 1) if x < 1e-4 * low]
     return (f"mode{'s' if len(modes) > 1 else ''} {', '.join(modes)}, shown with the frequency 0, "
             f"ha{'ve' if len(modes) > 1 else 's'} a negative eigenvalue ({low:.4g} rad^2/time^2): the "
             f"load of the steps before is above a buckling load, so the model is unstable and does not "
-            f"vibrate in {'these modes' if len(modes) > 1 else 'this mode'}. Only if the model can "
-            f"still move freely can it be the round-off of a rigid-body mode.")
+            f"vibrate in {'these modes' if len(modes) > 1 else 'this mode'}.")
 
 
 # The steps without inertia, where a part that nothing holds has no equilibrium position (in a
@@ -68380,19 +68420,24 @@ def unheld_warning(entry: dict, deck: dict) -> Optional[str]:
 
     A size alone does not tell: a unit load on a thin strip can bend it by 1e5 times its length in
     a linear step, rightly.  So |U| over the model's size is compared with the largest strain (max
-    Mises over the smallest modulus): 6500 times it at most on right results (a strip 1e6
-    times as long as thick included), 1.5e11 times or more where round-off holds a part, on both
-    ccx versions.  Warned: beyond 1e9 times, with |U| past 10 times the model's size and the
-    motion the deck prescribes (a part carried along or grown by heat has no stress either).
-    Without a modulus or the stresses of the whole model: |U| beyond 1e8 times both."""
+    Mises over the smallest modulus in use).  Bending makes that ratio about the slenderness of the
+    thinnest part (at most 15000 on the right results probed); where round-off holds a part it is
+    1e11 or more for solids, 1e7 to 1e11 for thin beams, 1e4 to 1e8 for shells a thousandth or less
+    of their length thick, whose stresses are round-off too.  Warned: beyond 1e6, with |U| past
+    10 times the model's size and the motion the deck prescribes (a part carried along or grown
+    by heat has no stress either).  So the thinnest shells are missed.
+
+    Stresses do not bound |U| on springs, in soft contact, in a material that flows, or in the
+    bending of elements with one integration point across the thickness (``yields``): there |U|
+    must also exceed 1e8 times both, and without a modulus or the stresses of the whole model
+    1e10 times."""
     u, size = entry.get("max_u"), deck["size"]
     if not u or not size or entry.get("procedure") not in _QUASI_STATIC_PROCS:
         return None
-    far = u["value"] / max(size, deck["moved"])
     mises = entry.get("max_mises")
     known = mises is not None and "set" not in mises and deck["young"] is not None
-    if far <= (10.0 if known else 1e8) or \
-            known and u["value"] / size <= 1e9 * mises["value"] / deck["young"]:
+    if u["value"] <= (1e10 if not known else 1e8 if deck["yields"] else 10.0) * max(size, deck["moved"]) or \
+            known and u["value"] / size <= 1e6 * mises["value"] / deck["young"]:
         return None
     return (f"the largest |U| is {u['value'] / size:.1e} times the size of the model"
             + (", far more than its strains can give" if known else "")
@@ -68468,7 +68513,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         if proc == "FREQUENCY" or (not proc and eigen):
             if eigen:
                 entry["frequencies"] = [r[3] for r in eigen if len(r) == 5]
-                warning = unstable_preload_warning([r[1] for r in eigen if len(r) == 5], info)
+                warning = unstable_preload_warning([r[1] for r in eigen if len(r) == 5], info, next(
+                    (e["max_mises"]["value"] for e in reversed(digest)
+                     if "max_mises" in e and "set" not in e["max_mises"]), None), deck) if deck else None
                 if warning:
                     entry["warning"] = warning
         elif proc == "BUCKLE" or (not proc and buckle):
@@ -68908,7 +68955,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         deck = _deck_steps(job + ".inp") if stop else None
         card = (deck["steps"][stop["step"] - 1].get("instead")
                 if deck and stop["step"] <= len(deck["steps"]) else None)
-        if card is not None:            # (Converter._no_analysis: the deck stops ccx there)
+        # (Converter._no_analysis: the deck stops ccx there; an *ERROR is the model's own)
+        if card is not None and not errs and r.returncode == 0:
             fail(f"ccx stopped at step {stop['step']}, as the converted deck tells it to: "
                  + (f"it has *NO ANALYSIS for the step's {card}, which ccx cannot do" if card else
                     "the step has *NO ANALYSIS, for want of a procedure ccx has") + " (see the report).")

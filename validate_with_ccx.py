@@ -27810,6 +27810,9 @@ def check_unheld_model(ccx, env, tmp, shared):
                  depth=0.01, young=1e9)),
             ("a bar carried by its supports", True, bar([], ["*BOUNDARY", *(f"{n}, 1, 1, 2000." for n in (1, 2, 3, 4)),
                                                         *(f"{n}, 2, 3" for n in (1, 2, 3, 4))])),
+            ("a rigid bar on a spring of 0.01 under a load of 10", True, bar(
+                ["*NODE", "900, 5., 0.5, 0.5", "*RIGID BODY, ELSET=E, REF NODE=900", "*ELEMENT, TYPE=SPRING1, ELSET=K",
+                 "500, 900", "*SPRING, ELSET=K", "1", "0.01", "*BOUNDARY", "900, 2, 6"], ["*CLOAD", "900, 1, 10."])),
             ("a free bar in a dynamic step", True, bar([], pull, "*DYNAMIC\n1., 1."))):
         src, inp = os.path.join(tmp, "unheld_src.inp"), os.path.join(tmp, "unheld.inp")
         with open(src, "w", encoding="utf-8") as fh:
@@ -27837,13 +27840,17 @@ def check_unstable_preload(ccx, env, tmp, shared):
             + "*NSET, NSET=ROOT\n1, 2, 3, 4\n*NSET, NSET=END\n81, 82, 83, 84\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
               "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1.\n")
     failures = 0
-    for tag, load, free, unstable in (("a column under half its buckling load", 1.35, False, False),
+    for tag, load, free, unstable in (("a free steel bar in a single step", None, True, False),
+                                      ("a column under half its buckling load", 1.35, False, False),
                                       ("a column under 2.5 times its buckling load", 7.0, False, True),
                                       ("a column set free after an unloaded step", 0.0, True, False)):
         bc = "*BOUNDARY\nROOT, 1, 3\n"
         deck = (mesh + ("" if free else bc) + "*STEP, NLGEOM\n*STATIC\n1., 1.\n" + (bc if free else "")
-                + f"*CLOAD\nEND, 1, {-load / 4}\n*END STEP\n*STEP, PERTURBATION\n*FREQUENCY\n8\n"
+                + f"*CLOAD\nEND, 1, {-(load or 0.0) / 4}\n*END STEP\n*STEP, PERTURBATION\n*FREQUENCY\n8\n"
                 + ("*BOUNDARY, OP=NEW\n" if free else "") + "*END STEP\n")
+        if load is None:            # its rigid-body modes come out as round-off of both signs
+            deck = mesh.replace("1000., 0.3", "210000., 0.3").replace("*DENSITY\n1.", "*DENSITY\n7.85e-9") + \
+                "*STEP, PERTURBATION\n*FREQUENCY\n8\n*END STEP\n"
         src, inp = os.path.join(tmp, "unstable_src.inp"), os.path.join(tmp, "unstable.inp")
         with open(src, "w", encoding="utf-8") as fh:
             fh.write(deck)

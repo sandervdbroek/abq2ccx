@@ -32,14 +32,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Models that are not held.** ccx prints nothing where a part has no support: a bar of length 10
   pulled without one moves by 1.2e13, with "Job finished" and exit code 0. The digest of `--run` (and
   `warning` in `--json`) says so at `*STATIC`, `*VISCO` and coupled steps. It compares |U| over the
-  model's size with the largest strain: at most 6500 times it on the right results tried (unit loads
-  on strips 1e6 times as long as thick, models in micrometres), over 1e11 times on those without a
-  hold. Parts carried by a prescribed motion and dynamic steps are left alone. The exit code
+  model's size with the largest strain, and warns beyond 1e6 times it (right results tried: at most
+  15,000; solids without a hold: over 1e11; thin beams: 1e7 and more). Shells without a hold that are
+  a thousandth of their length thick or less can go unnoticed. In a model with springs, contact,
+  plasticity, creep or elements with one integration point (`S4R`, `C3D8R`) |U| must also exceed 1e8
+  times the size, because stresses do not bound it there. Parts carried by a prescribed motion and
+  dynamic steps are left alone. The exit code
   stays 0.
 * **Negative eigenvalues.** ccx writes the frequency 0 for a mode with a negative eigenvalue, as for
   a rigid-body mode (a column 13 % above its buckling load: eigenvalue -0.047, frequency 0). The
-  digest warns in a `*FREQUENCY` step about a preload, and names the modes. The round-off of
-  rigid-body modes, 6e4 times below the next mode at least on the free models tried, is left alone.
+  digest warns in a `*FREQUENCY` step about a preload, and names the modes. It tells them from the
+  round-off of rigid-body modes by the stress of the step before, so it says nothing without such a
+  step, or where the results lack stresses.
 * **ccx's messages.** The reason `--run` gives for a failure, and its list of ccx's messages, take in
   the indented lines that follow an `*ERROR` or `*WARNING` line: `*ERROR reading *CLOAD. Card image:
   *CLOAD,AMPLITUDE=NOPE`. Messages that differ only in the numbers of those lines are listed once,

@@ -42110,7 +42110,7 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
 def test_digest_warns_where_a_part_is_not_held():
     # ccx solves a model that nothing holds like any other, its zero pivot being round-off: the
     # digest warns.  Numbers of ccx 2.23 and 2.24 runs of the kinds named; model size 10, E 1000
-    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0}
+    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0, "yields": False}
 
     def warned(u, mises, proc="STATIC", **of):
         entry = {"procedure": proc, "max_u": {"value": u, "node": 1}}
@@ -42122,12 +42122,20 @@ def test_digest_warns_where_a_part_is_not_held():
     assert warned(1.19e13, 15.67).startswith("the largest |U| is 1.2e+12 times the size of the model")
     assert warned(1.19e13, 15.67, "VISCO") and warned(1.19e13, None) and warned(1.19e13, 1.0, young=None)
     assert warned(1.19e13, 0.0, at={"set": "TIP"})
+    # thin parts, whose stress is round-off too: a B31 beam on a hinge, an S4 plate on an edge (E 2.1e5)
+    assert warned(6e10, 2.2e6, young=2.1e5) and warned(7.8e3, 450.0, size=1.0, young=2.1e5)
+    # on springs |U| is F / k: a rigid steel block (|U| 2 on a size of 0.15), a stiff one; a flowing
+    # material and the bending of S4R (no stress at its one point) alike; loose ones move farther
+    for u, mises, of in ((2.0, 0.0076, {"size": 0.15, "young": 2.1e11}), (1.2e5, 5.0, {"young": 2.1e5}),
+                         (6.6e7, 17.0, {"young": 2e5})):
+        assert warned(u, mises, yields=True, **of) is None and warned(u, mises, **of), (u, mises)
+    assert warned(1.19e13, 15.67, yields=True) and warned(1e10, 1e12, yields=True) is None
     # right: a load of 1e12; a unit load on a strip of slenderness 1e5 (|U| 1.4e5 lengths); a part
     # carried by its supports or turned (no stress); one flying off in a dynamic step
     for args, of in (((1e10, 1e12), {}), ((1.386e5, 6.93e10), {"size": 1.0, "young": 1e9}),
                      ((2000.0, 7e-9), {"moved": 2000.0}), ((20.0, 1e-7), {}), ((5e8, 9.0, "DYNAMIC"), {}),
                      ((5e8, 9.0, "DYNAMIC, EXPLICIT"), {}), ((1e8, 1.0), {"young": None}), ((1.0, 0.0), {"size": 0.0}),
-                     ((1e8, 0.0), {"at": {"set": "TIP"}})):
+                     ((2.3e9, 5.7e16), {"young": None}), ((1e8, 0.0), {"at": {"set": "TIP"}})):
         assert warned(*args, **of) is None, (args, of)
     entry = {"step": 1, "procedure": "STATIC", "max_u": {"value": 1e13, "node": 4}, "warning": "x",
              "rf": [{"set": "B", "rf": [1.0, 0.0, 0.0]}]}
@@ -42140,12 +42148,21 @@ def test_digest_warns_where_a_part_is_not_held():
                 fh.write(text)
             d = A._deck_steps(os.path.join(tmp, "job.inp"))
             return d["size"], d["moved"], d["young"]
-        mat = ("*NODE\n1, 1., 0., 0.\n2, 4., 4.\n*AMPLITUDE, NAME=A\n0., 0., 1., -50.\n*MATERIAL, NAME=M\n*ELASTIC\n"
+        use = "*SOLID SECTION, ELSET=E, MATERIAL=m\n1.\n*SOLID SECTION, ELSET=F, MATERIAL=O\n"
+        mat = (use + "*NODE\n1, 1., 0., 0.\n2, 4., 4.\n*AMPLITUDE, NAME=A\n0., 0., 1., -50.\n*MATERIAL, NAME=M\n*ELASTIC\n"
                "200., 0.3, 0.\n100., 0.3, 900.\n*MATERIAL, NAME=O\n*ELASTIC, TYPE=ENGINEERING CONSTANTS\n"
                "300., 20., 30., 0.1, 0.1, 0.1, 5., 5.\n5., 0.\n*STEP\n*STATIC\n*BOUNDARY, AMPLITUDE=A\n1, 1, 1, -2.\n"
                "1, 4, 4, 9.\n2, 1, 3\n*END STEP\n")
         assert facts(mat) == (5.0, 100.0, 20.0)
         assert facts(mat + "*HYPERELASTIC, NEO HOOKE\n1., 0.\n") == (5.0, 100.0, None)
+        # a material no section names counts for nothing; one in a composite's layers does
+        soft = "*MATERIAL, NAME=SOFT\n*ELASTIC\n1e-6, 0.\n*DENSITY\n3.\n"
+        assert facts(mat + soft) == (5.0, 100.0, 20.0)
+        assert facts(mat + soft + "*SHELL SECTION, ELSET=G, COMPOSITE\n0.1, , SOFT\n") == (5.0, 100.0, 1e-6)
+        for card, want in (("*SPRING, ELSET=K\n1\n5.\n", True), ("*ELEMENT, TYPE=S4R, ELSET=E\n", True),
+                           ("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.\n", True), ("*ELEMENT, TYPE=S4\n", False)):
+            facts(mat + card)
+            assert A._deck_steps(os.path.join(tmp, "job.inp"))["yields"] == want, card
         assert facts("*STEP\n*STATIC\n*END STEP\n") == (0.0, 0.0, None)
         for ext in (".frd", ".dat"):
             shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
@@ -42155,8 +42172,8 @@ def test_digest_warns_where_a_part_is_not_held():
         assert not any("warning" in e for e in A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2)))
         tiny = re.sub(r"(?m)^(\d+), ([\d.]+), ([\d.]+), ([\d.]+)$", r"\1, \2e-9, \3e-9, \4e-9", text)
         free = tiny.replace("TOP, 3, 3, 0.1", "TOP, 3, 3")
-        for deck_text, modulus, want in ((free, "1e12", True), (free, "1e3", False), (tiny, "1e12", False)):
-            facts(deck_text + f"*ELASTIC\n{modulus}, 0.\n")         # (tiny: the deck moves TOP by 0.1 itself)
+        for deck_text, modulus, want in ((free, "1e12", True), (free, "1.", False), (tiny, "1e12", False)):
+            facts(deck_text + f"*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n{modulus}, 0.\n")         # (tiny: the deck moves TOP by 0.1 itself)
             got = A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))
             assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
 
@@ -42237,6 +42254,12 @@ def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
                                              deck[:at] + cards + deck[deck.index("\n", at) + 1:])
             assert run["error"] == f"ccx stopped at step 4, as the converted deck tells it to: {says} (see the report)"
             assert run["code"] == 1 and len(run["results"]) == 3 and "'Job finished'" not in text, text
+            # ... but an *ERROR of ccx's there, or a crash, is the reason
+            for out, then, why in ((b" *ERROR in calinput: no elastic constants\n", "sys.exit(201)", "*ERROR in calinput: no elastic"),
+                                   (b"", "sys.exit(139)", "exit code 139")):
+                run, text = _run_with_a_fake_ccx(d, steps + out, files.format(cut) + then,
+                                                 deck[:at] + cards + deck[deck.index("\n", at) + 1:])
+                assert run["error"].startswith(f"ccx did NOT finish cleanly: {why}") and why in text, run
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -42376,6 +42399,13 @@ def test_ccx_messages_with_the_lines_they_go_on_in():
     text = A._ccx_messages_text(r)
     assert text[0] == "abq2ccx: ccx printed 4 *ERROR messages and 3 *WARNING messages:"
     assert text[2] == "  *ERROR in calinput: no material was assigned to element 2  (2 times, with other numbers)"
+    # an *ERROR after 100 distinct warnings is kept
+    s = A._CcxStream("stdout")
+    for k in range(150):
+        s.add(f" *WARNING reading *NORMAL: node {k}\n")
+    s.add(" *ERROR reading *CLOAD: nonexistent amplitude\n")
+    r = A.CcxRun(201, None, None, 0.0, (s, A._CcxStream("stderr")), A._CcxLog(None, 1, None))
+    assert len(r.messages) == 101 and ("*ERROR", "*ERROR reading *CLOAD: nonexistent amplitude") in r.messages
     # --run's verdict names the card too
     d = tempfile.mkdtemp()
     try:
@@ -42393,19 +42423,32 @@ def test_ccx_messages_with_the_lines_they_go_on_in():
 
 def test_digest_warns_of_negative_eigenvalues_under_a_preload():
     # ccx gives a mode with a negative eigenvalue the frequency 0, like a rigid-body mode's
-    held = {"perturbation": True, "held": {1: {1, 2, 3}}}
-    warn = A.unstable_preload_warning
-    text = warn([-0.0469, -0.0469, 9.87, 9.87], held)          # a column 13 % above its buckling load
+    held, free = {"perturbation": True, "held": {1: {1, 2, 3}}}, {"perturbation": True, "held": {}}
+    column = {"size": 10.1, "young": 1000.0, "density": 1.0}       # E 1000, length 10, stress 7
+    steel = {"size": 10.1, "young": 2.1e5, "density": 7.85e-9}
+
+    def warn(values, info=held, stress=7.0, deck=column):
+        return A.unstable_preload_warning(values, info, stress, deck)
+    text = warn([-0.0469, -0.0469, 9.87, 9.87])                    # 13 % above its buckling load
     assert text.startswith("modes 1, 2, shown with the frequency 0, have a negative eigenvalue (-0.0469 rad^2/time^2)")
-    assert "above a buckling load" in text and warn([-3e8, 2.5e9], held).startswith("mode 1, shown")
-    # beside one, a rigid-body mode's round-off is not counted
-    assert warn([-1.2e8, -1.2e8, -7e-4, 5e6, 4.4e9], held).startswith("modes 1, 2, ")
-    # a stable one; the round-off of free models (probed), with and without a flexible mode in the
-    # list; no preload; no deck
-    for values, info in (([2.7e7, 4e9], held), ([-0.14, -0.018, 0.0041, 0.024, 8.4e3], held), ([], held),
-                         ([-1e-3, -5e-4, 5e-4], {"perturbation": True, "held": {}}),
-                         ([-0.0469, 9.87], {"perturbation": False, "held": {1: {1}}}), ([-0.0469, 9.87], None)):
-        assert warn(values, info) is None, values
+    assert "above a buckling load" in text
+    # only the unstable modes asked for; no mode 100 times beyond (far above the buckling load)
+    assert warn([-0.0469]).startswith("mode 1, shown") and warn([-0.31, -0.31, 2.5, 9.4, 24.0]).startswith("modes 1, 2")
+    # beside one, a rigid-body mode's round-off is not counted, with a body set free too
+    assert warn([-0.12, -0.12, -7e-9, 5e-3, 4.4], free).startswith("modes 1, 2, ")
+    # round-off of rigid-body modes (ccx 2.23 and 2.24), of either sign and in any order, one to six of
+    # them, with a flexible mode in the list or not, after a loaded step or none
+    six = [-0.0065, -0.0044, -0.00047, 0.0056, 0.0092, 0.015]
+    for stress in (None, 0.0, 1e-9, 1.0, 100.0):
+        for values in (six, six + [1.3e11], six[:1], six[1:4], six[2:], [-0.00047, 0.015, 1.3e11], [-0.0084, 0.032, 2e10]):
+            for info in (held, free):
+                assert warn(values, info, stress, steel) is None, (values, stress)
+    assert warn([-7.2e-10, 6.9e-10, 2.9e-8, 1.3e5], free, 1e6, {"size": 10.1, "young": 2.1e11, "density": 7850.0}) is None
+    # a stable one; no preload; no step before; no density
+    for args in (([2.7, 40.0],), ([],), ([-0.0469, 9.87], {"perturbation": False, "held": {1: {1}}}),
+                 ([-0.0469, 9.87], None), ([-0.0469, 9.87], held, None),
+                 ([-0.0469, 9.87], held, 7.0, {**column, "density": None})):
+        assert warn(*args) is None, args
     with tempfile.TemporaryDirectory() as tmp:
         for ext in (".inp", ".frd", ".dat"):
             shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
@@ -42414,6 +42457,8 @@ def test_digest_warns_of_negative_eigenvalues_under_a_preload():
         with open(os.path.join(tmp, "job.dat"), "w", encoding="utf-8") as fh:
             fh.write(dat.replace("1   0.6168503E+04   0.7853982E+02   0.1250000E+02   0.0000000E+00",
                                  "1  -0.6168503E+04   0.0000000E+00   0.0000000E+00   0.7853982E+02"))
+        with open(os.path.join(tmp, "job.inp"), "a", encoding="utf-8") as fh:
+            fh.write("*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1e4, 0.\n*DENSITY\n1.\n")
         d = A.ccx_results_digest(os.path.join(tmp, "job"))
     assert d[1]["frequencies"] == [0.0, 30.25] and d[1]["warning"].startswith("mode 1, shown with the frequency 0")
     lines = A.format_results_digest(d[1:2])
