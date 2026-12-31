@@ -27744,8 +27744,9 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
 
 
 @check("initial_velocity_expanded", "initial velocities on elements ccx expands into bricks (shells, membranes, beams, trusses, "
-       "plane and axisymmetric elements): free flight u = v t, and a bar's first quarter period")
+       "plane and axisymmetric elements): free flight u = v t, a bar's first quarter period, and no heating in later steps")
 def check_initial_velocity_expanded(ccx, env, tmp, shared):
+    same = shared["same"]
     # ccx gives the bricks' nodes the velocities only in a model with initial temperatures. A free element moves by
     # v t = (0.02, 0, 0.01), in the plane (0.02, 0.01), along the axis 0.01 (1e-6: the .dat's 7 digits)
     quad = "*NODE, NSET=N\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n4, 1., 1.\n"
@@ -27789,7 +27790,31 @@ def check_initial_velocity_expanded(ccx, env, tmp, shared):
     ok = abs(got * math.sqrt(3) / 0.01 - 1) < 1e-4
     print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded (a bar's quarter period): {got:.6g}, by hand "
           f"{0.01 / math.sqrt(3):.6g} (without initial temperatures 7.1e-5)")
-    return failures + (not ok)
+    failures += not ok
+    # several steps with an *EXPANSION at a constant temperature: every step as without the *EXPANSION (to the last digit).
+    # ccx heats the elements by its 'undefined' marker 1.2357 from step 2 on unless step 1 gives their temperatures
+    def strip(typ, expansion, start, procs):
+        dim, sec = (2, "*SOLID SECTION, ELSET=E, MATERIAL=M\n1.\n") if typ == "CPE4" else (3, "*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n")
+        nodes = "".join(f"{2 * i + j + 1}, {i}., {j}.{', 0.' if dim == 3 else ''}\n" for i in range(4) for j in (0, 1))
+        load = f"*CLOAD\n8, {dim}, 0.05\n*NODE PRINT, NSET=N\nU\n*END STEP\n"
+        return (f"*NODE, NSET=N\n{nodes}*ELEMENT, TYPE={typ}, ELSET=E\n1, 1, 3, 4, 2\n2, 3, 5, 6, 4\n3, 5, 7, 8, 6\n{sec}"
+                f"*MATERIAL, NAME=M\n*ELASTIC\n1.E6, 0.3\n{expansion}*DENSITY\n1.\n*BOUNDARY\n1, 1, {6 if dim == 3 else 2}\n"
+                f"2, 1, {6 if dim == 3 else 2}\n{start}" + "".join(f"*STEP\n{p}{load}" for p in procs))
+    dyn, stat = "*DYNAMIC, DIRECT\n0.002, 0.02\n", "*STATIC\n1., 1.\n"
+    vel = "*INITIAL CONDITIONS, TYPE=VELOCITY\n7, {0}, 2.\n8, {0}, 2.\n"
+    for typ, d in (("S4", 3), ("CPE4", 1)):
+        for name, start, procs in (("a velocity, dynamic + dynamic + static", vel.format(d), (dyn, dyn, stat)),
+                                   ("a velocity, static + dynamic", vel.format(d), (stat, dyn)),
+                                   ("initial temperatures 20, static + static", "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nN, 20.\n",
+                                    (stat, stat))):
+            u = [shared["review_run"](strip(typ, x, start, procs), f"constant_temperature_{typ}{k}", dat_node_blocks)
+                 for k, x in enumerate(("*EXPANSION\n1.E-3\n", ""))]
+            err, size = same(u) if all(u) else (math.inf, 1.0)
+            ok = err <= 1e-6 * size
+            print(f"{'PASS' if ok else 'FAIL'}  initial_velocity_expanded ({typ}, *EXPANSION, {name}): within {err / size:.0e} of the "
+                  f"deck without *EXPANSION in every step")
+            failures += not ok
+    return failures
 
 
 @check("truss_initial_stress", "initial stress in trusses: a prestressed cable pushed sideways, along and off the global "

@@ -16,6 +16,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Initial velocities reach shells, beams, trusses, membranes and 2-D elements.** CalculiX
   started such elements at rest, or with a wrong velocity, without a message, unless the deck
   also gave initial temperatures. The converter now writes initial temperatures of 0 with them.
+* **No false heating in later steps.** With `*EXPANSION`, initial temperatures and more than one
+  step, CalculiX could heat or cool shells, beams, trusses, membranes and 2-D elements from the
+  second step on although the deck changed no temperature. The converter prevents it.
 * **A boundary condition line with its DOFs the wrong way round is reported.** Abaqus stops on
   `TOP, 3, 1`; CalculiX held nothing and said nothing.
 * **Prestressed cables convert.** An initial stress in truss elements was left out, and
@@ -30,7 +33,15 @@ entries. The GitHub release notes use the same section. A version with many chan
   initial temperatures: initial temperatures of 0 (Abaqus' default) are written, without which
   ccx leaves the bricks' own nodes at rest. A free element with a velocity of 2 moved by 0 in
   0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
-  check `initial_velocity_expanded`.
+  check `initial_velocity_expanded`. Only where the `*DYNAMIC` step is the first: after another
+  one ccx has dropped the velocities, on bricks too.
+- Initial temperatures, the deck's own too, are given again as `*TEMPERATURE` in the first of
+  several steps where the model has such elements. ccx otherwise takes its "undefined" marker,
+  1.2357, for their temperature from the second step on: an S4 strip kept at 20 with
+  `*EXPANSION` shrank by 0.058 in a second `*STATIC` step, now by 0.
+- An initial stress under `NLGEOM` in an elastic material with `*PLASTIC` or `*CREEP` is warned
+  of, with reduced physics: ccx counts it twice (1600 for 800). So is one in a hyperelastic,
+  deformation plasticity or (under `NLGEOM`) Johnson-Cook material, where ccx ignores it.
 - A `*BOUNDARY` line whose last DOF is below its first (`TOP, 3, 1`), on which Abaqus 2026 stops
   ("The last degree of freedom in a *BOUNDARY definition may not be smaller than the first"), is
   left out with a warning and reduced physics; ccx ran it and constrained nothing.

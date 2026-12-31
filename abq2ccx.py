@@ -31942,6 +31942,67 @@ class _Axes:
                 not bars.keys().isdisjoint(self._resolve_nodes(x)) for b in blocks if b.keyword == "EQUATION"
                 for rec in merged_data_records(b) if len(rec) > 1 for x in rec[::3])
 
+    def _warn_ic_stress_materials(self, blocks: List[Block]) -> None:
+        """Initial stresses (*INITIAL CONDITIONS, TYPE=STRESS) under NLGEOM in a material ccx does
+        not give them rightly (probed on 2.23 and 2.24, a held T3D2 and C3D8 under 800):
+        * isotropic *ELASTIC with *PLASTIC or *CREEP: twice the stress (1600), because incplas.f
+          takes the residual stress into the trial stress and adds it again at the end; right
+          without NLGEOM (incplas_lin.f) and with orthotropic elasticity.  Half the stress is no
+          cure: it is right below yield only;
+        * *HYPERELASTIC, *DEFORMATION PLASTICITY and Johnson-Cook *PLASTIC: no stress at all.
+        Warned, reduced physics.  Mohr-Coulomb and Drucker-Prager are right."""
+        cards = [b for b in blocks if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS"
+                 and not (b.has("USER") or b.has("REBAR") or b.has("SECTION POINTS"))]
+        if not cards:
+            return
+        kinds: Dict[str, str] = {}
+        for m, opts in self._material_options(blocks).items():
+            by = {c.keyword: c for c in opts[1:]}
+            plastic = by.get("PLASTIC")
+            if "HYPERELASTIC" in by or "DEFORMATION PLASTICITY" in by or \
+                    plastic is not None and is_johnson_cook(plastic.param("HARDENING")) and self._nl_any:
+                kinds[m] = "lost"
+            elif self._nl_any and (plastic is not None or "CREEP" in by) and "ELASTIC" in by and \
+                    by["ELASTIC"].uparam("TYPE") in ("", None, "ISO", "ISOTROPIC") and \
+                    not by.keys() & {"DRUCKER PRAGER", "CAP PLASTICITY", "MOHR COULOMB"}:
+                kinds[m] = "twice"
+        if not kinds:
+            return
+        of: Dict[int, str] = {}
+        for b in blocks:
+            if b.keyword == "SOLID SECTION" and (b.uparam("MATERIAL") or "") in kinds:
+                of.update((e, b.uparam("MATERIAL")) for e in self.geom.elset((b.param("ELSET") or "").strip()))
+        hit: Dict[str, Tuple[int, str]] = {}
+        for b in cards:
+            for rec in merged_data_records(b):
+                tok = rec[0] if rec else ""
+                try:
+                    if not tok or not any(pf(x) for x in rec[1:] if x):
+                        continue
+                except ValueError:
+                    pass
+                for e in [int(tok)] if _INT_TOKEN(tok) else self.geom.elset(tok):
+                    ctype = ccx_type(self.geom.elements[e][0]) if e in of and e in self.geom.elements else ""
+                    if ctype in ELEMENT_IP_COUNT or ctype in TRUSS_IP_COUNT:
+                        hit.setdefault(kinds[of[e]], (e, of[e]))
+        if "twice" in hit:
+            e, m = hit["twice"]
+            self.report.warn(f"*INITIAL CONDITIONS, TYPE=STRESS in material {m} (e.g. element {e}), which has "
+                             f"*PLASTIC or *CREEP, with NLGEOM: ccx counts the initial stress twice there "
+                             f"(probed on 2.23 and 2.24: a held bar under 800 shows 1600; right without "
+                             f"NLGEOM, and in an elastic material). No other form of the card is right once "
+                             f"the material yields. Leave NLGEOM out if the displacements are small, leave "
+                             f"*PLASTIC / *CREEP out if the material stays elastic, or give the stress by a "
+                             f"load or a temperature in a first step.", once=True)
+            self._reduces("initial stress in a plastic or creeping material under NLGEOM (ccx counts it twice)")
+        if "lost" in hit:
+            e, m = hit["lost"]
+            self.report.warn(f"*INITIAL CONDITIONS, TYPE=STRESS in material {m} (e.g. element {e}): ccx ignores "
+                             f"the initial stress of a hyperelastic, deformation plasticity or (under NLGEOM) "
+                             f"Johnson-Cook material (probed on 2.23 and 2.24: a held bar under 800 shows "
+                             f"0). Give the stress by a load or a temperature in a first step.", once=True)
+            self._reduces("initial stress in a material whose initial stress ccx ignores")
+
     def _stack_axis(self, b: Block, conn: Sequence[int]) -> Optional[Vec]:
         """For STACK DIRECTION=ORIENTATION, the axis of section ``b``'s orientation that
         _stack_order stacks along, at the centre of the element with nodes ``conn`` (a
@@ -45033,12 +45094,13 @@ class _Loads:
         if backwards:
             line, b = backwards[0]
             g = line.split(", ")
+            meant = f" If the DOFs between the two are meant, write the smaller one first ('{', '.join([g[0], g[2], g[1]] + g[3:])}')." \
+                if int(g[2]) > 0 else f" If DOF {g[1]} alone is meant, leave the last DOF blank ('{', '.join([g[0], g[1]] + ([''] + g[3:] if g[3:] else []))}')."
             self.report.warn(f"{len(backwards)} *BOUNDARY line(s) give a last DOF below the first (first: "
                              f"'{line}'). Abaqus stops on such a line ('THE LAST DEGREE OF FREEDOM IN A "
                              f"*BOUNDARY DEFINITION MAY NOT BE SMALLER THAN THE FIRST'); ccx would hold "
                              f"nothing, without a message. Left out: the converted deck does not hold or "
-                             f"move these DOFs. If the DOFs between the two are meant, write the smaller "
-                             f"one first ('{', '.join([g[0], g[2], g[1]] + g[3:])}').", at=b)
+                             f"move these DOFs.{meant}", at=b)
             self._reduces("*BOUNDARY line with its last DOF below the first left out")
         if cut:
             self.report.warn(f"{len(cut)} *BOUNDARY line(s) name DOFs above 30, which Abaqus does "
@@ -51894,8 +51956,8 @@ class _Loads:
         if trusses:
             self.report.note(f"*INITIAL CONDITIONS, TYPE=STRESS on {trusses} truss element(s): the axial "
                              f"stress written as the global stress tensor sigma t t (t: the truss axis) at "
-                             f"each integration point of the brick ccx expands a truss into. Exact.",
-                             once=True)
+                             f"each integration point of the brick ccx expands a truss into. Exact in an "
+                             f"elastic material.", once=True)
             modes = [s.no for s in self.steps if s.proc == "FREQUENCY" and s.no > self.steps.nl_before]
             if modes and (self._ic_truss_held or self._planar_bc):
                 self.report.warn(f"Trusses under an initial stress in the *FREQUENCY step {modes[0]} after an "
@@ -53048,8 +53110,7 @@ class _Loads:
                              f"temperature 0, the Abaqus default ({ALL_NODES_SET}, 0. added before the "
                              f"first step). ccx expands these elements into bricks and gives the bricks' "
                              f"nodes the initial velocities only in a model with initial temperatures; "
-                             f"without them the elements start at rest or with a wrong velocity. "
-                             f"Temperatures that stay 0 change nothing else.", once=True)
+                             f"without them the elements start at rest or with a wrong velocity.", once=True)
             return ["** abq2ccx: initial temperatures: the Abaqus default, 0, at every node (ccx "
                     "gives expanded elements their initial velocities only with them)",
                     "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{ALL_NODES_SET}, 0."]
@@ -53153,14 +53214,15 @@ class _Loads:
     def _velocity_needs_temperatures(self, blocks: List[Block]) -> bool:
         """Whether an initial velocity of the deck acts in a *DYNAMIC step on a node of an
         element ccx expands (shells, membranes, beams, trusses, plane and axisymmetric
-        elements).  ccx copies a node's initial velocity to the nodes of the expanded bricks in
+        elements).  Only where that is the first step: after any other one ccx has dropped the
+        velocities, on bricks too (probed: static, perturbation, frequency, buckling, creep).  ccx copies a node's initial velocity to the nodes of the expanded bricks in
         gen3dtemp.f, which gen3delem.f calls only in a model with initial temperatures; without
         them those nodes start at rest, so the velocity is lost, or wrong on trusses and
         membranes (probed on 2.23 and 2.24: a free element given a velocity of 2 moves by 0, or
         by 0.038 and -0.0127 for 0.02).  Zero initial temperatures, Abaqus' default, make the
-        motion exact and change nothing else: a temperature that stays 0 strains nothing, and
-        both programs read the material data at 0."""
-        if not any(step.proc == "DYNAMIC" for step in self.steps):
+        motion exact; with more steps _initial_gradients_back gives them again in the first, or
+        ccx heats the elements from the second step on."""
+        if next((step.proc for step in self.steps if step.proc), None) != "DYNAMIC":
             return False
         moving: set = set()
         for b in blocks:
@@ -58152,7 +58214,14 @@ class _PostPasses:
 
     def _initial_gradients_back(self, deck: EmittedDeck) -> EmittedDeck:
         """The initial temperatures (*INITIAL CONDITIONS, TYPE=TEMPERATURE as written) given
-        again as a *TEMPERATURE card where ccx 2.23 loses a shell's or beam's gradient:
+        again as a *TEMPERATURE card where ccx loses them:
+        * in the first of several steps, in a model with elements ccx expands: a node no
+          *TEMPERATURE names keeps ccx's 'undefined' marker 1.2357, which checktemp.f replaces
+          on the bricks' nodes in the first step only and gen3dtemp.f copies there again in the
+          next one (probed on 2.23 and 2.24: an S4 strip at a constant 20 shrank by alpha 18.76
+          in step 2).  Not in a *BUCKLE or perturbation step, nor before a *TEMPERATURE,
+          OP=NEW, which set every node to its initial temperature themselves;
+        and where ccx 2.23 loses a shell's or beam's gradient:
         * in the first step that takes temperatures, where an initial line has a gradient and
           the step's lines do not name every initial line's target: without a *TEMPERATURE
           there for a node, ccx gives its outer expanded nodes the
@@ -58180,7 +58249,10 @@ class _PostPasses:
             t = BaseStateRestore.temperature(rec)
             return bool(t and any(t[1:]))
         seen = any(graded(r) for r in recs)
-        first, why = seen, {}
+        # (elements ccx expands take their nodes' temperatures anew in each step after the first)
+        marked = len(deck.steps) > 1 and any(ccx_type(t).startswith(self._EXPANDED_ELEMENTS)
+                                             for t in {t for t, _conn in self.geom.elements.values()})
+        first, why = seen or marked, {}
         for st in deck.steps:
             proc = st.proc.keyword if st.proc is not None else ""
             if not proc or proc == "NO ANALYSIS":
@@ -58193,10 +58265,13 @@ class _PostPasses:
                                         not first and seen and st.acting("TEMPERATURE") is not None):
                 at = temps[0] if temps else st.end
                 op = at is not None and at.keyword == "TEMPERATURE" and at.op_new()
-                why.setdefault("op" if op and not first else "first", st.number)
+                if op and not seen:             # (ccx sets every node to its initial temperature)
+                    first = False
+                    continue
+                why.setdefault("op" if op and not first else "first" if seen else "marked", st.number)
                 v = "2.23" if op and not first else self.ccx_target    # (2.24 resets on OP=NEW)
-                deck.insert_before(at, [f"** abq2ccx: the initial temperatures again (ccx {v} loses a "
-                                        f"shell's or beam's gradient otherwise)",
+                deck.insert_before(at, [f"** abq2ccx: the initial temperatures again (ccx {v} loses "
+                                        + ("a shell's or beam's gradient" if seen else "them in later steps") + " otherwise)",
                                         "*TEMPERATURE" + (", OP=NEW" if op else "")] +
                                    [", ".join(r) for r in recs])
                 if op:
@@ -58209,6 +58284,11 @@ class _PostPasses:
                              f"takes temperatures — without a *TEMPERATURE for a node there, ccx {self.ccx_target} "
                              f"gives its outer expanded nodes the 'undefined' marker 1.2357 -/+ the "
                              f"gradient's share (probed: spurious thermal strain).", once=True)
+        if "marked" in why:
+            self.report.note(f"Initial temperatures given again as *TEMPERATURE in step {why['marked']}: "
+                             f"without it ccx heats or cools shells, membranes, beams, trusses, plane and "
+                             f"axisymmetric elements to 1.2357, its marker for 'undefined', from the next "
+                             f"step on (probed on 2.23 and 2.24). Exact.", once=True)
         if "op" in why:
             self.report.note(f"*TEMPERATURE, OP=NEW after temperature gradients (step {why['op']}): "
                              f"the initial temperatures and gradients written first on the OP=NEW "
@@ -63588,6 +63668,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_distributions(blocks)
         self._plan_shell_axes(blocks)           # after the distributions: their axes
         self._plan_ic_axes(blocks)
+        self._warn_ic_stress_materials(blocks)
         self._plan_sheet_pressure(blocks)       # after _plan_distributions resets the used names
         self._plan_shell_body_forces(blocks)    # after the density planners' material copies
         self._plan_two_by_two_body_loads(blocks)    # likewise; after _plan_section_thick

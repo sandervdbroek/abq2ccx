@@ -24399,7 +24399,9 @@ def test_isotropic_sections_lose_nothing_on_a_spherical_orientation():
     for extra in ("", "*Initial Conditions, type=STRESS\n9, 1., 0., 0., 0., 0., 0.\n"):
         for mat in (DEFORMATION_STEEL, ISO_STEEL):
             body, conv, _ = convert_str(block + mat + SPH_ORIENTATION + solid + extra)
-            assert _card(body, head) == ["1., 0., 0., 0., 1., 0."] and not other_reduced(conv)
+            # (ccx ignores an initial stress in a deformation plasticity material: flagged)
+            lost = ["initial stress in a material whose initial stress ccx ignores"] if extra and mat != ISO_STEEL else []
+            assert _card(body, head) == ["1., 0., 0., 0., 1., 0."] and other_reduced(conv) == lost
             assert ("ORIENTATION=SPH" in body) == (mat == ISO_STEEL)
     # an orthotropic solid section gets each element's spherical axes (task 187); a spring uses
     # the axes too: reduced physics, the card as before
@@ -26760,6 +26762,7 @@ def test_boundary_line_with_a_reversed_dof_range():
     assert "1 *BOUNDARY line(s) give a last DOF below the first (first: 'TOP, 3, 1, 0.01')" in rep.text()
     assert "('TOP, 1, 3, 0.01')" in rep.text()
     assert "*BOUNDARY line with its last DOF below the first left out" in rep.reduced
+    assert "leave the last DOF blank ('TOP, 3, , 0.01')" in conv_with("*BOUNDARY", "TOP, 3, 0, 0.01")[1].text()
     body, rep = conv_with("*BOUNDARY", "TOP, 3, 1\n5, 1, 2")
     assert "TOP, 3, 1" not in body and "\n5, 1, 2" in body
     # OP=NEW still releases what the card gives no line for
@@ -42248,6 +42251,59 @@ def test_initial_velocity_of_one_end_reaches_the_new_midside_node():
     ic = "*Initial Conditions, type=VELOCITY\n"
     assert lines(ic + "3, 2, 1.\n") == {(3, 2): 1., (5, 2): 0.5}
     assert lines(ic + "2, 2, 1.\n" + ic + "3, 2, 3.\n") == {(2, 2): 1., (3, 2): 3., (4, 2): 0.5, (5, 2): 2.}
+
+
+def test_initial_temperatures_given_again_where_elements_are_expanded():
+    # ccx heats the elements it expands by its 'undefined' marker 1.2357 from the second step on
+    # where the first step has no *TEMPERATURE for their nodes: the initial ones are given there
+    shell = "*Shell Section, elset=E, material=M\n0.1\n"
+    dyn, stat = "*Dynamic\n0.001, 0.01\n", "*Static\n1., 1.\n"
+
+    def deck(steps, ic="", vel=True, typ="S4", temps=("", "", "")):
+        text = _velocity_deck(typ, shell, step="*Static\n", ic=ic).replace("*Density", "*Expansion\n1e-3\n*Density")
+        text = text[:text.index("*Step\n")]
+        if not vel:
+            text = re.sub(r"\*Initial Conditions, type=VELOCITY\n.*\n", "", text)
+        body = convert_str(text + "".join(f"*Step\n{s}{t}*Node Print, nset=ALLN\nU\n*End Step\n" for s, t in zip(steps, temps)))[0]
+        first, *rest = body[body.index("*STEP"):].split("*END STEP")
+        return body[:body.index("*STEP")], first, "".join(rest)
+    # initial velocities: zero temperatures, again in the first of several steps
+    head, first, rest = deck([dyn, stat])
+    assert "TYPE=TEMPERATURE\nABQ2CCX_ALL_NODES, 0." in head
+    assert "*TEMPERATURE\nABQ2CCX_ALL_NODES, 0.\n" in first and "TEMPERATURE" not in rest
+    assert "\n*TEMPERATURE" not in deck([dyn])[1]                     # (one step: right as it is)
+    # after another first step ccx has dropped the velocities, on bricks too: no temperatures
+    for other in (stat, "*Frequency\n2\n", "*Buckle\n1\n", "*Visco\n0.1, 1.\n"):
+        assert "TEMPERATURE" not in "".join(deck([other, dyn]))
+    # the deck's own initial temperatures likewise, unless its first step gives or resets them
+    own = "*Initial Conditions, type=TEMPERATURE\nALLN, 20.\n9, 20.\n10, 20.\n"
+    _, first, rest = deck([stat, stat], own, False)
+    assert "*TEMPERATURE\nALLN, 20.\n9, 20.\n10, 20.\n" in first and "TEMPERATURE" not in rest
+    _, first, _ = deck([stat, stat], own, False, temps=("*Temperature\nALLN, 30.\n", ""))
+    assert first.index("ALLN, 20.") < first.index("ALLN, 30.")
+    _, first, _ = deck([stat, stat], own, False, temps=("*Temperature, op=NEW\nALLN, 30.\n", ""))
+    assert "ALLN, 20." not in first and first.count("*TEMPERATURE") == 1
+
+
+def test_initial_stress_ccx_counts_twice_or_ignores_warned():
+    # probed on a held bar under 800: 1600 with *PLASTIC or *CREEP under NLGEOM, 0 in a hyperelastic,
+    # deformation plasticity or Johnson-Cook material, 800 in the others
+    def flags(material, nlgeom=", nlgeom", typ="T3D2"):
+        if typ == "T3D2":
+            mesh = "*Element, type=T3D2, elset=T\n1, 1, 2\n*Solid Section, elset=T, material=Mat\n0.01\n"
+        else:
+            mesh = ("*Node\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n"
+                    "*Element, type=C3D8, elset=T\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*Solid Section, elset=T, material=Mat\n")
+        rep = convert_str(f"*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n{mesh}*Material, name=Mat\n{material}*Boundary\n1, 1, 3\n"
+                          f"2, 1, 3\n*Initial Conditions, type=STRESS\nT, 800.\n*Step{nlgeom}\n*Static\n1., 1.\n*End Step\n")[2]
+        return [w for w in ("counts it twice", "ccx ignores") if any(w in r for r in rep.reduced)]
+    el, pl = "*Elastic\n1e6, 0.\n", "*Plastic\n1e6, 0.\n"
+    for typ in ("T3D2", "C3D8"):
+        assert flags(el + pl, typ=typ) == flags(el + "*Creep\n1e-30, 1., 0.\n", typ=typ) == ["counts it twice"]
+        assert flags("*Hyperelastic, neo hooke\n2.5e5, 1e-6\n", typ=typ) == ["ccx ignores"]
+        assert flags(el, typ=typ) == flags(el + pl, nlgeom="", typ=typ) == []
+    assert flags(el + "*Plastic, hardening=JOHNSON COOK\n1e6, 0., 1., 1., 1000., 0.\n") == ["ccx ignores"]
+    assert flags("*Elastic, type=ENGINEERING CONSTANTS\n1e6, 1e6, 1e6, 0., 0., 0., 5e5, 5e5\n5e5\n" + pl) == []
 
 
 if __name__ == "__main__":
