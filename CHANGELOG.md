@@ -29,6 +29,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   were passed on in silence. All are now named in the report.
 * **Hardening curves per strain rate no longer stop CalculiX.** Of several `*PLASTIC, RATE=` cards
   the curve of the lowest rate is kept, with a warning.
+* **`*HYPERELASTIC, VAN DER WAALS` is reported.** CalculiX accepts the card, lacks the model and
+  stops without a message.
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
@@ -58,6 +60,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   `DEVIATORIC ECCENTRICITY` and `*CYCLIC HARDENING, RATE` are flagged.
 * `*PLASTIC` (and `*CYCLIC HARDENING`) given once per `RATE=`: the lowest rate's card is kept, the
   others are commented out, reduced physics. New check `plastic_rate_curves`.
+* `*HYPERELASTIC, VAN DER WAALS` is commented out, reduced physics, as `MARLOW` is.
+* A new test converts one cube for every parameter and value of every material card: none that ccx
+  does not read may be left on the card, or out of the report.
 * `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check

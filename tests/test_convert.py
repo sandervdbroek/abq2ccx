@@ -42259,6 +42259,46 @@ def test_plastic_curves_per_strain_rate():
         assert "keeps the curve of the lowest rate given" in text
 
 
+def test_van_der_waals_hyperelasticity_commented_out():
+    # ccx reads the card, has no such law and dies without a message (exit 255)
+    for etype in ("C3D8R", "C3D8"):
+        lines, conv, text = _material_block("*Hyperelastic, van der waals\n1., 10., 0.3, 0., 0.01\n", etype=etype)
+        assert lines == [] and "*HYPERELASTIC" in conv.reduced_physics and "does not have the model" in text
+
+
+# a data line for each material card, and the cards before it that it needs
+_MATERIAL_CARDS = {
+    "ELASTIC": ("", "2e5, 0.3"), "PLASTIC": (_ISO, "200., 0.\n300., 0.1"), "DENSITY": (_ISO, "1."), "EXPANSION": (_ISO, "1e-5"),
+    "CONDUCTIVITY": (_ISO, "1."), "SPECIFIC HEAT": (_ISO, "1."), "CREEP": (_ISO, "1e-20, 3., 0."),
+    "CYCLIC HARDENING": (_ISO + "*Plastic, hardening=COMBINED\n200., 0.\n300., 0.1\n", "200., 0.\n240., 0.1"),
+    "HYPERELASTIC": ("", "1., 0.1"), "HYPERFOAM": ("", "1., 2., 0."), "DEPVAR": ("*User Material, constants=2\n1., 2.\n", "3"),
+    "USER MATERIAL": ("", "1., 2."), "MOHR COULOMB": (_ISO, "30., 10.\n*Mohr Coulomb Hardening\n10., 0."),
+    "MOHR COULOMB HARDENING": (_ISO + "*Mohr Coulomb\n30., 10.\n", "10., 0."), "DAMPING": (_ISO, ""),
+    "DAMAGE INITIATION": (_ISO + "*Plastic\n200., 0.\n300., 0.1\n", "1., 2., 3."),
+    "RATE DEPENDENT": (_ISO + "*Plastic\n200., 0.\n300., 0.1\n", "40., 5."), "DEFORMATION PLASTICITY": ("", "2e5, 0.3, 200., 5., 0.4")}
+
+
+def test_no_material_option_survives_that_ccx_does_not_read():
+    # every parameter and value Abaqus has on a material card, one cube each: what ccx does not read it takes for
+    # nothing, with a warning in its own output only
+    assert set(_MATERIAL_CARDS) == set(A.CCX_MATERIAL_PARAMS)
+    cases = 0
+    for kw, (before, data) in _MATERIAL_CARDS.items():
+        given = {("USER", None), ("NO SUCH OPTION", None)} | {
+            (k, v) for k, vals in (A.ABAQUS_PARAMS.get(kw) or {}).items() for v in (vals or ("1",))}
+        for k, v in sorted(given, key=str):
+            card = f"*{kw}, {k}" + (f"={v}" if v else "") + (", CONSTANTS=2" if kw == "USER MATERIAL" and k != "CONSTANTS" else "")
+            lines, conv, text = _material_block(f"{before}{card}\n{data}\n")
+            for ln in lines:
+                name, params = A.parse_keyword_line(ln) if ln.startswith("*") else ("", {})
+                left = set(params) - A.CCX_MATERIAL_PARAMS.get(name, set(params))
+                assert not left, f"{card} -> {ln}: ccx reads no {', '.join(left)}"
+            gone = not any(A.parse_keyword_line(ln)[0] == kw for ln in lines if ln.startswith("*"))
+            assert k in text or k in A.CCX_MATERIAL_PARAMS[kw] or gone and f"*{kw}" in text, f"{card}: the report does not name {k}"
+            cases += 1
+    assert cases > 120
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

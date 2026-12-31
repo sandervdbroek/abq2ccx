@@ -761,7 +761,7 @@ TRANSLATED = {
         "densities are divided and the specific heats multiplied by 10³⁰ (see there).",
     "*HYPERELASTIC": "no model keyword → `POLYNOMIAL` (Abaqus default); the model keyword written "
         "before `N` (ccx applies the parameters in order, a model keyword resetting N to 1); "
-        "`MODULI` dropped; `DEPENDENCIES` collapsed as on `*ELASTIC`; `TEST DATA INPUT` commented.",
+        "`MODULI` dropped; `DEPENDENCIES` collapsed as on `*ELASTIC`; `TEST DATA INPUT`, `MARLOW`, `VAN DER WAALS` and `USER` commented out (reduced physics).",
     "*DEFORMATION PLASTICITY": "passed through. Reading it, ccx 2.23 runs the whole model under "
         "NLGEOM, the law in the logarithmic strain and the Cauchy stress, so a small-strain step "
         "(no `NLGEOM`) with it is reduced physics: Abaqus takes the small strain. An explicit "

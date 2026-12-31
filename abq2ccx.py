@@ -3366,7 +3366,7 @@ def field_table_at(block: Block, target: Sequence[float]) -> Optional[List[str]]
 
 def hyper_values(block: Block) -> Optional[int]:
     """The coefficients per row of a *HYPERELASTIC / *HYPERFOAM card of order N (default 1),
-    or None (test data, MARLOW, USER: no coefficients ccx reads)."""
+    or None (test data, MARLOW, VAN DER WAALS, USER: no coefficients ccx reads)."""
     try:
         n = max(1, int(float(block.param("N") or "1")))
     except ValueError:
@@ -3375,9 +3375,8 @@ def hyper_values(block: Block) -> Optional[int]:
         return None
     if block.keyword == "HYPERFOAM":
         return 3 * n
-    counts = {"NEO HOOKE": 2, "MOONEY-RIVLIN": 3, "ARRUDA-BOYCE": 3, "VAN DER WAALS": 5,
-              "YEOH": 6, "OGDEN": 3 * n, "REDUCED POLYNOMIAL": 2 * n, "MARLOW": None,
-              "USER": None}
+    counts = {"NEO HOOKE": 2, "MOONEY-RIVLIN": 3, "ARRUDA-BOYCE": 3, "YEOH": 6, "OGDEN": 3 * n,
+              "REDUCED POLYNOMIAL": 2 * n, "VAN DER WAALS": None, "MARLOW": None, "USER": None}
     return next((v for k, v in counts.items() if block.has(k)), n * (n + 5) // 2)   # POLYNOMIAL
 
 
@@ -3427,7 +3426,7 @@ def hyper_d1(block: Block) -> Optional[List[Tuple[float, float]]]:
         at, mu = 1, lambda r: 2.0 * r[0]
     elif block.has("MOONEY-RIVLIN"):
         at, mu = 2, lambda r: 2.0 * (r[0] + r[1])
-    elif block.has("ARRUDA-BOYCE") or block.has("VAN DER WAALS"):
+    elif block.has("ARRUDA-BOYCE"):
         at, mu = (2 if block.has("ARRUDA-BOYCE") else 4), lambda r: r[0]
     elif block.has("YEOH"):
         at, mu = 3, lambda r: 2.0 * r[0]
@@ -6721,6 +6720,7 @@ MATERIAL_PARAMS_DROPPED: Dict[Tuple[str, str], Tuple[str, Optional[float]]] = {
     ("ELASTIC", "COMPRESSION FACTOR"): ("ccx's compressive stiffness is the tensile one", 1.0),
     ("MOHR COULOMB", "ECCENTRICITY"): ("ccx's flow potential is not rounded near the apex", 0.0),
     ("MOHR COULOMB", "DEVIATORIC ECCENTRICITY"): ("ccx's flow potential has the yield surface's corners", None),
+    ("DEPVAR", "CONVERT"): ("ccx has no counterpart", None),
     ("CYCLIC HARDENING", "RATE"): ("the yield surface's growth does not depend on the strain rate in ccx", None),
     **{k: ("", None) for k in (
         ("SPECIFIC HEAT", "CONSTANTVOLUME"), ("EXPANSION", "PROPERTIES"), ("CYCLIC HARDENING", "PROPERTIES"),
@@ -25212,7 +25212,7 @@ class _Materials:
         neither Abaqus nor ccx has on it, recorded for _report_material_params; ``b`` itself
         where it has none."""
         if b.keyword not in CCX_MATERIAL_PARAMS or not group or group[0].keyword != "MATERIAL" or \
-                b.keyword in ("HYPERELASTIC", "HYPERFOAM") and any(
+                b.keyword == "HYPERFOAM" and b.has("TEST DATA INPUT") or b.keyword == "HYPERELASTIC" and any(
                     b.has(k) for k in ("TEST DATA INPUT", "MARLOW", "USER", "VAN DER WAALS")):
             return b                        # (a card its handler comments out as it stands)
         known = ABAQUS_PARAMS.get(b.keyword) or {}
@@ -26601,7 +26601,7 @@ class _Materials:
         spelled out (a bare card segfaults ccx 2.22 — verified).  TEST DATA INPUT (Abaqus
         fits the coefficients from separate test-data cards) has no ccx equivalent."""
         models = ("ARRUDA-BOYCE", "MOONEY-RIVLIN", "NEO HOOKE", "OGDEN", "POLYNOMIAL",
-                  "REDUCED POLYNOMIAL", "YEOH", "VAN DER WAALS")
+                  "REDUCED POLYNOMIAL", "YEOH")
         if b.has("TEST DATA INPUT"):
             return self._commented(b, "*HYPERELASTIC, TEST DATA INPUT: Abaqus fits the "
                                       "coefficients from *UNIAXIAL/*BIAXIAL/... TEST DATA; ccx needs "
@@ -26611,6 +26611,13 @@ class _Materials:
                                       "the test data cards; ccx has no such model (it ran the card "
                                       "as a material without stiffness). Fit the coefficients of a "
                                       "model ccx has (POLYNOMIAL, OGDEN, ...) and re-add the card.")
+        if b.has("VAN DER WAALS"):
+            # hyperelastics.f reads the card, rubber.f has no such law (manual: "not implemented
+            # yet"): exit 255 in the first increment, no message (probed on 2.23 and 2.24)
+            return self._commented(b, "*HYPERELASTIC, VAN DER WAALS: ccx reads the card but does not have "
+                                      "the model (its manual: not implemented yet) and stops without a "
+                                      "message. Fit the coefficients of a model ccx has (POLYNOMIAL, OGDEN, "
+                                      "...) and re-add the card.")
         if b.has("USER"):
             return self._commented(b, "*HYPERELASTIC, USER needs an Abaqus UHYPER subroutine, which "
                                       "ccx does not have. Give the material a hyperelastic model "
@@ -29233,6 +29240,8 @@ class _Materials:
             if k == "TIME":
                 if law == "TIME":
                     self._creep_time(b, (v or "").strip().upper())
+                else:
+                    self.report.note(f"*CREEP, TIME={v} dropped: it says which time LAW=TIME counts.", once=True)
                 continue
             if k == "LAW":
                 vu = (v or "").upper()
