@@ -267,16 +267,46 @@ def ccx_header(ccx, env):
     return lines
 
 
+def ccx_crash(r, windows=os.name == "nt"):
+    """How the ccx run ``r`` (abq2ccx.CcxRun) crashed, or None: a signal ended it, or on Windows, which
+    has none, it left with another exit code than 0 and ccx's own 201 (0xC0000005, 3 for abort(),
+    ...), before "Job finished" and without an *ERROR.  A time limit is no crash."""
+    if r.stopped or "*ERROR" in r.stdout + r.stderr or "Job finished" in r.stdout:
+        return None
+    code = r.returncode
+    if not (code not in (0, 201) if windows else code < 0):
+        return None
+    return A._exit_code_text(code)
+
+
 def run_ccx(ccx, env, inp_path, timeout=CCX_TIMEOUT):
+    """run_ccx_once; in a check registered with retry=True a ccx that crashed (ccx_crash) runs
+    the same deck once more, and a RETRY line says so: ccx 2.23 crashes at random on Windows.
+    What the second run gives counts, so a deck that always crashes ccx still fails."""
+    crash = []
+    d, status, out = run_ccx_once(ccx, env, inp_path, timeout, crash)
+    if crash and RETRY and RETRY[-1]:
+        last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "no output")
+        shutil.rmtree(d, ignore_errors=True)
+        d, status, out = run_ccx_once(ccx, env, inp_path, timeout, crash)
+        print(f"RETRY  {os.path.splitext(os.path.basename(inp_path))[0]}: ccx crashed ({crash[0]}; its last line: "
+              f"{last}); run once more: {status}" + (f" ({crash[1]})" if len(crash) > 1 else ""))
+    return d, status, out
+
+
+def run_ccx_once(ccx, env, inp_path, timeout=CCX_TIMEOUT, crash=None):
     """Run ccx; return (workdir, status, combined output) with status from
     abq2ccx.CcxRun.status ("solved" / "unsolved" / "nonfinite" / "accepted" / "failed", or
-    "timeout": stopped after ``timeout`` seconds)."""
+    "timeout": stopped after ``timeout`` seconds).  A crash (ccx_crash) is added to the list
+    ``crash``."""
     d = tempfile.mkdtemp(prefix="ccxval_")
     shutil.copy(inp_path, os.path.join(d, "job.inp"))
     try:
         r = ccx_job(ccx, env, d, timeout)
         status = r.status(os.path.join(d, "job"))
         out = r.stdout + r.stderr
+        if crash is not None and ccx_crash(r):
+            crash.append(ccx_crash(r))
         if status == "unsolved":                # the checks print the *ERROR lines of a failure
             idle = ", ".join(map(str, A.ccx_unsolved_steps(r.stdout)))
             out += f"\n*ERROR (validate_with_ccx): step {idle} set up no system of equations\n"
@@ -10670,7 +10700,7 @@ def krot_shared_deck():
     return "\n".join(out) + "\n"
 
 
-Check = collections.namedtuple("Check", "name doc func needs group bugs", defaults=(None, ()))
+Check = collections.namedtuple("Check", "name doc func needs group bugs retry", defaults=(None, (), False))
 CHECKS = []                 # the registered checks, in the order validate runs them
 
 # The ccx defects that checks measure again on the ccx that runs (--bugs).  A check names the
@@ -10702,6 +10732,7 @@ CCX_BUGS = {
 }
 OBSERVED = []               # (defect, still there?, check) for each measurement of this process
 RUNNING = []                # the name of the check that is running
+RETRY = []                  # and whether its ccx runs get a second try (check's retry=)
 CRASHED = []                # the checks of this process that raised, or ended their worker
 
 
@@ -10714,13 +10745,15 @@ def bug_seen(bug, present):
         OBSERVED.append((bug, bool(present), RUNNING[-1] if RUNNING else "?"))
 
 
-def check(name, doc, needs=(), group=None, bug=()):
+def check(name, doc, needs=(), group=None, bug=(), retry=False):
     """Register the decorated ``func(ccx, env, tmp, shared)`` as the check ``name`` (``doc``:
     its line in --list), run after those registered before it.  It prints its PASS / FAIL /
     SKIP lines and returns its failure count; ``tmp`` is a folder of its own, ``shared`` holds
     shared_helpers() for that folder and what checks stored there for later ones, which name
     them in ``needs`` (run first under --only).  --only selects a check by its ``group`` too.
-    ``bug``: the defects of CCX_BUGS it measures (a name or a tuple of names; --bugs)."""
+    ``bug``: the defects of CCX_BUGS it measures (a name or a tuple of names; --bugs).
+    ``retry``: run_ccx runs a deck once more where ccx crashed; only for decks on which ccx is
+    known to crash at random."""
     bugs = (bug,) if isinstance(bug, str) else tuple(bug)
 
     def register(func):
@@ -10729,7 +10762,7 @@ def check(name, doc, needs=(), group=None, bug=()):
             raise ValueError(f"check {name!r}: a second one of that name, or needs a later one")
         if any(b not in CCX_BUGS for b in bugs):
             raise ValueError(f"check {name!r}: a bug= not in CCX_BUGS")
-        CHECKS.append(Check(name, doc, func, tuple(needs), group, bugs))
+        CHECKS.append(Check(name, doc, func, tuple(needs), group, bugs, retry))
         return func
     return register
 
@@ -27459,10 +27492,12 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
 
 
 @check("abaqus_static_dashpot", "a dashpot in a *STATIC step, where ccx has none (flagged): reference case dashpot_static against "
-       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density")
+       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density",
+       retry=True)
 def check_abaqus_static_dashpot(ccx, env, tmp, shared):
     # tolerance 0.6 % against Abaqus, whose backward difference in 100 increments is 0.5 % above the exact
-    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that
+    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that.  retry: ccx 2.23 crashed at random
+    # on its connector deck on Windows (three CI runs; the same deck passed when run again)
     def deck(proc, line="DASHPOT1"):
         dash = ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "2, 2", "*DASHPOT, ELSET=D", "1", "1000."] if line == "DASHPOT1" else [
             "*ELEMENT, TYPE=CONN3D2, ELSET=D", "2, 2, 9", "*CONNECTOR SECTION, ELSET=D, BEHAVIOR=B", "AXIAL,",
@@ -27864,6 +27899,7 @@ def run_check(c, ccx, env, tmp, stored):
     shared = {**helpers, **stored}
     start = monotonic()
     RUNNING.append(c.name)
+    RETRY.append(c.retry)
     try:
         failures = c.func(ccx, env, folder, shared)
     except (Exception, SystemExit) as exc:  # noqa: BLE001
@@ -27873,6 +27909,7 @@ def run_check(c, ccx, env, tmp, stored):
         failures = 1
     finally:
         RUNNING.pop()
+        RETRY.pop()
     stored.update({k: v for k, v in shared.items() if k not in helpers or helpers[k] is not v})
     return failures, monotonic() - start
 

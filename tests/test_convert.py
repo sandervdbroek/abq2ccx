@@ -42241,6 +42241,58 @@ def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_validate_runs_a_deck_again_where_ccx_crashed():
+    # only in a check marked retry=True, once, with a RETRY line, and only after a crash: ccx 2.23
+    # crashes at random on Windows.  A crash at every try, an *ERROR and an exit code of ccx's own fail
+    import types
+    import validate_with_ccx as V
+
+    def run(code, out="", stopped=None):
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="", stopped=stopped)
+    for r, windows, says in ((run(-11), False, "exit code -11"), (run(0xC0000005), True, "access violation"),
+                             (run(-1073741819), True, "access violation"), (run(3), True, "exit code 3"),
+                             (run(201), False, None), (run(201), True, None), (run(0), True, None), (run(3), False, None),
+                             (run(-11, " *ERROR in x"), False, None), (run(-11, "Job finished"), False, None),
+                             (run(-9, stopped="time"), False, None)):
+        got = V.ccx_crash(r, windows)
+        assert (got is None) == (says is None) and (says or "") in (got or ""), (vars(r), windows, got)
+    crash, good, bad = run(-11 if os.name != "nt" else 0xC0000005, " STEP 1\n Dynamic analysis\n\n"), run(0, "ok"), run(201)
+    saved = V.ccx_job
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = os.path.join(tmp, "a_deck.inp")
+        with open(inp, "w", encoding="utf-8") as fh:
+            fh.write("*NODE\n")
+
+        def tried(retry, *runs):
+            """(status, runs made, printed lines) of a check that runs a deck, ccx ending as ``runs``"""
+            left, seen = list(runs), []
+            for r in runs:
+                r.status = lambda job, r=r: "solved" if r is good else "failed"
+            V.ccx_job = lambda *a, **k: left.pop(0)
+
+            def func(ccx, env, folder, shared):
+                d, status, _ = V.run_ccx(ccx, env, inp)
+                shutil.rmtree(d)
+                seen.append(status)
+                return 0 if status == "solved" else 1
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                failures, _ = V.run_check(V.Check("fake", "", func, (), None, (), retry), "ccx", {}, tmp, {})
+            assert failures == (seen != ["solved"]) and not V.RETRY
+            return seen[0], len(runs) - len(left), out.getvalue()
+        try:
+            status, n, text = tried(True, crash, good)
+            assert (status, n) == ("solved", 2) and text.startswith("RETRY  a_deck: ccx crashed (exit code ") and \
+                text.endswith("; its last line: Dynamic analysis); run once more: solved\n"), text
+            status, n, text = tried(True, crash, crash, good)
+            assert (status, n) == ("failed", 2) and "run once more: failed (exit code " in text, text
+            for args in ((False, crash, good), (True, bad, good), (True, good, good)):
+                status, n, text = tried(*args)
+                assert (status, n, text) == ("solved" if args[1] is good else "failed", 1, ""), (args, text)
+        finally:
+            V.ccx_job = saved
+    assert [c.name for c in V.CHECKS if c.retry] == ["abaqus_static_dashpot"]
+
+
 def test_ccx_keywords_that_the_list_lacked_pass():
     # ccx 2.23 and 2.24 read both (calinput.f); they were commented out as unknown
     body, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n*Random Field\n1., 1.\n*Use Refined Mesh\n")

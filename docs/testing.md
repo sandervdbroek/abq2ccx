@@ -39,7 +39,9 @@ suite on it locally the same way, `CCX=<env>/bin/ccx python3 validate_with_ccx.p
 29 Nov 2026: every check passes). Its Linux and Windows legs SKIP `transform_knot_dynamic`: ccx
 reads amplitude numbers it never set for a knot's SPCs at a `*DYNAMIC` step after another step
 (upstream's `knotmpc.f`, 2.23 and 2.24 alike), which there crashes every time, on macOS at
-random. A macOS (arm64) leg runs 2.23 too and may fail like the 2.24 ones. Every leg keeps
+random. On Windows ccx 2.23 crashes at random on a deck of `abaqus_static_dashpot`: a check
+registered with `retry=True` (that one alone) runs a deck once more where ccx crashed, and prints a
+`RETRY` line with both outcomes. A deck on which ccx crashes twice fails. A macOS (arm64) leg runs 2.23 too and may fail like the 2.24 ones. Every leg keeps
 its `validate.log` as an artifact. The two 2.23 runs agree
 to every printed digit except how NaN is spelled (`-NAN` on Linux, `-NAN(IND)` on Windows)
 and the sixth digit of one buckling factor. ARPACK converges it only to `*BUCKLE`'s default
