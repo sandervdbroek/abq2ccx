@@ -8125,6 +8125,7 @@ def test_base_motion_ends_with_its_step():
 BASE_ENDS = "** abq2ccx: the *BASE MOTION of an earlier step ends here\n"
 BASE_ZERO = "*BASE MOTION, DOF={}, AMPLITUDE=ABQ2CCX_ZERO, TYPE={}\n"
 BASE_FLAG = "boundary conditions after a *BASE MOTION step (ccx does not take them as given)"
+TURN_FLAG = "*FREQUENCY / *BUCKLE step after *BOUNDARY, OP=NEW in a truss model (ccx frees the trusses' turn about their axes)"
 BASE_STEPS = {"freq": "*Step\n*Frequency\n3\n{}*End Step\n",
               "base": "*Step\n*Steady State Dynamics\n{}, 10., 2\n*Base Motion, dof={}, amplitude=A1, type={}\n*End Step\n",
               "ssd": "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n3, 2, 1.\n*End Step\n"}
@@ -8192,7 +8193,7 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
     for ver in ("2.23", "2.24"):
         def run(text):
             body, conv, _ = convert_str(BASE_AMP + text, ccx_version=ver)
-            return body, conv.reduced_physics
+            return body, [r for r in conv.reduced_physics if r != TURN_FLAG]    # (test_op_new_in_truss_models)
         # a steady-state step divides by the frequency squared after an acceleration, where a value comes back; also one with a
         # base motion of its own in another direction
         want = BASE_ENDS + BASE_ZERO.format(1, "DISPLACEMENT")
@@ -8277,7 +8278,7 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
 
 def _base_run(text, ver="2.24"):
     body, conv, rep = convert_str(BASE_AMP + text, ccx_version=ver)
-    return body, conv.reduced_physics, rep.text()
+    return body, [r for r in conv.reduced_physics if r != TURN_FLAG], rep.text()    # (test_op_new_in_truss_models)
 
 
 def _base_body(kind="rigid", held=""):
@@ -42105,6 +42106,48 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def test_op_new_in_truss_models():
+    # ccx holds a truss' turn about its axis by an SPC of its own that OP=NEW deletes: 0 Hz, factors near 1 (validated:
+    # truss_op_new).  Dropped where the step gives every BC again
+    import validate_with_ccx as V
+    def cards(text):
+        body, conv, rep = convert_str(text)
+        return body.upper().count("*BOUNDARY, OP=NEW"), TURN_FLAG in conv.reduced_physics, " ".join(rep.text().split())
+    for typ in ("T2D2", "T3D2", "T3D3"):
+        deck = V.truss_turn_deck(typ)
+        if typ == "T3D3":
+            deck = deck.replace("\n*ELEMENT", "\n4, 0., 0.5, 0.\n5, 0.5, 1., 0.\n*ELEMENT", 1).replace("1, 1, 2\n*E", "1, 1, 4, 2\n*E").replace(
+                "2, 2, 3\n*E", "2, 2, 5, 3\n*E")
+        news, flagged, text = cards(deck)
+        assert (news, flagged) == (0, False) and "OP=NEW dropped in step(s) 2, 3 of this truss model" in text, typ
+    # one that releases a support stays, flagged where a step solves an eigenvalue problem from it on
+    news, flagged, text = cards(V.truss_turn_deck(release=True))
+    assert (news, flagged) == (1, True) and "The results of the *FREQUENCY and *BUCKLE step(s) 2, 3 are therefore wrong" in text
+    static = "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\n1, 1, 3\n3, 1, 3\n*CLOAD\n2, 2, -1.\n*END STEP\n"
+    head = V.truss_turn_deck(release=True, eigen=())
+    assert cards(head + static)[:2] == (1, False)
+    assert cards(head + static + "*STEP\n*FREQUENCY\n2\n*END STEP\n")[:2] == (1, True)
+    assert cards(head.replace("*STEP", "*STEP\n*FREQUENCY\n2\n*END STEP\n*STEP", 1) + static)[:2] == (1, False)
+    # a free turn without mass is no mode, but the buckling factors are wrong
+    assert cards(V.truss_turn_deck(release=True, density=0, eigen=("FREQUENCY",)))[:2] == (1, False)
+    assert cards(V.truss_turn_deck(release=True, density=0))[:2] == (1, True)
+    # not in a deck without trusses, nor for an OP=NEW in the first step
+    solid = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 3, -1.\n*End Step\n*Step\n*Frequency\n2\n*Boundary, op=NEW\nBOT, 1, 3\n*End Step\n"
+    assert cards(solid)[:2] == (1, False)
+    one = V.truss_turn_deck(eigen=()).replace("*STATIC\n", "*FREQUENCY\n2\n*BOUNDARY, OP=NEW\n1, 1, 3\n3, 1, 3\n2, 3, 3\n").replace("*CLOAD\n2, 2, -1.\n", "")
+    assert cards(one)[:2] == (1, False)
+    # the restore after a perturbation step writes an OP=NEW of its own
+    pert = "*STEP, PERTURBATION\n*STATIC\n{}*CLOAD\n2, 2, 1.\n*END STEP\n*STEP\n*STATIC\n*CLOAD\n2, 2, -1.\n*END STEP\n*STEP\n*FREQUENCY\n2\n*END STEP\n"
+    head = V.truss_turn_deck(eigen=())
+    assert cards(head + pert.format("*BOUNDARY\n2, 1, 1\n"))[:2] == (1, True) and cards(head + pert.format(""))[:2] == (0, False)
+    # a base motion: the cards as they are; an acceleration in DOF 1 keeps ccx's SPC from OP=NEW (probed: 30.25 Hz after it too)
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    again = freq.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n")
+    for d, kind, flag in ((1, "ACCELERATION", False), (1, "DISPLACEMENT", True), (2, "ACCELERATION", True)):
+        news, flagged, _ = cards(BASE_AMP + BASE_TRUSS + freq.format("") + base.format("1.", d, kind) + again)
+        assert (news, flagged) == (1, flag), (d, kind)
 
 
 if __name__ == "__main__":

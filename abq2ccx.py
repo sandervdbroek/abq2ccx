@@ -53304,9 +53304,20 @@ class _Loads:
           the node's rotations on a knot, whose BCs OP=NEW removes and re-applies cleanly.
           Probed: exact on S4/S4R/S8R (6 digits); a knot holds a beam section rigid, which
           stiffens a B31 clamp by 0.65 % and a B32R one by 0.1 %.  A deck with an explicit
-          step only gets a warning: the massless knot beams stop ccx's explicit solver."""
-        if not self._rot_nodes:
+          step only gets a warning: the massless knot beams stop ccx's explicit solver.
+
+        A truss node has such a hidden SPC of ccx's own, which holds the truss' turn about its
+        axis (gen3dtruss.f: type 'B', as the deck's BCs), whatever the deck holds.  OP=NEW
+        deletes it for the rest of the run: linear static steps stay right (the turn takes no
+        load), NLGEOM ones may stop (exit 201, probed), *FREQUENCY finds modes of 0 Hz and *BUCKLE factors near 1, without a message (probed on
+        2.23 and 2.24: T2D2, T3D2, T3D3).  The first rule holds there too, but in a deck with a
+        *BASE MOTION (BaseMotionEnds decides on the OP=NEW it is given); a step that does
+        remove BCs keeps OP=NEW (_warn_truss_turns)."""
+        trusses = self._mechanical and any(ccx_type(t) in self._CCX_TRUSSES
+                                           for t, _ in self.geom.elements.values())
+        if not self._rot_nodes and not trusses:
             return
+        based = any(b.keyword == "BASE MOTION" for b in blocks)
         planar = self._boundary_dofs([mkblock("BOUNDARY", data=self._planar_bc[1:])]) \
             if self._planar_bc else set()
         state = set(planar)                        # (node, DOF) pairs in effect
@@ -53344,8 +53355,9 @@ class _Loads:
         dropped: List[int] = []
         removing: List[int] = []
         knots: set = set()
+        kept_turn: List[int] = []   # the steps whose OP=NEW is dropped for the trusses alone
         for k, cards in enumerate(steps):
-            if new[k] and k and built:
+            if new[k] and k and (built or trusses and not based):
                 if state <= given[k] and k + 1 in self._restore_pairs:
                     # the restore's OP=NEW (the step's own cards have none, maybe no card at
                     # all: _plan_base_restore) removes nothing either: the restore leaves it out
@@ -53355,8 +53367,10 @@ class _Loads:
                     self._op_new_drop[id(cards[0])] = (
                         "** abq2ccx: OP=NEW dropped: this step re-specifies every boundary "
                         "condition in effect (ccx 2.23 would not rebuild the shell/beam rotations "
-                        "after it)")
-                    dropped.append(k + 1)
+                        "after it)" if built else
+                        "** abq2ccx: OP=NEW dropped: this step re-specifies every boundary "
+                        "condition in effect (ccx would free the trusses' turn about their axes)")
+                    (dropped if built else kept_turn).append(k + 1)
                 else:
                     removing.append(k + 1)
                     knots |= (built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])
@@ -53370,6 +53384,10 @@ class _Loads:
             self.report.note(f"*BOUNDARY, OP=NEW dropped in step(s) {', '.join(map(str, dropped))}: "
                              f"each re-specifies every boundary condition in effect, so OP=NEW "
                              f"removes nothing (the same model) — and {why}.", once=True)
+        if kept_turn:
+            self.report.note(f"*BOUNDARY, OP=NEW dropped in step(s) {', '.join(map(str, kept_turn))} of this "
+                             f"truss model: each re-specifies every boundary condition in effect, so "
+                             f"OP=NEW removes nothing (the same model), and {self.TRUSS_TURN_WHY}.", once=True)
         if not knots:
             return
         when = f"*BOUNDARY, OP=NEW in step(s) {', '.join(map(str, removing))} removes boundary " \
@@ -61817,6 +61835,53 @@ class _PostPasses:
         self._reduces("truss elements in a run with a *HEAT TRANSFER step (ccx's thermal setup "
                       "changes their mass)")
 
+    # what *BOUNDARY, OP=NEW does to trusses (_plan_op_new_rotations, _warn_truss_turns)
+    TRUSS_TURN_WHY = ("ccx holds each truss' turn about its own axis with a hidden boundary condition, "
+                      "which OP=NEW deletes for the rest of the run (probed: a *FREQUENCY step then "
+                      "finds modes of 0 Hz, a *BUCKLE step factors near 1)")
+
+    def _warn_truss_turns(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn (reduced physics) of the steps that solve an eigenvalue problem in a model with
+        trusses after an OP=NEW that ccx acts on, which frees the trusses' turn about their axes
+        (_plan_op_new_rotations drops one that removes nothing).  The hidden SPC is one in
+        DOF 1 of type 'B': a *BASE MOTION in DOF 1 of type acceleration changes the type of
+        every SPC of that DOF, and OP=NEW then leaves it, until one of type displacement makes
+        it ordinary again (basemotions.f, boundarys.f; probed: 30.25 Hz before and after).  An
+        OP=NEW in the first step is harmless (ccx expands the trusses after reading it), and a
+        *FREQUENCY step is right where no truss has a mass (a free turn without mass is no mode)."""
+        if not self._mechanical or not any(ccx_type(t) in self._CCX_TRUSSES
+                                           for t, _ in self.geom.elements.values()):
+            return
+        freed, ordinary = 0, True
+        hit: List[int] = []
+        kinds: List[str] = []
+        for st in deck.steps:
+            acting = st.acting("BOUNDARY")
+            for c in st.cards:
+                if c is acting and ordinary and st.number > 1:
+                    freed = freed or st.number
+                elif c.keyword == "BASE MOTION" and c.param("DOF", "").strip() == "1":
+                    ordinary = c.uparam("TYPE") == "DISPLACEMENT"
+            if freed and st.proc is not None and st.proc.keyword in ("FREQUENCY", "BUCKLE"):
+                hit.append(st.number)
+                kinds.append(st.proc.keyword)
+        if hit and "BUCKLE" not in kinds:
+            opts = self._material_options(blocks)
+            if all(self._section_rho(b, opts) == (0.0, "") for b in blocks if b.keyword == "SOLID SECTION" and any(
+                    ccx_type(self.geom.elements[e][0]) in self._CCX_TRUSSES
+                    for e in self.geom.elset(b.param("ELSET") or "") if e in self.geom.elements)):
+                return
+        if not hit:
+            return
+        steps = ", ".join(map(str, hit))
+        self.report.warn(f"*BOUNDARY, OP=NEW in step {freed} of a model with truss elements: "
+                         f"{self.TRUSS_TURN_WHY}. The results of the *FREQUENCY and *BUCKLE step(s) {steps} "
+                         f"are therefore wrong, and those of modal steps that read these modes; *STATIC steps "
+                         f"are right without NLGEOM and may stop with it. Run step(s) {steps} in a deck of their own, with their boundary "
+                         f"conditions from its start and no OP=NEW.", once=True)
+        self._reduces("*FREQUENCY / *BUCKLE step after *BOUNDARY, OP=NEW in a truss model (ccx "
+                      "frees the trusses' turn about their axes)")
+
     def _truss_bc_index(self, deck: EmittedDeck) -> EmittedDeck:
         """ccx 2.23 overwrites one entry of its boundary-condition index per truss node:
         gen3dtruss.f ends with ``ilboun(id)=nboun``, ``id`` a place in its MPC list (the MPCs
@@ -63492,7 +63557,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._end_base_motions(blocks, deck)     # likewise: it reads the BCs in force
-        deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
+        self._warn_truss_turns(blocks, deck)    # after every pass that writes *BOUNDARY or *BASE MOTION
+        deck = self._truss_bc_index(deck)       # likewise
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)

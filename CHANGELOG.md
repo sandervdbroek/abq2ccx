@@ -13,7 +13,22 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Truss models with `*BOUNDARY, OP=NEW`.** A step that gave its supports again with `OP=NEW` made
+  later natural frequencies of a truss model zero and its buckling factors close to 1, without a
+  message. Where `OP=NEW` removes nothing it is now left out, and the results are right; where it
+  does release a support, the wrong steps are named and flagged.
+
 ### Details
+
+* **`*BOUNDARY, OP=NEW` in truss models** (`T2D2`, `T3D2`, `T3D3`). ccx holds each truss' turn about
+  its axis with a boundary condition of its own, which `OP=NEW` deletes for the rest of the run. An
+  `OP=NEW` that re-specifies every condition in effect is dropped (noted), the converter's own after
+  a perturbation step too; one that releases a condition stays, and `*FREQUENCY` and `*BUCKLE` steps
+  from it on are warned and flagged as reduced physics (a `*FREQUENCY` step not where the trusses
+  have no density). A braced post: 0.5033 and 10.066 Hz and a factor of 8.996 (by hand 0.5033,
+  10.066 and 9), before 0, 0.01 Hz and 0.97. Some truss models with several `NLGEOM` steps that
+  stopped (exit 201) now run. No deck with a `*BASE MOTION` gets other cards; the
+  flag is new there. Check `truss_op_new`.
 
 ## 1.9.0 (December 2026)
 

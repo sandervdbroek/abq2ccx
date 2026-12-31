@@ -27743,6 +27743,53 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+def truss_turn_deck(typ="T3D2", release=False, density=1.0e-3, eigen=("FREQUENCY", "BUCKLE")):
+    """A post (area 0.04) braced at its top by a bar (0.0001), both 1 long, a mass of 1 at the top: a *STATIC step under 1 on
+    the post, then the ``eigen`` steps with every BC given again under *BOUNDARY, OP=NEW (``release``: the first step holds the
+    top sideways besides).  By hand: E A / L = 10 of the brace and 4000 of the post on the mass, the post tips over under 10."""
+    z = "" if typ == "T2D2" else ", 0."
+    bc = "1, 1, 2\n3, 1, 2\n" + ("" if typ == "T2D2" else "ALLN, 3, 3\n")
+    text = f"*NODE, NSET=ALLN\n1, 0., 0.{z}\n2, 0., 1.{z}\n3, 1., 1.{z}\n*ELEMENT, TYPE={typ}, ELSET=POST\n1, 1, 2\n" \
+        f"*ELEMENT, TYPE={typ}, ELSET=BRACE\n2, 2, 3\n*ELEMENT, TYPE=MASS, ELSET=TOPM\n3, 2\n*MASS, ELSET=TOPM\n1.\n" \
+        "*SOLID SECTION, ELSET=POST, MATERIAL=M\n0.04\n*SOLID SECTION, ELSET=BRACE, MATERIAL=M\n0.0001\n*MATERIAL, NAME=M\n" \
+        "*ELASTIC\n100000., 0.3\n" + (f"*DENSITY\n{density}\n" if density else "") + \
+        "*BOUNDARY\n" + bc + "2, 1, 1\n" * release + "*STEP\n*STATIC\n*CLOAD\n2, 2, -1.\n*END STEP\n"
+    for proc in eigen:
+        load = "*CLOAD, OP=NEW\n2, 2, -1.\n" if proc == "BUCKLE" else ""
+        text += f"*STEP\n*{proc}\n{1 if load else 2}\n*BOUNDARY, OP=NEW\n{bc}{load}*END STEP\n"
+    return text
+
+
+@check("truss_op_new", "a braced truss post whose *FREQUENCY and *BUCKLE steps give every support again under *BOUNDARY, OP=NEW, "
+       "which frees the trusses' turn about their axes in ccx: OP=NEW dropped, frequencies and factor by hand; a step that does "
+       "release a support is flagged")
+def check_truss_op_new(ccx, env, tmp, shared):
+    def flags(tag):
+        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_again.inp"))
+        return [r for r in conv.reduced_physics if "OP=NEW in a truss model" in r]
+
+    def solve(typ):
+        tag = f"truss_op_new_{typ}"
+        got = shared["review_run"](truss_turn_deck(typ), tag, lambda dat: [dat_eigen_table(dat, t) for t in (
+            "E I G E N V A L U E   O U T P U T", "B U C K L I N G   F A C T O R   O U T P U T")])
+        return got, flags(tag)
+    want = [math.sqrt(10.0) / (2 * math.pi), math.sqrt(4000.0) / (2 * math.pi), 9.0]    # (10 less the preload of 1)
+    bad, text = 0, []
+    for typ in ("T3D2", "T2D2"):
+        got, flagged = solve(typ)
+        got = [x for rows in got or [] for x in rows]
+        err = max((abs(a / b - 1) for a, b in zip(got, want)), default=math.inf) if len(got) == 3 else math.inf
+        bad += err > 1e-3 or bool(flagged)
+        text.append(f"{typ} {', '.join(f'{x:.5g}' for x in got)} (within {err:.1e})")
+    with open(os.path.join(tmp, "truss_op_new_release_src.inp"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(truss_turn_deck(release=True))
+    flagged = len(flags("truss_op_new_release")) == 1       # (not run: the model has lost a condition)
+    bad += not flagged
+    print(f"{'FAIL' if bad else 'PASS'}  truss_op_new: by hand {', '.join(f'{x:.5g}' for x in want)} (two frequencies, the buckling "
+          f"factor); {'; '.join(text)}; with a support released {'flagged' if flagged else 'NOT flagged'}")
+    return 1 if bad else 0
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
