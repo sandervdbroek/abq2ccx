@@ -11506,6 +11506,31 @@ def check_beam_u1_body_loads(ccx, env, tmp, shared):
     return failures
 
 
+@check("beam_u1_moment", "moments on general-section beams in a general direction")
+def check_beam_u1_moment(ccx, env, tmp, shared):
+    # a cantilever along (1, 2, 2): the converter's *TRANSFORM for moments off the global axes made
+    # ccx drop the moment on U1; against u = (M x t) L^2 / 2 E I and the rotations M_n L / E I,
+    # M_t L / G J
+    t, length, ei, gj = (1 / 3., 2 / 3., 2 / 3.), 1000., 2.1e10, 8.e4 * 1.8e5
+    m = (1.e5, 2.e5, -1.e5)
+    deck = u1_cantilever_deck("*STEP\n*STATIC\n*CLOAD\n11, 4, 1.E5\n11, 5, 2.E5\n11, 6, -1.E5\nPRINT\n")
+    for k in range(11):
+        deck = deck.replace(f"\n{k + 1}, {100. * k}, 0., 0.", f"\n{k + 1}, " + ", ".join(f"{100. * k * x:.12g}" for x in t))
+    body, blocks = u1_displacements(ccx, env, tmp, "u1_moment", deck)
+    got = blocks[-1][11] if blocks else [math.nan] * 6
+    along = sum(x * y for x, y in zip(m, t))
+    c = length ** 2 / (2. * ei)
+    ref = [c * (m[1] * t[2] - m[2] * t[1]), c * (m[2] * t[0] - m[0] * t[2]), c * (m[0] * t[1] - m[1] * t[0])]
+    ref += [(x - along * y) * length / ei + along * y * length / gj for x, y in zip(m, t)]
+    err = max(abs(a - b) / max(abs(x) for x in part) for i, part in ((0, ref[:3]), (3, ref[3:]))
+              for a, b in zip(got[i:i + 3], part))
+    ok = "TYPE=U1\n" in body and err < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  beam_u1_moment (moment (1, 2, -1) E5 at the tip of a cantilever along (1, 2, 2)): "
+          f"tip {', '.join(f'{x:.6g}' for x in got[:3])} (beam theory {', '.join(f'{x:.6g}' for x in ref[:3])}), "
+          f"rotations {err:.1e} off or less")
+    return 0 if ok else 1
+
+
 @check("coupling_shell_plate",
        "rigid coupling on shell nodes vs the same plate as solids under *Rigid Body")
 def check_coupling_shell_plate(ccx, env, tmp, shared):

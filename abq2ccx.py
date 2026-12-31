@@ -33337,7 +33337,9 @@ class _Dofs:
         4-1 element cantilevers).  A deck with an explicit step, whose solver stops on knot
         beams, is warned.  Left alone: knots, nodes with a *TRANSFORM
         (_plan_transformed_rotations), reference nodes, decks whose mechanical steps are all
-        *DYNAMIC ones.  Runs after the planners that add knot beams or fill _untr."""
+        *DYNAMIC ones; U1 beams, whose rotations are DOFs 4-6 of their own about any axis, and on
+        which ccx drops a moment at a node with a *TRANSFORM without a message (probed).  Runs
+        after the planners that add knot beams or fill _untr."""
         self._sect_axes, self._still_knots = {}, set()
         if getattr(self.opt, "solid_dof", False) or not self._mechanical:
             return
@@ -33345,7 +33347,7 @@ class _Dofs:
             return
         beams_at: Dict[int, List[int]] = {}
         for e, (typ, conn) in self.geom.elements.items():
-            if ccx_type(typ) in ("B31", "B31R", "B32", "B32R"):
+            if ccx_type(typ) in ("B31", "B31R", "B32", "B32R") and e not in self._u1:
                 for m in conn:
                     beams_at.setdefault(m, []).append(e)
         own = set(beams_at) - set(self._transformed) - set(self._knots) - set(self._rb_rot) - \

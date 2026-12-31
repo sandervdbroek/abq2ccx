@@ -5192,6 +5192,17 @@ def test_u1_body_loads_of_the_other_elements_become_nodal_forces():
     assert "TYPE=U1\n" not in body and "goes on nodal forces" in rep.text(), rep.text()
 
 
+def test_u1_moment_in_a_general_direction():
+    # a moment or a rotational BC on an ordinary beam node off the global axes goes on a *TRANSFORM
+    # along the section axes; on a U1 node ccx drops a moment there without a message, and its
+    # rotations are DOFs of their own about any axis: as written
+    deck = (U1_SPACE.replace("2, 100., 0., 0.\n3, 200., 0., 0.", "2, 100., 200., 200.\n3, 200., 400., 400.") +
+            "*Boundary\n1, 1, 6\n3, 4, 4\n*Step\n*Static\n*Cload\n3, 5, 1.e5\n*End Step\n")
+    body, conv, _ = convert_str(deck)
+    assert "TYPE=U1\n" in body and "*TRANSFORM" not in body and not conv.summary().knot_beams
+    assert "\n3, 5, 1.e5\n" in body and "\n3, 4, 4\n" in body
+
+
 def test_u1_n1_projected_per_element_direction():
     # a frame in space: n1 (0, 0, 1) is normal to both members; a skew n1 is projected on
     # each element's normal plane, one card per direction

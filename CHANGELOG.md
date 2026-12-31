@@ -19,6 +19,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   support that settles. The converter no longer writes such beams that way.
 * **General-section beams with a support released in a later step** (`*BOUNDARY, OP=NEW`) stopped
   CalculiX. They run now.
+* **Moments on general-section beams that do not run along an axis** were lost, without a message:
+  the beam did not move. They act now.
 * **Gravity on solids and point masses beside general-section beams** stopped CalculiX, and so did
   centrifugal loads. They run now.
 
@@ -37,6 +39,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   beside `U1` ("first thickness in node 1 of element 1 is zero"). `U1` nodes have rotations of
   their own, which `OP=NEW` releases, and get no knot now
   (`validate_with_ccx.py beam_u1_released`).
+* **`U1` beams and moments in general directions.** For a moment or a rotational condition on a
+  beam node off the global axes the converter writes a `*TRANSFORM` along the section's axes; on a
+  `U1` node ccx drops the moment there, silently (2.23 and 2.24), and where some rotations were
+  free a knot beam stopped it. `U1` nodes have rotations of their own about any axis: their cards
+  now stay as written (`validate_with_ccx.py beam_u1_moment`).
 * **Body loads beside `U1` beams.** ccx stops on any `GRAV` or `CENTRIF` of a deck with `U1`
   elements, whichever elements it acts on ("no body forces for this type of element"). The
   converter now writes the shares of solids and point masses as nodal forces too, as it did
