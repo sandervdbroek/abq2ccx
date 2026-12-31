@@ -27808,13 +27808,13 @@ def settle_deck(eqs, holds, frame=""):
     return text
 
 
-GHOST_KINDS = ("truss", "helper", "gravity")
+GHOST_KINDS = ("truss", "helper", "gravity", "contact")
 
 
 def ghost_deck(kind, ghost=True):
     """settle_deck's cubes with a card on an empty set (``ghost``), and what a post-pass has to do for each ``kind``: "truss"
     (trusses beside them, a later step's BCs on DOFs held in step 1), "helper" (a *TRANSFORM node with a BC and an equation before an
-    OP=NEW), "gravity" (a *BUCKLE step after a body load)."""
+    OP=NEW), "gravity" (a *BUCKLE step after a body load), "contact" (a *MODEL CHANGE on a pair of an emptied surface)."""
     def pull(x):
         return [f"{n}, 1, 1, {x}" for n in (3, 6, 9, 12)] + [f"{n}, 2, 3" for n in (3, 6, 9, 12)]
     sets = "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*ELSET, ELSET=EGHOST, GENERATE\n900, 910, 1\n" if ghost else ""
@@ -27828,11 +27828,17 @@ def ghost_deck(kind, ghost=True):
         text = settle_deck([[(9, 1, 1.0), (12, 1, -1.0)]], [["12, 2, 2, 0.001"], ["12, 1, 1, 0.001"]], "12")
     else:
         text = settle_deck([], [[], []])
-        line = "*DENSITY\n7.8E-9\n"
-        head, first, second = text.split("*STEP\n")
-        first = first.replace("*NODE PRINT", "*DLOAD\nEALL, GRAV, 9810., 0., 0., -1.\n" + "EGHOST, GRAV, 9810., 0., 0., -1.\n" * ghost +
-                              "*NODE PRINT")
-        text = "*STEP\n".join([head, first, second.replace("*STATIC\n1., 1.", "*BUCKLE\n2")])
+        if kind == "gravity":
+            line = "*DENSITY\n7.8E-9\n"
+            head, first, second = text.split("*STEP\n")
+            first = first.replace("*NODE PRINT", "*DLOAD\nEALL, GRAV, 9810., 0., 0., -1.\n" + "EGHOST, GRAV, 9810., 0., 0., -1.\n" * ghost +
+                                  "*NODE PRINT")
+            text = "*STEP\n".join([head, first, second.replace("*STATIC\n1., 1.", "*BUCKLE\n2")])
+        else:
+            sets += "*ELSET, ELSET=LEFT\n1\n*SURFACE, NAME=SL\nLEFT, S2\n*SURFACE INTERACTION, NAME=INT\n*SURFACE BEHAVIOR, " \
+                "PRESSURE-OVERCLOSURE=HARD\n"
+            line = "*SURFACE, NAME=SG\nEGHOST, S1\n*CONTACT PAIR, INTERACTION=INT, TYPE=SURFACE TO SURFACE\nSG, SL\n" * ghost
+            text = text.replace("*CLOAD", "*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE\nSG, SL\n*CLOAD" if ghost else "*CLOAD", 1)
     return text.replace("*SOLID SECTION", sets + "*SOLID SECTION", 1).replace("*STEP\n", line + "*STEP\n", 1)
 
 
@@ -27859,7 +27865,7 @@ def twin_check(name, cases, tmp, shared, count=2):
 
 
 @check("empty_set_lines_first", "a line on an empty node set, element set or surface keeps no post-pass from its work: trusses with a "
-       "later step's displacements, a *TRANSFORM node before an OP=NEW, a *BUCKLE step after gravity, each vs the "
+       "later step's displacements, a *TRANSFORM node before an OP=NEW, a *BUCKLE step after gravity, a *MODEL CHANGE, each vs the "
        "deck without the line")
 def check_empty_set_lines_first(ccx, env, tmp, shared):
     return twin_check("empty_set_lines_first", {k: (ghost_deck(k), ghost_deck(k, False)) for k in GHOST_KINDS}, tmp, shared)

@@ -42161,7 +42161,14 @@ def test_lines_on_empty_sets_go_before_the_post_passes():
     for kind in V.GHOST_KINDS:
         (got, text), (want, _) = cards(V.ghost_deck(kind)), cards(V.ghost_deck(kind, False))
         assert "the set is empty" in " ".join(text.split()) and "GHOST" not in "".join(got), kind
-        assert [x for x in got if x != "*DLOAD"] == [x for x in want if x != "*DLOAD"], kind
+        if kind != "contact":                   # (its deck keeps the interaction and asks for contact output)
+            assert [x for x in got if x != "*DLOAD"] == [x for x in want if x != "*DLOAD"], kind
+    text = " ".join(cards(V.ghost_deck("contact"))[1].split())
+    assert "Surface SG left out with *CONTACT PAIR line, *MODEL CHANGE line on it" in text
+    # an element set of one's name as the emptied surface keeps its own *MODEL CHANGE line
+    deck = V.ghost_deck("contact").replace("*ELSET, ELSET=LEFT\n", "*ELSET, ELSET=SG\n2\n*ELSET, ELSET=LEFT\n")
+    deck = deck.replace("*CLOAD", "*MODEL CHANGE, REMOVE\nSG\n*CLOAD", 1)
+    assert "*MODEL CHANGE, REMOVE\nSG\n" in convert_str(deck)[0].replace("TYPE=ELEMENT, ", "").replace(", TYPE=ELEMENT", "")
     # a step loaded on empty sets alone has no load, in Abaqus either: no lost load
     body, conv, rep = convert_str(V.settle_deck([], [[]]).replace("*SOLID SECTION", "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*SOLID SECTION", 1).split(
         "*CLOAD")[0] + "*CLOAD\nGHOST, 1, 1.\n*END STEP\n")

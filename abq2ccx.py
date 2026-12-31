@@ -58592,9 +58592,10 @@ class _PostPasses:
 
     # the cards whose data lines name a surface: first (a distributed surface load or flux, a
     # *SURFACE line combining surfaces) or in either of the first two fields (a tie, a contact
-    # pair); the parameters that name one (a card that names an emptied surface there goes whole)
+    # pair, a *MODEL CHANGE, TYPE=CONTACT PAIR); the parameters that name one (a card that names
+    # an emptied surface there goes whole)
     _SURFACE_LINE_CARDS = {"DSLOAD": 1, "SFILM": 1, "SRADIATE": 1, "DSFLUX": 1, "SURFACE": 1,
-                           "TIE": 2, "CONTACT PAIR": 2}
+                           "TIE": 2, "CONTACT PAIR": 2, "MODEL CHANGE": 2}
     _SURFACE_PARAMS = ("SURFACE", "SLAVE", "MASTER")
 
     def _emptied_surface_lines(self, out: List[str], gone: set) -> None:
@@ -58602,8 +58603,8 @@ class _PostPasses:
         leaves out) every *SURFACE card whose lines all went (each named an empty set), and
         every line and card that names such a surface: ccx stops on a surface it does not
         know, and a *SURFACE card without lines under a *TIE made it loop without end (2 GB of
-        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR line naming it goes (the
-        card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
+        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR / *MODEL CHANGE line naming
+        it goes (the card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
         or a *SURFACE line naming it first (that surface may empty in turn), and a card naming
         it in SURFACE=, SLAVE= or MASTER= goes whole (a *COUPLING with its *KINEMATIC /
         *DISTRIBUTING card).  One warning per surface."""
@@ -58643,13 +58644,15 @@ class _PostPasses:
                         gone.update(cards[c + 1][3])
                     continue
                 width = self._SURFACE_LINE_CARDS.get(kw, 0)
+                if kw == "MODEL CHANGE" and norm(params.get("TYPE")).replace(" ", "") != "CONTACTPAIR":
+                    width = 0                   # (its lines name element sets)
                 for j in data if width else ():
                     names = [norm(x) for x in out[j].split(",")[:width]]
                     name = next((x for x in names if x in new), None)
                     if name and j not in gone:
                         gone.add(j)
                         emptied[name].append(f"*{kw} line")
-                if kw in ("TIE", "CONTACT PAIR") and data and all(j in gone for j in data):
+                if kw in ("TIE", "CONTACT PAIR", "MODEL CHANGE") and width and data and all(j in gone for j in data):
                     gone.add(i)
         self._emptied_names.update(("SURFACE", name) for name in emptied)
         for name, what in emptied.items():

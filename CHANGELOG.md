@@ -20,7 +20,7 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Cards on empty sets no longer do harm.** A boundary condition or load on a set without members is
   left out as before, but it could keep the converter from repairing the rest of the deck: wrong
   prescribed displacements beside trusses, equations missed after `OP=NEW`, a crash of CalculiX
-  after a `*BUCKLE` step.
+  after a `*BUCKLE` step. A `*MODEL CHANGE` for a contact pair whose surface is empty is left out too.
 
 ### Details
 
@@ -39,6 +39,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   need); a zero body load written on the empty set was lost and ccx aborted after the `*BUCKLE` step
   (exit 250). A step whose only loads are on empty sets is no longer counted as loaded. Check
   `empty_set_lines_first`.
+* **`*MODEL CHANGE, TYPE=CONTACT PAIR`** on a pair whose surface is left out for want of members goes
+  with it; ccx stopped ("contact pair does not exist").
 
 ## 1.9.0 (December 2026)
 
