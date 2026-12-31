@@ -32873,7 +32873,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
-                    "log": out_path + ".ccx.log", "results": None}
+                    "log": out_path + ".ccx.log", "results": None, "error": "*ERROR reading *STEP: bad"}
         real = A.run_ccx
         A.run_ccx = fail
         try:
@@ -42160,6 +42160,87 @@ def test_digest_warns_where_a_part_is_not_held():
             facts(deck_text + f"*ELASTIC\n{modulus}, 0.\n")         # (tiny: the deck moves TOP by 0.1 itself)
             got = A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))
             assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
+
+
+def _run_with_a_fake_ccx(d, out, then="", deck=None, quiet=False, timeout=None):
+    """run_ccx on ``deck`` (text; default: the digest fixture's) as job.inp in the folder ``d``, with a
+    stand-in ccx that writes ``out`` and runs ``then`` (_fake_ccx): (run, stderr)."""
+    if os.name == "nt" and not (sys.executable + d).isascii():
+        raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
+    if deck is None:
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+    with open(os.path.join(d, "job.inp"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(deck)
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        # (asked for its version it runs in the caller's folder: it must leave nothing there)
+        exe = _fake_ccx(d, out, "if '-v' in sys.argv:\n    sys.exit()\n" + then)
+        run = A.run_ccx(os.path.join(d, "job.inp"), exe, quiet, timeout=timeout, model=(12, 2))
+    return run, err.getvalue()
+
+
+# what a stand-in ccx runs to leave the digest fixture's results
+_FIXTURE_RESULTS = "import shutil\n" + "".join(
+    f"shutil.copy({DIGEST_JOB + ext!r}, {'job' + ext!r})\n" for ext in (".frd", ".dat"))
+
+
+def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
+    # it named neither the step nor the time, and dropped the results of the finished steps
+    steps = b" CalculiX Version 2.23\n" + b"".join(
+        b" STEP            %d\n\n Static analysis was selected\n Determining the structure of the matrix:\n" % k
+        for k in (1, 2, 3, 4))
+    sta = ("SUMMARY OF JOB INFORMATION\n  STEP      INC     ATT  ITRS     TOT TIME     STEP TIME      INC TIME\n"
+           "     1          1     1     3  0.100000E+01  0.100000E+01  0.100000E+01\n"
+           "     4          1     1     2  0.110000E+01  0.100000E+00  0.100000E+00\n"
+           "     4          2     1U   16  0.110000E+01  0.100000E+00  0.400000E+00\n"
+           "     4          2     2     5  0.120000E+01  0.200000E+00  0.100000E+00\n")
+    files = _FIXTURE_RESULTS + "with open('job.sta', 'w') as fh:\n    fh.write({!r})\n"
+    error = b" *ERROR in nonlingeo: max. # of increments reached\n"
+    d = tempfile.mkdtemp()
+    try:
+        run, text = _run_with_a_fake_ccx(d, steps + error, files.format(sta) + "sys.exit(201)")
+        why = ("ccx did NOT finish cleanly: *ERROR in nonlingeo: max. # of increments reached (in step 4, after "
+               "2 increments, at step time 0.2)")
+        assert run["code"] == 1 and run["status"] == "failed" and run["error"] == why and f"abq2ccx: {why}\n" in text
+        assert run["stopped"] == {"step": 4, "increments": 2, "step_time": 0.2, "attempts": 1}, run
+        assert [e["step"] for e in run["results"]] == [1, 2, 3]
+        assert "abq2ccx: ccx had finished steps 1 to 3 of job; results digest from job.frd and job.dat:\n  step 1 " \
+               "*STATIC, time 1: max |U| 0.1014" in text and "step 4 *STATIC" not in text, text
+        # a --summary row shows no digest of a run that stopped
+        doc = {"input": "a", "status": "converted", "nodes": 1, "elements": 1, "reduced_physics": [], "run": run,
+               "counts": {"warnings": 0, "commented_cards": 0}, "results": run["results"]}
+        assert A._summary_row(doc)[7:9] == ["failed", None]
+        # in its first increment; while ccx reads the step's cards; at the first step, nothing to digest
+        cut = sta[:sta.index("     4 ")] + "     4          1     1U   16  0.100000E+01  0.000000E+00  0.100000E+01\n"
+        run, _ = _run_with_a_fake_ccx(d, steps + error, files.format(cut) + "sys.exit(201)")
+        assert run["error"].endswith("increments reached (in step 4, in its first increment)"), run["error"]
+        run, _ = _run_with_a_fake_ccx(d, steps + b" *ERROR reading *CLOAD. Card image:\n        *CLOAD\n",
+                                      files.format(cut) + "sys.exit(201)")
+        assert run["error"].endswith("Card image: *CLOAD (in step 4, reading its cards)"), run["error"]
+        os.remove(os.path.join(d, "job.sta"))
+        run, text = _run_with_a_fake_ccx(d, _CCX_START, "sys.exit(139)")
+        assert run["error"] == "ccx did NOT finish cleanly: exit code 139 (in step 1)" and run["results"] is None
+        assert "had finished" not in text
+        run, text = _run_with_a_fake_ccx(d, b" *ERROR: no\n", "sys.exit(201)")        # (no step read)
+        assert run["error"] == "ccx did NOT finish cleanly: *ERROR: no" and "stopped" not in run
+        # a time limit, and a step the converter wrote *NO ANALYSIS for
+        run, text = _run_with_a_fake_ccx(d, steps, files.format(sta) + "sys.stdout.flush()\nimport time\ntime.sleep(60)",
+                                         timeout=3)
+        assert run["status"] == "timeout" and run["error"].endswith("(in step 4, after 2 increments, at step time 0.2)")
+        assert len(run["results"]) == 3, text
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+        at = deck.rindex("*STATIC")
+        for cards, says in (("** abq2ccx: *STATIC, RIKS: no Riks\n** *STATIC, RIKS\n** 0.1, 1.\n*NO ANALYSIS\n",
+                             "it has *NO ANALYSIS for the step's *STATIC, RIKS, which ccx cannot do"),
+                            ("** abq2ccx: Step 4 has no procedure card\n*NO ANALYSIS\n",
+                             "the step has *NO ANALYSIS, for want of a procedure ccx has")):
+            run, text = _run_with_a_fake_ccx(d, steps + b" *WARNING: no analysis option was chosen\n", files.format(cut),
+                                             deck[:at] + cards + deck[deck.index("\n", at) + 1:])
+            assert run["error"] == f"ccx stopped at step 4, as the converted deck tells it to: {says} (see the report)"
+            assert run["code"] == 1 and len(run["results"]) == 3 and "'Job finished'" not in text, text
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_ccx_messages_with_the_lines_they_go_on_in():

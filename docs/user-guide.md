@@ -79,7 +79,8 @@ listed in `--json`'s `unknown_keywords`; like any other finding it exits 0, or 3
 `--run` fails when ccx
 stops with an `*ERROR`, crashes, writes NaN/Inf results or runs a step that sets up no
 equations — ccx 2.23 ends a diverged solution, and such a step, with "Job finished" all the
-same, so `--run` reads the results and names the first NaN/Inf value, or the step.
+same, so `--run` reads the results and names the first NaN/Inf value, or the step. Where ccx
+stops part-way, it names the step and the time reached and gives the results of the steps before.
 
 **Outputs:** `<output>.inp`, the CalculiX deck, with the report as `**` comments at the
 top; `<output>.log`, the same report as text, one line per message under a line with the
@@ -126,7 +127,7 @@ and an input skipped:
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
 | `error` | why a deck failed (`log`: the traceback's file after a bug) |
-| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
+| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `stopped` (where: `step`, the `increments` of it that converged, the `step_time` they reached, the `attempts` that did not converge), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
 
 `--summary FILE.csv` writes a
 row per deck: deck, status, nodes, elements, warnings (as `counts` has them), commented

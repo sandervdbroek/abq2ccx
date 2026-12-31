@@ -21,6 +21,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   more. It now says that the model is unstable.
 * **CalculiX's messages in full.** `--run` repeated only the first line of each `*ERROR` and
   `*WARNING`, so the card at fault was missing. It now gives the whole message.
+* **Where a run stopped.** When CalculiX stops part-way, `--run` now names the step and the time
+  it reached, and still shows the results of the steps that had finished. Where the converter
+  itself told CalculiX to stop, at a step that CalculiX cannot do, it says so.
 
 ### Details
 
@@ -39,6 +42,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   the indented lines that follow an `*ERROR` or `*WARNING` line: `*ERROR reading *CLOAD. Card image:
   *CLOAD,AMPLITUDE=NOPE`. Messages that differ only in the numbers of those lines are listed once,
   with their count.
+* **Runs that stop part-way.** The reason ends with the step, the increments that converged and the
+  step time they reached, from ccx's `.sta` file: "*ERROR in nonlingeo: max. # of increments
+  reached (in step 2, after 3 increments, at step time 0.003)"; the same after `--timeout`. The
+  digest shows the steps before that one, in `results` of `--json` too. A step the converter wrote
+  `*NO ANALYSIS` for, such as `*STATIC, RIKS`, is named with its card. `run.error` in `--json` is
+  now the text of stderr, and `run.stopped` holds the step, the increments and the time. A
+  `--summary` row still shows a digest only for a solved run.
 
 ## 1.9.0 (December 2026)
 

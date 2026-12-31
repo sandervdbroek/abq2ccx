@@ -68005,7 +68005,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     unheld_warning: ``size``, the diagonal of the box around the nodes; ``moved``, the largest
     translation a *BOUNDARY prescribes, times the largest amplitude value above 1; ``young``,
     the smallest Young's modulus, None where a material gives none that can be read here.  None
-    if the deck cannot be read."""
+    if the deck cannot be read.  A step with *NO ANALYSIS has ``instead``, the Abaqus card
+    commented out for it ("" if none)."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -68017,6 +68018,8 @@ def _deck_steps(path: str) -> Optional[dict]:
     beam_sections: List[Tuple[str, str]] = []
     procedures: List[Optional[str]] = []             # per *STEP
     perturbed: List[bool] = []
+    instead: Dict[int, str] = {}                     # a *NO ANALYSIS step (from 0) -> the card it stands for
+    commented = ""
     bc_cards: List[Block] = []                       # *STEP, *END STEP, *BOUNDARY: bc_steps
     given: Dict[int, List[Tuple[Tuple[str, int, int], bool]]] = {}   # a *BOUNDARY's lines
     rot: set = set()
@@ -68032,10 +68035,18 @@ def _deck_steps(path: str) -> Optional[dict]:
                 m = re.search(r"ROT NODE=(\d+)", ln)
                 if m:
                     rot.add(int(m.group(1)))
+                commented = ""
+            elif ln.startswith("** abq2ccx:"):
+                commented = ""
+            elif ln.startswith("** *") and not commented:
+                commented = ln[3:]
             if not ln or ln.startswith("**"):
                 continue
             if ln.startswith("*"):
                 kw, params = parse_keyword_line(ln)
+                if kw == "NO ANALYSIS" and procedures:
+                    instead[len(procedures) - 1] = commented
+                commented = ""
                 name = (params.get("NSET") or "").strip().upper()
                 cur = sets.setdefault(name, []) if kw in ("NSET", "NODE") and name else None
                 ename = (params.get("ELSET") or "").strip().upper()
@@ -68127,6 +68138,8 @@ def _deck_steps(path: str) -> Optional[dict]:
                     targets.setdefault(tgt, {}).setdefault(n, set()).update(dofs)
                     held.setdefault(n, set()).update(dofs)
         steps.append({"procedure": proc, "perturbation": pert, "held": held, "targets": targets})
+        if len(steps) - 1 in instead:
+            steps[-1]["instead"] = instead[len(steps) - 1]
     return {"steps": steps, "max_node": max_node, "members": members,
             "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
             "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
@@ -68702,6 +68715,42 @@ def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
     return lines
 
 
+def ccx_stop(job: str, stdout: str) -> Optional[dict]:
+    """Where a ccx run of ``job`` (its path without the extension) that did not finish stopped,
+    from its output and its .sta file: ``step``, the last one it read, all before it being
+    done; ``increments``, how many of that step's converged, ``step_time``, the time in the step
+    they reached (None without one), and ``attempts``, how many did not converge.  None if it
+    finished or read no step."""
+    steps = _CCX_STEP_RE.findall(stdout)
+    if not steps or "Job finished" in stdout:
+        return None
+    stop: dict = {"step": int(steps[-1]), "increments": 0, "step_time": None, "attempts": 0}
+    try:
+        with open(job + ".sta", encoding="ascii", errors="replace") as fh:
+            for ln in fh:               # step, increment, attempt, iterations, total time, step time, increment
+                f = ln.split()          # (an attempt that did not converge: "2U")
+                if len(f) < 7 or f[0] != steps[-1]:
+                    continue
+                if f[2].isdigit():
+                    stop.update(increments=stop["increments"] + 1, step_time=float(f[5]))
+                else:
+                    stop["attempts"] += 1
+    except (OSError, ValueError):
+        pass
+    return stop
+
+
+def _stop_text(stop: Optional[dict], reading: bool = False) -> str:
+    """ccx_stop's answer in words, to follow the reason ccx stopped; ``reading``: its cards."""
+    if not stop:
+        return ""
+    n = stop["increments"]
+    return f" (in step {stop['step']}" + (
+        ", reading its cards)" if reading else
+        f", after {n} increment{'s' if n > 1 else ''}, at step time {stop['step_time']:g})" if n else
+        ", in its first increment)" if stop["attempts"] else ")")
+
+
 def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = True,
             instances: Sequence[dict] = (), model: Optional[Tuple[int, int]] = None,
             expanded: Optional[Dict[int, int]] = None, timeout: Optional[float] = None,
@@ -68714,30 +68763,54 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     matrices), else 1; ``status`` as CcxRun.status (None
     if no ccx ran); ``log`` the file ccx's output streams to, <job>.ccx.log (run_ccx_job:
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
-    solved run's ccx_results_digest (``instances``, ``model``, ``loaded``), also printed unless
+    solved run's ccx_results_digest, or that of the steps a run finished before it stopped
+    (``instances``, ``model``, ``loaded``), also printed unless
     ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING messages end the report unless
     ``quiet``.  Warns once per executable when its version is not one the converter targets,
     and when it is not ``target``.
+    A run whose ``code`` is 1 has ``error``, the reason it gives on stderr, and one that stopped
+    in a step ``stopped`` (ccx_stop).
     ``holds`` (Converter.rotation_holds): the rotations its job's .12d must show mean-rotation
     MPCs for; those it lacks (free_rotations, ``"free_rotations"``) are reported, and make
     ``code`` 1."""
     run: dict = {"code": 1, "ccx": None, "ccx_version": None, "status": None, "log": None,
                  "results": None}
-    if not out_path.endswith(".inp"):           # ccx reads <job>.inp: another file
-        sys.stderr.write(f"abq2ccx: not running ccx on {out_path}: ccx reads only a deck named "
-                         f"<job>.inp.\n")
+
+    def fail(why: str) -> dict:
+        run["error"] = why.rstrip(".")
+        sys.stderr.write(f"abq2ccx: {why}\n")
         return run
+
+    def say_digest(head: str, before: Optional[int] = None) -> None:
+        """The results digest (of the steps before step ``before``) into run["results"], and
+        printed under ``head``."""
+        try:
+            results = ccx_results_digest(job, instances, model, expanded, loaded)
+        except Exception as exc:    # a convenience: never let it fail a solved run
+            sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
+            return
+        if before is not None:
+            results = [e for e in results if e["step"] < before]
+            if not results:
+                return
+        run["results"] = results
+        if digest and not quiet:
+            lines = format_results_digest(results)
+            named = any("abaqus" in x for e in results for x in
+                        [e.get("max_u", {}), e.get("max_mises", {})] + e.get("rf", []))
+            sys.stderr.write("\n".join([f"abq2ccx: {head}" + (
+                f"; results digest from {stem}.frd and {stem}.dat"
+                + (" (Abaqus Instance.label in brackets)" if named else "") + ":" if lines else ".")] + lines) + "\n")
+    if not out_path.endswith(".inp"):           # ccx reads <job>.inp: another file
+        return fail(f"not running ccx on {out_path}: ccx reads only a deck named <job>.inp.")
     exe, extra_env = find_ccx(override)
     given = override or os.environ.get("CCX")
     if not exe and given:
-        sys.stderr.write(f"abq2ccx: {'--ccx' if override else '$CCX'} {given} is neither an "
-                         f"executable file nor a command on PATH.\n")
-        return run
+        return fail(f"{'--ccx' if override else '$CCX'} {given} is neither an executable file nor "
+                    f"a command on PATH.")
     if not exe:
-        sys.stderr.write(f"abq2ccx: no CalculiX executable found (searched PATH and the usual "
-                         f"install folders); install ccx {' or '.join(CCX_VERSIONS)} ({CCX_INSTALL}) "
-                         f"or pass --ccx PATH.\n")
-        return run
+        return fail(f"no CalculiX executable found (searched PATH and the usual install folders); "
+                    f"install ccx {' or '.join(CCX_VERSIONS)} ({CCX_INSTALL}) or pass --ccx PATH.")
     env = dict(os.environ)
     env.update(extra_env)
     version = ccx_version(exe, env)
@@ -68773,9 +68846,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         r = run_ccx_job([exe, stem], cwd, env, log, timeout, None if quiet else sys.stderr,
                         head=f"{CCX_LOG_HEAD}{stem}\n".encode("utf-8", "backslashreplace"))
     except OSError as exc:
-        sys.stderr.write(f"abq2ccx: could not run ccx: {exc}\n")
         run["status"] = "failed"
-        return run
+        return fail(f"could not run ccx: {exc}")
     if log and r.log_error:
         sys.stderr.write(f"abq2ccx: cannot write {log} ({r.log_error.strerror or r.log_error}); "
                          f"ccx ran without it.\n")
@@ -68791,13 +68863,17 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         os.path.exists(job + ".12d") else []
     if free:
         run["free_rotations"] = free
+        run["error"] = "ccx left rotations the deck holds free (run.free_rotations)"
         sys.stderr.write(f"abq2ccx: {stem}.12d lists no mean-rotation MPC for {len(free)} rotation(s) "
                          f"the deck holds at step 1 ({'; '.join(free[:5])}{'; ...' if len(free) > 5 else ''}): "
                          f"ccx left them free, so its results are not the deck's (ccx 2.23 does so where a "
                          f"truss node overwrote the BC's index entry, gen3dtruss.f).\n")
+    stop = ccx_stop(job, r.stdout) if status in ("timeout", "failed") else None
+    if stop:
+        run["stopped"] = stop
     if status == "timeout":
-        sys.stderr.write(f"abq2ccx: ccx did not finish within --timeout {timeout:g} s and was "
-                         f"stopped" + (f" (its output so far: {log})" if log else "") + ".\n")
+        fail(f"ccx did not finish within --timeout {timeout:g} s and was stopped"
+             + (f" (its output so far: {log})" if log else "") + _stop_text(stop) + ".")
     elif status == "accepted":
         sys.stderr.write("abq2ccx: ccx accepted the deck, but it has no analysis step — "
                          "nothing was solved.\n")
@@ -68808,12 +68884,12 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         run["code"] = 0
     elif status == "unsolved":
         idle = ccx_unsolved_steps(r.stdout)
-        sys.stderr.write(f"abq2ccx: ccx finished, but {'steps' if len(idle) > 1 else 'step'} "
-                         f"{', '.join(map(str, idle))} set up no system of equations: ccx solved "
-                         f"nothing there, and the results are not a solution.\n")
+        fail(f"ccx finished, but {'steps' if len(idle) > 1 else 'step'} {', '.join(map(str, idle))} "
+             f"set up no system of equations: ccx solved nothing there, and the results are not a "
+             f"solution.")
     elif status == "nonfinite":
-        sys.stderr.write(f"abq2ccx: ccx finished, but its results hold NaN/Inf values (the "
-                         f"solution diverged): {ccx_nonfinite_result(job)}\n")
+        fail(f"ccx finished, but its results hold NaN/Inf values (the solution diverged): "
+             f"{ccx_nonfinite_result(job)}")
     elif status == "failed":
         errs = [m for k, m in r.messages if k == "*ERROR"][:3]
         aborts = [s.strip() for s in CCX_ABORT_SIGNS if s in out]
@@ -68827,21 +68903,22 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
                _exit_code_text(r.returncode) if r.returncode != 0 else
                f"crash after 'Job finished' ({aborts[0]})" if aborts else
                "no 'Job finished'")
-        sys.stderr.write(f"abq2ccx: ccx did NOT finish cleanly: {why}\n")
+        deck = _deck_steps(job + ".inp") if stop else None
+        card = (deck["steps"][stop["step"] - 1].get("instead")
+                if deck and stop["step"] <= len(deck["steps"]) else None)
+        if card is not None:            # (Converter._no_analysis: the deck stops ccx there)
+            fail(f"ccx stopped at step {stop['step']}, as the converted deck tells it to: "
+                 + (f"it has *NO ANALYSIS for the step's {card}, which ccx cannot do" if card else
+                    "the step has *NO ANALYSIS, for want of a procedure ccx has") + " (see the report).")
+        else:
+            reading = any(e.startswith(("*ERROR reading", "*ERROR in calinput")) for e in errs)
+            fail(f"ccx did NOT finish cleanly: {why.rstrip('.')}{_stop_text(stop, reading)}")
     else:
         run["code"] = 1 if free else 0
-        try:
-            run["results"] = ccx_results_digest(job, instances, model, expanded, loaded)
-        except Exception as exc:    # a convenience: never let it fail a solved run
-            sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
-        if digest and not quiet and run["results"] is not None:
-            lines = format_results_digest(run["results"])
-            named = any("abaqus" in x for e in run["results"] for x in
-                        [e.get("max_u", {}), e.get("max_mises", {})] + e.get("rf", []))
-            head = f"abq2ccx: ccx solved {stem}" + (
-                f"; results digest from {stem}.frd and {stem}.dat"
-                + (" (Abaqus Instance.label in brackets)" if named else "") + ":" if lines else ".")
-            sys.stderr.write("\n".join([head] + lines) + "\n")
+        say_digest(f"ccx solved {stem}")
+    if stop and stop["step"] > 1:
+        n = stop["step"] - 1
+        say_digest(f"ccx had finished step{f's 1 to {n}' if n > 1 else ' 1'} of {stem}", stop["step"])
     if not quiet and r.messages:
         sys.stderr.write("\n".join(_ccx_messages_text(r)) + "\n")
     return run
@@ -69167,36 +69244,6 @@ def _is_stdout(path: str) -> bool:
         return False
 
 
-def _run_error(run: dict, args) -> str:
-    """Why --run failed, which run_ccx says on stderr, for --json's run.error."""
-    given = args.ccx or os.environ.get("CCX")
-    if run.get("ccx") is None:
-        return (f"{'--ccx' if args.ccx else '$CCX'} {given} is neither an executable file nor a "
-                f"command on PATH" if given else "no CalculiX executable found")
-    status = run.get("status")
-    if status == "timeout":
-        return f"ccx did not finish within --timeout {args.timeout:g} s and was stopped"
-    if status == "unsolved":
-        return "a step set up no system of equations, so ccx solved nothing there"
-    if status == "nonfinite":
-        return "the results hold NaN/Inf values (the solution diverged)"
-    if run.get("free_rotations"):
-        return "ccx left rotations the deck holds free (run.free_rotations)"
-    errors: List[str] = []
-    if run.get("log"):
-        try:
-            with open(run["log"], encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "*ERROR" in line:
-                        errors.append(line.strip())
-                        if len(errors) == 3:
-                            break
-        except OSError:
-            pass
-    return " | ".join(errors) or "ccx did not finish cleanly" + (
-        " (see run.log)" if run.get("log") else "")
-
-
 def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = None,
               out_path: Optional[str] = None, error: Optional[str] = None) -> dict:
     """The --json object (one line) and --summary row of a deck: its counts, report and
@@ -69426,7 +69473,9 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
     if run is not None:
         doc["run"] = {k: run.get(k) for k in ("ccx", "ccx_version", "status", "log")}
         if run["code"]:
-            doc["run"]["error"] = _run_error(run, args)
+            doc["run"]["error"] = run.get("error") or "ccx did not finish cleanly"
+        if run.get("stopped"):
+            doc["run"]["stopped"] = run["stopped"]
         if run.get("free_rotations"):
             doc["run"]["free_rotations"] = run["free_rotations"]
         if shapes:
@@ -69448,7 +69497,7 @@ def _summary_row(doc: dict) -> list:
     results digest's line of the last step a solved --run reports.  Its text as UTF-8 holds
     it (_text_name), a cell starting with = + - @ (a formula to spreadsheets: the
     "--approximate: ..." of reduced physics) after an apostrophe."""
-    results = doc.get("results") or []
+    results = doc.get("results") or [] if (doc.get("run") or {}).get("status") == "solved" else []
     lines = format_results_digest(results[-1:])
     row = [doc["input"], doc["status"], doc["nodes"], doc["elements"], doc["counts"]["warnings"],
            doc["counts"]["commented_cards"], "; ".join(doc["reduced_physics"]),
