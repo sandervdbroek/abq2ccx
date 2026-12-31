@@ -26623,6 +26623,12 @@ class _Materials:
                                           f"dynamics step(s) {', '.join(map(str, ssd))}, which ccx runs "
                                           f"with the *{kw} moduli alone.",
                                        reduces=f"*VISCOELASTIC of material {mat} (frequency domain)")
+            relaxed = [st.no for st in steps if st.procedure.has("LONG TERM")]
+            if relaxed and moduli.startswith("I"):
+                return self._commented(b, f"{head}: ccx keeps the instantaneous moduli its *{kw} gives, Abaqus "
+                                          f"uses the long-term ones in its *STATIC, LONG TERM step(s) "
+                                          f"{', '.join(map(str, relaxed))}.",
+                                       reduces=f"*VISCOELASTIC of material {mat} (the instantaneous moduli kept)")
             return self._commented(b, f"{head}: frequency-domain data act only in steady-state "
                                       f"dynamics steps, which this deck has none of, so its answers "
                                       f"are not affected.", reduces=False)
@@ -51403,9 +51409,10 @@ class _Loads:
     # *STATIC parameters ccx lacks that change the answer where the deck has one of the cards
     # (2016 Keywords *STATIC), and what Abaqus does with them
     _STATIC_EFFECTS = {
-        "LONG TERM": ({"VISCOELASTIC", "VISCOUS"}, "Abaqus solves with the fully relaxed long-term "
-                      "moduli of time-domain viscoelasticity (and the long-term response of "
-                      "two-layer viscoplasticity), ccx with the instantaneous ones"),
+        # (time-domain viscoelasticity: handle_viscoelastic says, material by material, which
+        # moduli ccx keeps and which the deck's steps use)
+        "LONG TERM": ({"VISCOUS"}, "Abaqus solves with the long-term response of two-layer "
+                      "viscoplasticity, which ccx does not have"),
         "ADIABATIC": ({"INELASTIC HEAT FRACTION"}, "Abaqus heats a Mises-plastic material by its "
                       "plastic work in this step (adiabatic analysis), ccx does not"),
         "FULLY PLASTIC": ({"DEFORMATION PLASTICITY"}, "Abaqus ends the step once the named element "
@@ -51431,6 +51438,10 @@ class _Loads:
             elif k in self._STATIC_EFFECTS and self._STATIC_EFFECTS[k][0] & self._deck_kws:
                 self.report.warn(f"*STATIC, {k} dropped: {self._STATIC_EFFECTS[k][1]}.", once=True)
                 self._reduces(f"*STATIC, {k}")
+            elif k == "LONG TERM" and "VISCOELASTIC" in self._deck_kws:
+                self.report.note("*STATIC, LONG TERM dropped (not a ccx parameter): the message on each "
+                                 "*VISCOELASTIC card says whether ccx keeps the long-term moduli this step "
+                                 "uses in Abaqus.", once=True)
             else:
                 self.report.note(f"*STATIC parameter {k} dropped (not a ccx parameter"
                                  + ("; no card it acts on here" if k in self._STATIC_EFFECTS else "")

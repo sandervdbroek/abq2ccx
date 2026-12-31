@@ -31319,11 +31319,20 @@ def test_cards_with_another_meaning_in_ccx():
     assert "** *CONTROLS, PARAMETERS=FIELD, FIELD=ROTATION" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD, FIELD=DISPLACEMENT\n0.005, 0.01\n" in body and \
         "\n*CONTROLS, PARAMETERS=FIELD\n0.006, 0.01\n" in body and not conv.reduced_physics
-    # *STATIC, LONG TERM: the answer changes with *VISCOELASTIC; a note without one
+    # *STATIC, LONG TERM: the message on the *VISCOELASTIC says whether the answer changes (not with long-term
+    # moduli, the default); the long-term response of two-layer viscoplasticity ccx lacks
     visco = deck.replace("*Density", "*Viscoelastic, time=PRONY\n0.5, 0.5, 1.\n*Density")
     _, conv, rep = convert_str(visco.format("").replace("*Static", "*Static, long term"))
-    assert "*STATIC, LONG TERM dropped: Abaqus solves with the fully relaxed" in rep.text() and \
-        "*STATIC, LONG TERM" in conv.reduced_physics
+    assert "*STATIC, LONG TERM dropped (not a ccx parameter)" in rep.text() and "the same answers" in rep.text() and \
+        "with the instantaneous ones" not in rep.text() and not conv.reduced_physics
+    for card, moduli in (("time=PRONY\n0.5, 0.5, 1.", ", moduli=INSTANTANEOUS"), ("frequency=TABULAR\n0.1, 0.1, 0.1, 0.1, 1.",
+                                                                                 ", moduli=INSTANTANEOUS")):
+        text = visco.replace("time=PRONY\n0.5, 0.5, 1.", card).replace("*Elastic", "*Elastic" + moduli)
+        _, conv, rep = convert_str(text.format("").replace("*Static", "*Static, long term"))
+        assert any("(the instantaneous moduli kept)" in r for r in conv.reduced_physics), (card, conv.reduced_physics)
+    _, conv, rep = convert_str(deck.replace("*Density", "*Viscous\n1e-9, 3., 0., 0.5\n*Density").format("").replace(
+        "*Static", "*Static, long term"))
+    assert "*STATIC, LONG TERM" in conv.reduced_physics
     _, conv, rep = convert_str(deck.format("").replace("*Static", "*Static, long term"))
     assert "no card it acts on here" in rep.text() and not conv.reduced_physics
     # *CONTACT DAMPING with a fraction of critical damping

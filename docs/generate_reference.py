@@ -190,8 +190,9 @@ TRANSLATED = {
         "earlier steps gave such loads, which ccx 2.23 applies there too); `*END STEP` ensured.",
     "*STATIC": "`RIKS` commented out by default, with `*NO ANALYSIS` in its place: ccx stops at "
         "that step (it would silently run it as plain static; reduced physics; `--approximate` "
-        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM`, "
-        "`ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
+        "reframes it); `DIRECT=NO STOP` → `DIRECT`; `STABILIZE` dropped (warned); `LONG TERM` dropped "
+        "(reduced physics with `*VISCOUS`; with `*VISCOELASTIC`, that card's message says whether "
+        "ccx keeps the moduli the step uses); `ADIABATIC`, `FULLY PLASTIC` dropped, warned (reduced physics) where the deck has the card "
         "each acts on.",
     "*DYNAMIC TEMPERATURE-DISPLACEMENT": "commented out, with `*NO ANALYSIS` in its place: ccx 2.23 "
         "has no explicit coupled step (reduced physics). `--approximate` → ccx's transient `*COUPLED "

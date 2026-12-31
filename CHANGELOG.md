@@ -21,6 +21,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
+* **No false warning on `*STATIC, LONG TERM`.** With long-term moduli, the default, such a step of
+  a viscoelastic model is converted exactly; it was flagged as reduced physics.
 
 ### Details
 
@@ -37,6 +39,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check
   `plastic_material_creeps`.
+* `*STATIC, LONG TERM` is no longer flagged by itself in a deck with `*VISCOELASTIC`: the message on
+  that card tells which moduli each step uses. A `*VISCOUS` material (two-layer viscoplasticity)
+  still flags it.
 
 ## 1.9.0 (December 2026)
 
