@@ -42157,6 +42157,22 @@ def test_kinematic_hardening_without_nlgeom():
     assert hot.count(", 0.35, ") >= 1 and "TYPE=ENGINEERING CONSTANTS" in hot
 
 
+def test_plastic_material_that_creeps():
+    flag = "*PLASTIC with *CREEP (no creep below the yield stress)"
+    plastic, creep = "*Plastic\n200., 0.\n300., 0.1\n", "*Creep, law=TIME\n1e-13, 5., 0.\n"
+    static, visco = _pull(), _pull("*Visco, cetol=1e-3\n0.1, 1.")
+    other = "*Material, name=N\n" + _ISO + plastic + creep
+    for material, steps, want in (
+            (plastic + creep, static + visco, True), (creep + plastic, visco, True), (plastic + creep, static, False), (creep, visco, False), (plastic, visco, False), (creep + other, visco, False),
+            (plastic.replace("Plastic", "Plastic, hardening=USER") + creep, visco, False)):
+        _, conv, rep = convert_str(_material_cube(_ISO + "*Density\n1.\n" + material, steps))
+        assert (flag in conv.reduced_physics) == want == ("has *PLASTIC and *CREEP" in rep.text()), (material, steps)
+    # Abaqus' *DYNAMIC has no creep, ccx's a rate-dependent yield stress
+    _, conv, rep = convert_str(_material_cube(_ISO + "*Density\n1.\n" + plastic + creep, _pull("*Dynamic\n0.1, 1.")))
+    assert "*PLASTIC with *CREEP (ccx yields at the creep rate only)" in conv.reduced_physics and "Take the *CREEP card out" in " ".join(
+        rep.text().split())
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

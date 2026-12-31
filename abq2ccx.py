@@ -30051,6 +30051,47 @@ class _Materials:
                              f"stress^-n time^-(m+1), e.g. MPa for Pa) avoid it.", at=creep[0])
             self._reduces("*CREEP A t^m below ccx's 1e-20 floor (a faster creep)")
 
+    def _warn_plastic_creep(self, blocks: List[Block]) -> None:
+        """Warn of a material with *PLASTIC and *CREEP in a step ccx creeps in (the ivisco rule:
+        _plan_creep_floor).  Abaqus adds creep and plastic strain, creep at any stress; ccx reads the
+        pair as one overstress law, rate A (q - yield)^n (incplas_lin.f, incplas.f,
+        ortho_plas.f), so there the material neither creeps below its yield stress nor yields
+        freely above it.  Probed on 2.23 and 2.24, a cube (E 2e5, yield 200 to 300 at 0.1, A 1e-13,
+        n 5) at 100 for one time unit of *VISCO: no creep for 1e-3; pulled to 250 in a *STATIC
+        step (right: ccx uses the yield stress there) and held in a *VISCO step: 3e-5 for 0.098.
+        A *CHANGE PLASTIC to a zero yield stress in the creeping step gives the creep exactly and
+        loses what yields there: not written, since a rising load would then never yield."""
+        steps = [s for s in self.steps if s.proc in ("VISCO", "DYNAMIC", "COUPLED TEMPERATURE-DISPLACEMENT") or
+                 (s.proc == "UNCOUPLED TEMPERATURE-DISPLACEMENT" and not s.proc_card.has("STEADY STATE"))]
+        if not steps:
+            return
+        for name, opts in self._material_options(blocks).items():
+            creep = [c for c in opts if c.keyword == "CREEP"]
+            if name not in self._used_materials or not creep or not any(
+                    c.keyword == "PLASTIC" and self._plastic_kept(c) and not is_johnson_cook(c.uparam("HARDENING"))
+                    for c in opts):
+                continue
+            st = next((s for s in steps if s.proc in self._CREEP_PROCS), steps[0])
+            if st.proc not in self._CREEP_PROCS:
+                self.report.warn(f"Material {opts[0].param('NAME')} has *PLASTIC and *CREEP: in *{st.proc} step {st.no} "
+                                 f"Abaqus lets it yield without creep, while ccx reads the pair as one law, a rate "
+                                 f"A (q - yield stress)^n, so its stress rises above the yield stress. Take the "
+                                 f"*CREEP card out: only these steps read it.", at=creep[0])
+                self._reduces("*PLASTIC with *CREEP (ccx yields at the creep rate only)")
+                continue
+            isotropic = not any(c.keyword == "PLASTIC" and c.uparam("HARDENING") not in ("", "ISOTROPIC") for c in opts)
+            self.report.warn(f"Material {opts[0].param('NAME')} has *PLASTIC and *CREEP: in *{st.proc} step {st.no} "
+                             f"ccx reads the pair as one law, a creep rate A (q - yield stress)^n, where Abaqus adds "
+                             f"creep, at any stress, and plastic strain. So the material does not creep at "
+                             f"stresses q below its yield stress, and above it yields only at that rate (probed: at "
+                             f"half the yield stress no creep for a strain of 1e-3). If it does not yield in the "
+                             f"creeping steps, take *PLASTIC out"
+                             + (f", or, where it yields in an earlier *STATIC step, add *CHANGE MATERIAL, "
+                                f"NAME={opts[0].param('NAME')} and *CHANGE PLASTIC with the data lines '0., 0.' and "
+                                f"'0., 1.' to the converted creeping step (and the deck's table the same way to a "
+                                f"later *STATIC step)" if isotropic else "") + ".", at=creep[0])
+            self._reduces("*PLASTIC with *CREEP (no creep below the yield stress)")
+
     def _creep_visco(self, b: Block, params: "OrderedDict[str, Optional[str]]") -> Block:
         """The *VISCO card ``b`` of the current step (automatic incrementation) with
         _plan_creep_increments' cap as its largest (and at most initial) increment, and
@@ -63480,6 +63521,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_expansion_as_ortho(blocks)
         self._plan_elastic_expansion(blocks)
         self._plan_kinematic_hardening(blocks)      # after it: adds to its *ELASTIC cards
+        self._warn_plastic_creep(blocks)        # after _plan_material_cards: the materials sections use
         self._check_nlgeom_expansion(blocks)
         self._check_223(lambda: self._warn_223_dynamic_start(blocks))
         self._check_223(lambda: self._warn_223_explicit_mass())

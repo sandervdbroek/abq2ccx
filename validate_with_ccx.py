@@ -27804,6 +27804,33 @@ def check_kinematic_hardening_linear(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("plastic_material_creeps", "a material with *PLASTIC and *CREEP creeps in ccx above its yield stress only: warned, reduced physics")
+def check_plastic_material_creeps(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    # pulled to 250 (yield stress 200, 300 at 0.1) in a *STATIC step, then held in a *VISCO step: the hold adds the creep
+    # strain A q^n t = 1e-13 250^5 = 0.0977 to 0.00125 + 0.05
+    pull = "*DLOAD\nALL, P2, -250.\n*NODE PRINT, NSET=TOP\nU\n*END STEP\n"
+    steps = "*STEP, INC=1000\n*STATIC\n0.1, 1., 1.E-5, 0.1\n" + pull + "*STEP, INC=1000\n*VISCO, CETOL=1.E-4\n0.1, 1., 1.E-8, 0.1\n" + pull
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC\n200., 0.\n300., 0.1\n*CREEP, LAW=TIME\n1.E-13, 5., 0.\n"
+    u = review_run(material_cube(material, steps), "plastic_creep", dat_displacements)
+    _rep, conv = convert(os.path.join(tmp, "plastic_creep_src.inp"), os.path.join(tmp, "plastic_creep_flag.inp"))
+    flagged = any("*PLASTIC with *CREEP" in r for r in conv.reduced_physics)
+    # the remedy the warning names
+    with open(os.path.join(tmp, "plastic_creep_flag.inp"), encoding="utf-8") as fh:
+        head, _, visco = fh.read().rpartition("*DLOAD")
+    with open(os.path.join(tmp, "plastic_creep_flag.inp"), "w", encoding="utf-8") as fh:
+        fh.write(head + "*CHANGE MATERIAL, NAME=M\n*CHANGE PLASTIC\n0., 0.\n0., 1.\n*DLOAD" + visco)
+    d, status, _out = run_ccx(ccx, env, os.path.join(tmp, "plastic_creep_flag.inp"))
+    v = dat_displacements(os.path.join(d, "job.dat")) if status == "solved" else {}
+    shutil.rmtree(d, ignore_errors=True)
+    got, cured = (x.get(5, [math.nan] * 3)[2] if x else math.nan for x in (u, v))
+    want = 0.00125 + 0.05 + 1e-13 * 250. ** 5
+    ok = flagged and abs(got - 0.05125) < 1e-3 * want and abs(cured - want) < 1e-3 * want
+    print(f"{'PASS' if ok else 'FAIL'}  plastic_material_creeps (a cube pulled to 250, held in a *VISCO step): U3 {got:.6g}, by hand "
+          f"{want:.6g}; {'flagged' if flagged else 'NOT flagged'}; with the *CHANGE PLASTIC the warning names {cured:.6g}")
+    return 0 if ok else 1
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -790,7 +790,8 @@ TRANSLATED = {
         "strain hardening with m ≠ 0); other laws → `LAW=USER`. `DEPENDENCIES` collapsed as on "
         "`*ELASTIC`; `TIME` dropped (ccx's law uses the total time, Abaqus' default `TIME=TOTAL`); "
         "`TIME=CREEP` warned with the factor, and flagged, where a step without creep runs before a "
-        "creep step.",
+        "creep step. Beside a `*PLASTIC` card, in a step that creeps in ccx: warned, reduced physics (ccx "
+        "creeps above the yield stress only: [compatibility](compatibility.md#plastic-creep)).",
     "*VISCO": "without `CETOL` → `DIRECT, CETOL=1.E30` (Abaqus' fixed increments; ccx needs a "
         "`CETOL`); where a creep increment would stop ccx its increments are capped; "
         "stabilization parameters dropped (warned).",
