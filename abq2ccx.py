@@ -66517,11 +66517,18 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             out.append(Block(b.keyword, OrderedDict(b.params), list(b.data)).placed(b))
         elif b.keyword in sections:
             nb = _remap_named(b, prefix, ("ELSET", "ORIENTATION", "MEMBRANE THICKNESS"), namer)
+            for k in ("SHELL THICKNESS", "OFFSET"):         # (an OFFSET: a number or SPOS / SNEG too)
+                if b.uparam(k) in dists:
+                    nb.params[k] = namer(prefix, b.uparam(k))
             if b.has("COMPOSITE"):
                 # a ply line (thickness, points, material, angle or orientation, ply name)
-                # can name one of the part's orientations: this instance's copy
+                # can name one of the part's orientations, or a *DISTRIBUTION for the thickness:
+                # this instance's copy
                 for i, ln in enumerate(nb.data):
                     f = ln.split(",")
+                    if f[0].strip().upper() in dists:
+                        f[0] = namer(prefix, f[0].strip())
+                        nb.data[i] = ",".join(f)
                     o = f[3].strip() if len(f) > 3 else ""
                     if o and _ply_angle(o) is None:
                         f[3] = " " + namer(prefix, o)
@@ -66597,6 +66604,10 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
                         nb.data[0] = ", ".join(_fmt_component(x) for p in pts for x in p)
                 except ValueError:
                     pass
+            if len(nb.data) > 1:                    # (axis, angle): a *DISTRIBUTION of angles
+                f = nb.data[1].split(",")
+                if len(f) > 1 and f[1].strip().upper() in dists:
+                    nb.data[1] = ", ".join([f[0].strip(), namer(prefix, f[1].strip())] + f[2:])
             out.append(nb)
         elif b.keyword == "DISTRIBUTION":
             name = b.uparam("NAME")

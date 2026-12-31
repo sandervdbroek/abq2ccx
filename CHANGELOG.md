@@ -17,6 +17,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   one by one. In a model with parts, and for sets copied with `*NCOPY`, the converter sorted
   sets that the deck declares `UNSORTED`, so the wrong nodes were tied, without a message. The
   order is now kept.
+* **Shell thicknesses given element by element in a part.** A part's `*DISTRIBUTION` of shell
+  thicknesses was lost: the shells got the section's one thickness. With an offset or a ply
+  thickness CalculiX stopped. All three now reach CalculiX.
 
 ### Details
 
@@ -25,6 +28,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   an `UNSORTED` set is unsorted too. A sorted set named in an `UNSORTED` one comes in ascending
   order, and `UNSORTED` is ignored with `ELSET=`, as the Abaqus 2017 keyword pages say. Check:
   `part_unsorted_sets`.
+* A part's `*DISTRIBUTION` named by `SHELL THICKNESS=`, `OFFSET=`, the thickness field of a ply
+  line or the additional rotation of an `*ORIENTATION` is found by each instance's copy of the
+  card. Check: `part_distributions`.
 
 ## 1.9.0 (December 2026)
 

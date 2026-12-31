@@ -27964,6 +27964,38 @@ def check_part_unsorted_sets(ccx, env, tmp, shared):
     return failures + (not err < 1e-6)
 
 
+def part_shell_deck(cards, flat=False):
+    """A strip of two S4 (1 x 1, E = 1000, clamped at x = 0) pulled with 10 at x = 2, as a part
+    (or ``flat``): ``cards`` its *DISTRIBUTION D of 0.1 and 0.2 and section cards."""
+    mesh = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 1., 0.\n5, 1., 1., 0.\n6, 2., 1., 0.\n"
+            "*ELEMENT, TYPE=S4, ELSET=E\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n*NSET, NSET=LEFT\n1, 4\n*NSET, NSET=TOP\n3, 6\n"
+            "*DISTRIBUTION TABLE, NAME=TT\nLENGTH\n*DISTRIBUTION, NAME=D, LOCATION=ELEMENT, TABLE=TT\n, 0.1\n1, 0.1\n2, 0.2\n")
+    rest = ("*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*STEP\n*STATIC\n*BOUNDARY\nI1.LEFT, 1, 6\n*CLOAD\nI1.TOP, 1, 5.\n"
+            "*NODE PRINT, NSET=I1.TOP\nU\n*END STEP\n")
+    if flat:
+        return "*HEADING\n" + mesh + cards + rest.replace("I1.", "")
+    return (f"*HEADING\n*PART, NAME=P\n{mesh}{cards}*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n"
+            f"*END INSTANCE\n*END ASSEMBLY\n{rest}")
+
+
+@check("part_distributions", "a part's *DISTRIBUTION for the shell thickness, the offset and a ply thickness, against the model "
+       "without parts and, for the thickness, the hand value 0.15")
+def check_part_distributions(ccx, env, tmp, shared):
+    review_run, same = shared["review_run"], shared["same"]
+    failures = 0
+    for name, section in (("thickness", "*SHELL SECTION, ELSET=E, MATERIAL=M, SHELL THICKNESS=D\n0.1, 5\n"),
+                          ("offset", "*SHELL SECTION, ELSET=E, MATERIAL=M, OFFSET=D\n0.1, 5\n"),
+                          ("ply", "*SHELL SECTION, ELSET=E, COMPOSITE\nD, 3, M, 0.\n0.1, 3, M, 0.\n")):
+        runs = [review_run(part_shell_deck(section, flat), f"part_dist_{name}{k}", dat_node_blocks)
+                for k, flat in (("", False), ("_ref", True))]
+        err, size = same(runs) if all(runs) else (math.inf, 0.0)
+        ok = err < 1e-6 * size and (name != "thickness" or abs(runs[0][0][3][0] - 0.15) < 1e-5)
+        print(f"{'OK  ' if ok else 'FAIL'}  part_dist_{name}: largest difference {err:.1e} of {size:.4f} from the model "
+              f"without parts")
+        failures += not ok
+    return failures
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

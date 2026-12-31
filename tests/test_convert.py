@@ -42164,6 +42164,46 @@ def test_unsorted_node_sets_of_parts_and_ncopy_keep_their_order():
     assert pairs(body) == [(i + 100, i) for i in (1, 2, 3, 4)]
 
 
+def _as_flat(deck):
+    """A deck of one part with one unmoved instance I1 as the same deck without parts."""
+    return "".join(ln.replace("I1.", "") + "\n" for ln in deck.splitlines() if not ln.startswith(
+        ("*PART", "*END PART", "*ASSEMBLY", "*END ASSEMBLY", "*INSTANCE", "*END INSTANCE")))
+
+
+def _part_same_cards(deck):
+    """Whether ``deck`` and its _as_flat give the same cards but for the instance's prefix, and
+    the same reduced physics; the cards of the part's form."""
+    (a, ra), (b, rb) = ((x[0], x[2]) for x in map(convert_str, (deck, _as_flat(deck))))
+
+    def lines(body):
+        return sorted(ln.replace("I1_", "").replace(" ", "") for ln in body.splitlines() if not ln.startswith("**"))
+    # (the instance's own sets I1 and I1_ALL have no twin)
+    mine, twin = lines(a), lines(b)
+    return not [ln for ln in twin if ln not in mine] and ra.reduced == rb.reduced, a
+
+
+def test_distributions_of_a_part_reach_its_sections():
+    # a thickness, an offset and a ply thickness (shells), an additional rotation (solids)
+    dist = ("*DISTRIBUTION TABLE, NAME=TT\nLENGTH\n*DISTRIBUTION, NAME=D1, LOCATION=ELEMENT, TABLE=TT\n, 0.1\n"
+            "1, 0.1\n2, 0.2\n")
+    for section in ("*SHELL SECTION, ELSET=E, MATERIAL=M, SHELL THICKNESS=D1\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, MATERIAL=M, OFFSET=D1\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, MATERIAL=M, OFFSET=SPOS\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, COMPOSITE\nD1, 3, M, 0.\n0.1, 3, M, 90.\n"):
+        deck = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 1., 0.\n5, 1., 1., 0.\n6, 2., 1., 0.\n"
+                f"*ELEMENT, TYPE=S4, ELSET=E\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n{dist}{section}*END PART\n*ASSEMBLY, NAME=A\n"
+                "*INSTANCE, NAME=I1, PART=P\n*END INSTANCE\n*END ASSEMBLY\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n"
+                "*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 6\nI1.4, 1, 6\n*CLOAD\nI1.3, 1, 5.\n*END STEP\n")
+        same, body = _part_same_cards(deck)
+        assert same and not [ln for ln in body.splitlines() if ("=D1" in ln or ln.startswith("D1,")) and ln[:2] != "**"], section
+    solid = _cubes_part("*DISTRIBUTION TABLE, NAME=AT\nANGLE\n*DISTRIBUTION, NAME=D1, LOCATION=ELEMENT, TABLE=AT\n, 0.\n"
+                        "1, 30.\n2, 60.\n*ORIENTATION, NAME=O\n1., 0., 0., 0., 1., 0.\n3, D1\n")
+    solid = solid.replace("ELSET=E, MATERIAL=M\n", "ELSET=E, MATERIAL=M, ORIENTATION=O\n").replace(
+        "*ELASTIC\n1000., 0.\n", "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n1000., 100., 100., 0., 0., 0., 50., 50.\n50.\n")
+    same, body = _part_same_cards(solid)
+    assert same and "*DISTRIBUTION" in body
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
