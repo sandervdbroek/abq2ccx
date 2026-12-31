@@ -27771,6 +27771,61 @@ def check_other_decks(ccx, env, tmp, shared):
 Result = collections.namedtuple("Result", "name failures skipped observed seconds out err crashed")
 
 
+
+@check("later_load_ramps", "distributed loads, fluxes, films and radiation a later step adds: every "
+       "increment starts from the load's own value")
+def check_later_load_ramps(ccx, env, tmp, shared):
+    # ccx sorts a load a later step adds in among those it has, and leaves their values at the start of the step
+    # where they were (loadadd.f, loadaddt.f, bodyadd.f), so the step's ramps started from other loads' values.
+    # Two separate cubes; step 1 loads the second, step 2 the first.
+    review_run = shared["review_run"]
+    cubes = "*NODE, NSET=NALL\n" + "".join(
+        f"{10 * c + k}, {3 * c + x}, {y}, {z}\n" for c in (0, 1) for k, (x, y, z) in enumerate(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1))
+    cubes += "*NSET, NSET=BOT\n1, 2, 3, 4, 11, 12, 13, 14\n*NSET, NSET=TOP\n5, 6, 7, 8, 15, 16, 17, 18\n"
+    solid = cubes + ("*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+                     "*ELSET, ELSET=E1\n1\n*ELSET, ELSET=E2\n2\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n"
+                     "*ELASTIC\n1000., 0.\n{}*DENSITY\n1.\n*BOUNDARY\nBOT, 1, 3\nTOP, 1, 2\n")
+    step = "*STEP, INC=100{}\n*STATIC\n0.1, 1., 1E-5, 0.1\n*DLOAD\n{}\n*NODE PRINT, NSET=TOP, FREQUENCY=1\nU\n*END STEP\n"
+    failures = 0
+
+    def same(tag, what, got, ref, tol):
+        ok = got is not None and len(got) == len(ref) and max(abs(a - b) for a, b in zip(got, ref)) <= tol
+        print(f"{'PASS' if ok else 'FAIL'}  later_load_ramps ({tag}): {what} "
+              f"{', '.join(f'{v:.4g}' for v in got or [])} (expected {', '.join(f'{v:.4g}' for v in ref)})")
+        return 0 if ok else 1
+
+    def tops(node):
+        return lambda dat: [u[2] for u in dat_displacement_history(dat, node)]
+    # cubes that yield at 1: the first, loaded to 0.5, must not (before: 1.2e-3)
+    for tag, two, one in (("a pressure, yielding material", "E2, P2, -1.5", "E1, P2, -0.5"),
+                          ("gravity, yielding material", "E2, GRAV, 3., 0., 0., 1.", "E1, GRAV, 1., 0., 0., 1.")):
+        got = review_run(solid.format("*PLASTIC\n1., 0.\n11., 0.1\n") + step.format("", two) + step.format("", one),
+                         "later_load_ramps", tops(5))
+        failures += same(tag, "end uz of the first cube", got and got[-1:], [0.5 / 1000.0], 1e-7)
+    # after a *BUCKLE step (the tables are emptied, the start values are not), elastic, each increment
+    got = review_run(solid.format("") + step.format(", NLGEOM", "E2, P2, -1.5").replace("0.1, 1., 1E-5, 0.1", "0.25, 1., 1E-5, 0.25") +
+                     "*STEP\n*BUCKLE\n1\n*DLOAD\nE1, P2, 1E-3\n*END STEP\n" +
+                     step.format(", NLGEOM", "E1, P2, -0.5").replace("0.1, 1., 1E-5, 0.1", "0.25, 1., 1E-5, 0.25"),
+                     "later_load_ramps_buckle", tops(5))
+    failures += same("after a *BUCKLE step", "uz in each increment", got and got[-4:],
+                     [0.5 * k / 4000.0 for k in range(1, 5)], 1e-6)
+    # heat: the first cube, its faces insulated, takes a flux q t (T = q t^2 / 2), a film h (T0 - T) with the sink's
+    # T0 = 10 t (T = 10 (t - 1 + exp(-t))), a radiation too weak to feel its own heat (e s T0^4, T0 = 10 t: T = 2000 t^5 e s)
+    heat = solid.split("*ELASTIC")[0].replace("C3D8", "DC3D8") + (
+        "*CONDUCTIVITY\n1000.\n*DENSITY\n1.\n*SPECIFIC HEAT\n1.\n*PHYSICAL CONSTANTS, ABSOLUTE ZERO=0., STEFAN BOLTZMANN=1E-6\n"
+        "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, 0.\n")
+    warm = ("*STEP, INC=1000, AMPLITUDE=RAMP\n*HEAT TRANSFER, DELTMX=1000.\n0.01, 1., 1E-6, 0.01\n{}\n"
+            "*NODE PRINT, NSET=BOT, FREQUENCY=100\nNT\n*END STEP\n")
+    for tag, two, one, ref, tol in (
+            ("*DFLUX", "*DFLUX\n2, S1, 10.", "*DFLUX\n1, S1, 1.", 0.5, 0.01),
+            ("*FILM", "*FILM\n2, F1, 100., 1.", "*FILM\n1, F1, 10., 1.", 10.0 * math.exp(-1.0), 0.03),
+            ("*RADIATE", "*RADIATE\n2, R1, 100., 1.", "*RADIATE\n1, R1, 10., 1.", 2e-3, 1e-4)):
+        got = review_run(heat + warm.format(two) + warm.format(one), "later_load_ramps_heat", dat_last_temperatures)
+        failures += same(tag + ", ramped transient step", "end temperature of the first cube", got and [got[1]], [ref], tol)
+    return failures
+
+
 def run_check(c, ccx, env, tmp, stored):
     """Run the check ``c`` in a folder of its own under ``tmp``; (its failure count, the
     seconds it took).  ``stored`` holds what earlier checks put into ``shared`` and gets what

@@ -42107,6 +42107,77 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+LATER_LOADS = "** abq2ccx: loads a later step adds, at zero: ccx would start that step's ramps from other loads' values\n"
+
+
+def _load_steps(*steps, proc="*Static\n0.1, 1.\n", head=", nlgeom"):
+    return "".join(f"*Step{head}\n{proc}{cards}*End Step\n" if not cards.startswith("*Step") else cards for cards in steps)
+
+
+def test_distributed_loads_a_later_step_adds_stand_in_the_first():
+    # ccx sorts a load a later step adds in among the others and leaves their start-of-step values where they
+    # were (loadadd.f, bodyadd.f; probed on 2.23 and 2.24): the later step's ramps start from other loads' values
+    def first(deck, **kw):
+        body, conv, rep = convert_str(deck, **kw)
+        assert "from other loads' values:" not in rep.text() and not conv.reduced_physics
+        parts = body.split("*STEP")
+        assert LATER_LOADS not in "".join(parts[2:])
+        return parts[1].split(LATER_LOADS)[1].split("*NODE FILE")[0] if LATER_LOADS in parts[1] else ""
+    assert first(BAR3 + _load_steps("*Dload\n3, P4, 1.\n", "*Dload\nE1, P6, 2.\n")) == "*DLOAD\nE1, P6, 0.\n"
+    assert first(BAR3 + _load_steps("*Dload\nE23, GRAV, 1., 0., 0., 1.\n", "*Dload\nE1, GRAV, 2., 1., 0., 0.\n")) == "*DLOAD\nE1, GRAV, 0., 1., 0., 0.\n"
+    # every load up to the step that needs it, once; a set the first step loads in part, by its other elements
+    assert first(BAR3 + _load_steps("*Dload\n3, P4, 1.\n2, BX, 1.\n", "*Dload\nE1, P6, 2.\nE23, BX, 1.\n",
+                                    "*Dload\nE1, P6, 3.\nE1, P3, 1.\n")).split("\n")[1:-1] == ["E1, P6, 0.", "3, BX, 0.", "E1, P3, 0."]
+    # none where nothing moves: the new load behind the others, the first step without any, the same loads
+    # again, one step
+    for steps in (("*Dload\nE1, P6, 1.\n", "*Dload\n3, P4, 2.\n"), ("*Cload\n9, 1, 1.\n", "*Dload\nE1, P6, 1.\n"),
+                  ("*Dload\nALL, P6, 1.\n", "*Dload\nALL, P6, 2.\n"), ("*Dload\nALL, P6, 1.\n",)):
+        assert first(BAR3 + _load_steps(*steps)) == ""
+    # nor for a body load on an amplitude: it takes no start value, and ccx moves the others' along
+    assert first(BAR3 + _load_steps("*Dload\nE23, GRAV, 1., 0., 0., 1.\n", "*Dload, amplitude=A\nE1, GRAV, 2., 1., 0., 0.\n")) == ""
+    # nor where the later step's loads do not ramp and the held ones have equal values (AMPLITUDE=STEP dynamics)
+    assert first(BAR3 + _load_steps("*Dload\n3, P4, 1.\n", "*Dload\nE1, P6, 2.\n", proc="*Dynamic\n0.1, 1.\n")) == ""
+    assert first(BAR3 + _load_steps("*Dload\n3, P4, 1.\n", "*Dload\nE1, P6, 2.\n", proc="*Dynamic\n0.1, 1.\n",
+                                    head=", amplitude=RAMP")) == "*DLOAD\nE1, P6, 0.\n"
+
+
+def test_heat_loads_a_later_ramped_step_adds_stand_in_the_first():
+    # as *DLOAD: *DFLUX, *FILM and *RADIATE share its table (loadadd.f, loadaddt.f; probed)
+    heat = (BAR3.split("*Boundary")[0].replace("C3D8", "DC3D8").replace("*Elastic\n1000., 0.", "*Conductivity\n1.") +
+            "*Specific heat\n1.\n*Physical constants, absolute zero=0., stefan boltzmann=1.\n")
+    steps = ("*Dflux\n3, S4, 1.\n*Film\n3, F4, 5., 1.\n*Radiate\n3, R5, 7., 0.5\n", "*Dflux\nE1, BF, 2.\n*Film\nE1, F6, 10., 1.\n*Radiate\nE1, R3, 20., 0.5\n")
+    proc = "*Heat transfer, deltmx=10.\n0.1, 1.\n"
+    body, conv, _ = convert_str(heat + _load_steps(*steps, proc=proc, head=", amplitude=RAMP"))
+    one = body.split("*STEP")[1]
+    assert LATER_LOADS + "*DFLUX\nE1, BF, 0.\n" in one and not conv.reduced_physics
+    assert LATER_LOADS + "*FILM\nE1, F6, 0., 0.\n*RADIATE\nE1, R3, 0., 0.\n" in one
+    # (a transient step applies them at once without AMPLITUDE=RAMP)
+    assert LATER_LOADS not in convert_str(heat + _load_steps(*steps, proc=proc, head=""))[0]
+
+
+def test_ramps_after_a_buckle_step_start_from_zero():
+    # *BUCKLE empties ccx's load tables, not the start values: the next general step's loads ramped from
+    # what stood in their places before (probed); its own amplitude needs none, the *BUCKLE step's load ends at once
+    buckle = "*Step\n*Buckle\n1\n*Dload\n{}, P5, 1.\n*End Step\n"
+    deck = BAR3 + _load_steps("*Dload\nE23, P4, 3.\n", buckle.format(1), "*Dload\nE1, P6, 1.\n")
+    body, conv, rep = convert_str(deck.replace("0.1, 1.", "0.1, 2."))
+    three = body.split("*STEP")[3]
+    assert "*AMPLITUDE, NAME=ABQ2CCX_RAMP\n0., 0., 2., 1.\n" in body.split("*STEP")[0]
+    assert "*DLOAD, AMPLITUDE=ABQ2CCX_RAMP\nE1, P6, 1.\n" in three
+    assert "*DLOAD, AMPLITUDE=ABQ2CCX_HOLD\n1, P5, 0.\n" in three
+    assert "from other loads' values" not in rep.text()
+    # a body load too; under AMPLITUDE=STEP only the *BUCKLE step's own load ramps, down
+    grav = BAR3 + _load_steps("*Dload\nE23, GRAV, 3., 0., 0., 1.\n", buckle.format(1).replace("1, P5, 1.", "E1, GRAV, 1., 1., 0., 0."),
+                              "*Dload\nALL, GRAV, 1., 1., 0., 0.\n")
+    body, _, rep = convert_str(grav)
+    assert "*DLOAD, AMPLITUDE=ABQ2CCX_RAMP\nALL, GRAV, 1., 1., 0., 0.\n" in body and "from other loads' values" not in rep.text()
+    three = convert_str(deck.replace("*Step, nlgeom", "*Step, nlgeom, amplitude=STEP"))[0].split("*STEP")[3]
+    assert "*DLOAD, AMPLITUDE=ABQ2CCX_HOLD\n1, P5, 0.\n" in three and "\n*DLOAD\nE1, P6, 1.\n" in three
+    # nothing in a linear step (one increment), or with nothing left from before
+    for d in (deck.replace(", nlgeom", ""), BAR3 + _load_steps("*Cload\n9, 1, 1.\n", buckle.format(1), "*Dload\nE1, P6, 1.\n")):
+        assert "ABQ2CCX_RAMP" not in convert_str(d)[0]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

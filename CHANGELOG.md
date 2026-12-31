@@ -13,7 +13,25 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Loads added in a later step start from the right value.** CalculiX keeps a list of all
+  pressures, body forces, heat fluxes, films and radiation conditions. When a later step added
+  one, loads of that step could start their ramp from another load's value. The end values were
+  right, the way there was not, so a part could yield that stays elastic in Abaqus, or a heated
+  part could end far too hot. There was no message. The converter now avoids this.
+
 ### Details
+
+* **Distributed loads a later step adds** — ccx sorts a `*DLOAD`, `*DFLUX`, `*FILM` or `*RADIATE`
+  line of a later step in among the entries it has and leaves their start-of-step values in place
+  (`loadadd.f`, `loadaddt.f`, `bodyadd.f`; probed on 2.23 and 2.24), so ramps started from other entries'
+  values: a cube loaded to half its yield stress ended with nine times its displacement, a ramped transient flux
+  gave 5.46 for 0.505, a film 29.7 for 3.70, a radiation condition 216 for 0.02. `LoadTables` follows
+  ccx's tables through the converted deck; where a ramp would start wrong, the first step gets the
+  later loads at zero (`_start_later_loads`). `*BUCKLE` and `*STEADY STATE DYNAMICS` empty the tables but
+  not the start values: a nonlinear static step after one gets its distributed loads on an amplitude
+  from 0 to 1, and the `*BUCKLE` step's own load ends at once. What is left is warned, and flagged where
+  the end results depend on the way there. Decks whose loads keep their places are written as
+  before. Check `later_load_ramps`.
 
 ## 1.9.0 (December 2026)
 
