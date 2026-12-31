@@ -12614,6 +12614,35 @@ def check_mesh_copy_blank_lines(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("amplitude_start_jump", "PERIODIC and DECAY amplitudes that jump at their start time")
+def check_amplitude_start_jump(ccx, env, tmp, shared):
+    # --- an analytic amplitude that jumps at its start time -----------------------------------------
+    # Both keep A0 before t0 = 0.6655 and start from A0 plus their first term there.  An increment
+    # ends just before it, at 0.665: the value is still A0.
+    src, inp = os.path.join(tmp, "amp_jump_src.inp"), os.path.join(tmp, "amp_jump.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n"
+                 "*Amplitude, name=P, definition=PERIODIC\n1, 6.283185307, 0.6655, 0.5\n1., 0.\n"
+                 "*Amplitude, name=D, definition=DECAY\n1., 2., 0.6655, 0.25\n*Boundary\nALL, 1, 2\n8, 3, 3\n"
+                 "*Step, nlgeom\n*Static, direct\n0.3325, 0.9975\n*Boundary, amplitude=P\n1, 3, 3, 0.01\n"
+                 "*Boundary, amplitude=D\n2, 3, 3, 0.01\n*Node Print, nset=ALL\nU\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    got = [[u[2] for u in dat_displacement_history(os.path.join(d, "job.dat"), n)] for n in (1, 2)]
+    shutil.rmtree(d, ignore_errors=True)
+    late = 0.9975 - 0.6655
+    want = [[0.005, 0.005, 0.01 * (0.5 + math.cos(6.283185307 * late))],
+            [0.01, 0.01, 0.01 * (1.0 + 2.0 * math.exp(-late / 0.25))]]
+    off = max(abs(a - b) for g, w in zip(got, want) for a, b in zip(g, w)) if \
+        [len(g) for g in got] == [3, 3] else math.inf
+    ok = status == "solved" and off < 5e-6
+    print(f"{'PASS' if ok else 'FAIL'}  amplitude_start_jump ({status}): u_z = {got}, within {off:.1e} of the "
+          f"curves (just before the jump {got[0][1:2]}, {got[1][1:2]}; 0.005, 0.01)")
+    return 0 if ok else 1
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------

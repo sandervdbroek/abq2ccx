@@ -42206,6 +42206,40 @@ def test_blank_lines_of_nmap_and_ncopy_hold_their_place():
     assert "no point c off the axis" in node(cyl, 1)[1] and "no point c" not in node(cyl + "1., 0., 0.\n", 1)[1]
 
 
+def test_reading_messages_say_what_is_lost():
+    # an instance imported from another job's results: missing, and said so
+    body, conv, report = convert_str(
+        "*Part, name=P\n*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n*End Part\n"
+        "*Assembly, name=A\n*Instance, name=I, part=P\n*End Instance\n*Instance, library=OLDJOB, instance=O-1\n"
+        "0., 0., 5.\n*End Instance\n*End Assembly\n")
+    assert "*INSTANCE, LIBRARY=OLDJOB: instance O-1 is missing" in conv.reduced_physics
+    assert "results of job OLDJOB" in " ".join(report.text().split()) and "no mesh found" not in report.text()
+    # *ELCOPY of a set that is not there
+    mesh = "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n"
+    copy = "*Elcopy, old set={}, element shift=1, shift nodes=0\n"
+    assert "*ELCOPY OLD SET=NONE is empty or undefined" in convert_str(mesh + copy.format("NONE"))[2].text()
+    assert "*ELCOPY" not in convert_str(mesh + copy.format("E"))[2].text()
+
+
+def test_analytic_amplitudes_jump_at_their_start_time():
+    def table(definition, data):
+        body, _, report = convert_str(HEX + f"*Amplitude, name=A, definition={definition}\n{data}\n*Step\n*Static\n"
+                                      "0.1, 1.\n*Boundary, amplitude=A\n1, 1, 1, 0.1\n*End Step\n")
+        return [tuple(float(x) for x in pair.split(",")) for ln in _card(body, "*AMPLITUDE, NAME=A")
+                for pair in re.findall(r"[^,]+,[^,]+", ln)], report.text()
+    for definition, data, jump in (("DECAY", "1., 2., 0.5, 0.25", [1.0, 3.0]),
+                                   ("PERIODIC", "1, 6.283185307, 0.5, 0.5\n1., 0.", [0.5, 1.5])):
+        pts, text = table(definition, data)
+        assert [a for t, a in pts if t == 0.5] == jump and all(a == jump[0] for t, a in pts if t < 0.5)
+        assert [t for t, _ in pts] == sorted(t for t, _ in pts)
+        assert re.search(r"within [0-9.]+e-0[45678]", " ".join(text.split())), text
+    # no jump, or one at the start of the step: each time once
+    for definition, data in (("PERIODIC", "1, 6.283185307, 0.5, 0.\n0., 1."), ("MODULATED", "1., 2., 0.5, 10., 20."),
+                             ("DECAY", "1., 2., 0., 0.25")):
+        times = [t for t, _ in table(definition, data)[0]]
+        assert len(times) == len(set(times)), definition
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

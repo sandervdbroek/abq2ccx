@@ -22,6 +22,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   direction, and rectangular, round, pipe and box sections keep all their temperatures.
 * **Blank lines on `*NCOPY` and `*NMAP`.** A blank data line on these mesh cards moved the next line up, so a
   copy was not rotated, or a scale was read as a point. It now holds its place.
+* **Clearer messages, and sharp jumps.** The report now says when an instance imported from another job is
+  missing from the converted model, and when `*ELCOPY` finds nothing to copy. Periodic and decaying
+  amplitudes that jump at their start time do so at once, not over a short ramp before it.
 
 ### Details
 
@@ -42,6 +45,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   it give away is still passed over. `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors
   (it only moved the nodes), and one without a point c off the axis a-b is warned, as the converter
   chooses the direction. New check `mesh_copy_blank_lines`.
+* **`*INSTANCE, LIBRARY=`** (an instance imported from another job's results) is named in its warning and in
+  the reduced physics; `*ELCOPY` with an empty or undefined `OLD SET` is warned, as `*NCOPY` is.
+* **`PERIODIC` and `DECAY` amplitudes that jump at their start time** get two points at that time. Up to one
+  sampling interval before it the curve was on its way already (2.2 for 1.0 at t = 0.499 with the start at
+  0.5). New check `amplitude_start_jump`.
 
 ## 1.9.0 (December 2026)
 

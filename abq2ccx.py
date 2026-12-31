@@ -5730,6 +5730,9 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     # the set itself or a copy takes the label of an element still to be copied
     source = {e: (geom.elements[e], geom.onodes.get(e)) for e in geom.elset(old)
               if e in geom.elements}
+    if not source:
+        report.warn(f"*ELCOPY OLD SET={old} is empty or undefined; nothing copied.")
+        return []
     replaced: List[int] = []                    # copies onto labels elements already have
     for eid, ((typ, conn), onode) in source.items():
         conn = [c + nshift for c in conn]
@@ -51202,7 +51205,8 @@ class _Loads:
         time/amplitude pairs over the time the steps use it: step time up to the longest
         step, or with TIME=TOTAL TIME the total time.  ccx interpolates linearly between the
         points, which are 1/25 of the curve's integration panel apart (200 per shortest
-        period of a Fourier series) and include its start t0; the note gives the largest
+        period of a Fourier series) and include its start t0, twice where the curve jumps there
+        (PERIODIC, DECAY: ccx takes the last of two points at one time); the note gives the largest
         deviation of the straight lines from the curve.  None if the curve or the span is
         unknown."""
         curve = amplitude_curve(b)
@@ -51216,9 +51220,13 @@ class _Loads:
         ts = sorted({end * k / n for k in range(n + 1)} |
                     {t for t in curve.breaks if 0.0 < t < end})
         pts = [(t, curve.value(t)) for t in ts]
+        for t in curve.breaks:
+            before = curve.value(math.nextafter(t, -math.inf)) if 0.0 < t < end else 0.0
+            if 0.0 < t < end and abs(before - curve.value(t)) > 1e-9 * max(abs(a) for _, a in pts):
+                pts.insert(ts.index(t), (t, before))
         scale = max(abs(a) for _, a in pts) or 1.0
         dev = max(abs(curve.value(0.5 * (t0 + t1)) - 0.5 * (a0 + a1))
-                  for (t0, a0), (t1, a1) in zip(pts, pts[1:])) if len(pts) > 1 else 0.0
+                  for (t0, a0), (t1, a1) in zip(pts, pts[1:]) if t1 > t0) if len(pts) > 1 else 0.0
         definition = b.uparam("DEFINITION")
         self.report.note(f"*AMPLITUDE DEFINITION={definition} sampled into {len(pts)} time/"
                          f"amplitude points over its {'total' if curve.total else 'step'} time 0 to "
@@ -66429,6 +66437,15 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     geo_conv._uel_nodes.update(uel or {})          # (the deck's *USER ELEMENT cards)
     geo_conv.build_geometry(parts.get(inst["part"], []) + inst["extra"])
     geo = geo_conv.geom
+    card = inst.get("card")
+    if not geo.nodes and not geo.elements and card is not None and card.has("LIBRARY"):
+        source = card.param("INSTANCE") or inst["name"]
+        report.warn(f"*INSTANCE, LIBRARY={card.param('LIBRARY')}, INSTANCE={source}: Abaqus imports this "
+                    f"instance's mesh and state from the results of job {card.param('LIBRARY')}, which "
+                    f"the converter does not read. The instance, and every load, support and contact on "
+                    f"it, is missing in the converted model: copy its part into this deck.", at=card)
+        report.reduce(f"*INSTANCE, LIBRARY={card.param('LIBRARY')}: instance {source} is missing")
+        return None
     if not geo.nodes and not geo.elements:
         report.warn(f"*INSTANCE {inst['name']}: no mesh found in part {inst['part']} or the "
                     f"instance itself; skipped.", at=inst.get("card"))
