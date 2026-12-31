@@ -4,6 +4,7 @@
 | --- | --- | --- | --- |
 | Unit tests | `python tests/test_convert.py` (or `pytest tests/`, which also converts the corpus decks where they are) | nothing | exact conversion behaviour on small inline decks and the bundled examples |
 | End-to-end | `python validate_with_ccx.py` | CalculiX | the converted examples solve and match independent references |
+| Random loads | `python tests/check_load_ramps.py` | CalculiX | random load histories against a hand model, in every increment |
 | Corpus | `python corpus/fetch.py`, then `python tests/test_corpus.py` | network once; CalculiX for the solve test | 1052 real decks convert cleanly, keep their loads and solve; 30 benchmark decks are checked against their published answers |
 | UMAT tier | `python corpus/fetch.py --umat`, then `ABQ2CCX_CCX_SRC=<ccx 2.23 src> python tests/test_corpus.py` | the user guide's `--abaqus-umat` build environment | 13 user-material decks solve in a ccx built with their own UMAT and match a twin or a published curve |
 
@@ -485,6 +486,23 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `later_load_ramps`: distributed loads, fluxes, films and radiation a later step adds: every increment starts from the load's own value
 
 <!-- end of the generated checks -->
+
+### Random decks, every increment — `tests/check_load_ramps.py`
+
+The checks above compare the end of a step. This script compares every increment: random decks of
+five separate cubes with three or four steps, their loads on amplitudes, `OP=NEW`, several names for one
+face, prescribed displacements, `*FREQUENCY` and `*BUCKLE` steps or heat loads in between, against
+a hand model of Abaqus' load rules. It found that ccx starts the ramps of a step from
+other loads' values once a step adds a load.
+
+```bash
+python3 tests/check_load_ramps.py                      # 30 decks, about 10 s; needs ccx
+python3 tests/check_load_ramps.py --seed 500 --decks 300 --mode amp,bc --keep failed
+```
+
+A seed always gives the same deck. A deck that differs is a failure unless the converter flagged it as reduced
+physics (two amplitudes on one face, which ccx cannot have). It is not part of CI: run it after a
+change to how loads, amplitudes or steps are written.
 
 ## 3. Corpus — `corpus/` and `tests/test_corpus.py`
 
