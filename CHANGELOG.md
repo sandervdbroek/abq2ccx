@@ -44,11 +44,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   place is warned (a forgotten blank line). A cantilever's tip: 0.630 / 0.0396, before 0.079 / 1.260. New
   check `beam_general_blank_n1`.
 * **`*NCOPY`, `*NMAP`: a blank data line holds its place** (`*NCOPY, SHIFT` without a translation before its
-  rotation, `*NMAP` points left out before the angle or the factors). A stray blank line that the lines after
-  it give away is still passed over, also before the only line of `*NMAP`; where a blank first line is
-  taken for the points a and b before scale factors, a warning says so. `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors
-  (it only moved the nodes), and one without a point c off the axis a-b is warned, as the converter
-  chooses the direction. New check `mesh_copy_blank_lines`.
+  rotation, `*NMAP` points left out before the angle or the factors). Blank lines
+  that the lines after them show to be stray are passed over: before the translation of `*NCOPY, SHIFT`, before
+  a line of points a and b or the only data line of `*NMAP`, or where the card has more lines than it can take.
+  Two blank lines before a line that can be scale factors are read as points left out, with a warning.
+  `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors (it only moved the nodes), and a map
+  without a point c off the axis a-b is warned, as the converter chooses the direction. New check `mesh_copy_blank_lines`.
 * **`*INSTANCE, LIBRARY=`** (an instance imported from another job's results) is named in its warning and in
   the reduced physics; `*ELCOPY` with an empty or undefined `OLD SET` is warned, as `*NCOPY` is.
 * **`PERIODIC` and `DECAY` amplitudes that jump at their start time** get two points at that time. Up to one

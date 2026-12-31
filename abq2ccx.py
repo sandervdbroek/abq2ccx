@@ -3026,7 +3026,7 @@ def _blanks_kept(card: Block, n: int) -> int:
     if card.keyword == "NMAP":                  # the points' lines before the angle or the factors
         before = 1 if card.uparam("TYPE") in ("TRANSLATION", "SCALE") else 2
         # (counted from the first line with data: a blank one before it may be a stray one)
-        read = len(list(itertools.dropwhile(lambda ln: not ln, card.data)))
+        read = len(list(itertools.dropwhile(lambda ln: not ln.strip(" ,"), card.data)))
         return min(n, max(0, before - read)) if card.uparam("TYPE") != "BLENDED" else 0
     if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
         return min(n, 1) if len(card.data) == 1 else 0
@@ -5570,6 +5570,11 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
     while typ != "SCALE" and len(recs) > 1 and not recs[0] and (
             len(recs[1]) > (1 if by_nodes else 3) or len(recs) == 2 and lines == 3):
         recs = recs[1:]
+    # two blank ones before a line that can only be that of a and b: more than three coordinates,
+    # or two node numbers
+    if typ != "SCALE" and len(recs) == 3 and not recs[0] and not recs[1] and (
+            len(recs[2]) == 2 and all(x.isdigit() for x in recs[2]) if by_nodes else len(recs[2]) > 3):
+        recs = recs[2:]
     if lines == 3 and typ != "ROTATION" and len(recs) == 3 and not recs[0]:
         report.warn(f"*NMAP, TYPE={typ}, NSET={block.param('NSET')}: the first data line (points a and b) is "
                     f"blank, so a is the origin, and '{', '.join(recs[2])}' is read as the scale factors, by "

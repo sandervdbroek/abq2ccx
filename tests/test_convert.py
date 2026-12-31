@@ -42209,6 +42209,16 @@ def test_blank_lines_of_nmap_and_ncopy_hold_their_place():
     assert node("*NMAP, NSET=N\n\n10., 0., 0.\n\n2., 3., 4.\n", 1)[0] == scaled
     origin, text = node("*NMAP, NSET=N\n\n\n2., 3., 4.\n", 1)
     assert origin == (2.0, 6.0, 12.0) and "a is the origin, and '2., 3., 4.' is read as the scale factors" in text
+    # any blank lines before a line of six values, which can only be a and b
+    six = "10., 0., 0., 11., 0., 0.\n"
+    for typ, more in (("RECTANGULAR", ""), ("RECTANGULAR", "10., 1., 0.\n"), ("RECTANGULAR", "10., 1., 0.\n2., 3., 4.\n"),
+                      ("RECTANGULAR", "\n2., 3., 4.\n"), ("CYLINDRICAL", "10., 1., 0.\n"), ("ROTATION", "0., 0., 0.\n90.\n"),
+                      ("TRANSLATION", "5.\n")):
+        card = f"*NMAP, NSET=N, TYPE={typ}\n"
+        want = node(card + six + more, 1)
+        assert want[0] != (1.0, 2.0, 3.0)
+        for blank in ("\n", "\n\n", ",\n\n"):
+            assert node(card + blank + six + more, 1) == want, (typ, more, blank)
     # the factors are not nodes
     assert node("*NMAP, NSET=N, TYPE=SCALE, DEFINITION=NODES\n\n1., 3., 4.\n", 1)[0] == (1.0, 6.0, 12.0)
     # the pole is on the card's one data line
