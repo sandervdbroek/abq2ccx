@@ -267,16 +267,46 @@ def ccx_header(ccx, env):
     return lines
 
 
+def ccx_crash(r, windows=os.name == "nt"):
+    """How the ccx run ``r`` (abq2ccx.CcxRun) crashed, or None: a signal ended it, or on Windows, which
+    has none, it left with another exit code than 0 and ccx's own 201 (0xC0000005, 3 for abort(),
+    ...), before "Job finished" and without an *ERROR.  A time limit is no crash."""
+    if r.stopped or "*ERROR" in r.stdout + r.stderr or "Job finished" in r.stdout:
+        return None
+    code = r.returncode
+    if not (code not in (0, 201) if windows else code < 0):
+        return None
+    return A._exit_code_text(code)
+
+
 def run_ccx(ccx, env, inp_path, timeout=CCX_TIMEOUT):
+    """run_ccx_once; in a check registered with retry=True a ccx that crashed (ccx_crash) runs
+    the same deck once more, and a RETRY line says so: ccx 2.23 crashes at random on Windows.
+    What the second run gives counts, so a deck that always crashes ccx still fails."""
+    crash = []
+    d, status, out = run_ccx_once(ccx, env, inp_path, timeout, crash)
+    if crash and RETRY and RETRY[-1]:
+        last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "no output")
+        shutil.rmtree(d, ignore_errors=True)
+        d, status, out = run_ccx_once(ccx, env, inp_path, timeout, crash)
+        print(f"RETRY  {os.path.splitext(os.path.basename(inp_path))[0]}: ccx crashed ({crash[0]}; its last line: "
+              f"{last}); run once more: {status}" + (f" ({crash[1]})" if len(crash) > 1 else ""))
+    return d, status, out
+
+
+def run_ccx_once(ccx, env, inp_path, timeout=CCX_TIMEOUT, crash=None):
     """Run ccx; return (workdir, status, combined output) with status from
     abq2ccx.CcxRun.status ("solved" / "unsolved" / "nonfinite" / "accepted" / "failed", or
-    "timeout": stopped after ``timeout`` seconds)."""
+    "timeout": stopped after ``timeout`` seconds).  A crash (ccx_crash) is added to the list
+    ``crash``."""
     d = tempfile.mkdtemp(prefix="ccxval_")
     shutil.copy(inp_path, os.path.join(d, "job.inp"))
     try:
         r = ccx_job(ccx, env, d, timeout)
         status = r.status(os.path.join(d, "job"))
         out = r.stdout + r.stderr
+        if crash is not None and ccx_crash(r):
+            crash.append(ccx_crash(r))
         if status == "unsolved":                # the checks print the *ERROR lines of a failure
             idle = ", ".join(map(str, A.ccx_unsolved_steps(r.stdout)))
             out += f"\n*ERROR (validate_with_ccx): step {idle} set up no system of equations\n"
@@ -10670,7 +10700,7 @@ def krot_shared_deck():
     return "\n".join(out) + "\n"
 
 
-Check = collections.namedtuple("Check", "name doc func needs group bugs", defaults=(None, ()))
+Check = collections.namedtuple("Check", "name doc func needs group bugs retry", defaults=(None, (), False))
 CHECKS = []                 # the registered checks, in the order validate runs them
 
 # The ccx defects that checks measure again on the ccx that runs (--bugs).  A check names the
@@ -10702,6 +10732,7 @@ CCX_BUGS = {
 }
 OBSERVED = []               # (defect, still there?, check) for each measurement of this process
 RUNNING = []                # the name of the check that is running
+RETRY = []                  # and whether its ccx runs get a second try (check's retry=)
 CRASHED = []                # the checks of this process that raised, or ended their worker
 
 
@@ -10714,13 +10745,15 @@ def bug_seen(bug, present):
         OBSERVED.append((bug, bool(present), RUNNING[-1] if RUNNING else "?"))
 
 
-def check(name, doc, needs=(), group=None, bug=()):
+def check(name, doc, needs=(), group=None, bug=(), retry=False):
     """Register the decorated ``func(ccx, env, tmp, shared)`` as the check ``name`` (``doc``:
     its line in --list), run after those registered before it.  It prints its PASS / FAIL /
     SKIP lines and returns its failure count; ``tmp`` is a folder of its own, ``shared`` holds
     shared_helpers() for that folder and what checks stored there for later ones, which name
     them in ``needs`` (run first under --only).  --only selects a check by its ``group`` too.
-    ``bug``: the defects of CCX_BUGS it measures (a name or a tuple of names; --bugs)."""
+    ``bug``: the defects of CCX_BUGS it measures (a name or a tuple of names; --bugs).
+    ``retry``: run_ccx runs a deck once more where ccx crashed; only for decks on which ccx is
+    known to crash at random."""
     bugs = (bug,) if isinstance(bug, str) else tuple(bug)
 
     def register(func):
@@ -10729,7 +10762,7 @@ def check(name, doc, needs=(), group=None, bug=()):
             raise ValueError(f"check {name!r}: a second one of that name, or needs a later one")
         if any(b not in CCX_BUGS for b in bugs):
             raise ValueError(f"check {name!r}: a bug= not in CCX_BUGS")
-        CHECKS.append(Check(name, doc, func, tuple(needs), group, bugs))
+        CHECKS.append(Check(name, doc, func, tuple(needs), group, bugs, retry))
         return func
     return register
 
@@ -27459,10 +27492,12 @@ def check_offset_knots_iterated(ccx, env, tmp, shared):
 
 
 @check("abaqus_static_dashpot", "a dashpot in a *STATIC step, where ccx has none (flagged): reference case dashpot_static against "
-       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density")
+       "Abaqus 2026's 3.697e-4; the stand-in the warning names, *DYNAMIC, APPLICATION=QUASI-STATIC with a negligible density",
+       retry=True)
 def check_abaqus_static_dashpot(ccx, env, tmp, shared):
     # tolerance 0.6 % against Abaqus, whose backward difference in 100 increments is 0.5 % above the exact
-    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that
+    # exp(-1) / 1000 (a time constant of 1); the stand-in within 1e-4 of that.  retry: ccx 2.23 crashed at random
+    # on its connector deck on Windows (three CI runs; the same deck passed when run again)
     def deck(proc, line="DASHPOT1"):
         dash = ["*ELEMENT, TYPE=DASHPOT1, ELSET=D", "2, 2", "*DASHPOT, ELSET=D", "1", "1000."] if line == "DASHPOT1" else [
             "*ELEMENT, TYPE=CONN3D2, ELSET=D", "2, 2, 9", "*CONNECTOR SECTION, ELSET=D, BEHAVIOR=B", "AXIAL,",
@@ -27743,6 +27778,95 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("unheld_model", "a model that nothing holds, or that can turn, is not reported as solved without a warning; right "
+       "results of the same size are: a unit load on a thin strip, a bar carried 200 times its length, a free bar in a "
+       "dynamic step")
+def check_unheld_model(ccx, env, tmp, shared):
+    # what ccx makes of a singular system is luck (round-off, or a stop): only a solve without a warning fails
+    def bar(bc, load, step="*STATIC\n1., 1.", typ="C3D8", length=10.0, depth=1.0, young=1000.0):
+        n, lines = 5, ["*NODE, NSET=ALL"]
+        for i in range(n + 1):
+            for k, (y, z) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))[:4 if typ == "C3D8" else 2]):
+                lines.append(f"{4 * i + k + 1}, {i * length / n:.9g}, {y * depth:.9g}, {z * depth:.9g}")
+        lines.append(f"*ELEMENT, TYPE={typ}, ELSET=E")
+        for i in range(n):
+            a = 4 * i
+            nodes = ([a + 1, a + 5, a + 6, a + 2, a + 4, a + 8, a + 7, a + 3] if typ == "C3D8" else
+                     [a + 1, a + 5, a + 6, a + 2])
+            lines.append(", ".join(map(str, [i + 1] + nodes)))
+        lines += ["*SOLID SECTION, ELSET=E, MATERIAL=M"] if typ == "C3D8" else [
+            "*SHELL SECTION, ELSET=E, MATERIAL=M", "1e-5"]
+        lines += ["*MATERIAL, NAME=M", "*ELASTIC", f"{young}, 0.3", "*DENSITY", "1e-9", *bc, "*STEP", step, *load,
+                  "*NODE FILE", "U", "*EL FILE", "S", "*END STEP", ""]
+        return "\n".join(lines)
+    pull = ["*CLOAD"] + [f"{n}, 1, 2.5" for n in (21, 22, 23, 24)]
+    root = ["*BOUNDARY", "1, 1, 3", "2, 1, 3"]
+    failures = 0
+    for tag, held, deck in (
+            ("a bar without supports", False, bar([], pull)),
+            ("a bar on a hinge", False, bar(root, ["*CLOAD", "23, 3, 0.01", "24, 3, 0.01"])),
+            ("a unit load on a strip 1e5 times as long as thick", True,
+             bar(["*BOUNDARY", "1, 1, 6", "2, 1, 6"], ["*CLOAD", "21, 3, 0.5", "22, 3, 0.5"], typ="S4", length=1.0,
+                 depth=0.01, young=1e9)),
+            ("a bar carried by its supports", True, bar([], ["*BOUNDARY", *(f"{n}, 1, 1, 2000." for n in (1, 2, 3, 4)),
+                                                        *(f"{n}, 2, 3" for n in (1, 2, 3, 4))])),
+            ("a rigid bar on a spring of 0.01 under a load of 10", True, bar(
+                ["*NODE", "900, 5., 0.5, 0.5", "*RIGID BODY, ELSET=E, REF NODE=900", "*ELEMENT, TYPE=SPRING1, ELSET=K",
+                 "500, 900", "*SPRING, ELSET=K", "1", "0.01", "*BOUNDARY", "900, 2, 6"], ["*CLOAD", "900, 1, 10."])),
+            ("a free bar in a dynamic step", True, bar([], pull, "*DYNAMIC\n1., 1."))):
+        src, inp = os.path.join(tmp, "unheld_src.inp"), os.path.join(tmp, "unheld.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        rep, conv = convert(src, inp)
+        d, status, _out = run_ccx(ccx, env, inp)
+        dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        warned = "is not held" in (dg[0].get("warning") or "") if dg else None
+        ok = not dg and status != "solved" or warned if not held else warned is False
+        u = f"|U| {dg[0]['max_u']['value']:.3g}" if dg and "max_u" in dg[0] else status
+        print(f"{'PASS' if ok else 'FAIL'}  unheld_model ({tag}): {u}, "
+              f"{'warned of' if warned else 'no warning'} in the digest")
+        failures += not ok
+    return failures
+
+
+@check("unstable_preload", "the --run digest says that a frequency of 0 after a preload above the buckling load is a negative "
+       "eigenvalue; not below that load, nor for the rigid-body modes of a body set free")
+def check_unstable_preload(ccx, env, tmp, shared):
+    # a clamped column of 20 C3D8 (E 1000, 10 x 1 x 1), whose axial load buckles it at 2.7
+    nodes = [(4 * i + k + 1, i * 0.5, y, z) for i in range(21) for k, (y, z) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))]
+    mesh = ("*NODE, NSET=ALL\n" + "".join(f"{n}, {x}, {y}, {z}\n" for n, x, y, z in nodes) + "*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            + "".join(f"{i + 1}, " + ", ".join(str(4 * i + k) for k in (1, 5, 6, 2, 4, 8, 7, 3)) + "\n" for i in range(20))
+            + "*NSET, NSET=ROOT\n1, 2, 3, 4\n*NSET, NSET=END\n81, 82, 83, 84\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+              "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1.\n")
+    failures = 0
+    for tag, load, free, unstable in (("a free steel bar in a single step", None, True, False),
+                                      ("a column under half its buckling load", 1.35, False, False),
+                                      ("a column under 2.5 times its buckling load", 7.0, False, True),
+                                      ("a column set free after an unloaded step", 0.0, True, False)):
+        bc = "*BOUNDARY\nROOT, 1, 3\n"
+        deck = (mesh + ("" if free else bc) + "*STEP, NLGEOM\n*STATIC\n1., 1.\n" + (bc if free else "")
+                + f"*CLOAD\nEND, 1, {-(load or 0.0) / 4}\n*END STEP\n*STEP, PERTURBATION\n*FREQUENCY\n8\n"
+                + ("*BOUNDARY, OP=NEW\n" if free else "") + "*END STEP\n")
+        if load is None:            # its rigid-body modes come out as round-off of both signs
+            deck = mesh.replace("1000., 0.3", "210000., 0.3").replace("*DENSITY\n1.", "*DENSITY\n7.85e-9") + \
+                "*STEP, PERTURBATION\n*FREQUENCY\n8\n*END STEP\n"
+        src, inp = os.path.join(tmp, "unstable_src.inp"), os.path.join(tmp, "unstable.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        rep, conv = convert(src, inp)
+        d, status, _out = run_ccx(ccx, env, inp)
+        dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        f = dg[-1].get("frequencies", []) if dg else []
+        said = dg[-1].get("warning", "") if dg else ""
+        ok = len(f) >= 8 and said.startswith("modes 1, 2, shown with the frequency 0") == unstable == bool(said)
+        print(f"{'PASS' if ok else 'FAIL'}  unstable_preload ({tag}): {status}, frequencies "
+              f"{', '.join(f'{x:.3g}' for x in f[:4])}, ...; {'negative eigenvalues said' if said else 'no warning'}")
+        failures += not ok
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------
@@ -27782,6 +27906,7 @@ def run_check(c, ccx, env, tmp, stored):
     shared = {**helpers, **stored}
     start = monotonic()
     RUNNING.append(c.name)
+    RETRY.append(c.retry)
     try:
         failures = c.func(ccx, env, folder, shared)
     except (Exception, SystemExit) as exc:  # noqa: BLE001
@@ -27791,6 +27916,7 @@ def run_check(c, ccx, env, tmp, stored):
         failures = 1
     finally:
         RUNNING.pop()
+        RETRY.pop()
     stored.update({k: v for k, v in shared.items() if k not in helpers or helpers[k] is not v})
     return failures, monotonic() - start
 

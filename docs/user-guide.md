@@ -55,7 +55,7 @@ abq2ccx wrote (a rerun of `*.inp` in the same folder) is skipped with a message.
 | `--debug` | on an internal error (exit 4), print the Python traceback |
 | `--run` | run CalculiX on the result and print a digest of its results |
 | `--ccx PATH` | the CalculiX executable for `--run` (`$CCX` works too) |
-| `--timeout SECONDS` | stop ccx after `SECONDS` of wall-clock time (`--run`; default: no limit) |
+| `--timeout SECONDS` | stop ccx after `SECONDS` of wall-clock time (`--run`; default: no limit); each run counts by itself: every deck's, and that of an `*IMPERFECTION` job's deck |
 | `--no-log`, `--quiet` | write no `.log` file; print no report on stderr |
 | `--brief` | on stderr, each message's first sentence only (the `.log` and the deck's header keep the full text) |
 | `--version`, `-h` | version; help |
@@ -79,7 +79,10 @@ listed in `--json`'s `unknown_keywords`; like any other finding it exits 0, or 3
 `--run` fails when ccx
 stops with an `*ERROR`, crashes, writes NaN/Inf results or runs a step that sets up no
 equations — ccx 2.23 ends a diverged solution, and such a step, with "Job finished" all the
-same, so `--run` reads the results and names the first NaN/Inf value, or the step.
+same, so `--run` reads the results and names the first NaN/Inf value, or the step. Where ccx
+stops part-way, it names the step and the time reached and gives the results of the steps before.
+A model that is not held does not make it fail: ccx solves it, so the exit code is 0, and the
+digest warns that its displacements mean nothing.
 
 **Outputs:** `<output>.inp`, the CalculiX deck, with the report as `**` comments at the
 top; `<output>.log`, the same report as text, one line per message under a line with the
@@ -95,7 +98,7 @@ with a link into [compatibility](compatibility.md), where the evidence for them 
 
 Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
 to stderr as it comes and to `<output>.ccx.log` (its first 100 MB, then its last lines), and
-ends with ccx's own `*ERROR` and `*WARNING` lines.
+ends with ccx's own `*ERROR` and `*WARNING` messages.
 A `<output>.ccx.log` that is no ccx log is kept too, and ccx then runs without one; ccx's own
 result files (`.dat`, `.frd`, `.sta`, `.cvg`, ...) are ccx's and every run overwrites them.
 An `*IMPERFECTION, FILE=job` reads modes from another job's results: give that job's deck,
@@ -126,7 +129,7 @@ and an input skipped:
 | `instances` | an assembly's instance map |
 | `exit_code` | the deck's exit code |
 | `error` | why a deck failed (`log`: the traceback's file after a bug) |
-| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
+| `run`, `results` | with `--run`: `ccx`, `ccx_version`, `status`, `log`, `error` (why it failed), `stopped` (where: `step`, the `increments` of it that converged, the `step_time` they reached, the `attempts` that did not converge), `free_rotations`, `imperfection`; and per step the digest `--run` prints |
 
 `--summary FILE.csv` writes a
 row per deck: deck, status, nodes, elements, warnings (as `counts` has them), commented

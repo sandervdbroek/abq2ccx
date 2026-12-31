@@ -189,6 +189,14 @@ strip pushed along its supports can also snap through, which stops solids too
 * **Reactions sum to less than the loads.** ccx's RF leaves out the loads that act on the held
   nodes themselves, Abaqus' contains them. The
   [output reference](output-reference.md#reactions-and-stresses-beside-abaqus) has the numbers.
+* **Displacements of 1e10 and more, and `--run` warns that a part is not held.** ccx solves a model
+  whose supports, contacts or ties leave a part free to move or turn, and says nothing. Those
+  displacements are round-off. Run a `*FREQUENCY` step on the model: its modes near frequency 0
+  show what moves.
+* **Frequencies of 0 after a loaded step.** ccx gives a mode with a negative eigenvalue the
+  frequency 0. The load is then above a buckling load (`--run` says so where the results hold the
+  stresses of that step and every material has a density, but can miss it where most of the mass is
+  point masses; the `.dat` lists the eigenvalue).
 * **S11 and S22 are swapped where the model turns.** Under NLGEOM Abaqus' components follow the
   material (with an `*ORIENTATION`, and in shells), ccx's keep the undeformed axes. Compare
   Mises or principal stresses.

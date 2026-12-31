@@ -1287,7 +1287,8 @@ def gen_output():
              "turn.\n",
              "## Results digest (`--run`)\n",
              "After a run that solves, `--run` prints a line or two per step, read from the `.frd` "
-             "and `.dat` (`ccx_results_digest`), to set beside the Abaqus results; `--json` gives "
+             "and `.dat` (`ccx_results_digest`), to set beside the Abaqus results; after one that "
+             "stops part-way, those of the steps before the one it stopped in. `--json` gives "
              "it under `results`, one object per step, with `run` (the ccx, its version, the "
              "status, `timeout` after `--timeout`, and `log`, the `<output>.ccx.log` its output "
              "went to). Values are at the step's last increment. `--run` also checks the job's "
@@ -1310,7 +1311,11 @@ def gen_output():
                  ("`rf_note`", "at a step where such loads act on held nodes: says so, with one of them"),
                  ("`frequencies`, `buckling_factors`", "of a `*FREQUENCY` (cycles/time) or `*BUCKLE` "
                   "step"),
-                 ("`warning`", "a `*BUCKLE` step's factors may not be the lowest: one is below 1, or "
+                 ("`warning`", "at a static or other step without inertia: a part of the model is not "
+                  "held. ccx solves such a model without a message, and its displacements are round-off "
+                  "(a bar of length 10 without supports: 1.2e13). Told by \\|U\\|, over the model's size "
+                  "1e6 times what the strains can give; very thin shells can go unnoticed. Or: a `*FREQUENCY` step lists as 0 a mode with a "
+                  "negative eigenvalue, because the preload is above a buckling load. Or: a `*BUCKLE` step's factors may not be the lowest: one is below 1, or "
                   "all lie within 5 % of 1 (ccx 2.23 returns those nearest 1, and shows a free "
                   "rigid-body mode as factors near 1; "
                   "[compatibility](compatibility.md#steps-dynamics-and-output))"),

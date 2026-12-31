@@ -9,6 +9,58 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **`--run` warns of a model that is not held.** CalculiX solves a model without supports, or
+  with a part that can still move or turn, as if nothing were wrong, and `--run` called it
+  solved. The digest now says that the displacements of such a step mean nothing.
+* **`--run` tells an unstable model from a rigid-body mode.** Where the load before a
+  `*FREQUENCY` step is above the buckling load, the digest showed frequencies of 0 and nothing
+  more. It now says that the model is unstable.
+* **CalculiX's messages in full.** `--run` repeated only the first line of each `*ERROR` and
+  `*WARNING`, so the card at fault was missing. It now gives the whole message.
+* **Where a run stopped.** When CalculiX stops part-way, `--run` now names the step and the time
+  it reached, and still shows the results of the steps that had finished. Where the converter
+  itself told CalculiX to stop, at a step that CalculiX cannot do, it says so.
+* **Documentation.** The guide says when `--run` fails and when it only warns. Two CalculiX keywords
+  that were missing from the converter's list are now passed through.
+
+### Details
+
+* **Models that are not held.** ccx prints nothing where a part has no support: a bar of length 10
+  pulled without one moves by 1.2e13, with "Job finished" and exit code 0. The digest of `--run` (and
+  `warning` in `--json`) says so at `*STATIC`, `*VISCO` and coupled steps. It compares |U| over the
+  model's size with the largest strain, and warns beyond 1e6 times it (right results tried: at most
+  15,000; solids without a hold: over 1e11; thin beams: 1e7 and more). Shells without a hold that are
+  a thousandth of their length thick or less can go unnoticed. In a model with springs, contact,
+  plasticity or creep |U| must also exceed 1e8 times the size, because stresses do not bound it
+  there. Elements with one integration point (`S4R`, `C3D8R`) show little stress in bending: the
+  limit is 1e9 times the strain with them, and the 1e8 sizes hold too where a moment, temperatures
+  or a rigid body or other constraint can bend them. Parts carried by a prescribed motion and
+  dynamic steps are left alone. The exit code
+  stays 0.
+* **Negative eigenvalues.** ccx writes the frequency 0 for a mode with a negative eigenvalue, as for
+  a rigid-body mode (a column 13 % above its buckling load: eigenvalue -0.047, frequency 0). The
+  digest warns in a `*FREQUENCY` step about a preload, and names the modes. It tells them from the
+  round-off of rigid-body modes by the stress of the step before, so it says nothing without such a
+  step, or where the results hold no stresses or a material has no density, and can miss a model whose
+  mass is mostly point masses.
+* **ccx's messages.** The reason `--run` gives for a failure, and its list of ccx's messages, take in
+  the indented lines that follow an `*ERROR` or `*WARNING` line: `*ERROR reading *CLOAD. Card image:
+  *CLOAD,AMPLITUDE=NOPE`. Messages that differ only in the numbers of those lines are listed once,
+  with their count.
+* **Runs that stop part-way.** The reason ends with the step, the increments that converged and the
+  step time they reached, from ccx's `.sta` file: "*ERROR in nonlingeo: max. # of increments
+  reached (in step 2, after 3 increments, at step time 0.003)"; the same after `--timeout`. The
+  digest shows the steps before that one, in `results` of `--json` too. A step the converter wrote
+  `*NO ANALYSIS` for, such as `*STATIC, RIKS`, is named with its card. `run.error` in `--json` is
+  now the text of stderr, and `run.stopped` holds the step, the increments and the time. A
+  `--summary` row still shows a digest only for a solved run.
+* **Keywords.** `*RANDOM FIELD` and `*USE REFINED MESH`, which ccx 2.23 and 2.24 read, are passed
+  through; they were commented out as unknown.
+
 ## 1.9.0 (December 2026)
 
 ### Overview

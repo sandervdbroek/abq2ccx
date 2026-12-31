@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -6050,7 +6050,9 @@ def planar_line_type(typ: str) -> Optional[str]:
 # calculix/cae keyword lists.  Any Abaqus keyword found here is emitted as-is (CalculiX
 # accepts it); anything NOT here and without a dedicated handler has no direct equivalent
 # and is commented out with a warning (see translate_one) rather than silently kept.
-# *DAMAGE INITIATION was introduced in ccx 2.23 (calculix/new_keywords#4).
+# *DAMAGE INITIATION was introduced in ccx 2.23 (calculix/new_keywords#4).  Compared with the
+# cards calinput.f of 2.24 reads: only its CFD forms *BOUNDARYF and *TRANSFORMF are left out (in an
+# Abaqus deck they are typing errors).
 CCX_KEYWORDS = {
     # model definition
     "AMPLITUDE", "BASE MOTION", "BEAM SECTION", "CFD", "CHANGE FRICTION", "CLEARANCE",
@@ -6066,7 +6068,7 @@ CCX_KEYWORDS = {
     "INITIAL STRAIN INCREASE", "KINEMATIC", "MAGNETIC PERMEABILITY", "MASS", "MATERIAL",
     "MATRIX ASSEMBLE", "MEMBRANE SECTION", "MODEL CHANGE", "MOHR COULOMB",
     "MOHR COULOMB HARDENING", "MPC", "NETWORK MPC", "NODAL THICKNESS", "NODE", "NORMAL",
-    "NSET", "ORIENTATION", "PHYSICAL CONSTANTS", "PLASTIC", "PRE-TENSION SECTION",
+    "NSET", "ORIENTATION", "PHYSICAL CONSTANTS", "PLASTIC", "PRE-TENSION SECTION", "RANDOM FIELD",
     "RATE DEPENDENT", "RETAINED NODAL DOFS", "RIGID BODY", "ROBUST DESIGN", "SHELL SECTION",
     "SOLID SECTION", "SPECIFIC GAS CONSTANT", "SPECIFIC HEAT", "SPRING", "SUBMODEL",
     "SURFACE", "SURFACE BEHAVIOR", "SURFACE INTERACTION", "TIE", "TIME POINTS", "TRANSFORM",
@@ -6077,7 +6079,7 @@ CCX_KEYWORDS = {
     "COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT", "VISCO",
     "GREEN", "SUBSTRUCTURE GENERATE", "SUBSTRUCTURE MATRIX OUTPUT", "CRACK PROPAGATION",
     "HCF", "FEASIBLE DIRECTION", "SENSITIVITY", "NO ANALYSIS", "CONTROLS", "RESTART",
-    "REFINE MESH", "INITIAL MESH", "OBJECTIVE", "SELECT CYCLIC SYMMETRY MODES", "BOUNDARY",
+    "REFINE MESH", "USE REFINED MESH", "INITIAL MESH", "OBJECTIVE", "SELECT CYCLIC SYMMETRY MODES", "BOUNDARY",
     "CLOAD", "DLOAD", "DSLOAD", "CFLUX", "DFLUX", "FILM", "RADIATE", "TEMPERATURE",
     "MASS FLOW", "CHANGE CONTACT TYPE", "CHANGE MATERIAL", "CHANGE PLASTIC",
     "CHANGE SOLID SECTION", "CHANGE SURFACE BEHAVIOR", "MODAL DAMPING", "NODE FILE",
@@ -67409,11 +67411,20 @@ _CCX_KEEP_RE = re.compile(r"^\s*STEP\s+\d+\s*$|Determining the structure of the 
                           + "|".join(map(re.escape, CCX_ABORT_SIGNS)))
 
 
+# A message of ccx goes on in the lines after its *ERROR or *WARNING line that are indented by 7
+# or more ("        the default solver is used"; the card at fault, 8 blanks before it); its other
+# output starts in column 2
+_CCX_MESSAGE_GOES_ON = re.compile(r" {7,}\S")
+_CCX_MESSAGE_LINES = 9          # lines and characters of a message kept
+_CCX_MESSAGE_LENGTH = 400
+
+
 class _CcxStream:
     """What a run keeps of one of ccx's output streams, read line by line: the text whole up
     to _CCX_HEAD characters, then only the judge lines (_CCX_KEEP_RE, at most _CCX_KEPT) and
     the last _CCX_TAIL lines, one line where the first are left out saying how many; and
-    ccx's distinct *ERROR and *WARNING lines with their counts."""
+    ccx's distinct *ERROR and *WARNING messages, each with the lines it goes on in, with their
+    counts (two that differ only in the numbers of those lines count as one)."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -67427,6 +67438,10 @@ class _CcxStream:
         self.logged = 0             # lines written to the log
         self.messages: Counter = Counter()
         self.counts = {"*ERROR": 0, "*WARNING": 0}
+        self.open: Optional[Tuple[str, List[str]]] = None       # the message being read
+        self.known: Dict[tuple, Tuple[str, str]] = {}           # its text without numbers -> its key
+        self.distinct = {"*ERROR": 0, "*WARNING": 0}            # those kept, at most 100 of a kind
+        self.varied: set = set()    # the keys whose later messages had other numbers
         self.error: Optional[BaseException] = None
         self.idle: Optional[float] = None   # since when the reader waits on an empty pipe
 
@@ -67445,13 +67460,34 @@ class _CcxStream:
                 self.n_head = self.n
         elif keep and len(self.kept) < _CCX_KEPT:
             self.kept.append((self.n, short))
-        for kind in ("*ERROR", "*WARNING"):
-            if kind in text:
-                self.counts[kind] += 1
-                key = (kind, " ".join(text.split())[:200])
-                if key in self.messages or len(self.messages) < 100:
-                    self.messages[key] += 1
-                break
+        kind = next((k for k in ("*ERROR", "*WARNING") if k in text), None)
+        if self.open and not kind and len(self.open[1]) < _CCX_MESSAGE_LINES and \
+                _CCX_MESSAGE_GOES_ON.match(text):
+            self.open[1].append(short)
+            return
+        self.end_message()
+        if kind:
+            self.counts[kind] += 1
+            self.open = (kind, [short])
+
+    def end_message(self) -> None:
+        """Count the message read last, whose lines have ended."""
+        if not self.open:
+            return
+        (kind, lines), self.open = self.open, None
+        first, *rest = [" ".join(ln.split())[:200] for ln in lines]
+        text = " ".join([first] + rest)
+        if len(text) > _CCX_MESSAGE_LENGTH:
+            text = text[:_CCX_MESSAGE_LENGTH - 3] + "..."
+        same = (kind, first, re.sub(r"[-+]?[\d.]+(?:[EeDd][-+]?\d+)?", "#", " ".join(rest)))
+        if same not in self.known and self.distinct[kind] < 100:
+            self.distinct[kind] += 1
+            self.known[same] = (kind, text)
+        if same in self.known:
+            key = self.known[same]
+            self.messages[key] += 1
+            if key[1] != text:
+                self.varied.add(key)
 
     def text(self) -> str:
         head = "".join(self.head)
@@ -67695,9 +67731,11 @@ class CcxRun:
     * ``log``        - the file holding both streams as they came, up to ``log_limit``
                        bytes (``log_cut``: it reached them), then each stream's last lines;
                        None when it could not be opened (``log_error``: why);
-    * ``messages``   - ccx's distinct *ERROR and *WARNING lines, ``(kind, line)`` (blanks
-                       squeezed, 200 characters; the first 100 of each stream) with how
-                       often each came, in order; ``counts`` all of them by kind."""
+    * ``messages``   - ccx's distinct *ERROR and *WARNING messages, ``(kind, text)``, the text
+                       with the lines the message goes on in (blanks squeezed, 400 characters;
+                       the first 100 of each kind and stream) with how often each came, in order;
+                       ``counts`` all of them by kind; ``varied`` those that came with other
+                       numbers later."""
 
     def __init__(self, returncode: int, stopped: Optional[str], timeout: Optional[float],
                  seconds: float, streams: Sequence[_CcxStream], log: _CcxLog) -> None:
@@ -67708,7 +67746,10 @@ class CcxRun:
         self.log, self.log_cut, self.log_limit = log.path, log.full, log.limit
         self.log_error = log.error
         self.messages: Counter = Counter()
+        self.varied: set = set()
         for s in streams:
+            s.end_message()
+            self.varied |= s.varied
             self.messages.update(s.messages)
         self.counts = {k: sum(s.counts[k] for s in streams) for k in ("*ERROR", "*WARNING")}
 
@@ -67958,15 +67999,35 @@ def displacement_normalized(mode: Dict[int, Vec]) -> Dict[int, Vec]:
     return {n: (v[0] / big, v[1] / big, v[2] / big) for n, v in mode.items()} if big else dict(mode)
 
 
+# Cards with which displacements are not bounded by elastic strains: springs, contact, plastic flow
+# and creep, user elements (ccx gives no stress of theirs)
+_YIELDING_CARDS = {"SPRING", "SURFACE BEHAVIOR", "PLASTIC", "CREEP", "MOHR COULOMB",
+                   "DEFORMATION PLASTICITY", "USER ELEMENT"}
+# ... and elements with one integration point across a thickness, whose bending gives no stress (a
+# cantilever of S4R 1000 times as long as thick: |U| 7e5 times what its Mises stress suggests)
+# ... under forces, whose shear gives some; a couple at its end gives none at all, so with these cards,
+# which can bring one, |U| is not bounded
+_COUPLE_CARDS = {"RIGID BODY", "EQUATION", "MPC", "COUPLING", "KINEMATIC", "DISTRIBUTING", "TEMPERATURE"}
+_ONE_POINT_TYPES = {"C3D8R", "S4R", "B31R", "CPS4R", "CPE4R", "CAX4R", "M3D4R"}
+
+
 def _deck_steps(path: str) -> Optional[dict]:
-    """What the results digest reads from a ccx deck: per step its procedure and the DOFs
+    """What the results digest reads from a ccx deck: per step its procedure, whether it has
+    PERTURBATION, and the DOFs
     1-3 that the *BOUNDARY cards in effect hold (bc_steps; not at a ROT NODE, whose DOFs are
     rotations: a *RIGID BODY's, or one the converter's comment names for a rigid constraint
     written as linear equations, _linear_rigid_lines), at each node (``held``) and per target node set or node
     (``targets``: {node: DOFs}); the nodes with a *TRANSFORM, set members and the highest
     node label; ``rows``, the .dat rows per element that hold its integration points where
-    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  None if the deck
-    cannot be read."""
+    ccx prints more (B32R_PRINT_ROWS); ``axi``: an axisymmetric model.  For
+    unheld_warning: ``size``, the diagonal of the box around the nodes; ``moved``, the largest
+    translation a *BOUNDARY prescribes, times the largest amplitude value above 1; ``young``,
+    the smallest Young's modulus of the materials that sections name, None where one gives none
+    that can be read here, and ``density``, their smallest; ``yields``: something |U| can grow in
+    without stress in proportion (_YIELDING_CARDS; _ONE_POINT_TYPES with a couple, by a moment or
+    _COUPLE_CARDS), and ``one_point``: it has some of these types.  None
+    if the deck cannot be read.  A step with *NO ANALYSIS has ``instead``, the Abaqus card
+    commented out for it ("" if none)."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -67977,12 +68038,20 @@ def _deck_steps(path: str) -> Optional[dict]:
     axi = False                                      # an element of an axisymmetric model
     beam_sections: List[Tuple[str, str]] = []
     procedures: List[Optional[str]] = []             # per *STEP
+    perturbed: List[bool] = []
+    instead: Dict[int, str] = {}                     # a *NO ANALYSIS step (from 0) -> the card it stands for
+    commented = ""
     bc_cards: List[Block] = []                       # *STEP, *END STEP, *BOUNDARY: bc_steps
     given: Dict[int, List[Tuple[Tuple[str, int, int], bool]]] = {}   # a *BOUNDARY's lines
     rot: set = set()
     transforms: List[str] = []
     max_node, kw, params, cur, ecur, etype, need = 0, "", OrderedDict(), None, None, "", 0
     in_step = 0
+    low, high = [math.inf] * 3, [-math.inf] * 3      # the box around the nodes
+    moved, amplitude, elastic, yields, one_point, couple = 0.0, 1.0, 0, False, False, False
+    material, used, composite = "", set(), False
+    young: Dict[str, float] = {}                     # material -> its smallest modulus, 0 if unknown
+    density: Dict[str, float] = {}
     with fh:
         for raw in fh:
             ln = raw.strip()
@@ -67990,16 +68059,26 @@ def _deck_steps(path: str) -> Optional[dict]:
                 m = re.search(r"ROT NODE=(\d+)", ln)
                 if m:
                     rot.add(int(m.group(1)))
+                commented = ""
+            elif ln.startswith("** abq2ccx:"):
+                commented = ""
+            elif ln.startswith("** *") and not commented:
+                commented = ln[3:]
             if not ln or ln.startswith("**"):
                 continue
             if ln.startswith("*"):
                 kw, params = parse_keyword_line(ln)
+                if kw == "NO ANALYSIS" and procedures:
+                    instead[len(procedures) - 1] = commented
+                commented = ""
                 name = (params.get("NSET") or "").strip().upper()
                 cur = sets.setdefault(name, []) if kw in ("NSET", "NODE") and name else None
                 ename = (params.get("ELSET") or "").strip().upper()
                 ecur = elsets.setdefault(ename, []) if kw in ("ELSET", "ELEMENT") and ename else None
                 etype = (params.get("TYPE") or "").strip().upper() if kw == "ELEMENT" else ""
                 axi = axi or etype.startswith("CAX")
+                one_point = one_point or etype in _ONE_POINT_TYPES
+                couple = couple or kw in _COUPLE_CARDS
                 need = 0
                 if kw in ("STEP", "END STEP", "BOUNDARY"):
                     bc_cards.append(Block(kw, params))
@@ -68008,6 +68087,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                     beam_sections.append((ename, (params.get("SECTION") or "").strip().upper()))
                 elif kw == "STEP":              # one before *END STEP replaces the open one
                     procedures[len(procedures) - in_step:] = [None]
+                    perturbed[len(procedures) - 1:] = ["PERTURBATION" in params]
                     in_step = 1
                 elif kw == "END STEP":
                     in_step = 0
@@ -68017,10 +68097,28 @@ def _deck_steps(path: str) -> Optional[dict]:
                     rot.add(int(params["ROT NODE"]))
                 elif kw == "TRANSFORM" and name:
                     transforms.append(name)
+                elif kw == "ELASTIC":           # the moduli at the head of each line, or of the first
+                    typ = (params.get("TYPE") or "ISO").strip().upper()
+                    elastic = 1 if typ.startswith("ISO") else 3 if typ == "ENGINEERING CONSTANTS" else 0
+                    if not elastic:
+                        young[material] = 0.0
+                elif kw in ("HYPERELASTIC", "HYPERFOAM", "USER MATERIAL"):
+                    young[material] = 0.0
+                elif kw == "MATERIAL":
+                    material = (params.get("NAME") or "").strip().upper()
+                yields = yields or kw in _YIELDING_CARDS
+                composite = kw == "SHELL SECTION" and "COMPOSITE" in params
+                if kw.endswith("SECTION") and params.get("MATERIAL"):
+                    used.add(params["MATERIAL"].strip().upper())
                 continue
             f = [x.strip() for x in ln.split(",")]
             if kw == "NODE" and f[0].isdigit():
                 max_node = max(max_node, int(f[0]))
+                try:
+                    for k, c in enumerate(fields_at(f[1:4], 3)):
+                        low[k], high[k] = min(low[k], c), max(high[k], c)
+                except ValueError:
+                    pass
                 if cur is not None:
                     cur.append(int(f[0]))
             elif kw == "ELEMENT":
@@ -68044,6 +68142,19 @@ def _deck_steps(path: str) -> Optional[dict]:
             elif kw == "BOUNDARY" and len(f) > 1 and f[1].isdigit():
                 d2 = int(f[2]) if len(f) > 2 and f[2].isdigit() else int(f[1])
                 given[id(bc_cards[-1])].append(((f[0].upper(), int(f[1]), d2), True))
+                if int(f[1]) <= 3 and len(f) > 3:
+                    moved = max([moved] + _magnitudes(f[3:4]))
+            elif kw == "CLOAD":
+                couple = couple or len(f) > 1 and f[1] in ("4", "5", "6")
+            elif kw == "AMPLITUDE":
+                amplitude = max([amplitude] + _magnitudes(f[1::2]))
+            elif kw == "ELASTIC" and elastic:
+                young[material] = min([young.get(material, math.inf)] + [e for e in _magnitudes(f[:elastic]) if e])
+                elastic = 0 if elastic == 3 else elastic
+            elif kw == "DENSITY":
+                density[material] = min([density.get(material, math.inf)] + [r for r in _magnitudes(f[:1]) if r])
+            elif composite and len(f) > 2 and f[2]:
+                used.add(f[2].upper())
     memo: Dict[Tuple[int, str], List[int]] = {}
 
     def members(name: str, of: Dict[str, list] = sets) -> List[int]:
@@ -68056,7 +68167,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     rows = {e: B32R_PRINT_ROWS[sec] for name, sec in beam_sections if sec in B32R_PRINT_ROWS
             for e in members(name, elsets) if e in b32r}
     steps = []
-    for proc, active in zip(procedures, bc_steps(bc_cards, lambda b: given[id(b)])):
+    for proc, pert, active in zip(procedures, perturbed, bc_steps(bc_cards, lambda b: given[id(b)])):
         held: Dict[int, set] = {}
         targets: "OrderedDict[str, Dict[int, set]]" = OrderedDict()
         for tgt, d1, d2 in active:
@@ -68065,9 +68176,27 @@ def _deck_steps(path: str) -> Optional[dict]:
                 if n not in rot:
                     targets.setdefault(tgt, {}).setdefault(n, set()).update(dofs)
                     held.setdefault(n, set()).update(dofs)
-        steps.append({"procedure": proc, "held": held, "targets": targets})
+        steps.append({"procedure": proc, "perturbation": pert, "held": held, "targets": targets})
+        if len(steps) - 1 in instead:
+            steps[-1]["instead"] = instead[len(steps) - 1]
     return {"steps": steps, "max_node": max_node, "members": members,
-            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi}
+            "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
+            "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
+            "moved": moved * amplitude, "yields": yields or one_point and couple, "one_point": one_point,
+            **{key: low if low and low != math.inf else None for key, low in (
+                (key, min((of.get(m, 0.0) for m in used), default=0.0))
+                for key, of in (("young", young), ("density", density)))}}
+
+
+def _magnitudes(fields: Sequence[str]) -> List[float]:
+    """The absolute values of the ``fields`` that are numbers."""
+    out = []
+    for x in fields:
+        try:
+            out.append(abs(float(x)))
+        except ValueError:
+            pass
+    return out
 
 
 def _deck_nearest(path: str, points: Dict[int, List[float]],
@@ -68256,6 +68385,77 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
             f"the last number on the *BUCKLE data line." + (f" And {why}" if why else ""))
 
 
+def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict],
+                             stress: Optional[float], deck: dict) -> Optional[str]:
+    """The digest's warning on the ``eigenvalues`` (rad^2/time^2) of a *FREQUENCY step (``info``:
+    its _deck_steps entry), or None.  ccx gives a mode with a negative one the frequency 0, like a
+    rigid-body mode's.  With PERTURBATION, a preload above a buckling load makes one; else it is
+    the round-off of a rigid-body mode, of either sign and any order.
+
+    The two differ in size.  A stress s makes one of about s / (rho size^2) times the part of the
+    load above the buckling load (columns: 2 to 4 times it at 2.6 times their buckling load), and
+    round-off is 1e-9 of E / (rho size^2) at most on the free models probed (steel, 1e-13).
+    ``stress``: the largest Mises stress of the last step before (of a printed set, if the .frd has
+    none).  Warned: beyond 1e-2 of the
+    first and 1e-8 of the second, and not 1e4 times below the next mode clear of the rigid-body
+    ones (100 times it).  Nothing is said where the stress, a density or a modulus is not known,
+    nor without a step before."""
+    low = min(eigenvalues, default=0.0)
+    if low >= 0 or not info or not info["perturbation"] or not stress or not (
+            deck["young"] and deck["density"] and deck["size"]):
+        return None
+    if -low * deck["density"] * deck["size"] ** 2 <= max(1e-2 * stress, 1e-8 * deck["young"]) or \
+            min((x for x in eigenvalues if x > -100 * low), default=0.0) > -1e4 * low:
+        return None
+    modes = [str(k) for k, x in enumerate(eigenvalues, 1) if x < 1e-4 * low]
+    return (f"mode{'s' if len(modes) > 1 else ''} {', '.join(modes)}, shown with the frequency 0, "
+            f"ha{'ve' if len(modes) > 1 else 's'} a negative eigenvalue ({low:.4g} rad^2/time^2): the "
+            f"load of the steps before is above a buckling load"
+            f"{'' if info['held'] else ', or turns over the body, which nothing holds'}, so the model "
+            f"is unstable and does not vibrate in {'these modes' if len(modes) > 1 else 'this mode'}.")
+
+
+# The steps without inertia, where a part that nothing holds has no equilibrium position (in a
+# *DYNAMIC or *MODAL DYNAMIC step it flies off, as it should)
+_QUASI_STATIC_PROCS = ("STATIC", "VISCO", "COUPLED TEMPERATURE-DISPLACEMENT",
+                       "UNCOUPLED TEMPERATURE-DISPLACEMENT")
+
+
+def unheld_warning(entry: dict, deck: dict) -> Optional[str]:
+    """The digest's warning on the ``entry`` of a step whose displacements are those of a part
+    nothing holds, or None.  ccx solves such a model like any other: the pivot that should be
+    zero is round-off, so the part moves by its load over that, with the right stresses, "Job
+    finished" and exit 0 (probed: a bar of length 10 without supports moves by 1.2e13).
+
+    A size alone does not tell: a unit load on a thin strip can bend it by 1e5 times its length in
+    a linear step, rightly.  So |U| over the model's size is compared with the largest strain (max
+    Mises over the smallest modulus in use).  Bending makes that ratio about the slenderness of the
+    thinnest part (at most 15000 on the right results probed); where round-off holds a part it is
+    1e11 or more for solids, 1e7 to 1e11 for thin beams, 1e4 to 1e8 for shells a thousandth or less
+    of their length thick, whose stresses are round-off too.  Warned: beyond 1e6, with |U| past
+    10 times the model's size and the motion the deck prescribes (a part carried along or grown
+    by heat has no stress either).  So the thinnest shells are missed.
+
+    Elements with one integration point across the thickness show no bending stress, only the
+    shear: 8e6 times it on a held S4R strip of 800 elements, 5e10 or more on loose ones; 1e9 is
+    their limit.  Stresses do not bound |U| on springs, in soft contact, in a material that flows,
+    or in such elements bent by a couple (``yields``; a held S4R strip: 1e12 times): there |U| must also exceed 1e8 times both, and without a modulus or the stresses of the whole model
+    1e10 times."""
+    u, size = entry.get("max_u"), deck["size"]
+    if not u or not size or entry.get("procedure") not in _QUASI_STATIC_PROCS:
+        return None
+    mises = entry.get("max_mises")
+    known = mises is not None and "set" not in mises and deck["young"] is not None
+    if u["value"] <= (1e10 if not known else 1e8 if deck["yields"] else 10.0) * max(size, deck["moved"]) or \
+            known and u["value"] / size <= (1e9 if deck["one_point"] else 1e6) * mises["value"] / deck["young"]:
+        return None
+    return (f"the largest |U| is {u['value'] / size:.1e} times the size of the model"
+            + (", far more than its strains can give" if known else "")
+            + ": a part of the model is not held (it can move or turn freely), and ccx does not say "
+              "so. These displacements are round-off, not a solution. Check the supports, and what "
+              "connects the parts.")
+
+
 def ccx_results_digest(job: str, instances: Sequence[dict] = (),
                        model: Optional[Tuple[int, int]] = None,
                        expanded: Optional[Dict[int, int]] = None,
@@ -68263,10 +68463,12 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
     """A digest of each step of a solved ccx job (its path without the extension), from what
     ``job.frd`` and ``job.dat`` hold, to compare with the Abaqus results:
 
-    * a *FREQUENCY step: ``frequencies`` (cycles/time); a *BUCKLE step:
+    * a *FREQUENCY step: ``frequencies`` (cycles/time), and a ``warning`` where one is 0 for a
+      negative eigenvalue (unstable_preload_warning); a *BUCKLE step:
       ``buckling_factors``, and a ``warning`` where they may not be the lowest
       (buckle_factor_warning); both from the .dat's tables;
-    * any other step, at its last increment: ``time`` (the total time, as ccx writes it);
+    * any other step, at its last increment: ``time`` (the total time, as ccx writes it); a
+      ``warning`` where a part of the model is not held (unheld_warning);
       ``max_u`` and ``max_mises``, the largest |U| and von Mises stress and their node,
       from the .frd, else from the .dat prints (with the ``set``; an ``element`` for a
       stress); ``rf``, for each *BOUNDARY target and each set printed with RF, the sum of
@@ -68321,6 +68523,11 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         if proc == "FREQUENCY" or (not proc and eigen):
             if eigen:
                 entry["frequencies"] = [r[3] for r in eigen if len(r) == 5]
+                warning = unstable_preload_warning([r[1] for r in eigen if len(r) == 5], info, next(
+                    (e["max_mises"]["value"] for e in reversed(digest)
+                     if "max_mises" in e), None), deck) if deck else None
+                if warning:
+                    entry["warning"] = warning
         elif proc == "BUCKLE" or (not proc and buckle):
             if buckle:
                 entry["buckling_factors"] = [r[1] for r in buckle if len(r) == 2]
@@ -68330,6 +68537,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         elif proc not in ("COMPLEX FREQUENCY", "STEADY STATE DYNAMICS"):
             _digest_step(entry, frd, [b for b in index if b[0] == s], final.get(s, []), info, deck,
                          keep, keep_element)
+            unheld = deck and unheld_warning(entry, deck)
+            if unheld:
+                entry["warning"] = unheld
             if "rf" in entry and s in (loaded or {}):
                 entry["rf_note"] = (f"ccx's RF leaves out the loads on the held nodes themselves "
                                     f"({loaded[s]}); Abaqus' RF contains them")
@@ -68383,14 +68593,15 @@ def format_results_digest(digest: Sequence[dict], sums: int = 3, values: int = 8
                 v = e[key]
                 lines.append(f"{head}: {len(v)} {what} " + ", ".join(g(x) for x in v[:values])
                              + (", ..." if len(v) > values else ""))
-        if "warning" in e:
-            lines.append(f"    WARNING: {e['warning']}")
+        warning = [f"    WARNING: {e['warning']}"] if "warning" in e else []
         if "frequencies" in e or "buckling_factors" in e:
+            lines += warning
             continue
         parts = [f"{label} {g(e[key]['value'])}" + (where(e[key]) if e[key]["value"] else "")
                  for key, label in (("max_u", "max |U|"), ("max_mises", "max Mises")) if key in e]
         lines.append(head + (f", time {g(e['time'])}" if "time" in e else "")
                      + (": " + "; ".join(parts) if parts else ""))
+        lines += warning
         rf = e.get("rf", [])
         sums_txt = [(f"node {r['node']}" if "node" in r else r["set"])
                     + (f" [{r['abaqus']}]" if "abaqus" in r else "")
@@ -68548,18 +68759,55 @@ def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = 
 
 
 def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
-    """ccx's own *ERROR and *WARNING lines of a run, for the end of --run's report: the
+    """ccx's own *ERROR and *WARNING messages of a run, for the end of --run's report: the
     distinct ones of each kind (``show`` at most) with how often each came."""
     if not r.messages:
         return []
-    counts = " and ".join(f"{n} {k} line{'s' if n != 1 else ''}" for k, n in r.counts.items() if n)
+    counts = " and ".join(f"{n} {k} message{'s' if n != 1 else ''}" for k, n in r.counts.items() if n)
     lines = [f"abq2ccx: ccx printed {counts}" + (f" (all its output: {r.log})" if r.log else "") + ":"]
     for kind in ("*ERROR", "*WARNING"):
         seen = [(m, n) for (k, m), n in r.messages.items() if k == kind]
-        lines += [f"  {m}" + (f"  ({n} times)" if n > 1 else "") for m, n in seen[:show]]
+        lines += [f"  {m}" + (f"  ({n} times{', with other numbers' if (kind, m) in r.varied else ''})"
+                              if n > 1 else "") for m, n in seen[:show]]
         if len(seen) > show:
-            lines.append(f"  ... and {len(seen) - show} more distinct {kind} lines")
+            lines.append(f"  ... and {len(seen) - show} more distinct {kind} messages")
     return lines
+
+
+def ccx_stop(job: str, stdout: str) -> Optional[dict]:
+    """Where a ccx run of ``job`` (its path without the extension) that did not finish stopped,
+    from its output and its .sta file: ``step``, the last one it read, all before it being
+    done; ``increments``, how many of that step's converged, ``step_time``, the time in the step
+    they reached (None without one), and ``attempts``, how many did not converge.  None if it
+    finished or read no step."""
+    steps = _CCX_STEP_RE.findall(stdout)
+    if not steps or "Job finished" in stdout:
+        return None
+    stop: dict = {"step": int(steps[-1]), "increments": 0, "step_time": None, "attempts": 0}
+    try:
+        with open(job + ".sta", encoding="ascii", errors="replace") as fh:
+            for ln in fh:               # step, increment, attempt, iterations, total time, step time, increment
+                f = ln.split()          # (an attempt that did not converge: "2U")
+                if len(f) < 7 or f[0] != steps[-1]:
+                    continue
+                if f[2].isdigit():
+                    stop.update(increments=stop["increments"] + 1, step_time=float(f[5]))
+                else:
+                    stop["attempts"] += 1
+    except (OSError, ValueError):
+        pass
+    return stop
+
+
+def _stop_text(stop: Optional[dict], reading: bool = False) -> str:
+    """ccx_stop's answer in words, to follow the reason ccx stopped; ``reading``: its cards."""
+    if not stop:
+        return ""
+    n = stop["increments"]
+    return f" (in step {stop['step']}" + (
+        ", reading its cards)" if reading else
+        f", after {n} increment{'s' if n > 1 else ''}, at step time {stop['step_time']:g})" if n else
+        ", in its first increment)" if stop["attempts"] else ")")
 
 
 def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = True,
@@ -68574,30 +68822,54 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     matrices), else 1; ``status`` as CcxRun.status (None
     if no ccx ran); ``log`` the file ccx's output streams to, <job>.ccx.log (run_ccx_job:
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
-    solved run's ccx_results_digest (``instances``, ``model``, ``loaded``), also printed unless
-    ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING lines end the report unless
+    solved run's ccx_results_digest, or that of the steps a run finished before it stopped
+    (``instances``, ``model``, ``loaded``), also printed unless
+    ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING messages end the report unless
     ``quiet``.  Warns once per executable when its version is not one the converter targets,
     and when it is not ``target``.
+    A run whose ``code`` is 1 has ``error``, the reason it gives on stderr, and one that stopped
+    in a step ``stopped`` (ccx_stop).
     ``holds`` (Converter.rotation_holds): the rotations its job's .12d must show mean-rotation
     MPCs for; those it lacks (free_rotations, ``"free_rotations"``) are reported, and make
     ``code`` 1."""
     run: dict = {"code": 1, "ccx": None, "ccx_version": None, "status": None, "log": None,
                  "results": None}
-    if not out_path.endswith(".inp"):           # ccx reads <job>.inp: another file
-        sys.stderr.write(f"abq2ccx: not running ccx on {out_path}: ccx reads only a deck named "
-                         f"<job>.inp.\n")
+
+    def fail(why: str) -> dict:
+        run["error"] = why.rstrip(".")
+        sys.stderr.write(f"abq2ccx: {why}\n")
         return run
+
+    def say_digest(head: str, before: Optional[int] = None) -> None:
+        """The results digest (of the steps before step ``before``) into run["results"], and
+        printed under ``head``."""
+        try:
+            results = ccx_results_digest(job, instances, model, expanded, loaded)
+        except Exception as exc:    # a convenience: never let it fail a solved run
+            sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
+            return
+        if before is not None:
+            results = [e for e in results if e["step"] < before]
+            if not results:
+                return
+        run["results"] = results
+        if digest and not quiet:
+            lines = format_results_digest(results)
+            named = any("abaqus" in x for e in results for x in
+                        [e.get("max_u", {}), e.get("max_mises", {})] + e.get("rf", []))
+            sys.stderr.write("\n".join([f"abq2ccx: {head}" + (
+                f"; results digest from {stem}.frd and {stem}.dat"
+                + (" (Abaqus Instance.label in brackets)" if named else "") + ":" if lines else ".")] + lines) + "\n")
+    if not out_path.endswith(".inp"):           # ccx reads <job>.inp: another file
+        return fail(f"not running ccx on {out_path}: ccx reads only a deck named <job>.inp.")
     exe, extra_env = find_ccx(override)
     given = override or os.environ.get("CCX")
     if not exe and given:
-        sys.stderr.write(f"abq2ccx: {'--ccx' if override else '$CCX'} {given} is neither an "
-                         f"executable file nor a command on PATH.\n")
-        return run
+        return fail(f"{'--ccx' if override else '$CCX'} {given} is neither an executable file nor "
+                    f"a command on PATH.")
     if not exe:
-        sys.stderr.write(f"abq2ccx: no CalculiX executable found (searched PATH and the usual "
-                         f"install folders); install ccx {' or '.join(CCX_VERSIONS)} ({CCX_INSTALL}) "
-                         f"or pass --ccx PATH.\n")
-        return run
+        return fail(f"no CalculiX executable found (searched PATH and the usual install folders); "
+                    f"install ccx {' or '.join(CCX_VERSIONS)} ({CCX_INSTALL}) or pass --ccx PATH.")
     env = dict(os.environ)
     env.update(extra_env)
     version = ccx_version(exe, env)
@@ -68633,9 +68905,8 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         r = run_ccx_job([exe, stem], cwd, env, log, timeout, None if quiet else sys.stderr,
                         head=f"{CCX_LOG_HEAD}{stem}\n".encode("utf-8", "backslashreplace"))
     except OSError as exc:
-        sys.stderr.write(f"abq2ccx: could not run ccx: {exc}\n")
         run["status"] = "failed"
-        return run
+        return fail(f"could not run ccx: {exc}")
     if log and r.log_error:
         sys.stderr.write(f"abq2ccx: cannot write {log} ({r.log_error.strerror or r.log_error}); "
                          f"ccx ran without it.\n")
@@ -68651,13 +68922,17 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         os.path.exists(job + ".12d") else []
     if free:
         run["free_rotations"] = free
+        run["error"] = "ccx left rotations the deck holds free (run.free_rotations)"
         sys.stderr.write(f"abq2ccx: {stem}.12d lists no mean-rotation MPC for {len(free)} rotation(s) "
                          f"the deck holds at step 1 ({'; '.join(free[:5])}{'; ...' if len(free) > 5 else ''}): "
                          f"ccx left them free, so its results are not the deck's (ccx 2.23 does so where a "
                          f"truss node overwrote the BC's index entry, gen3dtruss.f).\n")
+    stop = ccx_stop(job, r.stdout) if status in ("timeout", "failed") else None
+    if stop:
+        run["stopped"] = stop
     if status == "timeout":
-        sys.stderr.write(f"abq2ccx: ccx did not finish within --timeout {timeout:g} s and was "
-                         f"stopped" + (f" (its output so far: {log})" if log else "") + ".\n")
+        fail(f"ccx did not finish within --timeout {timeout:g} s and was stopped"
+             + (f" (its output so far: {log})" if log else "") + _stop_text(stop) + ".")
     elif status == "accepted":
         sys.stderr.write("abq2ccx: ccx accepted the deck, but it has no analysis step — "
                          "nothing was solved.\n")
@@ -68668,14 +68943,14 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         run["code"] = 0
     elif status == "unsolved":
         idle = ccx_unsolved_steps(r.stdout)
-        sys.stderr.write(f"abq2ccx: ccx finished, but {'steps' if len(idle) > 1 else 'step'} "
-                         f"{', '.join(map(str, idle))} set up no system of equations: ccx solved "
-                         f"nothing there, and the results are not a solution.\n")
+        fail(f"ccx finished, but {'steps' if len(idle) > 1 else 'step'} {', '.join(map(str, idle))} "
+             f"set up no system of equations: ccx solved nothing there, and the results are not a "
+             f"solution.")
     elif status == "nonfinite":
-        sys.stderr.write(f"abq2ccx: ccx finished, but its results hold NaN/Inf values (the "
-                         f"solution diverged): {ccx_nonfinite_result(job)}\n")
+        fail(f"ccx finished, but its results hold NaN/Inf values (the solution diverged): "
+             f"{ccx_nonfinite_result(job)}")
     elif status == "failed":
-        errs = [ln.strip() for ln in out.splitlines() if "*ERROR" in ln][:3]
+        errs = [m for k, m in r.messages if k == "*ERROR"][:3]
         aborts = [s.strip() for s in CCX_ABORT_SIGNS if s in out]
         # ccx 2.24 stops a diverging step of fixed increments (DIRECT) with exit code 201 and
         # no *ERROR, its last line " Divergence due to exceedance of CETOL" (or DELTMX)
@@ -68687,21 +68962,23 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
                _exit_code_text(r.returncode) if r.returncode != 0 else
                f"crash after 'Job finished' ({aborts[0]})" if aborts else
                "no 'Job finished'")
-        sys.stderr.write(f"abq2ccx: ccx did NOT finish cleanly: {why}\n")
+        deck = _deck_steps(job + ".inp") if stop else None
+        card = (deck["steps"][stop["step"] - 1].get("instead")
+                if deck and stop["step"] <= len(deck["steps"]) else None)
+        # (Converter._no_analysis: the deck stops ccx there; an *ERROR is the model's own)
+        if card is not None and not errs and r.returncode == 0:
+            fail(f"ccx stopped at step {stop['step']}, as the converted deck tells it to: "
+                 + (f"it has *NO ANALYSIS for the step's {card}, which ccx cannot do" if card else
+                    "the step has *NO ANALYSIS, for want of a procedure ccx has") + " (see the report).")
+        else:
+            reading = any(e.startswith(("*ERROR reading", "*ERROR in calinput")) for e in errs)
+            fail(f"ccx did NOT finish cleanly: {why.rstrip('.')}{_stop_text(stop, reading)}")
     else:
         run["code"] = 1 if free else 0
-        try:
-            run["results"] = ccx_results_digest(job, instances, model, expanded, loaded)
-        except Exception as exc:    # a convenience: never let it fail a solved run
-            sys.stderr.write(f"abq2ccx: could not digest the results ({type(exc).__name__}: {exc})\n")
-        if digest and not quiet and run["results"] is not None:
-            lines = format_results_digest(run["results"])
-            named = any("abaqus" in x for e in run["results"] for x in
-                        [e.get("max_u", {}), e.get("max_mises", {})] + e.get("rf", []))
-            head = f"abq2ccx: ccx solved {stem}" + (
-                f"; results digest from {stem}.frd and {stem}.dat"
-                + (" (Abaqus Instance.label in brackets)" if named else "") + ":" if lines else ".")
-            sys.stderr.write("\n".join([head] + lines) + "\n")
+        say_digest(f"ccx solved {stem}")
+    if stop and stop["step"] > 1:
+        n = stop["step"] - 1
+        say_digest(f"ccx had finished step{f's 1 to {n}' if n > 1 else ' 1'} of {stem}", stop["step"])
     if not quiet and r.messages:
         sys.stderr.write("\n".join(_ccx_messages_text(r)) + "\n")
     return run
@@ -69027,36 +69304,6 @@ def _is_stdout(path: str) -> bool:
         return False
 
 
-def _run_error(run: dict, args) -> str:
-    """Why --run failed, which run_ccx says on stderr, for --json's run.error."""
-    given = args.ccx or os.environ.get("CCX")
-    if run.get("ccx") is None:
-        return (f"{'--ccx' if args.ccx else '$CCX'} {given} is neither an executable file nor a "
-                f"command on PATH" if given else "no CalculiX executable found")
-    status = run.get("status")
-    if status == "timeout":
-        return f"ccx did not finish within --timeout {args.timeout:g} s and was stopped"
-    if status == "unsolved":
-        return "a step set up no system of equations, so ccx solved nothing there"
-    if status == "nonfinite":
-        return "the results hold NaN/Inf values (the solution diverged)"
-    if run.get("free_rotations"):
-        return "ccx left rotations the deck holds free (run.free_rotations)"
-    errors: List[str] = []
-    if run.get("log"):
-        try:
-            with open(run["log"], encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "*ERROR" in line:
-                        errors.append(line.strip())
-                        if len(errors) == 3:
-                            break
-        except OSError:
-            pass
-    return " | ".join(errors) or "ccx did not finish cleanly" + (
-        " (see run.log)" if run.get("log") else "")
-
-
 def _deck_doc(path: str, args, report: Report, conv: Optional["Converter"] = None,
               out_path: Optional[str] = None, error: Optional[str] = None) -> dict:
     """The --json object (one line) and --summary row of a deck: its counts, report and
@@ -69286,7 +69533,9 @@ def _convert_one(path: str, args) -> Tuple[int, dict]:
     if run is not None:
         doc["run"] = {k: run.get(k) for k in ("ccx", "ccx_version", "status", "log")}
         if run["code"]:
-            doc["run"]["error"] = _run_error(run, args)
+            doc["run"]["error"] = run.get("error") or "ccx did not finish cleanly"
+        if run.get("stopped"):
+            doc["run"]["stopped"] = run["stopped"]
         if run.get("free_rotations"):
             doc["run"]["free_rotations"] = run["free_rotations"]
         if shapes:
@@ -69308,7 +69557,7 @@ def _summary_row(doc: dict) -> list:
     results digest's line of the last step a solved --run reports.  Its text as UTF-8 holds
     it (_text_name), a cell starting with = + - @ (a formula to spreadsheets: the
     "--approximate: ..." of reduced physics) after an apostrophe."""
-    results = doc.get("results") or []
+    results = doc.get("results") or [] if (doc.get("run") or {}).get("status") == "solved" else []
     lines = format_results_digest(results[-1:])
     row = [doc["input"], doc["status"], doc["nodes"], doc["elements"], doc["counts"]["warnings"],
            doc["counts"]["commented_cards"], "; ".join(doc["reduced_physics"]),

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import tracemalloc
+import unittest
 import weakref
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21217,8 +21218,7 @@ def test_run_reads_ccx_output_in_any_encoding():
     # neither (0x81 is no cp1252 character, a lone 0xE9 no UTF-8) must not stop --run.  The
     # stand-in ccx is a script, as bConverged's ccx.bat is on Windows, in a folder named like
     # Program Files (x86): spaces and parentheses, which cmd.exe parses unless quoted.
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         bindir = os.path.join(d, "Program Files (x86)")
@@ -21232,6 +21232,13 @@ def test_run_reads_ccx_output_in_any_encoding():
     finally:
         shutil.rmtree(d, ignore_errors=True)
     assert code == 0
+
+
+def _skip_where_cmd_misreads_paths(folder=None):
+    """Skip a test that runs a _fake_ccx in ``folder`` (default: the temporary folder's) where
+    Windows' cmd.exe would misread a path in its .bat, which it reads in the OEM code page."""
+    if os.name == "nt" and not (sys.executable + (folder or tempfile.gettempdir())).isascii():
+        raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
 
 
 def _fake_ccx(bindir, out, then="", child=False):
@@ -21261,8 +21268,7 @@ def test_ccx_runner_stops_at_its_output_and_time_limits_with_bounded_memory():
     # ccx 2.23 can print without end (cascade's "zero coefficient on the dependent side"): held
     # in memory, its output once filled 13 GB.  run_ccx_job streams it to a log, keeps part of
     # it, and stops ccx at the log's limit (stop_at_limit) or at the time limit
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     head = A._CCX_HEAD
     A._CCX_HEAD = 10000                         # (4 MB: the text kept whole, then judge lines)
@@ -21358,11 +21364,10 @@ def test_ccx_runner_keeps_what_the_solve_judge_reads():
 
 def test_run_streams_ccx_output_to_its_log_with_a_timeout():
     # --run streams ccx's output to <job>.ccx.log and to the terminal, lists ccx's own *ERROR
-    # and *WARNING lines at the end, and stops ccx at --timeout
+    # and *WARNING messages at the end, and stops ccx at --timeout
     from contextlib import redirect_stderr, redirect_stdout
     import json
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck = os.path.join(d, "hex.inp")
@@ -21379,7 +21384,7 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
             assert fh.read() == head + out
         text = err.getvalue()
         assert code == 5 and f"its output also goes to {log}\n" + out.decode() in text, text
-        assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR line and 2 *WARNING lines (all its "
+        assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR message and 2 *WARNING messages (all its "
                              f"output: {log}):\n  *ERROR in e_c3d: nonpositive jacobian determinant\n"
                              f"  *WARNING in gen3dnor: a node normal  (2 times)\n"), text
         ccx = _fake_ccx(d, _CCX_START, "import time\ntime.sleep(120)")
@@ -21409,8 +21414,7 @@ def test_run_fails_on_a_step_that_solves_nothing():
     # every free DOF at its initial value.  --run names the step and fails.  The stand-in ccx
     # prints ccx 2.23's output for a *STATIC step and then such a step, cut down.
     from contextlib import redirect_stderr
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     out = (" STEP            1\n\n Static analysis was selected\n\n Decascading the MPC's\n\n"
            " Determining the structure of the matrix:\n number of equations\n 13\n\n"
            " STEP            2\n\n Dynamic analysis was selected\n\n Newton-Raphson iterative "
@@ -22253,7 +22257,7 @@ def test_summary_to_a_pipe_or_device_is_written_directly():
     # is written directly, without the guard and the .part
     import threading
     if os.name == "nt" or not hasattr(os, "mkfifo"):
-        return
+        raise unittest.SkipTest("no named pipes here")
     d = tempfile.mkdtemp()
     got, res = [], []
     try:
@@ -22290,8 +22294,7 @@ def test_ccx_runner_ends_with_ccx_not_with_a_process_left_holding_its_output():
     # check G4-2).  Now it waits a few seconds and kills such a process where it can tell it
     import signal
     import time
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     pid_file, child = os.path.join(d, "pid"), os.path.join(d, "child.py")
     with open(child, "w", encoding="utf-8") as fh:
@@ -22331,8 +22334,7 @@ def test_run_runs_ccx_when_its_log_cannot_be_written():
     # not run ccx")
     import contextlib
     import json
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck, log = os.path.join(d, "hex.inp"), os.path.join(d, "hex_ccx.ccx.log")
@@ -22357,8 +22359,7 @@ def test_run_timeout_is_finite_and_waited_for_in_slices():
     # --timeout inf or 5e6 raised OverflowError (code check G4-4): --timeout takes a finite
     # number, and the runner waits for ccx in slices, any limit (or none) alike
     import subprocess
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     real = subprocess.Popen.wait
     waits, runs = [], []
@@ -22471,7 +22472,7 @@ def test_file_names_that_are_not_utf8_convert():
             with open(deck, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(HEX_MODEL + "*Step\n*Static\n*Monitor, node=1, dof=1\n*End Step\n")
         except (OSError, UnicodeError):
-            return                              # the file system refuses the name (macOS)
+            raise unittest.SkipTest("the file system refuses the name (macOS)")
         code, err = _main_code([deck, "--summary", summary])
         with open(os.path.join(d, "caf\udce9_ccx.inp"), encoding="utf-8") as fh:
             head = fh.read(3000)
@@ -22511,7 +22512,7 @@ def test_ccx_runner_caps_the_files_ccx_writes():
     # capped at 50 MB before the streaming runner (code check G4-9); run_ccx_job's fsize caps
     # each file ccx writes again (POSIX: RLIMIT_FSIZE)
     if os.name != "posix":
-        return
+        raise unittest.SkipTest("no file size limit but on POSIX")
     d = tempfile.mkdtemp()
     big = os.path.join(d, "job.frd")
     ccx = _fake_ccx(d, _CCX_START, f"with open({big!r}, 'wb') as fh:\n    for _ in range(64):\n"
@@ -22534,7 +22535,7 @@ def test_crash_log_shows_the_home_folder_as_a_tilde():
     import contextlib
     home = os.path.expanduser("~")
     if len(home) < 2 or not os.path.isabs(home):
-        return
+        raise unittest.SkipTest("no home folder")
     d = tempfile.mkdtemp()
     deck = os.path.join(d, "a.inp")
     with open(deck, "w", encoding="utf-8", newline="\n") as fh:
@@ -25684,8 +25685,8 @@ def test_script_runner_shows_every_failure_and_runs_the_rest():
 
     def test_d():
         pass
-    scope = {"__name__": "__main__", "sys": sys, "test_a": test_a, "test_b": test_b, "test_c": test_c,
-             "test_d": test_d}
+    scope = {"__name__": "__main__", "sys": sys, "unittest": unittest, "test_a": test_a, "test_b": test_b,
+             "test_c": test_c, "test_d": test_d}
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         try:
@@ -32627,8 +32628,7 @@ def test_a_log_abq2ccx_did_not_write_is_kept():
 
 def test_run_keeps_a_ccx_log_it_did_not_write():
     # --run overwrote a <job>.ccx.log of another program's
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck, = _write_decks(d, hex=HEX + "*STEP\n*STATIC\n*END STEP\n")
@@ -32872,7 +32872,7 @@ def test_exit_codes_and_json_tell_the_outcomes_apart():
             with open(out_path + ".ccx.log", "w") as fh:
                 fh.write(" *ERROR reading *STEP: bad\n")
             return {"code": 1, "ccx": "ccx", "ccx_version": "2.23", "status": "failed",
-                    "log": out_path + ".ccx.log", "results": None}
+                    "log": out_path + ".ccx.log", "results": None, "error": "*ERROR reading *STEP: bad"}
         real = A.run_ccx
         A.run_ccx = fail
         try:
@@ -34970,7 +34970,7 @@ def test_validate_jobs_print_the_checks_in_order():
     import time
     import validate_with_ccx as V
     if "fork" not in multiprocessing.get_all_start_methods():
-        return                      # (the fake checks reach a worker by fork only)
+        raise unittest.SkipTest("the fake checks reach a worker by fork only")
 
     def body():
         @V.check("t_slow", "the first to start, the last to end")
@@ -35092,7 +35092,7 @@ def test_validate_bugs_exits_1_where_a_worker_process_ends():
     import multiprocessing
     import validate_with_ccx as V
     if "fork" not in multiprocessing.get_all_start_methods():
-        return                      # (the fake checks reach a worker by fork only)
+        raise unittest.SkipTest("the fake checks reach a worker by fork only")
 
     def body():
         @V.check("t_dies", "ends its worker process", bug="explicit_dashpot")
@@ -42107,11 +42107,378 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def test_digest_warns_where_a_part_is_not_held():
+    # ccx solves a model that nothing holds like any other, its zero pivot being round-off: the
+    # digest warns.  Numbers of ccx 2.23 and 2.24 runs of the kinds named; model size 10, E 1000
+    deck = {"size": 10.0, "moved": 0.0, "young": 1000.0, "yields": False, "one_point": False}
+
+    def warned(u, mises, proc="STATIC", **of):
+        entry = {"procedure": proc, "max_u": {"value": u, "node": 1}}
+        if mises is not None:
+            entry["max_mises"] = {"value": mises, "node": 1, **of.pop("at", {})}
+        return A.unheld_warning(entry, {**deck, **of})
+    for u, mises in ((1.19e13, 15.67), (3.09e10, 0.242), (1e4, 1e-9)):      # free, on a hinge, a light load
+        assert "is not held" in warned(u, mises) and "than its strains can give" in warned(u, mises)
+    assert warned(1.19e13, 15.67).startswith("the largest |U| is 1.2e+12 times the size of the model")
+    assert warned(1.19e13, 15.67, "VISCO") and warned(1.19e13, None) and warned(1.19e13, 1.0, young=None)
+    assert warned(1.19e13, 0.0, at={"set": "TIP"})
+    # thin parts, whose stress is round-off too: a B31 beam on a hinge, an S4 plate on an edge (E 2.1e5)
+    assert warned(6e10, 2.2e6, young=2.1e5) and warned(7.8e3, 450.0, size=1.0, young=2.1e5)
+    # on springs |U| is F / k: a rigid steel block (|U| 2 on a size of 0.15), a stiff one; a flowing
+    # material and the bending of S4R (no stress at its one point) alike; loose ones move farther
+    for u, mises, of in ((2.0, 0.0076, {"size": 0.15, "young": 2.1e11}), (1.2e5, 5.0, {"young": 2.1e5}),
+                         (6.6e7, 17.0, {"young": 2e5})):
+        assert warned(u, mises, yields=True, **of) is None and warned(u, mises, **of), (u, mises)
+    # S4R: loose strips and plates (max |U| 3e9, 8.3e7), and held ones under a force and under a couple
+    for u, mises, of in ((3e9, 0.11, {"size": 100.0}), (6.9e7, 0.03, {"size": 141.0}), (8.3e7, 0.012, {"size": 141.0})):
+        assert warned(u, mises, young=2.1e5, one_point=True, **of), (u, mises)
+    assert warned(6.5e7, 1732.0, size=1000.0, young=2e5, one_point=True) is None
+    assert warned(3.3e5, 5e-5, size=1000.0, young=2e5, one_point=True, yields=True) is None
+    assert warned(1.19e13, 15.67, yields=True) and warned(1e10, 1e12, yields=True) is None
+    # right: a load of 1e12; a unit load on a strip of slenderness 1e5 (|U| 1.4e5 lengths); a part
+    # carried by its supports or turned (no stress); one flying off in a dynamic step
+    for args, of in (((1e10, 1e12), {}), ((1.386e5, 6.93e10), {"size": 1.0, "young": 1e9}),
+                     ((2000.0, 7e-9), {"moved": 2000.0}), ((20.0, 1e-7), {}), ((5e8, 9.0, "DYNAMIC"), {}),
+                     ((5e8, 9.0, "DYNAMIC, EXPLICIT"), {}), ((1e8, 1.0), {"young": None}), ((1.0, 0.0), {"size": 0.0}),
+                     ((2.3e9, 5.7e16), {"young": None}), ((1e8, 0.0), {"at": {"set": "TIP"}})):
+        assert warned(*args, **of) is None, (args, of)
+    entry = {"step": 1, "procedure": "STATIC", "max_u": {"value": 1e13, "node": 4}, "warning": "x",
+             "rf": [{"set": "B", "rf": [1.0, 0.0, 0.0]}]}
+    assert A.format_results_digest([entry]) == [
+        "  step 1 *STATIC: max |U| 1e+13 at node 4", "    WARNING: x", "    sum of RF: B (1, 0, 0)"]
+    # what it reads from the deck: the nodes' box, the largest motion times the amplitude, the smallest modulus
+    with tempfile.TemporaryDirectory() as tmp:
+        def facts(text):
+            with open(os.path.join(tmp, "job.inp"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            d = A._deck_steps(os.path.join(tmp, "job.inp"))
+            return d["size"], d["moved"], d["young"]
+        use = "*SOLID SECTION, ELSET=E, MATERIAL=m\n1.\n*SOLID SECTION, ELSET=F, MATERIAL=O\n"
+        mat = (use + "*NODE\n1, 1., 0., 0.\n2, 4., 4.\n*AMPLITUDE, NAME=A\n0., 0., 1., -50.\n*MATERIAL, NAME=M\n*ELASTIC\n"
+               "200., 0.3, 0.\n100., 0.3, 900.\n*MATERIAL, NAME=O\n*ELASTIC, TYPE=ENGINEERING CONSTANTS\n"
+               "300., 20., 30., 0.1, 0.1, 0.1, 5., 5.\n5., 0.\n*STEP\n*STATIC\n*BOUNDARY, AMPLITUDE=A\n1, 1, 1, -2.\n"
+               "1, 4, 4, 9.\n2, 1, 3\n*END STEP\n")
+        assert facts(mat) == (5.0, 100.0, 20.0)
+        assert facts(mat + "*HYPERELASTIC, NEO HOOKE\n1., 0.\n") == (5.0, 100.0, None)
+        # a material no section names counts for nothing; one in a composite's layers does
+        soft = "*MATERIAL, NAME=SOFT\n*ELASTIC\n1e-6, 0.\n*DENSITY\n3.\n"
+        assert facts(mat + soft) == (5.0, 100.0, 20.0)
+        assert facts(mat + soft + "*SHELL SECTION, ELSET=G, COMPOSITE\n0.1, , SOFT\n") == (5.0, 100.0, 1e-6)
+        for card, want in (("*SPRING, ELSET=K\n1\n5.\n", True), ("*ELEMENT, TYPE=S4R, ELSET=E\n", False),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*CLOAD\n5, 3, 1.\n", False),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*CLOAD\n5, 5, 1.\n", True),
+                           ("*ELEMENT, TYPE=S4R, ELSET=E\n*RIGID BODY, NSET=N, REF NODE=1, ROT NODE=2\n", True),
+                           ("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.\n", True), ("*ELEMENT, TYPE=S4\n", False)):
+            facts(mat + card)
+            assert A._deck_steps(os.path.join(tmp, "job.inp"))["yields"] == want, card
+        assert facts("*STEP\n*STATIC\n*END STEP\n") == (0.0, 0.0, None)
+        for ext in (".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            text = fh.read()
+        facts(text)
+        assert not any("warning" in e for e in A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2)))
+        tiny = re.sub(r"(?m)^(\d+), ([\d.]+), ([\d.]+), ([\d.]+)$", r"\1, \2e-9, \3e-9, \4e-9", text)
+        free = tiny.replace("TOP, 3, 3, 0.1", "TOP, 3, 3")
+        for deck_text, modulus, want in ((free, "1e12", True), (free, "1.", False), (tiny, "1e12", False)):
+            facts(deck_text + f"*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n{modulus}, 0.\n")         # (tiny: the deck moves TOP by 0.1 itself)
+            got = A.ccx_results_digest(os.path.join(tmp, "job"), (), (12, 2))
+            assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
+
+
+def _run_with_a_fake_ccx(d, out, then="", deck=None, quiet=False, timeout=None):
+    """run_ccx on ``deck`` (text; default: the digest fixture's) as job.inp in the folder ``d``, with a
+    stand-in ccx that writes ``out`` and runs ``then`` (_fake_ccx): (run, stderr)."""
+    _skip_where_cmd_misreads_paths(d)
+    if deck is None:
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+    with open(os.path.join(d, "job.inp"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(deck)
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        # (asked for its version it runs in the caller's folder: it must leave nothing there)
+        exe = _fake_ccx(d, out, "if '-v' in sys.argv:\n    sys.exit()\n" + then)
+        run = A.run_ccx(os.path.join(d, "job.inp"), exe, quiet, timeout=timeout, model=(12, 2))
+    return run, err.getvalue()
+
+
+# what a stand-in ccx runs to leave the digest fixture's results
+_FIXTURE_RESULTS = "import shutil\n" + "".join(
+    f"shutil.copy({DIGEST_JOB + ext!r}, {'job' + ext!r})\n" for ext in (".frd", ".dat"))
+
+
+def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
+    # it named neither the step nor the time, and dropped the results of the finished steps
+    steps = b" CalculiX Version 2.23\n" + b"".join(
+        b" STEP            %d\n\n Static analysis was selected\n Determining the structure of the matrix:\n" % k
+        for k in (1, 2, 3, 4))
+    sta = ("SUMMARY OF JOB INFORMATION\n  STEP      INC     ATT  ITRS     TOT TIME     STEP TIME      INC TIME\n"
+           "     1          1     1     3  0.100000E+01  0.100000E+01  0.100000E+01\n"
+           "     4          1     1     2  0.110000E+01  0.100000E+00  0.100000E+00\n"
+           "     4          2     1U   16  0.110000E+01  0.100000E+00  0.400000E+00\n"
+           "     4          2     2     5  0.120000E+01  0.200000E+00  0.100000E+00\n")
+    files = _FIXTURE_RESULTS + "with open('job.sta', 'w') as fh:\n    fh.write({!r})\n"
+    error = b" *ERROR in nonlingeo: max. # of increments reached\n"
+    d = tempfile.mkdtemp()
+    try:
+        run, text = _run_with_a_fake_ccx(d, steps + error, files.format(sta) + "sys.exit(201)")
+        why = ("ccx did NOT finish cleanly: *ERROR in nonlingeo: max. # of increments reached (in step 4, after "
+               "2 increments, at step time 0.2)")
+        assert run["code"] == 1 and run["status"] == "failed" and run["error"] == why and f"abq2ccx: {why}\n" in text
+        assert run["stopped"] == {"step": 4, "increments": 2, "step_time": 0.2, "attempts": 1}, run
+        assert [e["step"] for e in run["results"]] == [1, 2, 3]
+        assert "abq2ccx: ccx had finished steps 1 to 3 of job; results digest from job.frd and job.dat:\n  step 1 " \
+               "*STATIC, time 1: max |U| 0.1014" in text and "step 4 *STATIC" not in text, text
+        # a --summary row shows no digest of a run that stopped
+        doc = {"input": "a", "status": "converted", "nodes": 1, "elements": 1, "reduced_physics": [], "run": run,
+               "counts": {"warnings": 0, "commented_cards": 0}, "results": run["results"]}
+        assert A._summary_row(doc)[7:9] == ["failed", None]
+        # in its first increment; while ccx reads the step's cards; at the first step, nothing to digest
+        cut = sta[:sta.index("     4 ")] + "     4          1     1U   16  0.100000E+01  0.000000E+00  0.100000E+01\n"
+        run, _ = _run_with_a_fake_ccx(d, steps + error, files.format(cut) + "sys.exit(201)")
+        assert run["error"].endswith("increments reached (in step 4, in its first increment)"), run["error"]
+        run, _ = _run_with_a_fake_ccx(d, steps + b" *ERROR reading *CLOAD. Card image:\n        *CLOAD\n",
+                                      files.format(cut) + "sys.exit(201)")
+        assert run["error"].endswith("Card image: *CLOAD (in step 4, reading its cards)"), run["error"]
+        os.remove(os.path.join(d, "job.sta"))
+        run, text = _run_with_a_fake_ccx(d, _CCX_START, "sys.exit(139)")
+        assert run["error"] == "ccx did NOT finish cleanly: exit code 139 (in step 1)" and run["results"] is None
+        assert "had finished" not in text
+        run, text = _run_with_a_fake_ccx(d, b" *ERROR: no\n", "sys.exit(201)")        # (no step read)
+        assert run["error"] == "ccx did NOT finish cleanly: *ERROR: no" and "stopped" not in run
+        # a time limit, and a step the converter wrote *NO ANALYSIS for
+        run, text = _run_with_a_fake_ccx(d, steps, files.format(sta) + "sys.stdout.flush()\nimport time\ntime.sleep(60)",
+                                         timeout=3)
+        assert run["status"] == "timeout" and run["error"].endswith("(in step 4, after 2 increments, at step time 0.2)")
+        assert len(run["results"]) == 3, text
+        with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
+            deck = fh.read()
+        at = deck.rindex("*STATIC")
+        for cards, says in (("** abq2ccx: *STATIC, RIKS: no Riks\n** *STATIC, RIKS\n** 0.1, 1.\n*NO ANALYSIS\n",
+                             "it has *NO ANALYSIS for the step's *STATIC, RIKS, which ccx cannot do"),
+                            ("** abq2ccx: Step 4 has no procedure card\n*NO ANALYSIS\n",
+                             "the step has *NO ANALYSIS, for want of a procedure ccx has")):
+            run, text = _run_with_a_fake_ccx(d, steps + b" *WARNING: no analysis option was chosen\n", files.format(cut),
+                                             deck[:at] + cards + deck[deck.index("\n", at) + 1:])
+            assert run["error"] == f"ccx stopped at step 4, as the converted deck tells it to: {says} (see the report)"
+            assert run["code"] == 1 and len(run["results"]) == 3 and "'Job finished'" not in text, text
+            # ... but an *ERROR of ccx's there, or a crash, is the reason
+            for out, then, why in ((b" *ERROR in calinput: no elastic constants\n", "sys.exit(201)", "*ERROR in calinput: no elastic"),
+                                   (b"", "sys.exit(139)", "exit code 139")):
+                run, text = _run_with_a_fake_ccx(d, steps + out, files.format(cut) + then,
+                                                 deck[:at] + cards + deck[deck.index("\n", at) + 1:])
+                assert run["error"].startswith(f"ccx did NOT finish cleanly: {why}") and why in text, run
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_validate_runs_a_deck_again_where_ccx_crashed():
+    # only in a check marked retry=True, once, with a RETRY line, and only after a crash: ccx 2.23
+    # crashes at random on Windows.  A crash at every try, an *ERROR and an exit code of ccx's own fail
+    import types
+    import validate_with_ccx as V
+
+    def run(code, out="", stopped=None):
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="", stopped=stopped)
+    for r, windows, says in ((run(-11), False, "exit code -11"), (run(0xC0000005), True, "access violation"),
+                             (run(-1073741819), True, "access violation"), (run(3), True, "exit code 3"),
+                             (run(201), False, None), (run(201), True, None), (run(0), True, None), (run(3), False, None),
+                             (run(-11, " *ERROR in x"), False, None), (run(-11, "Job finished"), False, None),
+                             (run(-9, stopped="time"), False, None)):
+        got = V.ccx_crash(r, windows)
+        assert (got is None) == (says is None) and (says or "") in (got or ""), (vars(r), windows, got)
+    crash, good, bad = run(-11 if os.name != "nt" else 0xC0000005, " STEP 1\n Dynamic analysis\n\n"), run(0, "ok"), run(201)
+    saved = V.ccx_job
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = os.path.join(tmp, "a_deck.inp")
+        with open(inp, "w", encoding="utf-8") as fh:
+            fh.write("*NODE\n")
+
+        def tried(retry, *runs):
+            """(status, runs made, printed lines) of a check that runs a deck, ccx ending as ``runs``"""
+            left, seen = list(runs), []
+            for r in runs:
+                r.status = lambda job, r=r: "solved" if r is good else "failed"
+            V.ccx_job = lambda *a, **k: left.pop(0)
+
+            def func(ccx, env, folder, shared):
+                d, status, _ = V.run_ccx(ccx, env, inp)
+                shutil.rmtree(d)
+                seen.append(status)
+                return 0 if status == "solved" else 1
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                failures, _ = V.run_check(V.Check("fake", "", func, (), None, (), retry), "ccx", {}, tmp, {})
+            assert failures == (seen != ["solved"]) and not V.RETRY
+            return seen[0], len(runs) - len(left), out.getvalue()
+        try:
+            status, n, text = tried(True, crash, good)
+            assert (status, n) == ("solved", 2) and text.startswith("RETRY  a_deck: ccx crashed (exit code ") and \
+                text.endswith("; its last line: Dynamic analysis); run once more: solved\n"), text
+            status, n, text = tried(True, crash, crash, good)
+            assert (status, n) == ("failed", 2) and "run once more: failed (exit code " in text, text
+            for args in ((False, crash, good), (True, bad, good), (True, good, good)):
+                status, n, text = tried(*args)
+                assert (status, n, text) == ("solved" if args[1] is good else "failed", 1, ""), (args, text)
+        finally:
+            V.ccx_job = saved
+    assert [c.name for c in V.CHECKS if c.retry] == ["abaqus_static_dashpot"]
+
+
+def test_ccx_keywords_that_the_list_lacked_pass():
+    # ccx 2.23 and 2.24 read both (calinput.f); they were commented out as unknown
+    body, _, rep = convert_str(HEX + STEEL + "*Step\n*Static\n*End Step\n*Random Field\n1., 1.\n*Use Refined Mesh\n")
+    assert "\n*RANDOM FIELD\n1., 1.\n" in body and "\n*USE REFINED MESH" in body and "unknown" not in rep.text()
+    assert "** *BOUNDARYF" in convert_str(HEX + STEEL + "*BoundaryF\n1, 1\n*Step\n*Static\n*End Step\n")[0]
+
+
+@_keeps_ccx_caches
+def test_run_verdicts():
+    # what --run makes of each way a ccx run can end, with a stand-in ccx: the status, the exit code
+    # and what stderr and run["error"] say
+    head = b" CalculiX Version 2.23\n"
+    solved = head + b"".join(b" STEP            %d\n Determining the structure of the matrix:\n" % k for k in (1, 2, 3, 4)) \
+        + b" Job finished\n"
+    nan = _FIXTURE_RESULTS + ("s = open('job.dat').read()\nopen('job.dat', 'w').write(s.replace("
+                              "'-2.400000E+01', '          NaN'))\n")
+    matrices = ("open('job.sti', 'w').write('1 1 2.0\\n1 2 -1.0\\n')\nopen('job.mas', 'w').write('1 1 1.0\\n')\n"
+                "open('job.dof', 'w').write('1.1\\n2.1\\n')\n")
+    mesh = "*NODE\n1, 0., 0., 0.\n"
+    for name, out, then, deck, status, code, says in (
+            ("solved", solved, _FIXTURE_RESULTS, None, "solved", 0,
+             "abq2ccx: ccx solved job; results digest from job.frd and job.dat:\n  step 1 *STATIC, time 1: max |U| 0.1014"),
+            ("nan", solved, nan, None, "nonfinite", 1, "ccx finished, but its results hold NaN/Inf values (the solution "
+             "diverged): job.dat: forces (fx,fy,fz) for set RP and time 0.1000000E+01: 9 0.000000E+00 0.000000E+00 NaN"),
+            ("mesh only", head + b" Job finished\n", "", mesh, "accepted", 0,
+             "ccx accepted the deck, but it has no analysis step"),
+            ("matrices", _CCX_START, matrices, mesh, "matrices", 0, "ccx wrote the matrices of the matrix generation "
+             "step, job.sti, job.mas, job.dof (2 rows), and stopped there"),
+            ("unsolved", head + b" STEP            1\n Job finished\n", "", mesh, "unsolved", 1,
+             "ccx finished, but step 1 set up no system of equations: ccx solved nothing there"),
+            ("crash at the end", solved + b" free(): invalid pointer\n", _FIXTURE_RESULTS, None, "failed", 1,
+             "ccx did NOT finish cleanly: crash after 'Job finished' (free():)"),
+            ("no end", _CCX_START, "", mesh, "failed", 1, "ccx did NOT finish cleanly: no 'Job finished' (in step 1)")):
+        with tempfile.TemporaryDirectory() as d:
+            run, text = _run_with_a_fake_ccx(d, out, then, deck)
+        assert (run["status"], run["code"]) == (status, code) and says in text, (name, run, text)
+        assert ("error" in run) == bool(code) and (not code or says in run["error"]), (name, run)
+        assert (run["results"] is not None) == (name == "solved") and "stopped" not in run or name == "no end", (name, run)
+    # a rotation the deck holds that ccx left free: solved, but not the deck
+    with tempfile.TemporaryDirectory() as d:
+        _skip_where_cmd_misreads_paths(d)
+        with open(os.path.join(d, "job.inp"), "w", encoding="utf-8") as fh:
+            fh.write(mesh)
+        exe = _fake_ccx(d, solved, "if '-v' not in sys.argv:\n    open('job.12d', 'w').write('nothing\\n')")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            run = A.run_ccx(os.path.join(d, "job.inp"), exe, False, holds={1: ("B", ((6, (0.0, 0.0, 1.0)),))})
+        assert (run["status"], run["code"], run["free_rotations"]) == ("solved", 1, ["node 1 DOF 6"]), run
+        assert "job.12d lists no mean-rotation MPC for 1 rotation(s) the deck holds at step 1 (node 1 DOF 6)" in \
+            err.getvalue() and run["error"] == "ccx left rotations the deck holds free (run.free_rotations)"
+        # a ccx newer than the versions known: said once
+        exe = _fake_ccx(d, solved.replace(b"2.23", b"2.99"))
+        A._ccx_versions.pop(exe, None)
+        for times in (1, 0):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                run = A.run_ccx(os.path.join(d, "job.inp"), exe, True, target="2.24")
+            assert run["ccx_version"] == "2.99" and run["status"] == "solved"
+            assert err.getvalue().count("is ccx 2.99, newer than the versions") == times, err.getvalue()
+
+
+def test_ccx_messages_with_the_lines_they_go_on_in():
+    # ccx names the card at fault, the element or the reason in indented lines after its *ERROR or
+    # *WARNING line: read as one message (the texts of ccx 2.23 and 2.24)
+    out = (" *ERROR reading *CLOAD. Card image:\n        *CLOAD,AMPLITUDE=NOPE\n\n"
+           " *WARNING reading *STATIC:\n          the minimum increment    0.0     \n          is changed\n"
+           "          to    1.0E-006\n Static analysis was selected\n"
+           " *ERROR in calinput: no material was assigned\n        to element           2\n"
+           " *ERROR in calinput: no material was assigned\n        to element           3\n"
+           " *WARNING in cascade: zero coefficient\n dependent node: 5\n"
+           " *WARNING in long: x\n" + "        more and more\n" * 60 + " *ERROR in the last line")
+    s = A._CcxStream("stdout")
+    for ln in out.splitlines(keepends=True):
+        s.add(ln)
+    r = A.CcxRun(1, None, None, 0.0, (s, A._CcxStream("stderr")), A._CcxLog(None, 1, None))
+    keys = [m for _, m in r.messages]
+    assert keys[:4] == ["*ERROR reading *CLOAD. Card image: *CLOAD,AMPLITUDE=NOPE",
+                        "*WARNING reading *STATIC: the minimum increment 0.0 is changed to 1.0E-006",
+                        "*ERROR in calinput: no material was assigned to element 2",
+                        "*WARNING in cascade: zero coefficient"], keys
+    assert keys[4] == "*WARNING in long: x" + " more and more" * 8 and keys[5:] == ["*ERROR in the last line"]
+    assert r.counts == {"*ERROR": 4, "*WARNING": 3} and s.text() == out
+    text = A._ccx_messages_text(r)
+    assert text[0] == "abq2ccx: ccx printed 4 *ERROR messages and 3 *WARNING messages:"
+    assert text[2] == "  *ERROR in calinput: no material was assigned to element 2  (2 times, with other numbers)"
+    # an *ERROR after 100 distinct warnings is kept
+    s = A._CcxStream("stdout")
+    for k in range(150):
+        s.add(f" *WARNING reading *NORMAL: node {k}\n")
+    s.add(" *ERROR reading *CLOAD: nonexistent amplitude\n")
+    r = A.CcxRun(201, None, None, 0.0, (s, A._CcxStream("stderr")), A._CcxLog(None, 1, None))
+    assert len(r.messages) == 101 and ("*ERROR", "*ERROR reading *CLOAD: nonexistent amplitude") in r.messages
+    # --run's verdict names the card too
+    d = tempfile.mkdtemp()
+    try:
+        _skip_where_cmd_misreads_paths(d)
+        exe = _fake_ccx(d, _CCX_START + b" *ERROR reading *CLOAD. Card image:\n        *CLOAD,AMPLITUDE=NOPE\n\n",
+                        "sys.exit(201)")
+        with open(os.path.join(d, "deck.inp"), "w", encoding="utf-8") as fh:
+            fh.write("*NODE\n1, 0., 0., 0.\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            A.run_ccx(os.path.join(d, "deck.inp"), exe, True, digest=False)
+        assert "ccx did NOT finish cleanly: *ERROR reading *CLOAD. Card image: *CLOAD,AMPLITUDE=NOPE" in err.getvalue()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_digest_warns_of_negative_eigenvalues_under_a_preload():
+    # ccx gives a mode with a negative eigenvalue the frequency 0, like a rigid-body mode's
+    held, free = {"perturbation": True, "held": {1: {1, 2, 3}}}, {"perturbation": True, "held": {}}
+    column = {"size": 10.1, "young": 1000.0, "density": 1.0}       # E 1000, length 10, stress 7
+    steel = {"size": 10.1, "young": 2.1e5, "density": 7.85e-9}
+
+    def warn(values, info=held, stress=7.0, deck=column):
+        return A.unstable_preload_warning(values, info, stress, deck)
+    text = warn([-0.0469, -0.0469, 9.87, 9.87])                    # 13 % above its buckling load
+    assert text.startswith("modes 1, 2, shown with the frequency 0, have a negative eigenvalue (-0.0469 rad^2/time^2)")
+    assert "above a buckling load" in text
+    # only the unstable modes asked for; no mode 100 times beyond (far above the buckling load)
+    assert warn([-0.0469]).startswith("mode 1, shown") and warn([-0.31, -0.31, 2.5, 9.4, 24.0]).startswith("modes 1, 2")
+    assert "nothing holds" not in text and "or turns over the body, which nothing holds" in warn([-0.12, -0.12, 4.4], free)
+    # beside one, a rigid-body mode's round-off is not counted, with a body set free too
+    assert warn([-0.12, -0.12, -7e-9, 5e-3, 4.4], free).startswith("modes 1, 2, ")
+    # round-off of rigid-body modes (ccx 2.23 and 2.24), of either sign and in any order, one to six of
+    # them, with a flexible mode in the list or not, after a loaded step or none
+    six = [-0.0065, -0.0044, -0.00047, 0.0056, 0.0092, 0.015]
+    for stress in (None, 0.0, 1e-9, 1.0, 100.0):
+        for values in (six, six + [1.3e11], six[:1], six[1:4], six[2:], [-0.00047, 0.015, 1.3e11], [-0.0084, 0.032, 2e10]):
+            for info in (held, free):
+                assert warn(values, info, stress, steel) is None, (values, stress)
+    assert warn([-7.2e-10, 6.9e-10, 2.9e-8, 1.3e5], free, 1e6, {"size": 10.1, "young": 2.1e11, "density": 7850.0}) is None
+    # a stable one; no preload; no step before; no density
+    for args in (([2.7, 40.0],), ([],), ([-0.0469, 9.87], {"perturbation": False, "held": {1: {1}}}),
+                 ([-0.0469, 9.87], None), ([-0.0469, 9.87], held, None),
+                 ([-0.0469, 9.87], held, 7.0, {**column, "density": None})):
+        assert warn(*args) is None, args
+    with tempfile.TemporaryDirectory() as tmp:
+        for ext in (".inp", ".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(os.path.join(tmp, "job.dat"), encoding="utf-8") as fh:
+            dat = fh.read()
+        with open(os.path.join(tmp, "job.dat"), "w", encoding="utf-8") as fh:
+            fh.write(dat.replace("1   0.6168503E+04   0.7853982E+02   0.1250000E+02   0.0000000E+00",
+                                 "1  -0.6168503E+04   0.0000000E+00   0.0000000E+00   0.7853982E+02"))
+        with open(os.path.join(tmp, "job.inp"), "a", encoding="utf-8") as fh:
+            fh.write("*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1e4, 0.\n*DENSITY\n1.\n")
+        d = A.ccx_results_digest(os.path.join(tmp, "job"))
+    assert d[1]["frequencies"] == [0.0, 30.25] and d[1]["warning"].startswith("mode 1, shown with the frequency 0")
+    lines = A.format_results_digest(d[1:2])
+    assert lines[0].endswith("2 frequencies (cycles/time) 0, 30.25") and lines[1].startswith("    WARNING: mode 1")
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = []
+    failed, skipped = [], []
     for fn in tests:
         try:
             need = [n for n, p in inspect.signature(fn).parameters.items()
@@ -42121,12 +42488,16 @@ if __name__ == "__main__":
                                      "this file as a script)")
             fn()
             print(f"PASS  {fn.__name__}")
+        except unittest.SkipTest as exc:
+            skipped.append(fn.__name__)
+            print(f"SKIP  {fn.__name__}: {exc}")
         except (Exception, SystemExit) as exc:       # any failure: the next test still runs
             failed.append(fn.__name__)
             encoding = sys.stdout.encoding or "utf-8"       # (a cp1252 console or redirect)
             text = f"FAIL  {fn.__name__} ({type(exc).__name__})\n{traceback.format_exc()}"
             print(text.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
-    print(f"\n{len(tests) - len(failed)}/{len(tests)} passed")
+    print(f"\n{len(tests) - len(failed) - len(skipped)}/{len(tests)} passed"
+          + (f", {len(skipped)} skipped" if skipped else ""))
     if failed:
         print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
