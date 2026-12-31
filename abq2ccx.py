@@ -18692,7 +18692,8 @@ class _Mesh:
                                  f"lack it: {why}." + (
                                      " Where the surfaces slide at one known speed in steady-state steps, give that speed "
                                      "there (probed: the heat within 3 % in most runs, but up to 2.7 times too large with "
-                                     "increments that cross half an element); most transient steps stopped with it. -1 (the "
+                                     "increments that cross half an element; heat is then made wherever there is contact pressure, "
+                                     "also where and while the surfaces do not slide); most transient steps stopped with it. -1 (the "
                                      "speed from the motion) is not written: runs stopped or came out several times too "
                                      "hot with it." if why.endswith("given") else ""), once=True)
                 self._reduces("*GAP HEAT GENERATION (no friction heat in ccx)")
@@ -18701,6 +18702,10 @@ class _Mesh:
                                  "velocities, which swing (probed: no heat in a step's first increment, up to 2.3 times too "
                                  "much at the end of transient steps, and runs that stop). Check the heat against friction "
                                  "force times speed.", once=True)
+            else:
+                self.report.note(f"*GAP HEAT GENERATION of interaction {si} with a slip rate: ccx makes friction heat at "
+                                 f"that speed wherever there is contact pressure, also where and while the surfaces do not "
+                                 f"slide (probed: a step that only presses made as much as the sliding one).", once=True)
         if len(rec) > 1 and all(rec[:2]):
             return self.passthrough(b)
         return [emit_keyword(b.keyword, b.params), f"{short_real(eta, 12)}, {short_real(share, 12)}" +

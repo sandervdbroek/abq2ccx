@@ -42245,6 +42245,10 @@ def test_gap_heat_generation_without_a_slip_rate_makes_no_heat():
             assert got == want and flagged and "no friction heat in ccx" in text, (data, proc)
     # the speed on the card: ccx makes the heat, but not node to surface or in an uncoupled step
     assert run("1., 0.5, 2.\n")[:2] == ([1., 0.5, 2.], False) and run(", , 2.\n", proc=transient)[:2] == ([1., 0.5, 2.], False)
+    # ... at that speed also where nothing slides: a note
+    said = "also where and while the surfaces do not slide"
+    assert all(said in run("1., 0.5, 2.\n", proc=p)[2] for p in (COUPLED_STEADY, transient)) and said in run()[2]
+    assert said not in run("1., 0.5, 2.\n", mu="0.,")[2] and said not in run("1., 0.5, -1.\n")[2]
     assert run("1., 0.5, 2.\n", pair="")[1] and run("1., 0.5, 2.\n", proc="*Uncoupled Temperature-displacement, deltmx=10.")[1]
     got, flagged, text = run("1., 0.5, -1.\n")
     assert got == [1., 0.5, -1.] and not flagged and "a negative slip rate" in text

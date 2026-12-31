@@ -57,8 +57,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   reduced physics, in every coupled temperature-displacement step with friction, also friction by
   `*CHANGE FRICTION`; on node-to-surface pairs and in uncoupled steps ccx makes none even with a
   rate. A rate on the card is kept: where surfaces slide at one known speed it gives the heat
-  (0.4896 for 0.4868), though most transient steps stopped with it on meshes. -1, the rate from the motion, is not written: no heat in a step's first
-  increment, transient runs stopped or ended up to 2.3 times too hot, and 22 of 114 short steady-state
+  (0.4896 for 0.4868), though most transient steps stopped with it on meshes. ccx then makes heat
+  wherever there is contact pressure, also where and while nothing slides (a note says so). -1, the
+  rate from the motion, is not written: no heat in a step's first increment, transient runs stopped or ended up to 2.3 times too hot, and 22 of 114 short steady-state
   slides were off or stopped. Abaqus' defaults 1 and 0.5 are written where they are blank or the data line
   is missing (ccx stopped). New check `friction_heat`.
 * **`*GAP CONDUCTANCE, USER`.** Passed through until now; a stock ccx sets no conductance with it
