@@ -42175,6 +42175,31 @@ def test_lines_on_empty_sets_go_before_the_post_passes():
     assert not conv.reduced_physics and "no load survives" not in " ".join(rep.text().split())
 
 
+def _first_terms_and_conditions(body):
+    """The DOFs *EQUATIONs eliminate, and those with a *BOUNDARY on a node number, of a converted deck."""
+    deck = A.EmittedDeck(body.splitlines())
+    first, held = set(), set()
+    for c in deck.cards:
+        if c.keyword == "EQUATION":
+            rows = [[x.strip() for x in ln.split(",") if x.strip()] for ln in c.data]
+            first |= {(int(b[0]), int(b[1])) for a, b in zip(rows, rows[1:]) if len(a) == 1}
+        elif c.keyword == "BOUNDARY":
+            held |= {(int(f[0]), d) for f in ([x.strip() for x in ln.split(",")] for ln in c.data) if f[0].isdigit()
+                     for d in range(int(f[1]), int(f[2] or f[1]) + 1)}
+    return first, held
+
+
+def test_conditions_on_equation_dofs_passed_on_twice():
+    # node 9's condition goes to node 6 (its equation then holds it), and node 6's to node 3: the first one too (validated:
+    # equation_conditions_settled; a condition on an eliminated DOF stops ccx or, lost with an OP=NEW, holds nothing)
+    import validate_with_ccx as V
+    body, conv, _ = convert_str(V.settle_cases()["chain"][0])
+    first, held = _first_terms_and_conditions(body)
+    assert not first & held and first == {(12, 3), (9, 3), (6, 2)} and not conv.reduced_physics
+    assert all("\n3, 1, 1" in _step(body, k) and "\n6, 2" not in _step(body, k).split("*CLOAD")[0] for k in (1, 2, 3))
+    assert "\n3, 1, 1, 0.001\n" in _step(body, 3)
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

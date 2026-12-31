@@ -27842,6 +27842,18 @@ def ghost_deck(kind, ghost=True):
     return text.replace("*SOLID SECTION", sets + "*SOLID SECTION", 1).replace("*STEP\n", line + "*STEP\n", 1)
 
 
+def settle_cases():
+    """name -> (deck, the same model without what the equations' order or their BCs did to it, on settle_deck)."""
+    def zero(*dofs):
+        return [f"{n}, {d}, {d}" for n, d in dofs]
+    first, others = (12, 3), [(9, 3), (6, 2), (3, 1)]
+    return {
+        # one DOF tied to three, one of them held in each step: a condition passed on twice
+        "chain": (settle_deck([[(*first, 1.0), (*k, -1.0)] for k in others],
+                              [zero(others[0]), zero(others[1]), ["3, 1, 1, 0.001"]]),
+                  settle_deck([], [zero(first, *others)] * 2 + [[x + ", 0.001" for x in zero(first, *others)]]))}
+
+
 def twin_check(name, cases, tmp, shared, count=2):
     """Each deck of ``cases`` (name -> (deck, twin)) solved, without reduced physics, with its twin's displacements (and factors)."""
     bad, text = 0, []
@@ -27862,6 +27874,12 @@ def twin_check(name, cases, tmp, shared, count=2):
         text.append(f"{kind} {max(errs, default=math.inf):.1e}")
     print(f"{'FAIL' if bad else 'PASS'}  {name}: the largest difference from the twin deck, of the largest value: {', '.join(text)}")
     return 1 if bad else 0
+
+
+@check("equation_conditions_settled", "conditions on *EQUATION DOFs whatever the equations' order: one passed on twice, "
+       "vs a twin deck")
+def check_equation_conditions_settled(ccx, env, tmp, shared):
+    return twin_check("equation_conditions_settled", settle_cases(), tmp, shared)
 
 
 @check("empty_set_lines_first", "a line on an empty node set, element set or surface keeps no post-pass from its work: trusses with a "

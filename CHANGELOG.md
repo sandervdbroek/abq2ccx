@@ -21,6 +21,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   left out as before, but it could keep the converter from repairing the rest of the deck: wrong
   prescribed displacements beside trusses, equations missed after `OP=NEW`, a crash of CalculiX
   after a `*BUCKLE` step. A `*MODEL CHANGE` for a contact pair whose surface is empty is left out too.
+* **The order of equations matters less.** Boundary conditions on nodes that several `*EQUATION`s
+  tie together could be lost, or stop CalculiX, depending on the order in which the equations and
+  their terms are written.
 
 ### Details
 
@@ -41,6 +44,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   `empty_set_lines_first`.
 * **`*MODEL CHANGE, TYPE=CONTACT PAIR`** on a pair whose surface is left out for want of members goes
   with it; ccx stopped ("contact pair does not exist").
+* **Conditions on `*EQUATION` DOFs.** Where every DOF of an equation has a condition in some step, a
+  condition moves to another DOF of it. That DOF may now be freed in its turn by a later equation,
+  and takes both conditions on; before, the first one was lost silently (a displacement 2.4e-2 off,
+  the largest 1e-2) or ccx stopped with "dependent side of a MPC and a SPC" (exit 201). 6 of 3000
+  random decks had it. Check `equation_conditions_settled`.
 
 ## 1.9.0 (December 2026)
 

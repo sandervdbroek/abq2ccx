@@ -60234,8 +60234,9 @@ class _PostPasses:
             so the equation holds it there; with ``move``, a DOF ``j`` of it (they hold ``j``
             instead, at zero) where every such step holds them all at zero but ``j``, which
             some leave free ('crossed' holds): the equation and the others' zeros make k = 0
-            and j = 0 the same constraint there."""
-            if k not in spc or k[0] in transformed or k in busy or k in taken_too or \
+            and j = 0 the same constraint there.  A DOF that another one's BCs went to has them
+            too (``steps``), and they go on with its own (``home``)."""
+            if k not in spc and k not in released.values() or k[0] in transformed or k in busy or k in taken_too or \
                     k in released or k in accepted:
                 return None
             hit = [a for a in steps if k in a]
@@ -60477,8 +60478,11 @@ class _PostPasses:
                 # values the equation satisfies (or at zero but one, which holds ``rel``'s BC
                 # instead): its BCs go and the equation holds it there (the same state); the
                 # steps that free it keep the tie
-                released[rel] = release_to(rel, core)
-                taken.add(released[rel])
+                to = released[rel] = release_to(rel, core)
+                taken.add(to)
+                for a in steps if to != rel else ():    # (``to`` is held where ``rel`` was)
+                    if rel in a:
+                        a.setdefault(to, (0.0, a[rel][1]))
                 if rel in held:                     # (its BCs hold that one now)
                     held = held | {released[rel]}
                 accept(rel, 0, res, glob)
@@ -60638,7 +60642,14 @@ class _PostPasses:
         swap: Dict[int, List[str]] = {}
 
         def lines_of(k: Tuple[int, int]) -> List[int]:
-            return [writes[k]] + more_writes.get(k, [])
+            return ([writes[k]] if k in writes else []) + more_writes.get(k, [])
+
+        def home(k: Tuple[int, int]) -> Tuple[int, int]:
+            """The DOF that has released DOF ``k``'s BCs in the end (``k``: none, they go)."""
+            to = released[k]
+            while to != k and to in released:
+                to = k if released[to] == to else released[to]
+            return to
         for j in sorted({j for k in released for j in lines_of(k)}):
             f = fields(j)
             d1 = int(f[1])
@@ -60646,16 +60657,16 @@ class _PostPasses:
             tail = "".join(", " + x for x in f[3:])
             gone = sorted(k for k in released if j in lines_of(k))
             swap[j] = [f"** abq2ccx: no BC on node {n} DOF {d} here: the *EQUATION holds it "
-                       f"(its other DOFs are held)" if released[(n, d)] == (n, d) else
-                       f"** abq2ccx: the BC on node {n} DOF {d} given to node {released[(n, d)][0]} "
-                       f"DOF {released[(n, d)][1]}: the *EQUATION holds it at zero from there"
+                       f"(its other DOFs are held)" if home((n, d)) == (n, d) else
+                       f"** abq2ccx: the BC on node {n} DOF {d} given to node {home((n, d))[0]} "
+                       f"DOF {home((n, d))[1]}: the *EQUATION holds it at zero from there"
                        for n, d in gone[:3]]
             for n in dict.fromkeys(nodes_of(f[0])):
                 keep = [d for d in range(min(d1, d2), max(d1, d2) + 1) if (n, d) not in gone]
                 for a, b in zip([d for d in keep if d - 1 not in keep],
                                 [d for d in keep if d + 1 not in keep]):
                     swap[j].append(f"{n}, {a}, {b}{tail}")
-            swap[j] += [f"{m}, {e}, {e}{tail}" for k in gone for m, e in [released[k]] if (m, e) != k]
+            swap[j] += [f"{m}, {e}, {e}{tail}" for k in gone for m, e in [home(k)] if (m, e) != k]
         if any(k != to for k, to in released.items()):
             self.report.note("*EQUATION whose DOFs are held in different steps: a DOF's *BOUNDARY "
                              "(at zero) moved onto the equation's DOF the step leaves free, the "
