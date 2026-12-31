@@ -10902,8 +10902,10 @@ class BaseMotionEnds:
         spoils = self._spoils(i, got)
         if spoils:
             if every and not self._spoils(i, every, kw == "FREQUENCY"):
-                got = every
-            elif kw == "FREQUENCY" or not self.sits or self._spoils(i, got, by_place=True):
+                got, spoils = every, set()
+            elif self.sits and kw != "FREQUENCY":
+                spoils = self._spoils(i, got, by_place=True)
+            if spoils:
                 self.spoiling[i] = min(spoils)
                 # (``got`` stays where the SPCs that change places with an *MPC card's are in no later motion's direction)
                 got = set()

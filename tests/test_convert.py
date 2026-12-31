@@ -8731,6 +8731,11 @@ def test_base_motion_with_an_mpc_card_between_the_supports():
                 assert (BASE_FLAG in reduced, BASE_LATE.format(5) in text) == (held, held), (head, line, last)
                 assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
                     "DOF 2 as given" in text and "step 5 after a *BASE MOTION" not in text, (head, line)
+        # the warning names the later step that the base motion of 0 would harm, not one before it in another direction
+        start = model + "*Boundary\n" + first + card + "*Boundary\n" + others + bent.format("") + freq.format("") + base.format("1.", 2, "ACCELERATION")
+        text = _base_run(start + static.format("*Boundary, op=NEW\n1, 2, 2, 0.01\n" + first.replace("1, 2, 2\n", "") + others) +
+                         base.format("1.", 3, "DISPLACEMENT") + base.format("1.", 1, "DISPLACEMENT"), ver)[2]
+        assert BASE_LATE.format(6) in text and BASE_LATE.format(5) not in text, text
 
 
 def test_base_motion_in_place_only_behind_whole_blocks_of_supports():

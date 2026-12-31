@@ -33,6 +33,12 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **The warning on a step that keeps CalculiX's old supports after a `*BASE MOTION`** names the later
   step before which a `*FREQUENCY` step helps. For a `*FREQUENCY` step that releases a support it also
   says that static steps after it can still hold that support, not only the steps that use its modes.
+* **Still not warned about.** CalculiX can move the model wrongly in a `*BASE MOTION` step, without a
+  message, where an `OP=NEW` since the last `*FREQUENCY` step added, released or reordered supports
+  (with trusses, shells, beams, plane strain or quadratic plane elements, repeating them can be enough),
+  and in plane stress and axisymmetric models with springs after any `OP=NEW`, or where a static step
+  follows a `*FREQUENCY` step that is the first step. The base motion step right behind its
+  `*FREQUENCY` step is right.
 
 ## 1.9.0 (December 2026)
 
