@@ -5207,10 +5207,11 @@ def test_section_as_rectangle_of_the_same_stiffness():
     live = _live(body)
 
     def after(card, k=1):
-        i = next(i for i, x in enumerate(live) if x.startswith(card))
+        first = live.index("*MATERIAL, NAME=ABQ2CCX_RECT_GENERAL")
+        i = next(i for i, x in enumerate(live) if i > first and x.startswith(card))
         return [float(x) for x in ",".join(live[i + 1:i + 1 + k]).split(",") if x.strip()]
     e1, e2, e3, n1, n2, n3, g1, g2, g3 = after("*ELASTIC, TYPE=ENGINEERING CONSTANTS", 2)
-    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION") and "SECTION=RECT" in x)
+    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION") and "ABQ2CCX_RECT_GENERAL" in x)
     a, b = (float(x) for x in live[i + 1].split(","))
     n1 = [float(x) for x in live[i + 2].split(",")]
     axes = after("*ORIENTATION")
@@ -5225,10 +5226,10 @@ def test_section_as_rectangle_of_the_same_stiffness():
     assert "*BEAM GENERAL SECTION" not in conv.reduced_physics and "S and E are those of the rectangle" in rep.text()
     # without NLGEOM it is U1 where a Poisson's ratio gives G J, else the rectangle again
     assert "TYPE=U1\n" in convert_str((deck % "NO").replace("2.e5, 4.e5\n", "2.e5, 5.4e5\n"))[0]
-    for approx in (False, True):                                # (exact, so before an [APPROX] U1)
+    for approx in (False, True):    # (--approximate: U1, exact in bending, though its torsion is not)
         body, conv, _ = convert_str((deck % "NO").replace("2.e5, 4.e5\n", "2.e5, 2.5e5\n"), approximate=approx)
-        assert "TYPE=U1" not in body and "MATERIAL=ABQ2CCX_RECT_GENERAL, SECTION=RECT" in body
-        assert not any("approximate" in x for x in conv.reduced_physics)
+        assert ("TYPE=U1\n" in body) == approx
+        assert ("MATERIAL=ABQ2CCX_RECT_GENERAL, SECTION=RECT" in body) != approx
 
 
 def test_section_as_rectangle_open_curved_or_yielding():
@@ -5244,7 +5245,7 @@ def test_section_as_rectangle_open_curved_or_yielding():
     body, conv, rep = convert_str(deck, approximate=True)
     p = A.i_section(0.1, 0.2, 0.1, 0.1, 0.01, 0.01, 0.008)
     live = _live(body)
-    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION"))
+    i = next(i for i, x in enumerate(live) if x.startswith("*BEAM SECTION, ELSET=B,"))
     a, b = (float(x) for x in live[i + 1].split(","))
     g = float(live[next(i for i, x in enumerate(live) if x.startswith("*ELASTIC, TYPE=ENG")) + 2])
     assert abs(g * a * b / (0.44 * 2.1e11 / 2.6 * p.area) - 1.) < 1e-9
@@ -5253,15 +5254,81 @@ def test_section_as_rectangle_open_curved_or_yielding():
     flat = (U1_PLANAR + U1_STEP).replace("*Step", "*Step, nlgeom=YES")
     body, conv, _ = convert_str(flat)
     assert "SECTION=RECT, ORIENTATION=ABQ2CCX_RECT_AXES" in body and not conv.reduced_physics
-    # Abaqus' cubic beams become 3-node ones
-    body, conv, _ = convert_str(flat.replace("B21", "B23"))
-    assert "*ELEMENT, TYPE=B32R\n1, 1, 4, 2\n" in body and not conv.reduced_physics
+    # 2-node beams become 3-node ones: one between two ends that do not turn locks
+    for typ in ("B21", "B23"):
+        body, conv, _ = convert_str(flat.replace("B21", typ))
+        assert "*ELEMENT, TYPE=B32R\n1, 1, 4, 2\n" in body and not conv.reduced_physics
     # the beam's own n1 node: its direction goes into the section's line, once
     own = deck.replace("*Element, type=B31, elset=B\n1, 1, 2\n", "9, 0., 1., 1.\n*Element, type=B31, elset=B\n1, 1, 2, 9\n")
     body, _, _ = convert_str(own, approximate=True)
-    dirs = [body.splitlines()[i + 2] for i, x in enumerate(body.splitlines()) if x.startswith("*BEAM SECTION")]
+    dirs = [body.splitlines()[i + 2] for i, x in enumerate(body.splitlines())
+            if x.startswith("*BEAM SECTION") and "ABQ2CCX_RECT" in x]
     r = 0.5 ** 0.5
     assert sorted([round(float(x), 6) for x in d.split(",")] for d in dirs) == [[0., 0., -1.], [0., round(r, 6), round(r, 6)]]
+
+
+RECT_BEAM = ("*Node\n1, 0., 0., 0.\n2, 100., 0., 0.\n3, 200., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n2, 2, 3\n"
+             "*Beam General Section, elset=B, section=GENERAL\n1000., 4.e5, %s, 2.e5, 5.3e5\n0., 0., -1.\n2.1e5, 8.e4\n"
+             "*Boundary\n1, 1, 6\n")
+
+
+def test_section_as_rectangle_keeps_the_decks_n1_for_line_loads():
+    # with I12 the rectangle lies along the principal axes; P1 / P2 act along the deck's n1, n2
+    settle = "*Step\n*Static\n*Boundary\n1, 2, 2, 1.\n*End Step\n"
+    for i12, turned in (("0.", False), ("1.5e5", True)):
+        body, conv, rep = convert_str(RECT_BEAM % i12 + "*Step\n*Static\n*Dload\nB, P1, 0.02\n*End Step\n" + settle)
+        live = _live(body)
+        i = live.index("*CLOAD")
+        loads = [x.split(",") for x in live[i + 1:i + 6]]
+        assert "SECTION=RECT" in body and all(x[1].strip() == "3" and float(x[2]) < 0 for x in loads), loads
+        assert ("degrees from n1 towards n2" in " ".join(rep.text().split())) == turned
+    # temperature gradients would follow the turned axes: no rectangle
+    heat = "*Step, nlgeom=YES\n*Static\n*Temperature\n1, 10., 0.1, 0.\n2, 10., 0.1, 0.\n3, 10., 0.1, 0.\n*End Step\n"
+    assert "SECTION=RECT, ORIENTATION" in convert_str(RECT_BEAM % "0." + heat)[0]
+    body, _, rep = convert_str(RECT_BEAM % "1.5e5" + heat)
+    assert "SECTION=RECT, ORIENTATION" not in body and "temperature gradients act on it" in rep.text()
+
+
+def test_section_as_rectangle_midside_nodes_and_knots():
+    # the midside node between two ends held from turning stays free (held, one element locks); an end
+    # that a force can pull gets a knot beam, a clamped one none, nor one where beams meet at an angle
+    one = (RECT_BEAM % "0.").replace("2, 2, 3\n", "")
+    body, conv, _ = convert_str(one.replace("*Boundary\n", "*Boundary\n2, 4, 6\n") + "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
+    mid = int(re.search(r"TYPE=B32R\n1, 1, (\d+), 2\n", body).group(1))
+    held = [x for x in _live(body) if re.match(rf"{mid},\s*\d,\s*\d", x)]
+    assert f"1, 1, {mid}, 2" in body and not held, held
+    assert conv.summary().knot_beams == [2] or set(conv.summary().knot_beams) == {2}
+    pull = "*Step, nlgeom=YES\n*Static\n*Cload\n2, 1, 1.\n3, 1, 1.\n*End Step\n"
+    assert set(convert_str(RECT_BEAM % "0." + pull)[1].summary().knot_beams) == {2, 3}
+    bent = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", "3, 197., 25., 0.")
+    assert set(convert_str(bent + pull)[1].summary().knot_beams) == {3}
+
+
+def test_section_as_rectangle_of_beams_that_leave_a_node_side_by_side():
+    # ccx gives two beams within 20 degrees one expansion, which holds them far too stiff: one of the
+    # two rectangles is given by its other axis, a and b in turn
+    deck = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", "3, 99., 9., 0.").replace("2, 2, 3\n", "2, 1, 3\n")
+    body, _, rep = convert_str(deck + "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
+    lines = body.splitlines()
+    got = [([float(x) for x in lines[i + 1].split(",")], [float(x) for x in lines[i + 2].split(",")])
+           for i, x in enumerate(lines) if x.startswith("*BEAM SECTION") and "ABQ2CCX_RECT_GENERAL" in x]
+    (s1, d1), (s2, d2) = got
+    assert s1 == s2[::-1] and abs(sum(x * y for x, y in zip(d1, d2))) < 0.1 and "leave a node beside another" in rep.text()
+
+
+def test_section_as_rectangle_states_a_bound_for_every_member():
+    # the shear's part in the deflection: 48 E I / (G A L^2) times the difference of the flexibilities,
+    # for the shortest member as for the longest
+    deck = ("*Node\n1, 0., 0., 0.\n2, 3000., 0., 0.\n11, 0., 500., 0.\n12, 150., 500., 0.\n*Element, type=B31, elset=B\n"
+            "1, 1, 2\n2, 11, 12\n*Beam General Section, elset=B, section=GENERAL\n1000., 4.e5, 0., 4.e5, 4.e5\n0., 0., -1.\n"
+            "2.1e5, 8.e4\n*Boundary\n1, 1, 6\n11, 1, 6\n12, 4, 6\n*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n12, 2, 9.\n"
+            "*End Step\n")
+    _, conv, rep = convert_str(deck)
+    text = " ".join(rep.text().split())
+    want = 48. * 2.1e5 * 4.e5 / (8.e4 * 1000.) * (8.e5 / 4.e5 - 1.)
+    assert f"by up to {100. * want / 150. ** 2:.0f} % those of its shortest (length 150)" in text, text
+    assert f"by up to {100. * want / 3000. ** 2:.1f} % the deflections of its longest member (length 3000)" in text
+    assert "beam section as a rectangle (another transverse shear stiffness)" in conv.reduced_physics
 
 
 def test_u1_moment_in_a_general_direction():

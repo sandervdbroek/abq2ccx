@@ -164,9 +164,10 @@ TRANSLATED = {
         "axes, and an orthotropic elastic material on axes along the beam (E scaled by A/(a b), ν = 0, "
         "its own G) that gives E A, E I11, E I22, G J and the mass, in a 2-D model E A, E I11 and k G A: "
         "in every procedure but heat transfer and explicit dynamics, under NLGEOM, with couplings and "
-        "beside shells. Cubic beams become `B32R` there. S and E are then the rectangle's. Its "
-        "transverse shear stiffness follows from J: about right for solid and closed sections (reduced "
-        "physics where it can move deflections by more than 2 %), far too low for open ones. Those, "
+        "beside shells. 2-node beams become `B32R` there. S and E are then the rectangle's, and SF / SM "
+        "along its axes. Its "
+        "transverse shear stiffness follows from J: about right for solid and closed sections (the report "
+        "bounds its effect, reduced physics over 2 %), far too low for open ones. Those, "
         "materials that yield and sections off their node are commented out "
         "with the reason (an open section under `--approximate`: Abaqus' shear, the torsion too stiff); "
         "an `L` never (its node is at the legs' corner). Line loads and gravity "
@@ -1155,8 +1156,7 @@ def gen_elements():
                          "exact for `B23`/`B33` in statics; the shear-flexible ones lose their shear "
                          "deformation, and its mass matrix differs from Abaqus' cubic beams' (reduced "
                          "physics). In a 2-D model DOFs 3–5 are held at every `U1` node. Where `U1` cannot "
-                         "run, the beams keep ccx's own type under one `RECT` of the same stiffness; the "
-                         "cubic `B23` / `B33` become `B32R` there.\n")
+                         "run, the beams run as `B32R` under one `RECT` of the same stiffness.\n")
     parts.append("## families ccx has none of\n")
     parts.append("Read with their node counts and written as they are, so ccx 2.23 stops on them "
                  "(\"unknown element type\"); the report names the family.\n")
