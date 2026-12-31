@@ -31949,7 +31949,8 @@ class _Axes:
           takes the residual stress into the trial stress and adds it again at the end; right
           without NLGEOM (incplas_lin.f) and with orthotropic elasticity.  Half the stress is no
           cure: it is right below yield only;
-        * *HYPERELASTIC, *DEFORMATION PLASTICITY and Johnson-Cook *PLASTIC: no stress at all.
+        * *HYPERELASTIC, *DEFORMATION PLASTICITY and Johnson-Cook *PLASTIC: no stress at all,
+          without NLGEOM too.
         Warned, reduced physics.  Mohr-Coulomb and Drucker-Prager are right."""
         cards = [b for b in blocks if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "STRESS"
                  and not (b.has("USER") or b.has("REBAR") or b.has("SECTION POINTS"))]
@@ -31960,7 +31961,7 @@ class _Axes:
             by = {c.keyword: c for c in opts[1:]}
             plastic = by.get("PLASTIC")
             if "HYPERELASTIC" in by or "DEFORMATION PLASTICITY" in by or \
-                    plastic is not None and is_johnson_cook(plastic.param("HARDENING")) and self._nl_any:
+                    plastic is not None and is_johnson_cook(plastic.param("HARDENING")):
                 kinds[m] = "lost"
             elif self._nl_any and (plastic is not None or "CREEP" in by) and "ELASTIC" in by and \
                     by["ELASTIC"].uparam("TYPE") in ("", None, "ISO", "ISOTROPIC") and \
@@ -31998,7 +31999,7 @@ class _Axes:
         if "lost" in hit:
             e, m = hit["lost"]
             self.report.warn(f"*INITIAL CONDITIONS, TYPE=STRESS in material {m} (e.g. element {e}): ccx ignores "
-                             f"the initial stress of a hyperelastic, deformation plasticity or (under NLGEOM) "
+                             f"the initial stress of a hyperelastic, deformation plasticity or "
                              f"Johnson-Cook material (probed on 2.23 and 2.24: a held bar under 800 shows "
                              f"0). Give the stress by a load or a temperature in a first step.", once=True)
             self._reduces("initial stress in a material whose initial stress ccx ignores")

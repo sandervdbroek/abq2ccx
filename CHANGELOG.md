@@ -41,7 +41,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*EXPANSION` shrank by 0.058 in a second `*STATIC` step, now by 0.
 - An initial stress under `NLGEOM` in an elastic material with `*PLASTIC` or `*CREEP` is warned
   of, with reduced physics: ccx counts it twice (1600 for 800). So is one in a hyperelastic,
-  deformation plasticity or (under `NLGEOM`) Johnson-Cook material, where ccx ignores it.
+  deformation plasticity or Johnson-Cook material, with or without `NLGEOM`: ccx ignores it.
 - A `*BOUNDARY` line whose last DOF is below its first (`TOP, 3, 1`), on which Abaqus 2026 stops
   ("The last degree of freedom in a *BOUNDARY definition may not be smaller than the first"), is
   left out with a warning and reduced physics; ccx ran it and constrained nothing.

@@ -42303,6 +42303,10 @@ def test_initial_stress_ccx_counts_twice_or_ignores_warned():
         assert flags("*Hyperelastic, neo hooke\n2.5e5, 1e-6\n", typ=typ) == ["ccx ignores"]
         assert flags(el, typ=typ) == flags(el + pl, nlgeom="", typ=typ) == []
     assert flags(el + "*Plastic, hardening=JOHNSON COOK\n1e6, 0., 1., 1., 1000., 0.\n") == ["ccx ignores"]
+    for typ in ("T3D2", "C3D8"):                                    # (without NLGEOM too)
+        for mat in (el + "*Plastic, hardening=JOHNSON COOK\n1e6, 0., 1., 1., 1000., 0.\n",
+                    "*Hyperelastic, neo hooke\n2.5e5, 1e-6\n", "*Deformation Plasticity\n1e6, 0., 1e6, 5., 1e-3\n"):
+            assert flags(mat, nlgeom="", typ=typ) == ["ccx ignores"]
     assert flags("*Elastic, type=ENGINEERING CONSTANTS\n1e6, 1e6, 1e6, 0., 0., 0., 5e5, 5e5\n5e5\n" + pl) == []
 
 
