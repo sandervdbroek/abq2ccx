@@ -24,6 +24,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Properties of a pore fluid no longer replace the solid's.** A `*DENSITY`, `*EXPANSION`,
   `*CONDUCTIVITY` or `*SPECIFIC HEAT` with `PORE FLUID` beside the solid's own card gave the solid
   the fluid's value, without a message.
+* **Material values from a user subroutine are reported.** `*EXPANSION, USER` ran without any
+  thermal strain and without a message, and other material options that CalculiX does not read
+  were passed on in silence. All are now named in the report.
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
@@ -47,6 +50,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 * Material cards with `PORE FLUID` (`*EXPANSION, LIQUID` too) are commented out: ccx ignores the
   parameter and keeps the last card of a keyword. A note, or reduced physics in a deck with
   pore-pressure elements. New check `pore_fluid_cards`.
+* `USER` on `*EXPANSION`, `*ELASTIC`, `*CONDUCTIVITY`, `*SPECIFIC HEAT` and `*CYCLIC HARDENING`: the
+  card is commented out, warned, reduced physics. Parameters of material cards that ccx does not
+  read are dropped with a message; `*ELASTIC, COMPRESSION FACTOR`, `*MOHR COULOMB, ECCENTRICITY`,
+  `DEVIATORIC ECCENTRICITY` and `*CYCLIC HARDENING, RATE` are flagged.
 * `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check

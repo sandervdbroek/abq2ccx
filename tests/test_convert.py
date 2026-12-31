@@ -3676,7 +3676,7 @@ def test_aniso_expansion_shear_halved():
     assert expansion_card(body, "FIELD") == ("*EXPANSION, TYPE=ANISO",
                                              ["1e-5, 2e-5, 4e-5, 1e-06, 0., 0., 0."])
     assert expansion_card(body, "DIST")[1] == ["EXPDIST"]          # a distribution name
-    assert expansion_card(body, "USERX")[1] == ["1., 2., 3., 4., 5."]  # VUEXPAN properties
+    assert "** *EXPANSION, TYPE=ANISO, USER\n** 1., 2., 3., 4., 5.\n" in body     # VUEXPAN's properties
     text = rep.text()
     assert "Material TURNED: the shear coefficients alpha12, alpha13, alpha23 of its " \
            "*EXPANSION, TYPE=ANISO halved" in text and "Material FIELD: the shear" in text
@@ -3923,13 +3923,12 @@ def test_shell_material_axes_are_the_shells_own():
 
 
 def test_aniso_expansion_with_shear_kept():
-    # a shear coefficient in any row, data that are no coefficients, or USER: left as ANISO
+    # a shear coefficient in any row, or data that are no coefficients: left as ANISO
     for exp in (SHEARED_EXPANSION,
                 "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., 20.\n"
                 "1e-3, 2e-3, 4e-3, 0., 0., 1e-6, 120.\n",
                 "*Expansion, type=ANISO\nEXPDIST\n",
-                "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., nan\n",
-                "*Expansion, type=ANISO, user\n1., 2., 3.\n"):
+                "*Expansion, type=ANISO\n1e-3, 2e-3, 4e-3, 0., 0., 0., nan\n"):
         body, rep = heated_cube(exp)
         assert expansion_card(body, "M")[0].startswith("*EXPANSION, TYPE=ANISO")
         assert elastic_card(body, "M")[0] == "*ELASTIC, TYPE=ANISO"
@@ -42222,6 +42221,33 @@ def test_pore_fluid_cards_are_not_the_solids():
     # a copy of the material carries the card: a membrane's or a mass's; the planners do not take it for the solid's
     lines, _, _ = _material_block(_ISO + "*Expansion, liquid\n1e-4\n")
     assert lines[2:] == []
+
+
+def test_material_values_from_a_user_subroutine():
+    # *EXPANSION, USER ran in ccx without any thermal strain, and without a word
+    heat = "*Conductivity\n1.\n*Specific Heat\n1.\n"
+    for card, say in (("*Expansion, user, type=ORTHO", "no thermal strain in ccx"), ("*Conductivity, user", "conducts no heat"),
+                      ("*Specific Heat, user", "stores no heat"), ("*Elastic, user", "no elastic constants")):
+        lines, conv, text = _material_block(("" if "Elastic" in card else _ISO) + card + "\n1., 2.\n")
+        kw = card.split(",")[0].upper()
+        assert not any(ln.startswith(kw) for ln in lines) and f"{kw}, USER" in conv.reduced_physics and say in text, card
+    _, conv, text = _material_block(_ISO + "*Material, name=N\n" + _ISO + "*Expansion, user\n")
+    assert "No section uses material N" in text and not conv.reduced_physics and "[WARNING]" not in text
+    # the yield surface's size from UHARD: the *PLASTIC table stays whole
+    lines, conv, text = _material_block(_ISO + "*Plastic, hardening=COMBINED\n200., 0.\n300., 0.1\n*Cyclic Hardening, user\n" + heat)
+    assert "300., 0.1" in lines and "*CYCLIC HARDENING, USER" in conv.reduced_physics
+
+
+def test_material_parameters_ccx_does_not_read_are_said():
+    mohr = "*Mohr Coulomb{}\n30., 10.\n*Mohr Coulomb Hardening\n10., 0.\n"
+    for cards, flag in ((_ISO.replace("*Elastic", "*Elastic, compression factor=0.5"), "*ELASTIC, COMPRESSION FACTOR"),
+                        (_ISO.replace("*Elastic", "*Elastic, compression factor=1."), None),
+                        (_ISO + mohr.format(", eccentricity=0.2"), "*MOHR COULOMB, ECCENTRICITY"), (_ISO + mohr.format(", eccentricity=0."), None),
+                        (_ISO + mohr.format(", deviatoric eccentricity=0.6"), "*MOHR COULOMB, DEVIATORIC ECCENTRICITY"),
+                        (_ISO + "*Specific Heat, constantvolume\n1.\n", None), (_ISO + "*Density, nonsense=3\n1.\n", None)):
+        lines, conv, text = _material_block(cards)
+        assert ("dropped (not a ccx parameter)" in text) and (conv.reduced_physics == ([flag] if flag else [])), (cards, conv.reduced_physics)
+        assert not any("," in ln for ln in lines if ln.startswith("*"))
 
 
 if __name__ == "__main__":

@@ -6705,6 +6705,28 @@ ELASTIC_FOR_EXPANSION = {("ISO", "ORTHO"): "ENGINEERING CONSTANTS", ("ISO", "ANI
 INELASTIC_MATERIAL_CARDS = {"CREEP", "DEFORMATION PLASTICITY", "HYPERELASTIC", "HYPERFOAM",
                             "MOHR COULOMB", "USER MATERIAL"}
 
+# The parameters ccx reads on a material card (elastics.f, plastics.f, ... of 2.23 and 2.24).  It
+# skips any other with a warning in its own output and takes the card's data as they stand, so the
+# converter emits none (Converter._material_params, or the card's handler).
+CCX_MATERIAL_PARAMS: Dict[str, frozenset] = {k: frozenset(v) for k, v in {
+    "ELASTIC": ("TYPE",), "PLASTIC": ("HARDENING",), "CYCLIC HARDENING": (), "RATE DEPENDENT": ("TYPE",),
+    "CREEP": ("LAW",), "DEFORMATION PLASTICITY": (), "MOHR COULOMB": (), "MOHR COULOMB HARDENING": (),
+    "HYPERELASTIC": ("ARRUDA-BOYCE", "MOONEY-RIVLIN", "NEO HOOKE", "OGDEN", "POLYNOMIAL", "REDUCED POLYNOMIAL",
+                     "YEOH", "N"), "HYPERFOAM": ("N",), "DENSITY": (), "EXPANSION": ("TYPE", "ZERO"),
+    "CONDUCTIVITY": ("TYPE",), "SPECIFIC HEAT": (), "DAMPING": ("ALPHA", "BETA", "STRUCTURAL"),
+    "DAMAGE INITIATION": ("CRITERION",), "DEPVAR": (), "USER MATERIAL": ("CONSTANTS", "TYPE")}.items()}
+# Abaqus parameters of these cards that no handler treats -> what ccx's material lacks without
+# them ("" where the data lines say all, with the value that changes nothing if there is one)
+MATERIAL_PARAMS_DROPPED: Dict[Tuple[str, str], Tuple[str, Optional[float]]] = {
+    ("ELASTIC", "COMPRESSION FACTOR"): ("ccx's compressive stiffness is the tensile one", 1.0),
+    ("MOHR COULOMB", "ECCENTRICITY"): ("ccx's flow potential is not rounded near the apex", 0.0),
+    ("MOHR COULOMB", "DEVIATORIC ECCENTRICITY"): ("ccx's flow potential has the yield surface's corners", None),
+    ("CYCLIC HARDENING", "RATE"): ("the yield surface's growth does not depend on the strain rate in ccx", None),
+    **{k: ("", None) for k in (
+        ("SPECIFIC HEAT", "CONSTANTVOLUME"), ("EXPANSION", "PROPERTIES"), ("CYCLIC HARDENING", "PROPERTIES"),
+        ("HYPERELASTIC", "TYPE"), ("HYPERELASTIC", "BETA"), ("HYPERELASTIC", "POISSON"),
+        ("HYPERELASTIC", "PROPERTIES"), ("HYPERFOAM", "POISSON"))}}
+
 # Abaqus material options: cards that belong to the *MATERIAL above them.  Commented out in a
 # material that no section or composite ply uses, such a card changes nothing in the analysis,
 # so it is no reduced physics (Converter._commented).
@@ -25130,12 +25152,17 @@ class _Materials:
         earlier one:
         * PORE FLUID (*DENSITY, *EXPANSION, *CONDUCTIVITY, *SPECIFIC HEAT) and LIQUID (*EXPANSION): a
           second card, for the fluid in the pores, whose value became the solid's (probed on
-          2.23 and 2.24: density 2, fluid 1: the weight of 1)."""
+          2.23 and 2.24: density 2, fluid 1: the weight of 1);
+        * USER (*EXPANSION, *ELASTIC, *CONDUCTIVITY, *SPECIFIC HEAT, *CYCLIC HARDENING): the values come
+          from an Abaqus subroutine (UEXPAN, ...), which ccx does not have (probed: *EXPANSION, USER gave
+          no thermal strain, exit 0).
+        The other cards lose the parameters ccx does not read (_material_params)."""
+        self._params_dropped = []
         out: List[Block] = []
         for group in self._unread_groups(blocks):
             for b in group:
                 why = self._why_unread(b, group)
-                out.append(b if why is None else Block(self._UNREAD_CARD, OrderedDict(
+                out.append(self._material_params(b, group) if why is None else Block(self._UNREAD_CARD, OrderedDict(
                     [("CARD", b.keyword), ("WHY", why)]), [emit_keyword(b.keyword, b.params)] + list(b.data)).placed(b))
         return out
 
@@ -25157,7 +25184,53 @@ class _Materials:
         if b.keyword in ("DENSITY", "EXPANSION", "CONDUCTIVITY", "SPECIFIC HEAT") and (
                 b.has("PORE FLUID") or b.keyword == "EXPANSION" and b.has("LIQUID")):
             return "FLUID"
+        if b.keyword in self._USER_LOSS and b.has("USER"):
+            return "USER"
         return None
+
+    # material cards whose values an Abaqus subroutine can give -> what the ccx material lacks
+    _USER_LOSS = {"ELASTIC": "the material has no elastic constants in ccx, which stops unless it has another "
+                             "elastic card",
+                  "EXPANSION": "the material has no thermal strain in ccx",
+                  "CONDUCTIVITY": "the material conducts no heat in ccx",
+                  "SPECIFIC HEAT": "the material stores no heat in ccx",
+                  "CYCLIC HARDENING": "the yield surface keeps its size in ccx"}
+
+    def _material_params(self, b: Block, group: List[Block]) -> Block:
+        """Card ``b`` of material ``group`` without the parameters MATERIAL_PARAMS_DROPPED names and those that
+        neither Abaqus nor ccx has on it, recorded for _report_material_params; ``b`` itself
+        where it has none."""
+        if b.keyword not in CCX_MATERIAL_PARAMS or not group or group[0].keyword != "MATERIAL" or \
+                b.keyword in ("HYPERELASTIC", "HYPERFOAM") and any(
+                    b.has(k) for k in ("TEST DATA INPUT", "MARLOW", "USER", "VAN DER WAALS")):
+            return b                        # (a card its handler comments out as it stands)
+        known = ABAQUS_PARAMS.get(b.keyword) or {}
+        gone = [k for k in b.params if (b.keyword, k) in MATERIAL_PARAMS_DROPPED or
+                k not in known and k not in CCX_MATERIAL_PARAMS[b.keyword]]
+        if not gone:
+            return b
+        self._params_dropped += [(group[0].uparam("NAME"), b, k) for k in gone]
+        return Block(b.keyword, OrderedDict((k, v) for k, v in b.params.items() if k not in gone), b.data,
+                     members=b.members).placed(b)
+
+    def _report_material_params(self) -> None:
+        """The parameters _material_params left out: a note, or, where the ccx material of a section
+        then behaves otherwise, a warning and reduced physics."""
+        for mat, b, k in self._params_dropped:
+            loss, neutral = MATERIAL_PARAMS_DROPPED.get((b.keyword, k), ("", None))
+            value = b.param(k)
+            try:
+                same = neutral is not None and pf(value or "") == neutral
+            except ValueError:
+                same = False
+            head = f"*{b.keyword}, {k}{'' if value is None else '=' + value} dropped (not a ccx parameter)"
+            if loss and not same and mat in self._used_materials:
+                self.report.warn(f"{head}: {loss}.", once=True, at=b)
+                self._reduces(f"*{b.keyword}, {k}")
+            elif (b.keyword, k) in MATERIAL_PARAMS_DROPPED:
+                self.report.note(f"{head}: this changes nothing here.", once=True, at=b)
+            else:
+                self.report.note(f"{head}; Abaqus has none of that name on this card either.", once=True, at=b)
 
     def _handle_unread_card(self, b: Block) -> List[str]:
         """A card _unread_material_cards set aside, as comment lines, reported."""
@@ -25173,6 +25246,10 @@ class _Materials:
             else:
                 reduces = False
                 msg += " No element of the deck has pore fluid, so this changes nothing."
+        else:
+            msg = (f"{card} of material {mat}: Abaqus takes the values from a user subroutine, which ccx does not "
+                   f"have, so {self._USER_LOSS[kw]}. Give them as data lines.")
+            reduces = f"*{kw}, USER"
         if reduces is not False and mat.upper() not in self._used_materials:
             reduces = False
             msg += f" No section uses material {mat}, so this changes nothing."
@@ -62430,6 +62507,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._expansion_as_ortho: Dict[int, str] = {}
         # id(*ELASTIC) -> (TYPE of its material's ORTHO/ANISO *EXPANSION, material name)
         self._elastic_expansion: Dict[int, Tuple[str, str]] = {}
+        # (material, card, parameter) of the parameters _material_params left out
+        self._params_dropped: List[Tuple[str, Block, str]] = []
         # id(*PLASTIC card) -> the data lines ccx's kinematic hardening needs (_plan_kinematic_hardening)
         self._kinematic_data: Dict[int, List[str]] = {}
         # masses go out divided by it, specific heats and GRAV / CENTRIF magnitudes
@@ -63624,6 +63703,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_initial_temperatures(blocks)     # after the mesh planners: their new nodes
         self._order_material_cards(blocks)      # after the planners that add material cards
         self._plan_material_cards(blocks)
+        self._report_material_params()          # after it: the materials sections use
         self._plan_field_expansion(blocks)      # after it: the cards' materials
         self._plan_damping(blocks)              # after it: the materials sections use
         self._plan_modal_damping(blocks)        # after it: _modal_rayleigh, _damping
