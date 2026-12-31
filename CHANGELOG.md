@@ -45,7 +45,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   check `beam_general_blank_n1`.
 * **`*NCOPY`, `*NMAP`: a blank data line holds its place** (`*NCOPY, SHIFT` without a translation before its
   rotation, `*NMAP` points left out before the angle or the factors). A stray blank line that the lines after
-  it give away is still passed over. `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors
+  it give away is still passed over, also before the only line of `*NMAP`; where a blank first line is
+  taken for the points a and b before scale factors, a warning says so. `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors
   (it only moved the nodes), and one without a point c off the axis a-b is warned, as the converter
   chooses the direction. New check `mesh_copy_blank_lines`.
 * **`*INSTANCE, LIBRARY=`** (an instance imported from another job's results) is named in its warning and in

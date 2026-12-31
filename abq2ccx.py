@@ -3025,7 +3025,9 @@ def _blanks_kept(card: Block, n: int) -> int:
         return min(n, 1) if not card.data and not card.has("REFLECT") and not card.has("POLE") else 0
     if card.keyword == "NMAP":                  # the points' lines before the angle or the factors
         before = 1 if card.uparam("TYPE") in ("TRANSLATION", "SCALE") else 2
-        return min(n, max(0, before - len(card.data))) if card.uparam("TYPE") != "BLENDED" else 0
+        # (counted from the first line with data: a blank one before it may be a stray one)
+        read = len(list(itertools.dropwhile(lambda ln: not ln, card.data)))
+        return min(n, max(0, before - read)) if card.uparam("TYPE") != "BLENDED" else 0
     if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
         return min(n, 1) if len(card.data) == 1 else 0
     if card.keyword == "BEAM GENERAL SECTION":  # the n1 line, after the geometry
@@ -5468,7 +5470,7 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     # 2017 Keywords *NCOPY); the pole is a node (field 1), else given by coordinates (2-4)
     pole: Optional[Vec] = None
     if block.has("POLE") and not reflect:
-        g = list(recs[0] if recs else []) + ["", "", "", ""]
+        g = next((list(r) for r in recs if r), []) + ["", "", "", ""]       # (its one data line)
         try:
             pid = pint(g[0]) if g[0].strip() else None
             pole = tuple(fields_at(g[1:4], 3)) if pid is None else geom.nodes.get(pid)
@@ -5558,11 +5560,20 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
         return f"*NMAP, TYPE={typ} coordinate mapping skipped"
     by_nodes = block.uparam("DEFINITION").startswith("NODE")
     recs = merged_data_records(block)
-    # stray blank lines: more lines than the card has, or a blank one before that of a and b
-    if len(recs) > (2 if typ in ("TRANSLATION", "SCALE") else 3):
-        recs = [r for r in recs if r]
-    while len(recs) > 1 and not recs[0] and len(recs[1]) > (1 if by_nodes else 3):
+    # stray blank lines: more lines than the card has (the first ones first), or, but for SCALE,
+    # a blank one before the line of a and b or before the card's only line, which gives a
+    lines = 2 if typ in ("TRANSLATION", "SCALE") else 3
+    while len(recs) > lines and not recs[0]:
         recs = recs[1:]
+    if len(recs) > lines:
+        recs = [r for r in recs if r]
+    while typ != "SCALE" and len(recs) > 1 and not recs[0] and (
+            len(recs[1]) > (1 if by_nodes else 3) or len(recs) == 2 and lines == 3):
+        recs = recs[1:]
+    if lines == 3 and typ != "ROTATION" and len(recs) == 3 and not recs[0]:
+        report.warn(f"*NMAP, TYPE={typ}, NSET={block.param('NSET')}: the first data line (points a and b) is "
+                    f"blank, so a is the origin, and '{', '.join(recs[2])}' is read as the scale factors, by "
+                    f"its place. If a blank line is there by mistake, delete it.")
     try:
         def points(rec: List[str], count: int) -> List[Optional[Vec]]:
             if by_nodes:

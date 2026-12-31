@@ -42204,6 +42204,15 @@ def test_blank_lines_of_nmap_and_ncopy_hold_their_place():
     copy = "*NCOPY, OLD SET=N, CHANGE NUMBER=1, SHIFT\n"
     assert node(copy + "\n0., 0., 5.\n", 2)[0] == (1.0, 2.0, 8.0)
     assert node(copy + "\n0., 0., 5.\n0., 0., 0., 0., 0., 1., 90.\n", 2)[0] == (-2.0, 1.0, 8.0)
+    # a blank line before the only line, which gives a; before an intended one; a first line kept, said
+    assert node("*NMAP, NSET=N\n\n10., 0., 0.\n", 1)[0] == (11.0, 2.0, 3.0)
+    assert node("*NMAP, NSET=N\n\n10., 0., 0.\n\n2., 3., 4.\n", 1)[0] == scaled
+    origin, text = node("*NMAP, NSET=N\n\n\n2., 3., 4.\n", 1)
+    assert origin == (2.0, 6.0, 12.0) and "a is the origin, and '2., 3., 4.' is read as the scale factors" in text
+    # the factors are not nodes
+    assert node("*NMAP, NSET=N, TYPE=SCALE, DEFINITION=NODES\n\n1., 3., 4.\n", 1)[0] == (1.0, 6.0, 12.0)
+    # the pole is on the card's one data line
+    assert node("*NCOPY, OLD SET=N, CHANGE NUMBER=1, POLE\n,\n, 2., 2., 2.\n", 2)[0] == (0.0, 2.0, 4.0)
     # no point c off the axis: a direction is chosen, and said
     cyl = "*NMAP, NSET=N, TYPE=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
     assert "no point c off the axis" in node(cyl, 1)[1] and "no point c" not in node(cyl + "1., 0., 0.\n", 1)[1]
