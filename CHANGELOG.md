@@ -13,7 +13,19 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Plane stress as in Abaqus.** Plane-stress elements (`CPS3`, `CPS4`, `CPS6`, `CPS8`, `CPS8R`)
+  of an elastic material at small strain now give Abaqus' displacements to 0.0001 %. Before, they
+  were up to 3 % off, without a message, because CalculiX runs them as a real plate with a thickness.
+
 ### Details
+
+* **Plane stress written exactly** — `CPS3` / `CPS4` / `CPS6` / `CPS8` / `CPS8R` become `CPE`
+  elements with the plane-stress stiffness as `*ELASTIC, TYPE=ORTHO` and an `*EXPANSION` in the
+  plane only (a copy of the material, `<name>_PLANE_STRESS`, where other elements use it too). 37 of
+  38 linear models run in Abaqus 2026: 0.0001 % off at most, before up to 3.3 % (the other has
+  `CPS6M`). E33 is written as 0. Decks with `NLGEOM`, explicit steps, inelastic materials or an
+  `*MPC` card, `CPS4R`, `CPS6M` and `CPS4I` outside the slab form keep the elements they had; a note says so
+  and how far off that can be. Check: `abaqus_plane_stress`.
 
 ## 1.9.0 (December 2026)
 

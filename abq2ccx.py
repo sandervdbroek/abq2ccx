@@ -13991,8 +13991,8 @@ class _Mesh:
         displacements), where a node surface of the edges' nodes ties them as Abaqus does: the
         strips merged there exactly in plane strain (CAX4 1e-4: ccx ties the node to the chord of
         its 2-degree wedge); in plane stress at
-        nu 0.3 5e-3 off, the merged nodes sharing the expanded thickness, which Abaqus' plane
-        stress elements have no nodal DOF for (ccx still says DOF 3, out of the plane, of every
+        nu 0.3 5e-3 off where ccx runs CPS elements (exact in the form of _exact_plane_stress), the merged
+        nodes sharing the expanded thickness, which Abaqus' have no nodal DOF for (ccx still says DOF 3, out of the plane, of every
         such slave node, plane stress, plane strain or axisymmetric, is not active: its own
         plane MPCs hold it); not where the tie should carry temperatures or move slave nodes
         (_plane_tie_checks).  A tie's surface on membranes and other elements stays as it is,
@@ -14115,8 +14115,8 @@ class _Mesh:
         # (by Abaqus' family: heat-transfer DC2D / DCAX slaves reach here only without a step
         # solving for temperatures, which warns above, and get no claim)
         fam = {t for t in (els[e][0].upper() for e in eids)}
-        found = [(("CPS",), "plane stress 5e-3 off at nu 0.3, where ccx's merged nodes share the expanded "
-                            "thickness"),
+        found = [(("CPS",), "plane stress exactly where written as CPE with the plane-stress stiffness, 5e-3 off at "
+                            "nu 0.3 where ccx runs its CPS elements, whose merged nodes share the expanded thickness"),
                  (("CPE",), "plane strain exactly"),
                  (("CAX", "CGAX"), "axisymmetric within 1e-4, ccx tying the node to the chord of its "
                                    "2-degree wedge (1 - cos 1 deg)")]
@@ -43562,7 +43562,7 @@ class _Constraints:
                 "shared": len([n for n in nodes if n in mnodes]), "elsewhere": len(taken.intersection(nodes) - mnodes) if taken else 0,
                 "s2s": s2s, "s2s_nodes": len(ties) - fell if s2s else 0, "fell": fell,
                 "over": over, "off_master": off_master, "why_n2s": why_n2s, "apart": (
-                    "; in plane stress ccx's merged nodes share the expanded thickness, which a tie does "
+                    "; where ccx runs its CPS elements, merged nodes share the expanded thickness, which a tie does "
                     "not: up to 5e-3 off, 2e-2 at held nodes" if any(
                         els[e][0].upper().startswith("CPS") for n in ties for e in ne[n]) else ""),
                 "coarse": None, "shell": False, "offset": 0, "knots": [], "weights": ties,
@@ -58236,17 +58236,7 @@ class _PostPasses:
     def _emitted_material_users(deck: EmittedDeck) -> set:
         """The materials (upper case) a section card of the converted deck names: MATERIAL=, and
         a composite's layer lines (their third field)."""
-        used: set = set()
-        for c in deck.cards:
-            if not c.keyword.endswith("SECTION"):
-                continue
-            m = (c.params.get("MATERIAL") or "").strip().upper()
-            if m:
-                used.add(m)
-            if "COMPOSITE" in c.params:
-                used |= {r[2].strip().upper() for r in (ln.split(",") for ln in c.data)
-                         if len(r) > 2 and r[2].strip()}
-        return used
+        return {m for c in deck.cards if c.keyword.endswith("SECTION") for m in Converter._emitted_material_users_of(c)}
 
     def _prefixed_material_names(self, deck: EmittedDeck) -> EmittedDeck:
         """Materials ccx stores under a prefixed name, renamed where it would mix them up.  ccx
@@ -63500,6 +63490,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._note_loaded_supports(blocks, deck)    # (the loads and BCs as written)
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
+        deck = self._exact_plane_stress(deck)       # after every pass that reads element types or sections
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
         deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
@@ -64879,6 +64870,326 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                              f"{'; '.join(dedup([w for why in left.values() for w in why]))}.", once=True)
             self._reduces(f"element {kinds} in a *BUCKLE step (ccx uses half their stress stiffness)")
         return deck.edited()
+
+    # the plane-stress elements written as plane strain with the plane-stress stiffness (_exact_plane_stress)
+    EXACT_PLANE_STRESS = ("CPS3", "CPS4", "CPS6", "CPS8", "CPS8R")
+    # deck elements written as one of these types that are another element to Abaqus (reduced physics, said there)
+    _OTHER_PLANE_STRESS = ("CPS6M", "CPS4I")
+    # the steps ccx solves for small strains of an elastic material (*DYNAMIC: without EXPLICIT)
+    _SMALL_STRAIN_STEPS = ("STATIC", "FREQUENCY", "BUCKLE", "MODAL DYNAMIC", "STEADY STATE DYNAMICS", "DYNAMIC", "VISCO",
+                           "COMPLEX FREQUENCY", "HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
+                           "UNCOUPLED TEMPERATURE-DISPLACEMENT", "NO ANALYSIS")
+
+    def _exact_plane_stress(self, deck: EmittedDeck) -> EmittedDeck:
+        """CPS3 / CPS4 / CPS6 / CPS8 / CPS8R of a linear elastic material at small strain written as
+        CPE elements whose material has the plane-stress stiffness as *ELASTIC, TYPE=ORTHO, with no
+        coupling to the thickness direction: D1111 = D1111 - D1133^2 / D3333 and so on, D1133 = D2233 =
+        0 (isotropic: E/(1-nu^2), nu E/(1-nu^2)).  ccx expands a CPS element into a real plate one
+        section thickness deep, free to change its thickness (gen3dfrom2d.f: of a CPE element it holds
+        the thickness, the only difference): a 3-D solution that depends on the thickness, on CPS3 and
+        CPS4 with a thickness strain that is continuous between elements besides.  Abaqus' elements have
+        a plane-stress point at every integration point.  Measured on Abaqus 2026: 34 of 38 linear
+        models of these elements were more than 0.01 % off, 12 more than 1 %, up to 3.3 %; written so,
+        those of these five types are within 0.0001 %.
+
+        S33 is 0, with an *EXPANSION too (none is given in the thickness, so the plate expands freely
+        in Abaqus' sense), and E33 is written as 0.  Everything else of the element (thickness, loads,
+        mass, output points) is the same in ccx for CPS and CPE.  At large strain, or with a material
+        that yields or creeps, the stand-in is not plane stress: a deck with one keeps CPS
+        (_plane_stress_obstacle).  So do elements joined to such ones by a node, whose free thickness a
+        CPE neighbour would hold, and with a *TIE or contact in the deck all of them.
+
+        On the deck as written, after every pass that retypes elements or writes sections and materials."""
+        cards = [c for c in deck.model if c.keyword == "ELEMENT" and c.uparam("TYPE").startswith("CPS")]
+        if not cards or not self._mechanical:
+            return deck
+        why = self._plane_stress_obstacle(deck)
+        if why:
+            self._note_plane_stress_plate(cards, why)
+            return deck
+        # element -> (its card, its data line), its nodes; the elements of a section are written one way
+        at: Dict[int, Tuple[EmittedCard, int]] = {}
+        nodes: Dict[int, List[int]] = {}
+        for c in cards:
+            for i, rec in zip(c.rows, c.records()):
+                ids = [int(x) for x in rec if x]
+                if len(ids) != int(c.uparam("TYPE")[3]) + 1:
+                    self._note_plane_stress_plate(cards, f"element line '{', '.join(rec)}' is not whole")
+                    return deck
+                at[ids[0]], nodes[ids[0]] = (c, i), ids[1:]
+        sets = self._mesh_sets.read(deck)
+        materials = self._emitted_materials(deck)
+        root: Dict[int, int] = {}                       # element -> another one written the same way
+
+        def find(e: int) -> int:
+            while root.setdefault(e, e) != e:
+                root[e] = e = root[root[e]]
+            return e
+        bad: Dict[int, str] = {}                        # element -> why it stays
+        for e, (c, _i) in at.items():
+            typ = self.geom.elements[e][0].upper() if e in self.geom.elements else ""
+            if typ.startswith(self._OTHER_PLANE_STRESS) or c.uparam("TYPE") not in self.EXACT_PLANE_STRESS:
+                bad[e] = f"elements of type {typ or c.uparam('TYPE')}"
+        new: Dict[int, List[Tuple[EmittedCard, List[str]]]] = {}     # section card's line -> its material's cards
+        owner: Dict[int, EmittedCard] = {}              # element -> its section
+        for c in deck.model:
+            if not c.keyword.endswith("SECTION") or not c.uparam("ELSET"):
+                continue
+            mine = [e for e in dedup(sets.members("ELSET", c.uparam("ELSET")) or []) if e in at]
+            if not mine:
+                continue
+            for e in mine:
+                root[find(e)] = find(mine[0])
+                if e in owner:
+                    bad[e] = "elements with two sections"
+                owner[e] = c
+            mat = c.uparam("MATERIAL")
+            if c.keyword != "SOLID SECTION" or c.has("COMPOSITE") or mat not in materials:
+                bad[mine[0]] = f"elements of a *{c.keyword}{', COMPOSITE' if c.has('COMPOSITE') else ' without a material'}"
+                continue
+            got = self._plane_stress_material(materials[mat])
+            if isinstance(got, str):
+                bad[mine[0]] = f"elements of material {mat}, {got}"
+            elif c.uparam("ORIENTATION") and not self._turned_about_z(deck, c.uparam("ORIENTATION")):
+                bad[mine[0]] = f"elements of orientation {c.uparam('ORIENTATION')}, whose third axis is not the global z"
+            else:
+                new[c.line] = got
+        bad.update((e, "elements without a section") for e in at if e not in owner)
+        left: List[int] = []
+        if bad:
+            why = next(iter(bad.values()))
+            if any(c.keyword in ("TIE", "CONTACT PAIR") for c in deck.model):
+                self._note_plane_stress_plate(cards, why)
+                return deck
+            first_at: Dict[int, int] = {}               # node -> an element on it
+            for e, ns in nodes.items():
+                for n in ns:
+                    root[find(e)] = find(first_at.setdefault(n, e))
+            stay = {find(e) for e in bad}
+            left = [e for e in at if find(e) in stay]
+            self._note_plane_stress_plate([at[e][0] for e in left], why)
+            new = {c.line: new[c.line] for e, c in owner.items() if c.line in new and find(e) not in stay}
+        gone = set(left)
+        done = [e for e in at if e not in gone]
+        if not done:
+            return deck
+        kinds = sorted({at[e][0].uparam("TYPE") for e in done})
+        split = False
+        for c in {id(at[e][0]): at[e][0] for e in done}.values():
+            params = OrderedDict(c.params)
+            params[next(k for k in params if k.upper() == "TYPE")] = "CPE" + c.uparam("TYPE")[3:]
+            rows = [i for e, (d, i) in at.items() if d is c and e not in gone] if gone else []
+            if gone and len(rows) < len(c.rows):        # (its other elements stay in the card)
+                split = True
+                text = [deck.lines[i] for i in rows]
+                for i in rows:
+                    deck.swap(i, [])
+                deck.insert_after(c, [emit_keyword(c.keyword, params)] + text)
+            else:
+                deck.set_keyword(c, params)
+        # the material itself where only such elements use it, else a copy
+        users: Dict[str, set] = {}
+        for c in deck.cards:
+            if c.keyword.endswith("SECTION"):
+                for m in self._emitted_material_users_of(c):
+                    users.setdefault(m, set()).add(c.line)
+        copies: Dict[str, str] = {}
+        names = set(materials)
+        turned = [c for c in deck.model if c.line in new]
+        for c in turned:
+            edits = new[c.line]
+            mat = c.uparam("MATERIAL")
+            if mat not in copies:
+                own = materials[mat]
+                if users[mat] <= set(new):
+                    copies[mat] = ""
+                    for card, lines in edits:
+                        deck.swap(card.line, lines)
+                        for i in card.rows:
+                            deck.swap(i, [])
+                else:
+                    real = (own[0].params.get("NAME") or "").strip()
+                    name, i = f"{real}_PLANE_STRESS"[:CCX_NAME_LIMIT], 1
+                    while name.upper() in names:
+                        name, i = f"{real}_PLANE_STRESS"[:CCX_NAME_LIMIT - 4] + f"~{i}", i + 1
+                    names.add(name.upper())
+                    copies[mat] = name
+                    text = [f"** abq2ccx: {real} with the plane-stress stiffness", f"*MATERIAL, NAME={name}"]
+                    swapped = {card.line: lines for card, lines in edits}
+                    for card in own[1:]:
+                        text += swapped.get(card.line) or [emit_keyword(card.keyword, card.params)] + list(card.data)
+                    deck.insert_after(own[-1], text)
+            if copies[mat]:
+                params = OrderedDict(c.params)
+                params[next(k for k in params if k.upper() == "MATERIAL")] = copies[mat]
+                deck.set_keyword(c, params)
+        written = " / ".join(f"{t} -> CPE{t[3:]}" for t in kinds)
+        deck.insert_before(turned[0], [f"** abq2ccx: plane stress: {written}, with the plane-stress stiffness (TYPE=ORTHO)"])
+        self.report.note(
+            f"Plane stress: element {written} with the plane-stress stiffness as *ELASTIC, TYPE=ORTHO (isotropic: "
+            f"D1111 = D2222 = E/(1-nu^2), D1122 = nu E/(1-nu^2), D1133 = D2233 = 0"
+            + (f"; material copy {', '.join(sorted(x for x in copies.values() if x))}" if any(copies.values()) else "")
+            + "). ccx runs a CPS element as a real plate one section thickness deep, up to a few percent off Abaqus' "
+              "plane stress; so written the two agree to 0.0001 % (measured on Abaqus 2026). S33 is 0; E33 is written "
+              "as 0 (Abaqus prints the thickness strain).", once=True)
+        # (the mesh cards' lines keep their places: only keyword lines there were rewritten)
+        return EmittedDeck(deck.render(), deck.opaque_upto if not split and turned[0].line >= deck.opaque_upto and all(
+            m[0].line >= deck.opaque_upto for m in materials.values()) else 0)
+
+    def _note_plane_stress_plate(self, cards: List[EmittedCard], why: str) -> None:
+        """Note that the elements of ``cards`` stay ccx's CPS (_exact_plane_stress), ``why`` (no word on elements
+        that no stiffness is given for, such as a mesh alone)."""
+        if "without a " in why or "which has no *ELASTIC" in why:
+            return
+        kinds = sorted({c.uparam("TYPE") for c in cards} & set(self.EXACT_PLANE_STRESS))
+        if kinds:
+            self.report.note(f"Plane stress: {' / '.join(kinds)} elements left as ccx runs them, a plate one section "
+                             f"thickness deep that is free to change its thickness, not plane stress at each point "
+                             f"as in Abaqus: displacements up to about 3 % off where the stresses vary over a length "
+                             f"like the thickness, on CPS3 / CPS4 on coarse meshes too (measured on Abaqus 2026). The exact form is "
+                             f"written for linear elastic materials at small strain only (here: {why}).", once=True)
+
+    def _plane_stress_obstacle(self, deck: EmittedDeck) -> Optional[str]:
+        """Why no CPS element of ``deck`` is written in the exact form of _exact_plane_stress: a card that
+        makes ccx solve for finite strain, or another step than those of small strain; or None."""
+        for st in deck.steps:
+            if st.head.has("NLGEOM") and st.head.uparam("NLGEOM") != "NO":
+                return "a step runs NLGEOM"
+            if st.proc is not None and (st.proc.keyword not in self._SMALL_STRAIN_STEPS or st.proc.has("EXPLICIT")
+                                        or st.proc.has("RIKS")):
+                return f"the deck has a *{st.proc.keyword}{', EXPLICIT' if st.proc.has('EXPLICIT') else ''} step"
+        for c in deck.cards:
+            if c.keyword in self._CCX_NONLINEAR_MATERIAL_CARDS:
+                return f"the deck has a *{c.keyword}"
+            if c.keyword == "MPC":
+                return "ccx solves a deck with an *MPC for finite strain"
+            if c.keyword.startswith("CHANGE "):
+                return f"the deck has a *{c.keyword}"
+        return None
+
+    @staticmethod
+    def _emitted_materials(deck: EmittedDeck) -> Dict[str, List[EmittedCard]]:
+        """Material name (upper case) -> its *MATERIAL card and options, as written before the first step."""
+        res: Dict[str, List[EmittedCard]] = {}
+        cur: Optional[List[EmittedCard]] = None
+        for c in deck.model:
+            if c.keyword == "MATERIAL":
+                cur = res[c.uparam("NAME")] = [c]
+            elif cur is not None and (c.keyword in MATERIAL_OPTION_CARDS or c.keyword.startswith("MOHR")):
+                cur.append(c)
+            else:
+                cur = None
+        return res
+
+    @staticmethod
+    def _turned_about_z(deck: EmittedDeck, name: str) -> bool:
+        """Whether the *ORIENTATION ``name`` as written has the global z as its third axis."""
+        c = next((c for c in deck.model if c.keyword == "ORIENTATION" and c.uparam("NAME") == name), None)
+        if c is None or not c.records():
+            return False
+        try:
+            a = [pf(x) if x else 0.0 for x in (c.records()[0] + [""] * 6)[:6]]
+            turn = c.records()[1] if len(c.records()) > 1 else []
+            if turn and turn[0] and int(pf(turn[0])) != 3 and len(turn) > 1 and pf(turn[1]) != 0.0:
+                return False
+        except ValueError:
+            return False
+        if (c.uparam("SYSTEM") or "RECTANGULAR").startswith("C"):
+            p = vsub(a[3:], a[:3])
+            return max(abs(p[0]), abs(p[1])) <= 1e-9 * abs(p[2])
+        return (c.uparam("SYSTEM") or "R").startswith("R") and \
+            max(abs(a[2]), abs(a[5])) <= 1e-9 * max(map(abs, a)) and vcross(a[:3], a[3:])[2] != 0.0
+
+    def _plane_stress_material(self, cards: List[EmittedCard]) -> Union[str, List[Tuple[EmittedCard, List[str]]]]:
+        """The cards of a material (``cards``, its *MATERIAL first) to write anew for plane stress in a CPE
+        element (_exact_plane_stress): each with its lines; or why there is no such form."""
+        res: List[Tuple[EmittedCard, List[str]]] = []
+        elastic = None
+        for c in cards[1:]:
+            if c.keyword not in ("ELASTIC", "DENSITY", "EXPANSION", "DAMPING", "CONDUCTIVITY", "SPECIFIC HEAT"):
+                return f"which has a *{c.keyword}"
+            if c.keyword not in ("ELASTIC", "EXPANSION"):
+                continue
+            typ = "".join((c.param("TYPE") or "ISO").split()).upper()
+            try:
+                v = [[pf(x) if x else 0.0 for x in rec] for rec in c.records() if rec]
+            except ValueError:
+                return f"whose *{c.keyword} is not all numbers"
+            if not v or c.has("USER") or c.has("DEPENDENCIES"):
+                return f"whose *{c.keyword} has no values here"
+            if c.keyword == "ELASTIC":
+                if elastic is not None:
+                    return "which has two *ELASTIC cards"
+                elastic = c
+                rows: List[Tuple[List[float], List[float]]] = []    # (9 constants, the temperature)
+                e0, nu0, t0 = 0.0, 0.0, [0.0]                       # (the row before)
+                if typ.startswith("ISO"):
+                    for r in v:
+                        e, nu = (r + [0.0])[:2]
+                        if not (e > 0.0 and -1.0 < nu < 1.0):
+                            return "whose elastic constants give no plane-stress stiffness"
+                        steps = [(e, nu, r[2:3])]
+                        if rows and nu != nu0:          # E and nu vary linearly in between, D does not:
+                            if not (t0 and len(r) > 2 and r[2] > t0[0]):
+                                return "whose elastic constants give no table of temperatures"
+                            m = math.ceil(1000.0 * abs(nu - nu0) - 1e-6)       # ... within 5e-7 so
+                            steps = [(e0 + (e - e0) * k / m, nu0 + (nu - nu0) * k / m,
+                                      [t0[0] + (r[2] - t0[0]) * k / m]) for k in range(1, m)] + steps
+                        for a, b, t in steps:
+                            d, g = a / (1.0 - b * b), a / (2.0 * (1.0 + b))
+                            rows.append(([d, b * d, d, 0.0, 0.0, a, g, g, g], t))
+                        e0, nu0, t0 = e, nu, r[2:3]
+                elif typ.startswith(("ORTHO", "ENGINEERINGCONSTANTS")):
+                    if len(v) > 2 or len(v[0]) != 8:
+                        return f"whose *ELASTIC, TYPE={typ} is a table"
+                    k = v[0] + (v[1] if len(v) > 1 else [0.0])
+                    if typ.startswith("E"):
+                        if min(k[:3]) <= 0.0:
+                            return "whose elastic constants give no plane-stress stiffness"
+                        nu21 = k[3] * k[1] / k[0]
+                        low = 1.0 - k[3] * nu21
+                        if low <= 0.0:
+                            return "whose elastic constants give no plane-stress stiffness"
+                        d9 = [k[0] / low, nu21 * k[0] / low, k[1] / low, 0.0, 0.0, k[2]] + k[6:9]
+                    else:
+                        if k[5] <= 0.0:
+                            return "whose elastic constants give no plane-stress stiffness"
+                        d9 = [k[0] - k[3] * k[3] / k[5], k[1] - k[3] * k[4] / k[5], k[2] - k[4] * k[4] / k[5],
+                              0.0, 0.0, k[5]] + k[6:9]
+                    if d9[0] <= 0.0 or d9[0] * d9[2] <= d9[1] * d9[1]:
+                        return "whose elastic constants give no plane-stress stiffness"
+                    rows.append((d9, k[9:10]))
+                else:
+                    return f"whose *ELASTIC is TYPE={typ}"
+                lines = ["*ELASTIC, TYPE=ORTHO"]
+                for d9, t in rows:
+                    lines += [", ".join(short_real(x, 12) for x in d9[:8]),
+                              ", ".join(short_real(x, 12) for x in d9[8:] + t)]
+                res.append((c, lines))
+                continue
+            params = OrderedDict((k, x) for k, x in c.params.items() if k.upper() != "TYPE")
+            params["TYPE"] = "ORTHO"
+            if typ.startswith("ISO"):
+                rec3 = [[r[0], r[0], 0.0] + r[1:2] for r in v]
+            elif typ.startswith("ORTHO"):
+                rec3 = [[r[0], (r + [0.0])[1], 0.0] + r[3:4] for r in v]
+            elif typ.startswith("ANISO"):
+                rec3 = [(r + [0.0] * 6)[:2] + [0.0] + (r + [0.0] * 6)[3:6] + r[6:7] for r in v]
+                params["TYPE"] = "ANISO"
+                if any(r[4] or r[5] for r in rec3):
+                    return "whose *EXPANSION shears the thickness"
+            else:
+                return f"whose *EXPANSION is TYPE={typ}"
+            res.append((c, [emit_keyword(c.keyword, params)] + [", ".join(short_real(x, 12) for x in r) for r in rec3]))
+        return res if elastic is not None else "which has no *ELASTIC"
+
+    @staticmethod
+    def _emitted_material_users_of(c: EmittedCard) -> set:
+        """The materials (upper case) section card ``c`` of the converted deck names (its layers' too)."""
+        used = {(c.params.get("MATERIAL") or "").strip().upper()} - {""}
+        if "COMPOSITE" in c.params:
+            used |= {r[2].strip().upper() for r in (ln.split(",") for ln in c.data) if len(r) > 2 and r[2].strip()}
+        return used
 
     # the steps that leave the displacements ccx holds as they are (probed)
     _KEEP_DISPLACEMENTS = ("FREQUENCY", "HEAT TRANSFER")

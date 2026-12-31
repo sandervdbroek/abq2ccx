@@ -20083,7 +20083,9 @@ def check_review1_elements(ccx, env, tmp, shared):
         if ok:
             flagged = any(r.startswith("element " + twin) for r in conv.reduced_physics)
             with open(os.path.join(tmp, f"{tag}_approximate.inp"), encoding="utf-8") as fh:
-                written = f"*ELEMENT, TYPE={twin}\n" in fh.read()
+                body = fh.read()
+            # (a CPS4 is written as CPE4 with the plane-stress stiffness: abaqus_plane_stress)
+            written = any(f"*ELEMENT, TYPE={x}\n" in body for x in (twin, twin.replace("CPS", "CPE")))
             err = abs(app[0] / ref - 1)
             ok = flagged and written and err < 0.04 and app[0] > 0
             print(f"{'PASS' if ok else 'FAIL'}  {tag} ({what}): {app[0]:.5g} written as "
@@ -27598,6 +27600,77 @@ def check_abaqus_mass_scaling_steps(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (distorted bars under loads and gravity, factors 4 and 9 in "
           f"one section): as with a section each within {', '.join(f'{x:.0e} ({t})' for t, x in worst.items())}")
     return failures + (not ok)
+
+
+def plane_stress_strip(typ, t, steps):
+    """A cantilever 10 x 2 of 5 x 2 slightly skewed plane-stress elements ``typ`` (triangles: two in each), ``t``
+    thick, E 1000, nu 0.3, held along x = 0 (node sets L; the far edge R; ALL)."""
+    quad, tri = typ[3] in "68", typ[3] in "36"
+    nid = {}
+
+    def at(x, y):
+        return nid.setdefault((round(x + 0.05 * y * x * (10 - x) / 10, 9), round(y, 9)), len(nid) + 1)
+    rows = []
+    for i in range(5):
+        for j in range(2):
+            c = [(2 * i, j), (2 * i + 2, j), (2 * i + 2, j + 1), (2 * i, j + 1)]
+            for p in ([c[:3], [c[0], c[2], c[3]]] if tri else [c]):
+                mid = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(p, p[1:] + p[:1])] if quad else []
+                rows.append(", ".join(str(at(*map(float, q))) for q in p + mid))
+    ends = [", ".join(str(n) for (x, _y), n in nid.items() if x == e) for e in (0.0, 10.0)]
+    return "\n".join(["*NODE, NSET=ALL"] + [f"{n}, {x!r}, {y!r}" for (x, y), n in nid.items()] +
+                     [f"*ELEMENT, TYPE={typ}, ELSET=E"] + [f"{i}, {c}" for i, c in enumerate(rows, 1)] +
+                     ["*NSET, NSET=L", ends[0], "*NSET, NSET=R", ends[1], "*SOLID SECTION, ELSET=E, MATERIAL=M", repr(t),
+                      "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*DENSITY", "1.", "*EXPANSION", "1.E-3",
+                      "*BOUNDARY", "L, 1, 2", *steps]) + "\n"
+
+
+@check("abaqus_plane_stress", "CPS3, CPS4, CPS6, CPS8 and CPS8R of an elastic material are plane stress: Abaqus 2026's displacements of a "
+       "cantilever of 96 CPS3 (a corpus model), and results that do not depend on the thickness (static, heated, frequencies, "
+       "buckling)")
+def check_abaqus_plane_stress(ccx, env, tmp, shared):
+    # ccx's CPS is a real plate one thickness deep, with a continuous thickness strain on CPS3 / CPS4: 2.0 % off here.
+    # 1e-6: the digits of the two outputs
+    review_run = shared["review_run"]
+    deck = ("*NODE\n1, 0., 0.\n5, 0., 20.\n61, 60., 0.\n65, 60., 20.\n*NGEN, NSET=L\n1, 5\n*NGEN, NSET=R\n61, 65\n"
+            "*NFILL, NSET=ALL\nL, R, 12, 5\n*ELEMENT, TYPE=CPS3\n1, 1, 6, 7\n2, 1, 7, 2\n*ELGEN, ELSET=E\n1, 4, 1, 2, 12, 5, 8\n"
+            "2, 4, 1, 2, 12, 5, 8\n*SOLID SECTION, ELSET=E, MATERIAL=M\n5.\n*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n"
+            "*BOUNDARY\nR, ENCASTRE\n*STEP\n*STATIC\n*CLOAD\n3, 2, -1000.\n*NODE PRINT, NSET=ALL\nU\n*END STEP\n")
+    want = {1: (0.0220245002, -0.0959007907), 3: (-0.000215682794, -0.0965570185), 25: (-0.0197499849, -0.0512644209),
+            48: (-2.08478362e-06, -0.00918707099)}
+    got = review_run(deck, "plane_stress_cps3", dat_displacements)
+    err = max(abs(got[n][k] - u[k]) for n, u in want.items() for k in (0, 1)) / 0.0965570185 if got else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_plane_stress (96 CPS3, 60 x 20 x 5, a load at the end): 4 nodes {err:.1e} of the "
+          f"largest displacement from Abaqus 2026's (tip {got[3][1] if got else math.nan:.7g}, Abaqus -0.09655702; ccx's own CPS3 "
+          f"2.0e-02 off)")
+    failures = 0 if ok else 1
+
+    # the thickness 2.5 and 0.025, the loads with it: the same displacements, frequencies and buckling factors
+    def disp(dat):
+        return [x for _n, u in sorted(dat_displacements(dat).items()) for x in u[:2]]
+
+    def eigen(dat):
+        return dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")
+
+    def factors(dat):
+        return dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T")
+    out = ["*NODE PRINT, NSET=R", "U", "*END STEP"]
+    cases = [("static", lambda t: ["*STEP", "*STATIC", "*CLOAD", f"R, 2, {t:g}"] + out, disp),
+             ("heated", lambda t: ["*STEP", "*STATIC", "*BOUNDARY", "R, 1, 1", "*TEMPERATURE", "ALL, 10."] + out, disp),
+             ("frequencies", lambda t: ["*STEP", "*FREQUENCY", "3", "*END STEP"], eigen),
+             ("buckling", lambda t: ["*STEP", "*BUCKLE", "1", "*CLOAD", f"R, 1, {-t:g}", "*END STEP"], factors)]
+    for typ in ("CPS3", "CPS4", "CPS6", "CPS8", "CPS8R"):
+        off = {}
+        for name, steps, read in cases:
+            two = [review_run(plane_stress_strip(typ, t, steps(t)), f"plane_stress_{typ}_{name}_{k}", read)
+                   for k, t in enumerate((2.5, 0.025))]
+            off[name] = max(abs(a - b) for a, b in zip(*two)) / max(map(abs, two[1])) if all(two) else math.inf
+        ok = max(off.values()) < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_plane_stress ({typ}, 2.5 and 0.025 thick): "
+              f"{', '.join(f'{k} {v:.0e}' for k, v in off.items())} apart")
+        failures += not ok
+    return failures
 
 
 @check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "

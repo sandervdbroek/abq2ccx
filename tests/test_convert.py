@@ -22874,7 +22874,7 @@ def test_one_point_plane_elements_flagged_by_their_depth():
     assert conv.reduced_physics == []
     # --approximate: the fully integrated twin, suffixes kept
     body, conv, rep = convert_str(thin, approximate=True)
-    assert "*ELEMENT, TYPE=CPS4\n" in body and conv.geom.elements[1][0] == "CPS4"
+    assert "*ELEMENT, TYPE=CPE4\n" in body and conv.geom.elements[1][0] == "CPS4"
     assert "[APPROX] Element CPS4R (4 elements) written as CPS4: ccx 2.23 expands" in rep.text()
     assert conv.reduced_physics == ["--approximate: Element CPS4R (4 elements) written as CPS4"]
     for typ, new in (("CPE4RH", "CPE4H"), ("CPEG4R", "CPEG4"), ("CPE4RT", "CPE4T")):
@@ -25128,8 +25128,8 @@ def test_tie_slave_on_plane_element_faces_becomes_a_node_surface():
             assert _card_at(body, "*SURFACE, NAME=SL_NODES, TYPE=NODE") == ["5", "6"], typ
             assert _card_at(body, "*TIE, NAME=T1, POSITION TOLERANCE=0.1") == ["SL_NODES, MA"]
             assert "on plane / axisymmetric elements -> node surface SL_NODES" in rep.text()
-            said = {"CPS4": "plane stress 5e-3 off at nu 0.3, where ccx's merged nodes share the expanded "
-                            "thickness.", "CPE4R": "plane strain exactly. Exact.",
+            said = {"CPS4": "plane stress exactly where written as CPE with the plane-stress stiffness, 5e-3 off at nu "
+                            "0.3 where ccx runs its CPS elements, whose merged nodes share the expanded thickness.", "CPE4R": "plane strain exactly. Exact.",
                     "CAX4": "axisymmetric within 1e-4, ccx tying the node to the chord of its 2-degree wedge "
                             "(1 - cos 1 deg)."}[typ]
             assert "Probed against the strips merged there: " + said in " ".join(rep.text().split())
@@ -25188,7 +25188,7 @@ def test_tie_slave_on_plane_element_faces_becomes_a_node_surface():
                 [[(3, 1), (6, 1)], [(3, 2), (6, 2)], [(4, 1), (5, 1)], [(4, 2), (5, 2)]]
             # (the held node's rows start at the master node: ccx eliminates a free DOF)
             assert {row[0][0] for row in _equation_terms(body)} == ({6, 4} if bc else {6, 5})
-            assert ("in plane stress ccx's merged nodes share" in " ".join(rep.text().split())) == (typ == "CPS4")
+            assert ("where ccx runs its CPS elements, merged nodes share" in " ".join(rep.text().split())) == (typ == "CPS4")
     _, conv, _ = convert_str(gap)
     assert conv.geom.nodes[5][1] == 1.0 and not conv.reduced_physics
     _, conv, _ = convert_str(curved.replace("-.5, 1.075", "-.5, 1.085").replace(".5, 1.075", ".5, 1.085"))
@@ -39472,6 +39472,7 @@ def test_buckle_plane_elements_by_the_types_written():
         text = _plane_square(typ, nu=nu, t="0.05") + _deck_step("Buckle\n1", load)
         for approximate, want in ((False, typ), (True, written)):
             body, conv, _ = convert_str(text, approximate=approximate)
+            want = {"CPS4": "CPE4"}.get(want, want)     # (with the plane-stress stiffness)
             assert f"*ELEMENT, TYPE={want}\n" in body, (typ, nu, approximate)
             assert ("3, 2, -3.\n" in body, "values x 2" in body) == (approximate, approximate), (typ, nu)
             assert not [r for r in conv.reduced_physics if "half their stress" in r]
@@ -42105,6 +42106,79 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def _plane_stress_deck(typ="CPS4", mat="*Elastic\n1000., 0.3\n", sec="", step="Static", more="", other="", tail=""):
+    """Two joined squares (set A) and one away from them (set B, of material N where ``other`` gives its
+    cards), 0.5 thick."""
+    return ("*Node\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, 2., 0.\n6, 2., 1.\n7, 5., 0.\n8, 6., 0.\n9, 6., 1.\n"
+            f"10, 5., 1.\n*Element, type={typ}, elset=A\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n*Element, type=CPS4, elset=B\n"
+            f"3, 7, 8, 9, 10\n{more}*Solid Section, elset=A, material=M{sec}\n0.5\n*Solid Section, elset=B, material={'N' if other else 'M'}\n"
+            f"0.5\n*Material, name=M\n{mat}{'*Material, name=N' + chr(10) if other else ''}{other}*Boundary\n1, 1, 2\n4, 1, 2\n7, 1, 2\n10, 1, 2\n{tail}"
+            f"*Step{', nlgeom=YES' if step == 'NLGEOM' else ''}\n*{'Static' if step == 'NLGEOM' else step}\n*Cload\n6, 1, 1.\n9, 1, 1.\n*End Step\n")
+
+
+def _numbers(lines):
+    return [float(x) for ln in lines for x in ln.split(",") if x.strip()]
+
+
+def test_plane_stress_as_plane_strain_with_its_stiffness():
+    # ccx's CPS elements are a real plate one thickness deep, up to 3.3 % off Abaqus 2026 (34 of 38 models more
+    # than 0.01 %); CPE elements with the plane-stress stiffness and no coupling to the thickness: 0.0001 %
+    body, conv, rep = convert_str(_plane_stress_deck())
+    d = 1000. / 0.91
+    want = [d, 0.3 * d, d, 0., 0., 1000.] + [1000. / 2.6] * 3
+    assert "*ELEMENT, TYPE=CPE4\n" in body and "TYPE=CPS" not in "\n".join(_live(body)) and not conv.reduced_physics
+    assert all(abs(a - b) < 1e-8 for a, b in zip(_numbers(_card_at(body, "*ELASTIC, TYPE=ORTHO")), want))
+    assert body.count("*MATERIAL") == 1 and "_PLANE_STRESS" not in body
+    assert "Plane stress: element CPS4 -> CPE4 with the plane-stress stiffness" in " ".join(rep.text().split())
+    # an *EXPANSION: none in the thickness, which no stress holds; the other cards stay
+    body, _, _ = convert_str(_plane_stress_deck(mat="*Density\n2.\n*Elastic\n1000., 0.3\n*Expansion, zero=5.\n1e-3\n"))
+    assert _numbers(_card_at(body, "*EXPANSION, ZERO=5., TYPE=ORTHO")) == [1e-3, 1e-3, 0.]
+    assert _numbers(_card_at(body, "*DENSITY")) == [2.]
+    # orthotropic: the reduced stiffness (Q11 = E1 / (1 - nu12 nu21)), an orientation about z
+    eng = "*Elastic, type=ENGINEERING CONSTANTS\n1000., 200., 300., 0.35, 0.3, 0.25, 90., 80.,\n70.\n"
+    axes = "*Orientation, name=O\n1., 0., {}, 0., 1., 0.\n3, 30.\n"
+    body, _, _ = convert_str(_plane_stress_deck(mat=eng, sec=", orientation=O", more=axes.format("0.")))
+    k = 1. - 0.35 * 0.07
+    want = [1000. / k, 70. / k, 200. / k, 0., 0., 300., 90., 80., 70.]
+    assert all(abs(a - b) < 1e-8 for a, b in zip(_numbers(_card_at(body, "*ELASTIC, TYPE=ORTHO")), want))
+    # a table: E and nu are linear in the temperature, the stiffness is not: rows in between
+    body, _, _ = convert_str(_plane_stress_deck(mat="*Elastic\n1000., 0.3, 0.\n900., 0.32, 100.\n"))
+    rows = _numbers(_card_at(body, "*ELASTIC, TYPE=ORTHO"))
+    assert len(rows) == 21 * 10 and rows[109] == 50. and abs(rows[100] - 950. / (1. - 0.31 ** 2)) < 1e-6
+    # a material that other elements use too: a copy
+    cube = ("*Node\n" + "".join(f"{21 + i}, {x}., {y}., 5{z}.\n" for i, (x, y, z) in enumerate(
+        ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)))) +
+        "*Element, type=C3D8, elset=C\n9, 21, 22, 23, 24, 25, 26, 27, 28\n*Solid Section, elset=C, material=M\n")
+    body, _, _ = convert_str(_plane_stress_deck(more=cube, tail="21, 1, 3\n22, 1, 3\n23, 1, 3\n24, 1, 3\n"))
+    assert "*SOLID SECTION, ELSET=A, MATERIAL=M_PLANE_STRESS\n" in body
+    assert "*SOLID SECTION, ELSET=C, MATERIAL=M\n" in body
+    assert _numbers(_card_at(body, "*ELASTIC")) == [1000., 0.3] and "*MATERIAL, NAME=M_PLANE_STRESS\n" in body
+
+
+def test_plane_stress_left_to_ccx():
+    # the stand-in is plane stress only for a linear elastic material at small strain; elements on a node
+    # of one that stays, whose thickness ccx changes, stay too
+    iso = "*Elastic\n1000., 0.3\n"
+    explicit = "Dynamic, explicit\n, 1."
+    tilted = "*Orientation, name=O\n1., 0., 0.1, 0., 1., 0.\n"
+    for why, kw in (("a step runs NLGEOM", dict(step="NLGEOM")), ("a step runs NLGEOM", dict(
+            step=explicit, mat=iso + "*Density\n1.\n")), ("the deck has a *PLASTIC", dict(mat=iso + "*Plastic\n5., 0.\n")),
+            ("orientation O, whose third axis", dict(sec=", orientation=O", more=tilted)),
+            ("elements of type CPS4I", dict(typ="CPS4I", more="*Element, type=CPS3, elset=B\n8, 2, 7, 5\n"))):
+        body, _, rep = convert_str(_plane_stress_deck(**kw))
+        text = " ".join(rep.text().split())
+        assert _card_at(body, "*ELEMENT, TYPE=CPS4")[0] == "1, 1, 2, 3, 4" and "*SOLID SECTION, ELSET=A, MATERIAL=M_" not in body, why
+        assert "Plane stress:" in text and "elements left as ccx runs them" in text and why in text, why
+    # element 3 stays, away from the others: 1 and 2 turn; joined to them, all stay
+    aniso = "*Elastic, type=ANISOTROPIC\n1000., 300., 1000., 300., 300., 1000., 0., 0.,\n0., 400., 0., 0., 0., 0., 400., 0.,\n0., 0., 0., 0., 400.\n"
+    body, _, rep = convert_str(_plane_stress_deck(other=aniso))
+    assert _card_at(body, "*ELEMENT, TYPE=CPS4") == ["3, 7, 8, 9, 10"]
+    assert _card_at(body, "*ELEMENT, TYPE=CPE4") == ["1, 1, 2, 3, 4", "2, 2, 5, 6, 3"]
+    assert "elements of material N, whose *ELASTIC is TYPE=ANISO" in " ".join(rep.text().split())
+    joined = _plane_stress_deck(other=aniso).replace("3, 7, 8, 9, 10", "3, 5, 8, 9, 6")
+    assert "TYPE=CPE4" not in "\n".join(_live(convert_str(joined)[0]))
 
 
 if __name__ == "__main__":
