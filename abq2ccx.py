@@ -66432,8 +66432,14 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     by_type: "OrderedDict[str, List[Tuple[int, List[int]]]]" = OrderedDict()
     for eid, (typ, conn) in geo.elements.items():
         by_type.setdefault(typ, []).append((eid, conn))
+    # the set of all the instance's elements: <instance>_ALL, unless a set ALL of the part's
+    # holds only some of them (the two would be one set)
+    every = "ALL"
+    while every in geo.elsets and not set(geo.elements) <= set(geo.elsets[every]):
+        every += "_ELEMENTS"
+    every = namer(inst["name"], every)
     for typ, items in by_type.items():
-        params = [("TYPE", typ), ("ELSET", namer(inst["name"], "ALL"))]
+        params = [("TYPE", typ), ("ELSET", every)]
         ids = [eid + elem_off for eid, _ in items]
         gmax_elem = max(gmax_elem, max(ids))
         n1 = {eid + elem_off: geo.onodes[eid] + node_off for eid, _ in items if eid in geo.onodes}

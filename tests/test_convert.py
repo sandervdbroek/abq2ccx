@@ -42262,6 +42262,18 @@ def test_combined_and_blank_surfaces_of_a_part_keep_their_faces():
     assert {ln.split(",")[0] for ln in _cards(body, "DLOAD")} == {"3", "4"} and len(_cards(body, "DLOAD")) == 12
 
 
+def test_set_named_all_of_a_part_keeps_its_own_elements():
+    # <instance>_ALL is also the name of the set of all the instance's elements
+    part = "*ELSET, ELSET=ALL\n2\n*ELSET, ELSET=REST\n1\n"
+    deck = _cubes_part(part).replace("*SOLID SECTION, ELSET=E, MATERIAL=M\n", "").replace(
+        part, part + "*SOLID SECTION, ELSET=REST, MATERIAL=M\n*SOLID SECTION, ELSET=ALL, MATERIAL=M2\n").replace(
+            "*MATERIAL, NAME=M\n", "*MATERIAL, NAME=M2\n*ELASTIC\n500., 0.\n*MATERIAL, NAME=M\n")
+    body = convert_str(deck)[0]
+    assert "*ELSET, ELSET=I1_ALL\n2\n" in body and "*ELSET, ELSET=I1_ALL_ELEMENTS\n1, 2\n" in body
+    whole = convert_str(deck.replace("ELSET=ALL\n2\n", "ELSET=ALL\n1, 2\n"))[0]
+    assert "*ELSET, ELSET=I1_ALL\n1, 2\n" in whole and "ALL_ELEMENTS" not in whole
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

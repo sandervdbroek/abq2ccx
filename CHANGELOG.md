@@ -26,6 +26,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   of the part now gets its own tie.
 * **Combined and whole-part surfaces of a part.** A part's `*SURFACE` with `COMBINE=`, or with a
   blank data line for every exterior face, lost its faces and with them every load on it.
+* **A part's element set named `ALL`.** Where it holds only some of the part's elements, the
+  converter gave it all of them, and with them its section and loads. It now keeps its own.
 
 ### Details
 
@@ -44,6 +46,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   in an `*INSTANCE` is no longer left out. Check: `part_tie`.
 * A part-level `*SURFACE, COMBINE=` names each instance's surfaces (all of them, not the first
   only), and a blank data line takes the exterior faces of the instance. Check: `part_surfaces`.
+* The set of all elements of an instance, `<instance>_ALL`, is named `<instance>_ALL_ELEMENTS`
+  where the part has a set `ALL` with fewer elements: the two were merged. Check: `part_set_all`.
 
 ## 1.9.0 (December 2026)
 

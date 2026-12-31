@@ -28057,6 +28057,20 @@ def check_part_surfaces(ccx, env, tmp, shared):
     return failures
 
 
+@check("part_set_all", "a part's element set named ALL that holds one of its two elements gives its section to that one only: "
+       "bars in series of E = 1000 and 500, hand value 0.1 + 0.2")
+def check_part_set_all(ccx, env, tmp, shared):
+    deck = two_cubes_deck(part="*ELSET, ELSET=ALL\n2\n*ELSET, ELSET=REST\n1\n*SOLID SECTION, ELSET=REST, MATERIAL=M\n"
+                          "*SOLID SECTION, ELSET=ALL, MATERIAL=SOFT\n*EQUATION\n2\nLOW, 3, 1., UP, 3, -1.\n",
+                          step="*BOUNDARY\nI1.BOT, 1, 3\nI1.LOW, 1, 2\n*CLOAD\nI1.TOP, 3, 25.\n")
+    deck = deck.replace("*SOLID SECTION, ELSET=E, MATERIAL=M\n", "*NSET, NSET=UP\n5, 6, 7, 8\n").replace(
+        "*MATERIAL, NAME=M\n", "*MATERIAL, NAME=SOFT\n*ELASTIC\n500., 0.\n*MATERIAL, NAME=M\n")
+    u = shared["review_run"](deck, "part_set_all", dat_displacements)
+    err = max(abs(v[2] - 0.3) for v in u.values()) if u else math.inf
+    print(f"{'OK  ' if err < 1e-6 else 'FAIL'}  part_set_all: the end moves 0.3 within {err:.1e}")
+    return int(not err < 1e-6)
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""
