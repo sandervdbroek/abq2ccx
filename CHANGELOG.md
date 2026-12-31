@@ -20,6 +20,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   direction line and several lines of E and G took the first of these as the beam's direction, without a
   message: the beam bent about the wrong axis with the wrong stiffness. The blank line is now the default
   direction, and rectangular, round, pipe and box sections keep all their temperatures.
+* **Blank lines on `*NCOPY` and `*NMAP`.** A blank data line on these mesh cards moved the next line up, so a
+  copy was not rotated, or a scale was read as a point. It now holds its place.
 
 ### Details
 
@@ -35,6 +37,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   sets none, and is refused as before in one that does. A line of more than three values in the n1 line's
   place is warned (a forgotten blank line). A cantilever's tip: 0.630 / 0.0396, before 0.079 / 1.260. New
   check `beam_general_blank_n1`.
+* **`*NCOPY`, `*NMAP`: a blank data line holds its place** (`*NCOPY, SHIFT` without a translation before its
+  rotation, `*NMAP` points left out before the angle or the factors). A stray blank line that the lines after
+  it give away is still passed over. `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors
+  (it only moved the nodes), and one without a point c off the axis a-b is warned, as the converter
+  chooses the direction. New check `mesh_copy_blank_lines`.
 
 ## 1.9.0 (December 2026)
 

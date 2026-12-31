@@ -3004,16 +3004,22 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
 # the cards whose data lines are read by position, so that a blank line among them is a line
 # of empty fields ("enter a blank line", Abaqus 2017 Keywords *BEAM SECTION's n1 line,
 # *SPRING's DOF line and *SURFACE INTERACTION's first line; *CONNECTOR SECTION's second line
-# "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; an
-# *ORIENTATION's blank first line, which gives no axes: handle_orientation)
-BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "BEAM GENERAL SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE",
-                              "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION"})
+# "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; a
+# translation of 0 on *NCOPY, SHIFT, a point left out on *NMAP; an *ORIENTATION's blank first
+# line, which gives no axes: handle_orientation)
+BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "BEAM GENERAL SECTION", "SPRING", "DASHPOT",
+                              "CONTROLS", "INSTANCE", "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION", "NCOPY", "NMAP"})
 
 
 def _blanks_kept(card: Block, n: int) -> int:
     """How many of the ``n`` blank lines before a further data line of ``card`` it keeps."""
     if card.keyword in ("SPRING", "DASHPOT", "ORIENTATION", "SURFACE INTERACTION"):
         return min(n, 1) if not card.data else 0        # the first line: others follow it
+    if card.keyword == "NCOPY":                 # SHIFT: the translation, before the rotation
+        return min(n, 1) if not card.data and not card.has("REFLECT") and not card.has("POLE") else 0
+    if card.keyword == "NMAP":                  # the points' lines before the angle or the factors
+        before = 1 if card.uparam("TYPE") in ("TRANSLATION", "SCALE") else 2
+        return min(n, max(0, before - len(card.data))) if card.uparam("TYPE") != "BLENDED" else 0
     if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
         return min(n, 1) if len(card.data) == 1 else 0
     if card.keyword == "BEAM GENERAL SECTION":  # the n1 line, after the geometry
@@ -5441,7 +5447,7 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
         report.warn(f"*NCOPY OLD SET={old} is empty or undefined; nothing copied.")
         return []
 
-    recs = [r for r in merged_data_records(block) if any(x != "" for x in r)]
+    recs = merged_data_records(block)
     created: List[int] = []
 
     reflect = None
@@ -5463,7 +5469,10 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
             report.warn(f"*NCOPY, POLE: pole node {pid} is not defined (Abaqus needs it defined "
                         f"before the card); nothing copied.", once=True)
             return []
-    # SHIFT: a translation, then an optional rotation line (a, b, angle), fields by position
+    # SHIFT: a translation, then an optional rotation line (a, b, angle), fields by position; a
+    # blank line before one that cannot be the rotation is a stray one, not a translation of 0
+    if len(recs) > 1 and not recs[0] and (len(recs) > 2 or len(recs[1]) < 7):
+        recs = recs[1:]
     shift: Vec = (0.0, 0.0, 0.0)
     turn = None
     try:
@@ -5538,7 +5547,12 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
                     f"coordinates.", once=True)
         return f"*NMAP, TYPE={typ} coordinate mapping skipped"
     by_nodes = block.uparam("DEFINITION").startswith("NODE")
-    recs = [[x.strip() for x in rec] for rec in merged_data_records(block)]
+    recs = merged_data_records(block)
+    # stray blank lines: more lines than the card has, or a blank one before that of a and b
+    if len(recs) > (2 if typ in ("TRANSLATION", "SCALE") else 3):
+        recs = [r for r in recs if r]
+    while len(recs) > 1 and not recs[0] and len(recs[1]) > (1 if by_nodes else 3):
+        recs = recs[1:]
     try:
         def points(rec: List[str], count: int) -> List[Optional[Vec]]:
             if by_nodes:
@@ -5585,7 +5599,8 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
     if b is None or vnorm(vsub(b, a)) == 0.0:          # only a: a plain shift
         if typ == "RECTANGULAR":
             for n in ids:
-                geom.nodes[n] = vadd(a, geom.nodes[n])
+                p = geom.nodes[n]
+                geom.nodes[n] = vadd(a, (p[0] * s[0], p[1] * s[1], p[2] * s[2]))
             return None
         report.warn(f"*NMAP, TYPE={typ} without point b; skipped.", once=True)
         return f"*NMAP, TYPE={typ} coordinate mapping skipped (no axis)"
@@ -5593,6 +5608,9 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
     ref = vsub(c, a) if c is not None else (0.0, 0.0, 0.0)
     ref = vsub(ref, vscale(ax, vdot(ref, ax)))
     if vnorm(ref) < 1e-12 * max(1.0, vnorm(vsub(b, a))):   # c on the axis: any perpendicular
+        report.warn(f"*NMAP, TYPE={typ}, NSET={block.param('NSET')}: no point c off the axis a-b, so the "
+                    f"direction the coordinates are measured from about that axis is not given; one was "
+                    f"chosen. Check the nodes, or give c.")
         ref = vcross(ax, (1.0, 0.0, 0.0) if abs(ax[0]) < 0.9 else (0.0, 1.0, 0.0))
     if typ == "RECTANGULAR":
         e1, e2 = ax, vunit(ref)

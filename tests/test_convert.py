@@ -42176,6 +42176,36 @@ def test_general_section_blank_n1_line_before_two_temperatures():
         assert block.data[2] == "" and len(block.data) == 5 and A.beam_n1_line(block) == 2
 
 
+def test_blank_lines_of_nmap_and_ncopy_hold_their_place():
+    def node(card, n):
+        report, geom = A.Report(), A.Geometry()
+        geom.add_node(1, (1.0, 2.0, 3.0))
+        geom.add_to_nset("N", [1])
+        block, = A.read_blocks("deck.inp", report, card)
+        if block.keyword == "NMAP":
+            A.expand_nmap(block, geom, {}, report)
+        else:
+            A.expand_ncopy(block, geom, report)
+        return tuple(round(x, 9) + 0.0 for x in geom.nodes[n]), " ".join(report.text().split())
+    scaled, turned = (12.0, 6.0, 12.0), (-2.0, 1.0, 3.0)
+    for gap in ("\n", ",\n", "** c\n\n"):                # (scale factors with point a only apply too)
+        assert node(f"*NMAP, NSET=N\n10., 0., 0.\n{gap}2., 3., 4.\n", 1)[0] == scaled
+        assert node(f"*NMAP, NSET=N, TYPE=ROTATION\n0., 0., 0., 0., 0., 1.\n{gap}90.\n", 1)[0] == turned
+        assert node(f"*NMAP, NSET=N, TYPE=SCALE\n{gap}2., 3., 4.\n", 1)[0] == (2.0, 6.0, 12.0)
+        assert node(f"*NCOPY, OLD SET=N, CHANGE NUMBER=1, SHIFT\n{gap}0., 0., 0., 0., 0., 1., 90.\n", 2)[0] == turned
+    # stray blank lines, known by the lines after them, move nothing
+    full = "10., 0., 0., 11., 0., 0.\n10., 1., 0.\n2., 3., 4.\n"
+    for lines in (full, "\n" + full, full.replace("0.\n10", "0.\n\n10")):
+        assert node("*NMAP, NSET=N\n" + lines, 1)[0] == scaled, lines
+    assert node("*NMAP, NSET=N, TYPE=TRANSLATION\n0., 0., 0., 0., 0., 1.\n\n5.\n", 1)[0] == (1.0, 2.0, 8.0)
+    copy = "*NCOPY, OLD SET=N, CHANGE NUMBER=1, SHIFT\n"
+    assert node(copy + "\n0., 0., 5.\n", 2)[0] == (1.0, 2.0, 8.0)
+    assert node(copy + "\n0., 0., 5.\n0., 0., 0., 0., 0., 1., 90.\n", 2)[0] == (-2.0, 1.0, 8.0)
+    # no point c off the axis: a direction is chosen, and said
+    cyl = "*NMAP, NSET=N, TYPE=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    assert "no point c off the axis" in node(cyl, 1)[1] and "no point c" not in node(cyl + "1., 0., 0.\n", 1)[1]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

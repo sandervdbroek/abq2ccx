@@ -12586,6 +12586,34 @@ def check_beam_general_blank_n1(ccx, env, tmp, shared):
     return failures
 
 
+@check("mesh_copy_blank_lines", "*NMAP and *NCOPY, SHIFT with a blank data line before their factors and their rotation")
+def check_mesh_copy_blank_lines(ccx, env, tmp, shared):
+    # --- a blank line of *NMAP and *NCOPY holds its place -------------------------------------------
+    # A unit cube scaled by 2, 3, 4 and moved to x = 10 (*NMAP with point a only), copied and turned
+    # 90 degrees about z (*NCOPY with no translation): the mean of the integration points' coordinates.
+    src, inp = os.path.join(tmp, "copy_blank_src.inp"), os.path.join(tmp, "copy_blank.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Nmap, nset=N, type=RECTANGULAR\n10., 0., 0.\n\n"
+                 "2., 3., 4.\n*Ncopy, old set=N, new set=C, change number=100, shift\n\n0., 0., 0., 0., 0., 1., 90.\n"
+                 "*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n2, 101,102,103,104,105,106,107,108\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n*Boundary\n"
+                 "1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n101, 1, 3\n102, 1, 3\n103, 1, 3\n104, 1, 3\n"
+                 "*Step\n*Static\n*Cload\n5, 3, 1.\n*El Print, elset=E\nCOORD\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    rows = (dat_tables(os.path.join(d, "job.dat"), "global coordinates") or [[]])[-1]
+    shutil.rmtree(d, ignore_errors=True)
+    off, got = math.inf, []
+    if len(rows) == 16:
+        got = [[sum(r[k] for r in rows if r[0] == e) / 8 for k in (2, 3, 4)] for e in (1, 2)]
+        off = max(math.dist(a, b) for a, b in zip(got, ((11.0, 1.5, 2.0), (-1.5, 11.0, 2.0))))
+    ok = status == "solved" and off < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  mesh_copy_blank_lines ({status}): the centres of the mapped cube and its "
+          f"copy at {got} (11, 1.5, 2 and -1.5, 11, 2 by hand)")
+    return 0 if ok else 1
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------
