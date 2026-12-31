@@ -42250,6 +42250,27 @@ def test_imaginary_loads_as_nodal_forces_keep_their_phase():
     assert [x.split("\n")[0] for x in got] == ["*CLOAD"] and "LOAD CASE" not in got[0]
 
 
+def test_cflux_on_further_shell_temperatures_left_out():
+    # ccx reads *CFLUX on DOF 11 (or 0) only and stops on another ('nonexistent degree of freedom', probed)
+    steady = "*Heat transfer, steady state\n1., 1.\n"
+    shell = ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=DS4, elset=E\n1, 1, 2, 3, 4\n"
+             "*Shell section, elset=E, material=M\n0.1\n*Material, name=M\n*Conductivity\n1.\n*Boundary\n1, 11, 11\n")
+    body, conv, rep = convert_str(shell + _load_steps("*Cflux\n2, 11, 1.\n2, 12, 3.\n3, , 2.\n", "*Cflux, op=NEW\n2, 13, 3.\n", proc=steady, head=""))
+    assert "*CFLUX\n2, 11, 1.\n3, , 2.\n" in body and "\n** 2, 12, 3.\n" in body and "\n2, 12," not in body
+    assert "\n*CFLUX, OP=NEW\n" in body.split("*STEP")[2]       # (it takes the first step's fluxes off)
+    assert any(w.startswith("*CFLUX on DOFs 12-30") for w in conv.reduced_physics)
+    # no element has them: Abaqus ignores the line, a note
+    solid = BAR3.split("*Boundary")[0].replace("C3D8", "DC3D8").replace("*Elastic\n1000., 0.", "*Conductivity\n1.")
+    body, conv, rep = convert_str(solid + _load_steps("*Cflux\n9, 11, 1.\n9, 12, 3.\n", proc=steady, head=""))
+    assert "\n9, 12, 3." not in body and not conv.reduced_physics and "no element of the model has them" in " ".join(rep.text().split())
+    # *RADIATE stops ccx without the Stefan-Boltzmann constant
+    rad = _load_steps("*Radiate\nE1, R6, 10., 1.\n", proc=steady, head="")
+    for card, ok in (("", False), ("*Physical constants, absolute zero=0.\n", False),
+                     ("*Physical constants, absolute zero=0., stefan boltzmann=5.67e-8\n", True)):
+        _, conv, rep = convert_str(solid + card + rad)
+        assert ("without a Stefan-Boltzmann constant" in rep.text()) == (not ok) == bool(conv.reduced_physics)
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

@@ -26,6 +26,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Out-of-phase tractions and beam loads in steady-state dynamics.** Loads that the converter
   writes as nodal forces (surface tractions, hydrostatic pressure, beam line loads) lost their
   `IMAGINARY` parameter and acted in phase with the other loads. They now act out of phase.
+* **Two more heat loads that stopped CalculiX are reported.** A `*CFLUX` on the second or a
+  further temperature of a shell is left out with a warning, and a `*RADIATE` in a deck without
+  the Stefan-Boltzmann constant is named.
 
 ### Details
 
@@ -54,6 +57,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   cube 1.259e-5 / -2.9e-7 for 4.389e-6 / 8.298e-6, real and imaginary part). They are `*CLOAD, LOAD
   CASE=2` now. Such a load no longer clashes with an in-phase `*CLOAD` of the deck on the
   same nodes either. Check `ssd_imaginary_nodal_loads`.
+* **`*CFLUX` on DOFs 12 to 30 and `*RADIATE` without `*PHYSICAL CONSTANTS`** stop ccx (exit 201). The flux
+  line is left out: warned and flagged where a shell or beam has the DOF, else a note (Abaqus
+  ignores it). A flux or film card with `OP=NEW` whose lines all go now stays as a bare
+  card, which takes the earlier steps' loads off. The missing Stefan-Boltzmann constant is
+  warned of and flagged.
 
 ## 1.9.0 (December 2026)
 

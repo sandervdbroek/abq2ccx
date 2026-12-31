@@ -1735,7 +1735,7 @@ MULTIWORD_PARAMS = (
     "SCALE STRESS", "SECOND ORDER ACCURACY", "SECTION FORCES", "SECTION INTEGRATION", "SECTION POINTS", "SHELL THICKNESS",
     "SHIFT NODES", "SHOCK SMOOTHING", "SMALL SLIDING", "SOLID INFINITE FORMULATION",
     "SPH FORMULATION", "SPH SMOOTHING LENGTH", "SPH TENSILE INSTABILITY CONTROL",
-    "STACK DIRECTION", "STEADY STATE", "STRUCTURAL DAMPING", "SUBSPACE PROJECTION",
+    "STACK DIRECTION", "STEADY STATE", "STEFAN BOLTZMANN", "STRUCTURAL DAMPING", "SUBSPACE PROJECTION",
     "TEST DATA INPUT",
     "THERMAL NETWORK", "TIE NSET", "TIED NSET", "TIME DELAY", "TIME INTERVAL", "TIME POINTS",
     "TIME RESET", "TOTAL FORCE", "TOTAL TIME AT START", "TWO STEP", "VAN DER WAALS",
@@ -45971,13 +45971,14 @@ class _Loads:
             (d == 8 and bool(self._pore_nodes))
 
     def _drop_dof_note(self, card: str, d: int, lost: bool) -> None:
-        """Report a *CLOAD line or *EQUATION left out for a term on DOF ``d`` (_lacking_dof)."""
+        """Report a *CLOAD or *CFLUX line or *EQUATION left out for a term on DOF ``d`` (_lacking_dof)."""
         what = self._UNKNOWN_DOF_ELEMENTS[d][0]
         dof = "DOFs 12-30" if d >= 12 else f"DOF {d}"
-        gone = "load" if card == "CLOAD" else "constraint"
-        lead = f"*CLOAD on {dof} ({what}) left out" if card == "CLOAD" else \
+        load = card in ("CLOAD", "CFLUX")
+        gone = "load" if load else "constraint"
+        lead = f"*{card} on {dof} ({what}) left out" if load else \
             f"*EQUATION with a term on {dof} ({what}) commented out"
-        why = "ccx has no such DOF and stops on it ('nonexistent degree of freedom')" if card == "CLOAD" \
+        why = "ccx has no such DOF and stops on it ('nonexistent degree of freedom')" if load \
             else "ccx has no such DOF and stops on it ('*ERROR reading *EQUATION')" if d != 8 else \
             "ccx would read it as its own DOF 8 (the rotation about x on a shell or beam node)"
         if lost:
@@ -52261,6 +52262,11 @@ class _Loads:
         side: List[str] = []
         for ln in b.data:
             g = [x.strip() for x in ln.split(",")]
+            if b.keyword == "CFLUX" and len(g) > 1 and re.fullmatch(r"1[2-9]|2\d|30", g[1]):
+                # (ccx reads DOF 11 only, or 0 for it, and stops on another: probed)
+                self._drop_dof_note("CFLUX", int(g[1]), bool(self._lacking_dof(int(g[1]), "CFLUX")))
+                side += ["** abq2ccx: *CFLUX line on a DOF ccx does not have left out:", "** " + ln.strip()]
+                continue
             if _is_user_load(b, g):
                 side += self._user_load_line(b, g)
                 continue
@@ -52275,7 +52281,8 @@ class _Loads:
         if not side:
             return self.passthrough(b if kept == list(b.data) else
                                     Block(b.keyword, b.params, kept).placed(b))
-        return ([emit_keyword(b.keyword, b.params)] + kept if kept else []) + side
+        # (OP=NEW removes the earlier steps' fluxes without a line of its own too)
+        return ([emit_keyword(b.keyword, b.params)] + kept if kept or b.uparam("OP") == "NEW" else []) + side
 
     def _track_heat(self, kw: str, params: "OrderedDict[str, Optional[str]]", lines: List[str],
                     sources: Optional[List[str]] = None) -> Tuple[List[str], List[str]]:
@@ -59591,6 +59598,24 @@ class _PostPasses:
                              f"name.")
             self._reduces(f"undefined amplitude {name} (ccx stops)")
 
+    def _warn_no_stefan_boltzmann(self, deck: EmittedDeck) -> None:
+        """Warn of a *RADIATE card in a deck without the Stefan-Boltzmann constant: ccx stops on it
+        (radiates.f; probed)."""
+        card = next((c for c in deck.cards if c.keyword == "RADIATE" and c.step > 0), None)
+        if card is None:
+            return
+        for c in deck.model:
+            if c.keyword == "PHYSICAL CONSTANTS":
+                try:
+                    if pf(c.param("STEFAN BOLTZMANN") or "0") > 0.0:
+                        return
+                except ValueError:
+                    return
+        self.report.warn(f"*RADIATE (step {card.step}) without a Stefan-Boltzmann constant: ccx stops on it. Abaqus "
+                         f"needs the constant too: add *PHYSICAL CONSTANTS, ABSOLUTE ZERO=..., STEFAN "
+                         f"BOLTZMANN=... in the deck's units.")
+        self._reduces("*RADIATE without a Stefan-Boltzmann constant (ccx stops)")
+
     def _keep_body_loads(self, deck: EmittedDeck) -> EmittedDeck:
         """ccx 2.23 aborts (SIGABRT: it frees its body-load table twice) at the end of a step
         that holds no *DLOAD body load (GRAV, CENTRIF, NEWTON) once an earlier step held one,
@@ -63966,6 +63991,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._table_temperatures(blocks, deck)   # before _mechanical_run_type reads the ICs
         deck = self._shift_total_time(deck)     # after every pass that writes load cards
         self._warn_undefined_amplitudes(blocks, deck)
+        self._warn_no_stefan_boltzmann(deck)
         self._warn_transform_bc_traps(deck)     # (BCs on the nodes, as every pass wrote them)
         self._check_223(lambda: self._warn_223_modal_steps(deck))        # (the equations and loads as written)
         self._warn_structural_base_motion(deck)

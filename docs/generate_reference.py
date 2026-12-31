@@ -651,7 +651,10 @@ TRANSLATED = {
         "(see `*BUCKLE`).",
     "*FILM / *DFLUX / *CFLUX / *RADIATE": "passed through, except loads from an Abaqus user "
         "subroutine (`USER`, a `...NU` label): commented, naming ccx's `film.f` / `dflux.f` / "
-        "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead).",
+        "`cflux.f` / `radiate.f` (kept, ccx would run its stock subroutine instead), and `*CFLUX` lines on a "
+        "shell's further temperatures (DOFs 12 to 30): left out, ccx has DOF 11 only. A step's fluxes are written "
+        "before its films where ccx would lose one otherwise; `*RADIATE` without a Stefan-Boltzmann constant is "
+        "warned of (ccx stops).",
     "*FILM PROPERTY": "a table with one film coefficient is written into the `*FILM` / `*SFILM` lines that "
         "name it; one whose coefficient varies is commented out with those lines (reduced "
         "physics). One that no `*FILM`, `*SFILM` or `*CFILM` line names changes nothing (a note).",
