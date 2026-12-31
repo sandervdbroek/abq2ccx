@@ -27327,6 +27327,24 @@ def check_friction_heat(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+@check("contact_tabular_temperature", "TABULAR pressure-overclosure curves at two temperatures, pressed past their last points: "
+       "at both temperatures and between, against springs in series")
+def check_contact_tabular_temperature(ccx, env, tmp, shared):
+    table = "TABULAR\n0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n300., 0.01, 100.\n"
+    bad, said = [], []
+    for temp, k in ((0, 1e4), (50, 2e4), (100, 3e4)):
+        got = shared["review_run"](two_pressed_cubes_deck(
+            f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={table}", ", INTERACTION=I",
+            extra=f"*INITIAL CONDITIONS, TYPE=TEMPERATURE\nALL, {temp}.\n"), f"tabtemp_{temp}",
+            lambda dat: dat_totals(dat)[-1][2])
+        want = 0.03 / (1 / k + 2e-6)            # (the contact and two cubes of E 1e6 in series)
+        said.append(f"{temp} degrees {got} for {want:.2f}")
+        if got is None or abs(got / want - 1) > 1e-3:
+            bad.append(temp)
+    print(f"{'FAIL' if bad else 'PASS'}  contact_tabular_temperature (base force): {'; '.join(said)}")
+    return 1 if bad else 0
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

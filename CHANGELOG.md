@@ -29,6 +29,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   transient steps it needs small increments, and the converter says so.
 * **A contact conductance from a user subroutine is reported.** CalculiX then conducted no heat
   across the contact, without a message. The card is commented out and named as lost.
+* **Contact laws given as a table for several temperatures** went flat past their last point,
+  where Abaqus continues them: the surfaces sank into each other. They now continue.
 
 ### Details
 
@@ -55,6 +57,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   pairs ccx makes no friction heat: warned, reduced physics. New check `friction_heat`.
 * **`*GAP CONDUCTANCE, USER`.** Passed through until now; a stock ccx sets no conductance with it
   (a heat flow of 1e-6 for 124). Commented out: warned, reduced physics where a step conducts heat.
+* **`PRESSURE-OVERCLOSURE=TABULAR` with temperatures.** Each temperature's curve now gets the far point on
+  its last slope that a curve without temperatures got before: two cubes pressed past the last
+  point 319.7, was 64.0. Between two temperatures ccx mixes the curves, exactly here. New check
+  `contact_tabular_temperature`.
 
 ## 1.9.0 (December 2026)
 

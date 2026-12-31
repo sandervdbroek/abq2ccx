@@ -681,7 +681,7 @@ TRANSLATED = {
     "*SURFACE BEHAVIOR": "no law ccx reads (`PENALTY`, `AUGMENTED LAGRANGE`, `DIRECT`, `NO "
         "SEPARATION`, `SCALE FACTOR`) → `PRESSURE-OVERCLOSURE=HARD`, Abaqus' default, without the "
         "other parameters and the data line; `NO SEPARATION` dropped (reduced physics). "
-        "`TABULAR`: a point far out on the last slope (ccx holds the last "
+        "`TABULAR`: a point far out on the last slope of each temperature's curve (ccx holds the last "
         "pressure); `EXPONENTIAL`: Abaqus' curve as a TABULAR one (ccx's c0 is where p = p0 / 100). "
         "ccx 2.23's face-to-face contact reads no TABULAR table: a line through the origin becomes "
         "`LINEAR`, other curves are reduced physics. On node-to-surface pairs a curve with pressure "

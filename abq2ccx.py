@@ -18369,15 +18369,16 @@ class _Mesh:
         """"N2F" / "F2F": how the contact pairs on interaction ``si`` are discretized."""
         return {kind for kind, _ in self._si_pairs.get(si, [])}
 
-    def _tabular_lines(self, pts: Sequence[Tuple[float, float]], slope: float) -> List[str]:
+    def _tabular_lines(self, pts: Sequence[Tuple[float, float]], slope: float, far: Optional[float] = None) -> List[str]:
         """TABULAR (pressure, overclosure) data lines of ``pts``, with a point on ``slope`` past
         the last one at an overclosure of 1000 model sizes: Abaqus continues the curve on its
         last slope, where ccx holds the last pressure ("Outside the interval specified by the
-        user the pressure stays constant", 2.23 manual); exact for any overclosure reached."""
+        user the pressure stays constant", 2.23 manual); exact for any overclosure reached.
+        ``far``: that overclosure, where several curves share one."""
         lines = [f"{short_real(p, 12)}, {short_real(h, 12)}" for p, h in pts]
         if slope > 0.0:
             p1, h1 = (pf(x) for x in lines[-1].split(","))
-            far = pf(short_real(h1 + 1e3 * max(self._model_span(), h1 - pts[0][1]), 12))
+            far = pf(short_real(h1 + 1e3 * max(self._model_span(), h1 - pts[0][1]), 12)) if far is None else far
             lines.append(f"{short_real(p1 + slope * (far - h1), 12)}, {short_real(far, 12)}")
         return lines
 
@@ -18493,10 +18494,17 @@ class _Mesh:
         head = emit_keyword("SURFACE BEHAVIOR", params)
         try:
             if law == "TABULAR":
-                pts = [tuple(fields_at(r, 2)) for r in recs]
-                if len(pts) < 2 or any(len(r) > 2 for r in recs) or \
-                        any(q[1] <= p[1] for p, q in zip(pts, pts[1:])):
+                # (pressure, overclosure, temperature: a curve per temperature; one curve holds at all)
+                curves: "OrderedDict[float, List[Tuple[float, float]]]" = OrderedDict()
+                for r in recs:
+                    p, h, temp = fields_at(r, 3)
+                    curves.setdefault(temp, []).append((p, h))
+                if any(len(r) > 3 for r in recs) or any(
+                        len(c) < 2 or any(q[1] <= p[1] for p, q in zip(c, c[1:])) for c in curves.values()):
                     return self.passthrough(b)
+                pts = next(iter(curves.values()))
+                if any(c != pts for c in curves.values()):
+                    return self._tabular_by_temperature(si, head, curves)
             else:
                 c0, p0, kmax = fields_at(recs[0], 3)
                 if c0 <= 0.0 or p0 <= 0.0:
@@ -18550,27 +18558,39 @@ class _Mesh:
                                  f"reads no TABULAR table).", once=True)
                 params["PRESSURE-OVERCLOSURE"] = "LINEAR"
                 return [emit_keyword("SURFACE BEHAVIOR", params), short_real(k, 12)]
-            # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
-            # upstream's 2.24 sources do not: probed, a contact force there only)
-            builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
-                      "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
-            self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
-                             f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
-                             f"contact force), so that pair transmits no pressure"
-                             + ("" if not self.ccx_at_least("2.24") else
-                                "; conda-forge's 2.24 build is fixed and reads it") +
-                             f". A NODE TO SURFACE pair reads it"
-                             f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
-                             once=True)
-            if not self.ccx_at_least("2.24"):
-                self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
-                              "(no contact pressure in ccx 2.23)")
+            self._warn_f2f_tabular(si)
+        self._warn_soft_reach(si, [pts])
+        if slope > 0.0:
+            self._note_far_point()
+        return [head] + self._tabular_lines(pts, slope) + self._gap_conductance_guard(si)
+
+    def _warn_f2f_tabular(self, si: str) -> None:
+        """Interaction ``si`` has a TABULAR law and a face-to-face pair, which does not read it."""
+        # (conda-forge's 2.24 build carries a fix, fix-f2f-tabular-overclosure.patch;
+        # upstream's 2.24 sources do not: probed, a contact force there only)
+        builds = ("ccx 2.23's face-to-face contact reads" if not self.ccx_at_least("2.24") else
+                  "a ccx 2.24 built from upstream's sources reads in face-to-face contact")
+        self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si} "
+                         f"on a SURFACE TO SURFACE pair: {builds} no TABULAR table (probed: no "
+                         f"contact force), so that pair transmits no pressure"
+                         + ("" if not self.ccx_at_least("2.24") else
+                            "; conda-forge's 2.24 build is fixed and reads it") +
+                         f". A NODE TO SURFACE pair reads it"
+                         f"{'' if self._approx else ' (--approximate writes the pairs so)'}.",
+                         once=True)
+        if not self.ccx_at_least("2.24"):
+            self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR on a face-to-face pair "
+                          "(no contact pressure in ccx 2.23)")
+
+    def _warn_soft_reach(self, si: str, curves: Sequence[Sequence[Tuple[float, float]]]) -> None:
+        """A TABULAR law of interaction ``si`` (``curves``: its points, per temperature) that presses at a
+        clearance past the springs of ccx's node-to-surface contact."""
         # pressure at a clearance (soft contact from a negative overclosure on): up to the
         # point before the first positive pressure; ccx's node-to-surface springs reach less far
-        first = next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)
-        gap = -pts[max(first - 1, 0)][1] if first is not None else 0.0
-        reach = self._n2f_reach(si) if gap > 0.0 and "N2F" in kinds else None
-        if gap > 0.0 and "N2F" in kinds and (reach is None or gap > reach):
+        firsts = [(pts, next((i for i, (p, _h) in enumerate(pts) if p > 0.0), None)) for pts in curves]
+        gap = max([-pts[max(first - 1, 0)][1] for pts, first in firsts if first is not None] or [0.0])
+        reach = self._n2f_reach(si) if gap > 0.0 and "N2F" in self._si_kinds(si) else None
+        if gap > 0.0 and "N2F" in self._si_kinds(si) and (reach is None or gap > reach):
             self.report.warn(f"*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR of interaction {si}: "
                              f"Abaqus' curve gives pressure from a clearance of {short_real(gap, 6)} "
                              f"on, but ccx's node-to-surface contact makes a spring only to a "
@@ -18579,11 +18599,31 @@ class _Mesh:
                              f"the pressure at larger clearances is left out.", once=True)
             self._reduces("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR (no pressure at "
                           "clearances beyond ccx's node-to-surface springs)")
-        if slope > 0.0:
-            self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR: a point added far "
-                             "out on the last slope (Abaqus extrapolates the curve on it, ccx would "
-                             "hold the last pressure).", once=True)
-        return [head] + self._tabular_lines(pts, slope) + self._gap_conductance_guard(si)
+
+    def _note_far_point(self) -> None:
+        self.report.note("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=TABULAR: a point added far "
+                         "out on the last slope (Abaqus extrapolates the curve on it, ccx would "
+                         "hold the last pressure).", once=True)
+
+    def _tabular_by_temperature(self, si: str, head: str,
+                                curves: Dict[float, List[Tuple[float, float]]]) -> List[str]:
+        """TABULAR pressure-overclosure curves of interaction ``si`` at several temperatures (temperature
+        -> its points): each with its far point (_tabular_lines; ccx held the last pressure of each:
+        probed, 64 for 320), all at one overclosure, as ccx mixes the curves between their temperatures."""
+        if "F2F" in self._si_kinds(si):
+            self._warn_f2f_tabular(si)
+        self._warn_soft_reach(si, list(curves.values()))
+        far = pf(short_real(max(c[-1][1] for c in curves.values()) + 1e3 * max(
+            self._model_span(), *(c[-1][1] - c[0][1] for c in curves.values())), 12))
+        out, added = [head], False
+        for temp, pts in sorted(curves.items()):
+            (pa, ha), (pb, hb) = pts[-2:]
+            lines = self._tabular_lines(pts, (pb - pa) / (hb - ha), far)
+            added |= len(lines) > len(pts)
+            out += [f"{ln}, {short_real(temp, 12)}" for ln in lines]
+        if added:
+            self._note_far_point()
+        return out + self._gap_conductance_guard(si)
 
     def handle_gap_heat_generation(self, b: Block) -> List[str]:
         """``*GAP HEAT GENERATION``: the fraction of the friction work that becomes heat (Abaqus' default

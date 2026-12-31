@@ -42248,6 +42248,23 @@ def test_gap_heat_generation_takes_the_slip_rate_from_the_motion():
     assert conv.reduced_physics == []
 
 
+def test_tabular_overclosure_with_temperatures_continues_on_its_last_slopes():
+    # each temperature's curve gets a far point, all at one overclosure (ccx mixes the curves between their
+    # temperatures; validate_with_ccx contact_tabular_temperature); curves that agree are one
+    head = "*Surface Behavior, pressure-overclosure=TABULAR\n"
+    body, conv, _ = cubes(head + "0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n150., 0.005, 100.\n600., 0.02, 100.\n")
+    rows = [[float(x) for x in ln.split(",")] for ln in interaction_cards(body).splitlines()[2:]]
+    assert [r[2] for r in rows] == [0.] * 3 + [100.] * 4 and rows[2][1] == rows[6][1] > 1e3
+    assert math.isclose(rows[2][0], 1e4 * rows[2][1], rel_tol=1e-9)
+    assert math.isclose(rows[6][0], 3e4 * rows[6][1], rel_tol=1e-9) and conv.reduced_physics == []
+    plain = "0., 0.\n100., 0.01\n300., 0.02\n"
+    same = "".join(f"{ln}, {t}\n" for t in (0, 100) for ln in plain.splitlines())
+    assert interaction_cards(cubes(head + same)[0]) == interaction_cards(cubes(head + plain)[0])
+    # a line through the origin at every temperature, face to face: LINEAR, as without temperatures
+    line = "0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n100., 0.01, 100.\n"
+    assert "PRESSURE-OVERCLOSURE=LINEAR\n10000" in cubes(head + line, ", type=SURFACE TO SURFACE")[0]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
