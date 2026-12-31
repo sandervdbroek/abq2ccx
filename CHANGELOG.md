@@ -21,7 +21,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Nonlinear springs and gaps in small-strain steps.** In a static step without `NLGEOM`,
   CalculiX took a nonlinear spring's stiffness at zero and let nodes pass through a closed gap
   element. The gap gave no message at all. The converted deck now makes CalculiX iterate such
-  steps, and both are right. Where that would spoil something else, the converter warns.
+  steps, and both are right. Where that would spoil something else (most frames with other kinds
+  of steps, rigid bodies before an `NLGEOM` step, bump stops as `SPRING1`), the step stays as it was
+  and the converter warns.
 * **Implicit dynamics with Abaqus' largest increment.** Without a maximum increment on the data
   line Abaqus takes at most a hundredth of the step (a tenth in models with contact). CalculiX
   took up to 0.29 of it and lost much of a vibration. The converter now writes Abaqus' limit, so
@@ -47,9 +49,11 @@ entries. The GitHub release notes use the same section. A version with many chan
 - **Nonlinear springs and gap elements without `NLGEOM`.** The unused material of the next entry
   is also written where a `*SPRING, NONLINEAR` or a `GAPUNI` element acts in a small-strain
   `*STATIC` or `*VISCO` step: 0.70 for 0.60 on a softening spring, -0.30 for -0.60 on a gap of
-  0.3. Steps after a `*FREQUENCY` or `*BUCKLE` step, and decks with static perturbation steps,
-  `S8R` strips, shells with an `OFFSET` or `U1` beams, stay linear with a warning and reduced
-  physics, now for gap elements too. Check: `springs_small_strain`.
+  0.3. Models whose other results the iterations would change stay linear with a warning and reduced
+  physics, now for gap elements too: beams and trusses with other than static steps, frame corners,
+  given rotations and moments, rigid constraints before an `NLGEOM` step, spring tables ccx does not
+  get through, steps after a `*FREQUENCY` or `*BUCKLE` step, and some more
+  (docs/compatibility.md). Check: `springs_small_strain`.
 - **`*DYNAMIC` and `NLGEOM` steps after other steps, on clamped beams and shells.** An implicit
   `*DYNAMIC` step after an `NLGEOM` `*STATIC` one ran out of increments on beams with rotational
   boundary conditions or moments, and `NLGEOM` steps after a `*FREQUENCY` or `*BUCKLE` step stopped on

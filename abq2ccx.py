@@ -15162,25 +15162,110 @@ class _Mesh:
         gaps.f): it solves such a step in one go with the table's slope at zero, and with the gap open
         (probed: 0.6 for 0.7, and -0.6 through a gap of 0.3 for -0.3).  Iterated, both are right.
 
-        Not where the iterations would spoil what the linear solution has right: a static perturbation
-        step (Abaqus keeps the springs' slopes of the base state in it), an S8R strip one element wide
-        (_plan_s8r_strips: it drifts), knots of a shell with a section OFFSET (its held nodes move,
-        docs/compatibility.md#offset-knots-iterated), U1 beams (ccx runs them in linear steps only).
-        There, and in the steps after a *FREQUENCY or *BUCKLE step, _warn_linear_nonlinear_springs warns."""
+        Only where the iterations are right for the rest of the model too; elsewhere the step stays
+        linear, and _warn_linear_nonlinear_springs warns.  So not with
+        * a static perturbation step (Abaqus keeps the springs' slopes of the base state in it);
+        * beams or trusses and a step other than *STATIC and *VISCO: ccx keeps their mean-rotation MPCs in
+          another form after an iterated step, and a *DYNAMIC step stops on B32, a *FREQUENCY step finds
+          other frequencies (329.95 and 333.60 Hz for a pair at 333.34), a held truss DOF moves;
+        * constraints that an iterated step turns with the finite rotation: knots and moments of shells and
+          beams, rigid bodies before an NLGEOM step.  Known at the end only: the deck is converted again
+          with ``_springs_linear`` (_finite_turn);
+        * spring tables ccx does not get through (_table_iterates);
+        * an S8R strip one element wide (_plan_s8r_strips: it drifts), a shell with a section OFFSET (its held
+          nodes move, docs/compatibility.md#offset-knots-iterated), U1 beams (linear steps only).
+        And not in the steps after a *FREQUENCY or *BUCKLE step, which ccx solves linearly anyway."""
         steps = self.steps.steps
         first = next((k for k, st in enumerate(steps) if st.proc in ("FREQUENCY", "BUCKLE")), len(steps))
         static = [st for st in steps[:first] if st.proc in ("STATIC", "VISCO")]
         if any(st.perturbation for st in static) or not any(not st.ccx_nlgeom for st in static):
             return False
-        if not self._gap_elements() and not self._bent_springs(blocks):
+        bent = self._bent_springs(blocks)
+        if self._springs_linear or not self._gap_elements() and not bent:
             return False
-        return not (self._u1 or self._s8r_strip_elements() or
-                    any(b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks))
+        types = {ccx_type(t) for t, _conn in self.geom.elements.values()}
+        if types & BEAM_TYPES and any(st.proc not in ("STATIC", "VISCO") for st in steps):
+            return False
+        return all(self._table_iterates(b, blocks) for b in bent) and not (
+            self._u1 or self._s8r_strip_elements() or
+            any(b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks))
+
+    def _table_iterates(self, card: Block, blocks: List[Block]) -> bool:
+        """Whether ccx's iterations get to the balance on the *SPRING, NONLINEAR ``card``'s table.  For SPRING1
+        and SPRING2 ccx takes the slope at zero in every iteration (springstiff_n2f.f does not
+        compute ``val`` for them), which ends only where the other slopes are near it (probed on a
+        spring alone: 0.5 to 1.5 times it runs, 1.9 and 0.2 stop).  For a SPRINGA it takes the slope
+        there; a falling table stops it, and so does a spring without a slope on a node nothing else holds: a
+        flat part, a load beyond the table's end, a load applied at once, for which ccx starts
+        the next increment from an extrapolation past it."""
+        types = self._elset_types(card)
+        free = None                             # (a node of its elements that only springs, gaps and masses touch)
+        for pts in self._spring_table(card).values():
+            q = sorted((d, f) for f, d in pts)
+            slopes = [((h[1] - g[1]) / (h[0] - g[0]), g[0] <= 0.0 < h[0]) for g, h in zip(q, q[1:]) if h[0] > g[0]]
+            if not slopes:
+                return False
+            values = [k for k, _z in slopes]
+            if types & {"SPRING1", "SPRING2"}:
+                zero = next((k for k, z in slopes if z), 0.0)
+                if zero <= 0.0 or min(values) < 0.499 * zero or max(values) > 1.501 * zero:
+                    return False
+            if min(values) < 0.0:
+                return False
+            if free is None:
+                free = self._sprung_only(card) if "SPRINGA" in types else set()
+            if free:
+                loads = [math.fsum(abs(v) for b in st.cards if b.keyword == "CLOAD"
+                                   for f, v in zip(b.data, self._line_values(b, 2))
+                                   if free.intersection(self._resolve_nodes(f.split(",")[0].strip()))) for st in self.steps]
+                if min(values) == 0.0 or max(loads, default=0.0) >= min(abs(q[0][1]), abs(q[-1][1])) or any(
+                        b.has("AMPLITUDE") for b in blocks if b.keyword in ("STEP", "CLOAD", "BOUNDARY", "DLOAD", "DSLOAD")) or \
+                        any(st.proc == "VISCO" for st in self.steps):
+                    return False
+        return True
+
+    def _sprung_only(self, card: Block) -> set:
+        """The nodes of ``card``'s springs that only springs, gaps, masses and the like touch, and those joined to
+        them by such elements alone."""
+        elastic: set = set()
+        joined: Dict[int, set] = {}
+        for t, conn in self.geom.elements.values():
+            if t.upper().startswith(EDGELESS_TYPES):
+                for n in conn:
+                    joined.setdefault(n, set()).update(conn)
+            else:
+                elastic.update(conn)
+        todo = [n for e in self.geom.elset((card.param("ELSET") or "").strip()) if e in self.geom.elements
+                for n in self.geom.elements[e][1] if n not in elastic]
+        out: set = set()
+        while todo:
+            n = todo.pop()
+            if n not in out:
+                out.add(n)
+                todo += [m for m in joined.get(n, ()) if m not in elastic]
+        return out
+
+    @staticmethod
+    def _line_values(b: Block, k: int) -> List[float]:
+        """Field ``k`` of a card's data lines; infinite where it does not read."""
+        out = []
+        for ln in b.data:
+            f = trimmed_fields(ln.split(","))
+            try:
+                out.append(pf(f[k]) if len(f) > k and f[k] else 0.0)
+            except ValueError:
+                out.append(math.inf)
+        return out
+
+    def _finite_turn(self) -> None:
+        """A constraint that ccx turns with the finite rotation in a small-strain step: where that step
+        iterates for springs or gaps only, the deck is converted again with it linear."""
+        self._springs_again = self._springs_again or self._iterating == "springs"
 
     def _warn_linear_nonlinear_springs(self, blocks: List[Block]) -> None:
         """A *SPRING, NONLINEAR whose table is not one straight line through zero, or a gap element, in
         a deck with a *STATIC or *VISCO step that ccx solves linearly (no NLGEOM and nothing it iterates,
-        _solver_steps: _springs_iterate makes it iterate most; not a linear perturbation step, which
+        _solver_steps: _springs_iterate makes it iterate where the rest of the model allows it; not a linear perturbation step, which
         Abaqus solves linearly too): ccx springs the table's slope at zero there (probed: a SPRING1 of
         slope 100 up to 0.5 and 50 beyond, pulled by 60, moved 0.6 where 0.7 is right; a SPRINGA and a
         *VISCO step alike), and a gap stays open.  Warned, reduced physics.  Where the converter makes
@@ -34130,6 +34215,7 @@ class _Constraints:
                          once=True)
         self._reduces("shell/beam rotations turned with the finite rotation in a geometrically "
                       "linear step")
+        self._finite_turn()
 
     def _warn_s8r_strips(self) -> None:
         """Report _plan_s8r_strips' S8R strips: those left as S8R reduced physics, those
@@ -42056,6 +42142,7 @@ class _Constraints:
         self.report.warn(msg + "Abaqus linearizes rigid constraints in a geometrically linear step "
                          "(probed: a tip rotation of 0.01 rad 0.5 % off, 0.1 rad 9 %).", once=True)
         self._reduces("rigid constraint turned with the finite rotation in a geometrically linear step")
+        self._finite_turn()
 
     def _note_linear_rigid(self) -> None:
         why = self._solver_why
@@ -58515,6 +58602,33 @@ class _PostPasses:
         unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         turns = set(self._rb_rot.values())          # (the ROT NODEs: DOFs 1-3 are rotations)
 
+        # the nodes that only an *MPC PIN or a connector without rotations joins to the model: their DOFs 4-6 hold nothing,
+        # and one in no element moves as the node it is pinned to (``at``)
+        at: Dict[int, int] = {}
+        pins, others = set(), set(self._rot_nodes)
+        for b in blocks:
+            if b.keyword == "MPC" and not b.has("USER"):
+                for f in self._mpc_fields(b):
+                    ends = [self._mpc_nodes(t) for t in f[1:]]
+                    if f[0].strip().upper() != "PIN" or len(ends) != 2:
+                        others.update(n for e in ends for n in e)
+                        continue
+                    pins.update(ends[0], ends[1])
+                    for a, c in zip(ends[0], ends[1] * len(ends[0]) if len(ends[1]) == 1 else ends[1]):
+                        at.setdefault(c, a)
+                        at.setdefault(a, c)
+            elif b.keyword == "CONNECTOR SECTION":
+                two = [self._conn[e][1:] for e in self.geom.elset((b.param("ELSET") or "").strip()) if e in self._conn]
+                kinds = {x.strip().upper() for x in (b.data[0].split(",") if b.data else ()) if x.strip()}
+                (pins if kinds and kinds <= {"JOIN", "LINK"} else others).update(n for t in two for n in t if n)
+                if kinds == {"JOIN"}:
+                    at.update((x, y) for a, c in two if a and c for x, y in ((a, c), (c, a)))
+            elif b.keyword in ("RIGID BODY", "COUPLING", "KINEMATIC COUPLING", "DISTRIBUTING COUPLING"):
+                ref = (b.param("REF NODE") or "").strip()
+                others.update(self._resolve_nodes(ref) if ref else ())
+        pins -= others
+        at = {n: m for n, m in at.items() if n in pins and n not in nodes and m in nodes}
+
         def row(n: int, d: int) -> Optional[List[float]]:
             """What the DOF's displacement is in each mode (rotations by 1 / size); None: unknown."""
             if n not in self.geom.nodes or not 1 <= d <= 6:
@@ -58525,13 +58639,16 @@ class _PostPasses:
             v = (frame or unit)[(d - 1) % 3]
             if d > 3 or n in turns:
                 return [0.0, 0.0, 0.0] + [x / size for x in v]
-            r = vsub(self.geom.nodes[n], mid)
+            r = vsub(self.geom.nodes[at.get(n, n)], mid)
             return list(v) + [x / size for x in vcross(r, v)]       # (v . (w x r) = w . (r x v))
         base: List[List[float]] = [[1.0 if j == k else 0.0 for j in range(6)]       # (what the elements hold)
                                    for k in ((0, 2, 3, 4, 5) if axi else (2, 3, 4) if plane else ())]
         far = max(xyz, key=lambda x: vnorm(vsub(x, xyz[0])))        # (nodes on one line: a turn about it moves none)
         line = vsub(far, xyz[0])
-        if all(vnorm(vcross(line, vsub(x, xyz[0]))) <= 1e-9 * size * size for x in xyz):
+        twisted = any(t in BEAM_TYPES and not t.startswith(("T2D", "T3D")) for t in types) and any(
+            c.keyword == "CLOAD" and any(d >= 4 for f in map(trimmed_fields, c.records()) for d in dof_span(f[:2]))
+            for c in deck.cards)                # (a moment on beams on one line: they turn about it)
+        if not twisted and all(vnorm(vcross(line, vsub(x, xyz[0]))) <= 1e-9 * size * size for x in xyz):
             base.append([0.0, 0.0, 0.0, *(vunit(line) if vnorm(line) else unit[0])])
         own_eq = any(b.keyword == "EQUATION" for b in blocks) and bool(self._transformed)
         for _ci, terms in self._emitted_equations(deck):
@@ -58571,6 +58688,8 @@ class _PostPasses:
                         f = r[k]
                         r = [a - f * b for a, b in zip(r, q)]
                 k = max(range(6), key=lambda j: abs(r[j]))
+                if k > 2 and max(map(abs, r[:3])) > 0.1 * abs(r[k]):
+                    k = max(range(3), key=lambda j: abs(r[j]))      # (a body pinned at a node turns about it)
                 if abs(r[k]) > 1e-6:
                     q = [x / r[k] for x in r]
                     for m, o in pivots.items():
@@ -58584,8 +58703,9 @@ class _PostPasses:
 
         def held(c: EmittedCard) -> set:
             return {(n, d) for f in map(trimmed_fields, c.records()) if f and f[0] for d in dof_span(f) if d < 7
-                    for n in self._resolve_nodes(f[0])}
+                    for n in self._resolve_nodes(f[0]) if d < 4 or n not in pins}
         state = {k for c in deck.model if c.keyword == "BOUNDARY" for k in held(c)}
+        relief = any(b.keyword in ("INERTIA RELIEF", "FOUNDATION") for b in blocks)      # (left out: ccx has neither)
         loose: "OrderedDict[Tuple[int, ...], List[str]]" = OrderedDict()
         for st in deck.steps:
             own = {k for c in st.cards if c.keyword == "BOUNDARY" for k in held(c)}
@@ -58601,8 +58721,8 @@ class _PostPasses:
             self.report.warn(f"Nothing stops the model from {_listed(names, 6)} in step{'s' * (len(nos) > 1)} {_listed(nos, 6)}: "
                              f"no *BOUNDARY, equation or grounded spring in force does. Where loads act that way, the displacements "
                              f"mean nothing (probed: 1.4e15 on a cube of size 1), and ccx ends without an error; where the "
-                             f"loads balance, they contain an arbitrary motion. Abaqus warns of numerical singularities. "
-                             f"Hold the model.", once=True)
+                             f"loads balance, they contain an arbitrary motion. "
+                             f"{'' if relief else 'Abaqus warns of numerical singularities. '}Hold the model.", once=True)
 
     def _iterating_material(self, deck: EmittedDeck) -> EmittedDeck:
         """An unused elastic-plastic material where ``_iterating`` asks for it: a *PLASTIC card in the
@@ -58691,7 +58811,9 @@ class _PostPasses:
           step after an NLGEOM one, trusses at a temperature-displacement one too;
         * an implicit *DYNAMIC step under NLGEOM stops with beams after any other step (it
           runs out of increments; the load need not change), with trusses that move after any step
-          at all, with or without NLGEOM; an explicit one with trusses after a step that iterates;
+          at all, with or without NLGEOM (in a model with a *TRANSFORM, where ccx makes the MPCs anew in
+          every step, only after a linear first one); an explicit one with trusses after a step that iterates;
+        * a *DYNAMIC step that runs ends the effect of the steps before it, but with trusses;
         * nothing of this with shells and beams where the first step is a *DYNAMIC one: ccx makes knots.
 
         Where a linear *STATIC or *VISCO step is the only cause, ccx runs the deck once it iterates that
@@ -58736,12 +58858,14 @@ class _PostPasses:
                 elif kind in ("dynamic", "turning", "explicit"):
                     if still and cause and kind != "explicit":      # (trusses held at rest too)
                         return k, cause, "changed"
-                    if trusses and (k > 1 and kind != "explicit" or kind == "explicit" and solved):
+                    if trusses and (k > 1 and kind != "explicit" and not turned or kind == "explicit" and solved):
                         return k, k - 1, "dynamic"
                     if beams and rot and kind == "turning" and other:
                         return k, other, "dynamic"
                     solved = solved or bool(trusses)
                     warm = True
+                    if kind != "explicit" and not still:
+                        cause = 0               # (ccx makes the MPCs anew for a *DYNAMIC step)
                 elif kind == "buckle":
                     cause = eigen = k
                 elif not warm or kind == "eigen" and turned and rot:
@@ -62981,6 +63105,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # shell and beam nodes to get knot beams: asked for by the conversion before, asked for now
         self._knots_first: FrozenSet[int] = frozenset()
         self._knots_again: FrozenSet[int] = frozenset()
+        self._springs_linear = self._springs_again = False      # (_springs_iterate, _finite_turn)
         self._moved_starts: List[int] = []         # the steps solved linearly with a motion (_plan_moved_starts)
         self._plane_bodies_named: set = set()  # reference nodes _warn_plane_springs names a body of
         self._s8r_strips: Tuple[List[int], List[int], List[int]] = ([], [], [])    # (_plan_s8r_strips)
@@ -63569,29 +63694,43 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         Likewise again, with the linear steps before the first eigenvalue step iterated (_iterate_first)
         or with knot beams on the shell and beam nodes whose rotations are held (_knots_first), where ccx
         would stop at a later step that iterates (_plan_rotation_stops: the constraints of the deck as
-        written tell)."""
+        written tell), and with the small-strain steps linear (_springs_linear) where the iterations for springs
+        or gaps turn a constraint with the finite rotation (_finite_turn)."""
         offset = bool({b.keyword for b in blocks} & {"COUPLING", "DISTRIBUTING COUPLING", "EQUATION", "MPC", "RIGID BODY",
                                                      "CONNECTOR SECTION"}) and self._face_to_face_deck(blocks) and any(
             b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks)
-        if not offset and not self._may_stop_later(blocks):
+        if not offset and not self._may_stop_later(blocks) and not self._may_turn_springs(blocks):
             return self._convert(blocks)
         kept = {id(x): x for x in (self, self.report, self.opt)}            # (these stay themselves)
         start = deepcopy((blocks, vars(self), vars(self.report)), dict(kept))
         dense, bare = set(), set()              # the nodes of the shells it is done for
-        iterate, knots = False, frozenset()
+        iterate, knots, linear = False, frozenset(), False
         while True:
             self._dense_nodes, self._bare_knots = dense - bare, set(bare)
-            self._iterate_first, self._knots_first = iterate, knots
+            self._iterate_first, self._knots_first, self._springs_linear = iterate, knots, linear
             body = self._convert(blocks)
-            if not self._lost_knots and not self._iterate_again and not self._knots_again:
+            if not self._lost_knots and not self._iterate_again and not self._knots_again and not self._springs_again:
                 return body
-            iterate, knots = iterate or self._iterate_again, knots | self._knots_again
+            # (springs that stay linear can bring back a stop, which the next conversion finds: that first)
+            if self._springs_again:
+                linear = True
+            else:
+                iterate, knots = iterate or self._iterate_again, knots | self._knots_again
             bare |= self._joined_nodes(self._lost_knots & dense)
             dense |= self._joined_nodes(self._lost_knots)
             blocks[:], *states = deepcopy(start, dict(kept))
             for x, state in zip((self, self.report), states):
                 vars(x).clear()
                 vars(x).update(state)
+
+    @staticmethod
+    def _may_turn_springs(blocks: List[Block]) -> bool:
+        """Whether _finite_turn may ask for another conversion of the deck, by the cards alone: a gap or a
+        nonlinear spring, and beams, shells or rigid constraints."""
+        return any(b.keyword == "GAP" or b.keyword == "SPRING" and b.has("NONLINEAR") for b in blocks) and any(
+            b.keyword in ("RIGID BODY", "COUPLING", "KINEMATIC COUPLING", "MPC", "CONNECTOR SECTION", "JOINT") or
+            b.keyword == "ELEMENT" and (ccx_type(b.uparam("TYPE")) in SHELL_TYPES | BEAM_TYPES or
+                                        b.uparam("TYPE").startswith(("R", "SC", "FRAME", "ELBOW", "PIPE"))) for b in blocks)
 
     @staticmethod
     def _may_stop_later(blocks: List[Block]) -> bool:
@@ -63602,7 +63741,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         for b in blocks:
             if b.keyword == "STEP":
                 n += 1
-                nlgeom = b.has("NLGEOM") and b.uparam("NLGEOM") != "NO"
+                nlgeom = nlgeom or b.has("NLGEOM") and b.uparam("NLGEOM") != "NO"      # (it carries on)
                 later = later or n > 1 and nlgeom
             elif n and b.keyword in PROC_KW:
                 if n == 1 and b.keyword == "DYNAMIC":
