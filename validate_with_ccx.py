@@ -27294,36 +27294,57 @@ def check_gap_options(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
-@check("friction_heat", "*GAP HEAT GENERATION, which made no heat in ccx without its third field: a cube sliding on another in "
-       "a steady-state step, the heat into both against friction force times speed")
+@check("friction_heat", "*GAP HEAT GENERATION, with which ccx makes no heat unless its third field gives the slip rate: a cube "
+       "sliding on another in a steady-state step of one increment and in transient steps runs as without friction heat, and "
+       "is flagged; with the speed on the card the heat is friction force times speed, and nothing is flagged")
 def check_friction_heat(ccx, env, tmp, shared):
     cards = ("*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.E7\n*FRICTION\n0.1,\n"
-             "*GAP CONDUCTANCE, PRESSURE\n1.E-6, 0.\n1.E-6, 1000.\n*GAP HEAT GENERATION\n{}")
-    bad, said = [], []
-    for tag, data, share in (("given", "1., 0.3\n", 0.3), ("default", "", 0.5)):
-        deck = two_pressed_cubes_deck(
-            cards.format(data), ", INTERACTION=I, TYPE=SURFACE TO SURFACE",
-            "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=100.\n0.5, 1.", "C3D8T", -0.002,
-            "*ELASTIC\n1.E5, 0.\n*CONDUCTIVITY\n10.\n*SPECIFIC HEAT\n1.\n*DENSITY\n1.E-3", out="RF")
-        deck = deck.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\nBOT, 11, 11\nTOP, 11, 11\n*INITIAL CONDITIONS, "
-                            "TYPE=TEMPERATURE\nALL, 0.\n").replace("TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
-        deck += ("*STEP, NLGEOM, INC=1000\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=1000.\n0.05, 1., 1.E-5, 0.05\n"
-                 "*BOUNDARY\nTOP, 1, 1, 0.05\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF, RFL\n"
-                 "*NODE PRINT, NSET=TOP, TOTALS=ONLY\nRFL\n*END STEP\n")
+             "*GAP CONDUCTANCE, PRESSURE\n10., 0.\n10., 1000.\n")
+    heat, steady = "*GAP HEAT GENERATION\n", ", STEADY STATE"
 
-        def read(dat):
-            with open(dat, encoding="utf-8") as fh:
-                heat = re.findall(r"total heat generation for set (\w+).*\n\s*(\S+)", fh.read())
-            return abs(dat_totals(dat)[-1][0]), *(next(abs(float(q)) for s, q in reversed(heat) if s == n) for n in ("BOT", "TOP"))
-        got = shared["review_run"](deck, f"frictionheat_{tag}", read)
+    def deck(card, how, inc):
+        text = two_pressed_cubes_deck(
+            cards + card, ", INTERACTION=I, TYPE=SURFACE TO SURFACE",
+            "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE, DELTMX=100.\n0.5, 1.", "C3D8T", -0.002,
+            "*ELASTIC\n1.E5, 0.\n*CONDUCTIVITY\n10.\n*SPECIFIC HEAT\n100.\n*DENSITY\n1.E-3", out="RF")
+        text = text.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\nBOT, 11, 11\nTOP, 11, 11\n*INITIAL CONDITIONS, "
+                            "TYPE=TEMPERATURE\nALL, 0.\n").replace("TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
+        return text + (f"*STEP, NLGEOM, INC=1000\n*COUPLED TEMPERATURE-DISPLACEMENT{how}, DELTMX=1000.\n{inc}, 1., 1.E-7, {inc}\n"
+                       "*BOUNDARY\nTOP, 1, 1, 0.05\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF, RFL\n"
+                       "*NODE PRINT, NSET=TOP, TOTALS=ONLY\nRFL\n*END STEP\n")
+
+    def read(dat):
+        with open(dat, encoding="utf-8") as fh:
+            flow = re.findall(r"total heat generation for set (\w+).*\n\s*(\S+)", fh.read())
+        return dat_totals(dat)[-1], [next(abs(float(q)) for s, q in reversed(flow) if s == n) for n in ("TOP", "BOT")]
+    bad, said = [], []
+    for tag, card, how, inc in (("steady state, one increment", heat + "1., 0.3\n", steady, 1.0),
+                                ("transient, 1/20", heat + "1., 0.3\n", "", 0.05), ("transient, 1/100", heat, "", 0.01),
+                                ("steady state, the speed given", heat + "1., 0.3, 0.05\n", steady, 0.05),
+                                ("transient, the speed given", heat + "1., 0.3, 0.05\n", "", 0.05)):
+        name = "frictionheat_" + re.sub(r"\W+", "_", tag)
+        src = os.path.join(tmp, name + "_flag.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck(card, how, inc))
+        flags = convert(src, src[:-4] + "_ccx.inp")[1].reduced_physics
+        got = shared["review_run"](deck(card, how, inc), name, read)
         if not got:
-            return 1
-        force, low, up = got
-        work = 0.05 * force
-        said.append(f"{tag}: {up:.4f} into the slave and {low:.4f} into the master for {share * work:.4f} and {(1 - share) * work:.4f}")
-        if not (force > 9.0 and abs(up - share * work) < 0.01 * work and abs(low - (1 - share) * work) < 0.01 * work):
             bad.append(tag)
-    print(f"{'FAIL' if bad else 'PASS'}  friction_heat (sliding at 0.05, steady state): " + "; ".join(said))
+            continue
+        force, (up, low) = got
+        if "given" in tag:
+            work = 0.05 * abs(force[0])
+            ok = not flags and abs(up + low - work) < 0.015 * work
+            said.append(f"{tag}: heat {up + low:.4f} for {work:.4f}")
+        else:
+            twin = shared["review_run"](deck("", how, inc), name + "_twin", read)
+            ok = flags == ["*GAP HEAT GENERATION (no friction heat in ccx)"] and bool(twin) and up == low == 0.0 and \
+                max(abs(a - b) for a, b in zip(force, twin[0])) < 1e-6 * abs(twin[0][2])
+            said.append(f"{tag}: shear {force[0]:.4f} as without the card, heat {up + low:g}, flagged")
+        if not ok:
+            bad.append(tag)
+    print(f"{'FAIL' if bad else 'PASS'}  friction_heat (a cube sliding at 0.05): {'; '.join(said)}"
+          + (f"; wrong: {', '.join(bad)}" if bad else ""))
     return 1 if bad else 0
 
 
@@ -27332,13 +27353,15 @@ def check_friction_heat(ccx, env, tmp, shared):
 def check_contact_tabular_temperature(ccx, env, tmp, shared):
     table = "TABULAR\n0., 0., 0.\n100., 0.01, 0.\n0., 0., 100.\n300., 0.01, 100.\n"
     bad, said = [], []
-    for temp, k in ((0, 1e4), (50, 2e4), (100, 3e4)):
+    flat = "TABULAR\n0., 0., 0.\n100., 0.01, 0.\n100., 0.02, 0.\n0., 0., 100.\n300., 0.01, 100.\n"
+    # (the last: halfway between a curve flat at 100 and one of 3e4 h: 50 + 1.5e4 h)
+    for temp, k, law in ((0, 1e4, table), (50, 2e4, table), (100, 3e4, table), (50, 1.5e4, flat)):
         got = shared["review_run"](two_pressed_cubes_deck(
-            f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={table}", ", INTERACTION=I",
-            extra=f"*INITIAL CONDITIONS, TYPE=TEMPERATURE\nALL, {temp}.\n"), f"tabtemp_{temp}",
+            f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE={law}", ", INTERACTION=I",
+            extra=f"*INITIAL CONDITIONS, TYPE=TEMPERATURE\nALL, {temp}.\n"), f"tabtemp_{temp}_{k:g}",
             lambda dat: dat_totals(dat)[-1][2])
-        want = 0.03 / (1 / k + 2e-6)            # (the contact and two cubes of E 1e6 in series)
-        said.append(f"{temp} degrees {got} for {want:.2f}")
+        want = (0.03 + (50.0 / k if law is flat else 0.0)) / (1 / k + 2e-6)     # (the contact and two cubes of E 1e6 in series)
+        said.append(f"{temp} degrees{', one curve flat at its end,' if law is flat else ''} {got} for {want:.2f}")
         if got is None or abs(got / want - 1) > 1e-3:
             bad.append(temp)
     print(f"{'FAIL' if bad else 'PASS'}  contact_tabular_temperature (base force): {'; '.join(said)}")

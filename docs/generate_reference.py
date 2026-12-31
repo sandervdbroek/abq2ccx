@@ -694,9 +694,9 @@ TRANSLATED = {
             "`GAPCYL` get the clearance and direction their nodes give; one card and element set per direction. A `*FRICTION`, `*SURFACE BEHAVIOR` or "
             "`*CONTACT DAMPING` after it is commented out (ccx stops on it; reduced physics unless it asks for hard, "
             "frictionless contact).",
-    "*GAP HEAT GENERATION": "-1 written as ccx's third field (the slip rate, from the motion; blank is 0: no heat), "
-            "Abaqus' defaults where fields or the data line are missing; warned in transient steps; on node-to-surface pairs "
-            "reduced physics (ccx makes no friction heat there).",
+    "*GAP HEAT GENERATION": "ccx makes no friction heat without a third field, the slip rate: warned, reduced physics, "
+            "where a coupled step has a pair with friction; a rate on the card is kept (none on node-to-surface pairs "
+            "even so); Abaqus' defaults where fields or the data line are missing.",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card; `USER` is commented out (reduced physics).",

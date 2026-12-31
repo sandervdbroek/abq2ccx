@@ -42226,26 +42226,55 @@ def test_gap_interaction_cards_commented_out():
     assert conv.reduced_physics == ["*SURFACE BEHAVIOR of gap elements"]
 
 
-def test_gap_heat_generation_takes_the_slip_rate_from_the_motion():
-    # ccx reads a blank third field as slip rate 0: no friction heat; without data lines it stops
-    # (validate_with_ccx friction_heat)
-    card = "*Friction\n0.1,\n*Gap Heat Generation\n{}"
-    s2s = ", type=SURFACE TO SURFACE"
+def test_gap_heat_generation_without_a_slip_rate_makes_no_heat():
+    # ccx reads a blank third field as slip rate 0, no friction heat, and stops without a data line.  -1 (the
+    # rate from the motion) stopped transient runs and gave none in a step's first increment: not written;
+    # warned and flagged wherever Abaqus makes heat (validate_with_ccx friction_heat)
+    card = "*Friction\n{mu}\n*Gap Heat Generation\n{data}"
+    s2s, flag = ", type=SURFACE TO SURFACE", "*GAP HEAT GENERATION (no friction heat in ccx)"
+    transient = "*Coupled Temperature-displacement, deltmx=10."
 
-    def lines(data, pair=s2s, proc=COUPLED_STEADY):
-        body, conv, rep = cubes(card.format(data), pair, proc=proc, el="C3D8T")
+    def run(data="1., 0.5\n", pair=s2s, proc=COUPLED_STEADY, mu="0.1,", edit=lambda d: d):
+        body, conv, rep = convert_str(edit(STACKED_CUBES.format(si=card.format(mu=mu, data=data), pair=pair, proc=proc,
+                                                                el="C3D8T")))
         got = body.partition("\n*GAP HEAT GENERATION\n")[2].split("\n")[0]
-        return [float(x) for x in got.split(",")] if got else None, conv.reduced_physics, " ".join(rep.text().split())
-    for data, want in (("0.9, 0.3\n", [0.9, 0.3, -1.]), ("", [1., 0.5, -1.]), (", 0.2\n", [1., 0.2, -1.]),
-                       ("0.9, 0.3, 2.\n", [0.9, 0.3, 2.])):
-        got, reduced, text = lines(data)
-        assert got == want and reduced == [] and "in a transient step" not in text, data
-    assert lines("0., 0.5\n")[:2] == (None, [])
-    assert "in a transient step" in lines("", proc="*Coupled Temperature-displacement, deltmx=10.")[2]
-    assert lines("", pair="")[1] == ["*GAP HEAT GENERATION on a node-to-surface pair (no friction heat in ccx)"]
-    # no step that conducts heat: nothing lost
-    body, conv, _ = cubes(card.format(""), "")
-    assert conv.reduced_physics == []
+        return [float(x) for x in got.split(",")] if got else None, flag in conv.reduced_physics, " ".join(rep.text().split())
+    for data, want in (("0.9, 0.3\n", [0.9, 0.3]), ("", [1., 0.5]), (", 0.2\n", [1., 0.2]), ("0.9, 0.3, 0.\n", [0.9, 0.3, 0.])):
+        for proc in (COUPLED_STEADY, transient):
+            got, flagged, text = run(data, proc=proc)
+            assert got == want and flagged and "no friction heat in ccx" in text, (data, proc)
+    # the speed on the card: ccx makes the heat, but not node to surface or in an uncoupled step
+    assert run("1., 0.5, 2.\n")[:2] == ([1., 0.5, 2.], False) and run(", , 2.\n", proc=transient)[:2] == ([1., 0.5, 2.], False)
+    assert run("1., 0.5, 2.\n", pair="")[1] and run("1., 0.5, 2.\n", proc="*Uncoupled Temperature-displacement, deltmx=10.")[1]
+    got, flagged, text = run("1., 0.5, -1.\n")
+    assert got == [1., 0.5, -1.] and not flagged and "a negative slip rate" in text
+    # friction that starts with *CHANGE FRICTION
+    change = lambda d: d.replace("*End Step", "*Change Friction, interaction=SI\n*Friction\n0.1,\n*End Step")
+    assert run(mu="0.,", edit=change)[1] and not run(mu="0.,")[1]
+    # nothing lost: no slip, no heat asked for, no step that makes any, a node-based slave (Abaqus/Standard)
+    assert run("0., 0.5\n")[:2] == (None, False) and not run(proc="*Static")[1]
+    assert not run(edit=lambda d: d.replace("*Friction\n0.1,", "*Friction, rough"))[1]
+    assert not run(pair="", edit=lambda d: d.replace("*Surface, name=UBOT\nUP, S1", "*Surface, name=UBOT, type=NODE\n9\n10"))[1]
+
+
+def test_taumax_that_a_confined_rubber_reaches_is_flagged():
+    # PR #105's review: contact pressure 34 for a C10 of 0.5; only a TAUMAX far beyond any pressure is no limit
+    rubber = "*Hyperelastic, neo hooke\n0.5, 0.001\n"
+
+    def flagged(taumax, law):
+        deck = STACKED_CUBES.format(si=f"*Friction, taumax={taumax}\n0.1,\n", pair="", proc="*Static", el="C3D8")
+        return "*FRICTION, TAUMAX" in convert_str(deck.replace("*Elastic\n1e6, 0.\n", law))[1].reduced_physics
+    assert flagged("0.5", rubber) and flagged("1e4", rubber) and not flagged("1e20", rubber)
+    assert flagged("2e6", "*Elastic\n1e6, 0.4999\n") and not flagged("1e20", "*Elastic\n1e6, 0.4999\n")
+
+
+def test_tabular_overclosure_curve_flat_at_its_end_beside_a_rising_one():
+    # ccx ends the mixed curve where the shorter one ends: a far point on the flat curve too
+    body, _, _ = cubes("*Surface Behavior, pressure-overclosure=TABULAR\n0., 0., 0.\n100., 0.01, 0.\n100., 0.02, 0.\n"
+                       "0., 0., 100.\n300., 0.01, 100.\n")
+    rows = [[float(x) for x in ln.split(",")] for ln in interaction_cards(body).splitlines()[2:]]
+    assert [r[2] for r in rows] == [0.] * 4 + [100.] * 3
+    assert rows[3][0] == 100. and rows[3][1] == rows[6][1] > 1e3
 
 
 def test_tabular_overclosure_with_temperatures_continues_on_its_last_slopes():
