@@ -42182,6 +42182,25 @@ def test_plastic_material_that_creeps():
         rep.text().split())
 
 
+def test_combined_hardening_counts_isotropic_part_once():
+    # Abaqus' half-cycle table is the whole first loading, ccx adds the growth of the two tables
+    def table(plastic, cyclic, steps=_pull(nl=", nlgeom")):
+        body = convert_str(_material_cube(_ISO + "*Plastic, hardening=COMBINED" + plastic + "*Cyclic Hardening\n" + cyclic, steps))[0]
+        assert "*CYCLIC HARDENING\n" + cyclic in body          # (the size of the yield surface stays the deck's)
+        return body.split("*PLASTIC, HARDENING=COMBINED\n")[1].split("*")[0]
+    size = "200., 0.\n240., 0.1\n"
+    for steps in (_pull(), _pull(nl=", nlgeom")):
+        assert table("\n200., 0.\n300., 0.1\n", size, steps) == "200., 0.\n260., 0.1\n"
+    # at the strains of either table, each table's end value held
+    assert table("\n200., 0.\n300., 0.05\n", size) == "200., 0.\n280., 0.05\n260., 0.1\n"
+    # and at the temperatures of either
+    assert table("\n200., 0., 0.\n300., 0.1, 0.\n100., 0., 100.\n150., 0.1, 100.\n", size) == \
+        "200., 0., 0.\n260., 0.1, 0.\n100., 0., 100.\n110., 0.1, 100.\n"
+    # a yield surface that keeps its size, and data of a stabilized cycle, stay as given
+    assert table("\n200., 0.\n300., 0.1\n", "200., 0.\n200., 0.1\n") == "200., 0.\n300., 0.1\n"
+    assert table(", data type=STABILIZED\n200., 0., 0.02\n300., 0.1, 0.02\n", size).startswith("200., 0., 0.02")
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

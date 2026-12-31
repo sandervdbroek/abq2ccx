@@ -27804,6 +27804,26 @@ def check_kinematic_hardening_linear(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("combined_hardening_table", "HARDENING=COMBINED with *CYCLIC HARDENING: the first loading follows the *PLASTIC table")
+def check_combined_hardening_table(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
+    # by hand, 5 % strain: 200 + 1000 eps_pl with eps_pl = 0.05 - S33 / E.  Under NLGEOM the same table as isotropic
+    # hardening, which follows it
+    tables = "\n200., 0.\n300., 0.1\n"
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=COMBINED" + tables + "*CYCLIC HARDENING\n200., 0.\n240., 0.1\n"
+    want = (200. + 1000. * 0.05) / (1. + 1000. / 2e5)
+    for nl in ("", ", NLGEOM"):
+        if nl:
+            want = review_run(material_cube("*ELASTIC\n2.E5, 0.3\n*PLASTIC" + tables, pulled((0.05,), nl=nl)), "combined_ref", last_s33)
+        got = review_run(material_cube(material, pulled((0.05,), nl=nl)), f"combined{len(nl)}", last_s33)
+        ok = bool(got and want) and abs(got / want - 1) < 4e-3
+        print(f"{'PASS' if ok else 'FAIL'}  combined_hardening_table (a cube pulled 5 %{nl}, *PLASTIC 200 to 300, *CYCLIC HARDENING "
+              f"200 to 240): S33 {got or 0:.6g}, the table's {want or 0:.6g} (with both tables as given 268)")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("plastic_material_creeps", "a material with *PLASTIC and *CREEP creeps in ccx above its yield stress only: warned, reduced physics")
 def check_plastic_material_creeps(ccx, env, tmp, shared):
     review_run = shared["review_run"]

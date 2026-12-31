@@ -711,7 +711,8 @@ TRANSLATED = {
         "ccx finds such a material by those 9 characters.",
     "*CYCLIC HARDENING": "kept in tabular form after a kept `*PLASTIC, HARDENING=COMBINED` of its "
         "material; the `PARAMETERS` form (Q_inf, b) is commented out (reduced physics), and so is "
-        "a card without that `*PLASTIC` (an error in ccx).",
+        "a card without that `*PLASTIC` (an error in ccx). Its isotropic hardening is taken out of "
+        "the `*PLASTIC` table (half-cycle data), which ccx would add to it.",
     "*NODAL THICKNESS / *NORMAL": "kept; a midside node the converter adds between two nodes "
         "that both have a value (an upgraded beam or shell) gets their interpolation (a normal: "
         "the normalised mean).",

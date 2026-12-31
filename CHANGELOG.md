@@ -18,6 +18,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   carried 161 instead of 249, without a message. The converter now writes the elastic constants
   in another form of the same stiffness, for which CalculiX is right, and warns where that form
   does not help.
+* **Combined hardening counts isotropic hardening once.** With `*CYCLIC HARDENING`, the first
+  loading was up to the isotropic hardening too strong (8 % in the test); it now follows the
+  `*PLASTIC` table.
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
@@ -35,6 +38,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   tables with increments above 1/20 of the step. A `KINEMATIC` table keeps its slope beyond its
   second point, as in Abaqus (ccx holds the last stress). New check
   `kinematic_hardening_linear`.
+* `*PLASTIC, HARDENING=COMBINED` with `*CYCLIC HARDENING` (half-cycle data): the table is written
+  less the growth of the yield surface, as Abaqus defines the back stress; ccx adds the two
+  tables. New check `combined_hardening_table`.
 * `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check

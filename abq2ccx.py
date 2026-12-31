@@ -27049,7 +27049,7 @@ class _Materials:
 
     def _plan_kinematic_hardening(self, blocks: List[Block]) -> None:
         """Kinematic and combined hardening as ccx needs it: ``_kinematic_data`` (the *PLASTIC
-        table: _straight_hardening) and, in ``_elastic_expansion`` with
+        table: _straight_hardening, _back_stress_table) and, in ``_elastic_expansion`` with
         the kind KINEMATIC, the isotropic *ELASTIC cards written as ENGINEERING CONSTANTS.
 
         In a step without NLGEOM ccx (2.23 and 2.24) moves the back stress of an isotropic
@@ -27086,6 +27086,9 @@ class _Materials:
             curves = self._hardening_curves(card)
             if curves is not None and not combined:
                 curves = self._straight_hardening(card, curves)
+            elif curves is not None:
+                curves = self._back_stress_table(card, curves, [
+                    c for c in opts[1:] if c.keyword == "CYCLIC HARDENING" and id(c) in self._cyclic_ok])
             slopes = None if curves is None else [
                 {round((s1 - s0) / (e1 - e0), 9) for (e0, s0), (e1, s1) in zip(c, c[1:]) if e1 > e0}
                 for c in curves.values()]
@@ -27182,6 +27185,40 @@ class _Materials:
                              f"kinematic model keeps its slope beyond the point given, ccx holds the last "
                              f"stress.", once=True)
         return curves
+
+    def _back_stress_table(self, card: Block, curves: "OrderedDict[float, List[Tuple[float, float]]]",
+                           cyclic: List[Block]) -> "OrderedDict[float, List[Tuple[float, float]]]":
+        """The curves of a *PLASTIC, HARDENING=COMBINED (half-cycle data) without the isotropic
+        hardening of its *CYCLIC HARDENING card.  In Abaqus the table is the whole stress of the first
+        loading, and the back stress what is left of it: alpha = sigma - sigma0(eps), sigma0 the size of
+        the yield surface (2017, "Models for metals subjected to cyclic loading").  ccx adds
+        the growth of both tables, so with the deck's the isotropic hardening counts twice (200 to
+        300 with a size of 200 to 240: 267.7 at 5 % strain for the table's 247.7).  Written: sigma -
+        sigma0(eps) + sigma0(0) at every plastic strain and temperature of either table."""
+        sizes = self._hardening_curves(cyclic[0]) if len(cyclic) == 1 and not cyclic[0].has("DEPENDENCIES") else None
+        if sizes is None or all(s == c[0][1] for c in sizes.values() for _e, s in c):
+            return curves                           # no isotropic hardening (or a card that does not read)
+
+        def held(points: List[Tuple[float, float]], x: float) -> float:
+            """The curve ``points`` at x, its end values held beyond them."""
+            for (x0, y0), (x1, y1) in zip(points, points[1:]):
+                if x0 <= x <= x1:
+                    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+            return points[0][1] if x < points[0][0] else points[-1][1]
+
+        def at(table: "OrderedDict[float, List[Tuple[float, float]]]", t: float, e: float) -> float:
+            return held([(tt, held(c, e)) for tt, c in table.items()], t)
+        strains = sorted({e for table in (curves, sizes) for c in table.values() for e, _s in c})
+        out = OrderedDict((t, [(e, at(curves, t, e) - at(sizes, t, e) + at(sizes, t, 0.0)) for e in strains])
+                          for t in sorted(set(curves) | set(sizes)))
+        self._set_hardening(card, out)
+        mat = self._card_material.get(id(card)) or "?"
+        if not self._copied_away(mat):
+            self.report.note(f"Material {mat}: *PLASTIC, HARDENING=COMBINED written without the isotropic "
+                             f"hardening of its *CYCLIC HARDENING: Abaqus' table is the whole stress of the "
+                             f"first loading, ccx adds the growth of the two tables, which would count it "
+                             f"twice.", once=True)
+        return out
 
     @staticmethod
     def _plastic_kept(b: Block) -> bool:
