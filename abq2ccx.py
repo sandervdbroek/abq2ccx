@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -775,20 +775,19 @@ def beam_n1_line(b: "Block") -> Optional[int]:
     """The index in ``b.data`` of the n1 line of a *BEAM SECTION / *BEAM GENERAL SECTION card,
     or None when it has none.  The lines are counted: the geometry (an ARBITRARY profile's
     segment lines, a TAPER section's two lines; a MESHED section starts with n1), the n1 line,
-    then a general section's line of E, G, ...  A *BEAM SECTION keeps a blank n1 line before
-    its integration-point line (read_blocks: the line "", the default n1); a general section's
-    blank n1 line is not kept, so it reads as having none.  (A general section with
-    temperature-dependent moduli has several E, G lines: it reads as having none.)"""
+    then a general section's lines of E, G, ..., one per temperature.  A blank n1 line (the
+    default n1) before other lines is kept (read_blocks: the line ""); a general section with one
+    line after its geometry has no n1 line."""
     sec = (b.param("SECTION") or ("GENERAL" if b.keyword == "BEAM GENERAL SECTION" else "")
            ).strip().upper()
-    data = b.data if b.keyword == "BEAM SECTION" else [ln for ln in b.data if ln.strip()]
+    data = b.data
     if b.keyword == "BEAM GENERAL SECTION" and sec == "MESHED":
         return 0 if len(data) == 3 else None
     geo = _beam_geometry_lines(b, sec, data)
     if geo is None:
         return None
     if b.keyword == "BEAM GENERAL SECTION" and sec != "NONLINEAR GENERAL":
-        return geo if len(data) == geo + 2 else None
+        return geo if len(data) >= geo + 2 else None
     return geo if len(data) > geo else None
 
 
@@ -818,6 +817,12 @@ def beam_n1_slot(b: "Block") -> Optional[int]:
     geo = _beam_geometry_lines(b, sec, b.data)
     after = 1 if b.keyword == "BEAM GENERAL SECTION" and sec != "NONLINEAR GENERAL" else 0
     return geo if geo is not None and geo <= len(b.data) <= geo + after else None
+
+
+def general_section_moduli(b: "Block") -> List[List[str]]:
+    """The lines of E, G, thermal expansion coefficient and temperature of a *BEAM GENERAL SECTION
+    with a library profile (one line of geometry), after its n1 line (beam_n1_line)."""
+    return [r for r in merged_data_records(b)[1 + (beam_n1_line(b) is not None):] if r]
 
 
 def beam_section_n1(b: "Block") -> Tuple[float, float, float]:
@@ -3005,18 +3010,30 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
 # the cards whose data lines are read by position, so that a blank line among them is a line
 # of empty fields ("enter a blank line", Abaqus 2017 Keywords *BEAM SECTION's n1 line,
 # *SPRING's DOF line and *SURFACE INTERACTION's first line; *CONNECTOR SECTION's second line
-# "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; an
-# *ORIENTATION's blank first line, which gives no axes: handle_orientation)
-BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE",
-                              "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION"})
+# "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; a
+# translation of 0 on *NCOPY, SHIFT, a point left out on *NMAP; an *ORIENTATION's blank first
+# line, which gives no axes: handle_orientation)
+BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "BEAM GENERAL SECTION", "SPRING", "DASHPOT",
+                              "CONTROLS", "INSTANCE", "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION", "NCOPY", "NMAP"})
 
 
 def _blanks_kept(card: Block, n: int) -> int:
     """How many of the ``n`` blank lines before a further data line of ``card`` it keeps."""
     if card.keyword in ("SPRING", "DASHPOT", "ORIENTATION", "SURFACE INTERACTION"):
         return min(n, 1) if not card.data else 0        # the first line: others follow it
+    if card.keyword == "NCOPY":                 # SHIFT: the translation, before the rotation
+        return min(n, 1) if not card.data and not card.has("REFLECT") and not card.has("POLE") else 0
+    if card.keyword == "NMAP":                  # the points' lines before the angle or the factors
+        before = 1 if card.uparam("TYPE") in ("TRANSLATION", "SCALE") else 2
+        # (counted from the first line with data: a blank one before it may be a stray one)
+        read = len(list(itertools.dropwhile(lambda ln: not ln.strip(" ,"), card.data)))
+        return min(n, max(0, before - read)) if card.uparam("TYPE") != "BLENDED" else 0
     if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
         return min(n, 1) if len(card.data) == 1 else 0
+    if card.keyword == "BEAM GENERAL SECTION":  # the n1 line, after the geometry
+        sec = card.uparam("SECTION")
+        return min(n, 1) if sec != "MESHED" and card.data and \
+            _beam_geometry_lines(card, sec, card.data) == len(card.data) else 0
     if card.keyword == "BEAM SECTION":          # (the first line is the section's dimensions)
         return n if card.data else 0
     return n
@@ -3589,7 +3606,11 @@ def temperature_dependent(block: Block) -> bool:
     """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION / *PLASTIC card
     tabulates its values at more than one temperature; True when its rows do not read.  A
     *PLASTIC row is the yield stress, the plastic strain, then the temperature (not for the
-    Johnson-Cook or user hardening, which have no temperature rows)."""
+    Johnson-Cook or user hardening, which have no temperature rows).  So does a *BEAM GENERAL
+    SECTION with several lines of E, G whose profile gets a material of its own
+    (Converter._general_as_beam_section)."""
+    if block.keyword == "BEAM GENERAL SECTION":
+        return block.uparam("SECTION") in GENERAL_EXPANDED and len(general_section_moduli(block)) > 1
     typ = (block.param("TYPE") or "ISOTROPIC").strip().upper()
     if block.keyword == "PLASTIC":
         if (block.param("HARDENING") or "ISOTROPIC").replace(" ", "").upper() not in \
@@ -5438,7 +5459,7 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
         report.warn(f"*NCOPY OLD SET={old} is empty or undefined; nothing copied.")
         return []
 
-    recs = [r for r in merged_data_records(block) if any(x != "" for x in r)]
+    recs = merged_data_records(block)
     created: List[int] = []
 
     reflect = None
@@ -5449,7 +5470,7 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     # 2017 Keywords *NCOPY); the pole is a node (field 1), else given by coordinates (2-4)
     pole: Optional[Vec] = None
     if block.has("POLE") and not reflect:
-        g = list(recs[0] if recs else []) + ["", "", "", ""]
+        g = next((list(r) for r in recs if r), []) + ["", "", "", ""]       # (its one data line)
         try:
             pid = pint(g[0]) if g[0].strip() else None
             pole = tuple(fields_at(g[1:4], 3)) if pid is None else geom.nodes.get(pid)
@@ -5460,7 +5481,10 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
             report.warn(f"*NCOPY, POLE: pole node {pid} is not defined (Abaqus needs it defined "
                         f"before the card); nothing copied.", once=True)
             return []
-    # SHIFT: a translation, then an optional rotation line (a, b, angle), fields by position
+    # SHIFT: a translation, then an optional rotation line (a, b, angle), fields by position; a
+    # blank line before one that cannot be the rotation is a stray one, not a translation of 0
+    if len(recs) > 1 and not recs[0] and (len(recs) > 2 or len(recs[1]) < 7):
+        recs = recs[1:]
     shift: Vec = (0.0, 0.0, 0.0)
     turn = None
     try:
@@ -5535,7 +5559,26 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
                     f"coordinates.", once=True)
         return f"*NMAP, TYPE={typ} coordinate mapping skipped"
     by_nodes = block.uparam("DEFINITION").startswith("NODE")
-    recs = [[x.strip() for x in rec] for rec in merged_data_records(block)]
+    recs = merged_data_records(block)
+    # stray blank lines: more lines than the card has (the first ones first), or, but for SCALE,
+    # a blank one before the line of a and b or before the card's only line, which gives a
+    lines = 2 if typ in ("TRANSLATION", "SCALE") else 3
+    while len(recs) > lines and not recs[0]:
+        recs = recs[1:]
+    if len(recs) > lines:
+        recs = [r for r in recs if r]
+    while typ != "SCALE" and len(recs) > 1 and not recs[0] and (
+            len(recs[1]) > (1 if by_nodes else 3) or len(recs) == 2 and lines == 3):
+        recs = recs[1:]
+    # two blank ones before a line that can only be that of a and b: more than three coordinates,
+    # or two node numbers
+    if typ != "SCALE" and len(recs) == 3 and not recs[0] and not recs[1] and (
+            len(recs[2]) == 2 and all(x.isdigit() for x in recs[2]) if by_nodes else len(recs[2]) > 3):
+        recs = recs[2:]
+    if lines == 3 and typ != "ROTATION" and len(recs) == 3 and not recs[0]:
+        report.warn(f"*NMAP, TYPE={typ}, NSET={block.param('NSET')}: the first data line (points a and b) is "
+                    f"blank, so a is the origin, and '{', '.join(recs[2])}' is read as the scale factors, by "
+                    f"its place. If a blank line is there by mistake, delete it.")
     try:
         def points(rec: List[str], count: int) -> List[Optional[Vec]]:
             if by_nodes:
@@ -5582,7 +5625,8 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
     if b is None or vnorm(vsub(b, a)) == 0.0:          # only a: a plain shift
         if typ == "RECTANGULAR":
             for n in ids:
-                geom.nodes[n] = vadd(a, geom.nodes[n])
+                p = geom.nodes[n]
+                geom.nodes[n] = vadd(a, (p[0] * s[0], p[1] * s[1], p[2] * s[2]))
             return None
         report.warn(f"*NMAP, TYPE={typ} without point b; skipped.", once=True)
         return f"*NMAP, TYPE={typ} coordinate mapping skipped (no axis)"
@@ -5590,6 +5634,9 @@ def expand_nmap(block: Block, geom: Geometry, normals: Dict[int, Vec], report: R
     ref = vsub(c, a) if c is not None else (0.0, 0.0, 0.0)
     ref = vsub(ref, vscale(ax, vdot(ref, ax)))
     if vnorm(ref) < 1e-12 * max(1.0, vnorm(vsub(b, a))):   # c on the axis: any perpendicular
+        report.warn(f"*NMAP, TYPE={typ}, NSET={block.param('NSET')}: no point c off the axis a-b, so the "
+                    f"direction the coordinates are measured from about that axis is not given; one was "
+                    f"chosen. Check the nodes, or give c.")
         ref = vcross(ax, (1.0, 0.0, 0.0) if abs(ax[0]) < 0.9 else (0.0, 1.0, 0.0))
     if typ == "RECTANGULAR":
         e1, e2 = ax, vunit(ref)
@@ -5709,6 +5756,9 @@ def expand_elcopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     # the set itself or a copy takes the label of an element still to be copied
     source = {e: (geom.elements[e], geom.onodes.get(e)) for e in geom.elset(old)
               if e in geom.elements}
+    if not source:
+        report.warn(f"*ELCOPY OLD SET={old} is empty or undefined; nothing copied.")
+        return []
     replaced: List[int] = []                    # copies onto labels elements already have
     for eid, ((typ, conn), onode) in source.items():
         conn = [c + nshift for c in conn]
@@ -8816,6 +8866,25 @@ def amplitude_values(lines: Sequence[str]) -> List[float]:
     return [pf(x) if x else 0.0 for ln in lines for x in trimmed_fields(ln.split(","))]
 
 
+def amplitude_points(lines: Sequence[str]) -> List[Tuple[float, float]]:
+    """The (time, value) points of a TABULAR or SMOOTH STEP *AMPLITUDE's data lines.  Each line
+    holds whole pairs (Abaqus 2017 Keywords *AMPLITUDE), read by position, a blank field 0: a
+    line that ends on a time (``0.5,``) has the value 0 there.  Only where that makes the times
+    run backwards and the lines read as one list do not, a pair is split over two lines.
+    ValueError where a field is not a number."""
+    rows = [amplitude_values([ln]) for ln in lines]
+    flat = [x for r in rows for x in r]
+    plain = list(zip(flat[::2], flat[1::2]))
+    if all(len(r) % 2 == 0 for r in rows):
+        return plain
+    whole = [x for r in rows for x in r + [0.0] * (len(r) % 2)]
+    pairs = list(zip(whole[::2], whole[1::2]))
+
+    def ordered(pts: List[Tuple[float, float]]) -> bool:
+        return all(t0 <= t1 for (t0, _), (t1, _) in zip(pts, pts[1:]))
+    return pairs if ordered(pairs) or not ordered(plain) else plain
+
+
 def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
     """The time function of an Abaqus *AMPLITUDE - TABULAR, EQUALLY SPACED, SMOOTH STEP,
     PERIODIC, MODULATED or DECAY - or None for the other definitions (USER, SOLUTION
@@ -8848,7 +8917,7 @@ def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
                 return None
             pts = [(begin + i * fixed, a) for i, a in enumerate(vals)]
         else:
-            pts = [(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)]
+            pts = amplitude_points(b.data)
         ts = [t * sx + dx for t, _ in pts]
         amps = [a * sy + dy for _, a in pts]
         if not ts or any(t1 < t0 for t0, t1 in zip(ts, ts[1:])):
@@ -8883,6 +8952,9 @@ def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
             if len(head) < 2:
                 return None
             n = int(head[0])
+            if len(ab) < 2 * n:                 # a line that ends on an A_k: its B_k is 0
+                rows = [amplitude_values([ln]) for ln in b.data[1:]]
+                ab = [x for r in rows for x in r + [0.0] * (len(r) % 2)]
         except (ValueError, OverflowError):     # (a non-numeric field, N nan or infinite)
             return None
         w, t0, a0 = (head + [0.0, 0.0])[1:4]
@@ -12277,7 +12349,7 @@ class _Mesh:
         # (ccx manual 7.3 and Fig. 82; the wall order probed on 2.23), so they pass through.
         data = list(b.data)
         at = beam_n1_line(b)
-        if at is not None and not data[at].strip():
+        if at is not None and not trimmed_fields(data[at].split(",")):
             # a blank n1 line, the default: ccx 2.23 skips a blank line and takes the next one
             # (the integration points) for n1 (probed; it reads blank fields as 0)
             data[at] = "0., 0., -1."
@@ -12354,6 +12426,12 @@ class _Mesh:
         (_general_as_beam_section); SECTION=GENERAL and the profiles of U1_PROFILES run as
         ccx's U1 beam where the deck allows it (_plan_u1_beams); otherwise the card is
         commented out with the reason."""
+        at = beam_n1_line(b)
+        if at is not None and len(trimmed_fields(b.data[at].split(","))) > 3:
+            self.report.warn(f"*BEAM GENERAL SECTION, ELSET={b.param('ELSET')}: the line after its geometry, "
+                             f"'{b.data[at]}', is read as the n1 direction, by its place, but has more "
+                             f"than three values. If it is a line of E and G, put a blank line (the "
+                             f"default n1) before it.")
         self.emit.u1_last = id(b) in self._u1_cards
         if self.emit.u1_last:
             self._note_dropped_params(b, ("ELSET", "SECTION", "DENSITY"))
@@ -12372,51 +12450,57 @@ class _Mesh:
 
     def _general_as_beam_section(self, b: Block, sec: str) -> Union[List[str], str]:
         """A *BEAM GENERAL SECTION with a profile of ccx's expanded beams (GENERAL_EXPANDED) as
-        their *BEAM SECTION, after a material made from its line of E, G and the thermal
-        expansion coefficient (and DENSITY): ccx's beam integrates the same profile with
+        their *BEAM SECTION, after a material made from its lines of E, G and the thermal
+        expansion coefficient, one per temperature (and DENSITY): ccx's beam integrates the same profile with
         E and nu = E / 2G - 1.  In a 2-D model Abaqus does not use G (*BEAM GENERAL SECTION),
         and the general section has no Poisson effect: nu = 0 there.  Why not, as a string."""
         for k in ("TAPER", "DEPENDENCIES"):
             if b.has(k):
                 return f"{k} is not converted"
-        recs = [[x.strip() for x in r] for r in merged_data_records(b) if any(x.strip() for x in r)]
         n1_at = beam_n1_line(b)
-        eg = recs[1 + (n1_at is not None):]
-        if len(recs) < 2 or len(eg) != 1:
-            return ("it needs one line of E, G (and alpha) after its geometry and n1 lines "
-                    "(several, with temperatures, are not converted)")
+        eg = general_section_moduli(b)
+        if not eg:
+            return "it needs a line of E, G (and alpha) after its geometry and n1 lines"
         try:
-            vals = [pf(x) if x else 0.0 for x in eg[0]]
+            rows = [fields_at(r, 4) for r in eg]        # E, G, alpha, temperature
         except ValueError:
             return "its E, G do not read as numbers"
-        e_mod, g_mod, alpha = (vals + [0.0, 0.0, 0.0])[:3]
-        if e_mod <= 0:
-            return "its Young's modulus is not positive"
-        if self._planar_beams:
+        if any(t1 <= t0 for (*_, t0), (*_, t1) in zip(rows, rows[1:])):
+            return "the temperatures of its lines of E, G do not increase"
+        elastic = []
+        for e_mod, g_mod, _, temp in rows:
+            if e_mod <= 0:
+                return "its Young's modulus is not positive"
             nu = 0.0
-        else:
-            nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else math.inf
-            if not -1.0 < nu < 0.5:
-                return (f"ccx's beam takes a material with nu = E / 2G - 1 between -1 and 0.5, here "
-                        f"{'no G' if g_mod <= 0 else f'{nu:.4g}'}")
+            if not self._planar_beams:
+                nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else math.inf
+                if not -1.0 < nu < 0.5:
+                    return (f"ccx's beam takes a material with nu = E / 2G - 1 between -1 and 0.5, here "
+                            f"{'no G' if g_mod <= 0 else f'{nu:.4g}'}")
+            elastic.append([e_mod, nu, temp])
+
+        def table(values: List[List[float]]) -> List[str]:
+            """Material lines of ``values`` with the temperature last, left out of a single line."""
+            return [", ".join(short_real(x, 12) for x in (v if len(values) > 1 else v[:-1])) for v in values]
         name = self._u1_name(f"ABQ2CCX_{sec}_MATERIAL")
         out = [f"** abq2ccx: *BEAM GENERAL SECTION, SECTION={sec} -> ccx's beam section with "
                f"material {name} (E, nu = {'0 in a 2-D model' if self._planar_beams else 'E / 2G - 1'})",
-               f"*MATERIAL, NAME={name}", "*ELASTIC", f"{short_real(e_mod, 12)}, {short_real(nu, 12)}"]
+               f"*MATERIAL, NAME={name}", "*ELASTIC"] + table(elastic)
         rho = b.param("DENSITY")
         if rho:                                    # scaled as the deck's (_plan_coupled_inertia)
             out += ["*DENSITY", "%.12g" % (pf(rho) / self._mass_scale) if self._mass_scale else rho]
         elif self._zero_density:                   # (_plan_massless_materials)
             out += ["*DENSITY", "0."]
-        if alpha:
+        if any(alpha for _, _, alpha, _ in rows):
             zero = b.param("ZERO")
-            out += [emit_keyword("EXPANSION", OrderedDict([("ZERO", zero)]) if zero else OrderedDict()),
-                    short_real(alpha, 12)]
+            out += [emit_keyword("EXPANSION", OrderedDict([("ZERO", zero)]) if zero else OrderedDict())]
+            out += table([[alpha, temp] for _, _, alpha, temp in rows])
         if self.steps.procs & CCX_THERMAL_PROCS:     # no heat carried or stored (_plan_heatless_materials)
             out += ["*CONDUCTIVITY", "1e-30", "*SPECIFIC HEAT", "0."]
         keep = OrderedDict([("ELSET", b.param("ELSET")), ("MATERIAL", name), ("SECTION", sec)])
         self._note_dropped_params(b, ("ELSET", "SECTION", "DENSITY", "ZERO"))
-        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None else [])
+        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None and
+                              trimmed_fields(b.data[n1_at].split(",")) else [])
         self.report.note("*BEAM GENERAL SECTION with a RECT, CIRC, PIPE or BOX profile -> ccx's "
                          "*BEAM SECTION of the same profile with a material made from its E and G "
                          "(nu = E / 2G - 1; 0 in a 2-D model, where Abaqus does not use G).",
@@ -22529,16 +22613,24 @@ class _Mesh:
             n1_at = beam_n1_line(b)
             geo = int(pf(recs[0][0])) if sec == "ARBITRARY" else 1
             lines = recs[geo + (0 if n1_at is None else 1):]
-            if len(lines) != 1:
+            if not lines or (thermal and len(lines) > 1):
                 return (f"{label} needs one line of E, G (and alpha) after its geometry and n1 "
-                        f"lines (several, with temperatures, are not converted)")
+                        f"lines (several, with temperatures, are not converted in a deck that sets "
+                        f"temperatures)")
             try:
-                vals = [pf(x) if x else 0.0 for x in lines[0]]
+                table = [fields_at(r, 4) for r in lines]
             except ValueError:
                 return f"{label}: E, G do not read as numbers"
-            e_mod, g_mod = (vals + [0.0, 0.0])[:2]
+            vals = table[0]                         # E, G, alpha, temperature: the line
+            for r0, r1 in zip(table, table[1:]):    # at 0, the deck's temperature
+                if r1[3] <= r0[3]:
+                    return f"{label}: the temperatures of its lines of E, G do not increase"
+                x = min(1.0, max(0.0, -r0[3] / (r1[3] - r0[3])))
+                if x:
+                    vals = [p0 + (p1 - p0) * x for p0, p1 in zip(r0, r1)]
+            e_mod, g_mod = vals[:2]
             nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else 0.0
-            expansion = len(vals) > 2 and vals[2] != 0.0
+            expansion = vals[2] != 0.0
             density = b.param("DENSITY")
         if e_mod <= 0 or g_mod <= 0:
             return f"{label}: Young's and shear moduli must be positive"
@@ -51039,21 +51131,51 @@ class _Loads:
                 pts = [(t * scale[0], a * scale[1]) for t, a in pts]
             return amplitude_lines(pts, per_line)
 
+        def split_pairs(lines: List[str], pts: List[Tuple[float, float]]) -> None:
+            """Warn of a line of the table that ends on a time, without a comma after it."""
+            rows = [trimmed_fields(ln.split(",")) for ln in lines]
+            cut = [ln for ln, r in zip(lines[:-1], rows) if len(r) % 2 and not ln.rstrip().endswith(",")]
+            if cut:
+                self.report.warn(f"*AMPLITUDE, NAME={b.param('NAME')}: the data line '{cut[0]}' ends on a "
+                                 f"time without its value (Abaqus: whole pairs on each line). The value "
+                                 f"is read " + ("as 0" if len(pts) > sum(map(len, rows)) // 2 else
+                                                "from the next line, as the times run backwards "
+                                                "otherwise") + "; check the table.")
+
         def scaled(lines: List[str]) -> List[str]:
-            """The deck's own 'time, amplitude' lines, rewritten only where SCALEX/SCALEY apply."""
-            if scale == [1.0, 1.0]:
+            """The deck's own 'time, amplitude' lines, rewritten only where SCALEX/SCALEY apply
+            or ccx reads them otherwise (amplitudes.f): it leaves a line at a blank time and
+            after four pairs, reads a pair on one line only, and 20 characters of a field."""
+            rows = [trimmed_fields(ln.split(",")) for ln in lines]
+            other = any(len(r) % 2 or len(r) > 8 or "" in r or any(len(x) > 20 for x in r) for r in rows)
+            if scale == [1.0, 1.0] and not other:
                 return lines
             try:
-                vals = amplitude_values(lines)
+                pts = amplitude_points(lines)
             except ValueError:
+                if scale == [1.0, 1.0]:
+                    return lines
                 self.report.warn("*AMPLITUDE SCALEX/SCALEY could not be applied (non-numeric "
                                  "data); amplitude left unscaled — verify.", once=True)
                 return lines
-            return pairs_text([(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)], 4)
+            back = next((t1 for (t0, _), (t1, _) in zip(pts, pts[1:]) if t1 < t0), None)
+            if other and back is not None:
+                self.report.warn(f"*AMPLITUDE, NAME={b.param('NAME')}: with its blank fields read as 0 the times "
+                                 f"run backwards (to {back:g}), which Abaqus does not take; ccx skips the "
+                                 f"rest of a line after a blank time or four pairs. Correct the table.")
+                if scale == [1.0, 1.0]:
+                    return lines
+            elif other:
+                self.report.note("*AMPLITUDE table written again, at most four time/amplitude pairs a "
+                                 "line: ccx skips the rest of a line after a blank time or four pairs. "
+                                 "A blank field is 0, as Abaqus reads it.", once=True)
+            split_pairs(lines, pts)
+            return pairs_text(pts, 4)
 
         if definition == "SMOOTH STEP":
             sampled = self._smooth_step_to_tabular(b)
             if sampled is not None:
+                split_pairs(b.data, amplitude_points(b.data))
                 self.report.note("*AMPLITUDE DEFINITION=SMOOTH STEP sampled into tabular points (ccx "
                                  "has no smooth step). With 100 points per interval the table "
                                  "follows the quintic ramp to 7.2e-5 of each step's change.", once=True)
@@ -51117,7 +51239,8 @@ class _Loads:
         time/amplitude pairs over the time the steps use it: step time up to the longest
         step, or with TIME=TOTAL TIME the total time.  ccx interpolates linearly between the
         points, which are 1/25 of the curve's integration panel apart (200 per shortest
-        period of a Fourier series) and include its start t0; the note gives the largest
+        period of a Fourier series) and include its start t0, twice where the curve jumps there
+        (PERIODIC, DECAY: ccx takes the last of two points at one time); the note gives the largest
         deviation of the straight lines from the curve.  None if the curve or the span is
         unknown."""
         curve = amplitude_curve(b)
@@ -51131,9 +51254,13 @@ class _Loads:
         ts = sorted({end * k / n for k in range(n + 1)} |
                     {t for t in curve.breaks if 0.0 < t < end})
         pts = [(t, curve.value(t)) for t in ts]
+        for t in curve.breaks:
+            before = curve.value(math.nextafter(t, -math.inf)) if 0.0 < t < end else 0.0
+            if 0.0 < t < end and abs(before - curve.value(t)) > 1e-9 * max(abs(a) for _, a in pts):
+                pts.insert(ts.index(t), (t, before))
         scale = max(abs(a) for _, a in pts) or 1.0
         dev = max(abs(curve.value(0.5 * (t0 + t1)) - 0.5 * (a0 + a1))
-                  for (t0, a0), (t1, a1) in zip(pts, pts[1:])) if len(pts) > 1 else 0.0
+                  for (t0, a0), (t1, a1) in zip(pts, pts[1:]) if t1 > t0) if len(pts) > 1 else 0.0
         definition = b.uparam("DEFINITION")
         self.report.note(f"*AMPLITUDE DEFINITION={definition} sampled into {len(pts)} time/"
                          f"amplitude points over its {'total' if curve.total else 'step'} time 0 to "
@@ -51144,11 +51271,8 @@ class _Loads:
     def _smooth_step_to_tabular(self, b: Block) -> Optional[List[Tuple[float, float]]]:
         """Sample Abaqus' SMOOTH STEP quintic (a = A0 + (A1-A0)*x^3*(10-15x+6x^2)) into
         tabular time/amplitude pairs ccx can use.  Returns None if the data is unparsable."""
-        pts: List[Tuple[float, float]] = []
         try:
-            vals = amplitude_values(b.data)
-            for i in range(0, len(vals) - 1, 2):
-                pts.append((vals[i], vals[i + 1]))
+            pts = amplitude_points(b.data)
         except ValueError:
             return None
         if len(pts) < 2:
@@ -53112,7 +53236,8 @@ class _Loads:
         # (the first step's too: its base state has the initial temperatures)
         self._sp_temps = {s for s in static
                           if any(b.keyword == "TEMPERATURE" for b in self.steps.steps[s - 1].cards)}
-        self._sp_temp_dep = any((b.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM") or
+        self._sp_temp_dep = any((b.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM",
+                                               "BEAM GENERAL SECTION") or
                                  thermal_expansion(b)) and temperature_dependent(b) for b in model)
         acts = self.steps.acting(skip=self.steps.lc2, blocks=blocks)
         deck = model + [b for step in self.steps for b in step.cards]
@@ -58323,8 +58448,8 @@ class _PostPasses:
         return deck.edited()
 
     def _table_temperatures(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
-        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC tabulates its
-        values over temperature, with no temperatures at all: Abaqus' temperature is then 0
+        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC, or whose *BEAM
+        GENERAL SECTION (written with a material of its own), tabulates its values over temperature, with no temperatures at all: Abaqus' temperature is then 0
         everywhere and the properties are read there; ccx 2.23 without any temperature takes the
         table's first row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected
         0.03255 where E 2000 gives 0.01628; task 197: yield 10 at -100 and 30 at 100, ccx 2.23
@@ -58341,7 +58466,7 @@ class _PostPasses:
                 or any(c.keyword == "TEMPERATURE" for c in deck.cards) or not deck.steps:
             return deck
         dep = next((b for b in model_data(blocks) if b.keyword in
-                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC")
+                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC", "BEAM GENERAL SECTION")
                     and temperature_dependent(b)), None)
         if dep is None:
             return deck
@@ -65140,9 +65265,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._overclosed = bool(lines) and any(b.keyword == "FREQUENCY" for b in blocks) and \
             self._contact_overclosed(blocks, lines)
         self._sheet_contact_thickness(blocks, lines)
-        self._tdep_material = any(b.keyword in ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM")
+        self._tdep_material = any(b.keyword in ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM",
+                                                "BEAM GENERAL SECTION")
                                   and temperature_dependent(b) for b in blocks)
-        self._expansion = any(thermal_expansion(b) for b in blocks)
+        # (a general section's thermal strain: of one with a table, whose heated state counts)
+        self._expansion = any(thermal_expansion(b) or b.keyword == "BEAM GENERAL SECTION" and
+                              temperature_dependent(b) and
+                              any(len(r) > 2 and r[2].strip(" 0.+-") for r in general_section_moduli(b))
+                              for b in blocks)
         model = model_data(blocks)
         self._model_stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") not in
                                   ("TEMPERATURE", "FIELD") for b in blocks) or \
@@ -66347,6 +66477,15 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     geo_conv._uel_nodes.update(uel or {})          # (the deck's *USER ELEMENT cards)
     geo_conv.build_geometry(parts.get(inst["part"], []) + inst["extra"])
     geo = geo_conv.geom
+    card = inst.get("card")
+    if not geo.nodes and not geo.elements and card is not None and card.has("LIBRARY"):
+        source = card.param("INSTANCE") or inst["name"]
+        report.warn(f"*INSTANCE, LIBRARY={card.param('LIBRARY')}, INSTANCE={source}: Abaqus imports this "
+                    f"instance's mesh and state from the results of job {card.param('LIBRARY')}, which "
+                    f"the converter does not read. The instance, and every load, support and contact on "
+                    f"it, is missing in the converted model: copy its part into this deck.", at=card)
+        report.reduce(f"*INSTANCE, LIBRARY={card.param('LIBRARY')}: instance {source} is missing")
+        return None
     if not geo.nodes and not geo.elements:
         report.warn(f"*INSTANCE {inst['name']}: no mesh found in part {inst['part']} or the "
                     f"instance itself; skipped.", at=inst.get("card"))

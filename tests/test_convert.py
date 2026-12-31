@@ -42107,6 +42107,190 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def test_amplitude_tables_with_blank_fields_read_by_position():
+    def table(data, params=""):
+        body, _, report = convert_str(f"*AMPLITUDE, NAME=A{params}\n{data}\n")
+        lines = body.splitlines()
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("*AMPLITUDE"))
+        return [ln for ln in itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:])], report.text()
+    # a blank field is 0 (it ends the line for ccx); at most four pairs a line
+    assert table("0., 1., 0.5,\n1., 2.")[0] == ["0, 1, 0.5, 0, 1, 2"]
+    assert table("0., 1., 0.5,\n1., 2.", ", SCALEY=2.")[0] == ["0, 2, 0.5, 0, 1, 4"]
+    assert table(", , 0.5, 1.\n1., ")[0] == ["0, 0, 0.5, 1, 1, 0"]
+    five, text = table("0., 0., 1., 1., 2., 2., 3., 3., 4., 5.")
+    assert five == ["0, 0, 1, 1, 2, 2, 3, 3", "4, 5"] and "Warnings" not in text
+    # a field longer than ccx's 20 characters (its exponent was lost)
+    assert table("0., 0., 1., 1.234567890123456789E-05")[0] == ["0, 0, 1, 1.23456789012e-05"]
+    # a pair split over two lines, where the times would run backwards else: warned
+    split, text = table("0., 0., 0.5\n1., 1., 0.25")
+    assert split == ["0, 0, 0.5, 1, 1, 0.25"] and "read from the next line" in " ".join(text.split())
+    zero, text = table("0., 0., 0.5\n1., 2.")
+    assert zero == ["0, 0, 0.5, 0, 1, 2"] and "is read as 0" in " ".join(text.split())
+    # a blank time that makes the times run backwards: a fault of the deck, warned and left
+    back, text = table("0., .01, .01, .1, , 1., 20.")
+    assert back == ["0., .01, .01, .1, , 1., 20."] and "run backwards (to 0)" in " ".join(text.split())
+    # others as the deck has them: numbers in any form, trailing commas, unreadable data
+    for same in ("0.D0, 0.D0, 5.D-1, 1.D+0", "0., 0., 1., 1.,", "0.,0.\n1.,1.", "0., 0., 1., X, 2.,"):
+        assert table(same)[0] == same.split("\n"), same
+    # the curves the converter integrates and samples read the same points
+    curve = A.amplitude_curve(A.Block("AMPLITUDE", {"NAME": "A"}, ["0.,", "1., 1."]))
+    assert [curve.value(t) for t in (0.0, 0.5, 1.0)] == [0.0, 0.5, 1.0]
+    smooth, text = table("0.,\n1., 1.", ", DEFINITION=SMOOTH STEP")
+    assert "0.5, 0.5" in smooth and "read as TABULAR" not in text
+    periodic = A.amplitude_curve(A.Block("AMPLITUDE", {"NAME": "A", "DEFINITION": "PERIODIC"},
+                                         ["1, 1., 0., 0.", "2.,"]))
+    assert abs(periodic.value(0.3) - 2.0 * math.cos(0.3)) < 1e-12
+
+
+def test_general_section_blank_n1_line_before_two_temperatures():
+    def deck(section, n1, step="", typ="B31"):
+        return (f"*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type={typ}, elset=B\n1, 1, 2\n"
+                f"*Beam General Section, elset=B, section={section}\n{n1}1.e6, 5.e5, 1.e-5, 20.\n"
+                f"5.e5, 2.5e5, 0., 100.\n*Boundary\n1, 1, 6\n*Step\n*Static\n{step}*Cload\n2, 2, 1.\n*End Step\n")
+
+    def after(body, card):
+        lines = _live(body)
+        at = next(i for i, ln in enumerate(lines) if ln.startswith(card))
+        return [ln.replace(" ", "") for ln in itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:])]
+    # the blank line is the default n1; one line of the material per temperature
+    for gap in ("\n", "** c\n\n** d\n"):
+        body, conv, _ = convert_str(deck("RECT\n0.4, 0.1", gap))
+        assert after(body, "*ELASTIC") == ["1000000.,0.,20.", "500000.,0.,100."], body
+        assert after(body, "*EXPANSION") == ["1e-05,20.", "0.,100."]
+        assert after(body, "*BEAM SECTION") == ["0.4,0.1"] and conv.reduced_physics == []
+    body, _, report = convert_str(deck("RECT\n0.4, 0.1", "0., 1., 0.\n"))
+    assert after(body, "*ELASTIC") == ["1000000.,0.,20.", "500000.,0.,100."]
+    assert after(body, "*BEAM SECTION") == ["0.4,0.1", "0.,1.,0."] and "more than three values" not in report.text()
+    # without the blank line Abaqus reads the first line of E, G as n1 too: warned
+    _, _, report = convert_str(deck("RECT\n0.4, 0.1", ""))
+    assert "more than three values" in " ".join(report.text().split())
+    # temperatures that do not increase: no material
+    assert "do not increase" in convert_str(deck("RECT\n0.4, 0.1", "\n").replace(", 100.", ", 10."))[2].text()
+    # a U1 section takes the moduli at 0, the temperature of a deck that sets none
+    general = "GENERAL\n0.04, 3.4e-5, 0., 5.3e-4, 5.6e-4"
+    body = convert_str(deck(general, "\n").replace(", 20.", ", -100."))[0]
+    assert after(body, "*ELASTIC")[0].startswith("750000.") and after(body, "*BEAM SECTION")[1].startswith("0.,0.,-1")
+    body, _, report = convert_str(deck(general, "\n", "*Temperature\nALL, 50.\n"))
+    assert "TYPE=U1" not in body and "several, with temperatures" in " ".join(report.text().split())
+    # the lines of an ARBITRARY and a TAPER section come before the n1 line; MESHED has none first
+    for params, geometry in (("ARBITRARY", "2, 0., 0., 1., 0., 0.1\n1., 1., 0.1"), ("GENERAL, TAPER", "1., 1.\n2., 2.")):
+        block, = A.read_blocks("deck.inp", A.Report(), f"*BEAM GENERAL SECTION, ELSET=B, SECTION={params}\n"
+                               f"{geometry}\n\n1., 1.\n\n1., 1.\n")
+        assert block.data[2] == "" and len(block.data) == 5 and A.beam_n1_line(block) == 2
+
+
+def test_blank_lines_of_nmap_and_ncopy_hold_their_place():
+    def node(card, n):
+        report, geom = A.Report(), A.Geometry()
+        geom.add_node(1, (1.0, 2.0, 3.0))
+        geom.add_to_nset("N", [1])
+        block, = A.read_blocks("deck.inp", report, card)
+        if block.keyword == "NMAP":
+            A.expand_nmap(block, geom, {}, report)
+        else:
+            A.expand_ncopy(block, geom, report)
+        return tuple(round(x, 9) + 0.0 for x in geom.nodes[n]), " ".join(report.text().split())
+    scaled, turned = (12.0, 6.0, 12.0), (-2.0, 1.0, 3.0)
+    for gap in ("\n", ",\n", "** c\n\n"):                # (scale factors with point a only apply too)
+        assert node(f"*NMAP, NSET=N\n10., 0., 0.\n{gap}2., 3., 4.\n", 1)[0] == scaled
+        assert node(f"*NMAP, NSET=N, TYPE=ROTATION\n0., 0., 0., 0., 0., 1.\n{gap}90.\n", 1)[0] == turned
+        assert node(f"*NMAP, NSET=N, TYPE=SCALE\n{gap}2., 3., 4.\n", 1)[0] == (2.0, 6.0, 12.0)
+        assert node(f"*NCOPY, OLD SET=N, CHANGE NUMBER=1, SHIFT\n{gap}0., 0., 0., 0., 0., 1., 90.\n", 2)[0] == turned
+    # stray blank lines, known by the lines after them, move nothing
+    full = "10., 0., 0., 11., 0., 0.\n10., 1., 0.\n2., 3., 4.\n"
+    for lines in (full, "\n" + full, full.replace("0.\n10", "0.\n\n10")):
+        assert node("*NMAP, NSET=N\n" + lines, 1)[0] == scaled, lines
+    assert node("*NMAP, NSET=N, TYPE=TRANSLATION\n0., 0., 0., 0., 0., 1.\n\n5.\n", 1)[0] == (1.0, 2.0, 8.0)
+    copy = "*NCOPY, OLD SET=N, CHANGE NUMBER=1, SHIFT\n"
+    assert node(copy + "\n0., 0., 5.\n", 2)[0] == (1.0, 2.0, 8.0)
+    assert node(copy + "\n0., 0., 5.\n0., 0., 0., 0., 0., 1., 90.\n", 2)[0] == (-2.0, 1.0, 8.0)
+    # a blank line before the only line, which gives a; before an intended one; a first line kept, said
+    assert node("*NMAP, NSET=N\n\n10., 0., 0.\n", 1)[0] == (11.0, 2.0, 3.0)
+    assert node("*NMAP, NSET=N\n\n10., 0., 0.\n\n2., 3., 4.\n", 1)[0] == scaled
+    origin, text = node("*NMAP, NSET=N\n\n\n2., 3., 4.\n", 1)
+    assert origin == (2.0, 6.0, 12.0) and "a is the origin, and '2., 3., 4.' is read as the scale factors" in text
+    # any blank lines before a line of six values, which can only be a and b
+    six = "10., 0., 0., 11., 0., 0.\n"
+    for typ, more in (("RECTANGULAR", ""), ("RECTANGULAR", "10., 1., 0.\n"), ("RECTANGULAR", "10., 1., 0.\n2., 3., 4.\n"),
+                      ("RECTANGULAR", "\n2., 3., 4.\n"), ("CYLINDRICAL", "10., 1., 0.\n"), ("ROTATION", "0., 0., 0.\n90.\n"),
+                      ("TRANSLATION", "5.\n")):
+        card = f"*NMAP, NSET=N, TYPE={typ}\n"
+        want = node(card + six + more, 1)
+        assert want[0] != (1.0, 2.0, 3.0)
+        for blank in ("\n", "\n\n", ",\n\n"):
+            assert node(card + blank + six + more, 1) == want, (typ, more, blank)
+    # the factors are not nodes
+    assert node("*NMAP, NSET=N, TYPE=SCALE, DEFINITION=NODES\n\n1., 3., 4.\n", 1)[0] == (1.0, 6.0, 12.0)
+    # the pole is on the card's one data line
+    assert node("*NCOPY, OLD SET=N, CHANGE NUMBER=1, POLE\n,\n, 2., 2., 2.\n", 2)[0] == (0.0, 2.0, 4.0)
+    # no point c off the axis: a direction is chosen, and said
+    cyl = "*NMAP, NSET=N, TYPE=CYLINDRICAL\n0., 0., 0., 0., 0., 1.\n"
+    assert "no point c off the axis" in node(cyl, 1)[1] and "no point c" not in node(cyl + "1., 0., 0.\n", 1)[1]
+
+
+def test_reading_messages_say_what_is_lost():
+    # an instance imported from another job's results: missing, and said so
+    body, conv, report = convert_str(
+        "*Part, name=P\n*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n*End Part\n"
+        "*Assembly, name=A\n*Instance, name=I, part=P\n*End Instance\n*Instance, library=OLDJOB, instance=O-1\n"
+        "0., 0., 5.\n*End Instance\n*End Assembly\n")
+    assert "*INSTANCE, LIBRARY=OLDJOB: instance O-1 is missing" in conv.reduced_physics
+    assert "results of job OLDJOB" in " ".join(report.text().split()) and "no mesh found" not in report.text()
+    # *ELCOPY of a set that is not there
+    mesh = "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=T3D2, elset=E\n1, 1, 2\n"
+    copy = "*Elcopy, old set={}, element shift=1, shift nodes=0\n"
+    assert "*ELCOPY OLD SET=NONE is empty or undefined" in convert_str(mesh + copy.format("NONE"))[2].text()
+    assert "*ELCOPY" not in convert_str(mesh + copy.format("E"))[2].text()
+
+
+def test_analytic_amplitudes_jump_at_their_start_time():
+    def table(definition, data):
+        body, _, report = convert_str(HEX + f"*Amplitude, name=A, definition={definition}\n{data}\n*Step\n*Static\n"
+                                      "0.1, 1.\n*Boundary, amplitude=A\n1, 1, 1, 0.1\n*End Step\n")
+        return [tuple(float(x) for x in pair.split(",")) for ln in _card(body, "*AMPLITUDE, NAME=A")
+                for pair in re.findall(r"[^,]+,[^,]+", ln)], report.text()
+    for definition, data, jump in (("DECAY", "1., 2., 0.5, 0.25", [1.0, 3.0]),
+                                   ("PERIODIC", "1, 6.283185307, 0.5, 0.5\n1., 0.", [0.5, 1.5])):
+        pts, text = table(definition, data)
+        assert [a for t, a in pts if t == 0.5] == jump and all(a == jump[0] for t, a in pts if t < 0.5)
+        assert [t for t, _ in pts] == sorted(t for t, _ in pts)
+        assert re.search(r"within [0-9.]+e-0[45678]", " ".join(text.split())), text
+    # no jump, or one at the start of the step: each time once
+    for definition, data in (("PERIODIC", "1, 6.283185307, 0.5, 0.\n0., 1."), ("MODULATED", "1., 2., 0.5, 10., 20."),
+                             ("DECAY", "1., 2., 0., 0.25")):
+        times = [t for t, _ in table(definition, data)[0]]
+        assert len(times) == len(set(times)), definition
+
+
+def test_general_section_table_is_read_at_the_models_temperature():
+    # the material made of a general section's lines counts as a table over temperature, as an
+    # *ELASTIC card's: read at 0 without temperatures, at the base state's in a *FREQUENCY step
+    def deck(lines, model="", steps="*Step\n*Static\n*Cload\n2, 2, 1.\n*End Step\n", n1=""):
+        return ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n"
+                f"*Beam General Section, elset=B, section=RECT, density=1.\n0.4, 0.1\n{n1}\n{lines}*Boundary\n1, 1, 6\n"
+                f"{model}{steps}")
+    one, two = "1.e6, 5.e5, 0., -100.\n", "5.e5, 2.5e5, 0., 100.\n"
+    body, _, report = convert_str(deck(one + two))
+    assert "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nABQ2CCX_TABLE_T, 0." in body
+    assert "the *BEAM GENERAL SECTION data depend on temperature" in " ".join(report.text().split())
+    assert "*INITIAL CONDITIONS" not in convert_str(deck(one))[0]
+    heated = "*Step\n*Static\n*Temperature\nALL, 100.\n*End Step\n*Step, perturbation\n*Frequency\n1\n*End Step\n"
+    start = "*Initial Conditions, type=TEMPERATURE\nALL, 0.\n"
+    assert "PERTURBATION" in "".join(ln for ln in _live(convert_str(deck(one + two, start, heated))[0]) if ln.startswith("*STEP"))
+
+    def section(body):
+        lines = _live(body)
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("*BEAM SECTION"))
+        return list(itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:]))
+    # a line of blank fields is a blank line: ccx stops on "," as a direction
+    for n1 in (",", " , , ", ""):
+        body, conv, _ = convert_str(deck(one, n1=n1))
+        assert section(body) == ["0.4, 0.1"] and conv.reduced_physics == [], n1
+    beam = deck(one).replace("Beam General Section", "Beam Section").replace("density=1.", "material=M")
+    beam = beam.replace("0.4, 0.1\n\n" + one, "0.4, 0.1\n,\n5, 5\n*Material, name=M\n*Elastic\n1.e6, 0.\n")
+    assert section(convert_str(beam)[0])[1] == "0., 0., -1."
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

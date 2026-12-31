@@ -12520,6 +12520,134 @@ def check_input_comment_blank_lines(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("amplitude_blank_fields", "*AMPLITUDE tables with blank fields, five pairs a line and a pair split over two lines")
+def check_amplitude_blank_fields(ccx, env, tmp, shared):
+    # --- *AMPLITUDE lines ccx reads otherwise than Abaqus --------------------------------------
+    # A blank field is 0; ccx leaves a line at a blank time and after four pairs.  The corners of a
+    # cube move along z on one table each; at t = 0.5 each must be at 0.01 times its table's value.
+    tables = [("0., 1., 0.5,\n1., 2.", ", SCALEY=2.", 0.0), (", , 0.5, 1.\n1.,", "", 1.0),
+              ("0., 0., 0.1, 1., 0.2, 2., 0.3, 1., 0.5, 3.", "", 3.0), ("0., 0., 0.5\n1., 1., 0.25", "", 1.0),
+              ("0.,\n1., 1.", ", DEFINITION=SMOOTH STEP", 0.5), ("0., 0., 1., 1.", "", 0.5)]
+    src, inp = os.path.join(tmp, "amp_blank_src.inp"), os.path.join(tmp, "amp_blank.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n" +
+                 "".join(f"*Amplitude, name=A{k}{par}\n{data}\n" for k, (data, par, _) in enumerate(tables, 1)) +
+                 "*Amplitude, name=V\n0.,\n1., 1.\n*Boundary\nALL, 1, 2\n8, 3, 3\n"
+                 "*Step, nlgeom\n*Static, direct\n0.25, 0.5\n" +
+                 "".join(f"*Boundary, amplitude=A{k}\n{k}, 3, 3, 0.01\n" for k in range(1, len(tables) + 1)) +
+                 "*Boundary, type=VELOCITY, amplitude=V\n7, 3, 3, 0.01\n*Node Print, nset=ALL\nU\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    u = dat_displacements(os.path.join(d, "job.dat"))
+    shutil.rmtree(d, ignore_errors=True)
+    want = [0.01 * v for _, _, v in tables] + [0.01 * 0.5 ** 2 / 2]      # (the velocity's integral)
+    got = [u[n][2] if n in u else math.inf for n in range(1, len(want) + 1)]
+    off = max(abs(a - b) for a, b in zip(got, want))
+    ok = status == "solved" and off < 1e-7
+    print(f"{'PASS' if ok else 'FAIL'}  amplitude_blank_fields ({status}): u_z of {len(want)} nodes at t = 0.5 "
+          f"within {off:.1e} of 0.01 times their tables' values ({', '.join(f'{x:.5g}' for x in got)})")
+    return 0 if ok else 1
+
+
+@check("beam_general_blank_n1", "*BEAM GENERAL SECTION with a blank n1 line before the E, G lines of two temperatures")
+def check_beam_general_blank_n1(ccx, env, tmp, shared):
+    # --- a general section's blank n1 line before several lines of E, G ---------------------------
+    # The blank line is the default n1, (0, 0, -1), not the first line of E and G.  A cantilever
+    # along x at 60 degrees, between the lines' 20 and 100: E = 7.5e5, and the strain alpha(60) 60 -
+    # alpha(20) 20 (ZERO = 0).  In a deck without temperatures the moduli at 0: between a RECT's lines
+    # at -100 and 100 (ccx alone takes the first), before the first line of SECTION=GENERAL (U1).
+    failures = 0
+    nodes = "*Node, nset=ALL\n" + "".join(f"{i + 1}, {float(i)}, 0., 0.\n" for i in range(5))
+    beams = "*Element, type=B31, elset=B\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5))
+    moduli = "1.e6, 5.e5, 1.e-5, 20.\n5.e5, 2.5e5, 2.e-5, 100.\n"
+    warm = "*Initial Conditions, type=TEMPERATURE\nALL, 20.\n"
+    for name, sec, n1, before, heat, e_mod, axial in (
+            ("RECT", "RECT\n0.4, 0.1", "", warm, "*Temperature\nALL, 60.\n", 7.5e5, 4 * (1.5e-5 * 60 - 1e-5 * 20)),
+            ("RECT, n1 given", "RECT\n0.4, 0.1", "0., 0., -1.", warm, "*Temperature\nALL, 60.\n", 7.5e5,
+             4 * (1.5e-5 * 60 - 1e-5 * 20)),
+            ("RECT, no temperatures", "RECT\n0.4, 0.1", "", "", "", 7.5e5, 0.0),
+            ("RECT, `,` as n1, no temperatures", "RECT\n0.4, 0.1", ",", "", "", 7.5e5, 0.0),
+            ("GENERAL", "GENERAL\n0.04, 3.33333333e-5, 0., 5.33333333e-4, 5.66666667e-4", "", "", "", 1e6, 0.0)):
+        src, inp = os.path.join(tmp, "gen_n1_src.inp"), os.path.join(tmp, "gen_n1.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            table = moduli if before or sec.startswith("GENERAL") else \
+                "1.e6, 5.e5, 0., -100.\n5.e5, 2.5e5, 0., 100.\n"
+            fh.write(f"{nodes}{beams}*Beam General Section, elset=B, section={sec}\n{n1}\n{table}{before}"
+                     f"*Boundary\n1, 1, 6\n*Step\n*Static\n{heat}*Cload\n5, 2, 1.\n5, 3, 1.\n"
+                     "*Node Print, nset=ALL\nU\n*End Step\n")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        u = (dat_node_blocks(os.path.join(d, "job.dat")) or [{}])[-1].get(5, (math.inf,) * 3)
+        shutil.rmtree(d, ignore_errors=True)
+        want = (axial, 64.0 / (3 * e_mod * (0.4 * 0.1 ** 3 / 12)), 64.0 / (3 * e_mod * (0.1 * 0.4 ** 3 / 12)))
+        off = max(abs(a - b) / b if b else abs(a) for a, b in zip(u[:3], want))
+        ok = status == "solved" and off < 0.02
+        failures += 0 if ok else 1
+        print(f"{'PASS' if ok else 'FAIL'}  beam_general_blank_n1 ({name}, {status}): tip u = "
+              f"{', '.join(f'{x:.4e}' for x in u[:3])} (beam theory {', '.join(f'{x:.4e}' for x in want)}, "
+              f"{off * 100:.2f}% off)")
+    return failures
+
+
+@check("mesh_copy_blank_lines", "*NMAP and *NCOPY, SHIFT with a blank data line before their factors and their rotation")
+def check_mesh_copy_blank_lines(ccx, env, tmp, shared):
+    # --- a blank line of *NMAP and *NCOPY holds its place -------------------------------------------
+    # A unit cube scaled by 2, 3, 4 and moved to x = 10 (*NMAP with point a only), copied and turned
+    # 90 degrees about z (*NCOPY with no translation): the mean of the integration points' coordinates.
+    src, inp = os.path.join(tmp, "copy_blank_src.inp"), os.path.join(tmp, "copy_blank.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=N\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Nmap, nset=N, type=RECTANGULAR\n10., 0., 0.\n\n"
+                 "2., 3., 4.\n*Ncopy, old set=N, new set=C, change number=100, shift\n\n0., 0., 0., 0., 0., 1., 90.\n"
+                 "*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n2, 101,102,103,104,105,106,107,108\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n*Boundary\n"
+                 "1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n101, 1, 3\n102, 1, 3\n103, 1, 3\n104, 1, 3\n"
+                 "*Step\n*Static\n*Cload\n5, 3, 1.\n*El Print, elset=E\nCOORD\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    rows = (dat_tables(os.path.join(d, "job.dat"), "global coordinates") or [[]])[-1]
+    shutil.rmtree(d, ignore_errors=True)
+    off, got = math.inf, []
+    if len(rows) == 16:
+        got = [[sum(r[k] for r in rows if r[0] == e) / 8 for k in (2, 3, 4)] for e in (1, 2)]
+        off = max(math.dist(a, b) for a, b in zip(got, ((11.0, 1.5, 2.0), (-1.5, 11.0, 2.0))))
+    ok = status == "solved" and off < 1e-5
+    print(f"{'PASS' if ok else 'FAIL'}  mesh_copy_blank_lines ({status}): the centres of the mapped cube and its "
+          f"copy at {got} (11, 1.5, 2 and -1.5, 11, 2 by hand)")
+    return 0 if ok else 1
+
+
+@check("amplitude_start_jump", "PERIODIC and DECAY amplitudes that jump at their start time")
+def check_amplitude_start_jump(ccx, env, tmp, shared):
+    # --- an analytic amplitude that jumps at its start time -----------------------------------------
+    # Both keep A0 before t0 = 0.6655 and start from A0 plus their first term there.  An increment
+    # ends just before it, at 0.665: the value is still A0.
+    src, inp = os.path.join(tmp, "amp_jump_src.inp"), os.path.join(tmp, "amp_jump.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n"
+                 "*Amplitude, name=P, definition=PERIODIC\n1, 6.283185307, 0.6655, 0.5\n1., 0.\n"
+                 "*Amplitude, name=D, definition=DECAY\n1., 2., 0.6655, 0.25\n*Boundary\nALL, 1, 2\n8, 3, 3\n"
+                 "*Step, nlgeom\n*Static, direct\n0.3325, 0.9975\n*Boundary, amplitude=P\n1, 3, 3, 0.01\n"
+                 "*Boundary, amplitude=D\n2, 3, 3, 0.01\n*Node Print, nset=ALL\nU\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    got = [[u[2] for u in dat_displacement_history(os.path.join(d, "job.dat"), n)] for n in (1, 2)]
+    shutil.rmtree(d, ignore_errors=True)
+    late = 0.9975 - 0.6655
+    want = [[0.005, 0.005, 0.01 * (0.5 + math.cos(6.283185307 * late))],
+            [0.01, 0.01, 0.01 * (1.0 + 2.0 * math.exp(-late / 0.25))]]
+    off = max(abs(a - b) for g, w in zip(got, want) for a, b in zip(g, w)) if \
+        [len(g) for g in got] == [3, 3] else math.inf
+    ok = status == "solved" and off < 5e-6
+    print(f"{'PASS' if ok else 'FAIL'}  amplitude_start_jump ({status}): u_z = {got}, within {off:.1e} of the "
+          f"curves (just before the jump {got[0][1:2]}, {got[1][1:2]}; 0.005, 0.01)")
+    return 0 if ok else 1
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------

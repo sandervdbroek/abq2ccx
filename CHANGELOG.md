@@ -9,6 +9,53 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Amplitude tables with blank fields.** A blank time or value in an `*AMPLITUDE` table is now 0, as in
+  Abaqus. CalculiX skipped the rest of such a line, and also everything after the fourth pair of a line,
+  without a message.
+* **General beam sections with temperature-dependent stiffness.** A `*BEAM GENERAL SECTION` with a blank
+  direction line and several lines of E and G took the first of these as the beam's direction, without a
+  message: the beam bent about the wrong axis with the wrong stiffness. The blank line is now the default
+  direction, and rectangular, round, pipe and box sections keep all their temperatures.
+* **Blank lines on `*NCOPY` and `*NMAP`.** A blank data line on these mesh cards moved the next line up, so a
+  copy was not rotated, or a scale was read as a point. It now holds its place.
+* **Clearer messages, and sharp jumps.** The report now says when an instance imported from another job is
+  missing from the converted model, and when `*ELCOPY` finds nothing to copy. Periodic and decaying
+  amplitudes that jump at their start time do so at once, not over a short ramp before it.
+
+### Details
+
+* **`*AMPLITUDE` tables are read by position.** A line that ends on a time (`0.5,`) has the value 0 there; the
+  value of the next line's time was taken for it with `SCALEY`, in velocity and acceleration boundary
+  conditions (0.010 for 0.005) and in `SMOOTH STEP` (which fell back to a straight table). A table with a
+  blank field, more than four pairs on a line or a field longer than 20 characters is written again, four
+  pairs a line; every other table is written as given. A pair split over two lines is warned, and so is
+  a blank time that makes the times run backwards (the table then stays as given). A Fourier
+  coefficient left blank at the end of a `PERIODIC` line is 0. New check `amplitude_blank_fields`.
+* **`*BEAM GENERAL SECTION`: the blank n1 line and several E, G lines.** The blank line keeps its place. A
+  `RECT`, `CIRC`, `PIPE` or `BOX` profile gets a material with one line per temperature (one with n1 written
+  out was refused before); a section written as `U1` takes the moduli at 0, the temperature of a deck that
+  sets none, and is refused as before in one that does. The other sections' tables count like an
+  `*ELASTIC` card's: read at 0 in a deck without temperatures, at the heated state in a `*FREQUENCY` step
+  after it. A direction line of commas only is a blank line, also on `*BEAM SECTION` (ccx stopped on it). A line of more than three values in the n1 line's
+  place is warned (a forgotten blank line). A cantilever's tip: 0.630 / 0.0396, before 0.079 / 1.260. New
+  check `beam_general_blank_n1`.
+* **`*NCOPY`, `*NMAP`: a blank data line holds its place** (`*NCOPY, SHIFT` without a translation before its
+  rotation, `*NMAP` points left out before the angle or the factors). Blank lines
+  that the lines after them show to be stray are passed over: before the translation of `*NCOPY, SHIFT`, before
+  a line of points a and b or the only data line of `*NMAP`, or where the card has more lines than it can take.
+  Two blank lines before a line that can be scale factors are read as points left out, with a warning.
+  `*NMAP, TYPE=RECTANGULAR` with point a only applies its scale factors (it only moved the nodes), and a map
+  without a point c off the axis a-b is warned, as the converter chooses the direction. New check `mesh_copy_blank_lines`.
+* **`*INSTANCE, LIBRARY=`** (an instance imported from another job's results) is named in its warning and in
+  the reduced physics; `*ELCOPY` with an empty or undefined `OLD SET` is warned, as `*NCOPY` is.
+* **`PERIODIC` and `DECAY` amplitudes that jump at their start time** get two points at that time. Up to one
+  sampling interval before it the curve was on its way already (2.2 for 1.0 at t = 0.499 with the start at
+  0.5). New check `amplitude_start_jump`.
+
 ## 1.9.0 (December 2026)
 
 ### Overview
