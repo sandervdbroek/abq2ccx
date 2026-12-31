@@ -12551,6 +12551,41 @@ def check_amplitude_blank_fields(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("beam_general_blank_n1", "*BEAM GENERAL SECTION with a blank n1 line before the E, G lines of two temperatures")
+def check_beam_general_blank_n1(ccx, env, tmp, shared):
+    # --- a general section's blank n1 line before several lines of E, G ---------------------------
+    # The blank line is the default n1, (0, 0, -1), not the first line of E and G.  A cantilever
+    # along x at 60 degrees, between the lines' 20 and 100: E = 7.5e5, and the strain alpha(60) 60 -
+    # alpha(20) 20 (ZERO = 0).  SECTION=GENERAL (U1) in a deck without temperatures: the first line.
+    failures = 0
+    nodes = "*Node, nset=ALL\n" + "".join(f"{i + 1}, {float(i)}, 0., 0.\n" for i in range(5))
+    beams = "*Element, type=B31, elset=B\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5))
+    moduli = "1.e6, 5.e5, 1.e-5, 20.\n5.e5, 2.5e5, 2.e-5, 100.\n"
+    warm = "*Initial Conditions, type=TEMPERATURE\nALL, 20.\n"
+    for name, sec, n1, before, heat, e_mod, axial in (
+            ("RECT", "RECT\n0.4, 0.1", "", warm, "*Temperature\nALL, 60.\n", 7.5e5, 4 * (1.5e-5 * 60 - 1e-5 * 20)),
+            ("RECT, n1 given", "RECT\n0.4, 0.1", "0., 0., -1.", warm, "*Temperature\nALL, 60.\n", 7.5e5,
+             4 * (1.5e-5 * 60 - 1e-5 * 20)),
+            ("GENERAL", "GENERAL\n0.04, 3.33333333e-5, 0., 5.33333333e-4, 5.66666667e-4", "", "", "", 1e6, 0.0)):
+        src, inp = os.path.join(tmp, "gen_n1_src.inp"), os.path.join(tmp, "gen_n1.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"{nodes}{beams}*Beam General Section, elset=B, section={sec}\n{n1}\n{moduli}{before}"
+                     f"*Boundary\n1, 1, 6\n*Step\n*Static\n{heat}*Cload\n5, 2, 1.\n5, 3, 1.\n"
+                     "*Node Print, nset=ALL\nU\n*End Step\n")
+        convert(src, inp)
+        d, status, _ = run_ccx(ccx, env, inp)
+        u = (dat_node_blocks(os.path.join(d, "job.dat")) or [{}])[-1].get(5, (math.inf,) * 3)
+        shutil.rmtree(d, ignore_errors=True)
+        want = (axial, 64.0 / (3 * e_mod * (0.4 * 0.1 ** 3 / 12)), 64.0 / (3 * e_mod * (0.1 * 0.4 ** 3 / 12)))
+        off = max(abs(a - b) / b if b else abs(a) for a, b in zip(u[:3], want))
+        ok = status == "solved" and off < 0.02
+        failures += 0 if ok else 1
+        print(f"{'PASS' if ok else 'FAIL'}  beam_general_blank_n1 ({name}, {status}): tip u = "
+              f"{', '.join(f'{x:.4e}' for x in u[:3])} (beam theory {', '.join(f'{x:.4e}' for x in want)}, "
+              f"{off * 100:.2f}% off)")
+    return failures
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------

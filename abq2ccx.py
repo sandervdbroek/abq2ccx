@@ -775,20 +775,19 @@ def beam_n1_line(b: "Block") -> Optional[int]:
     """The index in ``b.data`` of the n1 line of a *BEAM SECTION / *BEAM GENERAL SECTION card,
     or None when it has none.  The lines are counted: the geometry (an ARBITRARY profile's
     segment lines, a TAPER section's two lines; a MESHED section starts with n1), the n1 line,
-    then a general section's line of E, G, ...  A *BEAM SECTION keeps a blank n1 line before
-    its integration-point line (read_blocks: the line "", the default n1); a general section's
-    blank n1 line is not kept, so it reads as having none.  (A general section with
-    temperature-dependent moduli has several E, G lines: it reads as having none.)"""
+    then a general section's lines of E, G, ..., one per temperature.  A blank n1 line (the
+    default n1) before other lines is kept (read_blocks: the line ""); a general section with one
+    line after its geometry has no n1 line."""
     sec = (b.param("SECTION") or ("GENERAL" if b.keyword == "BEAM GENERAL SECTION" else "")
            ).strip().upper()
-    data = b.data if b.keyword == "BEAM SECTION" else [ln for ln in b.data if ln.strip()]
+    data = b.data
     if b.keyword == "BEAM GENERAL SECTION" and sec == "MESHED":
         return 0 if len(data) == 3 else None
     geo = _beam_geometry_lines(b, sec, data)
     if geo is None:
         return None
     if b.keyword == "BEAM GENERAL SECTION" and sec != "NONLINEAR GENERAL":
-        return geo if len(data) == geo + 2 else None
+        return geo if len(data) >= geo + 2 else None
     return geo if len(data) > geo else None
 
 
@@ -3007,7 +3006,7 @@ def read_blocks(path: str, report: Report, text: Optional[str] = None,
 # *SPRING's DOF line and *SURFACE INTERACTION's first line; *CONNECTOR SECTION's second line
 # "leave blank" before a third; a *CONTROLS or *INSTANCE line left to its defaults; an
 # *ORIENTATION's blank first line, which gives no axes: handle_orientation)
-BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE",
+BLANK_LINE_CARDS = frozenset({"BEAM SECTION", "BEAM GENERAL SECTION", "SPRING", "DASHPOT", "CONTROLS", "INSTANCE",
                               "ORIENTATION", "SURFACE INTERACTION", "CONNECTOR SECTION"})
 
 
@@ -3017,6 +3016,10 @@ def _blanks_kept(card: Block, n: int) -> int:
         return min(n, 1) if not card.data else 0        # the first line: others follow it
     if card.keyword == "CONNECTOR SECTION":     # the orientations' line, blank before a third
         return min(n, 1) if len(card.data) == 1 else 0
+    if card.keyword == "BEAM GENERAL SECTION":  # the n1 line, after the geometry
+        sec = card.uparam("SECTION")
+        return min(n, 1) if sec != "MESHED" and card.data and \
+            _beam_geometry_lines(card, sec, card.data) == len(card.data) else 0
     if card.keyword == "BEAM SECTION":          # (the first line is the section's dimensions)
         return n if card.data else 0
     return n
@@ -12376,6 +12379,12 @@ class _Mesh:
         (_general_as_beam_section); SECTION=GENERAL and the profiles of U1_PROFILES run as
         ccx's U1 beam where the deck allows it (_plan_u1_beams); otherwise the card is
         commented out with the reason."""
+        at = beam_n1_line(b)
+        if at is not None and len(trimmed_fields(b.data[at].split(","))) > 3:
+            self.report.warn(f"*BEAM GENERAL SECTION, ELSET={b.param('ELSET')}: the line after its geometry, "
+                             f"'{b.data[at]}', is read as the n1 direction, by its place, but has more "
+                             f"than three values. If it is a line of E and G, put a blank line (the "
+                             f"default n1) before it.")
         self.emit.u1_last = id(b) in self._u1_cards
         if self.emit.u1_last:
             self._note_dropped_params(b, ("ELSET", "SECTION", "DENSITY"))
@@ -12394,51 +12403,56 @@ class _Mesh:
 
     def _general_as_beam_section(self, b: Block, sec: str) -> Union[List[str], str]:
         """A *BEAM GENERAL SECTION with a profile of ccx's expanded beams (GENERAL_EXPANDED) as
-        their *BEAM SECTION, after a material made from its line of E, G and the thermal
-        expansion coefficient (and DENSITY): ccx's beam integrates the same profile with
+        their *BEAM SECTION, after a material made from its lines of E, G and the thermal
+        expansion coefficient, one per temperature (and DENSITY): ccx's beam integrates the same profile with
         E and nu = E / 2G - 1.  In a 2-D model Abaqus does not use G (*BEAM GENERAL SECTION),
         and the general section has no Poisson effect: nu = 0 there.  Why not, as a string."""
         for k in ("TAPER", "DEPENDENCIES"):
             if b.has(k):
                 return f"{k} is not converted"
-        recs = [[x.strip() for x in r] for r in merged_data_records(b) if any(x.strip() for x in r)]
         n1_at = beam_n1_line(b)
-        eg = recs[1 + (n1_at is not None):]
-        if len(recs) < 2 or len(eg) != 1:
-            return ("it needs one line of E, G (and alpha) after its geometry and n1 lines "
-                    "(several, with temperatures, are not converted)")
+        eg = [r for r in merged_data_records(b)[1 + (n1_at is not None):] if r]
+        if not eg:
+            return "it needs a line of E, G (and alpha) after its geometry and n1 lines"
         try:
-            vals = [pf(x) if x else 0.0 for x in eg[0]]
+            rows = [fields_at(r, 4) for r in eg]        # E, G, alpha, temperature
         except ValueError:
             return "its E, G do not read as numbers"
-        e_mod, g_mod, alpha = (vals + [0.0, 0.0, 0.0])[:3]
-        if e_mod <= 0:
-            return "its Young's modulus is not positive"
-        if self._planar_beams:
+        if any(t1 <= t0 for (*_, t0), (*_, t1) in zip(rows, rows[1:])):
+            return "the temperatures of its lines of E, G do not increase"
+        elastic = []
+        for e_mod, g_mod, _, temp in rows:
+            if e_mod <= 0:
+                return "its Young's modulus is not positive"
             nu = 0.0
-        else:
-            nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else math.inf
-            if not -1.0 < nu < 0.5:
-                return (f"ccx's beam takes a material with nu = E / 2G - 1 between -1 and 0.5, here "
-                        f"{'no G' if g_mod <= 0 else f'{nu:.4g}'}")
+            if not self._planar_beams:
+                nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else math.inf
+                if not -1.0 < nu < 0.5:
+                    return (f"ccx's beam takes a material with nu = E / 2G - 1 between -1 and 0.5, here "
+                            f"{'no G' if g_mod <= 0 else f'{nu:.4g}'}")
+            elastic.append([e_mod, nu, temp])
+
+        def table(values: List[List[float]]) -> List[str]:
+            """Material lines of ``values`` with the temperature last, left out of a single line."""
+            return [", ".join(short_real(x, 12) for x in (v if len(values) > 1 else v[:-1])) for v in values]
         name = self._u1_name(f"ABQ2CCX_{sec}_MATERIAL")
         out = [f"** abq2ccx: *BEAM GENERAL SECTION, SECTION={sec} -> ccx's beam section with "
                f"material {name} (E, nu = {'0 in a 2-D model' if self._planar_beams else 'E / 2G - 1'})",
-               f"*MATERIAL, NAME={name}", "*ELASTIC", f"{short_real(e_mod, 12)}, {short_real(nu, 12)}"]
+               f"*MATERIAL, NAME={name}", "*ELASTIC"] + table(elastic)
         rho = b.param("DENSITY")
         if rho:                                    # scaled as the deck's (_plan_coupled_inertia)
             out += ["*DENSITY", "%.12g" % (pf(rho) / self._mass_scale) if self._mass_scale else rho]
         elif self._zero_density:                   # (_plan_massless_materials)
             out += ["*DENSITY", "0."]
-        if alpha:
+        if any(alpha for _, _, alpha, _ in rows):
             zero = b.param("ZERO")
-            out += [emit_keyword("EXPANSION", OrderedDict([("ZERO", zero)]) if zero else OrderedDict()),
-                    short_real(alpha, 12)]
+            out += [emit_keyword("EXPANSION", OrderedDict([("ZERO", zero)]) if zero else OrderedDict())]
+            out += table([[alpha, temp] for _, _, alpha, temp in rows])
         if self.steps.procs & CCX_THERMAL_PROCS:     # no heat carried or stored (_plan_heatless_materials)
             out += ["*CONDUCTIVITY", "1e-30", "*SPECIFIC HEAT", "0."]
         keep = OrderedDict([("ELSET", b.param("ELSET")), ("MATERIAL", name), ("SECTION", sec)])
         self._note_dropped_params(b, ("ELSET", "SECTION", "DENSITY", "ZERO"))
-        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None else [])
+        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None and b.data[n1_at].strip() else [])
         self.report.note("*BEAM GENERAL SECTION with a RECT, CIRC, PIPE or BOX profile -> ccx's "
                          "*BEAM SECTION of the same profile with a material made from its E and G "
                          "(nu = E / 2G - 1; 0 in a 2-D model, where Abaqus does not use G).",
@@ -22551,16 +22565,24 @@ class _Mesh:
             n1_at = beam_n1_line(b)
             geo = int(pf(recs[0][0])) if sec == "ARBITRARY" else 1
             lines = recs[geo + (0 if n1_at is None else 1):]
-            if len(lines) != 1:
+            if not lines or (thermal and len(lines) > 1):
                 return (f"{label} needs one line of E, G (and alpha) after its geometry and n1 "
-                        f"lines (several, with temperatures, are not converted)")
+                        f"lines (several, with temperatures, are not converted in a deck that sets "
+                        f"temperatures)")
             try:
-                vals = [pf(x) if x else 0.0 for x in lines[0]]
+                table = [fields_at(r, 4) for r in lines]
             except ValueError:
                 return f"{label}: E, G do not read as numbers"
-            e_mod, g_mod = (vals + [0.0, 0.0])[:2]
+            vals = table[0]                         # E, G, alpha, temperature: the line
+            for r0, r1 in zip(table, table[1:]):    # at 0, the deck's temperature
+                if r1[3] <= r0[3]:
+                    return f"{label}: the temperatures of its lines of E, G do not increase"
+                x = min(1.0, max(0.0, -r0[3] / (r1[3] - r0[3])))
+                if x:
+                    vals = [p0 + (p1 - p0) * x for p0, p1 in zip(r0, r1)]
+            e_mod, g_mod = vals[:2]
             nu = e_mod / (2.0 * g_mod) - 1.0 if g_mod > 0 else 0.0
-            expansion = len(vals) > 2 and vals[2] != 0.0
+            expansion = vals[2] != 0.0
             density = b.param("DENSITY")
         if e_mod <= 0 or g_mod <= 0:
             return f"{label}: Young's and shear moduli must be positive"

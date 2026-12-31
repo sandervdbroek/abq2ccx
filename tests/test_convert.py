@@ -42139,6 +42139,43 @@ def test_amplitude_tables_with_blank_fields_read_by_position():
     assert abs(periodic.value(0.3) - 2.0 * math.cos(0.3)) < 1e-12
 
 
+def test_general_section_blank_n1_line_before_two_temperatures():
+    def deck(section, n1, step="", typ="B31"):
+        return (f"*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type={typ}, elset=B\n1, 1, 2\n"
+                f"*Beam General Section, elset=B, section={section}\n{n1}1.e6, 5.e5, 1.e-5, 20.\n"
+                f"5.e5, 2.5e5, 0., 100.\n*Boundary\n1, 1, 6\n*Step\n*Static\n{step}*Cload\n2, 2, 1.\n*End Step\n")
+
+    def after(body, card):
+        lines = _live(body)
+        at = next(i for i, ln in enumerate(lines) if ln.startswith(card))
+        return [ln.replace(" ", "") for ln in itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:])]
+    # the blank line is the default n1; one line of the material per temperature
+    for gap in ("\n", "** c\n\n** d\n"):
+        body, conv, _ = convert_str(deck("RECT\n0.4, 0.1", gap))
+        assert after(body, "*ELASTIC") == ["1000000.,0.,20.", "500000.,0.,100."], body
+        assert after(body, "*EXPANSION") == ["1e-05,20.", "0.,100."]
+        assert after(body, "*BEAM SECTION") == ["0.4,0.1"] and conv.reduced_physics == []
+    body, _, report = convert_str(deck("RECT\n0.4, 0.1", "0., 1., 0.\n"))
+    assert after(body, "*ELASTIC") == ["1000000.,0.,20.", "500000.,0.,100."]
+    assert after(body, "*BEAM SECTION") == ["0.4,0.1", "0.,1.,0."] and "more than three values" not in report.text()
+    # without the blank line Abaqus reads the first line of E, G as n1 too: warned
+    _, _, report = convert_str(deck("RECT\n0.4, 0.1", ""))
+    assert "more than three values" in " ".join(report.text().split())
+    # temperatures that do not increase: no material
+    assert "do not increase" in convert_str(deck("RECT\n0.4, 0.1", "\n").replace(", 100.", ", 10."))[2].text()
+    # a U1 section takes the moduli at 0, the temperature of a deck that sets none
+    general = "GENERAL\n0.04, 3.4e-5, 0., 5.3e-4, 5.6e-4"
+    body = convert_str(deck(general, "\n").replace(", 20.", ", -100."))[0]
+    assert after(body, "*ELASTIC")[0].startswith("750000.") and after(body, "*BEAM SECTION")[1].startswith("0.,0.,-1")
+    body, _, report = convert_str(deck(general, "\n", "*Temperature\nALL, 50.\n"))
+    assert "TYPE=U1" not in body and "several, with temperatures" in " ".join(report.text().split())
+    # the lines of an ARBITRARY and a TAPER section come before the n1 line; MESHED has none first
+    for params, geometry in (("ARBITRARY", "2, 0., 0., 1., 0., 0.1\n1., 1., 0.1"), ("GENERAL, TAPER", "1., 1.\n2., 2.")):
+        block, = A.read_blocks("deck.inp", A.Report(), f"*BEAM GENERAL SECTION, ELSET=B, SECTION={params}\n"
+                               f"{geometry}\n\n1., 1.\n\n1., 1.\n")
+        assert block.data[2] == "" and len(block.data) == 5 and A.beam_n1_line(block) == 2
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

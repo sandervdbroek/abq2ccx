@@ -16,6 +16,10 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Amplitude tables with blank fields.** A blank time or value in an `*AMPLITUDE` table is now 0, as in
   Abaqus. CalculiX skipped the rest of such a line, and also everything after the fourth pair of a line,
   without a message.
+* **General beam sections with temperature-dependent stiffness.** A `*BEAM GENERAL SECTION` with a blank
+  direction line and several lines of E and G took the first of these as the beam's direction, without a
+  message: the beam bent about the wrong axis with the wrong stiffness. The blank line is now the default
+  direction, and rectangular, round, pipe and box sections keep all their temperatures.
 
 ### Details
 
@@ -25,6 +29,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   blank field, more than four pairs on a line or a field longer than 20 characters is written again, four
   pairs a line; every other table is written as given. A pair split over two lines is warned. A Fourier
   coefficient left blank at the end of a `PERIODIC` line is 0. New check `amplitude_blank_fields`.
+* **`*BEAM GENERAL SECTION`: the blank n1 line and several E, G lines.** The blank line keeps its place. A
+  `RECT`, `CIRC`, `PIPE` or `BOX` profile gets a material with one line per temperature (one with n1 written
+  out was refused before); a section written as `U1` takes the moduli at 0, the temperature of a deck that
+  sets none, and is refused as before in one that does. A line of more than three values in the n1 line's
+  place is warned (a forgotten blank line). A cantilever's tip: 0.630 / 0.0396, before 0.079 / 1.260. New
+  check `beam_general_blank_n1`.
 
 ## 1.9.0 (December 2026)
 
