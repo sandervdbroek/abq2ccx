@@ -66,6 +66,11 @@ def convert_str(text, **overrides):
         os.unlink(path)
 
 
+def held_warnings(rep):
+    """The number of warnings beside the one of a model that nothing holds (most small models here)."""
+    return rep.text().count("[WARNING]") - rep.text().count("[WARNING] Nothing stops the model")
+
+
 def deck_error(text, **overrides):
     """The message of the DeckError ``text``'s conversion stops with."""
     try:
@@ -2327,7 +2332,7 @@ def test_rigid_body_reference_node_of_its_own_body_gets_a_free_node():
     tr = next(l for l in lines if l.startswith("*TRANSFORM")).split("NSET=")[1]
     assert geom.nset(out) == [9] and geom.nset(tr) == [9]       # (node 8, a member, keeps no axes)
     assert sorted(geom.nset("ALL")) == list(range(1, 10))     # output of a set beside node 8
-    assert "8 -> 9" in rep.text() and rep.n_warnings == 0
+    assert "8 -> 9" in rep.text() and held_warnings(rep) == 0
     # a shell reference node in the PIN NSET joins the TIE members (its rotations are the body's)
     shell = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*Element, type=S4, "
              "elset=P\n1, 1, 2, 3, 4\n*Nset, nset=PN\n1, 2, 3, 4\n*Rigid Body, ref node=1, pin nset=PN\n")
@@ -2878,7 +2883,7 @@ def test_shell_and_membrane_pressure_sides():
     assert card("M3D4", "SNEG")[0] == ["e, P1, 2.5", "ABQ2CCX_TOP_E, P, -2.5"]
     assert card("M3D4")[0] == ["e, P1, 2.5", "ABQ2CCX_TOP_E, P, -2.5"]
     for typ, face in (("S4", "SPOS"), ("S4", None), ("M3D4", None)):
-        assert card(typ, face)[1].n_warnings == 0, card(typ, face)[1].text()
+        assert held_warnings(card(typ, face)[1]) == 0, card(typ, face)[1].text()
 
 
 SHEET_PAIR = ("*Node\n1,0.,0.,0.\n2,1.,0.,0.\n3,1.,1.,0.\n4,0.,1.,0.\n5,2.,0.,0.\n6,2.,1.,0.\n"
@@ -15064,7 +15069,7 @@ def test_surface_elements_leave_the_mesh_and_carry_their_loads():
     assert list(geom.elements) == [1] and geom.elsets["BOTH"] == [1] and "SKIN" not in geom.elsets
     assert "SFM3D4" not in body and "SURFACE" not in body and "*EL PRINT" not in body
     assert _cloads(body) == [{(n, 3): -1.0 for n in TOP4}]
-    assert not conv.unloaded_steps and rep.n_warnings == 0 and rep.n_commented == 0
+    assert not conv.unloaded_steps and held_warnings(rep) == 0 and rep.n_commented == 0
     assert "1 surface element(s) (SFM3D4) left out of the ccx mesh" in rep.text()
 
 
@@ -16440,7 +16445,7 @@ def test_connector_rotation_node_of_a_transformed_solid_node_gets_its_axes():
     assert rot in conv._conn_rot and rot in _emitted_transforms(body)
     assert _close(_emitted_transforms(body)[rot][1], [0., 1., 0., -1., 0., 0.])
     assert f"{rot}, 1, 1." in body and "local axes (a rectangular *TRANSFORM)" in rep.text()
-    assert rep.n_warnings == 0
+    assert held_warnings(rep) == 0
 
 
 def test_transform_spherical_rigid_example():
@@ -25591,7 +25596,7 @@ def test_quadratic_membrane_output_distributions_and_shared_supports():
                                   "*Membrane Section, elset=SKIN, material=M\n0.01\n" + QM_STEP)
     assert "2 node(s) held by a *BOUNDARY take forces through *EQUATIONs (quadratic membrane " \
         "solid nodes)" in rep.text()
-    assert not conv.reduced_physics and rep.n_warnings == 0
+    assert not conv.reduced_physics and held_warnings(rep) == 0
 
 
 def test_nine_node_membranes_lose_their_centre_node():
@@ -32838,7 +32843,7 @@ def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
     assert "** abq2ccx: unknown keyword *BOUNDRY: commented out\n** *BOUNDRY\n" in body
     assert rep.n_commented == 1 and "no CalculiX equivalent" not in rep.text()
     # one warning, its own; beside other reduced physics the summary names it too
-    assert rep.n_warnings == 1 and "Reduced physics" not in rep.text(), rep.text()
+    assert held_warnings(rep) == 1 and "Reduced physics" not in rep.text(), rep.text()
     both = convert_str(deck.replace("*Step\n", "*Include, input=nowhere.inc\n*Step\n"))[2]
     assert both.n_warnings >= 3 and "Reduced physics" in both.text(), both.text()
     # a keyword Abaqus has that ccx lacks is not unknown; a card of an instance is flagged too
@@ -32856,7 +32861,7 @@ def test_a_misspelled_keyword_is_unknown_and_strict_exits_3():
             code, err, out = _cli([path, "--json"] + extra)
             doc = json.loads(out)
             assert code == want and doc["exit_code"] == want and not doc["ok"], (extra, code)
-            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 1
+            assert doc["unknown_keywords"] == ["BOUNDRY"] and doc["counts"]["warnings"] == 2
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -40594,7 +40599,7 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
         eqs = _equation_terms(body)
         ends, least, most = _ccx_cascade(eqs)
         assert ends is not None and least > 1e-3 and most < 100, (one, ends, least, most)
-        assert max(map(len, eqs)) < 60 and not conv.reduced_physics and "[WARN" not in rep.text()
+        assert max(map(len, eqs)) < 60 and not conv.reduced_physics and held_warnings(rep) == 0
     # 36, 49 and 81 nodes a surface: the circle ran through the MPC that ccx makes for the joined
     # reference node, a member of the link's *RIGID BODY, which the check did not see (36 nodes:
     # 100 % off, 81: 63 %, no message)
@@ -40607,7 +40612,7 @@ def test_large_couplings_on_shared_or_linked_reference_nodes():
             assert any(eq[0][:2] == ((9001 if "9001, 9002" in link else 9002), 1) for eq in mpcs)
             ends, least, most = _ccx_cascade(mpcs)
             assert ends is not None and least > 1e-3, (n, link, ends, least)
-            assert not conv.reduced_physics and "[WARN" not in rep.text()
+            assert not conv.reduced_physics and held_warnings(rep) == 0
     # the same constraints as the two couplings' own: on 25 nodes a surface, written out here
     for link, one in (("", True), ("*MPC\nBEAM, 9002, 9001\n", False)):
         deck, surface = _facing_plates(4, link, one)
@@ -41059,7 +41064,7 @@ def test_condition_on_a_node_that_a_connector_and_an_mpc_beam_share():
         deck = deck.replace("*MPC\nBEAM, {}, {}\n".format(*ends), "")
         body, conv, rep = convert_str(deck)
         ok, ranks = _same_constraints(body, rows + [{(n, d): 1.0} for n, ds in held.items() for d in ds], coupled, True)
-        assert ok and not conv.reduced_physics and "[WARN" not in rep.text(), (first, second, held, ranks)
+        assert ok and not conv.reduced_physics and held_warnings(rep) == 0, (first, second, held, ranks)
     text = convert_str(deck.replace("*BOUNDARY\n", "*BOUNDARY\n902, 1, 1, 0.01\n"))[2].text()
     assert "node 902 DOF 1" in text and "an *MPC BEAM (its first node)" in text, text
 
@@ -41081,7 +41086,7 @@ def test_rotation_tie_without_a_free_dof_is_flagged():
     _, conv, rep = convert_str(deck.format("*BOUNDARY\n1, 1, 3\n2, 2, 3\n4, 3\n"))
     assert flag in conv.reduced_physics and "the BC governs it" not in rep.text()
     body, conv, rep = convert_str(deck.format(""))
-    assert not conv.reduced_physics and "[WARN" not in rep.text()
+    assert not conv.reduced_physics and held_warnings(rep) == 0
     assert len(_constraints_on(_ccx_constraints(body), set(range(1, 9)))) == 5
 
 
@@ -42206,6 +42211,44 @@ def test_implicit_dynamic_gets_abaqus_maximum_increment():
     s, text = step("*Dynamic", model=contact)
     assert s == "*STEP, INC=120\n*DYNAMIC, ALPHA=-0.3333\n0.001, 2., , 0.2\n" and "in a model with contact" in text
     assert "ALPHA=-0.1\n0.001, 2., , 0.2\n" in step("*Dynamic, alpha=-0.1", model=contact)[0]
+
+
+def test_model_that_nothing_holds_is_warned():
+    # ccx gives a static model without supports displacements of 1e15 and exits 0: the rigid body modes that the BCs in
+    # force, equations and grounded springs leave are named
+    def loose(bc, step="*Static\n", model=HEX + STEEL, more=""):
+        _, _, rep = convert_str(model + bc + f"*Step\n{step}*Cload\n5, 3, 1.\n*End Step\n" + more)
+        m = re.search(r"Nothing stops the model from (.*?) in (steps? .*?): no", " ".join(rep.text().split()))
+        return m and m.groups()
+    everything = "moving along x, moving along y, moving along z, turning about x, turning about y and turning about z"
+    assert loose("") == loose("", "*Buckle\n1,\n") == (everything, "step 1")
+    assert loose("", "*Dynamic\n0.01, 1.\n") is None and loose("", "*Frequency\n1,\n") is None
+    # (three nodes in statically determinate supports hold a cube; a missing one is named)
+    assert loose("*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n") is None
+    assert loose("*Boundary\n1, 1, 3\n2, 3\n4, 3\n") == ("turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 3\n") == ("turning about x, turning about y and turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 3\n2, 3\n4, 3\n*Transform, nset=N7\n0., 1., 0., -1., 0., 0.\n*Nset, nset=N7\n7,\n"
+                 "*Boundary\n7, 1\n") is None
+    # in the step they act in, an OP=NEW step that releases them included
+    held = "*Boundary\n1, 1, 3\n2, 2, 3\n4, 3\n"
+    more = "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 3\n*End Step\n"
+    assert loose(held, more=more) == ("turning about x, turning about y and turning about z", "step 2")
+    # an equation that a rigid motion does not satisfy, and a grounded spring, hold; one between nodes does not
+    base = "*Boundary\n1, 1, 3\n2, 3\n4, 3\n"
+    assert loose("*Equation\n1\n7, 1, 1.\n" + base) is None
+    assert loose("*Equation\n2\n7, 1, 1., 6, 1, 1.\n" + base) is None
+    assert loose("*Equation\n2\n7, 1, 1., 3, 1, -1.\n" + base) == ("turning about z", "step 1")
+    assert loose("*Element, type=SPRING1, elset=K\n90, 7\n*Spring, elset=K\n1\n5.\n" + base) is None
+    # plane and axisymmetric models, a pinned beam (its turn about its own line is no motion of a node)
+    quad = ("*Node\n1, 1., 0.\n2, 2., 0.\n3, 2., 1.\n5, 1., 1.\n*Element, type={}, elset=E\n1, 1, 2, 3, 5\n*Solid Section, elset=E, "
+            "material=M\n1.\n*Material, name=M\n*Elastic\n1000., 0.3\n")
+    assert loose("*Boundary\n1, 1, 2\n", model=quad.format("CPS4")) == ("turning about z", "step 1")
+    assert loose("*Boundary\n1, 1, 2\n2, 2\n", model=quad.format("CPE4")) is None
+    assert loose("*Boundary\n1, 1\n", model=quad.format("CAX4")) == ("moving along y", "step 1")
+    assert loose("*Boundary\n1, 2\n", model=quad.format("CAX4")) is None
+    beam = ("*Node\n1, 0., 0., 0.\n5, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=E\n1, 1, 5\n2, 5, 3\n*Beam Section, "
+            "elset=E, material=M, section=rect\n.1, .1\n0., 1., 0.\n*Material, name=M\n*Elastic\n1000., 0.3\n")
+    assert loose("*Boundary\n1, 1, 3\n3, 1, 3\n", model=beam) is None and loose("*Boundary\n1, 1, 6\n", model=beam) is None
 
 
 if __name__ == "__main__":

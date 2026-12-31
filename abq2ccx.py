@@ -58484,6 +58484,124 @@ class _PostPasses:
                             "PLASTIC" else "probed on 2.23: a cube twice as soft") + ").", once=True)
         return deck.edited()
 
+    # what can hold a model that no *BOUNDARY of it does, in ways _warn_unsupported does not follow
+    _OTHER_SUPPORTS = ("MATRIX INPUT", "MATRIX ASSEMBLE", "USER ELEMENT", "SUBSTRUCTURE PROPERTY", "CYCLIC SYMMETRY MODEL",
+                       "SUBMODEL", "INCLUDE")
+    # the steps that solve with the static stiffness
+    _STIFFNESS_STEPS = ("STATIC", "VISCO", "BUCKLE")
+
+    def _warn_unsupported(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn of a static or buckling step in which the whole model can move or turn as a rigid body:
+        none of the *BOUNDARY cards in force, equations and SPRING1 elements stops one of its rigid
+        body modes.  ccx then divides by round-off and exits 0, without a message (probed on 2.23
+        and 2.24: a cube of size 1 without BCs, displacements of 1.4e15).  By the cards as written:
+        the modes (three translations, three rotations about the middle; in plane strain or stress two and
+        one, axisymmetric one) that move no held DOF.  Not for a deck without a load.  Parts of the model that are loose from the rest
+        are not looked for.  What this does not follow counts as a support, so it can only miss one."""
+        steps = [st for st in deck.steps if st.proc is not None and st.proc.keyword in self._STIFFNESS_STEPS]
+        nodes = {n for _t, conn in self.geom.elements.values() for n in conn if n in self.geom.nodes} \
+            if steps and self._mechanical else set()
+        if not nodes or any(b.keyword in self._OTHER_SUPPORTS for b in blocks) or \
+                not any(c.keyword in ("CLOAD", "DLOAD", "TEMPERATURE") or c.keyword == "BOUNDARY" and
+                        any(len(f) > 3 and f[3] for f in map(trimmed_fields, c.records())) for c in deck.cards):
+            return                              # (no load at all: nothing moves)
+        types = {ccx_type(t) for t, _conn in self.geom.elements.values()}
+        axi, plane = any(t.startswith("CAX") for t in types), any(t.startswith(PLANE_ELEM_PREFIXES) for t in types)
+        xyz = [self.geom.nodes[n] for n in nodes]
+        mid = tuple((max(x[k] for x in xyz) + min(x[k] for x in xyz)) / 2 for k in range(3))
+        size = max(max(x[k] for x in xyz) - min(x[k] for x in xyz) for k in range(3)) or 1.0
+        unit = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        turns = set(self._rb_rot.values())          # (the ROT NODEs: DOFs 1-3 are rotations)
+
+        def row(n: int, d: int) -> Optional[List[float]]:
+            """What the DOF's displacement is in each mode (rotations by 1 / size); None: unknown."""
+            if n not in self.geom.nodes or not 1 <= d <= 6:
+                return None
+            frame = None if n in self._untr else self._eq_frame(n)
+            if isinstance(frame, str):
+                return None
+            v = (frame or unit)[(d - 1) % 3]
+            if d > 3 or n in turns:
+                return [0.0, 0.0, 0.0] + [x / size for x in v]
+            r = vsub(self.geom.nodes[n], mid)
+            return list(v) + [x / size for x in vcross(r, v)]       # (v . (w x r) = w . (r x v))
+        base: List[List[float]] = [[1.0 if j == k else 0.0 for j in range(6)]       # (what the elements hold)
+                                   for k in ((0, 2, 3, 4, 5) if axi else (2, 3, 4) if plane else ())]
+        far = max(xyz, key=lambda x: vnorm(vsub(x, xyz[0])))        # (nodes on one line: a turn about it moves none)
+        line = vsub(far, xyz[0])
+        if all(vnorm(vcross(line, vsub(x, xyz[0]))) <= 1e-9 * size * size for x in xyz):
+            base.append([0.0, 0.0, 0.0, *(vunit(line) if vnorm(line) else unit[0])])
+        own_eq = any(b.keyword == "EQUATION" for b in blocks) and bool(self._transformed)
+        for _ci, terms in self._emitted_equations(deck):
+            if not all(n in self._deck_ids[0] for n, _d, _c in terms):
+                if own_eq or len(terms) == 1:   # (the deck's own equation, on a node's twin; a connector to the ground)
+                    return
+                continue                        # (of the converter's couplings, on nodes that are no points)
+            sums, scale = [0.0] * 6, 0.0
+            for n, d, c in terms:
+                if d == 11:
+                    continue
+                r = row(n, d)
+                try:
+                    co = pf(c)
+                except ValueError:
+                    r = None
+                if r is None:
+                    return
+                sums = [a + co * b for a, b in zip(sums, r)]
+                scale = max(scale, abs(co))
+            if max(map(abs, sums)) > 1e-6 * scale:
+                base.append(sums)
+        for typ, conn in self.geom.elements.values():
+            if typ.upper() == "SPRING1" and conn:
+                rows = [row(conn[0], d) for d in (1, 2, 3)]
+                if None in rows:
+                    return
+                base += [r for r in rows if r is not None]
+
+        def free(rows: List[List[float]]) -> List[int]:
+            """The modes left (0-5: x, y, z, about x, y, z), as the columns without a pivot."""
+            pivots: Dict[int, List[float]] = {}
+            for r in rows:
+                r = list(r)
+                for k, q in pivots.items():
+                    if r[k]:
+                        f = r[k]
+                        r = [a - f * b for a, b in zip(r, q)]
+                k = max(range(6), key=lambda j: abs(r[j]))
+                if abs(r[k]) > 1e-6:
+                    q = [x / r[k] for x in r]
+                    for m, o in pivots.items():
+                        if o[k]:
+                            f = o[k]
+                            pivots[m] = [a - f * b for a, b in zip(o, q)]
+                    pivots[k] = q
+                    if len(pivots) == 6:
+                        return []
+            return [k for k in range(6) if k not in pivots]
+
+        def held(c: EmittedCard) -> set:
+            return {(n, d) for f in map(trimmed_fields, c.records()) if f and f[0] for d in dof_span(f) if d < 7
+                    for n in self._resolve_nodes(f[0])}
+        state = {k for c in deck.model if c.keyword == "BOUNDARY" for k in held(c)}
+        loose: "OrderedDict[Tuple[int, ...], List[str]]" = OrderedDict()
+        for st in deck.steps:
+            own = {k for c in st.cards if c.keyword == "BOUNDARY" for k in held(c)}
+            state = own if st.acting("BOUNDARY") is not None else state | own
+            if st not in steps:
+                continue
+            rows = [row(n, d) for n, d in state]
+            left = [] if None in rows else free(base + [r for r in rows if r is not None])
+            if left:
+                loose.setdefault(tuple(left), []).append(str(st.number))
+        for left, nos in loose.items():
+            names = [f"moving along {'xyz'[k]}" if k < 3 else f"turning about {'xyz'[k - 3]}" for k in left]
+            self.report.warn(f"Nothing stops the model from {_listed(names, 6)} in step{'s' * (len(nos) > 1)} {_listed(nos, 6)}: "
+                             f"no *BOUNDARY, equation or grounded spring in force does. Where loads act that way, the displacements "
+                             f"mean nothing (probed: 1.4e15 on a cube of size 1), and ccx ends without an error; where the "
+                             f"loads balance, they contain an arbitrary motion. Abaqus warns of numerical singularities. "
+                             f"Hold the model.", once=True)
+
     def _iterating_material(self, deck: EmittedDeck) -> EmittedDeck:
         """An unused elastic-plastic material where ``_iterating`` asks for it: a *PLASTIC card in the
         model makes ccx iterate each *STATIC and *VISCO step (iperturb(1) = 3, plastics.f) up to the
@@ -63776,6 +63894,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
         self._plan_rotation_stops(blocks, deck)     # (the BCs, moments and steps as written)
+        self._warn_unsupported(blocks, deck)        # (likewise, and the equations)
         deck = self._iterating_material(deck)
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
         deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)

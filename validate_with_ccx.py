@@ -2868,7 +2868,9 @@ def composite_inplane_deck(kind="s4r", plane="XY", n=2):
                     u, v = field(i / n, j / n)
                     lines += [f"{nid(i, j, k)}, {dof[1]}, {dof[1]}, {u:g}",
                               f"{nid(i, j, k)}, {dof[2]}, {dof[2]}, {v:g}"]
-        lines += [f"1, {dof[3]}, {dof[3]}, 0.", "*Node print, nset=XEDGE, totals=ONLY", "RF",
+        # (one layer of nodes can also turn about its own edges)
+        lines += [f"{m}, {dof[3]}, {dof[3]}, 0." for m in ([1, 2, n + 2] if kind == "s4r" else [1])]
+        lines += ["*Node print, nset=XEDGE, totals=ONLY", "RF",
                   "*Node print, nset=YEDGE, totals=ONLY", "RF", "*End Step"]
     return "\n".join(lines) + "\n"
 

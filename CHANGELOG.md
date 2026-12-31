@@ -25,9 +25,14 @@ entries. The GitHub release notes use the same section. A version with many chan
   line Abaqus takes at most a hundredth of the step (a tenth in models with contact). CalculiX
   took up to 0.29 of it and lost much of a vibration. The converter now writes Abaqus' limit, so
   such steps take more increments and are more accurate.
+* **Models without supports.** CalculiX runs a static model that nothing holds to the end and
+  gives meaningless displacements, without a message. The converter now says so, and names the
+  directions in which the model can move or turn.
 
 ### Details
 
+- **Static and buckling steps of unsupported models.** Warned where the boundary conditions in
+  force, equations and grounded springs leave a rigid body motion of the whole model.
 - **Maximum increment of implicit `*DYNAMIC` steps.** Written where the deck gives none: the period
   / 100, or / 10 with `APPLICATION=MODERATE DISSIPATION` or, without `APPLICATION`, in a model with
   contact (which then gets `ALPHA=-0.3333` too). A vibration of ten periods ends at 1.93 times the
