@@ -8809,6 +8809,9 @@ class LoadTables:
         self._memo: Dict[Tuple[str, str, str], list] = {}
         # per step (1-based): (keyword, data line fields) of its lines -> the entries each adds
         self.added: Dict[int, List[Tuple[str, List[str], List[tuple]]]] = {}
+        # the steps with a *DLOAD / *DFLUX line on an entry of the table after a *FILM or *RADIATE card that
+        # added one: ccx may take it for the step's first or second line there wrongly (_loads_before_films)
+        self.unmarked: set = set()
         self.stale: Dict[int, List[tuple]] = {}         # step after a *BUCKLE or steady-state
         # dynamics one -> the entries it does not load that ramp from another's value to 0
 
@@ -8912,6 +8915,7 @@ class LoadTables:
             fresh: set = set()
             wiped: set = set()
             added = self.added.setdefault(st.number, [])
+            films = False                       # (a film or radiation condition was sorted in)
             for c in st.cards:
                 kw = c.keyword
                 if kw not in self.KW:
@@ -8936,6 +8940,8 @@ class LoadTables:
                     v2 = self._value(rec[2] if other and len(rec) > 2 else "")
                     new = []
                     for k in self.entries(kw, rec, c.uparam("LOAD CASE")):
+                        if films and not other and k[0] == "f" and k in value:
+                            self.unmarked.add(st.number)
                         if k not in value:
                             self._add(kw, k)
                             new.append(k)
@@ -8954,6 +8960,7 @@ class LoadTables:
                         fresh.add(k)
                     if new:
                         added.append((kw, rec, new))
+                        films = films or other
             order = self._order()
             wrong: List[tuple] = []
 
@@ -59771,6 +59778,39 @@ class _PostPasses:
                 self._reduces(f"step {n}: load ramps that start from other loads' values")
         return deck
 
+    def _loads_before_films(self, deck: EmittedDeck) -> EmittedDeck:
+        """Write a step's *DLOAD and *DFLUX cards before its first *FILM or *RADIATE card.  ccx
+        marks the entries of its load table that a step gave a value (idefload): the first
+        line on a face replaces the earlier steps' value, the next ones add to it.  A film or
+        radiation condition sorted in moves the entries behind it, not their marks (loadaddt.f),
+        so a second pressure or flux line on a face after it replaced the first, and a first one
+        could add to an earlier step's value (probed on 2.23 and 2.24: -2e-6 for -4e-6).  Only in the steps
+        where a line after the condition loads such a face (LoadTables.unmarked)."""
+        def late(st: EmittedStep) -> Tuple[Optional[EmittedCard], List[EmittedCard]]:
+            film = next((c for c in st.cards if c.keyword in ("FILM", "RADIATE")), None)
+            return film, [c for c in st.cards if film is not None and c.line > film.line and
+                          c.keyword in ("DLOAD", "DFLUX")]
+        if not any(late(st)[1] for st in deck.steps):
+            return deck
+        t = LoadTables(deck, self._mesh_sets.read(deck), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP)
+        t.run()
+        for n in sorted(t.unmarked):
+            film, cards = late(deck.steps[n - 1])
+            for c in cards:
+                top = c.line                    # (with the comment lines above it)
+                while deck.lines[top - 1].strip().startswith("**"):
+                    top -= 1
+                deck.insert_before(film, deck.lines[top:c.last + 1])
+                for i in range(top, c.last + 1):
+                    deck.swap(i, [])
+        if not deck.changed:
+            return deck
+        self.report.note("*DLOAD and *DFLUX cards after a *FILM or *RADIATE card of the same step are "
+                         "written before it: after one ccx may replace a face's first pressure or flux by "
+                         "the second, where Abaqus adds the two (probed). The order of the cards means "
+                         "nothing in Abaqus.", once=True)
+        return deck.edited()
+
     def _ramps_after_eigen_steps(self, deck: EmittedDeck, t: LoadTables, held: bool
                                  ) -> Tuple[EmittedDeck, bool]:
         """In the first general step after a *BUCKLE or *STEADY STATE DYNAMICS step ccx ramps the
@@ -63874,6 +63914,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         deck = self._keep_body_loads(deck)      # after the restore, which gives body loads too
         deck = self._start_later_loads(deck)    # after every pass that adds load lines
         deck = self._keep_body_loads(deck)      # (again: its zero lines may be the first body loads)
+        deck = self._loads_before_films(deck)   # likewise
         deck = self._no_analysis_segfaults(deck)
         self._audit_loads(blocks, deck)
         deck = self._hold_knot_drilling(blocks, deck)   # after the passes that write BCs and equations

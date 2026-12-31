@@ -18,6 +18,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   one, loads of that step could start their ramp from another load's value. The end values were
   right, the way there was not, so a part could yield that stays elastic in Abaqus, or a heated
   part could end far too hot. There was no message. The converter now avoids this.
+* **Two pressures or heat fluxes on one face, with a film condition between them.** CalculiX
+  kept only the second one when a `*FILM` or `*RADIATE` card stood between the two load cards.
+  They now add up, as in Abaqus.
 
 ### Details
 
@@ -32,6 +35,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   from 0 to 1, and the `*BUCKLE` step's own load ends at once. What is left is warned, and flagged where
   the end results depend on the way there. Decks whose loads keep their places are written as
   before. Check `later_load_ramps`.
+* **`*FILM` / `*RADIATE` between two load cards** — `loadaddt.f` sorts its entry in without moving the marks
+  (`idefload`) of the faces the step has loaded, so a second `*DLOAD` / `*DFLUX` line on a face replaced the
+  first one (-2e-6 for -4e-6; a flux 0.5 for 1.0), also where the converter gave an earlier step's
+  flux again (2.5 for 3.0). Where a line after such a card loads a face ccx has in its table,
+  the step's `*DLOAD` and `*DFLUX` cards now stand before it (`_loads_before_films`). Check
+  `loads_around_films`.
 
 ## 1.9.0 (December 2026)
 

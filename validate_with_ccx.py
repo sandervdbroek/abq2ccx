@@ -27772,6 +27772,40 @@ Result = collections.namedtuple("Result", "name failures skipped observed second
 
 
 
+@check("loads_around_films", "a second pressure or flux on a face after a *FILM or *RADIATE card: added, "
+       "not in place of the first")
+def check_loads_around_films(ccx, env, tmp, shared):
+    # loadaddt.f sorts a film or radiation condition into ccx's load table without moving the marks of the faces the
+    # step has loaded, so the next line on such a face replaced the first (before: half the load).  A unit cube,
+    # its base held and at 0: a pressure p on its top gives uz = -p / E, a flux q and a film h (sink 0) there
+    # T = q / (k + h), a flux with a radiation condition of no emissivity T = q / k
+    review_run = shared["review_run"]
+    cube = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n*ELEMENT, TYPE={}, ELSET=E\n"
+            "1, 1, 2, 3, 4, 5, 6, 7, 8\n*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1E6, 0.\n"
+            "*CONDUCTIVITY\n2.\n*PHYSICAL CONSTANTS, ABSOLUTE ZERO=0., STEFAN BOLTZMANN=1.\n*INITIAL CONDITIONS, TYPE=TEMPERATURE\n"
+            "NALL, 0.\n*BOUNDARY\n")
+    coupled = cube.format("C3D8T") + ("BOT, 1, 3\nTOP, 1, 2\nBOT, 11, 11\n*STEP\n*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n"
+                                      "1., 1.\n{}*NODE PRINT, NSET=TOP\nU\n*END STEP\n")
+    warm = "*STEP\n*HEAT TRANSFER, STEADY STATE\n1., 1.\n{}*NODE PRINT, NSET=TOP\nNT\n*END STEP\n"
+    heat = cube.format("DC3D8").replace("*ELASTIC\n1E6, 0.\n", "") + "BOT, 11, 11\n"
+    uz = lambda dat: [u[2] for u in dat_displacement_history(dat, 7)]
+    temp = lambda dat: [dat_last_temperatures(dat).get(7, math.nan)]
+    failures = 0
+    for tag, deck, read, ref in (
+            ("pressure, film, pressure", coupled.format("*DLOAD\n1, P2, 2.\n*FILM\n1, F2, 0., 2.\n*DLOAD\nE, P2, 2.\n"), uz, -4e-6),
+            ("flux, film, flux", heat + warm.format("*DFLUX\n1, S2, 2.\n*FILM\n1, F2, 0., 2.\n*DFLUX\nE, S2, 2.\n"), temp, 1.0),
+            ("flux, radiation, flux", heat + warm.format("*DFLUX\n1, S2, 2.\n*RADIATE\n1, R2, 0., 0.\n*DFLUX\nE, S2, 2.\n"),
+             temp, 2.0),
+            ("a flux of step 1 given again after the film of step 2", heat + warm.format("*DFLUX\n1, S2, 2.\n") +
+             warm.format("*DFLUX\nE, S2, 4.\n*FILM\nE, F2, 0., 2.\n"), temp, 1.5)):
+        got = review_run(deck, "loads_around_films", read)
+        ok = bool(got) and abs(got[-1] - ref) <= 1e-5 * abs(ref)
+        print(f"{'PASS' if ok else 'FAIL'}  loads_around_films ({tag}): {got[-1] if got else math.nan:.6g} (expected {ref:.6g})")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("later_load_ramps", "distributed loads, fluxes, films and radiation a later step adds: every "
        "increment starts from the load's own value")
 def check_later_load_ramps(ccx, env, tmp, shared):

@@ -42178,6 +42178,31 @@ def test_ramps_after_a_buckle_step_start_from_zero():
         assert "ABQ2CCX_RAMP" not in convert_str(d)[0]
 
 
+def test_loads_and_fluxes_before_the_films_of_their_step():
+    # ccx's marks of the faces a step has loaded do not move with the entries a *FILM / *RADIATE card sorts in
+    # (loadaddt.f; probed): a second flux line on a face after one replaced the first
+    heat = (BAR3.split("*Boundary")[0].replace("C3D8", "DC3D8").replace("*Elastic\n1000., 0.", "*Conductivity\n1.") +
+            "*Physical constants, absolute zero=0., stefan boltzmann=1.\n")
+
+    def order(*steps):
+        body, conv, rep = convert_str(heat + _load_steps(*steps, proc="*Heat transfer, steady state\n1., 1.\n", head=""))
+        assert not conv.reduced_physics
+        cards = [re.findall(r"^\*(DFLUX.*|FILM|RADIATE)$", x, re.M) for x in body.split("*STEP")[1:]]
+        assert ("written before it: after one ccx may" in " ".join(rep.text().split())) == \
+            (cards[-1][:2] == ["DFLUX", "DFLUX"])
+        return cards[-1], body
+    for card in ("*Film\nE1, F6, 10., 1.\n", "*Radiate\nE1, R6, 10., 1.\n"):
+        got, body = order(f"*Dflux\n3, S4, 1.\n{card}*Dflux\nE1, BF, 0.\nALL, S4, 1.\n")
+        assert got == ["DFLUX", "DFLUX", card.split("\n")[0][1:].upper()]
+        assert "*DFLUX\n3, S4, 1.\n*DFLUX\nE1, BF, 0.\nALL, S4, 1.\n*" + got[2] in body
+    # (nothing moves where the later lines load faces of their own)
+    assert order("*Film\nE1, F6, 10., 1.\n*Dflux\nE1, BF, 2.\n")[0] == ["FILM", "DFLUX"]
+    # nor where the condition's face is in ccx's table already: here by the zero line of _start_later_loads (the
+    # last flux is the first step's, given again at the end of the step: _flush_heat)
+    got, body = order("*Dflux\n3, S4, 2.\n", "*Dflux\nALL, S4, 2.\n*Film\nALL, F6, 0., 2.\n")
+    assert got == ["DFLUX", "FILM", "DFLUX"] and LATER_LOADS in body.split("*STEP")[1]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
