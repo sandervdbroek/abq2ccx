@@ -11391,6 +11391,65 @@ def check_beam_u1_sections(ccx, env, tmp, shared):
     return failures
 
 
+def u1_cantilever_deck(tail, more="", clamp=True):
+    """A cantilever along x of ten B33 (nodes 1 to 11, 100 apart; E 2.1e5, G 8e4, A 1000, I11 = I22 =
+    1e5, J 1.8e5, density 7.85e-9) under a *BEAM GENERAL SECTION, which runs as ccx's U1, node 1
+    clamped (``clamp``); ``more``: model cards, ``tail``: the steps ("PRINT" prints all displacements)."""
+    return "\n".join(["*NODE, NSET=ALL"] + [f"{k + 1}, {100. * k}, 0., 0." for k in range(11)]
+                     + ["*ELEMENT, TYPE=B33, ELSET=B"] + [f"{k}, {k}, {k + 1}" for k in range(1, 11)]
+                     + ["*BEAM GENERAL SECTION, SECTION=GENERAL, ELSET=B, DENSITY=7.85E-9",
+                        "1000., 1.E5, 0., 1.E5, 1.8E5", "0., 0., -1.", "2.1E5, 8.E4"]
+                     + (["*BOUNDARY", "1, 1, 6"] if clamp else [])) + \
+        "\n" + more + tail.replace("PRINT\n", "*NODE PRINT, NSET=ALL\nU\n*END STEP\n")
+
+
+def u1_displacements(ccx, env, tmp, tag, deck):
+    """(``deck`` converted, "" where its beams have no section; ccx's displacement blocks or None)."""
+    src, inp = os.path.join(tmp, tag + "_src.inp"), os.path.join(tmp, tag + ".inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(deck)
+    try:
+        convert(src, inp)
+    except AssertionError:                          # beams left without a section
+        return "", None
+    with open(inp, encoding="utf-8") as fh:
+        body = fh.read()
+    d, status, _ = run_ccx(ccx, env, inp)
+    blocks = dat_node_blocks(os.path.join(d, "job.dat")) if status == "solved" else None
+    shutil.rmtree(d, ignore_errors=True)
+    return body, blocks
+
+
+@check("beam_u1_moved_support", "general-section beams with a displacement or rotation prescribed")
+def check_beam_u1_moved_support(ccx, env, tmp, shared):
+    # ccx takes the load of a linear static step with a nonzero *BOUNDARY from the elements' nodal
+    # forces, and U1's are wrong: beam theory for a tip moved, turned or stretched, and held where
+    # a load moved it; and a first node pulled along the axis, which U1 has right
+    failures = 0
+    step = "*STEP\n*STATIC\n"
+    cases = (("tip moved by 1", step + "*BOUNDARY\n11, 2, 2, 1.\nPRINT\n", {(6, 1): 0.3125, (11, 1): 1.}),
+             ("tip turned by 0.01", step + "*BOUNDARY\n11, 6, 6, 0.01\nPRINT\n", {(6, 1): 1.25, (11, 1): 5.}),
+             ("tip pulled by 1", step + "*BOUNDARY\n11, 1, 1, 1.\nPRINT\n", {(6, 0): 0.5, (11, 0): 1.}),
+             ("tip loaded, then held", step + "*CLOAD\n11, 2, 100.\nPRINT\n" + step +
+              "*BOUNDARY, FIXED\n11, 2, 2\nPRINT\n", {(6, 1): 0.4960317, (11, 1): 1.587302}))
+    for k, (what, tail, ref) in enumerate(cases):
+        body, blocks = u1_displacements(ccx, env, tmp, f"u1_moved_{k}", u1_cantilever_deck(tail))
+        got = {k: blocks[-1][k[0]][k[1]] for k in ref} if blocks else {}
+        # (no section, so that ccx stops, is no wrong result)
+        ok = "TYPE=U1\n" not in body and (not got or all(abs(got[k] - v) <= 0.01 * v for k, v in ref.items()))
+        print(f"{'PASS' if ok else 'FAIL'}  beam_u1_moved_support ({what}): "
+              + (", ".join(f"node {n} {got[n, c]:.6g} (beam theory {v:.6g})" for (n, c), v in ref.items())
+                 if got else "refused, ccx stops for want of a section"))
+        failures += 0 if ok else 1
+    body, blocks = u1_displacements(ccx, env, tmp, "u1_moved_first", u1_cantilever_deck(
+        step + "*BOUNDARY\n1, 1, 1, 1.\nPRINT\n", "*BOUNDARY\n1, 2, 6\n11, 1, 6\n", clamp=False))
+    mid = blocks[-1][6][0] if blocks else math.nan
+    ok = "TYPE=U1\n" in body and abs(mid - 0.5) < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  beam_u1_moved_support (first node pulled by 1, kept as U1): node 6 {mid:.6g} "
+          f"(0.5)")
+    return failures + (0 if ok else 1)
+
+
 @check("coupling_shell_plate",
        "rigid coupling on shell nodes vs the same plate as solids under *Rigid Body")
 def check_coupling_shell_plate(ccx, env, tmp, shared):

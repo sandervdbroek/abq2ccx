@@ -5094,6 +5094,49 @@ def test_u1_gravity_beside_solids_and_long_set_names():
     assert "ELSET=ABQ2CCX_U1," in body and conv.geom.elset("ABQ2CCX_U1") == [1, 2]
 
 
+# a cantilever along x of two B33 (Euler-Bernoulli, as U1) under a general section in space
+U1_SPACE = ("*Node\n1, 0., 0., 0.\n2, 100., 0., 0.\n3, 200., 0., 0.\n*Element, type=B33, elset=B\n"
+            "1, 1, 2\n2, 2, 3\n*Beam General Section, elset=B, section=GENERAL, density=7.85e-9\n"
+            "1000., 1.e5, 0., 1.e5, 1.8e5\n0., 0., -1.\n2.1e5, 8.e4\n")
+
+
+def test_u1_refused_where_a_static_step_moves_its_nodes():
+    # ccx builds the load of a linear static step with a nonzero *BOUNDARY from the elements'
+    # nodal forces, and U1's are wrong (a cantilever's middle moved 36.9 for 0.3125)
+    clamp = "*Boundary\n1, 1, 6\n"
+    static = "*Step\n*Static\n%s*End Step\n"
+    load, moved = static % "*Cload\n3, 2, 100.\n", static % "*Boundary\n3, 2, 2, 1.\n"
+    conn = ("*Node\n9, 200., 0., 0.\n*Element, type=CONN3D2, elset=C\n90, 3, 9\n*Connector Section, elset=C\n"
+            "%s\n*Boundary\n9, 1\n9, 3, 6\n")
+    pull = static % "*Boundary\n9, 2, 2, 1.\n"
+    amp = "*Amplitude, name=A\n0., 0., 1., 1.\n"
+    motion = "*Step\n*Modal Dynamic\n0.1, 1.\n*Base Motion, dof=2, amplitude=A, type=DISPLACEMENT\n*End Step\n"
+    refused = {
+        "moved": clamp + moved,
+        "turned": clamp + static % "*Boundary\n3, 6, 6, 0.01\n",
+        "stretched": clamp + static % "*Boundary\n3, 1, 1, 1.\n",
+        "in a later step": clamp + load + moved,
+        "still moved in a later step": clamp + moved + load,
+        "held where the load moved it": clamp + load + static % "*Boundary, fixed\n3, 2, 2\n",
+        "through a connector": clamp + conn % "JOIN," + pull,
+    }
+    for what, tail in refused.items():
+        body, _, rep = convert_str(U1_SPACE + tail)
+        assert "TYPE=U1\n" not in body, what
+        assert "ccx builds a wrong load" in rep.text(), (what, rep.text())
+    kept = {
+        "held at 0": clamp + load,
+        "held on where it is held": clamp + load + static % "*Boundary, fixed\n1, 1, 6\n",
+        "a rigid shift": "*Boundary\n1, 3, 6\n" + static % "*Boundary\n1, 2, 2, 1.\n2, 2, 2, 1.\n3, 2, 2, 1.\n1, 1, 1\n",
+        "stretched from a first node that is held": clamp + static % "*Boundary\n2, 1, 1, 1.\n3, 1, 1, 1.\n",
+        "a base motion": amp + clamp + "*Step\n*Frequency\n2\n*End Step\n" + motion,
+        "through a free connector": clamp + conn % "CARTESIAN," + pull,
+    }
+    for what, tail in kept.items():
+        body, _, rep = convert_str(U1_SPACE + tail)
+        assert "TYPE=U1\n" in body, (what, rep.text())
+
+
 def test_u1_n1_projected_per_element_direction():
     # a frame in space: n1 (0, 0, 1) is normal to both members; a skew n1 is projected on
     # each element's normal plane, one card per direction

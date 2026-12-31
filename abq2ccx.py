@@ -615,7 +615,8 @@ SECTION_BEAM_UPGRADE = ("CIRC", "PIPE", "THICK PIPE", "BOX")
 #   and *DYNAMIC stop ('no second order', 'no buckling', 'no initial strains allowed').  Its
 #   nodal forces are wrong (the axial force has the wrong sign at the first node, the shear
 #   force at the second): RF at its nodes is wrong, and a step ccx iterates (a plastic or
-#   contact part elsewhere) diverges;
+#   contact part elsewhere) diverges, and a linear static step with a displacement or rotation
+#   other than 0 prescribed is grossly wrong (Converter._u1_motion_obstacle);
 # * GRAV and CENTRIF stop ccx ('no body forces'); *DLOAD P1 / P2 on it apply nothing;
 # * S holds section forces (N, the moments about n2 and n1, the shear forces along n1 and
 #   n2, and the torque times k), E the matching strains; the .frd holds its own nodes;
@@ -22417,6 +22418,9 @@ class _Mesh:
         planar = all(e in self._planar_elems for e in member)
         if not planar and any(e in self._planar_elems for e in member):
             return [], "2-D and 3-D beams are mixed"
+        moved = self._u1_motion_obstacle(blocks, member, planar)
+        if moved:
+            return [], moved
         if planar:
             pts = [self.geom.nodes[n] for n in nodes if n in self.geom.nodes]
             size = max(max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)) if pts else 0.0
@@ -22459,6 +22463,124 @@ class _Mesh:
                 if any(surf_elems.get(n, set()) & set(member) for n in names):
                     return f"a *{b.keyword} names their element faces, which U1 has none of"
         return None
+
+    def _u1_motion_obstacle(self, blocks: List[Block], member: Dict[int, Block],
+                            planar: bool) -> Optional[str]:
+        """Why a displacement or rotation other than 0 prescribed in a *STATIC step keeps the
+        beams ``member`` from being U1, or None.  ccx starts a linear static step from the
+        prescribed values with every free DOF at zero and takes the elements' nodal forces
+        there as the load; U1's are wrong (U1_CARD; probed on 2.23 and 2.24: a cantilever's tip
+        moved by 1, its middle by 36.9 for 0.3125; a tip turned by 0.01, its tip by -986 for
+        5).  Right all the same, so no obstacle: an element that this state does not strain,
+        one whose nodes have no DOF free, and one that it only stretches while its first node
+        is held along the axis (the axial force is wrong at the first node alone; the bolt of a
+        pre-tension cut, held after tightening).  Not in the other steps U1 runs: ccx takes no
+        nodal forces there, a *BASE MOTION included (probed).  The state holds what reaches a
+        beam node through the equations of a pre-tension cut or of a connector."""
+        static = {st.no for st in self.steps.steps if st.proc == "STATIC"}
+        if not static or not any(b.keyword in ("BOUNDARY", "CONNECTOR MOTION") for b in blocks):
+            return None
+        step_of = {id(b): st for st in self.steps.steps for b in st.cards}
+        before: Dict[Tuple[int, int], float] = {}
+
+        def at(_b: Block, active: dict) -> None:
+            nonlocal before
+            before = active
+
+        def entries(b: Block) -> List[Tuple[Tuple[int, int], float]]:
+            st = step_of.get(id(b))
+            still = st is None or st.no == 1            # (nothing has moved before it)
+            kept = b.has("FIXED") or st is not None and st.proc != "STATIC"
+            unknown = b.has("USER") or b.has("SUBMODEL")
+            rate = b.uparam("TYPE") in ("VELOCITY", "ACCELERATION")
+            out = []
+            for ns, ds, mag in self._bc_records(b, rot=True):
+                for n in ns:
+                    for d in ds:
+                        if d > 6:
+                            continue
+                        # (a value the deck does not tell: one that matches no other)
+                        some = 1.0 + (0.618034 * n + 0.414214 * d) % 1.0
+                        v = some if unknown or math.isnan(mag) else mag
+                        if kept or rate and mag == 0.0:     # where the step finds it
+                            v = before.get((n, d), 0.0 if still else some)
+                        out.append(((n, d), v))
+            return out
+        ends = {e: self.geom.elements[e][1] for e in member}
+        own = {n for c in ends.values() for n in c}
+        joined: Dict[int, List[int]] = {}           # the node at a connector's other end -> beam nodes
+        moving_conn: set = set()                    # beam nodes of a connector with a *CONNECTOR MOTION
+        driven = {e for b in blocks if b.keyword == "CONNECTOR MOTION"
+                  for rec in merged_data_records(b) if rec and rec[0].strip()
+                  for e in self._load_elements(rec[0].strip())}
+        for b in blocks:
+            if b.keyword != "CONNECTOR SECTION":
+                continue
+            recs = merged_data_records(b)
+            words = {x.strip().upper() for x in (recs[0] if recs else []) if x.strip()}
+            for e in self.geom.elset((b.param("ELSET") or "").strip()):
+                conn = [n for n in self._conn.get(e, ("",))[1:] if n is not None]
+                if e in driven:
+                    moving_conn.update(own & set(conn))
+                if len(conn) == 2 and not words <= CONN_UNCONSTRAINED | {"BUSHING"}:
+                    for x, y in (conn, conn[::-1]):
+                        if y in own:
+                            joined.setdefault(x, []).append(y)
+        for no, st in enumerate(self.steps.states(entries, skip=self.steps.lc2, blocks=blocks, at=at), 1):
+            if no not in static:
+                continue
+            moved = {k: v for k, v in st.items() if v}
+            what = f"step {no} prescribes a displacement or rotation other than 0"
+            tail = ("from which ccx builds a wrong load (it takes U1's nodal forces, which are wrong; "
+                    "probed: the middle of a cantilever moved by 37 times its tip's prescribed value)")
+            if moving_conn:
+                return f"step {no} moves a connector on their nodes, {tail}"
+            if any(n in joined for n, _ in moved):
+                return f"{what} on a node that a connector joins to them, {tail}"
+            for cut in self._pt_cuts.values():              # u(copy) = u(node) + n u(pt, 1)
+                v = moved.get((cut["pt"], 1))
+                if v and cut["copy"] in own:
+                    for k in range(3):
+                        if cut["normal"][k]:
+                            key = (cut["copy"], k + 1)
+                            moved[key] = moved.get(key, 0.0) + v * cut["normal"][k]
+            hit = {n for n, _ in moved}
+            for e, c in ends.items():
+                if (c[0] in hit or c[-1] in hit) and self._u1_start_force(e, st, moved, planar):
+                    return f"{what} on their nodes (element {e}), {tail}"
+        return None
+
+    def _u1_start_force(self, e: int, held: dict, moved: Dict[Tuple[int, int], float], planar: bool) -> bool:
+        """Whether U1 element ``e`` puts a wrong nodal force on a free DOF in the state a linear
+        step starts from (_u1_motion_obstacle): ``moved``, the values other than 0 there;
+        ``held``, the DOFs with a *BOUNDARY."""
+        conn = self.geom.elements[e][1]
+        a, b = conn[0], conn[-1]
+        axis = vsub(self.geom.nodes[b], self.geom.nodes[a])
+        length = vnorm(axis)
+        if length == 0.0:
+            return False                                    # (_u1_card_plan refuses it)
+        t = vscale(axis, 1.0 / length)
+        dofs = (1, 2, 6) if planar else (1, 2, 3, 4, 5, 6)
+        vals = {(n, d): moved.get((n, d), 0.0) for n in (a, b) for d in dofs}
+        free = [(n, d) for n, d in vals if (n, d) not in held]
+        if not free:
+            return False
+
+        def vec(n: int, first: int) -> Vec:
+            return (vals.get((n, first), 0.0), vals.get((n, first + 1), 0.0), vals.get((n, first + 2), 0.0))
+        ra, rb = vec(a, 4), vec(b, 4)
+        rel = vsub(vsub(vec(b, 1), vec(a, 1)), vcross(ra, axis))        # past a's rigid motion
+        turn = vsub(rb, ra)
+        tol = 1e-9 * max(max(abs(v) for (_, d), v in vals.items() if d < 4),
+                         length * max((abs(v) for (_, d), v in vals.items() if d > 3), default=0.0))
+        stretch, twist = vdot(rel, t), vdot(turn, t)
+        if vnorm(vsub(rel, vscale(t, stretch))) > tol or \
+                length * vnorm(vsub(turn, vscale(t, twist))) > tol:
+            return True                                     # bent: shear and moments
+        if length * abs(twist) > tol and any(d > 3 and abs(t[d - 4]) > 1e-9 for _, d in free):
+            return True
+        return abs(stretch) > tol and any(n == a and d < 4 and abs(t[d - 1]) > 1e-9 for n, d in free)
 
     def _u1_card_plan(self, blocks: List[Block], i: int, eids: List[int],
                       groups: Dict[str, List[Block]], planar: bool,

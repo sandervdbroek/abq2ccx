@@ -13,7 +13,21 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Beams with general sections and moved supports.** A beam given by its section properties
+  (`*BEAM GENERAL SECTION`) or with an I profile got grossly wrong displacements, without a
+  message, where a static step prescribed a displacement or rotation other than zero, such as a
+  support that settles. The converter no longer writes such beams that way.
+
 ### Details
+
+* **`U1` beams and prescribed displacements.** ccx takes the load of a linear static step with a
+  nonzero `*BOUNDARY` from the elements' nodal forces, which are wrong on its user element `U1`:
+  a cantilever's middle moved 36.9 for 0.3125 with its tip moved by 1, and a tip turned by 0.01
+  moved by -986 for 5, silently, on 2.23 and 2.24. Such beams are no longer written as `U1`; the
+  report names the step. This covers rotations, `FIXED`, values still in force from an earlier
+  step, and motions that reach a beam node through a connector or a pre-tension cut. Motions `U1`
+  has right (a rigid shift, a first node pulled along the axis, a `*BASE MOTION`) stay
+  (`validate_with_ccx.py beam_u1_moved_support`).
 
 ## 1.9.0 (December 2026)
 
