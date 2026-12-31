@@ -64593,6 +64593,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                      "UNCOUPLED TEMPERATURE-DISPLACEMENT": "stops on ('step size is negative')",
                      "DYNAMIC": "stops on ('step size is nonpositive')"}
 
+    @staticmethod
+    def _no_number(text: str) -> bool:
+        """The field is blank or zero."""
+        try:
+            return not text or pf(text) == 0.0
+        except ValueError:
+            return False
+
     def _blank_periods(self, blocks: List[Block]) -> List[Block]:
         """The time period (2nd field) of a procedure's data line left blank.  A steady-state
         *HEAT TRANSFER or temperature-displacement step gets 1. there, the period the converter
@@ -64601,7 +64609,10 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         radiationfinnedsurf, Benchmarks 'Radiation analysis of a plane finned surface').  In
         the other procedures, and a *MODAL DYNAMIC without a data line, Abaqus documents no
         default (an omitted number reads as zero, Input Syntax Rules) and none of its 2017
-        decks leaves it out: warned, as ccx stops or runs no time there."""
+        decks leaves it out: warned, as ccx stops or runs no time there.
+        A blank or zero initial increment (1st field) is likewise 0 in ccx, which then stops (probed on 2.23
+        and 2.24; only a *VISCO step it solves in one go runs): the period in a steady-state step, else
+        warned, as no page gives a default and Abaqus 2026 rejects such a *DYNAMIC step."""
         out: List[Block] = []
         for b in blocks:
             kw = b.keyword
@@ -64623,6 +64634,20 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                                      f"(an omitted number reads as zero), and ccx 2.23 "
                                      f"{self._BLANK_PERIOD[kw]}: give the step its time period.",
                                      once=True)
+            elif kw in self._BLANK_PERIOD and f and not b.has("EXPLICIT") and self._no_number(f[0]):
+                if b.has("STEADY STATE") and kw not in ("DYNAMIC", "VISCO"):
+                    f[0] = f[1]
+                    b = Block(b.keyword, b.params, [", ".join(f[:-1])] + list(b.data[1:])).placed(b)
+                    self.report.note(f"*{kw}, STEADY STATE without an initial time increment -> the time period {f[1]} "
+                                     f"(ccx reads the blank as 0 and stops, 'max. # of increments reached'; a "
+                                     f"steady-state solution does not depend on it).", once=True)
+                else:
+                    self.report.warn(f"*{kw} without an initial time increment (blank or 0): ccx reads 0 and stops "
+                                     f"('initial increment size is negative' or 'max. # of increments reached'"
+                                     f"{'; a step of elastic materials it solves in one go runs' if kw == 'VISCO' else ''}). "
+                                     f"Abaqus documents no default" + (", and Abaqus 2026 rejects the step ('initial time "
+                                     "step and time period must be specified')" if kw == "DYNAMIC" else "") +
+                                     ": give the step its initial increment.", once=True)
             out.append(b)
         return out
 

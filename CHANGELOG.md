@@ -30,8 +30,13 @@ entries. The GitHub release notes use the same section. A version with many chan
   gives meaningless displacements, without a message. The converter now says so, and names the
   directions in which the model can move or turn.
 
+* **Steps without an initial increment.** CalculiX stops on a dynamic, visco or heat transfer
+  step that does not give one. The converter now says so. A steady-state step gets its period.
+
 ### Details
 
+- **Blank initial increments.** Of implicit `*DYNAMIC`, `*VISCO`, `*HEAT TRANSFER` and
+  temperature-displacement steps: warned, or the time period in a steady-state step.
 - **Static and buckling steps of unsupported models.** Warned where the boundary conditions in
   force, equations and grounded springs leave a rigid body motion of the whole model.
 - **Maximum increment of implicit `*DYNAMIC` steps.** Written where the deck gives none: the period

@@ -42260,6 +42260,23 @@ def test_model_that_nothing_holds_is_warned():
     assert loose("*Boundary\n1, 1, 3\n3, 1, 3\n", model=beam) is None and loose("*Boundary\n1, 1, 6\n", model=beam) is None
 
 
+def test_blank_initial_increment_is_warned():
+    # ccx reads a blank or zero initial increment as 0 and stops; Abaqus 2026 rejects such a *DYNAMIC step
+    thermal = HEX + STEEL.replace("*Density", "*Conductivity\n50.\n*Specific Heat\n1.\n*Density")
+    def run(card, line):
+        body, _, rep = convert_str(thermal + f"*Step\n{card}\n{line}\n*End Step\n")
+        return body, " ".join(rep.text().split())
+    for card in ("*Dynamic", "*Dynamic, direct", "*Visco, cetol=1.", "*Heat Transfer, deltmx=5.", "*Coupled Temperature-Displacement, deltmx=5."):
+        for line in (", 1.", "0., 1."):
+            assert "without an initial time increment (blank or 0): ccx reads 0 and stops" in run(card, line)[1], (card, line)
+        assert "initial time increment" not in run(card, "0.1, 1.")[1], card
+    assert "Abaqus 2026 rejects the step" in run("*Dynamic", ", 1.")[1] and "Abaqus 2026" not in run("*Visco, cetol=1.", ", 1.")[1]
+    assert "initial time increment" not in run("*Dynamic, explicit", ", 1.")[1] + run("*Static", ", 1.")[1]
+    # a steady state does not depend on it: the period
+    body, text = run("*Heat Transfer, steady state", ", 2.")
+    assert "\n2., 2.\n" in body and "[WARNING]" not in text and "steady-state solution does not depend on it" in text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
