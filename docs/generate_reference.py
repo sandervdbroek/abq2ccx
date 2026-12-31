@@ -167,7 +167,7 @@ TRANSLATED = {
         "beside shells. 2-node beams become `B32R` there. S and E are then the rectangle's, and SF / SM "
         "along its axes. Its "
         "transverse shear stiffness follows from J: about right for solid and closed sections (the report "
-        "bounds its effect, reduced physics over 2 %), far too low for open ones. Those, "
+        "bounds its effect and that of the warping held at supports, reduced physics over 2 %), far too low for open ones. Those, "
         "materials that yield and sections off their node are commented out "
         "with the reason (an open section under `--approximate`: Abaqus' shear, the torsion too stiff); "
         "an `L` never (its node is at the legs' corner). Line loads and gravity "

@@ -11650,7 +11650,7 @@ def check_beam_section_rectangle_coarse(ccx, env, tmp, shared):
 
     def deck(nodes, elems, typ, section, held, load, moved):
         return "\n".join(["*NODE, NSET=ALL"] + [f"{n}, {x}, {y}, 0." for n, (x, y) in nodes.items()]
-                         + [f"*ELEMENT, TYPE={typ}, ELSET=B"] + [", ".join(map(str, e)) for e in elems]
+                         + [f"*ELEMENT, TYPE={typ}, ELSET=B"] + [", ".join(map(str, e)) for e in elems] + ["*NSET, NSET=ENDS", "1, 2"]
                          + ["*BEAM GENERAL SECTION, SECTION=GENERAL, ELSET=B", section, "0., 0., -1.", "2.1E5, 8.E4", "*BOUNDARY"]
                          + held + ["*STEP", "*STATIC"] + load + ["*NODE PRINT, NSET=ALL", "U", "*END STEP", "*STEP", "*STATIC",
                                                                  "*BOUNDARY", moved, "*NODE PRINT, NSET=ALL", "U", "*END STEP"]) + "\n"
@@ -11682,6 +11682,23 @@ def check_beam_section_rectangle_coarse(ccx, env, tmp, shared):
                                                             "B33", "1000., 1.E5, 0., 1.E5, 1.8E5", ["1, 1, 6"],
                                                             ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."),
                [(2, 1, 100. * 1000. ** 3 / (3. * ei))], 0.003)]
+    cases += [(f"one {t}, its ends held from turning by one set", deck({1: (0., 0.), 2: (1000., 0.)}, [(1, 1, 2)], t,
+                                                                      "1000., 1.E5, 0., 1.E5, 1.8E5", ["1, 1, 3", "ENDS, 4, 6"],
+                                                                      ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."),
+               [(2, 1, 100. * 1000. ** 3 / (12. * ei))], 0.005) for t in ("B31", "B33")]
+    cases += [("the same two beams, the second numbered towards the node", deck(
+        {1: (0., 0.), 2: (1000., 0.), 3: (995., 100.)}, [(1, 1, 2), (2, 3, 1)], "B33", "1000., 1.E5, 0., 1.E5, 1.8E5",
+        ["1, 1, 6"], ["*CLOAD", "2, 2, 100."], "1, 2, 2, 1."), [(2, 1, 100. * 1000. ** 3 / (3. * ei))], 0.003)]
+    # a flat strip (100 x 10) that an arm at its end twists, forces across it at every inner node: the
+    # arm's end goes by the strip's bending and twist and the arm's bending
+    strip = {k + 1: (50. * k, 0.) for k in range(17)}
+    strip[18] = (800., 200.)
+    i11, i22, tj, q, f = 8330., 8.33e5, 3.3e4, 0.05, 1.
+    down = f * 800. ** 3 / (3. * 2.1e5 * i11) + sum(q * a * a * (3. * 800. - a) / (6. * 2.1e5 * i11) for a in (50. * k for k in range(1, 16)))
+    down += f * 200. * 800. / (8.e4 * tj) * 200. + f * 200. ** 3 / (3. * 2.1e5 * i11)
+    cases += [("a flat strip twisted by an arm, loaded across at 15 inner nodes", deck(
+        strip, [(k, k, k + 1) for k in range(1, 18)], "B31", f"1000., {i22}, 0., {i11}, {tj}", ["1, 1, 6"],
+        ["*CLOAD", "18, 3, 1."] + [f"{k}, 3, {q}" for k in range(2, 17)], "1, 3, 3, 1."), [(18, 2, down)], 0.03)]
     for k, (what, text, refs, tol) in enumerate(cases):
         body, blocks = u1_displacements(ccx, env, tmp, f"rect_coarse_{k}", text)
         got = [blocks[0].get(n, [math.nan] * 3)[j] for n, j, _v in refs] if blocks else []

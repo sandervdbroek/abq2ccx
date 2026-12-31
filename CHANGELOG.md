@@ -36,17 +36,20 @@ entries. The GitHub release notes use the same section. A version with many chan
   `HEX`, `TRAPEZOID` or `ARBITRARY` profile, or not with the right torsion, the beams now get
   `SECTION=RECT`, a = √(12 I22/A) by b = √(12 I11/A) about the principal axes, with an orthotropic
   elastic material on an `*ORIENTATION` along the beam: E A, E I11, E I22, G J and the mass as
-  given. Bending and frequencies within 0.5 % of theory, with one element per member too, and
+  given. Static results are within 0.5 % of beam theory with one element per member too, and
   under `NLGEOM`, `*BUCKLE`, `*DYNAMIC`, with a coupling and heated equal to the same `RECT` given
   as a profile, on 2.23 and 2.24 (`validate_with_ccx.py beam_section_rectangle`,
   `beam_section_rectangle_coarse`). In 2-D models the transverse shear is Abaqus' too. In space it
-  follows from J: the report gives a bound for its effect on the deflections of the longest and
-  the shortest member, reduced physics above 2 %. Sections far too soft in shear (open
+  follows from J: the report bounds its effect on the deflections, reduced physics above 2 %.
+  Clamps and joints hold the warping of ccx's section, so flat sections twist less near them:
+  bounded and flagged in the same way. Sections far too soft in shear (open
   thin-walled ones) are left out as before, or with `--approximate` get Abaqus' shear and too
   stiff a torsion. This replaces the `--approximate` rectangle of an elastic I-section, whose weak axis
   was up to 68 times too flexible. 2-node beams become `B32R` there, since one ccx `B31`
-  between two ends that do not turn hardly bends (285 times too stiff), and nodes that a force
-  can pull along a beam get a knot beam. Line loads `P1` / `P2` keep the deck's axes where the
+  between two ends that do not turn hardly bends (285 times too stiff), and beam ends that a force
+  can pull along the beam get a knot beam (inside a beam only a nearly square section does; the
+  others are flagged). Of two beams that meet within 20 degrees one rectangle is given by its
+  other axis, or ccx would join them stiffly. Line loads `P1` / `P2` keep the deck's axes where the
   rectangle lies along turned principal axes; ccx's section forces do not, which the report says
   with the angle. A blank G in a 2-D general section is accepted.
   Yielding materials, sections off their node, heat transfer and explicit steps stay as before

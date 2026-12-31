@@ -5293,27 +5293,78 @@ def test_section_as_rectangle_midside_nodes_and_knots():
     # the midside node between two ends held from turning stays free (held, one element locks); an end
     # that a force can pull gets a knot beam, a clamped one none, nor one where beams meet at an angle
     one = (RECT_BEAM % "0.").replace("2, 2, 3\n", "")
-    body, conv, _ = convert_str(one.replace("*Boundary\n", "*Boundary\n2, 4, 6\n") + "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
+    body, conv, _ = convert_str(one.replace("*Boundary\n", "*Boundary\n2, 4, 6\n") + "*Step, nlgeom=YES\n*Static\n*Cload\n2, 1, 1.\n*End Step\n")
     mid = int(re.search(r"TYPE=B32R\n1, 1, (\d+), 2\n", body).group(1))
     held = [x for x in _live(body) if re.match(rf"{mid},\s*\d,\s*\d", x)]
     assert f"1, 1, {mid}, 2" in body and not held, held
     assert conv.summary().knot_beams == [2] or set(conv.summary().knot_beams) == {2}
+    # inside a beam only where the section is all but square: a knot holds its warping
     pull = "*Step, nlgeom=YES\n*Static\n*Cload\n2, 1, 1.\n3, 1, 1.\n*End Step\n"
-    assert set(convert_str(RECT_BEAM % "0." + pull)[1].summary().knot_beams) == {2, 3}
+    why = "force along a beam with a rectangle in the place of its section, inside the beam"
+    _, conv, rep = convert_str(RECT_BEAM % "0." + pull)
+    assert set(conv.summary().knot_beams) == {3} and why in conv.reduced_physics and "node 2)" in rep.text()
+    _, conv, _ = convert_str(RECT_BEAM.replace("4.e5", "2.1e5").replace("5.3e5", "4.1e5") % "0." + pull)
+    assert set(conv.summary().knot_beams) == {2, 3} and why not in conv.reduced_physics
+    # a force across the beam asks for none
+    _, conv, _ = convert_str(RECT_BEAM % "0." + pull.replace(", 1, 1.", ", 2, 1."))
+    assert not conv.summary().knot_beams and why not in conv.reduced_physics
     bent = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", "3, 197., 25., 0.")
     assert set(convert_str(bent + pull)[1].summary().knot_beams) == {3}
 
 
-def test_section_as_rectangle_of_beams_that_leave_a_node_side_by_side():
+def test_section_as_rectangle_of_beams_that_meet_within_20_degrees():
     # ccx gives two beams within 20 degrees one expansion, which holds them far too stiff: one of the
-    # two rectangles is given by its other axis, a and b in turn
-    deck = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", "3, 99., 9., 0.").replace("2, 2, 3\n", "2, 1, 3\n")
-    body, _, rep = convert_str(deck + "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
-    lines = body.splitlines()
-    got = [([float(x) for x in lines[i + 1].split(",")], [float(x) for x in lines[i + 2].split(",")])
-           for i, x in enumerate(lines) if x.startswith("*BEAM SECTION") and "ABQ2CCX_RECT_GENERAL" in x]
-    (s1, d1), (s2, d2) = got
-    assert s1 == s2[::-1] and abs(sum(x * y for x, y in zip(d1, d2))) < 0.1 and "leave a node beside another" in rep.text()
+    # two rectangles is given by its other axis, a and b in turn; however the beams are numbered
+    step = "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n"
+
+    def turned(third, second, more=""):
+        """Whether elements 1 and 2 have a and b in turn."""
+        deck = (RECT_BEAM % "0.").replace("3, 200., 0., 0.", third).replace("2, 2, 3\n", second + "\n" + more)
+        body, _, rep = convert_str(deck + step)
+        lines = body.splitlines()
+        got = {tuple(float(x) for x in lines[i + 1].split(","))
+               for i, x in enumerate(lines) if x.startswith("*BEAM SECTION") and "ABQ2CCX_RECT_GENERAL" in x}
+        assert (len(got) == 2) == ("turned by 90 degrees more" in " ".join(rep.text().split()))
+        return len(got) == 2
+    fork, bend, slight = "3, 99., 9., 0.", "3, 197., 25., 0.", "3, 199.9, 5., 0."
+    assert turned(fork, "2, 1, 3") and turned(fork, "2, 3, 1") and turned(bend, "2, 2, 3") and turned(bend, "2, 3, 2")
+    assert not turned("3, 200., 0., 0.", "2, 2, 3") and not turned("3, 50., 80., 0.", "2, 1, 3")
+    # a slight bend stays, but where a third beam makes the node a knot
+    assert not turned(slight, "2, 2, 3") and turned(slight + "\n4, 100., 90., 0.", "2, 2, 3", "3, 2, 4\n")
+
+
+def test_section_as_rectangle_midside_nodes_join_no_set():
+    # a *BOUNDARY on one set that holds both ends of a beam must not hold the midside node between
+    ends = {"list": "*Nset, nset=ENDS\n1, 2\n", "generate": "*Nset, nset=ENDS, generate\n1, 2, 1\n",
+            "elset": "*Nset, nset=ENDS, elset=B\n", "of sets": "*Nset, nset=E1\n1\n*Nset, nset=E2\n2\n*Nset, nset=ENDS\nE1, E2\n"}
+    for what, card in ends.items():
+        deck = (RECT_BEAM % "0.").replace("2, 2, 3\n", "").replace("*Boundary\n", card + "*Boundary\nENDS, 4, 6\n")
+        body, conv, _ = convert_str(deck + "*Initial Conditions, type=VELOCITY\nENDS, 1, 5.\n"
+                                           "*Step, nlgeom=YES\n*Static\n*Cload\n2, 2, 1.\n*End Step\n")
+        mid = int(re.search(r"TYPE=B32R\n1, 1, (\d+), 2\n", body).group(1))
+        assert sorted(conv.geom.nset("ENDS")) == [1, 2], (what, conv.geom.nset("ENDS"))
+        assert f"\n{mid}, 1, 5" in body                         # (what is no condition reaches it)
+
+
+def test_section_as_rectangle_bounds_the_twist_its_supports_hold():
+    # clamps and joints hold the warping of a flat rectangle: a share of its twist, bounded in the report
+    for i11, i22, j, flat in (("833000.", "8330.", "32990.", True), ("1.e5", "1.e5", "2.e5", False)):
+        deck = (RECT_BEAM % "0.").replace("4.e5, 0., 2.e5, 5.3e5", f"{i11}, 0., {i22}, {j}").replace("100., 0., 0.", "500., 0., 0.") \
+            .replace("200., 0., 0.", "1000., 0., 0.")
+        _, conv, rep = convert_str(deck + "*Step, nlgeom=YES\n*Static\n*Cload\n3, 2, 1.\n*End Step\n")
+        assert ("beam section as a rectangle (its warping held at joints and supports)" in conv.reduced_physics) == flat
+        text = " ".join(rep.text().split())
+        reach = math.sqrt(2.1e5 * (12. * 841.33) / (48. * 8.e4))
+        assert not flat or f"by up to {400. * (99. / 101.) ** 2 * reach / 1000.:.1f} %" in text or \
+            f"by up to {400. * (99. / 101.) ** 2 * reach / 1000.:.0f} %" in text, text
+
+
+def test_section_as_rectangle_asked_for_too_many_modes():
+    # ccx lists false modes, negative eigenvalues first, past the few a B32R's mass matrix has
+    deck = (RECT_BEAM % "0.").replace("section=GENERAL", "section=GENERAL, density=1.e-9") + \
+        "*Step\n*Frequency\n%d\n*End Step\n*Step\n*Static\n*Boundary\n1, 2, 2, 1.\n*End Step\n"
+    assert "negative eigenvalues first" in " ".join(convert_str(deck % 10)[2].text().split())
+    assert "negative eigenvalues first" not in " ".join(convert_str(deck % 4)[2].text().split())
 
 
 def test_section_as_rectangle_states_a_bound_for_every_member():
@@ -5326,8 +5377,12 @@ def test_section_as_rectangle_states_a_bound_for_every_member():
     _, conv, rep = convert_str(deck)
     text = " ".join(rep.text().split())
     want = 48. * 2.1e5 * 4.e5 / (8.e4 * 1000.) * (8.e5 / 4.e5 - 1.)
-    assert f"by up to {100. * want / 150. ** 2:.0f} % those of its shortest (length 150)" in text, text
-    assert f"by up to {100. * want / 3000. ** 2:.1f} % the deflections of its longest member (length 3000)" in text
+    assert f"change by up to {100. * want / 150. ** 2:.0f} % (the bound for its shortest one, length 150," in text, text
+    assert f"longest one (length 3000) by up to {100. * want / 3000. ** 2:.1f} %" in text
+    # a force near a support: 12 E I / (G A x^2)
+    near = convert_str(deck.replace("2, 3000., 0., 0.", "2, 3000., 0., 0.\n3, 20., 0., 0.").replace(
+        "1, 1, 2\n", "1, 1, 3\n3, 3, 2\n").replace("*Cload\n", "*Cload\n3, 2, 1.\n"))[2]
+    assert f"change by up to {100. * want / 4. / 20. ** 2:.0f} % (the bound" in " ".join(near.text().split())
     assert "beam section as a rectangle (another transverse shear stiffness)" in conv.reduced_physics
 
 
