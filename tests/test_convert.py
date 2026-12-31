@@ -8125,6 +8125,7 @@ def test_base_motion_ends_with_its_step():
 BASE_ENDS = "** abq2ccx: the *BASE MOTION of an earlier step ends here\n"
 BASE_ZERO = "*BASE MOTION, DOF={}, AMPLITUDE=ABQ2CCX_ZERO, TYPE={}\n"
 BASE_FLAG = "boundary conditions after a *BASE MOTION step (ccx does not take them as given)"
+TURN_FLAG = "*FREQUENCY / *BUCKLE step after *BOUNDARY, OP=NEW in a truss model (ccx frees the trusses' turn about their axes)"
 BASE_STEPS = {"freq": "*Step\n*Frequency\n3\n{}*End Step\n",
               "base": "*Step\n*Steady State Dynamics\n{}, 10., 2\n*Base Motion, dof={}, amplitude=A1, type={}\n*End Step\n",
               "ssd": "*Step\n*Steady State Dynamics\n1., 10., 2\n*Cload\n3, 2, 1.\n*End Step\n"}
@@ -8192,7 +8193,7 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
     for ver in ("2.23", "2.24"):
         def run(text):
             body, conv, _ = convert_str(BASE_AMP + text, ccx_version=ver)
-            return body, conv.reduced_physics
+            return body, [r for r in conv.reduced_physics if r != TURN_FLAG]    # (test_op_new_in_truss_models)
         # a steady-state step divides by the frequency squared after an acceleration, where a value comes back; also one with a
         # base motion of its own in another direction
         want = BASE_ENDS + BASE_ZERO.format(1, "DISPLACEMENT")
@@ -8205,9 +8206,11 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
         for second in (ssd, base.format("1.", 2, "DISPLACEMENT"), base.format("0.", 2, "ACCELERATION")):
             assert BASE_ENDS not in run(model + freq.format("") + base.format("1.", 1, "ACCELERATION") + second)[0]
         # trusses: ccx keeps them from turning about their axis with an SPC in DOF 2, which OP=NEW removes after a displacement
+        # (one that releases a support: else it is dropped, test_op_new_in_truss_models)
         again = freq.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n")
         for d, kind, flagged in ((2, "DISPLACEMENT", True), (1, "DISPLACEMENT", False), (2, "ACCELERATION", False)):
-            assert (run(truss + freq.format("") + base.format("1.", d, kind) + again)[1] == [BASE_FLAG]) == flagged, (d, kind)
+            assert (run(truss + "4, 3, 3\n" + freq.format("") + base.format("1.", d, kind) + again)[1] == [BASE_FLAG]) == flagged, (d, kind)
+            assert not run(truss + freq.format("") + base.format("1.", d, kind) + again)[1], (d, kind)
         # another holds their twist, in DOF 1, which any OP=NEW removes: harmless in linear static steps, no longer in a *FREQUENCY step
         held, quick = truss + "*Boundary\n4, 1, 1\n", base.format("1.", 1, "ACCELERATION")
         static = again.replace("*Frequency\n3", "*Static\n1., 1.")
@@ -8277,7 +8280,7 @@ def test_base_motion_ends_from_0_hz_with_trusses_and_before_buckling():
 
 def _base_run(text, ver="2.24"):
     body, conv, rep = convert_str(BASE_AMP + text, ccx_version=ver)
-    return body, conv.reduced_physics, rep.text()
+    return body, [r for r in conv.reduced_physics if r != TURN_FLAG], rep.text()    # (test_op_new_in_truss_models)
 
 
 def _base_body(kind="rigid", held=""):
@@ -8781,10 +8784,10 @@ def test_base_motion_before_op_new_in_truss_models():
     # come out right in a static step is a matter of round-off
     freq, base, ssd = (BASE_STEPS[k] for k in ("freq", "base", "ssd"))
     ssd = ssd.replace("3, 2, 1.", "5, 3, 1.")
-    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"
+    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"       # (releases node 5: else it is dropped)
     static, freq0 = "*Step\n*Static\n{}*Cload\n5, 3, 1.\n*End Step\n", freq.format("")
     value, release = static.format("*Boundary\n4, 2, 2, 0.03\n"), static.format(new.replace("4, 2, 2\n", ""))
-    start = BASE_TRUSS + freq0 + base.format("1.", 2, "DISPLACEMENT")
+    start = BASE_TRUSS + "5, 1, 1\n" + freq0 + base.format("1.", 2, "DISPLACEMENT")
     shield = BASE_ENDS + BASE_ZERO.format(2, "ACCELERATION")
     same = [("", True), (static.format(""), True), (ssd, True), (freq0 + static.format(""), True), (freq0 + value, True),
             (release, False), (value + release, False), (static.format("") + value, False), (freq0 + release, False),
@@ -8803,6 +8806,37 @@ def test_base_motion_before_op_new_in_truss_models():
         for d in (1, 3):
             body, reduced, _ = _base_run(start.replace("Motion, dof=2", f"Motion, dof={d}") + static.format(new) + value, ver)
             assert "ABQ2CCX_ZERO" not in body and not reduced, d
+        # one that gives every support again is no OP=NEW for ccx: nothing to shield or flag
+        for step in (static.format(new), freq.format(new)):
+            body, reduced, _ = _base_run(start.replace("5, 1, 1\n", "") + step + value, ver)
+            assert body.upper().count("*BOUNDARY, OP=NEW") == 0 and not reduced, step
+
+
+def test_op_new_in_truss_models_stays_where_one_behind_a_base_motion_changes_the_supports():
+    # after an acceleration ccx keeps a support in its direction that an OP=NEW releases until a later one takes it: that one
+    # stays though it "gives every support again" (probed, 2.23 and 2.24: the static step right with it, 42 % off without)
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    ssd = BASE_STEPS["ssd"].replace("3, 2, 1.", "5, 3, 1.")
+    new = "*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n"
+    static = "*Step\n*Static\n{}*Cload\n5, 3, 1.\n*End Step\n"
+    for ver in ("2.23", "2.24"):
+        def kept(*steps, held="5, 1, 1\n"):
+            body = _base_run(BASE_TRUSS + held + freq.format("") + "".join(steps), ver)[0].upper()
+            return [k for k, x in enumerate(re.split(r"\n\*STEP", body)) if "*BOUNDARY, OP=NEW" in x], body
+        moved = base.format("1.", 1, "ACCELERATION")
+        for release in (static.format(new), freq.format(new)):
+            assert kept(moved, release, static.format(new))[0] == [3, 4]
+            assert kept(moved, release, freq.format(""), static.format(new))[0] == [3, 5]
+        # the first OP=NEW gives the same supports, the second releases one: the acceleration of 0 before the first also shields
+        # the trusses from the second (probed: with the first dropped the last step gets modes near 0 Hz)
+        same = static.format(new + "5, 1, 1\n")
+        steps, body = kept(base.format("1.", 2, "DISPLACEMENT"), ssd, same, freq.format(new))
+        assert steps == [4, 5] and (BASE_ENDS + BASE_ZERO.format(2, "ACCELERATION")).upper() in body
+        # one that adds a support changes the order the later base motions read: it and the others stay, with the flag
+        assert kept(moved, static.format(new + "5, 1, 1\n"), static.format(new + "5, 1, 1\n"), held="")[0] == [3, 4]
+        # before the base motion a release does no harm to those after it; the same supports only: none stays
+        assert kept(static.format(new), freq.format(""), moved, static.format(new))[0] == [2]
+        assert kept(moved, same, same)[0] == []
 
 
 def test_op_new_ends_a_base_motion_on_a_total_time_amplitude():
@@ -42105,6 +42139,215 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
         assert sorted(conv.summary().knot_beams) == [1, 2, 11, 12]
         return "\n2, 6, 6\n" in body and "\n12, 6, 6\n" in body
     assert held("0.") and not held("0.5")
+
+
+def test_op_new_in_truss_models():
+    # ccx holds a truss' turn about its axis by an SPC of its own that OP=NEW deletes: 0 Hz, factors near 1 (validated:
+    # truss_op_new).  Dropped where the step gives every BC again
+    import validate_with_ccx as V
+    def cards(text):
+        body, conv, rep = convert_str(text)
+        return body.upper().count("*BOUNDARY, OP=NEW"), TURN_FLAG in conv.reduced_physics, " ".join(rep.text().split())
+    for typ in ("T2D2", "T3D2", "T3D3"):
+        deck = V.truss_turn_deck(typ)
+        if typ == "T3D3":
+            deck = deck.replace("\n*ELEMENT", "\n4, 0., 0.5, 0.\n5, 0.5, 1., 0.\n*ELEMENT", 1).replace("1, 1, 2\n*E", "1, 1, 4, 2\n*E").replace(
+                "2, 2, 3\n*E", "2, 2, 5, 3\n*E")
+        news, flagged, text = cards(deck)
+        assert (news, flagged) == (0, False) and "OP=NEW dropped in step(s) 2, 3 of this truss model" in text, typ
+    # one that releases a support stays, flagged where a step solves an eigenvalue problem from it on
+    news, flagged, text = cards(V.truss_turn_deck(release=True))
+    assert (news, flagged) == (1, True) and "The results of the *FREQUENCY and *BUCKLE step(s) 2, 3 are therefore wrong" in text
+    static = "*STEP\n*STATIC\n*BOUNDARY, OP=NEW\n1, 1, 3\n3, 1, 3\n*CLOAD\n2, 2, -1.\n*END STEP\n"
+    head = V.truss_turn_deck(release=True, eigen=())
+    assert cards(head + static)[:2] == (1, False)
+    assert cards(head + static + "*STEP\n*FREQUENCY\n2\n*END STEP\n")[:2] == (1, True)
+    assert cards(head.replace("*STEP", "*STEP\n*FREQUENCY\n2\n*END STEP\n*STEP", 1) + static)[:2] == (1, False)
+    # a free turn without mass is no mode, but the buckling factors are wrong
+    assert cards(V.truss_turn_deck(release=True, density=0, eigen=("FREQUENCY",)))[:2] == (1, False)
+    assert cards(V.truss_turn_deck(release=True, density=0))[:2] == (1, True)
+    # not in a deck without trusses, nor for an OP=NEW in the first step
+    solid = FIXED_TR_HEX + "*Step\n*Static\n*Cload\n7, 3, -1.\n*End Step\n*Step\n*Frequency\n2\n*Boundary, op=NEW\nBOT, 1, 3\n*End Step\n"
+    assert cards(solid)[:2] == (1, False)
+    one = V.truss_turn_deck(eigen=()).replace("*STATIC\n", "*FREQUENCY\n2\n*BOUNDARY, OP=NEW\n1, 1, 3\n3, 1, 3\n2, 3, 3\n").replace("*CLOAD\n2, 2, -1.\n", "")
+    assert cards(one)[:2] == (1, False)
+    # the restore after a perturbation step writes an OP=NEW of its own
+    pert = "*STEP, PERTURBATION\n*STATIC\n{}*CLOAD\n2, 2, 1.\n*END STEP\n*STEP\n*STATIC\n*CLOAD\n2, 2, -1.\n*END STEP\n*STEP\n*FREQUENCY\n2\n*END STEP\n"
+    head = V.truss_turn_deck(eigen=())
+    assert cards(head + pert.format("*BOUNDARY\n2, 1, 1\n"))[:2] == (1, True) and cards(head + pert.format(""))[:2] == (0, False)
+    # after a base motion too (validated: ssd_after_base_trusses_op_new_*); where it releases a support, an acceleration in DOF 1
+    # keeps ccx's SPC from OP=NEW (probed: 30.25 Hz after it too)
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    again = freq.format("*Boundary, op=NEW\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 2, 2\n")
+    for d, kind, flag in ((1, "ACCELERATION", False), (1, "DISPLACEMENT", True), (2, "ACCELERATION", True)):
+        for more, want in (("", (0, False)), ("5, 3, 3\n", (1, flag))):
+            assert cards(BASE_AMP + BASE_TRUSS + more + freq.format("") + base.format("1.", d, kind) + again)[:2] == want, (d, kind)
+
+
+def test_lines_on_empty_sets_go_before_the_post_passes():
+    # a line on an empty set is no condition or load that a pass cannot know (validated: empty_set_lines_first)
+    import validate_with_ccx as V
+    def cards(text):
+        body, conv, rep = convert_str(text)
+        assert not conv.reduced_physics
+        lines = [x for x in body.splitlines() if not x.startswith("**")]
+        return [x for i, x in enumerate(lines) if x != "*BOUNDARY" or not lines[i + 1].startswith("*")], rep.text()
+    for kind in V.GHOST_KINDS:
+        (got, text), (want, _) = cards(V.ghost_deck(kind)), cards(V.ghost_deck(kind, False))
+        assert "the set is empty" in " ".join(text.split()) and "GHOST" not in "".join(got), kind
+        if kind != "contact":                   # (its deck keeps the interaction and asks for contact output)
+            assert [x for x in got if x != "*DLOAD"] == [x for x in want if x != "*DLOAD"], kind
+    text = " ".join(cards(V.ghost_deck("contact"))[1].split())
+    assert "Surface SG left out with *CONTACT PAIR line, *MODEL CHANGE line on it" in text
+    # an element set of one's name as the emptied surface keeps its own *MODEL CHANGE line
+    deck = V.ghost_deck("contact").replace("*ELSET, ELSET=LEFT\n", "*ELSET, ELSET=SG\n2\n*ELSET, ELSET=LEFT\n")
+    deck = deck.replace("*CLOAD", "*MODEL CHANGE, REMOVE\nSG\n*CLOAD", 1)
+    assert "*MODEL CHANGE, REMOVE\nSG\n" in convert_str(deck)[0].replace("TYPE=ELEMENT, ", "").replace(", TYPE=ELEMENT", "")
+    # a step loaded on empty sets alone has no load, in Abaqus either: no lost load
+    body, conv, rep = convert_str(V.settle_deck([], [[]]).replace("*SOLID SECTION", "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*SOLID SECTION", 1).split(
+        "*CLOAD")[0] + "*CLOAD\nGHOST, 1, 1.\n*END STEP\n")
+    assert not conv.reduced_physics and "no load survives" not in " ".join(rep.text().split())
+
+
+def _first_terms_and_conditions(body):
+    """The DOFs *EQUATIONs eliminate, and those with a *BOUNDARY on a node number, of a converted deck."""
+    deck = A.EmittedDeck(body.splitlines())
+    first, held = set(), set()
+    for c in deck.cards:
+        if c.keyword == "EQUATION":
+            rows = [[x.strip() for x in ln.split(",") if x.strip()] for ln in c.data]
+            first |= {(int(b[0]), int(b[1])) for a, b in zip(rows, rows[1:]) if len(a) == 1}
+        elif c.keyword == "BOUNDARY":
+            held |= {(int(f[0]), d) for f in ([x.strip() for x in ln.split(",")] for ln in c.data) if f[0].isdigit()
+                     for d in range(int(f[1]), int(f[2] or f[1]) + 1)}
+    return first, held
+
+
+def test_conditions_on_equation_dofs_passed_on_twice():
+    # node 9's condition goes to node 6 (its equation then holds it), and node 6's to node 3: the first one too (validated:
+    # equation_conditions_settled; a condition on an eliminated DOF stops ccx or, lost with an OP=NEW, holds nothing)
+    import validate_with_ccx as V
+    body, conv, _ = convert_str(V.settle_cases()["chain"][0])
+    first, held = _first_terms_and_conditions(body)
+    assert not first & held and first == {(12, 3), (9, 3), (6, 2)} and not conv.reduced_physics
+    assert all("\n3, 1, 1" in _step(body, k) and "\n6, 2" not in _step(body, k).split("*CLOAD")[0] for k in (1, 2, 3))
+    assert "\n3, 1, 1, 0.001\n" in _step(body, 3)
+
+
+def test_helper_nodes_whatever_the_equations_first_terms():
+    # two equations with one first term on the node eliminate it once, so its BC finds a DOF for its helper's equation
+    import validate_with_ccx as V
+    cases = V.settle_cases()
+    for text in cases["shared"]:
+        body, conv, _ = convert_str(text)
+        assert "\n12, 1, 1., 13, 1, -1.\n" in body and "\n13, 1, 1, 0.002\n" in _step(body, 2) and not conv.reduced_physics
+    # a helper no BC is left for gets no equation: ccx stops where the node has no DOF left for it
+    body, conv, _ = convert_str(cases["unused"][0])
+    assert "helper nodes, each carrying" not in body and not conv.reduced_physics
+
+
+def test_helper_nodes_are_numbered_from_one_reading():
+    # the highest node number is read once, not for each helper node (22 s for 60,000 nodes)
+    import validate_with_ccx as V
+    calls, read = [], A.Converter._emitted_top_node
+    A.Converter._emitted_top_node = lambda self, deck: calls.append(1) or read(self, deck)
+    try:
+        def count(nodes):
+            calls.clear()
+            body, conv, _ = convert_str(V.settle_deck([[(n - 1, 2, 1.0), (n, 2, -1.0)] for n in nodes], [
+                [f"{n}, 1, 1, 0.001" for n in nodes]] * 2, ", ".join(map(str, nodes))))
+            assert len(conv._fixed_helper) == len(nodes)
+            return len(calls)
+        assert count((3, 6, 9, 12)) == count((12,))
+    finally:
+        A.Converter._emitted_top_node = read
+
+
+def test_post_passes_leave_the_finished_deck_alone():
+    # a pass run again on the finished deck changes nothing: else a later pass undid or needed its work, or it did not
+    # know the deck it was given.  One that adds cards by design has only to stay idle where it was idle
+    import inspect
+    import validate_with_ccx as V
+    source = inspect.getsource(A.Converter._convert)
+    passes = list(dict.fromkeys(re.findall(r"^        deck = self\.(_\w+)\(", source, re.M)))
+    texts = list(dict.fromkeys(re.findall(r"^        out(?:, _)? = self\.(_\w+)\(out\)", source, re.M)))
+    adds = {"_truss_bc_index"}
+    assert len(passes) > 20 and len(texts) > 3 and adds < set(passes)
+
+    def lines(x):
+        return list(x.lines if isinstance(x, A.EmittedDeck) else x[0] if isinstance(x, tuple) else x)
+
+    def again(name, blocks):
+        conv = A.Converter(A.Report(), A.Options())
+        first, given, idle = {}, {}, {}
+
+        def watch(p):
+            def run(*args):
+                res = first[p](*args)
+                before = args[-1] if p in passes else args[0]
+                given[p], idle[p] = args[:-1] if p in passes else (), lines(res) == lines(before)
+                return res
+            return run
+        for p in passes + texts:
+            first[p] = getattr(conv, p)
+            setattr(conv, p, watch(p))
+        out = conv.convert(blocks)
+        for p in given:
+            if idle[p] or p not in adds:
+                res = lines(first[p](*given[p], A.EmittedDeck(list(out)) if p in passes else list(out)))
+                assert res == out, (name, p, [x for x in res if x not in out][:3])
+    decks = {**{k: d[0] for k, d in V.settle_cases().items()}, **{k: V.ghost_deck(k) for k in V.GHOST_KINDS},
+             "truss": V.truss_turn_deck()}
+    for name, text in decks.items():
+        again(name, A.read_blocks(name, A.Report(), text=text))
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples")
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".inp"):
+            again(name, A.read_blocks(os.path.join(folder, name), A.Report()))
+
+
+def test_node_sets_of_connector_elements_are_not_empty_in_abaqus():
+    # *NSET, ELSET=<connectors>: the converter finds no nodes for it, and a load on it is lost, not without effect
+    cube = FIXED_TR_HEX.split("*Transform")[0] if "*Transform" in FIXED_TR_HEX else FIXED_TR_HEX
+    link = "*Node\n21, 1., 1., 2.\n*Element, type=CONN3D2, elset=XX\n11, 7, 21\n*Connector Section, elset=XX\nJOIN\n" \
+        "*Nset, nset=NX, elset=XX\n*Nset, nset=NY\nNX\n*Boundary\n21, 1, 3\n"
+    flag = "conditions or loads on a node set of connector elements' nodes (left out)"
+    for name in ("NX", "NY"):
+        for other in ("", "7, 1, 1.\n"):
+            _, conv, rep = convert_str(cube + link + f"*Step\n*Static\n*Cload\n{name}, 3, 10.\n{other}*End Step\n")
+            text = " ".join(rep.text().split())
+            assert flag in conv.reduced_physics and "applies no load" not in text and "acts on nothing" not in text, (name, other)
+            assert ("no load survives the conversion" in text) == (not other), (name, other)
+    # an output request alone loses no physics; a set that is empty in Abaqus too acts on nothing
+    _, conv, _ = convert_str(cube + link + "*Step\n*Static\n*Cload\n7, 1, 1.\n*Node print, nset=NX\nU\n*End Step\n")
+    assert flag not in conv.reduced_physics
+    _, conv, rep = convert_str(cube + link + "*Elset, elset=NONE, generate\n900, 910\n*Nset, nset=NZ, elset=NONE\n"
+                               "*Step\n*Static\n*Cload\nNZ, 3, 10.\n*End Step\n")
+    assert flag not in conv.reduced_physics and "acts on nothing" in " ".join(rep.text().split())
+
+
+def test_op_new_in_truss_models_after_rotations_no_node_has():
+    # ENCASTRE and the like on nodes that only trusses use hold no rotation: OP=NEW with the translations releases nothing
+    # (probed: 3.969 Hz, 0.0051 with the OP=NEW kept)
+    import validate_with_ccx as V
+    old = "1, 1, 3\n3, 1, 3\n"
+    def cards(first, again, more=""):
+        text = V.truss_turn_deck(eigen=()).replace("1, 1, 2\n3, 1, 2\nALLN, 3, 3\n", first + "2, 3, 3\n").replace("*STEP", more + "*STEP")
+        body, conv, _ = convert_str(text + f"*STEP\n*FREQUENCY\n2\n*BOUNDARY, OP=NEW\n{again}2, 3, 3\n*END STEP\n")
+        return body.count("*BOUNDARY, OP=NEW"), TURN_FLAG in conv.reduced_physics
+    for kind in ("ENCASTRE", "PINNED", "XSYMM", "YSYMM", "ZSYMM", "XASYMM", "YASYMM", "ZASYMM", "1, 6"):
+        assert cards(f"1, {kind}\n3, {kind}\n", old) == (0, False), kind
+    # a support that goes, or a rotation a beam, a shell or a coupling has at the node: still released
+    assert cards("1, ENCASTRE\n3, ENCASTRE\n2, 1, 1\n", old) == (1, True)
+    more = {"beam": "*NODE\n11, 0., -1., 0.\n*ELEMENT, TYPE=B31, ELSET=B\n21, 1, 11\n*BEAM SECTION, ELSET=B, MATERIAL=M, SECTION=RECT\n0.1, 0.1\n0., 0., 1.\n",
+            "shell": "*NODE\n11, 0., -1., 0.\n12, -1., -1., 0.\n13, -1., 0., 0.\n*ELEMENT, TYPE=S4, ELSET=B\n21, 1, 11, 12, 13\n"
+                     "*SHELL SECTION, ELSET=B, MATERIAL=M\n0.1\n",
+            "coupling": "*NODE\n11, 0., -1., 0.\n12, -1., -1., 0.\n13, -1., -1., 1.\n14, 0., -2., 0.\n*ELEMENT, TYPE=C3D4, ELSET=B\n21, 11, 12, 13, 14\n"
+                        "*SOLID SECTION, ELSET=B, MATERIAL=M\n*SURFACE, NAME=CS, TYPE=NODE\n11\n12\n13\n"
+                        "*COUPLING, CONSTRAINT NAME=C, REF NODE=1, SURFACE=CS\n*KINEMATIC\n1, 6\n"}
+    for kind, text in more.items():
+        assert cards("1, ENCASTRE\n3, ENCASTRE\n", old, text) == (1, True), kind
+        assert cards("1, ENCASTRE\n3, ENCASTRE\n", "1, 1, 6\n3, 1, 3\n", text) == (0, False), kind
 
 
 if __name__ == "__main__":

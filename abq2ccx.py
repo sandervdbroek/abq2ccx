@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -11781,6 +11781,7 @@ class _Mesh:
                              f"no nodes are taken from one.", once=True)
         elif kind == "N" and b.has("ELSET"):
             src = b.param("ELSET")
+            self._nset_elsets.setdefault(name.upper(), set()).add(src)
             for eid in self.geom.elset(src):
                 if eid in self.geom.elements:
                     ids.extend(self.geom.elements[eid][1])
@@ -11807,6 +11808,8 @@ class _Mesh:
                         ids.append(int(tok))
                     else:
                         inner = (kind, tok.upper())
+                        if kind == "N" and tok.upper() in self._nset_elsets:
+                            self._nset_elsets.setdefault(name.upper(), set()).update(self._nset_elsets[tok.upper()])
                         if inner != key and inner in self.geom.generated:
                             # (the gaps of its ranges are this set's too)
                             self.geom.generated.setdefault(key, []).extend(self.geom.generated[inner])
@@ -53304,9 +53307,28 @@ class _Loads:
           the node's rotations on a knot, whose BCs OP=NEW removes and re-applies cleanly.
           Probed: exact on S4/S4R/S8R (6 digits); a knot holds a beam section rigid, which
           stiffens a B31 clamp by 0.65 % and a B32R one by 0.1 %.  A deck with an explicit
-          step only gets a warning: the massless knot beams stop ccx's explicit solver."""
-        if not self._rot_nodes:
+          step only gets a warning: the massless knot beams stop ccx's explicit solver.
+
+        A truss node has such a hidden SPC of ccx's own, which holds the truss' turn about its
+        axis (gen3dtruss.f: type 'B', as the deck's BCs), whatever the deck holds.  OP=NEW
+        deletes it for the rest of the run: linear static steps stay right (the turn takes no
+        load), NLGEOM ones may stop (exit 201, probed), *FREQUENCY finds modes of 0 Hz and *BUCKLE factors near 1, without a message (probed on
+        2.23 and 2.24: T2D2, T3D2, T3D3).  The first rule holds there too, also after
+        a *BASE MOTION (where no OP=NEW behind it changes which DOFs are held), which makes more of
+        ccx's own conditions ordinary ones that OP=NEW deletes
+        (BaseMotionEnds; probed against an exact pin-jointed solution: right with OP=NEW dropped,
+        a matter of round-off with it); a step that does remove BCs keeps OP=NEW
+        (_warn_truss_turns)."""
+        trusses = self._mechanical and any(ccx_type(t) in self._CCX_TRUSSES
+                                           for t, _ in self.geom.elements.values())
+        if not self._rot_nodes and not trusses:
             return
+        # (the rotations of truss nodes, of an ENCASTRE say, that handle_boundary writes nowhere: _no_rot)
+        idle = self._no_rot - self._rot_nodes - set(self._knots) - set(self._rb_rot) if trusses else set()
+
+        def written(pairs: set) -> set:
+            return {(n, d) for n, d in pairs if not (4 <= d <= 6 and n in idle)} if idle else pairs
+
         planar = self._boundary_dofs([mkblock("BOUNDARY", data=self._planar_bc[1:])]) \
             if self._planar_bc else set()
         state = set(planar)                        # (node, DOF) pairs in effect
@@ -53344,19 +53366,34 @@ class _Loads:
         dropped: List[int] = []
         removing: List[int] = []
         knots: set = set()
+        kept_turn: List[int] = []   # the steps whose OP=NEW is dropped for the trusses alone
+        # not where an OP=NEW behind a *BASE MOTION changes which DOFs are held: the ones that do not
+        # then act on the steps after it all the same.  After an acceleration ccx keeps a support that
+        # OP=NEW releases until a later OP=NEW takes it, and the acceleration of 0 that BaseMotionEnds
+        # writes before one shields the trusses from those after it (probed: a support still held, a
+        # static step 42 % off; three modes near 0 Hz)
+        moved = mixed = False
+        now = set(state)
+        for k, step in enumerate(self.steps):
+            moved = moved or any(b.keyword == "BASE MOTION" for b in step.cards)
+            mixed = mixed or moved and new[k] and written(now) != written(given[k])
+            now = set(given[k]) if new[k] else now | given[k]
         for k, cards in enumerate(steps):
-            if new[k] and k and built:
-                if state <= given[k] and k + 1 in self._restore_pairs:
+            if new[k] and k and (built or trusses and not mixed):
+                again = written(state) <= given[k]
+                if again and k + 1 in self._restore_pairs:
                     # the restore's OP=NEW (the step's own cards have none, maybe no card at
                     # all: _plan_base_restore) removes nothing either: the restore leaves it out
                     self._restore_new.discard(k + 1)
-                elif state <= given[k]:
+                elif again:
                     self._op_new_drop.update({id(c): None for c in cards})
                     self._op_new_drop[id(cards[0])] = (
                         "** abq2ccx: OP=NEW dropped: this step re-specifies every boundary "
                         "condition in effect (ccx 2.23 would not rebuild the shell/beam rotations "
-                        "after it)")
-                    dropped.append(k + 1)
+                        "after it)" if built else
+                        "** abq2ccx: OP=NEW dropped: this step re-specifies every boundary "
+                        "condition in effect (ccx would free the trusses' turn about their axes)")
+                    (dropped if built else kept_turn).append(k + 1)
                 else:
                     removing.append(k + 1)
                     knots |= (built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])
@@ -53370,6 +53407,10 @@ class _Loads:
             self.report.note(f"*BOUNDARY, OP=NEW dropped in step(s) {', '.join(map(str, dropped))}: "
                              f"each re-specifies every boundary condition in effect, so OP=NEW "
                              f"removes nothing (the same model) — and {why}.", once=True)
+        if kept_turn:
+            self.report.note(f"*BOUNDARY, OP=NEW dropped in step(s) {', '.join(map(str, kept_turn))} of this "
+                             f"truss model: each re-specifies every boundary condition in effect, so "
+                             f"OP=NEW removes nothing (the same model), and {self.TRUSS_TURN_WHY}.", once=True)
         if not knots:
             return
         when = f"*BOUNDARY, OP=NEW in step(s) {', '.join(map(str, removing))} removes boundary " \
@@ -58488,9 +58529,21 @@ class _PostPasses:
                        "DLOAD": "E", "DFLUX": "E", "FILM": "E", "RADIATE": "E", "ELSET": "E",
                        "MODEL CHANGE": "E", "INITIAL CONDITIONS": "NE", "SURFACE": "NE"}
 
-    def _empty_set_lines(self, out: List[str]) -> List[str]:
-        """The converted deck without the lines and cards that name a set of the deck which
-        _emit_set left unwritten, none of its labels naming a node or element of the converted
+    def _empty_set_lines(self, out: List[str], mesh: int = 0) -> Tuple[List[str], int]:
+        """The converted deck without the lines _emptied_lines names, and how many lines are
+        left of its first ``mesh`` (emit_geometry's).  Run before the first post-pass, which
+        would take a line on a set it cannot resolve for a condition or load it does not know
+        (_truss_bc_index and _plan_fixed_helpers then leave the deck unrepaired) or write its
+        own card on that set (_keep_body_loads), and once more on the finished deck."""
+        gone = self._emptied_lines(out)
+        if not gone:
+            return out, mesh
+        return ([ln for i, ln in enumerate(out) if i not in gone],
+                mesh - sum(1 for i in gone if i < mesh))
+
+    def _emptied_lines(self, out: List[str]) -> set:
+        """The numbers of the lines the converted deck goes without: those of the lines and
+        cards that name a set of the deck which _emit_set left unwritten, none of its labels naming a node or element of the converted
         model (Converter._empty_sets: a part's set whose labels lie beyond an instance's, a
         GENERATE range over no label, an element set of connectors alone): ccx stops on such a
         name ('... set X has not yet been defined').  A data line that names it first goes (its
@@ -58501,7 +58554,7 @@ class _PostPasses:
         "Element definition", "Assembly definition" of 2017 are silent), and either way it acts
         on nothing, so no reduced physics."""
         if not self._empty_sets:
-            return out
+            return set()
         defined: set = set()
         for ln in out:
             if ln[:1] == "*" and ln[1:2] != "*":
@@ -58513,7 +58566,7 @@ class _PostPasses:
                         defined.add((key, name))
         empty = {k: why for k, why in self._empty_sets.items() if k not in defined}
         if not empty:
-            return out
+            return set()
         gone: set = set()
         hits: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
         kinds, card, drop_card = "", -1, False
@@ -58544,6 +58597,9 @@ class _PostPasses:
                 if key:
                     gone.add(i)
                     hits.setdefault((key, name), []).append(f"*{out[card][1:].split(',')[0].strip().upper()} line")
+        lost = {k for k in hits if k[0] == "NSET" and any(
+            e in self._conn for src in self._nset_elsets.get(k[1], ()) for e in self.geom.elset(src))}
+        self._emptied_names.update(k for k in hits if k not in lost)
         for (key, name), what in hits.items():
             kind = "node" if key == "NSET" else "element"
             if name.startswith("ABQ2CCX_"):         # (one the converter made: no Abaqus card names it)
@@ -58551,19 +58607,29 @@ class _PostPasses:
                                  f"out: the model has no {kind} for it, and ccx stops on a set it does "
                                  f"not know.", once=True)
                 continue
+            if (key, name) in lost:             # (not empty in Abaqus)
+                self.report.warn(f"{', '.join(dedup(what))} on node set {name} left out: Abaqus fills the set with "
+                                 f"the nodes of connector elements (*NSET, ELSET=), which the converter writes as "
+                                 f"constraints and does not take nodes from, so the converted deck has no *NSET "
+                                 f"{name}. What these cards prescribe or load is lost. List the nodes by number "
+                                 f"in the *NSET.", once=True)
+                if any(w.endswith(" line") for w in what):
+                    self._reduces("conditions or loads on a node set of connector elements' nodes (left out)")
+                continue
             self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
                              f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
                              f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
                              f"documentation does not say whether Abaqus stops on it or ignores it.",
                              once=True)
         self._emptied_surface_lines(out, gone)
-        return [ln for i, ln in enumerate(out) if i not in gone]
+        return gone
 
     # the cards whose data lines name a surface: first (a distributed surface load or flux, a
     # *SURFACE line combining surfaces) or in either of the first two fields (a tie, a contact
-    # pair); the parameters that name one (a card that names an emptied surface there goes whole)
+    # pair, a *MODEL CHANGE, TYPE=CONTACT PAIR); the parameters that name one (a card that names
+    # an emptied surface there goes whole)
     _SURFACE_LINE_CARDS = {"DSLOAD": 1, "SFILM": 1, "SRADIATE": 1, "DSFLUX": 1, "SURFACE": 1,
-                           "TIE": 2, "CONTACT PAIR": 2}
+                           "TIE": 2, "CONTACT PAIR": 2, "MODEL CHANGE": 2}
     _SURFACE_PARAMS = ("SURFACE", "SLAVE", "MASTER")
 
     def _emptied_surface_lines(self, out: List[str], gone: set) -> None:
@@ -58571,8 +58637,8 @@ class _PostPasses:
         leaves out) every *SURFACE card whose lines all went (each named an empty set), and
         every line and card that names such a surface: ccx stops on a surface it does not
         know, and a *SURFACE card without lines under a *TIE made it loop without end (2 GB of
-        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR line naming it goes (the
-        card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
+        output, exit 231; PR 71's review).  A *TIE / *CONTACT PAIR / *MODEL CHANGE line naming
+        it goes (the card too where no line is left), as does a *DSLOAD / *SFILM / *SRADIATE / *DSFLUX line
         or a *SURFACE line naming it first (that surface may empty in turn), and a card naming
         it in SURFACE=, SLAVE= or MASTER= goes whole (a *COUPLING with its *KINEMATIC /
         *DISTRIBUTING card).  One warning per surface."""
@@ -58612,14 +58678,17 @@ class _PostPasses:
                         gone.update(cards[c + 1][3])
                     continue
                 width = self._SURFACE_LINE_CARDS.get(kw, 0)
+                if kw == "MODEL CHANGE" and norm(params.get("TYPE")).replace(" ", "") != "CONTACTPAIR":
+                    width = 0                   # (its lines name element sets)
                 for j in data if width else ():
                     names = [norm(x) for x in out[j].split(",")[:width]]
                     name = next((x for x in names if x in new), None)
                     if name and j not in gone:
                         gone.add(j)
                         emptied[name].append(f"*{kw} line")
-                if kw in ("TIE", "CONTACT PAIR") and data and all(j in gone for j in data):
+                if kw in ("TIE", "CONTACT PAIR", "MODEL CHANGE") and width and data and all(j in gone for j in data):
                     gone.add(i)
+        self._emptied_names.update(("SURFACE", name) for name in emptied)
         for name, what in emptied.items():
             self.report.warn(f"Surface {name} left out{' with ' + ', '.join(dedup(what)) + ' on it' if what else ''}: "
                              f"every line of it names an empty set, so the converted deck has no "
@@ -59469,7 +59538,8 @@ class _PostPasses:
         zero response.  Fills ``unloaded_steps`` (1-based) and ``source_unloaded`` (the deck
         itself applies no load in any step and has no eigenvalue step).  ccx runs no step from
         the first one it stops at (_no_analysis) on."""
-        src = step_load_audit(blocks, user_loads=True, abaqus=True, explicit_td=self._td_steps)
+        src = step_load_audit([self._acting_loads(b) for b in blocks], user_loads=True, abaqus=True,
+                              explicit_td=self._td_steps)
         dst = step_load_audit(deck.blocks(), user_loads=False, coupled_inertia=bool(self._td_steps))
         self.source_unloaded = bool(src) and all(s == [] for s in src)
         run = min(self.emit.stopped, default=len(src) + 1)
@@ -59508,6 +59578,18 @@ class _PostPasses:
             self.report.note("The Abaqus deck applies no load, prescribed displacement or "
                              "initial velocity in any step, so its solution is zero — in ccx "
                              "as in Abaqus.", once=True)
+
+    def _acting_loads(self, b: Block) -> Block:
+        """Load card ``b`` of the deck without its lines on an empty set or surface
+        (_emptied_lines, warned): they load nothing, in Abaqus either.  Another card as it is
+        (a connector's load too: a set of connectors alone is empty in the converted deck only)."""
+        if not self._emptied_names or b.keyword not in LOAD_CARD_FIELD or b.keyword.startswith("CONNECTOR"):
+            return b
+        kinds = ("SURFACE",) if b.keyword in self._SURFACE_LINE_CARDS else ("NSET", "ELSET")
+        keep = [ln for ln in b.data
+                if not any((k, ln.split(",")[0].strip().strip('"').strip().upper()) in self._emptied_names
+                           for k in kinds)]
+        return b if len(keep) == len(b.data) else Block(b.keyword, b.params, keep).placed(b)
 
     def _steps_of_ignored_bcs(self, blocks: List[Block]) -> set:
         """The steps (1-based) whose *BOUNDARY cards prescribe values other than 0 only on DOFs whose
@@ -60186,8 +60268,9 @@ class _PostPasses:
             so the equation holds it there; with ``move``, a DOF ``j`` of it (they hold ``j``
             instead, at zero) where every such step holds them all at zero but ``j``, which
             some leave free ('crossed' holds): the equation and the others' zeros make k = 0
-            and j = 0 the same constraint there."""
-            if k not in spc or k[0] in transformed or k in busy or k in taken_too or \
+            and j = 0 the same constraint there.  A DOF that another one's BCs went to has them
+            too (``steps``), and they go on with its own (``home``)."""
+            if k not in spc and k not in released.values() or k[0] in transformed or k in busy or k in taken_too or \
                     k in released or k in accepted:
                 return None
             hit = [a for a in steps if k in a]
@@ -60429,8 +60512,11 @@ class _PostPasses:
                 # values the equation satisfies (or at zero but one, which holds ``rel``'s BC
                 # instead): its BCs go and the equation holds it there (the same state); the
                 # steps that free it keep the tie
-                released[rel] = release_to(rel, core)
-                taken.add(released[rel])
+                to = released[rel] = release_to(rel, core)
+                taken.add(to)
+                for a in steps if to != rel else ():    # (``to`` is held where ``rel`` was)
+                    if rel in a:
+                        a.setdefault(to, (0.0, a[rel][1]))
                 if rel in held:                     # (its BCs hold that one now)
                     held = held | {released[rel]}
                 accept(rel, 0, res, glob)
@@ -60590,7 +60676,14 @@ class _PostPasses:
         swap: Dict[int, List[str]] = {}
 
         def lines_of(k: Tuple[int, int]) -> List[int]:
-            return [writes[k]] + more_writes.get(k, [])
+            return ([writes[k]] if k in writes else []) + more_writes.get(k, [])
+
+        def home(k: Tuple[int, int]) -> Tuple[int, int]:
+            """The DOF that has released DOF ``k``'s BCs in the end (``k``: none, they go)."""
+            to = released[k]
+            while to != k and to in released:
+                to = k if released[to] == to else released[to]
+            return to
         for j in sorted({j for k in released for j in lines_of(k)}):
             f = fields(j)
             d1 = int(f[1])
@@ -60598,16 +60691,16 @@ class _PostPasses:
             tail = "".join(", " + x for x in f[3:])
             gone = sorted(k for k in released if j in lines_of(k))
             swap[j] = [f"** abq2ccx: no BC on node {n} DOF {d} here: the *EQUATION holds it "
-                       f"(its other DOFs are held)" if released[(n, d)] == (n, d) else
-                       f"** abq2ccx: the BC on node {n} DOF {d} given to node {released[(n, d)][0]} "
-                       f"DOF {released[(n, d)][1]}: the *EQUATION holds it at zero from there"
+                       f"(its other DOFs are held)" if home((n, d)) == (n, d) else
+                       f"** abq2ccx: the BC on node {n} DOF {d} given to node {home((n, d))[0]} "
+                       f"DOF {home((n, d))[1]}: the *EQUATION holds it at zero from there"
                        for n, d in gone[:3]]
             for n in dict.fromkeys(nodes_of(f[0])):
                 keep = [d for d in range(min(d1, d2), max(d1, d2) + 1) if (n, d) not in gone]
                 for a, b in zip([d for d in keep if d - 1 not in keep],
                                 [d for d in keep if d + 1 not in keep]):
                     swap[j].append(f"{n}, {a}, {b}{tail}")
-            swap[j] += [f"{m}, {e}, {e}{tail}" for k in gone for m, e in [released[k]] if (m, e) != k]
+            swap[j] += [f"{m}, {e}, {e}{tail}" for k in gone for m, e in [home(k)] if (m, e) != k]
         if any(k != to for k, to in released.items()):
             self.report.note("*EQUATION whose DOFs are held in different steps: a DOF's *BOUNDARY "
                              "(at zero) moved onto the equation's DOF the step leaves free, the "
@@ -61606,10 +61699,11 @@ class _PostPasses:
                              g not in taken and abs(ax[d - 1][g - 1]) >= 1e-5), None)
             # (the deck's own, read before; one whose first term has a BC gets another there:
             # _settle_dependents.  So does a twin's row, whose three rows took every DOF of the
-            # node and left the tie of a transformed master node loose after an OP=NEW)
-            for _, terms in eqs if n not in why else ():
-                if terms[0][0] == n and 1 <= terms[0][1] <= 3 and terms[0][1] not in held[n]:
-                    taken.add(pick(terms[0][1]))
+            # node and left the tie of a transformed master node loose after an OP=NEW.  And of
+            # several equations with one first term all but one get another there)
+            for d in dict.fromkeys(terms[0][1] for _, terms in eqs if terms[0][0] == n) if n not in why else ():
+                if 1 <= d <= 3 and d not in held[n]:
+                    taken.add(pick(d))
             for d in sorted(held[n]) if n not in why else ():
                 g = pick(d)
                 if g is None:
@@ -61735,8 +61829,9 @@ class _PostPasses:
         if not moved:
             return deck
         sets = self._mesh_sets.read(deck)
-        helper = {n: self._emitted_top_node(deck) + 1 + i
-                  for i, n in enumerate(sorted({n for n, _ in moved}))}
+        top = self._emitted_top_node(deck)      # (once: it reads every *NODE card)
+        helper = {n: top + 1 + i for i, n in enumerate(sorted({n for n, _ in moved}))}
+        used: set = set()                       # the DOFs a line was moved off
         for c in deck.cards:
             if c.keyword != "BOUNDARY":
                 continue
@@ -61751,6 +61846,7 @@ class _PostPasses:
                 ds = [d for d in range(lo, hi + 1) if any((m, d) in self._fixed_helper for m in ns)]
                 if not ds:
                     continue
+                used.update((m, d) for m in ns for d in ds)
                 tail = f[3:]
                 out = [", ".join([f[0], str(a), str(b)] + tail)
                        for a, b in dof_runs([d for d in range(lo, hi + 1) if d not in ds])]
@@ -61760,6 +61856,11 @@ class _PostPasses:
                     out += [", ".join([str(helper[m]), str(a), str(b)] + tail)
                             for a, b in dof_runs([d for d in ds if (m, d) in self._fixed_helper])]
                 deck.swap(j, out)
+        # (where _settle_dependents gave a DOF's BCs to another one, its equation would be one more
+        # on the node than ccx can take: "SPC in node ... cannot be converted in MPC", exit 201)
+        moved = [k for k in moved if k in used]
+        if not moved:
+            return deck
         lines = ["** abq2ccx: helper nodes, each carrying local translations of a node with a "
                  "*TRANSFORM held by *BOUNDARY, FIXED (on the helper, as every *BOUNDARY on them): "
                  "ccx 2.23 holds the node's global component there"]
@@ -61769,7 +61870,7 @@ class _PostPasses:
                      "later *BOUNDARY, OP=NEW, which ccx 2.23 would loosen them with)"]
         lines.append("*NODE")
         lines += [f"{helper[n]}, " + ", ".join(short_real(x, 12) for x in self.geom.nodes[n])
-                  for n in helper]
+                  for n in dict.fromkeys(n for n, _ in moved)]
         lines.append("*EQUATION")
         for n, d in moved:
             lines += ["2", f"{n}, {d}, 1., {helper[n]}, {d}, -1."]
@@ -61816,6 +61917,53 @@ class _PostPasses:
                          f"results exact). Run the heat transfer step in an analysis of its own.", once=True)
         self._reduces("truss elements in a run with a *HEAT TRANSFER step (ccx's thermal setup "
                       "changes their mass)")
+
+    # what *BOUNDARY, OP=NEW does to trusses (_plan_op_new_rotations, _warn_truss_turns)
+    TRUSS_TURN_WHY = ("ccx holds each truss' turn about its own axis with a hidden boundary condition, "
+                      "which OP=NEW deletes for the rest of the run (probed: a *FREQUENCY step then "
+                      "finds modes of 0 Hz, a *BUCKLE step factors near 1)")
+
+    def _warn_truss_turns(self, blocks: List[Block], deck: EmittedDeck) -> None:
+        """Warn (reduced physics) of the steps that solve an eigenvalue problem in a model with
+        trusses after an OP=NEW that ccx acts on, which frees the trusses' turn about their axes
+        (_plan_op_new_rotations drops one that removes nothing).  The hidden SPC is one in
+        DOF 1 of type 'B': a *BASE MOTION in DOF 1 of type acceleration changes the type of
+        every SPC of that DOF, and OP=NEW then leaves it, until one of type displacement makes
+        it ordinary again (basemotions.f, boundarys.f; probed: 30.25 Hz before and after).  An
+        OP=NEW in the first step is harmless (ccx expands the trusses after reading it), and a
+        *FREQUENCY step is right where no truss has a mass (a free turn without mass is no mode)."""
+        if not self._mechanical or not any(ccx_type(t) in self._CCX_TRUSSES
+                                           for t, _ in self.geom.elements.values()):
+            return
+        freed, ordinary = 0, True
+        hit: List[int] = []
+        kinds: List[str] = []
+        for st in deck.steps:
+            acting = st.acting("BOUNDARY")
+            for c in st.cards:
+                if c is acting and ordinary and st.number > 1:
+                    freed = freed or st.number
+                elif c.keyword == "BASE MOTION" and c.param("DOF", "").strip() == "1":
+                    ordinary = c.uparam("TYPE") == "DISPLACEMENT"
+            if freed and st.proc is not None and st.proc.keyword in ("FREQUENCY", "BUCKLE"):
+                hit.append(st.number)
+                kinds.append(st.proc.keyword)
+        if hit and "BUCKLE" not in kinds:
+            opts = self._material_options(blocks)
+            if all(self._section_rho(b, opts) == (0.0, "") for b in blocks if b.keyword == "SOLID SECTION" and any(
+                    ccx_type(self.geom.elements[e][0]) in self._CCX_TRUSSES
+                    for e in self.geom.elset(b.param("ELSET") or "") if e in self.geom.elements)):
+                return
+        if not hit:
+            return
+        steps = ", ".join(map(str, hit))
+        self.report.warn(f"*BOUNDARY, OP=NEW in step {freed} of a model with truss elements: "
+                         f"{self.TRUSS_TURN_WHY}. The results of the *FREQUENCY and *BUCKLE step(s) {steps} "
+                         f"are therefore wrong, and those of modal steps that read these modes; *STATIC steps "
+                         f"are right without NLGEOM and may stop with it. Run step(s) {steps} in a deck of their own, with their boundary "
+                         f"conditions from its start and no OP=NEW.", once=True)
+        self._reduces("*FREQUENCY / *BUCKLE step after *BOUNDARY, OP=NEW in a truss model (ccx "
+                      "frees the trusses' turn about their axes)")
 
     def _truss_bc_index(self, deck: EmittedDeck) -> EmittedDeck:
         """ccx 2.23 overwrites one entry of its boundary-condition index per truss node:
@@ -62021,6 +62169,11 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # the deck's sets that _emit_set leaves unwritten, as none of their labels names a node
         # or element of the converted deck: (NSET / ELSET, upper-case name) -> why (_empty_set_lines)
         self._empty_sets: Dict[Tuple[str, str], str] = {}
+        # an *NSET, ELSET=' name -> the element sets it takes nodes from (_register_set)
+        self._nset_elsets: Dict[str, set] = {}
+        # those a line was left out for, and the surfaces that emptied so ("SURFACE", name); not a
+        # node set that is empty for want of a connector's nodes alone (_emptied_lines)
+        self._emptied_names: set = set()
         self._deck_ids: Tuple[frozenset, frozenset] = (frozenset(), frozenset())  # (summary)
         # *IMPERFECTION, FILE= (_imperfection_modes): the cards, for --run's first pass
         # (imperfection_pass), and what it found per (job, step): the modes, or why none
@@ -63448,6 +63601,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             out[at:at] = ["** abq2ccx: copies of element sets for body loads of one set on two "
                           "amplitudes in a step (ccx keeps one amplitude per set and direction)"] + \
                 [x for name, token in self._body_copy_of.items() for x in (f"*ELSET, ELSET={name}", token)]
+        out, mesh = self._empty_set_lines(out, mesh)    # before every pass that reads sets
         deck = EmittedDeck(out, mesh)
         # the post-passes number the emitted steps as the deck's: one *STEP line each, and an
         # *END STEP (close_open_steps); a pass's edits on another step's cards would mislead ccx
@@ -63492,7 +63646,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._warn_transform_bc_motion(deck)    # (likewise)
         deck = self._fixed_helper_nodes(deck)   # after every other pass that writes *BOUNDARY
         deck = self._end_base_motions(blocks, deck)     # likewise: it reads the BCs in force
-        deck = self._truss_bc_index(deck)       # after every pass that writes *BOUNDARY
+        self._warn_truss_turns(blocks, deck)    # after every pass that writes *BOUNDARY or *BASE MOTION
+        deck = self._truss_bc_index(deck)       # likewise
         self._warn_buckle_heated_base(deck)     # (the temperatures as written)
         deck = self._double_plane_buckle_loads(deck)    # after every pass that writes loads or BCs
         self._warn_buckle_springs(deck)         # (the springs as written; which steps' loads are doubled)
@@ -63507,7 +63662,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         out = self._contact_defaults(out)           # after it: the numbers as ccx reads them
         out = self._solution_layout(out)            # (the deck's state variable count, as written)
         out = self._orphan_node_lines(out)          # after every pass that writes nodes or loads
-        out = self._empty_set_lines(out)            # likewise: every card that names a set
+        out, _ = self._empty_set_lines(out)         # likewise: every card that names a set
         self._needs_224_cards(out)                  # (every card as written)
         # (an unknown keyword's own warning says it, so alone it gets no summary besides)
         if any(not what.startswith("unknown keyword *") for what in self.reduced_physics):

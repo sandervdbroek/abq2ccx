@@ -9,6 +9,62 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Truss models with `*BOUNDARY, OP=NEW`.** A step that gave its supports again with `OP=NEW` made
+  later natural frequencies of a truss model zero and its buckling factors close to 1, without a
+  message. Where `OP=NEW` removes nothing it is now left out, and the results are those of the deck
+  without it; where it does release a support, the wrong steps are named and flagged. (With or
+  without `OP=NEW`, CalculiX lets a slender truss buckle as a column, far below the load at which
+  the frame itself does.)
+* **Cards on empty sets no longer do harm.** A boundary condition or load on a set without members is
+  left out as before, but it could keep the converter from repairing the rest of the deck: wrong
+  prescribed displacements beside trusses, equations missed after `OP=NEW`, a crash of CalculiX
+  after a `*BUCKLE` step. A `*MODEL CHANGE` for a contact pair whose surface is empty is left out too.
+* **The order of equations matters less.** Boundary conditions on nodes that several `*EQUATION`s
+  tie together could be lost, or stop CalculiX, depending on the order in which the equations and
+  their terms are written.
+* **Faster conversion** of large models with equations and boundary conditions on nodes with a
+  `*TRANSFORM`: 3.4 s for 22 s at 60,000 nodes.
+
+### Details
+
+* **`*BOUNDARY, OP=NEW` in truss models** (`T2D2`, `T3D2`, `T3D3`). ccx holds each truss' turn about
+  its axis with a boundary condition of its own, which `OP=NEW` deletes for the rest of the run. An
+  `OP=NEW` that re-specifies every condition in effect is dropped (noted), the converter's own after
+  a perturbation step too. Rotations held on nodes that only trusses use (`ENCASTRE`, `XSYMM`, DOFs
+  4 to 6) do not count: the converter writes none there. One that releases a condition stays, and `*FREQUENCY` and `*BUCKLE` steps
+  from it on are warned and flagged as reduced physics (a `*FREQUENCY` step not where the trusses
+  have no density). A braced post: 0.5033 and 10.066 Hz and a factor of 8.996 (by hand 0.5033,
+  10.066 and 9), before 0, 0.01 Hz and 0.97. Some truss models with several `NLGEOM` steps that
+  stopped (exit 201) now run. The same after a
+  `*BASE MOTION` (unless an `OP=NEW` behind it changes which DOFs are held: then all stay), where such an `OP=NEW` also left the static steps after it to round-off (flagged): they
+  now equal an exact pin-jointed solution. Checks `truss_op_new`, `ssd_load_case`.
+* **Lines on empty sets** (`*BOUNDARY`, `*CLOAD`, `*DLOAD`, ...) leave the converted deck before the
+  passes that repair it, not after them. Beside trusses a later step's prescribed displacement came
+  out 0.001 for 0.003; on a `*TRANSFORM` node an equation was missed after `OP=NEW` (flagged, without
+  need); a zero body load written on the empty set was lost and ccx aborted after the `*BUCKLE` step
+  (exit 250). A step whose only loads are on empty sets is no longer counted as loaded. A node set
+  filled from connector elements (`*NSET, ELSET=`) is not empty in Abaqus: loads and conditions on
+  it are still lost, now with a warning that says so and flagged as reduced physics. Check
+  `empty_set_lines_first`.
+* **`*MODEL CHANGE, TYPE=CONTACT PAIR`** on a pair whose surface is left out for want of members goes
+  with it; ccx stopped ("contact pair does not exist").
+* **Conditions on `*EQUATION` DOFs.** Where every DOF of an equation has a condition in some step, a
+  condition moves to another DOF of it. That DOF may now be freed in its turn by a later equation,
+  and takes both conditions on; before, the first one was lost silently (a displacement 2.4e-2 off,
+  the largest 1e-2) or ccx stopped with "dependent side of a MPC and a SPC" (exit 201). 6 of 3000
+  random decks had it. Check `equation_conditions_settled`.
+* **Conditions on `*TRANSFORM` nodes with equations, before an `OP=NEW`.** The exact form (a helper
+  node) is no longer refused where two equations have the same first term on the node (flagged
+  before, an equation off by two thirds of the largest displacement), and gets no equation where the
+  condition has moved elsewhere (ccx stopped: "SPC in node ... cannot be converted in MPC"). Same check.
+* The highest node number is read once for all helper nodes.
+* `docs/architecture.md` lists the passes over the converted deck, in order and with the reason for
+  it. A new test runs each of them again on the finished deck, where it must change nothing.
+
 ## 1.9.0 (December 2026)
 
 ### Overview

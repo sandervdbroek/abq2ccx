@@ -2328,11 +2328,13 @@ def ssd_load_case_checks(ccx, env, tmp):
     step whose OP=NEW gives the same supports before that static step, which moves one of them (the *FREQUENCY step must end
     the acceleration: in the static step it is too late for the last base motion).  And the bar's *BUCKLE
     factor right after a base motion on a TIME=TOTAL TIME amplitude, in which all of it moves: flagged, but right as the
-    cards stand (supports at 0 would leave the body moving).  Trusses are flagged too, and only their cards are checked: the steps after the base motion must be as
-    without it (an acceleration of 0 there would keep the supports from the 0.03).  An OP=NEW leaves trusses free to turn,
-    in more ways after a displacement, and round-off decides what ccx makes of that: on macOS this deck is right, but up
-    to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve it, though it did
-    solve the deck without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
+    cards stand (supports at 0 would leave the body moving).  On trusses an OP=NEW that gives every support again is
+    left out, with and without the base motion, and the steps after it must be as without that motion.  One that
+    releases a support stays and is flagged, and only the cards are checked there: the steps after the base motion must be as
+    without it (an acceleration of 0 there would keep the supports from the 0.03).  That OP=NEW leaves trusses free to turn,
+    in more ways after a displacement, and round-off decides what ccx makes of that: with such an OP=NEW a deck was right on
+    macOS, but up to 3E12 times off with its trusses in another order, and on Linux and Windows ccx did not solve it, though
+    it did solve the deck without the base motion.  The row says what it did with each.  A *STEADY STATE DYNAMICS, DIRECT step (no
     ccx counterpart) must stop ccx, flagged, rather than run ccx's modal form.  Returns the number of failures."""
     did = {}                                            # tag -> what ccx did with its deck
     hz = {}                                             # tag -> *FREQUENCY step -> its natural frequencies
@@ -2453,7 +2455,15 @@ def ssd_load_case_checks(ccx, env, tmp):
                   ("acceleration",), 1, []))
     held = SSD_TRUSSES[SSD_TRUSSES.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
     load = "*CLOAD\n5, 3, 1.\n"
-    cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", SSD_TRUSSES + freq + end, swing,
+    # (the trusses in an order in which ccx is 2 % off with that OP=NEW, on macOS)
+    listed = SSD_TRUSSES[SSD_TRUSSES.index("1, 1, 5\n"):SSD_TRUSSES.index("*NSET, NSET=NP")]
+    mixed = SSD_TRUSSES.replace(listed, "".join(f"{k}, {ends}\n" for k, ends in enumerate(
+        ("3, 6", "5, 6", "3, 5", "1, 6", "1, 5", "4, 5", "2, 5", "2, 6"), 1)))
+    cases.append(("trusses_op_new_", "trusses", "a force's, a static step with OP=NEW and one to 0.03", mixed + freq + end, swing,
+                  swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
+                  ("displacement", "acceleration"), 2, []))
+    cases.append(("trusses_release_", "trusses", "a force's, a static step with OP=NEW that releases a support and one to 0.03",
+                  SSD_TRUSSES + "6, 1, 1\n" + freq + end, swing,
                   swing.format(load) + static.format(held + load + out) + static.format("*BOUNDARY\n5, 2, 2, 0.03\n" + out),
                   ("displacement",), 2, outlasts))
     cases.append(("body_total_time_buckle_", "a bar of C3D8 held at a rigid body at its end, AMPLITUDE on the total time", "a *BUCKLE step",
@@ -2463,7 +2473,7 @@ def ssd_load_case_checks(ccx, env, tmp):
     for tag, given, then, start, block, later, kinds, dof, flags in cases:
         ref, _, _, plain = ssd_blocks(start + later, f"{tag}no_base_motion")
         ref = ref[:later.count("*NODE PRINT") or 1]     # (a *NODE PRINT card holds in the steps after it too)
-        buckle, loose = "BUCKLE" in later, tag.startswith("trusses")
+        buckle, loose = "BUCKLE" in later, tag.startswith("trusses_release")
         for kind in kinds:
             got, reduced, _, text = ssd_blocks(start + block.format(f"*BASE MOTION, DOF={dof}, AMPLITUDE=ONE, TYPE={kind.upper()}\n") +
                                                later, f"base_{tag}{kind}")
@@ -27741,6 +27751,160 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_printed_values (a ring pulled by 10): RF {dat:.6g} in the .dat, times 180 "
           f"{180 * dat:.6g}; the digest {whole:.6g}")
     return failures + (not ok)
+
+
+def truss_turn_deck(typ="T3D2", release=False, density=1.0e-3, eigen=("FREQUENCY", "BUCKLE")):
+    """A post (area 0.04) braced at its top by a bar (0.0001), both 1 long, a mass of 1 at the top: a *STATIC step under 1 on
+    the post, then the ``eigen`` steps with every BC given again under *BOUNDARY, OP=NEW (``release``: the first step holds the
+    top sideways besides).  By hand: E A / L = 10 of the brace and 4000 of the post on the mass, the post tips over under 10."""
+    z = "" if typ == "T2D2" else ", 0."
+    bc = "1, 1, 2\n3, 1, 2\n" + ("" if typ == "T2D2" else "ALLN, 3, 3\n")
+    text = f"*NODE, NSET=ALLN\n1, 0., 0.{z}\n2, 0., 1.{z}\n3, 1., 1.{z}\n*ELEMENT, TYPE={typ}, ELSET=POST\n1, 1, 2\n" \
+        f"*ELEMENT, TYPE={typ}, ELSET=BRACE\n2, 2, 3\n*ELEMENT, TYPE=MASS, ELSET=TOPM\n3, 2\n*MASS, ELSET=TOPM\n1.\n" \
+        "*SOLID SECTION, ELSET=POST, MATERIAL=M\n0.04\n*SOLID SECTION, ELSET=BRACE, MATERIAL=M\n0.0001\n*MATERIAL, NAME=M\n" \
+        "*ELASTIC\n100000., 0.3\n" + (f"*DENSITY\n{density}\n" if density else "") + \
+        "*BOUNDARY\n" + bc + "2, 1, 1\n" * release + "*STEP\n*STATIC\n*CLOAD\n2, 2, -1.\n*END STEP\n"
+    for proc in eigen:
+        load = "*CLOAD, OP=NEW\n2, 2, -1.\n" if proc == "BUCKLE" else ""
+        text += f"*STEP\n*{proc}\n{1 if load else 2}\n*BOUNDARY, OP=NEW\n{bc}{load}*END STEP\n"
+    return text
+
+
+@check("truss_op_new", "a braced truss post whose *FREQUENCY and *BUCKLE steps give every support again under *BOUNDARY, OP=NEW, "
+       "which frees the trusses' turn about their axes in ccx: OP=NEW dropped, frequencies and factor by hand; a step that does "
+       "release a support is flagged")
+def check_truss_op_new(ccx, env, tmp, shared):
+    def flags(tag):
+        _, conv = convert(os.path.join(tmp, f"{tag}_src.inp"), os.path.join(tmp, f"{tag}_again.inp"))
+        return [r for r in conv.reduced_physics if "OP=NEW in a truss model" in r]
+
+    def solve(typ):
+        tag = f"truss_op_new_{typ}"
+        got = shared["review_run"](truss_turn_deck(typ), tag, lambda dat: [dat_eigen_table(dat, t) for t in (
+            "E I G E N V A L U E   O U T P U T", "B U C K L I N G   F A C T O R   O U T P U T")])
+        return got, flags(tag)
+    want = [math.sqrt(10.0) / (2 * math.pi), math.sqrt(4000.0) / (2 * math.pi), 9.0]    # (10 less the preload of 1)
+    bad, text = 0, []
+    for typ in ("T3D2", "T2D2"):
+        got, flagged = solve(typ)
+        got = [x for rows in got or [] for x in rows]
+        err = max((abs(a / b - 1) for a, b in zip(got, want)), default=math.inf) if len(got) == 3 else math.inf
+        bad += err > 1e-3 or bool(flagged)
+        text.append(f"{typ} {', '.join(f'{x:.5g}' for x in got)} (within {err:.1e})")
+    with open(os.path.join(tmp, "truss_op_new_release_src.inp"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(truss_turn_deck(release=True))
+    flagged = len(flags("truss_op_new_release")) == 1       # (not run: the model has lost a condition)
+    bad += not flagged
+    print(f"{'FAIL' if bad else 'PASS'}  truss_op_new: by hand {', '.join(f'{x:.5g}' for x in want)} (two frequencies, the buckling "
+          f"factor); {'; '.join(text)}; with a support released {'flagged' if flagged else 'NOT flagged'}")
+    return 1 if bad else 0
+
+
+def settle_deck(eqs, holds, frame=""):
+    """Two C3D8 in a row (nodes 1, 4, 7, 10 clamped) with the *EQUATIONs ``eqs`` ([(node, DOF, coefficient), ...]) and a
+    *STATIC step with *BOUNDARY, OP=NEW for each entry of ``holds`` (its BC lines); ``frame``: the node with a *TRANSFORM."""
+    nodes = [(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1, 2)]
+    text = "*NODE\n" + "".join(f"{i}, {x}, {y}, {z}\n" for i, (x, y, z) in enumerate(nodes, 1)) + \
+        "*ELEMENT, TYPE=C3D8, ELSET=EALL\n1, 1, 2, 5, 4, 7, 8, 11, 10\n2, 2, 3, 6, 5, 8, 9, 12, 11\n" \
+        "*NSET, NSET=FREE\n2, 3, 5, 6, 8, 9, 11, 12\n*SOLID SECTION, ELSET=EALL, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n210000., 0.3\n"
+    if frame:
+        text += f"*NSET, NSET=TURNED\n{frame}\n*TRANSFORM, NSET=TURNED\n0.8, 0.6, 0., -0.6, 0.8, 0.\n"
+    for eq in eqs:
+        text += f"*EQUATION\n{len(eq)}\n" + ", ".join(f"{n}, {d}, {c}" for n, d, c in eq) + "\n"
+    for s, hold in enumerate(holds, 1):
+        text += "*STEP\n*STATIC\n1., 1.\n*BOUNDARY" + ", OP=NEW" * (s > 1) + "\n1, 1, 3\n4, 1, 3\n7, 1, 3\n10, 1, 3\n" + \
+            "".join(f"{x}\n" for x in hold) + f"*CLOAD, OP=NEW\n5, 1, {100 * s}.\n11, 1, -{200 * s}.\n6, 3, 300.\n8, 2, 150.\n" \
+            "*NODE PRINT, NSET=FREE, GLOBAL=YES\nU\n*END STEP\n"
+    return text
+
+
+GHOST_KINDS = ("truss", "helper", "gravity", "contact")
+
+
+def ghost_deck(kind, ghost=True):
+    """settle_deck's cubes with a card on an empty set (``ghost``), and what a post-pass has to do for each ``kind``: "truss"
+    (trusses beside them, a later step's BCs on DOFs held in step 1), "helper" (a *TRANSFORM node with a BC and an equation before an
+    OP=NEW), "gravity" (a *BUCKLE step after a body load), "contact" (a *MODEL CHANGE on a pair of an emptied surface)."""
+    def pull(x):
+        return [f"{n}, 1, 1, {x}" for n in (3, 6, 9, 12)] + [f"{n}, 2, 3" for n in (3, 6, 9, 12)]
+    sets = "*NSET, NSET=GHOST, GENERATE\n900, 910, 1\n*ELSET, ELSET=EGHOST, GENERATE\n900, 910, 1\n" if ghost else ""
+    line = "*BOUNDARY\nGHOST, 1, 3\n" if ghost else ""
+    if kind == "truss":
+        text = settle_deck([], [pull(0.001), pull(0.003)]).replace(", OP=NEW\n1, 1, 3", "\n1, 1, 3")
+        bars = "*NODE\n101, 0., 3., 0.\n102, 1., 3., 0.\n103, 2., 3., 0.\n104, 3., 3., 0.\n*ELEMENT, TYPE=T3D2, ELSET=BARS\n" \
+            "101, 101, 102\n102, 102, 103\n103, 103, 104\n*SOLID SECTION, ELSET=BARS, MATERIAL=M\n0.01\n"
+        line = bars + "*BOUNDARY\n" + "".join(f"{n}, 1, 3\n" for n in (101, 102, 103, 104)) + line
+    elif kind == "helper":
+        text = settle_deck([[(9, 1, 1.0), (12, 1, -1.0)]], [["12, 2, 2, 0.001"], ["12, 1, 1, 0.001"]], "12")
+    else:
+        text = settle_deck([], [[], []])
+        if kind == "gravity":
+            line = "*DENSITY\n7.8E-9\n"
+            head, first, second = text.split("*STEP\n")
+            first = first.replace("*NODE PRINT", "*DLOAD\nEALL, GRAV, 9810., 0., 0., -1.\n" + "EGHOST, GRAV, 9810., 0., 0., -1.\n" * ghost +
+                                  "*NODE PRINT")
+            text = "*STEP\n".join([head, first, second.replace("*STATIC\n1., 1.", "*BUCKLE\n2")])
+        else:
+            sets += "*ELSET, ELSET=LEFT\n1\n*SURFACE, NAME=SL\nLEFT, S2\n*SURFACE INTERACTION, NAME=INT\n*SURFACE BEHAVIOR, " \
+                "PRESSURE-OVERCLOSURE=HARD\n"
+            line = "*SURFACE, NAME=SG\nEGHOST, S1\n*CONTACT PAIR, INTERACTION=INT, TYPE=SURFACE TO SURFACE\nSG, SL\n" * ghost
+            text = text.replace("*CLOAD", "*MODEL CHANGE, TYPE=CONTACT PAIR, REMOVE\nSG, SL\n*CLOAD" if ghost else "*CLOAD", 1)
+    return text.replace("*SOLID SECTION", sets + "*SOLID SECTION", 1).replace("*STEP\n", line + "*STEP\n", 1)
+
+
+def settle_cases():
+    """name -> (deck, the same model without what the equations' order or their BCs did to it, on settle_deck)."""
+    def zero(*dofs):
+        return [f"{n}, {d}, {d}" for n, d in dofs]
+    first, others = (12, 3), [(9, 3), (6, 2), (3, 1)]
+    ties = [[(12, 2, 1.0), (5, 2, -1.0)], [(12, 2, 1.0), (5, 3, 2.0)]]
+    moves = [["12, 1, 1, 0.001"], ["12, 1, 1, 0.002"]]
+    pair = [[(12, 3, 1.0), (5, 2, -1.0)], [(12, 3, 1.0), (11, 3, -1.0)]]
+    return {
+        # one DOF tied to three, one of them held in each step: a condition passed on twice
+        "chain": (settle_deck([[(*first, 1.0), (*k, -1.0)] for k in others],
+                              [zero(others[0]), zero(others[1]), ["3, 1, 1, 0.001"]]),
+                  settle_deck([], [zero(first, *others)] * 2 + [[x + ", 0.001" for x in zero(first, *others)]])),
+        # two equations with one first term on a *TRANSFORM node; the second one's terms the other way round
+        "shared": (settle_deck(ties, moves, "12"), settle_deck([ties[0], ties[1][::-1]], moves, "12")),
+        # the condition of a *TRANSFORM node goes to the equation's other end
+        "unused": (settle_deck(pair, [zero((5, 2), (11, 3)), zero((5, 2))], "11"),
+                   settle_deck([], [zero((5, 2), (11, 3), (12, 3))] * 2, "11"))}
+
+
+def twin_check(name, cases, tmp, shared, count=2):
+    """Each deck of ``cases`` (name -> (deck, twin)) solved, without reduced physics, with its twin's displacements (and factors)."""
+    bad, text = 0, []
+    for kind, decks in cases.items():
+        runs = [shared["review_run"](t, f"{name}_{kind}{k}", lambda p: dat_node_blocks(p) + [
+            {0: rows} for rows in [dat_eigen_table(p, "B U C K L I N G   F A C T O R   O U T P U T")] if rows])
+                for k, t in enumerate(decks)]
+        _, conv = convert(os.path.join(tmp, f"{name}_{kind}0_src.inp"), os.path.join(tmp, f"{name}_{kind}_again.inp"))
+        if None in runs or conv.reduced_physics:
+            print(f"FAIL  {name}: {kind} does not solve, or is flagged ({'; '.join(conv.reduced_physics)})")
+            bad += 1
+            continue
+        got, ref = runs
+        errs = [max(abs(a - b) for n, v in r.items() for a, b in zip(g.get(n, [math.inf] * len(v)), v)) /
+                max(abs(x) for v in r.values() for x in v) for g, r in zip(got, ref)]
+        ok = len(got) == len(ref) >= count and max(errs) < 1e-5
+        bad += not ok
+        text.append(f"{kind} {max(errs, default=math.inf):.1e}")
+    print(f"{'FAIL' if bad else 'PASS'}  {name}: the largest difference from the twin deck, of the largest value: {', '.join(text)}")
+    return 1 if bad else 0
+
+
+@check("equation_conditions_settled", "conditions on *EQUATION DOFs whatever the equations' order: one passed on twice, one on a "
+       "*TRANSFORM node with two equations of one first term before an OP=NEW, one that leaves its node, each vs a twin deck")
+def check_equation_conditions_settled(ccx, env, tmp, shared):
+    return twin_check("equation_conditions_settled", settle_cases(), tmp, shared)
+
+
+@check("empty_set_lines_first", "a line on an empty node set, element set or surface keeps no post-pass from its work: trusses with a "
+       "later step's displacements, a *TRANSFORM node before an OP=NEW, a *BUCKLE step after gravity, a *MODEL CHANGE, each vs the "
+       "deck without the line")
+def check_empty_set_lines_first(ccx, env, tmp, shared):
+    return twin_check("empty_set_lines_first", {k: (ghost_deck(k), ghost_deck(k, False)) for k in GHOST_KINDS}, tmp, shared)
 
 
 @check("other_decks", "other decks: confirm they are accepted and solve")

@@ -73,20 +73,55 @@ emit_geometry()  +  emit_other()     Pass B: write nodes/elements/sets from the 
                                              then translate the remaining blocks in order
         │
         ▼
-Converter._settle_dependents()   choose each *EQUATION's eliminated (first) term against the
-                                 BCs and ccx's own dependents — on a transformed node where ccx
-                                 can turn it into a global DOF; drop redundant equations
-Converter._restore_base_states()   a general step after linear perturbation steps starts with
-                                   the last general step's loads, BCs and temperatures given
-                                   again (_plan_base_restore: where its *BOUNDARY needs OP=NEW)
-Converter._keep_body_loads()   a zero GRAV line in a step that would hold no body load after
-                               one did (*BUCKLE drops them; ccx 2.23 aborts after such a step)
-Converter._audit_loads()     load audit: step_load_audit() on the Abaqus blocks and on the
-                             output; a step loaded there but not here is warned
+the post-passes              read and mend the converted deck, in a fixed order (table below)
 ```
 
 `Converter.convert(blocks)` runs the whole thing and returns the output as a
 `list[str]`. `main()` wraps it with file I/O and the report.
+
+## The post-passes
+
+`_convert()` writes the deck once (`emit_geometry()`, `emit_other()`) and then runs the passes
+below over it, in this order. A pass takes an `EmittedDeck` (the converted text, parsed) and
+returns it, edited or not; the last ones work on the lines of the text. Checks that only warn
+(`_warn_*`, `_note_*`) stand between them where the cards they read are final. The order
+matters: each row says what the pass needs from the ones before it.
+
+| Pass | What it does | Why there |
+|---|---|---|
+| `_empty_set_lines` | leaves out lines and cards on sets and surfaces without members | first: a later pass takes a set it cannot resolve for a condition or load it does not know. Again at the end |
+| `_drop_zero_terms` | equations without the zero coefficients ccx stops on | before every pass that reads equations |
+| `_drop_inactive_bcs` | takes the conditions off DOFs a constraint eliminates, as Abaqus ignores them | before every pass that reads conditions |
+| `_plan_fixed_helpers` | plans helper nodes for conditions on `*TRANSFORM` nodes (written by `_fixed_helper_nodes`) | before the equations are settled and before the restore, which asks for the plan |
+| `_hold_free_turns` | holds rotations that nothing decides | before the equations are settled |
+| `_settle_dependents` | chooses each equation's eliminated (first) term against the conditions and ccx's own dependents, on a transformed node where ccx can turn it into a global DOF; moves or drops conditions on it; drops redundant equations | every later pass reads the equations as ccx gets them |
+| `_hold_tied_masses` | holds or springs nodes of `MASS` elements that equations tie | needs the final equations |
+| `_unread_body_surfaces` | drops node surfaces no card reads that stop ccx | |
+| `_restore_base_states` | a general step after perturbation steps gets the last general step's loads, conditions and temperatures again (`_plan_base_restore`) | needs the settled conditions |
+| `_buckle_displacements` | a `*BUCKLE` step's prescribed displacements | after the conditions the restore gives back |
+| `_modal_own_loads` | a `*MODAL DYNAMIC` step gets its own loads only | after the loads the restore gives back |
+| `_clear_body_forces` | ends body forces that ccx keeps after a `*DLOAD, OP=NEW` | after every pass that writes that card |
+| `_keep_body_loads` | a zero GRAV line in a step that would hold no body load after one did (ccx aborts) | after the restore, which gives body loads too |
+| `_no_analysis_segfaults` | a stopping step without its procedure where ccx would crash | |
+| `_audit_loads` | the load audit: a step loaded in the Abaqus deck but not here is warned (`step_load_audit()` on both) | after the passes that write loads |
+| `_hold_knot_drilling`, `_hold_plane_springs` | hold DOFs without stiffness: a knot's turn about the shell normal, DOF 3 of a plane model's spring nodes | after the passes that write conditions and equations |
+| `_initial_gradients_back` | gives a shell's or beam's initial temperature gradient again | after the audit: it is no load |
+| `_table_temperatures` | initial temperatures for materials tabulated over temperature | before `_mechanical_run_type`, which reads them |
+| `_shift_total_time` | shifts total-time amplitudes past the time ccx counts for perturbation steps | after every pass that writes load cards |
+| `_fixed_helper_nodes` | moves the planned conditions to their helper nodes | after the passes above that write `*BOUNDARY` |
+| `_end_base_motions` | ends each `*BASE MOTION` with its step | reads the conditions in force |
+| `_truss_bc_index` | equations that keep ccx's truss nodes from overwriting its index of conditions | after every pass that writes `*BOUNDARY` |
+| `_double_plane_buckle_loads` | doubles a `*BUCKLE` step's loads on plane elements | after every pass that writes loads or conditions |
+| `_ring_springs` | springs and dashpots of an axisymmetric model for ccx's sector | after every pass that writes springs |
+| `_prefixed_material_names`, `_mohr_coulomb_last` | rename and move material cards that ccx would mix up | after every pass that writes material cards |
+| `_mechanical_run_type` | a procedure card that makes ccx set the run up as mechanical | last on the deck: it stands ahead of a step's own card |
+| `_short_fields`, `_contact_defaults`, `_solution_layout`, `_orphan_node_lines`, `_empty_set_lines` | number widths, contact constants, the layout of initial state variables, lines on missing nodes and on sets a pass left without members | on the finished text |
+
+A pass that is run again on the finished deck must change nothing. A pass that would has seen
+another deck than the one ccx gets: a later pass undid its work, or it stands too early or too
+late. `test_post_passes_leave_the_finished_deck_alone` checks this on the examples and on one deck
+per fault found so; it takes the passes from the source of `_convert()`, so a new one is covered
+by itself. (`_truss_bc_index` adds cards on every run by design; it has to stay idle where it was.)
 
 ## Data model
 
@@ -387,7 +422,7 @@ line in the changelog's "Unreleased" overview and an entry in its details.
 
 ## Releasing
 
-Between releases `main` carries a `.devN` version (`1.8.2.dev0`). To release, set
+Between releases `main` carries a `.devN` version (`1.9.1.dev0`). To release, set
 `__version__` and the changelog heading (the version's section opens with an overview in
 plain language, then the detailed entries: see the top of the changelog), then publish a GitHub
 release tagged `v` + `__version__` (`v1.2.0`) with that section as its notes.
