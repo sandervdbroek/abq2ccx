@@ -480,7 +480,7 @@ does (single ccx defects and the differences between 2.23 and 2.24 among them).
 - `abaqus_hydro_level`: a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: reference case hydro\_zero\_level (Abaqus 2026: 0.11383545 and 0.030502117) on springs, walls of six element types
 - `abaqus_printed_values`: reactions and stresses that ccx prints otherwise than Abaqus 2026 for the same solution, as the output reference and the --run digest say: reference cases rf\_loaded\_support (4, 2, 2, 2) and stress\_after\_rotation (S11, S22 swapped with an \*ORIENTATION), and the .dat's 2 degree sector
 - `truss_op_new`: a braced truss post whose \*FREQUENCY and \*BUCKLE steps give every support again under \*BOUNDARY, OP=NEW, which frees the trusses' turn about their axes in ccx: OP=NEW dropped, frequencies and factor by hand; a step that does release a support is flagged
-- `equation_conditions_settled`: conditions on \*EQUATION DOFs whatever the equations' order: one passed on twice, vs a twin deck
+- `equation_conditions_settled`: conditions on \*EQUATION DOFs whatever the equations' order: one passed on twice, one on a \*TRANSFORM node with two equations of one first term before an OP=NEW, one that leaves its node, each vs a twin deck
 - `empty_set_lines_first`: a line on an empty node set, element set or surface keeps no post-pass from its work: trusses with a later step's displacements, a \*TRANSFORM node before an OP=NEW, a \*BUCKLE step after gravity, a \*MODEL CHANGE, each vs the deck without the line
 - `other_decks`: other decks: confirm they are accepted and solve
 

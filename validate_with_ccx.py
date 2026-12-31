@@ -27847,11 +27847,19 @@ def settle_cases():
     def zero(*dofs):
         return [f"{n}, {d}, {d}" for n, d in dofs]
     first, others = (12, 3), [(9, 3), (6, 2), (3, 1)]
+    ties = [[(12, 2, 1.0), (5, 2, -1.0)], [(12, 2, 1.0), (5, 3, 2.0)]]
+    moves = [["12, 1, 1, 0.001"], ["12, 1, 1, 0.002"]]
+    pair = [[(12, 3, 1.0), (5, 2, -1.0)], [(12, 3, 1.0), (11, 3, -1.0)]]
     return {
         # one DOF tied to three, one of them held in each step: a condition passed on twice
         "chain": (settle_deck([[(*first, 1.0), (*k, -1.0)] for k in others],
                               [zero(others[0]), zero(others[1]), ["3, 1, 1, 0.001"]]),
-                  settle_deck([], [zero(first, *others)] * 2 + [[x + ", 0.001" for x in zero(first, *others)]]))}
+                  settle_deck([], [zero(first, *others)] * 2 + [[x + ", 0.001" for x in zero(first, *others)]])),
+        # two equations with one first term on a *TRANSFORM node; the second one's terms the other way round
+        "shared": (settle_deck(ties, moves, "12"), settle_deck([ties[0], ties[1][::-1]], moves, "12")),
+        # the condition of a *TRANSFORM node goes to the equation's other end
+        "unused": (settle_deck(pair, [zero((5, 2), (11, 3)), zero((5, 2))], "11"),
+                   settle_deck([], [zero((5, 2), (11, 3), (12, 3))] * 2, "11"))}
 
 
 def twin_check(name, cases, tmp, shared, count=2):
@@ -27876,8 +27884,8 @@ def twin_check(name, cases, tmp, shared, count=2):
     return 1 if bad else 0
 
 
-@check("equation_conditions_settled", "conditions on *EQUATION DOFs whatever the equations' order: one passed on twice, "
-       "vs a twin deck")
+@check("equation_conditions_settled", "conditions on *EQUATION DOFs whatever the equations' order: one passed on twice, one on a "
+       "*TRANSFORM node with two equations of one first term before an OP=NEW, one that leaves its node, each vs a twin deck")
 def check_equation_conditions_settled(ccx, env, tmp, shared):
     return twin_check("equation_conditions_settled", settle_cases(), tmp, shared)
 

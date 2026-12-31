@@ -51,6 +51,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   and takes both conditions on; before, the first one was lost silently (a displacement 2.4e-2 off,
   the largest 1e-2) or ccx stopped with "dependent side of a MPC and a SPC" (exit 201). 6 of 3000
   random decks had it. Check `equation_conditions_settled`.
+* **Conditions on `*TRANSFORM` nodes with equations, before an `OP=NEW`.** The exact form (a helper
+  node) is no longer refused where two equations have the same first term on the node (flagged
+  before, an equation off by two thirds of the largest displacement), and gets no equation where the
+  condition has moved elsewhere (ccx stopped: "SPC in node ... cannot be converted in MPC"). Same check.
 * The highest node number is read once for all helper nodes.
 
 ## 1.9.0 (December 2026)

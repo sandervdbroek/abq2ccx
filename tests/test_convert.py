@@ -42200,6 +42200,18 @@ def test_conditions_on_equation_dofs_passed_on_twice():
     assert "\n3, 1, 1, 0.001\n" in _step(body, 3)
 
 
+def test_helper_nodes_whatever_the_equations_first_terms():
+    # two equations with one first term on the node eliminate it once, so its BC finds a DOF for its helper's equation
+    import validate_with_ccx as V
+    cases = V.settle_cases()
+    for text in cases["shared"]:
+        body, conv, _ = convert_str(text)
+        assert "\n12, 1, 1., 13, 1, -1.\n" in body and "\n13, 1, 1, 0.002\n" in _step(body, 2) and not conv.reduced_physics
+    # a helper no BC is left for gets no equation: ccx stops where the node has no DOF left for it
+    body, conv, _ = convert_str(cases["unused"][0])
+    assert "helper nodes, each carrying" not in body and not conv.reduced_physics
+
+
 def test_helper_nodes_are_numbered_from_one_reading():
     # the highest node number is read once, not for each helper node (22 s for 60,000 nodes)
     import validate_with_ccx as V

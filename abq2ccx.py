@@ -61665,10 +61665,11 @@ class _PostPasses:
                              g not in taken and abs(ax[d - 1][g - 1]) >= 1e-5), None)
             # (the deck's own, read before; one whose first term has a BC gets another there:
             # _settle_dependents.  So does a twin's row, whose three rows took every DOF of the
-            # node and left the tie of a transformed master node loose after an OP=NEW)
-            for _, terms in eqs if n not in why else ():
-                if terms[0][0] == n and 1 <= terms[0][1] <= 3 and terms[0][1] not in held[n]:
-                    taken.add(pick(terms[0][1]))
+            # node and left the tie of a transformed master node loose after an OP=NEW.  And of
+            # several equations with one first term all but one get another there)
+            for d in dict.fromkeys(terms[0][1] for _, terms in eqs if terms[0][0] == n) if n not in why else ():
+                if 1 <= d <= 3 and d not in held[n]:
+                    taken.add(pick(d))
             for d in sorted(held[n]) if n not in why else ():
                 g = pick(d)
                 if g is None:
@@ -61796,6 +61797,7 @@ class _PostPasses:
         sets = self._mesh_sets.read(deck)
         top = self._emitted_top_node(deck)      # (once: it reads every *NODE card)
         helper = {n: top + 1 + i for i, n in enumerate(sorted({n for n, _ in moved}))}
+        used: set = set()                       # the DOFs a line was moved off
         for c in deck.cards:
             if c.keyword != "BOUNDARY":
                 continue
@@ -61810,6 +61812,7 @@ class _PostPasses:
                 ds = [d for d in range(lo, hi + 1) if any((m, d) in self._fixed_helper for m in ns)]
                 if not ds:
                     continue
+                used.update((m, d) for m in ns for d in ds)
                 tail = f[3:]
                 out = [", ".join([f[0], str(a), str(b)] + tail)
                        for a, b in dof_runs([d for d in range(lo, hi + 1) if d not in ds])]
@@ -61819,6 +61822,11 @@ class _PostPasses:
                     out += [", ".join([str(helper[m]), str(a), str(b)] + tail)
                             for a, b in dof_runs([d for d in ds if (m, d) in self._fixed_helper])]
                 deck.swap(j, out)
+        # (where _settle_dependents gave a DOF's BCs to another one, its equation would be one more
+        # on the node than ccx can take: "SPC in node ... cannot be converted in MPC", exit 201)
+        moved = [k for k in moved if k in used]
+        if not moved:
+            return deck
         lines = ["** abq2ccx: helper nodes, each carrying local translations of a node with a "
                  "*TRANSFORM held by *BOUNDARY, FIXED (on the helper, as every *BOUNDARY on them): "
                  "ccx 2.23 holds the node's global component there"]
@@ -61828,7 +61836,7 @@ class _PostPasses:
                      "later *BOUNDARY, OP=NEW, which ccx 2.23 would loosen them with)"]
         lines.append("*NODE")
         lines += [f"{helper[n]}, " + ", ".join(short_real(x, 12) for x in self.geom.nodes[n])
-                  for n in helper]
+                  for n in dict.fromkeys(n for n, _ in moved)]
         lines.append("*EQUATION")
         for n, d in moved:
             lines += ["2", f"{n}, {d}, 1., {helper[n]}, {d}, -1."]
