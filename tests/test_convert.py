@@ -42107,6 +42107,63 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+_CUBES = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+          "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, 1., 0., 1.\n13, 1., 1., 1.\n14, 0., 1., 1.\n"
+          "15, 0., 0., 2.\n16, 1., 0., 2.\n17, 1., 1., 2.\n18, 0., 1., 2.\n"
+          "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+          "*SOLID SECTION, ELSET=E, MATERIAL=M\n")
+
+
+def _cubes_part(part="", assembly="", step="", place=""):
+    """Two cubes one on the other (nodes 5-8 and 11-14 at one place), not joined, as part P with
+    instance I1; ``part`` / ``assembly``: more cards of them, ``place``: the instance's data."""
+    return (f"*PART, NAME=P\n{_CUBES}{part}*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n{place}"
+            f"*END INSTANCE\n{assembly}*END ASSEMBLY\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n"
+            f"*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\n{step}*END STEP\n")
+
+
+def _cards(body, keyword):
+    """The data lines after each ``*keyword`` card of ``body``, without blanks."""
+    out, on = [], False
+    for ln in body.splitlines():
+        if ln.startswith("*"):
+            on = ln.upper().split(",")[0].strip() == f"*{keyword}"
+        elif on:
+            out.append(ln.replace(" ", ""))
+    return out
+
+
+def test_unsorted_node_sets_of_parts_and_ncopy_keep_their_order():
+    eq = "*EQUATION\n2\nBOTB, 3, 1., TOPA, 3, -1.\n"
+    top = "*NSET, NSET=TOPA, UNSORTED{}\n5, 6, 7, 8\n"
+
+    def pairs(body):
+        rows = [ln.split(",") for ln in _cards(body, "EQUATION") if "," in ln]
+        return sorted((int(r[0]), int(r[3])) for r in rows)
+    turned = [(11, 8), (12, 5), (13, 6), (14, 7)]
+    down = [(11, 8), (12, 7), (13, 6), (14, 5)]
+    # a part's and an assembly's sets; a run counting down; labels and a set name mixed
+    assert pairs(convert_str(_cubes_part(
+        top.format("") + "*NSET, NSET=BOTB, UNSORTED\n12, 13, 14, 11\n" + eq))[0]) == turned
+    at = ", INSTANCE=I1"
+    for lines, want in ((f"*NSET, NSET=BOTB, UNSORTED{at}\n12, 13, 14, 11\n", turned),
+                        (f"*NSET, NSET=BOTB, UNSORTED{at}\n14, 13, 12, 11\n", down),
+                        (f"*NSET, NSET=BOTB, UNSORTED, GENERATE{at}\n14, 9, -1\n", down),
+                        (f"*NSET, NSET=X{at}\n14, 13\n*NSET, NSET=BOTB, UNSORTED\nI1.12, X, I1.11\n", turned),
+                        # sorted sets stay sorted, also as members of an UNSORTED one
+                        (f"*NSET, NSET=BOTB{at}\n14, 13, 12, 11\n", [(i + 6, i) for i in (5, 6, 7, 8)]),
+                        (f"*NSET, NSET=X{at}\n14, 13, 12, 11\n*NSET, NSET=BOTB, UNSORTED\nX\n",
+                         [(i + 6, i) for i in (5, 6, 7, 8)])):
+        assert pairs(convert_str(_cubes_part(assembly=top.format(at) + lines + eq))[0]) == want, lines
+    # *NCOPY: the new set of an UNSORTED set is UNSORTED too
+    body = convert_str("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+                       "*NSET, NSET=A, UNSORTED\n3, 1, 4, 2\n*NCOPY, CHANGE NUMBER=100, OLD SET=A, SHIFT, NEW SET=B\n"
+                       "0., 0., 1.\n0., 0., 0., 0., 0., 1., 0.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+                       "1, 1, 2, 3, 4, 101, 102, 103, 104\n*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n"
+                       "*ELASTIC\n1000., 0.\n*EQUATION\n2\nB, 3, 1., A, 3, -1.\n*STEP\n*STATIC\n*END STEP\n")[0]
+    assert pairs(body) == [(i + 100, i) for i in (1, 2, 3, 4)]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

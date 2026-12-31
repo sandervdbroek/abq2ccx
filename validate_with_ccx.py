@@ -27903,6 +27903,67 @@ def run_checks(checks, ccx, env, tmp, jobs=1, times=False, context=None):
     return failures, took
 
 
+def two_cubes_deck(part="", assembly="", step="", gap=0.0, place="", flat=False):
+    """Two unit cubes, E = 1000, one over the other (nodes 5-8 of the lower one's top, 11-14 of
+    the upper one's bottom, ``gap`` apart), as part P with instance I1, or the same model
+    without parts (``flat``).  ``part`` / ``assembly``: more cards of the part / the assembly,
+    ``step``: the static step's, ``place``: the instance's data lines (not ``flat``)."""
+    z = {1: 0.0, 5: 1.0, 11: 1.0 + gap, 15: 2.0 + gap}
+    mesh = "*NODE\n" + "".join(f"{n + k}, {x}., {y}., {h}\n" for n, h in z.items() for k, (x, y) in
+                               enumerate(((0, 0), (1, 0), (1, 1), (0, 1))))
+    mesh += ("*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+             "*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n15, 16, 17, 18\n*NSET, NSET=LOW\n11, 12, 13, 14\n"
+             "*SOLID SECTION, ELSET=E, MATERIAL=M\n")
+    rest = f"*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*STEP\n*STATIC\n{step}*NODE PRINT, NSET=I1.TOP\nU\n*END STEP\n"
+    if flat:
+        return "*HEADING\n" + (mesh + part + assembly + rest).replace(", INSTANCE=I1", "").replace("I1.", "")
+    return (f"*HEADING\n*PART, NAME=P\n{mesh}{part}*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n{place}"
+            f"*END INSTANCE\n{assembly}*END ASSEMBLY\n{rest}")
+
+
+@check("part_unsorted_sets", "UNSORTED node sets of a part, of the assembly and of *NCOPY pair their nodes as listed in "
+       "*EQUATION and *MPC, against the pairs written out")
+def check_part_unsorted_sets(ccx, env, tmp, shared):
+    review_run, same = shared["review_run"], shared["same"]
+    sets = "*NSET, NSET=TOPA, UNSORTED{0}\n5, 6, 7, 8\n*NSET, NSET=BOTB, UNSORTED{0}\n{1}\n"
+    eq = "*EQUATION\n2\nBOTB, 3, 1., TOPA, 3, -1.\n"
+    at = ", INSTANCE=I1"
+    slide = "*BOUNDARY\nI1.BOT, 1, 3\nI1.LOW, 1, 2\n*CLOAD\nI1.5, 3, 100.\n"
+    fixed = "*BOUNDARY\nI1.BOT, 1, 3\n*CLOAD\nI1.5, 3, 100.\n"
+    turned, down = "12, 13, 14, 11", "14, 13, 12, 11"
+
+    def rows(order):            # the pairs of ``order`` one by one, without sets
+        return "".join(f"*EQUATION\n2\n{n}, 3, 1., {k}, 3, -1.\n" for n, k in zip(order.split(", "), range(5, 9)))
+    mpc = "".join(f"TIE, {n}, {k}\n" for n, k in zip(turned.split(", "), range(5, 9)))
+    cases = (("part", dict(part=sets.format("", turned) + eq), rows(turned), slide),
+             ("assembly", dict(assembly=sets.format(at, turned) + eq), rows(turned), slide),
+             ("countdown", dict(assembly=sets.format(at, down) + eq), rows(down), slide),
+             ("mpc", dict(assembly=sets.format(at, turned) + "*MPC\nTIE, BOTB, TOPA\n"), "*MPC\n" + mpc, fixed))
+    failures = 0
+    for name, cards, twin, step in cases:
+        runs = [review_run(two_cubes_deck(step=step, gap=4.0, **cards), f"unsorted_{name}", dat_node_blocks),
+                review_run(two_cubes_deck(step=step, gap=4.0, part=twin, flat=True), f"unsorted_{name}_ref",
+                           dat_node_blocks)]
+        err, size = same(runs) if all(runs) else (math.inf, 0.0)
+        ok = err < 1e-5 * size
+        print(f"{'OK  ' if ok else 'FAIL'}  part_unsorted_{name}: largest difference {err:.1e} of {size:.4f} from the "
+              f"pairs written out")
+        failures += not ok
+    # *NCOPY of an UNSORTED set: the new set is UNSORTED too
+    copy = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            "7, 1., 1., 1.\n8, 0., 1., 1.\n*NSET, NSET=TOPA, UNSORTED\n7, 5, 8, 6\n"
+            "*NCOPY, CHANGE NUMBER=100, OLD SET=TOPA, SHIFT, NEW SET=BOTB\n0., 0., 4.\n0., 0., 0., 0., 0., 1., 0.\n"
+            "*NCOPY, CHANGE NUMBER=200, OLD SET=TOPA, SHIFT, NEW SET=TOPB\n0., 0., 5.\n0., 0., 0., 0., 0., 1., 0.\n"
+            "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 105, 106, 107, 108, 205, 206, 207, 208\n"
+            "*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n*EQUATION\n2\n"
+            "BOTB, 3, 1., TOPA, 3, -1.\n*STEP\n*STATIC\n*BOUNDARY\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\nBOTB, 1, 2\n"
+            "*CLOAD\n5, 3, 100.\n*NODE PRINT, NSET=TOPA\nU\n*NODE PRINT, NSET=BOTB\nU\n*END STEP\n")
+    got = review_run(copy, "unsorted_ncopy", dat_node_blocks)
+    err = max(abs(got[1][n + 100][2] - got[0][n][2]) for n in (5, 6, 7, 8)) if got and len(got) == 2 else math.inf
+    print(f"{'OK  ' if err < 1e-6 else 'FAIL'}  part_unsorted_ncopy: node n + 100 follows node n within {err:.1e}")
+    return failures + (not err < 1e-6)
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

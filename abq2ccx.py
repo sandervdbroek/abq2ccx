@@ -3958,6 +3958,15 @@ def _ranges_of(segments: Sequence) -> List[range]:
     return [p for p in _pieces(segments) if isinstance(p, range)]
 
 
+def _ascending(segments: Sequence) -> Optional[list]:
+    """A held set's ``segments`` (MeshLabels.members) as ranges and label lists that give its
+    labels in ascending order; None where they overlap."""
+    out = [p[::-1] if isinstance(p, range) and p.step < 0 else p if isinstance(p, range) else
+           sorted(set(p)) for p in _pieces(segments) if len(p)]
+    out.sort(key=lambda p: p[0])
+    return out if all(p[-1] < q[0] for p, q in zip(out, out[1:])) else None
+
+
 def _counts_down(segments: Sequence) -> bool:
     """Whether set_block would turn the labels of ``segments``, each once, around: a run of
     three or more counting down (written as GENERATE from the lowest).  Decided from the
@@ -5437,6 +5446,9 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     if not src:
         report.warn(f"*NCOPY OLD SET={old} is empty or undefined; nothing copied.")
         return []
+
+    if new and old.upper() in geom.unsorted and not geom.nset(new):
+        geom.unsorted.add(new.upper())      # (2017 Keywords *NCOPY: the new set is unsorted too)
 
     recs = [r for r in merged_data_records(block) if any(x != "" for x in r)]
     created: List[int] = []
@@ -11774,6 +11786,9 @@ class _Mesh:
         if b.members:                       # (an instance's or the assembly's set)
             parts.extend(b.members)
             self.geom.generated.setdefault(key, []).extend(_ranges_of(b.members))
+        # UNSORTED keeps the order of the card's lines (2017 Keywords *NSET: ignored with
+        # ELSET); a member set that is not UNSORTED itself comes in its own, ascending order
+        listed = kind == "N" and b.has("UNSORTED") and not b.has("ELSET")
         # Abaqus *NSET, ELSET=... (collect the nodes of an element set) has no ccx
         # equivalent -> expand it to an explicit node list here.
         if kind == "N" and b.has("ELSET") and not b.param("ELSET"):
@@ -11811,13 +11826,18 @@ class _Mesh:
                             # (the gaps of its ranges are this set's too)
                             self.geom.generated.setdefault(key, []).extend(self.geom.generated[inner])
                         held = table.held.get(tok.upper())
+                        ascend = listed and tok.upper() not in self.geom.unsorted
                         if held is not None:            # its members, whenever they are read
+                            if ascend:
+                                held = _ascending(held) or [sorted(set(table[tok.upper()]))]
                             parts.append(ids)
                             parts.extend(list(x) if isinstance(x, list) else x for x in held)
                             ids = []
                             defined = any(len(x) for x in held)
                         else:
                             nested = table.get(tok.upper(), [])
+                            if ascend:
+                                nested = sorted(set(nested))
                             ids.extend(nested)
                             defined = bool(nested)
                         if not defined:
@@ -11827,7 +11847,7 @@ class _Mesh:
             table.hold(name.upper(), parts + [ids])
         else:
             table.add(name.upper(), ids)
-        if kind == "N" and b.has("UNSORTED"):
+        if listed:
             self.geom.unsorted.add(name.upper())
 
     def _register_film_property(self, b: Block) -> None:
@@ -65585,16 +65605,20 @@ def _shifted_segments(segments: Sequence, by: int) -> list:
             else [i + by for i in p] for p in segments]
 
 
-def held_set_block(kw: str, name: str, segments: Sequence) -> Block:
+def held_set_block(kw: str, name: str, segments: Sequence, unsorted: bool = False) -> Block:
     """The card of a set made of ``segments`` that hold ranges (Block.members): as
     set_block writes their labels, but for the mesh to say which they are."""
-    block = mkblock(kw, [(kw, name)])
-    block.members = (Members(tuple(segments), _counts_down(segments)),)
+    block = mkblock(kw, [(kw, name)] + ([("UNSORTED", None)] if unsorted else []))
+    block.members = (Members(tuple(segments), not unsorted and _counts_down(segments)),)
     return block
 
 
-def set_block(kw: str, name: str, ids: Sequence[int]) -> Block:
+def set_block(kw: str, name: str, ids: Sequence[int], unsorted: bool = False) -> Block:
+    """The card of a set with the labels ``ids``.  ``unsorted``: an UNSORTED node set, whose
+    order pairs its nodes with another set's (*EQUATION, *MPC): the labels as listed."""
     ids = dedup(ids)
+    if unsorted:
+        return mkblock(kw, [(kw, name), ("UNSORTED", None)], reflow(ids, MAX_ENTRIES_PER_LINE))
     lines = compress_ids(ids)
     if lines and lines[0] == "GENERATE":
         return mkblock(kw, [(kw, name), ("GENERATE", None)], lines[1:])
@@ -66431,14 +66455,15 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
         span = _label_span(ends, off)
         for sname, ids in sets.items():
             renamed[sname] = namer(inst["name"], sname)
+            listed = kw == "NSET" and sname in geo.unsorted
             if sname in sets.held:      # (a range past the part's mesh: the flat mesh says)
                 segments = _own_segments(_shifted_segments(sets.held[sname], off), off, span, kw,
                                          renamed[sname], inst["name"], report, inst.get("card"))
-                out.append(held_set_block(kw, renamed[sname], segments))
+                out.append(held_set_block(kw, renamed[sname], segments, listed))
             else:
                 own = _own_labels([i + off for i in ids], off, span, kw, renamed[sname],
                                   inst["name"], report, inst.get("card"))
-                out.append(set_block(kw, renamed[sname], own))
+                out.append(set_block(kw, renamed[sname], own, listed))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
     # build_geometry call above does): an independent instance can carry its own mesh while
@@ -66658,6 +66683,9 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                 lost_at.setdefault(inst.strip(), b)
                 continue
             gen = b.has("GENERATE")
+            listed = kw == "NSET" and b.has("UNSORTED") and not b.has("ELSET")
+            order = [("UNSORTED", None)] if listed else []
+            members: list = []              # an UNSORTED card's labels and set names as listed
             ids: List[int] = []
             names: List[str] = []
             ranges: List[range] = []                # (a GENERATE card's ranges, model labels)
@@ -66669,7 +66697,7 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                     try:
                         base = generate_range(rec)
                     except ValueError:              # left for _register_set to report
-                        out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)],
+                        out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)] + order,
                                            [", ".join(rec)]).placed(b))
                         continue
                     if base:
@@ -66678,20 +66706,27 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                     own = (sets or {}).get(inst.upper(), {}) if inst else {}
                     for tok in f:
                         if re.fullmatch(r"[-+]?\d+", tok) and off is not None:
-                            ids.append(int(tok) + off)
+                            kind, val = "id", int(tok) + off
                         elif tok.upper() in own:
-                            names.append(own[tok.upper()])
+                            kind, val = "name", own[tok.upper()]
                         else:
                             kind, val = resolve(tok, "node" if kw == "NSET" else "elem")
-                            (ids if kind == "id" else names).append(val)
+                        (ids if kind == "id" else names).append(val)
+                        members.append(val)
             if off is not None and own_spans and inst.upper() in own_spans:
                 span = own_spans[inst.upper()][0 if kw == "NSET" else 1]
                 ids = _own_labels(ids, off, span, kw, name.upper(), inst.strip(), report, b)
                 ranges = _own_segments(ranges, off, span, kw, name.upper(), inst.strip(), report, b)
             if ranges:                      # (a GENERATE card: the mesh says which labels)
-                out.append(held_set_block(kw, name.upper(), ranges).placed(b))
+                out.append(held_set_block(kw, name.upper(), ranges, listed).placed(b))
+            if listed and names:            # (labels and set names in one list)
+                own_ids = set(ids)
+                members = [x for x in members if isinstance(x, str) or x in own_ids]
+                out.append(mkblock(kw, [(kw, name.upper())] + order,
+                                   reflow(members, MAX_ENTRIES_PER_LINE)).placed(b))
+                continue
             if ids:
-                out.append(set_block(kw, name.upper(), ids).placed(b))
+                out.append(set_block(kw, name.upper(), ids, listed).placed(b))
             if names:
                 out.append(mkblock(kw, [(kw, name.upper())], [", ".join(str(n) for n in names)]).placed(b))
         elif kw == "SURFACE":

@@ -13,7 +13,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Unsorted node sets in models with parts.** `*EQUATION` and `*MPC` pair the nodes of two sets
+  one by one. In a model with parts, and for sets copied with `*NCOPY`, the converter sorted
+  sets that the deck declares `UNSORTED`, so the wrong nodes were tied, without a message. The
+  order is now kept.
+
 ### Details
+
+* `*NSET, UNSORTED` of a part, an instance or the assembly keeps its order when the model is
+  flattened, also where it counts down or mixes labels and set names, and `*NCOPY, NEW SET=` of
+  an `UNSORTED` set is unsorted too. A sorted set named in an `UNSORTED` one comes in ascending
+  order, and `UNSORTED` is ignored with `ELSET=`, as the Abaqus 2017 keyword pages say. Check:
+  `part_unsorted_sets`.
 
 ## 1.9.0 (December 2026)
 
