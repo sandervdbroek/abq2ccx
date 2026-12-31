@@ -9,6 +9,56 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Unsorted node sets in models with parts.** `*EQUATION` and `*MPC` pair the nodes of two sets
+  one by one. In a model with parts, and for sets copied with `*NCOPY`, the converter sorted
+  sets that the deck declares `UNSORTED`, so the wrong nodes were tied, without a message. The
+  order is now kept.
+* **Shell thicknesses given element by element in a part.** A part's `*DISTRIBUTION` of shell
+  thicknesses was lost: the shells got the section's one thickness. With an offset or a ply
+  thickness CalculiX stopped. All three now reach CalculiX.
+* **Connector loads named by an instance's element.** `*CONNECTOR LOAD` and `*CONNECTOR MOTION`
+  on an element such as `Part-1-1.2` could act on another connector, without a message.
+* **A `*TIE` inside a part.** CalculiX stopped on it, with nothing in the report. Every instance
+  of the part now gets its own tie.
+* **Combined and whole-part surfaces of a part.** A part's `*SURFACE` with `COMBINE=`, or with a
+  blank data line for every exterior face, lost its faces and with them every load on it.
+* **A part's element set named `ALL`.** Where it holds only some of the part's elements, the
+  converter gave it all of them, and with them its section and loads. It now keeps its own.
+* **Node sets made from an element set in the assembly.** `*NSET, ELSET=` at assembly level was
+  dropped, and CalculiX stopped where a card used the set. It now holds the elements' nodes.
+* **An equation without effect in a turned part.** CalculiX stopped on a part's `*EQUATION` whose
+  terms cancel when the instance is turned. It is now left out, with a note.
+
+### Details
+
+* `*NSET, UNSORTED` of a part, an instance or the assembly keeps its order when the model is
+  flattened, also where it counts down or mixes labels and set names, and `*NCOPY, NEW SET=` of
+  an `UNSORTED` set is unsorted too. A sorted set named in an `UNSORTED` one comes in ascending
+  order, and `UNSORTED` is ignored with `ELSET=`, as the Abaqus 2017 keyword pages say. Check:
+  `part_unsorted_sets`.
+* A part's `*DISTRIBUTION` named by `SHELL THICKNESS=`, `OFFSET=`, the thickness field of a ply
+  line or the additional rotation of an `*ORIENTATION` is found by each instance's copy of the
+  card. Check: `part_distributions`.
+* `*CONNECTOR LOAD`, `*CONNECTOR MOTION` and the first field of an assembly-level `*NORMAL` read
+  `Instance.<number>` as an element label (it was read as a node's). Check:
+  `part_connector_labels`.
+* A `*TIE` in a `*PART` is copied for each instance with its surfaces, name and `TIED NSET`; one
+  in an `*INSTANCE` is no longer left out. Check: `part_tie`.
+* A part-level `*SURFACE, COMBINE=` names each instance's surfaces (all of them, not the first
+  only), and a blank data line takes the exterior faces of the instance. Check: `part_surfaces`.
+* The set of all elements of an instance, `<instance>_ALL`, is named `<instance>_ALL_ELEMENTS`
+  where the part has a set `ALL` with fewer elements: the two were merged. Check: `part_set_all`.
+* An assembly-level `*NSET, ELSET=` (`Instance.set`, a set of the assembly, or a set of the
+  instance with `INSTANCE=`) is expanded to the nodes. Check: `assembly_nset_from_elset`.
+  An `*NSET, ELSET=` naming an element set that is not defined before it, on which Abaqus stops,
+  is warned of and marked as reduced physics, with or without parts: cards on it do not act.
+* A part's `*EQUATION` whose terms cancel is left out of a turned instance (it was written with 0
+  terms); the card's other equations stay. Check: `turned_empty_equation`.
+
 ## 1.9.0 (December 2026)
 
 ### Overview

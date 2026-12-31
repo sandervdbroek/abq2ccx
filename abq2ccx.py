@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
                     Tuple, TypeVar, Union)
 
-__version__ = "1.9.0"
+__version__ = "1.9.1.dev0"
 
 
 def sum(values: Iterable[Any], start: Any = 0) -> Any:
@@ -1654,7 +1654,8 @@ class Block:
     file: str = field(default="", compare=False, repr=False)
     line: int = field(default=0, compare=False, repr=False)
     # a set card made from an instance's or the assembly's sets that holds GENERATE ranges:
-    # its members as segments (MeshLabels.members), in the model's labels, instead of data
+    # its members as segments (MeshLabels.members), in the model's labels, instead of data;
+    # a part's *SURFACE with a blank data line: the range of its instance's element labels
     members: tuple = field(default=(), compare=False, repr=False)
 
     @property
@@ -3821,6 +3822,8 @@ class Geometry:
         self.nodes: Dict[int, Tuple[float, float, float]] = {}
         self.elements: Dict[int, Tuple[str, List[int]]] = {}
         self.unsorted: set = set()          # node sets declared UNSORTED (keep listing order)
+        # node set -> the ELSET= of its *NSET card, an element set not defined before the card
+        self.no_elset: Dict[str, str] = {}
         # a beam in space -> the extra node on its element line, which gives its n1 direction
         # (Converter._onode_n1); not in its connectivity
         self.onodes: Dict[int, int] = {}
@@ -3956,6 +3959,15 @@ def _with_plies(ids: List[int], plies_of: Dict[int, List[int]]) -> List[int]:
 
 def _ranges_of(segments: Sequence) -> List[range]:
     return [p for p in _pieces(segments) if isinstance(p, range)]
+
+
+def _ascending(segments: Sequence) -> Optional[list]:
+    """A held set's ``segments`` (MeshLabels.members) as ranges and label lists that give its
+    labels in ascending order; None where they overlap."""
+    out = [p[::-1] if isinstance(p, range) and p.step < 0 else p if isinstance(p, range) else
+           sorted(set(p)) for p in _pieces(segments) if len(p)]
+    out.sort(key=lambda p: p[0])
+    return out if all(p[-1] < q[0] for p, q in zip(out, out[1:])) else None
 
 
 def _counts_down(segments: Sequence) -> bool:
@@ -5437,6 +5449,9 @@ def expand_ncopy(block: Block, geom: Geometry, report: Report) -> List[int]:
     if not src:
         report.warn(f"*NCOPY OLD SET={old} is empty or undefined; nothing copied.")
         return []
+
+    if new and old.upper() in geom.unsorted and not geom.nset(new):
+        geom.unsorted.add(new.upper())      # (2017 Keywords *NCOPY: the new set is unsorted too)
 
     recs = [r for r in merged_data_records(block) if any(x != "" for x in r)]
     created: List[int] = []
@@ -11774,6 +11789,9 @@ class _Mesh:
         if b.members:                       # (an instance's or the assembly's set)
             parts.extend(b.members)
             self.geom.generated.setdefault(key, []).extend(_ranges_of(b.members))
+        # UNSORTED keeps the order of the card's lines (2017 Keywords *NSET: ignored with
+        # ELSET); a member set that is not UNSORTED itself comes in its own, ascending order
+        listed = kind == "N" and b.has("UNSORTED") and not b.has("ELSET")
         # Abaqus *NSET, ELSET=... (collect the nodes of an element set) has no ccx
         # equivalent -> expand it to an explicit node list here.
         if kind == "N" and b.has("ELSET") and not b.param("ELSET"):
@@ -11784,8 +11802,11 @@ class _Mesh:
             for eid in self.geom.elset(src):
                 if eid in self.geom.elements:
                     ids.extend(self.geom.elements[eid][1])
-            self.report.note(f"*NSET {name}, ELSET={src} expanded to the element set's nodes "
-                             f"(ccx has no NSET-from-ELSET).", once=True)
+            if src.strip().upper() not in self.geom.elsets:
+                self.geom.no_elset[name.upper()] = src.strip()          # (_emit_set warns)
+            else:
+                self.report.note(f"*NSET {name}, ELSET={src} expanded to the element set's nodes "
+                                 f"(ccx has no NSET-from-ELSET).", once=True)
         for rec in merged_data_records(b):
             f = [x for x in rec if x != ""]
             if not f:
@@ -11811,13 +11832,18 @@ class _Mesh:
                             # (the gaps of its ranges are this set's too)
                             self.geom.generated.setdefault(key, []).extend(self.geom.generated[inner])
                         held = table.held.get(tok.upper())
+                        ascend = listed and tok.upper() not in self.geom.unsorted
                         if held is not None:            # its members, whenever they are read
+                            if ascend:
+                                held = _ascending(held) or [sorted(set(table[tok.upper()]))]
                             parts.append(ids)
                             parts.extend(list(x) if isinstance(x, list) else x for x in held)
                             ids = []
                             defined = any(len(x) for x in held)
                         else:
                             nested = table.get(tok.upper(), [])
+                            if ascend:
+                                nested = sorted(set(nested))
                             ids.extend(nested)
                             defined = bool(nested)
                         if not defined:
@@ -11827,7 +11853,7 @@ class _Mesh:
             table.hold(name.upper(), parts + [ids])
         else:
             table.add(name.upper(), ids)
-        if kind == "N" and b.has("UNSORTED"):
+        if listed:
             self.geom.unsorted.add(name.upper())
 
     def _register_film_property(self, b: Block) -> None:
@@ -11951,10 +11977,18 @@ class _Mesh:
                              f"{'nodes' if kw == 'NSET' else 'elements'} and were removed "
                              f"(Abaqus tolerates gappy GENERATE ranges; ccx may not). If the count "
                              f"is unexpected, check for a renumbering error upstream.", once=True)
+        source = self.geom.no_elset.get(name.upper()) if kw == "NSET" and record is not None else None
+        if source:
+            self.report.warn(f"*NSET {name}, ELSET={source}: the deck does not define element set {source} "
+                             f"before this card (Abaqus stops on it), so the node set "
+                             f"{'lacks its nodes' if ids else 'is empty'}: loads, supports and constraints "
+                             f"on it do not act there, though ccx may run to the end.", once=True)
+            self._reduces(f"*NSET {name}: its element set {source} is not defined, so cards on it do not act")
         if not ids:
             if record is not None:
                 what = "node" if kw == "NSET" else "element"
                 self._empty_sets[(kw, name.upper())] = (
+                    f"its card names element set {source}, which the deck does not define before it" if source else
                     "its elements are all connector elements, which the converter writes as "
                     "constraints" if whole and not raw else
                     f"none of its labels names {'an' if what == 'element' else 'a'} {what} of "
@@ -17664,12 +17698,16 @@ class _Mesh:
 
     def _whole_model_faces(self, b: Block, count: Dict[frozenset, int], used: bool) -> List[str]:
         """The lines of *SURFACE ``b``'s blank data line (_free_face_surfaces): the faces of
-        continuum elements no other continuum element shares; the elements with facets or
+        continuum elements (of the instance whose labels are ``b.members``, for a part's
+        surface) no other continuum element shares; the elements with facets or
         edges of their own (shells, membranes, beams, trusses, rigid and surface elements)
         are left out, warned (reduced physics where a card uses the surface: ``used``)."""
         lines: List[str] = []
         rest: Dict[str, int] = {}
+        own = b.members[0] if b.members else None
         for e, (typ, _) in self.geom.elements.items():
+            if own is not None and e not in own:
+                continue
             fs = self._continuum_faces(e)
             if fs is not None:
                 lines += [f"{e}, S{k}" for k, key in fs.items() if count[key] == 1]
@@ -17679,16 +17717,17 @@ class _Mesh:
                                  "GAP", "DCOUP")):
                 rest[t] = rest.get(t, 0) + 1
         name = b.param("NAME") or ""
+        whole = "the model" if own is None else "its instance"
         where = "" if self._explicit_deck else (" (documented for Abaqus/Explicit; this deck "
                                                 "has no explicit step)")
         self.report.note(f"*SURFACE {name}: a blank data line, the surface of every exterior face "
-                         f"of the model{where} -> the {len(lines)} faces of its continuum elements "
+                         f"of {whole}{where} -> the {len(lines)} faces of its continuum elements "
                          f"that no other continuum element shares.", once=True)
         if rest:
             kinds = ", ".join(f"{n} {t}" for t, n in sorted(rest.items()))
             (self.report.warn if used else self.report.note)(
                 f"*SURFACE {name}: its blank data line also takes the facets and edges of the "
-                f"model's other elements ({kinds}); left out of the surface (ccx has no "
+                f"{'model' if own is None else 'instance'}'s other elements ({kinds}); left out of the surface (ccx has no "
                 f"faceless form of them).", once=True)
             if used:
                 self._reduces("*SURFACE blank data line: facets of shells, beams and other "
@@ -58553,8 +58592,11 @@ class _PostPasses:
                 continue
             self.report.warn(f"{', '.join(dedup(what))} on {kind} set {name} left out: the set is empty, "
                              f"as {empty[(key, name)]}, so the converted deck has no *{key} {name}, and "
-                             f"ccx stops on a name it does not know. The card acts on nothing; Abaqus' "
-                             f"documentation does not say whether Abaqus stops on it or ignores it.",
+                             f"ccx stops on a name it does not know. " + (
+                                 "Abaqus stops on such a set; ccx solves the model without the card."
+                                 if key == "NSET" and name in self.geom.no_elset else
+                                 "The card acts on nothing; Abaqus' documentation does not say whether "
+                                 "Abaqus stops on it or ignores it."),
                              once=True)
         self._emptied_surface_lines(out, gone)
         return [ln for i, ln in enumerate(out) if i not in gone]
@@ -65514,15 +65556,17 @@ PART_PER_INSTANCE = {"SOLID SECTION", "SHELL SECTION", "SHELL GENERAL SECTION", 
 # they would constrain only one instance — or the wrong nodes after renumbering).
 PART_CONSTRAINT_KW = {"EQUATION", "MPC", "RIGID BODY", "NODAL THICKNESS", "TRANSFORM",
                       "COUPLING", "KINEMATIC", "DISTRIBUTING", "KINEMATIC COUPLING", "NORMAL",
-                      "DISTRIBUTING COUPLING", "PRE-TENSION SECTION", "EMBEDDED ELEMENT"}
+                      "DISTRIBUTING COUPLING", "PRE-TENSION SECTION", "EMBEDDED ELEMENT", "TIE"}
 
 
 # Keywords whose members are elements, so a bare instance-qualified id (``I2.7``) takes
 # the element offset, not the node offset.  Covers element/face-based loads (*DLOAD,
-# *DSLOAD, *DFLUX, *DFILM, *FILM, *RADIATE), the element sections, element output and the
-# element labels of a *DISTRIBUTION.
+# *DSLOAD, *DFLUX, *FILM, *RADIATE, *DECHARGE, *FOUNDATION), connector loads and motions, the
+# element sections, element output and the element labels of a *DISTRIBUTION.  (*NORMAL names
+# an element, then a node: _resolve_qualified_refs.)
 # (Nodal loads/BCs — *CLOAD, *CFLUX, *BOUNDARY — are absent, so they take the node offset.)
-ELEM_REF_KW = {"DLOAD", "ELSET", "DSLOAD", "DFLUX", "DFILM", "FILM", "RADIATE",
+ELEM_REF_KW = {"DLOAD", "ELSET", "DSLOAD", "DFLUX", "FILM", "RADIATE", "DECHARGE",
+               "FOUNDATION", "CONNECTOR LOAD", "CONNECTOR MOTION",
                "SOLID SECTION", "SHELL SECTION", "BEAM SECTION", "BEAM GENERAL SECTION",
                "MEMBRANE SECTION", "EL PRINT", "EL FILE", "ELEMENT OUTPUT", "DISTRIBUTION"}
 # ... and the *INITIAL CONDITIONS types whose data lines start with an element or element set
@@ -65585,16 +65629,20 @@ def _shifted_segments(segments: Sequence, by: int) -> list:
             else [i + by for i in p] for p in segments]
 
 
-def held_set_block(kw: str, name: str, segments: Sequence) -> Block:
+def held_set_block(kw: str, name: str, segments: Sequence, unsorted: bool = False) -> Block:
     """The card of a set made of ``segments`` that hold ranges (Block.members): as
     set_block writes their labels, but for the mesh to say which they are."""
-    block = mkblock(kw, [(kw, name)])
-    block.members = (Members(tuple(segments), _counts_down(segments)),)
+    block = mkblock(kw, [(kw, name)] + ([("UNSORTED", None)] if unsorted else []))
+    block.members = (Members(tuple(segments), not unsorted and _counts_down(segments)),)
     return block
 
 
-def set_block(kw: str, name: str, ids: Sequence[int]) -> Block:
+def set_block(kw: str, name: str, ids: Sequence[int], unsorted: bool = False) -> Block:
+    """The card of a set with the labels ``ids``.  ``unsorted``: an UNSORTED node set, whose
+    order pairs its nodes with another set's (*EQUATION, *MPC): the labels as listed."""
     ids = dedup(ids)
+    if unsorted:
+        return mkblock(kw, [(kw, name), ("UNSORTED", None)], reflow(ids, MAX_ENTRIES_PER_LINE))
     lines = compress_ids(ids)
     if lines and lines[0] == "GENERATE":
         return mkblock(kw, [(kw, name), ("GENERATE", None)], lines[1:])
@@ -65766,9 +65814,11 @@ def _remap_part_constraint(b: Block, prefix: str, namer, node_off: int, elem_off
     for k in ("REF NODE", "ROT NODE"):
         if p.get(k):
             p[k] = node(p[k].strip())
-    for k in ("NSET", "PIN NSET", "TIE NSET", "SURFACE", "ANALYTICAL SURFACE"):
+    for k in ("NSET", "PIN NSET", "TIE NSET", "TIED NSET", "SURFACE", "ANALYTICAL SURFACE"):
         if p.get(k):
             p[k] = namer(prefix, p[k].strip())
+    if kw == "TIE" and p.get("NAME"):                # (its data lines name surfaces)
+        p["NAME"] = namer(prefix, p["NAME"].strip())
     for k in ("ELSET", "HOST ELSET"):
         if p.get(k):
             p[k] = namer(prefix, p[k].strip())
@@ -65814,6 +65864,10 @@ def _remap_part_constraint(b: Block, prefix: str, namer, node_off: int, elem_off
             elif f:
                 f[0] = node(f[0])
             data.append(", ".join(f))
+    elif kw == "TIE":
+        for ln in b.data:
+            f = [x.strip() for x in ln.split(",")]
+            data.append(", ".join([namer(prefix, x) if x else x for x in f[:2]] + f[2:]))
     elif kw == "PRE-TENSION SECTION" and b.data:
         try:                                         # the normal (optional) turns with the part
             v = fields_at(b.data[0].split(","), 3)   # by position, a blank component 0
@@ -65916,7 +65970,8 @@ def _turn_equation(b: Block, axes: Tuple[Vec, Vec, Vec],
     """Part-level *EQUATION ``b`` of an instance with axes ``axes`` (R e_j) in global DOFs: a
     term (n, j, c) on DOFs 1-6 becomes the terms (n, k, c R_kj) (zero ones dropped, equal ones
     summed), the largest of the first term's first, except on a node whose DOFs are in the
-    axes of a part-level *TRANSFORM (``local``), which turned with the instance.  (``b``,
+    axes of a part-level *TRANSFORM (``local``), which turned with the instance.  An equation
+    whose terms cancel ties nothing and is left out (ccx stops on one of 0 terms).  (``b``,
     None) where no term changes; (``b``, why) where the card cannot be turned."""
     eqs = Converter._equation_terms(b)
     data: List[str] = []
@@ -65960,6 +66015,8 @@ def _turn_equation(b: Block, axes: Tuple[Vec, Vec, Vec],
         first = max(lead, key=lambda k: abs(terms[k][2] or 0.0))
         rows = [terms[first]] + [t for k, t in terms.items() if k != first]
         rows = [t for t in rows if t[2] is None or abs(t[2]) > 1e-12 * top]
+        if not rows:
+            continue
         data += equation_rows([(t[0], t[1], t[3] if t[3] is not None else short_real(t[2], 12))
                                for t in rows])
     if not changed:
@@ -66097,6 +66154,11 @@ def _turn_instance_dofs(blocks: Sequence[Block], geo, axes: Tuple[Vec, Vec, Vec]
             elif nb is not b:
                 out[id(b)] = nb
                 what.append("*EQUATION terms")
+                if sum(len(trimmed_fields(ln.split(","))) == 1 for ln in nb.data) < \
+                        len(Converter._equation_terms(b)):
+                    report.note(f"*INSTANCE {name}: a part-level *EQUATION whose terms cancel ties "
+                                f"nothing; left out (ccx stops on an equation without terms).",
+                                once=True, at=b)
         elif kw == "KINEMATIC COUPLING" and not b.param("ORIENTATION"):
             nb = _turn_dof_lines(b, axes, 1)
             if nb is not b:
@@ -66394,8 +66456,14 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     by_type: "OrderedDict[str, List[Tuple[int, List[int]]]]" = OrderedDict()
     for eid, (typ, conn) in geo.elements.items():
         by_type.setdefault(typ, []).append((eid, conn))
+    # the set of all the instance's elements: <instance>_ALL, unless a set ALL of the part's
+    # holds only some of them (the two would be one set)
+    every = "ALL"
+    while every in geo.elsets and not set(geo.elements) <= set(geo.elsets[every]):
+        every += "_ELEMENTS"
+    every = namer(inst["name"], every)
     for typ, items in by_type.items():
-        params = [("TYPE", typ), ("ELSET", namer(inst["name"], "ALL"))]
+        params = [("TYPE", typ), ("ELSET", every)]
         ids = [eid + elem_off for eid, _ in items]
         gmax_elem = max(gmax_elem, max(ids))
         n1 = {eid + elem_off: geo.onodes[eid] + node_off for eid, _ in items if eid in geo.onodes}
@@ -66431,14 +66499,17 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
         span = _label_span(ends, off)
         for sname, ids in sets.items():
             renamed[sname] = namer(inst["name"], sname)
+            listed = kw == "NSET" and sname in geo.unsorted
             if sname in sets.held:      # (a range past the part's mesh: the flat mesh says)
                 segments = _own_segments(_shifted_segments(sets.held[sname], off), off, span, kw,
                                          renamed[sname], inst["name"], report, inst.get("card"))
-                out.append(held_set_block(kw, renamed[sname], segments))
+                out.append(held_set_block(kw, renamed[sname], segments, listed))
             else:
                 own = _own_labels([i + off for i in ids], off, span, kw, renamed[sname],
                                   inst["name"], report, inst.get("card"))
-                out.append(set_block(kw, renamed[sname], own))
+                out.append(set_block(kw, renamed[sname], own, listed))
+            if kw == "NSET" and sname in geo.no_elset:      # (the flat mesh warns of it)
+                out.append(mkblock(kw, [(kw, renamed[sname]), ("ELSET", namer(inst["name"], geo.no_elset[sname]))]))
 
     # per-instance sections / orientations / surfaces (remap names).  Use .get() (as the
     # build_geometry call above does): an independent instance can carry its own mesh while
@@ -66488,15 +66559,24 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
     sections = PART_PER_INSTANCE - {"ORIENTATION", "DISTRIBUTION", "CONNECTOR SECTION", "SURFACE", "JOINT"}
     for orig in inst_blocks:
         b = turned.get(id(orig), orig)
+        if b is not orig and b.keyword == "EQUATION" and not b.data:
+            continue                                # (its terms cancel: _turn_equation)
         if id(b) in sub_options:
             out.append(Block(b.keyword, OrderedDict(b.params), list(b.data)).placed(b))
         elif b.keyword in sections:
             nb = _remap_named(b, prefix, ("ELSET", "ORIENTATION", "MEMBRANE THICKNESS"), namer)
+            for k in ("SHELL THICKNESS", "OFFSET"):         # (an OFFSET: a number or SPOS / SNEG too)
+                if b.uparam(k) in dists:
+                    nb.params[k] = namer(prefix, b.uparam(k))
             if b.has("COMPOSITE"):
                 # a ply line (thickness, points, material, angle or orientation, ply name)
-                # can name one of the part's orientations: this instance's copy
+                # can name one of the part's orientations, or a *DISTRIBUTION for the thickness:
+                # this instance's copy
                 for i, ln in enumerate(nb.data):
                     f = ln.split(",")
+                    if f[0].strip().upper() in dists:
+                        f[0] = namer(prefix, f[0].strip())
+                        nb.data[i] = ",".join(f)
                     o = f[3].strip() if len(f) > 3 else ""
                     if o and _ply_angle(o) is None:
                         f[3] = " " + namer(prefix, o)
@@ -66572,6 +66652,10 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
                         nb.data[0] = ", ".join(_fmt_component(x) for p in pts for x in p)
                 except ValueError:
                     pass
+            if len(nb.data) > 1:                    # (axis, angle): a *DISTRIBUTION of angles
+                f = nb.data[1].split(",")
+                if len(f) > 1 and f[1].strip().upper() in dists:
+                    nb.data[1] = ", ".join([f[0].strip(), namer(prefix, f[1].strip())] + f[2:])
             out.append(nb)
         elif b.keyword == "DISTRIBUTION":
             name = b.uparam("NAME")
@@ -66601,7 +66685,7 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             if b.uparam("TYPE") in ANALYTIC_SURFACES:
                 out.append(_place_analytic(b, prefix, namer, rotp))
             else:
-                out.append(_remap_surface(b, prefix, namer, node_off, elem_off))
+                out.append(_remap_surface(b, prefix, namer, node_off, elem_off, elem_range))
             if b.param("NAME"):
                 renamed[b.param("NAME").strip().upper()] = out[-1].param("NAME")
         elif b.keyword in PART_CONSTRAINT_KW:
@@ -66657,7 +66741,20 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                 lost.setdefault(inst.strip(), []).append(f"*{kw} {name}")
                 lost_at.setdefault(inst.strip(), b)
                 continue
+            if kw == "NSET" and b.param("ELSET"):
+                # the nodes of an element set (no data lines): of the instance's one with
+                # INSTANCE=, or named Instance.set; _register_set lists them
+                src = b.param("ELSET").strip()
+                if inst:
+                    src = (sets or {}).get(inst.upper(), {}).get(src.upper()) or namer(inst.upper(), src)
+                else:
+                    src = str(resolve(src, "elem")[1])
+                out.append(mkblock(kw, [(kw, name.upper()), ("ELSET", src)]).placed(b))
+                continue
             gen = b.has("GENERATE")
+            listed = kw == "NSET" and b.has("UNSORTED") and not b.has("ELSET")
+            order = [("UNSORTED", None)] if listed else []
+            members: list = []              # an UNSORTED card's labels and set names as listed
             ids: List[int] = []
             names: List[str] = []
             ranges: List[range] = []                # (a GENERATE card's ranges, model labels)
@@ -66669,7 +66766,7 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                     try:
                         base = generate_range(rec)
                     except ValueError:              # left for _register_set to report
-                        out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)],
+                        out.append(mkblock(kw, [(kw, name.upper()), ("GENERATE", None)] + order,
                                            [", ".join(rec)]).placed(b))
                         continue
                     if base:
@@ -66678,20 +66775,27 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                     own = (sets or {}).get(inst.upper(), {}) if inst else {}
                     for tok in f:
                         if re.fullmatch(r"[-+]?\d+", tok) and off is not None:
-                            ids.append(int(tok) + off)
+                            kind, val = "id", int(tok) + off
                         elif tok.upper() in own:
-                            names.append(own[tok.upper()])
+                            kind, val = "name", own[tok.upper()]
                         else:
                             kind, val = resolve(tok, "node" if kw == "NSET" else "elem")
-                            (ids if kind == "id" else names).append(val)
+                        (ids if kind == "id" else names).append(val)
+                        members.append(val)
             if off is not None and own_spans and inst.upper() in own_spans:
                 span = own_spans[inst.upper()][0 if kw == "NSET" else 1]
                 ids = _own_labels(ids, off, span, kw, name.upper(), inst.strip(), report, b)
                 ranges = _own_segments(ranges, off, span, kw, name.upper(), inst.strip(), report, b)
             if ranges:                      # (a GENERATE card: the mesh says which labels)
-                out.append(held_set_block(kw, name.upper(), ranges).placed(b))
+                out.append(held_set_block(kw, name.upper(), ranges, listed).placed(b))
+            if listed and names:            # (labels and set names in one list)
+                own_ids = set(ids)
+                members = [x for x in members if isinstance(x, str) or x in own_ids]
+                out.append(mkblock(kw, [(kw, name.upper())] + order,
+                                   reflow(members, MAX_ENTRIES_PER_LINE)).placed(b))
+                continue
             if ids:
-                out.append(set_block(kw, name.upper(), ids).placed(b))
+                out.append(set_block(kw, name.upper(), ids, listed).placed(b))
             if names:
                 out.append(mkblock(kw, [(kw, name.upper())], [", ".join(str(n) for n in names)]).placed(b))
         elif kw == "SURFACE":
@@ -66763,7 +66867,8 @@ def _resolve_qualified_refs(out: List[Block], maps, namer) -> None:
         for line in blk.data:
             fields = list(map(str.strip, line.split(",")))
             if "." in line:                     # (a field without a dot stays as it is)
-                fields = [_resolve_field(p, maps, entity, namer) for p in fields]
+                fields = [_resolve_field(p, maps, "elem" if blk.keyword == "NORMAL" and not i else entity, namer)
+                          for i, p in enumerate(fields)]
             joined = ", ".join(fields)
             changed = changed or joined != line
             rewritten.append(joined)
@@ -67010,15 +67115,26 @@ def _place_analytic(b: Block, prefix: str, namer, rotp) -> Block:
     return Block("SURFACE", p, data).placed(b)
 
 
-def _remap_surface(b: Block, prefix: str, namer, node_off: int, elem_off: int) -> Block:
+def _remap_surface(b: Block, prefix: str, namer, node_off: int, elem_off: int,
+                   elements: Optional[List[int]] = None) -> Block:
+    """One instance's copy of a part-level *SURFACE: its name, its members and the surfaces a
+    COMBINE names prefixed, labels offset.  A blank data line (read_blocks: "") is every
+    exterior face of the instance: of its ``elements``, the lowest and highest label."""
     p: "OrderedDict[str, Optional[str]]" = OrderedDict(b.params)
     if "NAME" in p and p["NAME"]:
         p["NAME"] = namer(prefix, p["NAME"])
     is_node = (b.param("TYPE") or "ELEMENT").upper().startswith("NODE")
     data = []
+    if b.data == [""] and elements:
+        out = Block("SURFACE", p, [""]).placed(b)
+        out.members = (range(elements[0], elements[1] + 1),)
+        return out
     for rec in merged_data_records(b):
         f = [x for x in rec if x != ""]
         if not f:
+            continue
+        if b.has("COMBINE"):
+            data.append(", ".join(namer(prefix, x) for x in f))
             continue
         # a member may be a bare id (offset it) or a set name (remap it)
         if re.fullmatch(r"[-+]?\d+", f[0]):

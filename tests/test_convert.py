@@ -42107,6 +42107,211 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+_CUBES = ("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+          "7, 1., 1., 1.\n8, 0., 1., 1.\n11, 0., 0., 1.\n12, 1., 0., 1.\n13, 1., 1., 1.\n14, 0., 1., 1.\n"
+          "15, 0., 0., 2.\n16, 1., 0., 2.\n17, 1., 1., 2.\n18, 0., 1., 2.\n"
+          "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n"
+          "*SOLID SECTION, ELSET=E, MATERIAL=M\n")
+
+
+def _cubes_part(part="", assembly="", step="", place=""):
+    """Two cubes one on the other (nodes 5-8 and 11-14 at one place), not joined, as part P with
+    instance I1; ``part`` / ``assembly``: more cards of them, ``place``: the instance's data."""
+    return (f"*PART, NAME=P\n{_CUBES}{part}*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n{place}"
+            f"*END INSTANCE\n{assembly}*END ASSEMBLY\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n"
+            f"*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\n{step}*END STEP\n")
+
+
+def _cards(body, keyword):
+    """The data lines after each ``*keyword`` card of ``body``, without blanks."""
+    out, on = [], False
+    for ln in body.splitlines():
+        if ln.startswith("*"):
+            on = ln.upper().split(",")[0].strip() == f"*{keyword}"
+        elif on:
+            out.append(ln.replace(" ", ""))
+    return out
+
+
+def test_unsorted_node_sets_of_parts_and_ncopy_keep_their_order():
+    eq = "*EQUATION\n2\nBOTB, 3, 1., TOPA, 3, -1.\n"
+    top = "*NSET, NSET=TOPA, UNSORTED{}\n5, 6, 7, 8\n"
+
+    def pairs(body):
+        rows = [ln.split(",") for ln in _cards(body, "EQUATION") if "," in ln]
+        return sorted((int(r[0]), int(r[3])) for r in rows)
+    turned = [(11, 8), (12, 5), (13, 6), (14, 7)]
+    down = [(11, 8), (12, 7), (13, 6), (14, 5)]
+    # a part's and an assembly's sets; a run counting down; labels and a set name mixed
+    assert pairs(convert_str(_cubes_part(
+        top.format("") + "*NSET, NSET=BOTB, UNSORTED\n12, 13, 14, 11\n" + eq))[0]) == turned
+    at = ", INSTANCE=I1"
+    for lines, want in ((f"*NSET, NSET=BOTB, UNSORTED{at}\n12, 13, 14, 11\n", turned),
+                        (f"*NSET, NSET=BOTB, UNSORTED{at}\n14, 13, 12, 11\n", down),
+                        (f"*NSET, NSET=BOTB, UNSORTED, GENERATE{at}\n14, 9, -1\n", down),
+                        (f"*NSET, NSET=X{at}\n14, 13\n*NSET, NSET=BOTB, UNSORTED\nI1.12, X, I1.11\n", turned),
+                        # sorted sets stay sorted, also as members of an UNSORTED one
+                        (f"*NSET, NSET=BOTB{at}\n14, 13, 12, 11\n", [(i + 6, i) for i in (5, 6, 7, 8)]),
+                        (f"*NSET, NSET=X{at}\n14, 13, 12, 11\n*NSET, NSET=BOTB, UNSORTED\nX\n",
+                         [(i + 6, i) for i in (5, 6, 7, 8)])):
+        assert pairs(convert_str(_cubes_part(assembly=top.format(at) + lines + eq))[0]) == want, lines
+    # *NCOPY: the new set of an UNSORTED set is UNSORTED too
+    body = convert_str("*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n"
+                       "*NSET, NSET=A, UNSORTED\n3, 1, 4, 2\n*NCOPY, CHANGE NUMBER=100, OLD SET=A, SHIFT, NEW SET=B\n"
+                       "0., 0., 1.\n0., 0., 0., 0., 0., 1., 0.\n*ELEMENT, TYPE=C3D8, ELSET=E\n"
+                       "1, 1, 2, 3, 4, 101, 102, 103, 104\n*SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n"
+                       "*ELASTIC\n1000., 0.\n*EQUATION\n2\nB, 3, 1., A, 3, -1.\n*STEP\n*STATIC\n*END STEP\n")[0]
+    assert pairs(body) == [(i + 100, i) for i in (1, 2, 3, 4)]
+
+
+def _as_flat(deck):
+    """A deck of one part with one unmoved instance I1 as the same deck without parts."""
+    return "".join(ln.replace("I1.", "") + "\n" for ln in deck.splitlines() if not ln.startswith(
+        ("*PART", "*END PART", "*ASSEMBLY", "*END ASSEMBLY", "*INSTANCE", "*END INSTANCE")))
+
+
+def _part_same_cards(deck):
+    """Whether ``deck`` and its _as_flat give the same cards but for the instance's prefix, and
+    the same reduced physics; the cards of the part's form."""
+    (a, ra), (b, rb) = ((x[0], x[2]) for x in map(convert_str, (deck, _as_flat(deck))))
+
+    def lines(body):
+        return sorted(ln.replace("I1_", "").replace(" ", "") for ln in body.splitlines() if not ln.startswith("**"))
+    # (the instance's own sets I1 and I1_ALL have no twin)
+    mine, twin = lines(a), lines(b)
+    return not [ln for ln in twin if ln not in mine] and ra.reduced == rb.reduced, a
+
+
+def test_distributions_of_a_part_reach_its_sections():
+    # a thickness, an offset and a ply thickness (shells), an additional rotation (solids)
+    dist = ("*DISTRIBUTION TABLE, NAME=TT\nLENGTH\n*DISTRIBUTION, NAME=D1, LOCATION=ELEMENT, TABLE=TT\n, 0.1\n"
+            "1, 0.1\n2, 0.2\n")
+    for section in ("*SHELL SECTION, ELSET=E, MATERIAL=M, SHELL THICKNESS=D1\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, MATERIAL=M, OFFSET=D1\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, MATERIAL=M, OFFSET=SPOS\n0.1, 5\n",
+                    "*SHELL SECTION, ELSET=E, COMPOSITE\nD1, 3, M, 0.\n0.1, 3, M, 90.\n"):
+        deck = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 0., 1., 0.\n5, 1., 1., 0.\n6, 2., 1., 0.\n"
+                f"*ELEMENT, TYPE=S4, ELSET=E\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n{dist}{section}*END PART\n*ASSEMBLY, NAME=A\n"
+                "*INSTANCE, NAME=I1, PART=P\n*END INSTANCE\n*END ASSEMBLY\n*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n"
+                "*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 6\nI1.4, 1, 6\n*CLOAD\nI1.3, 1, 5.\n*END STEP\n")
+        same, body = _part_same_cards(deck)
+        assert same and not [ln for ln in body.splitlines() if ("=D1" in ln or ln.startswith("D1,")) and ln[:2] != "**"], section
+    solid = _cubes_part("*DISTRIBUTION TABLE, NAME=AT\nANGLE\n*DISTRIBUTION, NAME=D1, LOCATION=ELEMENT, TABLE=AT\n, 0.\n"
+                        "1, 30.\n2, 60.\n*ORIENTATION, NAME=O\n1., 0., 0., 0., 1., 0.\n3, D1\n")
+    solid = solid.replace("ELSET=E, MATERIAL=M\n", "ELSET=E, MATERIAL=M, ORIENTATION=O\n").replace(
+        "*ELASTIC\n1000., 0.\n", "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n1000., 100., 100., 0., 0., 0., 50., 50.\n50.\n")
+    same, body = _part_same_cards(solid)
+    assert same and "*DISTRIBUTION" in body
+
+
+def test_qualified_element_labels_of_connector_loads_foundations_and_normals():
+    # I2.<label> on these cards is an element's: its offset, not the nodes'
+    two = "*INSTANCE, NAME=I2, PART=P\n0., 5., 0.\n*END INSTANCE\n"
+    part = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n4, 3., 0., 0.\n5, 4., 0., 0.\n"
+            "*ELEMENT, TYPE=CONN3D2, ELSET=C\n2, 1, 2\n4, 3, 4\n*CONNECTOR SECTION, ELSET=C, BEHAVIOR=B\nCARTESIAN,\n"
+            "*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, PART=P\n*END INSTANCE\n" + two + "*END ASSEMBLY\n"
+            "*CONNECTOR BEHAVIOR, NAME=B\n" +
+            "".join(f"*CONNECTOR ELASTICITY, COMPONENT={i}\n100.\n" for i in (1, 2, 3)))
+    step = "*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\nI2.1, 1, 3\nI1.3, 1, 3\nI2.3, 1, 3\n{}*END STEP\n"
+    for card in ("*CONNECTOR LOAD\n{}, 1, 50.\n", "*CONNECTOR MOTION\n{}, 1, 0.5\n"):
+        # (element 2 of I2: joins its nodes 1 and 2, now 6 and 7)
+        by_label, by_set = (convert_str(p + step.format(card.format(name)))[0] for p, name in (
+            (part, "I2.2"), (part.replace("*END PART", "*ELSET, ELSET=ONE\n2\n*END PART"), "I2.ONE")))
+        acts = [[_cards(x, kw) for kw in ("CLOAD", "BOUNDARY", "EQUATION", "ELEMENT")] for x in (by_label, by_set)]
+        assert acts[0] == acts[1], card
+    shells = ("*PART, NAME=P\n*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n*ELEMENT, TYPE=S4, ELSET=E\n"
+              "7, 1, 2, 3, 4\n*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n*END PART\n*ASSEMBLY, NAME=A\n*INSTANCE, NAME=I1, "
+              "PART=P\n*END INSTANCE\n" + two + "*NORMAL\nI2.7, I2.2, 0.1, 0., 1.\n*END ASSEMBLY\n*MATERIAL, NAME=M\n"
+              "*ELASTIC\n1000., 0.\n*STEP\n*STATIC\n*BOUNDARY\nI1.1, 1, 3\n*END STEP\n")
+    assert any(ln.startswith("14,6,") for ln in _cards(convert_str(shells)[0], "NORMAL"))
+
+
+_CUBE_FACES = "*SURFACE, NAME=S1\n1, S2\n*SURFACE, NAME=S2\n2, S1\n"
+
+
+def test_tie_of_a_part_is_copied_for_each_instance():
+    tie = _CUBE_FACES + ("*NSET, NSET=SL\n11, 12, 13, 14\n*TIE, NAME=T, ADJUST=NO, TIED NSET=SL, "
+                         "POSITION TOLERANCE=0.1\nS2, S1\n")
+    deck = _cubes_part(tie, step="*CLOAD\nI1.15, 3, 1.\n")
+    same, body = _part_same_cards(deck)
+    assert same and _cards(body, "TIE")
+    # a second instance has its own; one inside an *INSTANCE is written too, not left out
+    two = deck.replace("*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    assert len(_cards(convert_str(two)[0], "TIE")) == 2 * len(_cards(body, "TIE"))
+    own = deck.replace(_CUBES + tie, "").replace("PART=P\n*END INST", f"PART=P\n{_CUBES}{tie}*END INST")
+    body2, _, rep = convert_str(own)
+    assert _cards(body2, "TIE") == _cards(body, "TIE") and not rep.reduced
+
+
+def test_combined_and_blank_surfaces_of_a_part_keep_their_faces():
+    faces = _CUBE_FACES + "*SURFACE, NAME=S3\n2, S2\n"
+    for op, names in (("UNION", "S3, S1"), ("DIFFERENCE", "S3, S1")):
+        same, body = _part_same_cards(_cubes_part(
+            faces + f"*SURFACE, NAME=S4, COMBINE={op}\n{names}\n", step="*DSLOAD\nI1.S4, P, 7.\n"))
+        assert same and "2,P2,7." in _cards(body, "DLOAD"), op
+    # a blank line: every exterior face of the instance, and of no other one
+    part = "*SURFACE, NAME=SKIN\n\n"
+    deck = _cubes_part(part, step="*DSLOAD\nI1.SKIN, P, 7.\n")
+    same, body = _part_same_cards(deck)
+    loads = _cards(body, "DLOAD")
+    assert same and len(loads) == 12
+    two = deck.replace("*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    body, _, rep = convert_str(two)
+    assert _cards(body, "DLOAD") == loads and not rep.reduced
+    body = convert_str(two.replace("I1.SKIN", "I2.SKIN"))[0]
+    assert {ln.split(",")[0] for ln in _cards(body, "DLOAD")} == {"3", "4"} and len(_cards(body, "DLOAD")) == 12
+
+
+def test_set_named_all_of_a_part_keeps_its_own_elements():
+    # <instance>_ALL is also the name of the set of all the instance's elements
+    part = "*ELSET, ELSET=ALL\n2\n*ELSET, ELSET=REST\n1\n"
+    deck = _cubes_part(part).replace("*SOLID SECTION, ELSET=E, MATERIAL=M\n", "").replace(
+        part, part + "*SOLID SECTION, ELSET=REST, MATERIAL=M\n*SOLID SECTION, ELSET=ALL, MATERIAL=M2\n").replace(
+            "*MATERIAL, NAME=M\n", "*MATERIAL, NAME=M2\n*ELASTIC\n500., 0.\n*MATERIAL, NAME=M\n")
+    body = convert_str(deck)[0]
+    assert "*ELSET, ELSET=I1_ALL\n2\n" in body and "*ELSET, ELSET=I1_ALL_ELEMENTS\n1, 2\n" in body
+    whole = convert_str(deck.replace("ELSET=ALL\n2\n", "ELSET=ALL\n1, 2\n"))[0]
+    assert "*ELSET, ELSET=I1_ALL\n1, 2\n" in whole and "ALL_ELEMENTS" not in whole
+
+
+def test_assembly_node_set_from_an_element_set():
+    part = "*ELSET, ELSET=ONE\n2\n"
+    for card in ("*NSET, NSET=X, ELSET=I1.ONE\n", "*NSET, NSET=X, ELSET=ONE, INSTANCE=I1\n",
+                 "*ELSET, ELSET=AONE, INSTANCE=I1\n2\n*NSET, NSET=X, ELSET=AONE\n"):
+        body, conv, rep = convert_str(_cubes_part(part, card, "*BOUNDARY\nX, 1, 2\n"))
+        assert conv.geom.nset("X") == list(range(11, 19)) and "*NSET, NSET=X" in body and not rep.reduced, card
+    two = _cubes_part(part, "*NSET, NSET=X, ELSET=ONE, INSTANCE=I2\n").replace(
+        "*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    assert convert_str(two)[1].geom.nset("X") == list(range(29, 37))
+
+
+def test_part_equation_whose_terms_cancel_in_a_turned_instance():
+    turn = "0., 0., 0.\n0., 0., 0., 0., 0., 1., 90.\n"
+    none = "*EQUATION\n2\n6, 1, 1., 6, 1, -1.\n"
+    body, _, rep = convert_str(_cubes_part(none, place=turn))
+    assert "*EQUATION" not in "\n".join(ln for ln in body.splitlines() if ln[:2] != "**") and not rep.reduced
+    assert "whose terms cancel" in rep.text()
+    # the card's other equations stay
+    both = none + "2\n7, 1, 1., 6, 1, -1.\n"
+    want = convert_str(_cubes_part("*EQUATION\n2\n7, 1, 1., 6, 1, -1.\n", place=turn))[0]
+    assert _cards(convert_str(_cubes_part(both, place=turn))[0], "EQUATION") == _cards(want, "EQUATION") != []
+
+
+def test_node_set_from_an_undefined_element_set_is_warned_of_and_flagged():
+    for card, name in (("*BOUNDARY\n{}, 1, 3\n", "*BOUNDARY"), ("*CLOAD\n{}, 3, 0.5\n", "*CLOAD")):
+        asm = _cubes_part(assembly="*NSET, NSET=X, ELSET=I1.NOPE\n", step=card.format("X"))
+        part = _cubes_part("*NSET, NSET=X, ELSET=NOPE\n", step=card.format("I1.X"))
+        later = _as_flat(asm).replace("*MATERIAL", "*ELSET, ELSET=NOPE\n1\n*MATERIAL", 1)
+        for deck in (asm, part, _as_flat(asm), later):
+            _, _, rep = convert_str(deck)
+            text = " ".join(rep.text().split())
+            assert "does not define element set" in text and "NOPE" in text and f"{name} line on node set" in text, deck
+            assert [r for r in rep.reduced if "NOPE is not defined" in r] and "expanded to the element" not in text
+    # defined before the card: neither
+    good = _cubes_part("*ELSET, ELSET=NOPE\n1\n", "*NSET, NSET=X, ELSET=I1.NOPE\n", "*CLOAD\nX, 3, 0.5\n")
+    assert not convert_str(good)[2].reduced and not convert_str(_as_flat(good))[2].reduced
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
