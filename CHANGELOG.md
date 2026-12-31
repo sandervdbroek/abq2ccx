@@ -30,6 +30,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Conversion time after a `*BASE MOTION`.** The order of the supports is compared between every
   two steps up to the next `*FREQUENCY` step; each order is now worked out once. A deck with 200 steps
   and 2,025 held nodes: 5 s instead of 112 s. The converted decks are the same.
+* **The warning on a step that keeps CalculiX's old supports after a `*BASE MOTION`** names the later
+  step before which a `*FREQUENCY` step helps. For a `*FREQUENCY` step that releases a support it also
+  says that static steps after it can still hold that support, not only the steps that use its modes.
 
 ## 1.9.0 (December 2026)
 
