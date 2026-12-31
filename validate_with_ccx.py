@@ -28032,6 +28032,31 @@ def check_part_tie(ccx, env, tmp, shared):
     return int(not err < 1e-6)
 
 
+@check("part_surfaces", "a pressure on a part's combined surface and on its blank-line surface (every exterior face), against "
+       "the model without parts; a second instance stays unloaded")
+def check_part_surfaces(ccx, env, tmp, shared):
+    step = "*BOUNDARY\nI1.BOT, 1, 3\nI1.LOW, 1, 3\n{}*DSLOAD\nI1.SKIN, P, 7.\n"
+    two = "*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n"
+    failures = 0
+    for name, part in (("combine", "*SURFACE, NAME=S1\n1, S2\n*SURFACE, NAME=S3\n2, S2\n"
+                                   "*SURFACE, NAME=SKIN, COMBINE=UNION\nS3, S1\n"),
+                       ("blank", "*SURFACE, NAME=SKIN\n\n")):
+        # (after the reference's last set, the second instance's top is printed)
+        deck = two_cubes_deck(part=part, step=step.format("I2.BOT, 1, 3\nI2.LOW, 1, 3\n")).replace(
+            "*END INSTANCE\n", "*END INSTANCE\n" + two).replace(
+                "*END STEP", "*NODE PRINT, NSET=I2.TOP\nU\n*END STEP")
+        got = shared["review_run"](deck, f"part_surface_{name}", dat_node_blocks)
+        ref = shared["review_run"](two_cubes_deck(part=part, step=step.format(""), flat=True),
+                                   f"part_surface_{name}_ref", dat_node_blocks)
+        err, size = shared["same"]((got[:1], ref)) if got and ref else (math.inf, 0.0)
+        rest = max(abs(x) for v in got[1].values() for x in v) if got and len(got) == 2 else math.inf
+        ok = err < 1e-6 * size and size > 6.9e-3 and rest < 1e-12
+        print(f"{'OK  ' if ok else 'FAIL'}  part_surface_{name}: largest difference {err:.1e} of {size:.4f} from the model "
+              f"without parts; the other instance moves {rest:.1e}")
+        failures += not ok
+    return failures
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

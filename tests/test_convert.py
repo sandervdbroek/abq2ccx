@@ -42243,6 +42243,25 @@ def test_tie_of_a_part_is_copied_for_each_instance():
     assert _cards(body2, "TIE") == _cards(body, "TIE") and not rep.reduced
 
 
+def test_combined_and_blank_surfaces_of_a_part_keep_their_faces():
+    faces = _CUBE_FACES + "*SURFACE, NAME=S3\n2, S2\n"
+    for op, names in (("UNION", "S3, S1"), ("DIFFERENCE", "S3, S1")):
+        same, body = _part_same_cards(_cubes_part(
+            faces + f"*SURFACE, NAME=S4, COMBINE={op}\n{names}\n", step="*DSLOAD\nI1.S4, P, 7.\n"))
+        assert same and "2,P2,7." in _cards(body, "DLOAD"), op
+    # a blank line: every exterior face of the instance, and of no other one
+    part = "*SURFACE, NAME=SKIN\n\n"
+    deck = _cubes_part(part, step="*DSLOAD\nI1.SKIN, P, 7.\n")
+    same, body = _part_same_cards(deck)
+    loads = _cards(body, "DLOAD")
+    assert same and len(loads) == 12
+    two = deck.replace("*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    body, _, rep = convert_str(two)
+    assert _cards(body, "DLOAD") == loads and not rep.reduced
+    body = convert_str(two.replace("I1.SKIN", "I2.SKIN"))[0]
+    assert {ln.split(",")[0] for ln in _cards(body, "DLOAD")} == {"3", "4"} and len(_cards(body, "DLOAD")) == 12
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

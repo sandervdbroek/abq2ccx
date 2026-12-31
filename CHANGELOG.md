@@ -24,6 +24,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   on an element such as `Part-1-1.2` could act on another connector, without a message.
 * **A `*TIE` inside a part.** CalculiX stopped on it, with nothing in the report. Every instance
   of the part now gets its own tie.
+* **Combined and whole-part surfaces of a part.** A part's `*SURFACE` with `COMBINE=`, or with a
+  blank data line for every exterior face, lost its faces and with them every load on it.
 
 ### Details
 
@@ -40,6 +42,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `part_connector_labels`.
 * A `*TIE` in a `*PART` is copied for each instance with its surfaces, name and `TIED NSET`; one
   in an `*INSTANCE` is no longer left out. Check: `part_tie`.
+* A part-level `*SURFACE, COMBINE=` names each instance's surfaces (all of them, not the first
+  only), and a blank data line takes the exterior faces of the instance. Check: `part_surfaces`.
 
 ## 1.9.0 (December 2026)
 

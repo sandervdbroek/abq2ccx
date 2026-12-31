@@ -1654,7 +1654,8 @@ class Block:
     file: str = field(default="", compare=False, repr=False)
     line: int = field(default=0, compare=False, repr=False)
     # a set card made from an instance's or the assembly's sets that holds GENERATE ranges:
-    # its members as segments (MeshLabels.members), in the model's labels, instead of data
+    # its members as segments (MeshLabels.members), in the model's labels, instead of data;
+    # a part's *SURFACE with a blank data line: the range of its instance's element labels
     members: tuple = field(default=(), compare=False, repr=False)
 
     @property
@@ -17684,12 +17685,16 @@ class _Mesh:
 
     def _whole_model_faces(self, b: Block, count: Dict[frozenset, int], used: bool) -> List[str]:
         """The lines of *SURFACE ``b``'s blank data line (_free_face_surfaces): the faces of
-        continuum elements no other continuum element shares; the elements with facets or
+        continuum elements (of the instance whose labels are ``b.members``, for a part's
+        surface) no other continuum element shares; the elements with facets or
         edges of their own (shells, membranes, beams, trusses, rigid and surface elements)
         are left out, warned (reduced physics where a card uses the surface: ``used``)."""
         lines: List[str] = []
         rest: Dict[str, int] = {}
+        own = b.members[0] if b.members else None
         for e, (typ, _) in self.geom.elements.items():
+            if own is not None and e not in own:
+                continue
             fs = self._continuum_faces(e)
             if fs is not None:
                 lines += [f"{e}, S{k}" for k, key in fs.items() if count[key] == 1]
@@ -17699,16 +17704,17 @@ class _Mesh:
                                  "GAP", "DCOUP")):
                 rest[t] = rest.get(t, 0) + 1
         name = b.param("NAME") or ""
+        whole = "the model" if own is None else "its instance"
         where = "" if self._explicit_deck else (" (documented for Abaqus/Explicit; this deck "
                                                 "has no explicit step)")
         self.report.note(f"*SURFACE {name}: a blank data line, the surface of every exterior face "
-                         f"of the model{where} -> the {len(lines)} faces of its continuum elements "
+                         f"of {whole}{where} -> the {len(lines)} faces of its continuum elements "
                          f"that no other continuum element shares.", once=True)
         if rest:
             kinds = ", ".join(f"{n} {t}" for t, n in sorted(rest.items()))
             (self.report.warn if used else self.report.note)(
                 f"*SURFACE {name}: its blank data line also takes the facets and edges of the "
-                f"model's other elements ({kinds}); left out of the surface (ccx has no "
+                f"{'model' if own is None else 'instance'}'s other elements ({kinds}); left out of the surface (ccx has no "
                 f"faceless form of them).", once=True)
             if used:
                 self._reduces("*SURFACE blank data line: facets of shells, beams and other "
@@ -66645,7 +66651,7 @@ def _emit_instance(inst: dict, parts, namer, report: Report, options,
             if b.uparam("TYPE") in ANALYTIC_SURFACES:
                 out.append(_place_analytic(b, prefix, namer, rotp))
             else:
-                out.append(_remap_surface(b, prefix, namer, node_off, elem_off))
+                out.append(_remap_surface(b, prefix, namer, node_off, elem_off, elem_range))
             if b.param("NAME"):
                 renamed[b.param("NAME").strip().upper()] = out[-1].param("NAME")
         elif b.keyword in PART_CONSTRAINT_KW:
@@ -67065,15 +67071,26 @@ def _place_analytic(b: Block, prefix: str, namer, rotp) -> Block:
     return Block("SURFACE", p, data).placed(b)
 
 
-def _remap_surface(b: Block, prefix: str, namer, node_off: int, elem_off: int) -> Block:
+def _remap_surface(b: Block, prefix: str, namer, node_off: int, elem_off: int,
+                   elements: Optional[List[int]] = None) -> Block:
+    """One instance's copy of a part-level *SURFACE: its name, its members and the surfaces a
+    COMBINE names prefixed, labels offset.  A blank data line (read_blocks: "") is every
+    exterior face of the instance: of its ``elements``, the lowest and highest label."""
     p: "OrderedDict[str, Optional[str]]" = OrderedDict(b.params)
     if "NAME" in p and p["NAME"]:
         p["NAME"] = namer(prefix, p["NAME"])
     is_node = (b.param("TYPE") or "ELEMENT").upper().startswith("NODE")
     data = []
+    if b.data == [""] and elements:
+        out = Block("SURFACE", p, [""]).placed(b)
+        out.members = (range(elements[0], elements[1] + 1),)
+        return out
     for rec in merged_data_records(b):
         f = [x for x in rec if x != ""]
         if not f:
+            continue
+        if b.has("COMBINE"):
+            data.append(", ".join(namer(prefix, x) for x in f))
             continue
         # a member may be a bare id (offset it) or a set name (remap it)
         if re.fullmatch(r"[-+]?\d+", f[0]):
