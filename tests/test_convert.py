@@ -3440,10 +3440,20 @@ def test_gap_conductance_against_clearance():
         assert "*GAP CONDUCTANCE, PRESSURE\n50., 0.\n150., 1000.\n" in cards
         assert "\n** *GAP CONDUCTANCE\n** 100., 0.\n** 0., 0.01\n" in cards
         assert cards.count("\n*GAP CONDUCTANCE") == 1 and conv.reduced_physics == [open_gaps]
-    # a user subroutine: as given
+    # a user subroutine: commented out (stock ccx conducts nothing with it); a TABULAR law still gets
+    # the zero card it needs; nothing lost where no step conducts heat
+    user = "*GAP CONDUCTANCE, USER (a user subroutine's conductance)"
+    body, conv, rep = cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n",
+                            proc=COUPLED_STEADY, el="C3D8T")
+    assert "\n*GAP CONDUCTANCE" not in body and "\n** *GAP CONDUCTANCE, USER\n" in body
+    assert conv.reduced_physics == [user] and "conducts no heat in ccx" in " ".join(rep.text().split())
+    body, conv, _ = cubes("*Surface Behavior, pressure-overclosure=TABULAR\n0., 0.\n1e4, 0.01\n*Gap Conductance, user\n",
+                          proc=COUPLED_STEADY, el="C3D8T")
+    assert "\n*GAP CONDUCTANCE\n0., 0.\n" in body and conv.reduced_physics == [user]
+    assert cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n")[1].reduced_physics == []
     body, conv, _ = cubes("*Surface Behavior, pressure-overclosure=HARD\n*Gap Conductance, user\n"
                           "*Gap Conductance\n100., 0.\n0., 0.01\n", proc=COUPLED_STEADY, el="C3D8T")
-    assert interaction_cards(body).endswith("*GAP CONDUCTANCE\n100., 0.\n0., 0.01\n")
+    assert "\n*GAP CONDUCTANCE\n100., 0.\n" in body and user in conv.reduced_physics
     # a PRESSURE table on a node-to-surface pair: ccx 2.23 reads it at a pressure of its own
     body, conv, rep = cubes("*Surface Behavior, pressure-overclosure=HARD\n" + pressure,
                             proc=COUPLED_STEADY, el="C3D8T")

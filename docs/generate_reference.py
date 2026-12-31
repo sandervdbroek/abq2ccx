@@ -699,7 +699,7 @@ TRANSLATED = {
             "reduced physics (ccx makes no friction heat there).",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
-        "beside a `PRESSURE` card.",
+        "beside a `PRESSURE` card; `USER` is commented out (reduced physics).",
     "*FRICTION":"only `mu` emitted (ccx would read Abaqus' slip-rate / mu_k field as its stick "
         "slope); tables / exponential decay / anisotropy warned; `ROUGH` and `mu<=0` dropped.",
     "*FIELD": "ccx has no field variables: commented out without loss where nothing reads the field "

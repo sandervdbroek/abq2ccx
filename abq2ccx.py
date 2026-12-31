@@ -18407,7 +18407,7 @@ class _Mesh:
         conductance from that card ("implies the use of a *GAP CONDUCTANCE card", 2.23 manual),
         else from the empty user routine gapcon; Abaqus conducts no heat without one."""
         if not self.steps.procs & CCX_THERMAL_PROCS or any(
-                c.keyword == "GAP CONDUCTANCE" for c in self._si_cards.get(si, [])):
+                c.keyword == "GAP CONDUCTANCE" and not c.has("USER") for c in self._si_cards.get(si, [])):
             return []
         self.report.note(f"*SURFACE INTERACTION {si}: a zero *GAP CONDUCTANCE added after its "
                          f"TABULAR pressure-overclosure (ccx's thermal contact reads its "
@@ -18647,7 +18647,17 @@ class _Mesh:
         si = self._card_si.get(id(b))
         own = self._si_cards.get(si, []) if si else []
         thermal = bool(self.steps.procs & CCX_THERMAL_PROCS)
-        if si is None or any(c.keyword == "GAP CONDUCTANCE" and c.has("USER") for c in own):
+        if b.has("USER"):
+            # (the data lines, if any, are nothing ccx reads; stock ccx's gapcon sets no conductance:
+            # probed on 2.23 and 2.24, a heat flow of 1e-6 for 124)
+            lost = thermal and (si is None or bool(self._si_pairs.get(si)))
+            rest = "only the interaction's other *GAP CONDUCTANCE is left" if any(
+                c.keyword == "GAP CONDUCTANCE" and not c.has("USER") for c in own) else "the contact conducts no heat in ccx"
+            return self._commented(b, f"*GAP CONDUCTANCE, USER: a user subroutine (GAPCON) gives the conductance, which ccx "
+                                      f"has only where gapcon.f is compiled in; commented out: {rest}. Give the conductance "
+                                      f"as a table to keep it.",
+                                   reduces="*GAP CONDUCTANCE, USER (a user subroutine's conductance)" if lost else False)
+        if si is None:
             return self.passthrough(b)
         rows = material_rows(b, 3)            # k, d or p, temperature, mass flow, fields
         if rows is None:

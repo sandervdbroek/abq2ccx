@@ -27,6 +27,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Friction makes heat.** In coupled temperature-displacement steps, the friction heat of
   `*GAP HEAT GENERATION` was silently zero in CalculiX. It is now right in steady-state steps; in
   transient steps it needs small increments, and the converter says so.
+* **A contact conductance from a user subroutine is reported.** CalculiX then conducted no heat
+  across the contact, without a message. The card is commented out and named as lost.
 
 ### Details
 
@@ -51,6 +53,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   blank or the data line is missing (ccx stopped). A cube sliding on another: 0.4878 for 0.4868, was 0. In
   transient steps ccx's nodal velocities swing between increments: warned. On node-to-surface
   pairs ccx makes no friction heat: warned, reduced physics. New check `friction_heat`.
+* **`*GAP CONDUCTANCE, USER`.** Passed through until now; a stock ccx sets no conductance with it
+  (a heat flow of 1e-6 for 124). Commented out: warned, reduced physics where a step conducts heat.
 
 ## 1.9.0 (December 2026)
 
