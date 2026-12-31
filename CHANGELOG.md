@@ -13,7 +13,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Amplitude tables with blank fields.** A blank time or value in an `*AMPLITUDE` table is now 0, as in
+  Abaqus. CalculiX skipped the rest of such a line, and also everything after the fourth pair of a line,
+  without a message.
+
 ### Details
+
+* **`*AMPLITUDE` tables are read by position.** A line that ends on a time (`0.5,`) has the value 0 there; the
+  value of the next line's time was taken for it with `SCALEY`, in velocity and acceleration boundary
+  conditions (0.010 for 0.005) and in `SMOOTH STEP` (which fell back to a straight table). A table with a
+  blank field, more than four pairs on a line or a field longer than 20 characters is written again, four
+  pairs a line; every other table is written as given. A pair split over two lines is warned. A Fourier
+  coefficient left blank at the end of a `PERIODIC` line is 0. New check `amplitude_blank_fields`.
 
 ## 1.9.0 (December 2026)
 

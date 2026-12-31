@@ -12520,6 +12520,37 @@ def check_input_comment_blank_lines(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("amplitude_blank_fields", "*AMPLITUDE tables with blank fields, five pairs a line and a pair split over two lines")
+def check_amplitude_blank_fields(ccx, env, tmp, shared):
+    # --- *AMPLITUDE lines ccx reads otherwise than Abaqus --------------------------------------
+    # A blank field is 0; ccx leaves a line at a blank time and after four pairs.  The corners of a
+    # cube move along z on one table each; at t = 0.5 each must be at 0.01 times its table's value.
+    tables = [("0., 1., 0.5,\n1., 2.", ", SCALEY=2.", 0.0), (", , 0.5, 1.\n1.,", "", 1.0),
+              ("0., 0., 0.1, 1., 0.2, 2., 0.3, 1., 0.5, 3.", "", 3.0), ("0., 0., 0.5\n1., 1., 0.25", "", 1.0),
+              ("0.,\n1., 1.", ", DEFINITION=SMOOTH STEP", 0.5), ("0., 0., 1., 1.", "", 0.5)]
+    src, inp = os.path.join(tmp, "amp_blank_src.inp"), os.path.join(tmp, "amp_blank.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n"
+                 "6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n*Element, type=C3D8, elset=E\n1, 1,2,3,4,5,6,7,8\n"
+                 "*Solid Section, elset=E, material=M\n*Material, name=M\n*Elastic\n1000., 0.\n" +
+                 "".join(f"*Amplitude, name=A{k}{par}\n{data}\n" for k, (data, par, _) in enumerate(tables, 1)) +
+                 "*Amplitude, name=V\n0.,\n1., 1.\n*Boundary\nALL, 1, 2\n8, 3, 3\n"
+                 "*Step, nlgeom\n*Static, direct\n0.25, 0.5\n" +
+                 "".join(f"*Boundary, amplitude=A{k}\n{k}, 3, 3, 0.01\n" for k in range(1, len(tables) + 1)) +
+                 "*Boundary, type=VELOCITY, amplitude=V\n7, 3, 3, 0.01\n*Node Print, nset=ALL\nU\n*End Step\n")
+    convert(src, inp)
+    d, status, _ = run_ccx(ccx, env, inp)
+    u = dat_displacements(os.path.join(d, "job.dat"))
+    shutil.rmtree(d, ignore_errors=True)
+    want = [0.01 * v for _, _, v in tables] + [0.01 * 0.5 ** 2 / 2]      # (the velocity's integral)
+    got = [u[n][2] if n in u else math.inf for n in range(1, len(want) + 1)]
+    off = max(abs(a - b) for a, b in zip(got, want))
+    ok = status == "solved" and off < 1e-7
+    print(f"{'PASS' if ok else 'FAIL'}  amplitude_blank_fields ({status}): u_z of {len(want)} nodes at t = 0.5 "
+          f"within {off:.1e} of 0.01 times their tables' values ({', '.join(f'{x:.5g}' for x in got)})")
+    return 0 if ok else 1
+
+
 @check("thermal_no_initial_temperature", "*Temperature without initial temperatures")
 def check_thermal_no_initial_temperature(ccx, env, tmp, shared):
     # --- *Temperature without initial temperatures ------------------------------------------

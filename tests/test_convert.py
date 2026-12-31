@@ -42107,6 +42107,38 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def test_amplitude_tables_with_blank_fields_read_by_position():
+    def table(data, params=""):
+        body, _, report = convert_str(f"*AMPLITUDE, NAME=A{params}\n{data}\n")
+        lines = body.splitlines()
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("*AMPLITUDE"))
+        return [ln for ln in itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:])], report.text()
+    # a blank field is 0 (it ends the line for ccx); at most four pairs a line
+    assert table("0., 1., 0.5,\n1., 2.")[0] == ["0, 1, 0.5, 0, 1, 2"]
+    assert table("0., 1., 0.5,\n1., 2.", ", SCALEY=2.")[0] == ["0, 2, 0.5, 0, 1, 4"]
+    assert table(", , 0.5, 1.\n1., ")[0] == ["0, 0, 0.5, 1, 1, 0"]
+    five, text = table("0., 0., 1., 1., 2., 2., 3., 3., 4., 5.")
+    assert five == ["0, 0, 1, 1, 2, 2, 3, 3", "4, 5"] and "Warnings" not in text
+    # a field longer than ccx's 20 characters (its exponent was lost)
+    assert table("0., 0., 1., 1.234567890123456789E-05")[0] == ["0, 0, 1, 1.23456789012e-05"]
+    # a pair split over two lines, where the times would run backwards else: warned
+    split, text = table("0., 0., 0.5\n1., 1., 0.25")
+    assert split == ["0, 0, 0.5, 1, 1, 0.25"] and "read from the next line" in " ".join(text.split())
+    zero, text = table("0., 0., 0.5\n1., 2.")
+    assert zero == ["0, 0, 0.5, 0, 1, 2"] and "is read as 0" in " ".join(text.split())
+    # others as the deck has them: numbers in any form, trailing commas, unreadable data
+    for same in ("0.D0, 0.D0, 5.D-1, 1.D+0", "0., 0., 1., 1.,", "0.,0.\n1.,1.", "0., 0., 1., X, 2.,"):
+        assert table(same)[0] == same.split("\n"), same
+    # the curves the converter integrates and samples read the same points
+    curve = A.amplitude_curve(A.Block("AMPLITUDE", {"NAME": "A"}, ["0.,", "1., 1."]))
+    assert [curve.value(t) for t in (0.0, 0.5, 1.0)] == [0.0, 0.5, 1.0]
+    smooth, text = table("0.,\n1., 1.", ", DEFINITION=SMOOTH STEP")
+    assert "0.5, 0.5" in smooth and "read as TABULAR" not in text
+    periodic = A.amplitude_curve(A.Block("AMPLITUDE", {"NAME": "A", "DEFINITION": "PERIODIC"},
+                                         ["1, 1., 0., 0.", "2.,"]))
+    assert abs(periodic.value(0.3) - 2.0 * math.cos(0.3)) < 1e-12
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

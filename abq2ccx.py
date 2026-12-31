@@ -8816,6 +8816,25 @@ def amplitude_values(lines: Sequence[str]) -> List[float]:
     return [pf(x) if x else 0.0 for ln in lines for x in trimmed_fields(ln.split(","))]
 
 
+def amplitude_points(lines: Sequence[str]) -> List[Tuple[float, float]]:
+    """The (time, value) points of a TABULAR or SMOOTH STEP *AMPLITUDE's data lines.  Each line
+    holds whole pairs (Abaqus 2017 Keywords *AMPLITUDE), read by position, a blank field 0: a
+    line that ends on a time (``0.5,``) has the value 0 there.  Only where that makes the times
+    run backwards and the lines read as one list do not, a pair is split over two lines.
+    ValueError where a field is not a number."""
+    rows = [amplitude_values([ln]) for ln in lines]
+    flat = [x for r in rows for x in r]
+    plain = list(zip(flat[::2], flat[1::2]))
+    if all(len(r) % 2 == 0 for r in rows):
+        return plain
+    whole = [x for r in rows for x in r + [0.0] * (len(r) % 2)]
+    pairs = list(zip(whole[::2], whole[1::2]))
+
+    def ordered(pts: List[Tuple[float, float]]) -> bool:
+        return all(t0 <= t1 for (t0, _), (t1, _) in zip(pts, pts[1:]))
+    return pairs if ordered(pairs) or not ordered(plain) else plain
+
+
 def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
     """The time function of an Abaqus *AMPLITUDE - TABULAR, EQUALLY SPACED, SMOOTH STEP,
     PERIODIC, MODULATED or DECAY - or None for the other definitions (USER, SOLUTION
@@ -8848,7 +8867,7 @@ def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
                 return None
             pts = [(begin + i * fixed, a) for i, a in enumerate(vals)]
         else:
-            pts = [(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)]
+            pts = amplitude_points(b.data)
         ts = [t * sx + dx for t, _ in pts]
         amps = [a * sy + dy for _, a in pts]
         if not ts or any(t1 < t0 for t0, t1 in zip(ts, ts[1:])):
@@ -8883,6 +8902,9 @@ def amplitude_curve(b: Block) -> Optional[AmplitudeCurve]:
             if len(head) < 2:
                 return None
             n = int(head[0])
+            if len(ab) < 2 * n:                 # a line that ends on an A_k: its B_k is 0
+                rows = [amplitude_values([ln]) for ln in b.data[1:]]
+                ab = [x for r in rows for x in r + [0.0] * (len(r) % 2)]
         except (ValueError, OverflowError):     # (a non-numeric field, N nan or infinite)
             return None
         w, t0, a0 = (head + [0.0, 0.0])[1:4]
@@ -51039,21 +51061,44 @@ class _Loads:
                 pts = [(t * scale[0], a * scale[1]) for t, a in pts]
             return amplitude_lines(pts, per_line)
 
+        def split_pairs(lines: List[str], pts: List[Tuple[float, float]]) -> None:
+            """Warn of a line of the table that ends on a time, without a comma after it."""
+            rows = [trimmed_fields(ln.split(",")) for ln in lines]
+            cut = [ln for ln, r in zip(lines[:-1], rows) if len(r) % 2 and not ln.rstrip().endswith(",")]
+            if cut:
+                self.report.warn(f"*AMPLITUDE, NAME={b.param('NAME')}: the data line '{cut[0]}' ends on a "
+                                 f"time without its value (Abaqus: whole pairs on each line). The value "
+                                 f"is read " + ("as 0" if len(pts) > sum(map(len, rows)) // 2 else
+                                                "from the next line, as the times run backwards "
+                                                "otherwise") + "; check the table.")
+
         def scaled(lines: List[str]) -> List[str]:
-            """The deck's own 'time, amplitude' lines, rewritten only where SCALEX/SCALEY apply."""
-            if scale == [1.0, 1.0]:
+            """The deck's own 'time, amplitude' lines, rewritten only where SCALEX/SCALEY apply
+            or ccx reads them otherwise (amplitudes.f): it leaves a line at a blank time and
+            after four pairs, reads a pair on one line only, and 20 characters of a field."""
+            rows = [trimmed_fields(ln.split(",")) for ln in lines]
+            other = any(len(r) % 2 or len(r) > 8 or "" in r or any(len(x) > 20 for x in r) for r in rows)
+            if scale == [1.0, 1.0] and not other:
                 return lines
             try:
-                vals = amplitude_values(lines)
+                pts = amplitude_points(lines)
             except ValueError:
+                if scale == [1.0, 1.0]:
+                    return lines
                 self.report.warn("*AMPLITUDE SCALEX/SCALEY could not be applied (non-numeric "
                                  "data); amplitude left unscaled — verify.", once=True)
                 return lines
-            return pairs_text([(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)], 4)
+            if other:
+                self.report.note("*AMPLITUDE table written again, at most four time/amplitude pairs a "
+                                 "line: ccx skips the rest of a line after a blank time or four pairs. "
+                                 "A blank field is 0, as Abaqus reads it.", once=True)
+            split_pairs(lines, pts)
+            return pairs_text(pts, 4)
 
         if definition == "SMOOTH STEP":
             sampled = self._smooth_step_to_tabular(b)
             if sampled is not None:
+                split_pairs(b.data, amplitude_points(b.data))
                 self.report.note("*AMPLITUDE DEFINITION=SMOOTH STEP sampled into tabular points (ccx "
                                  "has no smooth step). With 100 points per interval the table "
                                  "follows the quintic ramp to 7.2e-5 of each step's change.", once=True)
@@ -51144,11 +51189,8 @@ class _Loads:
     def _smooth_step_to_tabular(self, b: Block) -> Optional[List[Tuple[float, float]]]:
         """Sample Abaqus' SMOOTH STEP quintic (a = A0 + (A1-A0)*x^3*(10-15x+6x^2)) into
         tabular time/amplitude pairs ccx can use.  Returns None if the data is unparsable."""
-        pts: List[Tuple[float, float]] = []
         try:
-            vals = amplitude_values(b.data)
-            for i in range(0, len(vals) - 1, 2):
-                pts.append((vals[i], vals[i + 1]))
+            pts = amplitude_points(b.data)
         except ValueError:
             return None
         if len(pts) < 2:
