@@ -65534,7 +65534,7 @@ PART_PER_INSTANCE = {"SOLID SECTION", "SHELL SECTION", "SHELL GENERAL SECTION", 
 # they would constrain only one instance — or the wrong nodes after renumbering).
 PART_CONSTRAINT_KW = {"EQUATION", "MPC", "RIGID BODY", "NODAL THICKNESS", "TRANSFORM",
                       "COUPLING", "KINEMATIC", "DISTRIBUTING", "KINEMATIC COUPLING", "NORMAL",
-                      "DISTRIBUTING COUPLING", "PRE-TENSION SECTION", "EMBEDDED ELEMENT"}
+                      "DISTRIBUTING COUPLING", "PRE-TENSION SECTION", "EMBEDDED ELEMENT", "TIE"}
 
 
 # Keywords whose members are elements, so a bare instance-qualified id (``I2.7``) takes
@@ -65792,9 +65792,11 @@ def _remap_part_constraint(b: Block, prefix: str, namer, node_off: int, elem_off
     for k in ("REF NODE", "ROT NODE"):
         if p.get(k):
             p[k] = node(p[k].strip())
-    for k in ("NSET", "PIN NSET", "TIE NSET", "SURFACE", "ANALYTICAL SURFACE"):
+    for k in ("NSET", "PIN NSET", "TIE NSET", "TIED NSET", "SURFACE", "ANALYTICAL SURFACE"):
         if p.get(k):
             p[k] = namer(prefix, p[k].strip())
+    if kw == "TIE" and p.get("NAME"):                # (its data lines name surfaces)
+        p["NAME"] = namer(prefix, p["NAME"].strip())
     for k in ("ELSET", "HOST ELSET"):
         if p.get(k):
             p[k] = namer(prefix, p[k].strip())
@@ -65840,6 +65842,10 @@ def _remap_part_constraint(b: Block, prefix: str, namer, node_off: int, elem_off
             elif f:
                 f[0] = node(f[0])
             data.append(", ".join(f))
+    elif kw == "TIE":
+        for ln in b.data:
+            f = [x.strip() for x in ln.split(",")]
+            data.append(", ".join([namer(prefix, x) if x else x for x in f[:2]] + f[2:]))
     elif kw == "PRE-TENSION SECTION" and b.data:
         try:                                         # the normal (optional) turns with the part
             v = fields_at(b.data[0].split(","), 3)   # by position, a blank component 0

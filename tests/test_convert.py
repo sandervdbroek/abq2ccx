@@ -42226,6 +42226,23 @@ def test_qualified_element_labels_of_connector_loads_foundations_and_normals():
     assert any(ln.startswith("14,6,") for ln in _cards(convert_str(shells)[0], "NORMAL"))
 
 
+_CUBE_FACES = "*SURFACE, NAME=S1\n1, S2\n*SURFACE, NAME=S2\n2, S1\n"
+
+
+def test_tie_of_a_part_is_copied_for_each_instance():
+    tie = _CUBE_FACES + ("*NSET, NSET=SL\n11, 12, 13, 14\n*TIE, NAME=T, ADJUST=NO, TIED NSET=SL, "
+                         "POSITION TOLERANCE=0.1\nS2, S1\n")
+    deck = _cubes_part(tie, step="*CLOAD\nI1.15, 3, 1.\n")
+    same, body = _part_same_cards(deck)
+    assert same and _cards(body, "TIE")
+    # a second instance has its own; one inside an *INSTANCE is written too, not left out
+    two = deck.replace("*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    assert len(_cards(convert_str(two)[0], "TIE")) == 2 * len(_cards(body, "TIE"))
+    own = deck.replace(_CUBES + tie, "").replace("PART=P\n*END INST", f"PART=P\n{_CUBES}{tie}*END INST")
+    body2, _, rep = convert_str(own)
+    assert _cards(body2, "TIE") == _cards(body, "TIE") and not rep.reduced
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

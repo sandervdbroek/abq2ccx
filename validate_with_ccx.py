@@ -28017,6 +28017,21 @@ def check_part_connector_labels(ccx, env, tmp, shared):
     return failures
 
 
+@check("part_tie", "a *TIE inside a *PART ties each instance's own surfaces: two bars of two tied cubes, one turned by 90 "
+       "degrees, stretch by the hand value 0.2 along their axes")
+def check_part_tie(ccx, env, tmp, shared):
+    tie = "*SURFACE, NAME=S1\n1, S2\n*SURFACE, NAME=S2\n2, S1\n*TIE, NAME=T\nS2, S1\n"
+    deck = two_cubes_deck(part=tie, step="*BOUNDARY\nI1.BOT, 1, 3\nI2.BOT, 1, 3\n*CLOAD\nI1.TOP, 3, 25.\nI2.TOP, 1, 25.\n")
+    deck = deck.replace("*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n"
+                        "5., 0., 0., 5., 1., 0., 90.\n*END INSTANCE\n").replace(
+                            "*END STEP", "*NODE PRINT, NSET=I2.TOP\nU\n*END STEP")
+    u = shared["review_run"](deck, "part_tie", dat_node_blocks)
+    err = max(abs(x - w) for rows, want in zip(u, ((0.0, 0.0, 0.2), (0.2, 0.0, 0.0))) for v in rows.values()
+              for x, w in zip(v, want)) if u and len(u) == 2 else math.inf
+    print(f"{'OK  ' if err < 1e-6 else 'FAIL'}  part_tie: the ends of both bars move 0.2 along the bar within {err:.1e}")
+    return int(not err < 1e-6)
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

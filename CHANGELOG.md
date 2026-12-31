@@ -22,6 +22,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   thickness CalculiX stopped. All three now reach CalculiX.
 * **Connector loads named by an instance's element.** `*CONNECTOR LOAD` and `*CONNECTOR MOTION`
   on an element such as `Part-1-1.2` could act on another connector, without a message.
+* **A `*TIE` inside a part.** CalculiX stopped on it, with nothing in the report. Every instance
+  of the part now gets its own tie.
 
 ### Details
 
@@ -36,6 +38,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * `*CONNECTOR LOAD`, `*CONNECTOR MOTION`, `*FOUNDATION` and the first field of an assembly-level
   `*NORMAL` read `Instance.<number>` as an element label (it was read as a node's). Check:
   `part_connector_labels`.
+* A `*TIE` in a `*PART` is copied for each instance with its surfaces, name and `TIED NSET`; one
+  in an `*INSTANCE` is no longer left out. Check: `part_tie`.
 
 ## 1.9.0 (December 2026)
 
