@@ -18,9 +18,6 @@ entries. The GitHub release notes use the same section. A version with many chan
   physics, although it could be put right. It now is, wherever no later base motion would suffer.
 * **Faster conversion of long decks with base motions.** With many steps and many held nodes the
   conversion took minutes; it now takes seconds.
-* **Base motions after a change of the supports.** CalculiX moves the model wrongly in a `*BASE
-  MOTION` step when a support was added, released or given in another order since the last
-  `*FREQUENCY` step, without a message. The converter now warns and marks this as reduced physics.
 
 ### Details
 
@@ -36,15 +33,6 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **The warning on a step that keeps CalculiX's old supports after a `*BASE MOTION`** names the later
   step before which a `*FREQUENCY` step helps. For a `*FREQUENCY` step that releases a support it also
   says that static steps after it can still hold that support, not only the steps that use its modes.
-* **`*BASE MOTION` after the supports changed since the last `*FREQUENCY` step**, with an earlier base
-  motion or without: warned, reduced physics. CalculiX takes the values of the matrices that step
-  stored, but looks for them by the supports as they are now. After a support was added or released,
-  every direction is wrong, or there are no results; after `*BOUNDARY, OP=NEW` with the same supports
-  in another order, only some (a bar moved by 24 for 0.01). Orders that make no difference are not
-  flagged, nor are DOFs CalculiX has no equation for, such as a solid's clamp given as `1, 6` and then
-  as `1, 3`. The held end of a spring or dashpot counts like any support. The base motion step is right before the change of supports, or behind another `*FREQUENCY` step.
-  `validate_with_ccx.py` has three new checks, `ssd_base_after_op_new`, `ssd_base_after_solid_clamp`
-  and `ssd_base_after_spring_end`.
 
 ## 1.9.0 (December 2026)
 

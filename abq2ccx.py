@@ -10325,18 +10325,15 @@ class BaseMotionEnds:
       support in its direction another value or none, or a base motion before the next *FREQUENCY step, then
       gets the warning.
 
-    Where that is no cure, a warning, and reduced physics: the step's values are not the deck's.  Likewise a
-    base motion after an OP=NEW that changed the supports or their order since the last *FREQUENCY step, with no
-    earlier base motion too (_changed).  Steps before the first base motion stay as they are."""
+    Where that is no cure, a warning, and reduced physics: the step's values are not the deck's.  Steps
+    before the first base motion stay as they are."""
 
     FLAG = "boundary conditions after a *BASE MOTION step (ccx does not take them as given)"
-    FLAG_CHANGED = "*BASE MOTION after a change of the supports since the last *FREQUENCY step (ccx moves them wrongly)"
     MODAL = ("MODAL DYNAMIC", "STEADY STATE DYNAMICS")
     ALL = frozenset((1, 2, 3))
     OWN = ("", 0)       # in ``order``: the SPCs of ccx's own that stand behind the deck's (``behind``);
                         # (a card's line, 0): an *MPC or *RIGID BODY card's, at its place
     MARK = "** abq2ccx: the *BASE MOTION of an earlier step ends here"
-    FAR = 1 << 60       # (_rows: a number of rows the mesh does not give)
     KEPT = 5_000_000    # (about 100 MB: _forget)
     # why a direction's boundary conditions are not the deck's
     STUCK = "after an acceleration the supports in its direction (a beam's rotations: DOF 1) take no new " \
@@ -10353,10 +10350,6 @@ class BaseMotionEnds:
               "come back after the base motion with what the last iteration of the nonlinear step missed,"
     ORDER = "after an acceleration OP=NEW puts the supports in another order than the last *FREQUENCY step had " \
             "them in, and a base motion then moves them by the wrong columns of its matrices"
-    # ... or its base motion, whatever came before (_changed)
-    GONE = "a *BOUNDARY, OP=NEW released a support since the last *FREQUENCY step"
-    ADDED = "a support was added since the last *FREQUENCY step"
-    MOVED = "a *BOUNDARY, OP=NEW gave the supports in another order than the last *FREQUENCY step had them in"
     STOPS = "it stays on the boundary conditions ccx adds for rigid bodies, couplings, *MPC constraints, shells " \
             "and beams, and with direct modal damping ccx stops at one in a HARMONIC=NO step"
 
@@ -10403,15 +10396,6 @@ class BaseMotionEnds:
         # earlier base motion
         self.stored: Tuple[tuple, ...] = ()
         self.plain = self.order, self.stored
-        # _read_columns: node of an SPC -> the nodes of its elements; the DOFs in constraints, (node, 0): all of a node's
-        self.beside: Dict[int, frozenset] = {}
-        self.tied: set = set()
-        self.level: set = set()                         # the nodes of plane elements alone
-        self.thick: set = set()                         # ... of solids or plane elements alone
-        self.damped: set = set()                        # ... of dashpots alone: columns of zeros, no stiffness or mass
-        self.body: Dict[int, int] = {}                  # a rigid body's rotation node -> its reference node
-        self.first = self.order                         # the model's SPCs
-        self.flat: Optional[bool] = None                # whether all elements with a face are plane or axisymmetric
         # _once: the tuples and sets of SPCs seen, their ids, and what was found for them (_found)
         self.seen: Dict[Any, Any] = {}
         self.seen_ids: set = set()
@@ -10662,11 +10646,9 @@ class BaseMotionEnds:
         new, ahead = self.new[i], self.ahead[i]
         loose = self.loose - ahead | {d for d in ahead - self._quick(i) if d in self._inside(i)}
         bad = {d: self.LOOSE for d in loose} if new else {}
-        plain, order = self._misplaced(i, self._ordered(i, self.plain[0], ()), self.plain[1]), self._ordered(
-            i, self.order, self.stuck)
-        bad.update((d, self.ORDER) for d, at in self._misplaced(i, order, self.stored).items()
-                   if d not in bad and at != plain.get(d))
-        bad.update((d, why) for d, why in self._changed(i, order).items() if d not in bad)
+        plain = self._misplaced(i, self._ordered(i, self.plain[0], ()), self.plain[1])
+        bad.update((d, self.ORDER) for d, at in self._misplaced(
+            i, self._ordered(i, self.order, self.stuck), self.stored).items() if d not in bad and at != plain.get(d))
         rest = self.typed - set(self.motions[i]) if self._harmonic(i) is False else set()
         if all(self._free(d, i) and not (new and d in self._inside(i)) for d in rest):
             spoils = self._spoils(i, rest)
@@ -10674,80 +10656,6 @@ class BaseMotionEnds:
                 return {d: "DISPLACEMENT" for d in rest}, bad
             self.spoiling[i] = min(spoils)
         return {}, {**bad, **{d: self.NAN for d in rest}}
-
-    def _changed(self, i: int, order: Tuple[tuple, ...]) -> Dict[int, str]:
-        """Direction of a base motion of step ``i`` -> why ccx moves its supports wrongly, in ``order``, with an
-        earlier base motion or without: it reads the values of the matrices the last *FREQUENCY step stored, but
-        their structure, where each SPC's column starts and which rows it has, is that of the supports now
-        (steadystate.c, dyna.c; .eig file, jq, irow).  So all goes wrong once one is added or released, which
-        changes the number of equations too, and what comes behind columns of another length once they change
-        places (probed: a bar's held end, 24 for 0.01)."""
-        order, stored = self._once(order), self._once(self.stored)
-        if not stored or order is stored:
-            return {}
-        if self.flat is None:
-            self._read_columns()
-        lost = {k for k in set(order) ^ set(stored) if k[1] and self._acts(k)}
-        if lost:                                        # (a direction without supports: nothing moves, as it should)
-            why, sites = self.ADDED if lost.isdisjoint(stored) else self.GONE, set().union(*map(self._where, {*order, *stored}))
-            return {d: why for d in self.motions[i] if d in sites}
-        if len(self.conv.geom.elements) == 1 and self.twist:
-            return {}                                   # (one truss: right in part of the orders, as nothing bends)
-        off = self._found(("shifted",), (order, stored), self._shifted)
-        return {d: self.MOVED for d in self.motions[i] if d in off}
-
-    def _shifted(self, order: Tuple[tuple, ...], stored: Tuple[tuple, ...]) -> set:
-        """The directions with SPCs whose columns ``order`` has elsewhere than ``stored``, or with other rows."""
-        rows, off, ahead = self._rows({*order, *stored}), set(), 0
-        for p, q in zip(*([k for k in keys if k not in rows or rows[k][1]] for keys in (order, stored))):
-            (a, m), (b, n) = (rows.get(k, (k, self.FAR)) for k in (p, q))
-            sites = [self.sits.get(k, frozenset()) if k[1] == 0 else self._where(k) for k in (p, q)]
-            if ahead or a != b or (sites[0] != sites[1] and not {p[0], q[0]} <= self.damped):
-                off |= sites[0] | sites[1]
-            ahead += m - n
-        return off
-
-    def _rows(self, order: Iterable[tuple]) -> Dict[tuple, Tuple[Any, int]]:
-        """SPC -> the rows of its column in ccx's matrices, as far as the mesh gives them, and their number: the
-        free DOFs of the nodes it shares elements with.  A coupling's or body's reference node: its own."""
-        held = Counter(k[0] for k in order if k[1] and self._acts(k) and not (self.flat and k[1] == 3))
-        nodes: Dict[Any, Tuple[Any, int]] = {}
-        for n in {n for n, d in order if d}:
-            near = self.beside.get(n, frozenset())
-            free = sum(max((6 if m in self.turning else 2 if self.flat else 3) - held[m], 0) for m in near)
-            nodes[n] = (near, free) if near else (self.body.get(n, n), self.FAR)
-        return {k: nodes[k[0]] if self._acts(k) else ((), 0) for k in order if k[1]}
-
-    def _acts(self, key: tuple) -> bool:
-        """Whether an SPC holds a DOF that ccx has in its equations: one of a node of an element, but for a rotation
-        at one of solids or plane elements alone, or one that a constraint ties (another has no column in the
-        matrices, or an empty one, held or not).  DOF 3 at one of plane elements alone ccx holds itself, whatever
-        SPC of the deck comes or goes there (gen3dfrom2d.f)."""
-        n, d = key
-        return (n in self.beside and not (d > 3 and n in self.thick) and not (d == 3 and n in self.level)) or (
-            n not in self.idle and (key in self.tied or (n, 0) in self.tied))
-
-    def _read_columns(self) -> None:
-        """``beside``, ``level``, ``thick``, ``damped``, ``flat``, ``tied`` and ``body``, for the first step that asks."""
-        elements = self.conv.geom.elements
-        at = self.conv._elements_at({n for own in (self.first, *self.own) for n, d in own if d})
-        self.beside = {n: frozenset(m for e in es for m in elements[e][1]) for n, es in at.items()}
-        plane = ("CPS", "CPE", "CAX")
-        self.level = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(plane) for e in es)}
-        self.thick = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(
-            ("C3D", "DC3D") + plane + EDGELESS_TYPES) for e in es)}
-        self.damped = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith("DASHPOT") for e in es)}
-        self.flat = all(ccx_type(t).startswith(plane + EDGELESS_TYPES) for t, _ in elements.values())
-        self.tied = {(n, d) for _, terms in self.conv._emitted_equations(self.deck) for n, d, _ in terms}
-        for c in self.deck.cards:
-            if c.keyword == "RIGID BODY":                   # (the rotation node's columns have the rows of the reference node's)
-                pair = c.uparam("ROT NODE"), c.uparam("REF NODE")
-                self.body.update({int(pair[0]): int(pair[1])} if all(n.isdecimal() for n in pair) else {})
-            names = {c.uparam("REF NODE"), c.uparam("ROT NODE")} if c.keyword in ("RIGID BODY", "COUPLING") else {
-                f.upper() for rec in c.records() for f in trimmed_fields(rec)} if c.keyword == "MPC" else set()
-            for f in names:
-                nodes = [f] if f.isdecimal() else self.sets.members("NSET", f) or ()
-                self.tied.update((int(n), 0) for n in nodes)
 
     def _quick(self, i: int) -> set:
         """The directions of step ``i``'s accelerations."""
@@ -10994,10 +10902,8 @@ class BaseMotionEnds:
         spoils = self._spoils(i, got)
         if spoils:
             if every and not self._spoils(i, every, kw == "FREQUENCY"):
-                got, spoils = every, set()
-            elif self.sits and kw != "FREQUENCY":
-                spoils = self._spoils(i, got, by_place=True)
-            if spoils:
+                got = every
+            elif kw == "FREQUENCY" or not self.sits or self._spoils(i, got, by_place=True):
                 self.spoiling[i] = min(spoils)
                 # (``got`` stays where the SPCs that change places with an *MPC card's are in no later motion's direction)
                 got = set()
@@ -11190,17 +11096,6 @@ class BaseMotionEnds:
                 self.deck.insert_after(st.proc, [self.MARK] + [
                     f"*BASE MOTION, DOF={d}, AMPLITUDE={self.zero}, TYPE={typ}" for d, typ in sorted(cure.items())] +
                     (["*BOUNDARY"] + rest if rest else []))
-            changed = {d: why for d, why in bad.items() if why in (self.GONE, self.ADDED, self.MOVED)}
-            bad = {d: why for d, why in bad.items() if d not in changed}
-            if changed:
-                self.report.warn(f"*{kw} step {st.number}: ccx does not move the supports in DOF "
-                                 f"{', '.join(map(str, sorted(changed)))} as its *BASE MOTION says (probed): "
-                                 f"{'; '.join(OrderedDict.fromkeys(changed[d] for d in sorted(changed)))}, and ccx reads "
-                                 "the matrices of that step by the supports as they are now. Abaqus goes on "
-                                 "with the modes of the *FREQUENCY step and its supports. Put the step before the one that "
-                                 "changes the supports, or a *FREQUENCY step with the changed supports before it: its "
-                                 "modes are then those with the changed supports.", at=self._source(st))
-                self.conv._reduces(self.FLAG_CHANGED)
             if bad:
                 why = "; ".join(OrderedDict.fromkeys(bad[d] for d in sorted(bad)))
                 order = set(bad.values()) == {self.ORDER}
