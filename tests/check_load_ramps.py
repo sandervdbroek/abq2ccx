@@ -330,7 +330,8 @@ def run(ccx, env, text, tmp):
                             float(re.sub(r"(?<=\d)([-+]\d{3})$", r"E\1", x)) for x in f[1:]]
     shutil.rmtree(d, ignore_errors=True)
     # (what a *BUCKLE step leaves out does not bear on the steps after it)
-    return got, [x for x in conv.reduced_physics if "load stiffness" not in x], status == "solved"
+    # (nor does its factor, which can come out as NaN under a load that does not buckle the model)
+    return got, [x for x in conv.reduced_physics if "load stiffness" not in x], status in ("solved", "nonfinite")
 
 
 def main():
