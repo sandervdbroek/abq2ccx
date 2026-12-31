@@ -36,7 +36,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   `HEX`, `TRAPEZOID` or `ARBITRARY` profile, or not with the right torsion, the beams now get
   `SECTION=RECT`, a = √(12 I22/A) by b = √(12 I11/A) about the principal axes, with an orthotropic
   elastic material on an `*ORIENTATION` along the beam: E A, E I11, E I22, G J and the mass as
-  given. Bending and frequencies within 0.4 % of theory, with one element per member too, and
+  given. Bending and frequencies within 0.5 % of theory, with one element per member too, and
   under `NLGEOM`, `*BUCKLE`, `*DYNAMIC`, with a coupling and heated equal to the same `RECT` given
   as a profile, on 2.23 and 2.24 (`validate_with_ccx.py beam_section_rectangle`,
   `beam_section_rectangle_coarse`). In 2-D models the transverse shear is Abaqus' too. In space it

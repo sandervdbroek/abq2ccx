@@ -22763,7 +22763,7 @@ class _Mesh:
         reduced physics.  2-node beams become B32R (_upgrade_section_beams: one B31 between ends
         held from turning locks), with knot beams where a force acts along them
         (_plan_rect_knots); against direct-stiffness solutions of random space frames of one to
-        four elements per member they are then within 0.4 %, 0.8 % with a bend of 20 degrees.
+        four elements per member they are then within 0.5 %, 0.8 % with a bend of 20 degrees.
         P1 and P2 keep the deck's n1 (_rect_n1).  Not: a section off its node, a material that is not
         linear elastic, heat transfer, explicit dynamics.  All of the cards or, unless
         ``approx``, none; whether it wrote any."""
