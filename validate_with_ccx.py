@@ -27788,6 +27788,45 @@ def check_linear_then_nlgeom(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("knots_for_later_steps", "NLGEOM and *DYNAMIC steps after steps that make ccx stop there on clamped beams and shells (*FREQUENCY, "
+       "*BUCKLE, NLGEOM): with knot beams at the clamp, against the same steps without the cause")
+def check_knots_for_later_steps(ccx, env, tmp, shared):
+    failures = 0
+    beam = "*NODE, NSET=NALL\n" + "".join(f"{i}, {25. * (i - 1)}, 0., 0.\n" for i in range(1, 6)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5)) +
+        "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=RECT\n4., 4.\n0., 1., 0.\n*BOUNDARY\n1, 1, 6\n*NSET, NSET=TIP\n5\n")
+    shell = "*NODE, NSET=NALL\n" + "".join(f"{10 * i + j}, {25. * i - 25.}, {10. * j}, 0.\n" for i in range(1, 6) for j in range(3)) + (
+        "*ELEMENT, TYPE={0}, ELSET=E\n" + "".join(f"{2 * i + j}, {10 * i + j}, {10 * i + j + 10}, {10 * i + j + 11}, {10 * i + j + 1}\n"
+                                                 for i in range(1, 5) for j in range(2)) +
+        "*SHELL SECTION, ELSET=E, MATERIAL=M\n4.\n*BOUNDARY\n10, 1, 6\n11, 1, 6\n12, 1, 6\n*NSET, NSET=TIP\n51\n")
+    mat = "*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n*DENSITY\n7.8E-9\n"
+
+    def nl(f):
+        return f"*STEP, NLGEOM\n*STATIC\n1., 1.\n*CLOAD\nTIP, 3, {f}\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
+    freq = "*STEP\n*FREQUENCY\n2,\n*END STEP\n"
+    buckle = "*STEP\n*BUCKLE\n1,\n*CLOAD\nTIP, 1, -1.\n*END STEP\n"
+    dyn = ("*STEP{}, INC=1000\n*DYNAMIC\n1.E-5, 1.E-3\n*CLOAD\nTIP, 3, 2.\n*NODE PRINT, NSET=TIP, FREQUENCY=1000\nU\n*END STEP\n")
+    lin = nl(1.).replace(", NLGEOM", "")
+    # (type, steps, the reference's, tolerance: a knot holds the beam's section rigid at the clamp)
+    for typ, model, name, steps, ref, tol in (
+            ("S4", shell, "a *FREQUENCY step, then NLGEOM", freq + nl(1.), nl(1.), 1e-5),
+            ("S4", shell, "NLGEOM, *BUCKLE, NLGEOM", nl(1.) + buckle + nl(2.), nl(1.) + nl(2.), 1e-5),
+            ("B31", beam, "NLGEOM, *FREQUENCY, NLGEOM", nl(1.) + freq + nl(2.), nl(1.) + nl(2.), 0.025),
+            ("B31", beam, "NLGEOM *STATIC, then *DYNAMIC", nl(1.) + dyn.format(", NLGEOM"), lin + dyn.format(""), 0.025)):
+        tag = re.sub(r"\W+", "_", f"knots_{typ}_{name}")[:40]
+        got, want = (shared["review_run"](model.format(typ) + mat + s, f"{tag}_{k}", lambda dat: dat_node_blocks(dat)[-1:])
+                     for k, s in enumerate((steps, ref)))
+        if not got or not want:
+            failures += 1
+            continue
+        u, r = (next(iter(x[0].values()))[2] for x in (got, want))
+        ok = abs(u / r - 1.) < tol
+        print(f"{'PASS' if ok else 'FAIL'}  knots_for_later_steps ({typ}: {name}): u3 of the tip {u:.6g}, {r:.6g} without the "
+              f"step that stops ccx ({u / r - 1.:+.1e})")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("springs_small_strain", "nonlinear springs and gap elements in *STATIC and *VISCO steps without NLGEOM, which ccx solves "
        "in one linear go unless the converter makes it iterate: against the table and the closed gap by hand, and the "
        "frequency after it")

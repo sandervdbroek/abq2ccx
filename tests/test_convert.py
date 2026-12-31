@@ -42148,14 +42148,16 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
 def test_linear_step_before_an_iterated_one():
     # ccx stops at the first step it iterates after one it solved linearly where shells or beams have
     # rotational BCs or moments, or trusses move ('MPC has wrong number of terms'): an unused material with
-    # *PLASTIC makes it iterate the linear step too; where a *FREQUENCY or *BUCKLE step is the cause, a warning
+    # *PLASTIC makes it iterate the linear step too; where a *FREQUENCY or *BUCKLE step is the cause, or a
+    # *DYNAMIC step stops, knot beams on those nodes; trusses there: a warning
     def deck(typ, steps, clamp="1, 1, 6\n", extra=""):
         sec = ("*Solid Section, elset=E, material=M\n1.\n" if typ[0] == "T" else
                "*Beam Section, elset=E, material=M, section=rect\n1., 1.\n0., 1., 0.\n")
         load = "*Cload\n3, 1, 1.\n*End Step\n"
         cards = {"S": "*Step\n*Static\n" + load, "N": "*Step, nlgeom\n*Static\n" + load, "O": "*Step, nlgeom=no\n*Static\n" + load,
                  "P": "*Step, perturbation\n*Static\n" + load, "D": "*Step\n*Dynamic\n0.1, 1.\n" + load,
-                 "F": "*Step\n*Frequency\n1,\n*End Step\n", "B": "*Step\n*Buckle\n1,\n" + load}
+                 "F": "*Step\n*Frequency\n1,\n*End Step\n", "X": "*Step\n*Dynamic, explicit\n, 1e-3\n" + load,
+                 "B": "*Step\n*Buckle\n1,\n" + load}
         return ("*Node\n1, 0., 0., 0.\n2, 10., 0., 0.\n3, 20., 0., 0.\n*Element, type=" + typ + ", elset=E\n1, 1, 2\n"
                 "2, 2, 3\n*Material, name=M\n*Elastic\n1000., 0.\n*Density\n1.\n" + sec + extra + "*Boundary\n" + clamp +
                 "".join(cards[c] for c in steps))
@@ -42163,19 +42165,26 @@ def test_linear_step_before_an_iterated_one():
     def run(*args, **kw):
         body, conv, rep = convert_str(deck(*args, **kw))
         hit = re.search(r"\(step (\d)\) after the \*([A-Z]+) step (\d): ccx stops at it", " ".join(rep.text().split()))
-        return "NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n*STEP\n" in body, hit and hit.groups()
+        return ("NAME=ABQ2CCX_ITERATE\n*ELASTIC\n1., 0.\n*PLASTIC\n1.E30, 0.\n*STEP\n" in body or
+                bool(conv.summary().knot_beams) and "knots"), hit and hit.groups()
     assert run("B31", "SN") == run("B31", "SSN") == run("B31", "PN") == run("B31", "SNS") == (True, None)
     # (nothing to cure: no step iterates, the first one does, or no rotation is held)
     for steps in ("S", "SS", "N", "NN", "NS", "SD", "SF", "DN", "DFN"):
         assert run("B31", steps) == (False, None), steps
     assert run("B31", "SN", clamp="1, 1, 3\n3, 1, 3\n") == (False, None)
-    assert run("B31", "FN") == (False, ("2", "FREQUENCY", "1"))
-    assert run("B31", "SFN") == (False, ("3", "FREQUENCY", "2")) and run("B31", "SBN") == (False, ("3", "BUCKLE", "2"))
-    assert run("B31", "NFN") == (False, ("3", "FREQUENCY", "2")) and run("B31", "SNFN") == (True, ("4", "FREQUENCY", "3"))
+    for steps in ("FN", "SFN", "SBN", "NFN", "SNFN", "ND", "SND"):
+        assert run("B31", steps) == ("knots", None), steps
+        assert run("B31", steps, clamp="1, 1, 3\n3, 1, 3\n") == (False, None), steps
+    # not in a deck with an explicit step, whose solver stops on knot beams
+    assert run("B31", "FNX") == (False, ("2", "FREQUENCY", "1"))
     # trusses: the nodes that move
     held = "1, 1, 3\n2, 1, 3\n3, 1, 3\n"
     assert run("T3D2", "SN", clamp="1, 1, 3\n2, 2, 3\n3, 2, 3\n") == (True, None)
-    assert run("T3D2", "SN", clamp=held) == (False, None)
+    assert run("T3D2", "SN", clamp=held) == (False, None) and run("T3D2", "SD", clamp=held) == (True, None)
+    loose = "1, 1, 3\n2, 2, 3\n3, 2, 3\n"
+    for steps, stop in (("FN", ("2", "FREQUENCY", "1")), ("NFN", ("3", "FREQUENCY", "2")), ("SD", ("2", "STATIC", "1")),
+                        ("DD", ("2", "DYNAMIC", "1")), ("D", None), ("DN", None)):
+        assert run("T3D2", steps, clamp=loose) == (False, stop), steps
     assert run("T3D2", "SN", clamp=held.replace("3, 1, 3", "3, 1, 3, 0.1")) == (True, None)
     # a second conversion reports each thing once, and the note says why
     body, conv, rep = convert_str(deck("B31", "SN"))

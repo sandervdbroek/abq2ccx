@@ -68,8 +68,8 @@ import unicodedata
 from collections import Counter, OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence,
-                    Tuple, TypeVar, Union)
+from typing import (Any, Callable, Container, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple,
+                    Optional, Sequence, Tuple, TypeVar, Union)
 
 __version__ = "1.9.1.dev0"
 
@@ -58618,6 +58618,20 @@ class _PostPasses:
             "first eigenvalue step", f"*MATERIAL, NAME={name}", "*ELASTIC", "1., 0.", "*PLASTIC", "1.E30, 0."])
         return deck.edited()
 
+    def _add_first_knots(self, blocks: List[Block]) -> None:
+        """Knot beams on the nodes that _plan_rotation_stops of the conversion before asked for: ccx then
+        carries their rotations on a knot, not through a mean-rotation MPC."""
+        nodes = [n for n in sorted(self._knots_first) if n in self._rot_nodes and n not in self._knots]
+        if not nodes:
+            return
+        self._add_knot_beams(nodes, blocks)
+        self.report.note(
+            f"{len(nodes)} shell or beam node(s) with rotational BCs or moments (e.g. node {nodes[0]}) got a force-free knot "
+            f"beam (a B31 to a new free node, elset/material {KNOT_SET}, no density): the mean-rotation MPCs ccx writes there "
+            f"without it stop ccx at a later step of this sequence ('MPC has wrong number of terms', 'too many cutbacks' or a "
+            f"*DYNAMIC step that runs out of increments). A knot holds the beam section rigid there: a clamped B31 is up to "
+            f"2 % stiffer, B32R 0.2 % (probed); shells keep their stiffness.", once=True)
+
     def _mean_rotation_nodes(self, blocks: List[Block], deck: EmittedDeck) -> Tuple[List[int], List[int]]:
         """The nodes ccx holds mean-rotation MPCs at from the first step on (usermpc.f: MEANROT):
         shell and beam nodes with a rotational BC or a moment there (gen3dboun, gen3dforc), but for
@@ -58660,12 +58674,12 @@ class _PostPasses:
 
     def _plan_rotation_stops(self, blocks: List[Block], deck: EmittedDeck) -> None:
         """Find the step at which ccx stops on its mean-rotation MPCs (_mean_rotation_nodes), and ask
-        for a conversion that avoids it (_iterate_again; _convert_with_knots) or warn.
+        for a conversion that avoids it (_iterate_again, _knots_again; _convert_with_knots) or warn.
 
         ccx puts the MPCs that tie an expanded shell, beam or truss to its nodes into the
         mean-rotation MPCs before a step it solves linearly (cascade.c), which a step that iterates
         must not find: '*ERROR in meanrotmpc: MPC has wrong number of terms', or 'too many cutbacks'
-        for trusses.  By runs of 42 sequences of steps of B31, S4 and T3D2 on 2.24:
+        for trusses.  By runs of about 80 sequences of steps of B31, S4 and T3D2 on 2.24:
 
         * they are put in where the first step of all is linear (*STATIC, *VISCO, *FREQUENCY), in a
           *FREQUENCY step also after others in a model with a *TRANSFORM, and in every *BUCKLE step;
@@ -58673,43 +58687,58 @@ class _PostPasses:
           displacement step stops then, with shells and beams a *HEAT TRANSFER step too;
         * beams and trusses stop with 'too many cutbacks' also at an NLGEOM step after a *FREQUENCY
           step after an NLGEOM one, trusses at a temperature-displacement one too;
-        * *DYNAMIC steps neither stop on it nor cause it.
+        * an implicit *DYNAMIC step under NLGEOM stops with beams after any other step (it
+          runs out of increments; the load need not change), with trusses that move after any step
+          at all, with or without NLGEOM; an explicit one with trusses after a step that iterates;
+        * nothing of this with shells and beams where the first step is a *DYNAMIC one: ccx makes knots.
 
-        Where a linear *STATIC or *VISCO step is the cause, ccx runs the deck once it iterates that
-        step (_iterating_material), to the results of a deck with NLGEOM in every step."""
+        Where a linear *STATIC or *VISCO step is the only cause, ccx runs the deck once it iterates that
+        step (_iterating_material), to the results of a deck with NLGEOM in every step.  Else knot
+        beams on the nodes make it run (_add_first_knots), but not in a deck with an explicit step,
+        whose solver stops on them, nor for trusses."""
         if len(deck.steps) != len(self._solver_steps) or len(deck.steps) < 2:
             return
         kinds: List[str] = []
-        for st, why in zip(deck.steps, self._solver_steps):
+        for st, why, own in zip(deck.steps, self._solver_steps, self.steps):
             proc = st.proc.keyword if st.proc is not None else ""
             if proc in ("STATIC", "VISCO"):
                 kinds.append("iterated" if why else "linear")
+            elif proc == "DYNAMIC" and st.proc is not None:
+                kinds.append("explicit" if st.proc.has("EXPLICIT") else "turning" if own.ccx_nlgeom else "dynamic")
             else:
-                kinds.append({"DYNAMIC": "dynamic", "HEAT TRANSFER": "heat", "BUCKLE": "buckle"}.get(
+                kinds.append({"HEAT TRANSFER": "heat", "BUCKLE": "buckle"}.get(
                     proc, "coupled" if proc in self._COUPLED else "eigen"))
-        if not {"iterated", "heat", "coupled"} & set(kinds[1:]):
+        if not {"iterated", "heat", "coupled", "dynamic", "turning", "explicit"} & set(kinds[1:]):
             return
         rot, trusses = self._mean_rotation_nodes(blocks, deck)
-        if not rot and not trusses:
+        still = any(ccx_type(t) in ("T3D2", "T3D3", "T2D2") for t, _conn in self.geom.elements.values())
+        if not rot and not still:
             return
         beams = bool(self._beam_nodes.intersection(rot))
         turned = any(c.keyword == "TRANSFORM" for c in deck.model)
 
-        def stop(kinds: List[str]) -> Tuple[int, int, bool]:
-            """(the first step ccx stops at, the step that causes it, whether it lies between two
-            steps that iterate); zeros for none.  By number."""
-            cause = eigen = 0
+        def stop(kinds: List[str], rot: List[int]) -> Tuple[int, int, str]:
+            """(the first step ccx stops at, by number, the step that causes it, how: "changed" MPCs,
+            "between" steps that iterate, "dynamic"); zeros for none."""
+            cause = eigen = other = 0
             solved = warm = False               # (a step that iterates for displacements; or for temperatures)
             for k, kind in enumerate(kinds, 1):
                 if kind in ("iterated", "coupled", "heat"):
-                    if cause and (kind != "heat" or rot):
-                        return k, cause, False
-                    if eigen and (kind == "iterated" and (beams and solved or trusses and (solved or warm)) or
+                    if cause and (rot or trusses and kind != "heat"):
+                        return k, cause, "changed"
+                    if eigen and (kind == "iterated" and (beams and rot and solved or trusses and (solved or warm)) or
                                   kind == "coupled" and trusses and (solved or warm)):
-                        return k, eigen, True
+                        return k, eigen, "between"
                     solved = solved or kind != "heat"
                     warm = True
-                elif kind == "dynamic":
+                elif kind in ("dynamic", "turning", "explicit"):
+                    if still and cause and kind != "explicit":      # (trusses held at rest too)
+                        return k, cause, "changed"
+                    if trusses and (k > 1 and kind != "explicit" or kind == "explicit" and solved):
+                        return k, k - 1, "dynamic"
+                    if beams and rot and kind == "turning" and other:
+                        return k, other, "dynamic"
+                    solved = solved or bool(trusses)
                     warm = True
                 elif kind == "buckle":
                     cause = eigen = k
@@ -58717,35 +58746,50 @@ class _PostPasses:
                     cause = cause or k
                 if kind == "eigen":
                     eigen = k
-            return 0, 0, False
-        at, cause, between = stop(kinds)
+                if kind not in ("dynamic", "turning", "explicit"):
+                    other = k
+            return 0, 0, ""
+        at, cause, how = stop(kinds, rot)
+        if self._iterate_first:
+            self._note_iterated_rotations(kinds, rot, trusses)
         if not at:
-            if self._iterate_first:
-                self._note_iterated_rotations(kinds, rot, trusses)
             return
-        if not self._iterate_first:
+        if not self._iterate_first and kinds[0] == "linear":
             eig = next((k for k, kind in enumerate(kinds) if kind in ("eigen", "buckle")), len(kinds))
-            cured = stop(["iterated" if kind == "linear" and k < eig else kind for k, kind in enumerate(kinds)])
-            if kinds[0] == "linear" and (not cured[0] or cured[0] > at):
+            cured = stop(["iterated" if kind == "linear" and k < eig else kind for k, kind in enumerate(kinds)], rot)
+            if not cured[0]:
                 self._iterate_again = True
                 return
-            at, cause, between = cured          # (the step that stops it either way)
-        else:
-            self._note_iterated_rotations(kinds, rot, trusses)
+        knots = frozenset(rot) - self._knots_first
+        heat = kinds.index("heat") if "heat" in kinds else 0
+        if heat and not {"linear", "iterated", "coupled", "dynamic", "turning"} & set(kinds[:heat]):
+            knots = frozenset()                 # (ccx sets such a run up as heat transfer: no rotations at all)
+        if knots and not self._explicit_deck and stop(kinds, [])[0] != at:
+            self._knots_again = knots
+            return
+        if not self._iterate_first and kinds[0] == "linear":
+            if cured[0] > at:
+                self._iterate_again = True
+                return
+            at, cause, how = cured              # (the step that stops it either way)
         proc = deck.steps[at - 1].proc.keyword
-        eig = deck.steps[cause - 1].proc.keyword
+        eig = deck.steps[cause - 1].proc.keyword if deck.steps[cause - 1].proc is not None else "STEP"
         parts = [f"shell or beam nodes with rotational BCs or moments (e.g. node {rot[0]})"] if rot else []
-        if trusses:
-            parts.append(f"trusses that move (e.g. node {trusses[0]})")
+        if trusses or not rot:
+            parts.append("trusses" + (f" that move (e.g. node {trusses[0]})" if trusses else ""))
+        text = {"between": "and an iterated step after an eigenvalue step after an iterated one does not converge with those "
+                           "('too many cutbacks'; ",
+                "changed": "which it changes in the step it solves linearly, and the next step it iterates stops on them "
+                           "('*ERROR in meanrotmpc: MPC has wrong number of terms', or 'too many cutbacks'; ",
+                "dynamic": "with which a *DYNAMIC step after another step does not converge, also where no load changes "
+                           "('max. # of increments reached', 'too many cutbacks' or '*ERROR in umpc_mean_rot'; "}[how]
+        way = (f"Run the *{eig} step in a deck of its own, after the same steps as here, and leave it out of this one, or put it "
+               f"after the last general step." if how != "dynamic" else
+               "The *DYNAMIC step alone runs: bring the loads of the earlier steps in with an *AMPLITUDE in it, or replace the "
+               "elements by solids." if not rot else "The *DYNAMIC step as the first one runs.")
         self.report.warn(
             f"*{proc} (step {at}) after the *{eig} step {cause}: ccx stops at it. ccx turns the constraints it "
-            f"writes for {' and '.join(parts)} into mean-rotation MPCs, "
-            + ("and an iterated step after an eigenvalue step after an iterated one does not converge with those "
-               "('too many cutbacks'; " if between else
-               "which it changes in the step it solves linearly, and the next step it iterates stops on them "
-               "('*ERROR in meanrotmpc: MPC has wrong number of terms', or 'too many cutbacks'; ") +
-            f"probed on 2.23 and 2.24). Run the *{eig} step in a deck of its own, after the same steps as here, and leave it "
-            f"out of this one, or put it after the last general step.", once=True)
+            f"writes for {' and '.join(parts)} into mean-rotation MPCs, {text}probed on 2.23 and 2.24). {way}", once=True)
 
     def _note_iterated_rotations(self, kinds: List[str], rot: List[int], trusses: List[int]) -> None:
         """What _iterating_material is written for, where shells, beams or trusses need it."""
@@ -58757,7 +58801,7 @@ class _PostPasses:
             f"{'they' if many else 'it'} would make ccx stop at a later step ('MPC has wrong number of terms' or 'too many "
             f"cutbacks'), in a model with "
             + " and ".join(([f"rotational BCs or moments on shells or beams (e.g. node {rot[0]})"] if rot else []) +
-                           ([f"trusses (e.g. node {trusses[0]})"] if trusses else [])) +
+                           (["trusses" + (f" (e.g. node {trusses[0]})" if trusses else "")] if trusses or not rot else [])) +
             ". The results are the same (probed); the step now has the increments of its data line, as in "
             "Abaqus, and takes longer than one linear solution.", once=True)
 
@@ -62932,6 +62976,9 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # the unused material that makes ccx iterate linear steps: asked for by the conversion before
         # (_convert_with_knots), what for (_plan_solver_facts), asked for now (_plan_rotation_stops)
         self._iterate_first, self._iterating, self._iterate_again = False, "", False
+        # shell and beam nodes to get knot beams: asked for by the conversion before, asked for now
+        self._knots_first: FrozenSet[int] = frozenset()
+        self._knots_again: FrozenSet[int] = frozenset()
         self._moved_starts: List[int] = []         # the steps solved linearly with a motion (_plan_moved_starts)
         self._plane_bodies_named: set = set()  # reference nodes _warn_plane_springs names a body of
         self._s8r_strips: Tuple[List[int], List[int], List[int]] = ([], [], [])    # (_plan_s8r_strips)
@@ -63517,25 +63564,26 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         eliminate six DOFs of those), and where one still has to take a knot (a reference node that is held,
         or joined to another coupling's), without the knots of that shell (warned, reduced physics).
 
-        Likewise again, with the linear steps before the first eigenvalue step iterated (_iterate_first),
-        where ccx would stop at a later step that iterates (_plan_rotation_stops: the constraints of the
-        deck as written tell)."""
+        Likewise again, with the linear steps before the first eigenvalue step iterated (_iterate_first)
+        or with knot beams on the shell and beam nodes whose rotations are held (_knots_first), where ccx
+        would stop at a later step that iterates (_plan_rotation_stops: the constraints of the deck as
+        written tell)."""
         offset = bool({b.keyword for b in blocks} & {"COUPLING", "DISTRIBUTING COUPLING", "EQUATION", "MPC", "RIGID BODY",
                                                      "CONNECTOR SECTION"}) and self._face_to_face_deck(blocks) and any(
             b.keyword in ("SHELL SECTION", "SHELL GENERAL SECTION") and b.has("OFFSET") for b in blocks)
-        if not offset and not self._linear_then_iterated(blocks):
+        if not offset and not self._may_stop_later(blocks):
             return self._convert(blocks)
         kept = {id(x): x for x in (self, self.report, self.opt)}            # (these stay themselves)
         start = deepcopy((blocks, vars(self), vars(self.report)), dict(kept))
         dense, bare = set(), set()              # the nodes of the shells it is done for
-        iterate = False
+        iterate, knots = False, frozenset()
         while True:
             self._dense_nodes, self._bare_knots = dense - bare, set(bare)
-            self._iterate_first = iterate
+            self._iterate_first, self._knots_first = iterate, knots
             body = self._convert(blocks)
-            if not self._lost_knots and not self._iterate_again:
+            if not self._lost_knots and not self._iterate_again and not self._knots_again:
                 return body
-            iterate = iterate or self._iterate_again
+            iterate, knots = iterate or self._iterate_again, knots | self._knots_again
             bare |= self._joined_nodes(self._lost_knots & dense)
             dense |= self._joined_nodes(self._lost_knots)
             blocks[:], *states = deepcopy(start, dict(kept))
@@ -63544,24 +63592,21 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
                 vars(x).update(state)
 
     @staticmethod
-    def _linear_then_iterated(blocks: List[Block]) -> bool:
-        """Whether _plan_rotation_stops may ask for another conversion of the deck: a *STATIC or
-        *VISCO step without NLGEOM first, a step under NLGEOM or one that solves for temperatures
-        later, and shells, beams or trusses.  By the cards alone: most decks need no copy kept."""
-        first = None                            # the first step's procedure
-        nlgeom = later = False
-        n = 0
+    def _may_stop_later(blocks: List[Block]) -> bool:
+        """Whether _plan_rotation_stops may ask for another conversion of the deck: a step under NLGEOM,
+        a dynamic one or one that solves for temperatures after another step that is not dynamic, and
+        shells, beams or trusses.  By the cards alone: most decks need no copy kept."""
+        n, nlgeom, later = 0, False, False
         for b in blocks:
             if b.keyword == "STEP":
                 n += 1
                 nlgeom = b.has("NLGEOM") and b.uparam("NLGEOM") != "NO"
                 later = later or n > 1 and nlgeom
             elif n and b.keyword in PROC_KW:
-                if first is None:
-                    first = b.keyword
-                    if nlgeom or first not in ("STATIC", "VISCO"):
-                        return False
-                later = later or n > 1 and "TEMPERATURE-DISPLACEMENT" in b.keyword or b.keyword == "HEAT TRANSFER"
+                if n == 1 and b.keyword == "DYNAMIC":
+                    return False
+                later = later or n > 1 and ("TEMPERATURE-DISPLACEMENT" in b.keyword or
+                                            b.keyword in ("HEAT TRANSFER", "DYNAMIC"))
         return later and any(b.keyword == "ELEMENT" and ccx_type(b.uparam("TYPE")) in SHELL_TYPES | BEAM_TYPES
                              for b in blocks)
 
@@ -63772,6 +63817,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_tie_masters(blocks)
         self._plan_inactive_bcs(blocks)         # after the tie rows; before _plan_output's RF warnings
         self._plan_op_new_rotations(blocks)     # after the planar BCs, which OP=NEW removes too
+        self._add_first_knots(blocks)               # likewise
         self._plan_transformed_rotations(blocks)    # after every other planner adding knot beams
         self._plan_transformed_corners(blocks)      # after it: its 'keep' nodes
         self._plan_shell_rotation_pairs(blocks)     # after both: their 'keep' / 'untr' nodes

@@ -16,7 +16,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **A linear step followed by a nonlinear one.** A model with clamped shells or beams, or with
   trusses, whose first step is geometrically linear and a later one is not (`NLGEOM`) stopped
   CalculiX, without a word from the converter. It now runs, with the results Abaqus' procedure
-  asks for. Where a `*FREQUENCY` or `*BUCKLE` step causes the same stop, the converter says so.
+  asks for. The same stop after a `*FREQUENCY` or `*BUCKLE` step, and that of a `*DYNAMIC` step
+  after an `NLGEOM` one on clamped beams, is avoided too. For trusses the converter says so.
 * **Nonlinear springs and gaps in small-strain steps.** In a static step without `NLGEOM`,
   CalculiX took a nonlinear spring's stiffness at zero and let nodes pass through a closed gap
   element. The gap gave no message at all. The converted deck now makes CalculiX iterate such
@@ -44,13 +45,18 @@ entries. The GitHub release notes use the same section. A version with many chan
   0.3. Steps after a `*FREQUENCY` or `*BUCKLE` step, and decks with static perturbation steps,
   `S8R` strips, shells with an `OFFSET` or `U1` beams, stay linear with a warning and reduced
   physics, now for gap elements too. Check: `springs_small_strain`.
+- **`*DYNAMIC` and `NLGEOM` steps after other steps, on clamped beams and shells.** An implicit
+  `*DYNAMIC` step after an `NLGEOM` `*STATIC` one ran out of increments on beams with rotational
+  boundary conditions or moments, and `NLGEOM` steps after a `*FREQUENCY` or `*BUCKLE` step stopped on
+  beams and shells. Those nodes now get a force-free knot beam: exact on S4, S4R, S3 and S8R, 2.1 %
+  stiffer on a clamped B31 cantilever of four elements, 0.2 % on B32R. Trusses, which no form helps,
+  are warned of. Check: `knots_for_later_steps`.
 - **Linear steps before an iterated step.** ccx stops ('MPC has wrong number of terms', 'too many
   cutbacks') at an `NLGEOM`, temperature-displacement or heat transfer step after a linear
   `*STATIC` or `*VISCO` first step, where shells or beams have rotational boundary conditions or
   moments, or trusses move. The converter now writes a material that nothing uses with `*PLASTIC`,
   which makes ccx iterate the linear steps too: B31, B31R, S4, S4R and T3D2 models give the linear
-  step's results to all digits printed, and those of `NLGEOM` in every step to 3e-5. A
-  `*FREQUENCY` or `*BUCKLE` step that makes ccx stop later is warned of. The earlier warning of a
+  step's results to all digits printed, and those of `NLGEOM` in every step to 3e-5. The earlier warning of a
   heat transfer step after a linear one is gone where the material cures it. Check:
   `linear_then_nlgeom`.
 
