@@ -16,6 +16,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Base motions in models with rigid links.** With an `*MPC` card between two `*BOUNDARY` cards, a
   static or `*BUCKLE` step after a `*BASE MOTION` could keep a wrong result, marked as reduced
   physics, although it could be put right. It now is, wherever no later base motion would suffer.
+* **Faster conversion of long decks with base motions.** With many steps and many held nodes the
+  conversion took minutes; it now takes seconds.
 
 ### Details
 
@@ -25,6 +27,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   change of order kept CalculiX's old values, with a warning and the reduced-physics flag (a cube
   with a rigid link: 0.00797 for 0.01027; a bar's buckling factor: 459 for 10.7).
   `validate_with_ccx.py` has a new check, `ssd_after_base_link_between_supports_acceleration`.
+* **Conversion time after a `*BASE MOTION`.** The order of the supports is compared between every
+  two steps up to the next `*FREQUENCY` step; each order is now worked out once. A deck with 200 steps
+  and 2,025 held nodes: 5 s instead of 112 s. The converted decks are the same.
 
 ## 1.9.0 (December 2026)
 

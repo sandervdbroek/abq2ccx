@@ -8745,6 +8745,33 @@ def test_base_motion_in_place_only_behind_whole_blocks_of_supports():
         assert look._in_place(0, order, stored) == right, (order, stored)
 
 
+def test_base_motions_in_many_steps_take_no_time_per_pair_of_steps():
+    # the supports' order after each step is compared with that at each later base motion (probed: 200 steps with 2,025 held nodes
+    # took 100 s): each order is worked out once.  What is kept for that is dropped where it grows large, and no card depends on it
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    new = "*Boundary, op=NEW\n" + MODAL.split("*Step")[0].split("*Boundary\n")[1]
+    static = "*Step\n*Static\n" + new.replace("4, 3, 3\n", "4, 3, 3, 0.01\n") + "*Cload\n3, 2, 1.\n*End Step\n"
+    turn = base.format("1.", 3, "ACCELERATION") + static + base.format("1.", 2, "DISPLACEMENT")
+    ends, run, kept, found = A.BaseMotionEnds, A.BaseMotionEnds.run, A.BaseMotionEnds.KEPT, []
+
+    def counted(self):
+        deck = run(self)
+        found.append(len(self.found))
+        return deck
+
+    deck = MODAL.split("*Step")[0] + freq.format("") + base.format("1.", 1, "ACCELERATION") + freq.format(new)
+    ends.run = counted
+    try:
+        few, more, many = (_base_run(deck + turn * n)[0] for n in (8, 16, 32))
+        ends.KEPT = 0
+        assert _base_run(deck + turn * 8)[0] == few
+    finally:
+        ends.run, ends.KEPT = run, kept
+    # (one entry for each step's own cards)
+    assert found[2] - found[1] == 2 * (found[1] - found[0]) and found[2] < 200 and found[3] == 0, found
+    assert all(BASE_ENDS in body and body.count("*STATIC\n") == n for body, n in ((few, 8), (more, 16), (many, 32)))
+
+
 def test_base_motion_on_the_total_time_goes_on_in_membranes():
     # ccx's own SPCs of membranes go on moving on a TIME=TOTAL TIME amplitude behind supports at 0, and an NLGEOM step after them
     # starts from that: a base motion of 0 in the steady-state step, after a *BUCKLE step in the general one
