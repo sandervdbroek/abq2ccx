@@ -41,7 +41,9 @@ entries. The GitHub release notes use the same section. A version with many chan
   later loads at zero (`_start_later_loads`). `*BUCKLE` empties the tables, `*STEADY STATE DYNAMICS` that of the
   faces, but not the start values. Loads whose ramps then start wrong get an amplitude from their value
   at the end of the last general step to the new one (`_ramps_from_own_values`); a `*BUCKLE` step's
-  own pressure ends at once. Loads that ccx ramps right keep its ramp. The same goes for a pressure on a
+  own pressure ends at once, and a load that the step takes off (`OP=NEW`) ramps down, as in Abaqus. Loads that
+  ccx ramps right keep its ramp. The warning that a load given again after such a step ramps from 0 now names
+  `*CLOAD`s only. The same goes for a pressure on a
   face at 45 degrees about x that a `*FREQUENCY` step precedes, where a zero line would stop ccx.
   What is left is warned, and flagged where the end results depend on the way there: a load whose old value the
   converter cannot work out, films and radiation conditions after such steps, cavity radiation. Decks whose loads
@@ -66,8 +68,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   card, which takes the earlier steps' loads off. The missing Stefan-Boltzmann constant is
   warned of and flagged.
 * **`tests/check_load_ramps.py`** compares random load histories with a hand model of Abaqus' load
-  rules in every increment, not only at the end of a step (docs/testing.md). Of 260 decks 1.9.0
-  gives 174 wrong without a word, this version none.
+  rules in every increment, not only at the end of a step (docs/testing.md). Of 320 decks 1.9.0
+  gives 226 wrong without a word, this version none.
 
 ## 1.9.0 (December 2026)
 

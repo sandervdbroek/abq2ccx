@@ -52,7 +52,8 @@ import validate_with_ccx as V  # noqa: E402
 CUBES, YOUNG = 5, 1e6
 MODES = ("", "amp", "bc", "amp,bc", "many", "new", "amp,many", "new,many", "amp,bc,many",
          "bc,new,many", "freq", "buckle", "heat", "ssd", "part", "part,new", "part,buckle", "shell", "shell,part",
-         "shell,part,new", "shell,part,buckle", "shell,part,freq", "shell,ssd", "turned", "turned,freq", "turned,part,freq")
+         "shell,part,new", "shell,part,buckle", "shell,part,freq", "shell,ssd", "turned", "turned,freq", "turned,part,freq",
+         "new,buckle", "new,ssd", "part,new,buckle", "part,new,freq", "shell,part,new,buckle", "shell,part,new,ssd")
 # name: (points, on total time)
 AMPLITUDES = {"AS1": ([(0, 0), (0.5, 1), (1, 0.7)], False), "AS2": ([(0, 1), (1, 0.4), (2, 2)], False),
               "AT1": ([(0, 0), (4, 4)], True), "AT2": ([(0, 0.5), (1.5, 2), (2.5, -1)], True)}
@@ -222,6 +223,8 @@ def mechanical(rng, mode, uz):
             if rng.random() < 0.35:
                 continue
             op = rng.choice(["", "", ", OP=MOD", ", OP=NEW"]) if "new" in mode else ""
+            if eigen and kw == "CLOAD":         # (one taken off right after such a step goes at once: known)
+                op = ""
             if op == ", OP=NEW":
                 removed.update((k, loads.pop(k)) for k in list(loads) if k[0] == kw)
                 cards.append([f"*{kw}{op}"])

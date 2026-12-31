@@ -42343,6 +42343,42 @@ def test_no_zero_lines_for_linear_steps():
     assert LATER_LOADS in convert_str(deck)[0] and LATER_LOADS not in convert_str(deck.replace(", nlgeom", ""))[0]
 
 
+def test_loads_taken_off_after_a_buckle_step_ramp_down():
+    # Abaqus ramps a removed load off in a static step; ccx's table has none of it after a *BUCKLE step: off at once
+    buckle = "*Step\n*Buckle\n1\n*Dload\n2, P5, 1.\n*End Step\n"
+    grav = "GRAV, 6., 0., 0., 1."
+    deck = BAR3 + _load_steps(f"*Dload\nE1, P6, 4.\nE23, P4, 2.\nALL, {grav}\n", buckle, "*Dload, op=NEW\nE23, P4, 2.\n")
+    body, _, rep = convert_str(deck)
+    assert _amplitude_of(body, "E1, P6, 4.", 3) == _amplitude_of(body, f"ALL, {grav}", 3) == "0., 1., 1., 0."
+    assert _amplitude_of(body, "E23, P4, 2.", 3) == "0., 1., 1., 1."
+    # all of them, by a bare card; not under AMPLITUDE=STEP, nor in a linear step
+    bare = deck.replace("op=NEW\nE23, P4, 2.", "op=NEW")
+    assert _amplitude_of(convert_str(bare)[0], "E23, P4, 2.", 3) == "0., 1., 1., 0."
+    for d in (bare.replace("*Step, nlgeom", "*Step, nlgeom, amplitude=STEP"), bare.replace(", nlgeom", "")):
+        assert "E1, P6, 4." not in convert_str(d)[0].split("*STEP")[3]
+    # one of two loads on a face: from their sum to the one that stays
+    two = BAR3 + "*Surface, name=S6\nE1, S6\n" + _load_steps("*Dload\nE1, P6, 3.\n*Dsload\nS6, P, 1.\n",
+                                                             buckle.replace("2, P5", "1, P5"), "*Dsload, op=NEW\n")
+    assert _amplitude_of(convert_str(two)[0], "E1, P6, 3.", 3) == "0., 1.33333333333, 1., 1."
+
+
+def test_only_loads_that_ramp_from_zero_are_said_to():
+    # after a steady-state dynamics step: *DLOADs get their own start values (_ramps_from_own_values), *CLOADs do not
+    plastic = BAR3.replace("1000., 0.\n", "1000., 0.\n*Plastic\n10., 0.\n20., 0.1\n")
+    ssd = "*Step\n*Frequency\n1\n*End Step\n*Step\n*Steady state dynamics\n1., 2., 2\n*Cload\n9, 1, -1.\n*End Step\n"
+    for a, b, said in (("*Dload\nE1, P6, 1.\n", "*Dload\nE1, P6, 4.\n", False), ("*Cload\n9, 1, 1.\n", "*Cload\n9, 1, 4.\n", True)):
+        _, conv, rep = convert_str(plastic + _load_steps(a, ssd, b))
+        assert ("ccx ramps them from 0" in " ".join(rep.text().split())) == said
+        assert ("loads given again after a perturbation step ramp from 0" in conv.reduced_physics) == said
+
+
+def test_ramp_amplitude_avoids_the_decks_names():
+    buckle = "*Step\n*Buckle\n1\n*Dload\nE1, P5, 1.\n*End Step\n"
+    body = convert_str(BAR3 + "*Amplitude, name=ABQ2CCX_RAMP\n0., 1., 9., 1.\n" +
+                       _load_steps("*Dload\nE1, P6, 1.\n", buckle, "*Dload\nE1, P6, 4.\n"))[0]
+    assert body.count("NAME=ABQ2CCX_RAMP\n") == 1 and _amplitude_of(body, "E1, P6, 4.", 3) == "0., 0.25, 1., 1."
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

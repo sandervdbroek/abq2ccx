@@ -8798,9 +8798,10 @@ class LoadTables:
     _PLANE_FACE = {"1": "3", "2": "4", "3": "5", "4": "6", "5": "1", "6": "2", "N": "1", "P": "2"}
 
     def __init__(self, deck: EmittedDeck, sets: EmittedSets, elements: Dict[int, tuple],
-                 constant: str, ramp: str, ends: Callable[[str, int], Optional[float]]) -> None:
+                 constant: str, ramp: str, ends: Callable[[str, int], Optional[float]], pert: Container[int]) -> None:
         self.deck, self.sets, self.elements = deck, sets, elements
         self.constant, self.ramp = constant, ramp
+        self.pert = pert                        # Abaqus' linear perturbation steps
         self.ends = ends                        # (amplitude, step) -> its value at the step's end, None: unknown
         self.total = {c.uparam("NAME") for c in deck.cards if c.keyword == "AMPLITUDE" and
                       (c.params.get("TIME") or "").upper().replace(" ", "") == "TOTALTIME"}
@@ -8816,6 +8817,7 @@ class LoadTables:
         # per step with ramps that start wrong: its entries -> (the load each should start from, the load it
         # goes to, whether the step gives it); a load the converter does not know is a text
         self.wrong: Dict[int, Dict[tuple, Tuple[object, object, bool]]] = {}
+        self.moved: set = set()                 # ... of them the steps where a load took another one's place
         self.stale: set = set()                 # the general steps right after a *BUCKLE or steady-state dynamics one
 
     def _shell(self, elem: int) -> bool:
@@ -8915,6 +8917,7 @@ class LoadTables:
         # steadystatedynamicss.f).  The start values stay
         stale = False
         base: Dict[tuple, tuple] = {}           # entry -> its value in the last step before that
+        real = True                             # (those start values are a general step's in Abaqus too)
         for st in self.deck.steps:
             proc = st.proc.keyword if st.proc is not None else ""
             if proc in ("BUCKLE", "STEADY STATE DYNAMICS"):
@@ -8996,7 +8999,14 @@ class LoadTables:
                 wrong.update((k, has) for k, has in zip(self.bodies, old_body) if k[2] and off(k, has))
                 if stale:
                     self.stale.add(st.number)
-                self.wrong[st.number] = {k: (own.get(k, zero)[0], value[k][0], k in fresh) for k in wrong}
+                if wrong:
+                    self.moved.add(st.number)
+                if static and default != "STEP" and real and st.number not in self.pert:
+                    # a load taken off, which Abaqus ramps down: one the tables lack after they were emptied, or the
+                    # rest of a face's loads, given back on the constant amplitude (_restore_base_states)
+                    wrong.update((k, None) for k, v in own.items() if v[0] != 0.0 and (
+                        k not in value or k in fresh and amp[k][0] == self.constant and value[k][0] != v[0]))
+                self.wrong[st.number] = {k: (own.get(k, zero)[0], value.get(k, zero)[0], k in fresh) for k in wrong}
             if wrong:
                 res.append((st.number, list(wrong)))
             for k, both in amp.items():
@@ -9004,7 +9014,7 @@ class LoadTables:
                     value[k] = tuple(self._end(v, a, st.number) for v, a in zip(value[k], both))
                     amp[k] = tuple(a if a in self.total else "" for a in both)
             if proc not in self._KEEP:
-                start, stale = dict(value), False
+                start, stale, real = dict(value), False, st.number not in self.pert
                 old = [value[k] for k in order]
                 old_body = [value.get(k, zero) for k in self.bodies]
             n, m = len(order), len(self.bodies)
@@ -10002,10 +10012,11 @@ class BaseStateRestore:
         """Loads and temperatures step ``s`` gives again after a step that dropped them start
         from 0 / the initial temperature in ccx, from the base state in Abaqus (a static
         perturbation step ramps nothing there)."""
-        reset = {kw for kw in regiven for k in between if s not in self.pert
+        # (*DLOAD: _ramps_from_own_values gives them their own start values)
+        reset = {kw for kw in regiven - {"DLOAD"} for k in between if s not in self.pert
                  if (self.procs.get(k) in self.conv._RESETS[kw] and
                      (kw == "TEMPERATURE" or k not in self.modal_held)) or
-                 (kw != "DLOAD" and k in self.written and "PERTURBATION" in self.written[k].params)}
+                 (k in self.written and "PERTURBATION" in self.written[k].params)}
         # (moot where ccx segfaults before: _yield_segfaults)
         if reset and self.procs.get(s) == "STATIC" and not any(k <= s for k in self.yield_segv):
             what = " and ".join(f"*{kw}" for kw in self.conv._RESTORED if kw in reset)
@@ -59786,8 +59797,10 @@ class _PostPasses:
         the tables, so each part of the deck after one gets its own zero lines.  Not where a *FREQUENCY
         step in between would divide by zero on the face, whatever its pressure (_zero_divides).
         The ramps that then still start wrong get an amplitude (_ramps_from_own_values)."""
-        if sum(any(c.keyword in LoadTables.KW and c.rows for c in st.cards) for st in deck.steps) < 2:
+        if sum(any(c.keyword in LoadTables.KW and (c.rows or c.op_new()) for c in st.cards) for st in deck.steps) < 2:
             return deck
+        self._reserve_names()
+        self._used_names.update(c.uparam("NAME") for c in deck.cards if c.keyword == "AMPLITUDE")
 
         self._ramp_names, self._start_ramps = {}, {}
 
@@ -59810,7 +59823,7 @@ class _PostPasses:
             empty = proc in ("BUCKLE", "STEADY STATE DYNAMICS")
         last: Dict[int, int] = {}               # that step -> the last step it serves
         for n, _ in found:
-            if firsts[n] and firsts[n] < n:
+            if firsts[n] and firsts[n] < n and n in t.moved:
                 last[firsts[n]] = n
         news: List[str] = []                    # the model cards of the lines written
         for first, n in last.items():
@@ -59917,7 +59930,8 @@ class _PostPasses:
                 return None
             return held_factor(curve, delay or None, at.period, None if at.t_start is None or at.period is None
                                else at.t_start + at.period)
-        return LoadTables(deck, self._mesh_sets.read(deck), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP, ends)
+        return LoadTables(deck, self._mesh_sets.read(deck), self.geom.elements, self.HOLD_AMP, self.CCX_RAMP, ends,
+                          self._perturbation_steps([]))
 
     def _start_ramp(self, deck: EmittedDeck, st: EmittedStep, start: float, news: List[str], end: float = 1.0) -> str:
         """The amplitude that goes from ``start`` to ``end`` over ``st`` (its *AMPLITUDE card into
@@ -59984,7 +59998,7 @@ class _PostPasses:
         an amplitude, which ccx follows without a start value: from the load each has at the
         step's start, over its new one, to 1 (from 1 to 0 on the old one, where it ends).  After a *BUCKLE or
         steady-state dynamics step the start is the last general step's end; loads of that step's own
-        are off at once.  A load the step does not give is given again.  Only the entries that start wrong:
+        are off at once.  A load the step does not give is given again, one it takes off on 1 to 0.  Only the entries that start wrong:
         the others of a line keep ccx's ramp, on a line of their own.  Loads the converter does not
         know the value of, films and radiation conditions stay (warned by the caller)."""
         news: List[str] = []
@@ -60009,7 +60023,7 @@ class _PostPasses:
                 continue
             gave: set = set()                   # (entries that end: the first line on one carries the old load)
             for c in st.cards:
-                if c.keyword not in ("DLOAD", "DFLUX") or c.has("AMPLITUDE") or len(c.records()) != len(c.rows):
+                if c.keyword not in ("DLOAD", "DFLUX") or c.uparam("AMPLITUDE") not in ("", self.HOLD_AMP) or len(c.records()) != len(c.rows):
                     continue
                 own_ramps: "OrderedDict[str, List[str]]" = OrderedDict()        # amplitude -> lines
                 left = 0
@@ -60053,7 +60067,7 @@ class _PostPasses:
         self.report.note(f"Step{'s' if len(done) > 1 else ''} {', '.join(map(str, done))}: ccx would start the ramps of some distributed loads from the "
                          f"values other loads had (probed), so these loads get an amplitude that goes from the load at the "
                          f"start of the step to the new one, as Abaqus ramps them. A load of a *BUCKLE or steady-state "
-                         f"dynamics step before ends at once.", once=True)
+                         f"dynamics step before ends at once, one that the step takes off ramps down.", once=True)
         deck.insert_before(deck.steps[0].head, news)
         return deck.edited(), True
 
