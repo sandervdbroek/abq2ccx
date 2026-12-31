@@ -35,7 +35,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   where the node is tied, coupled, in an `*EQUATION` or a rigid body or has a `*TRANSFORM`. Each repeat is now a
   node of its own there, tied by `*EQUATION`. A cracked plate of collapsed `CPS8`: 3e-7 of the
   largest displacement from Abaqus 2026 (before 0.2). Repeated nodes on the axis of a cyclic sector
-  stay as they were (exact there); constrained ones on pre-tension and `TIED NSET` faces too, warned. Collapsed 8-node shells and membranes, on
+  stay as they were (exact there); plane elements with one off that axis are warned, reduced physics; constrained ones on pre-tension and `TIED NSET` faces too, warned. Collapsed 8-node shells and membranes, on
   which CalculiX stops, are warned. Check: `collapsed_elements`.
 
 ## 1.9.0 (December 2026)

@@ -23159,6 +23159,7 @@ class _Mesh:
         axis: Optional[set] = None
         slaves: set = set()
         faces: Dict[int, bool] = {}
+        loose: List[int] = []                           # plane elements of a cyclic sector no form of is shown right
         rigid = {e for b in blocks if b.keyword == "RIGID BODY" and b.param("ELSET")
                  for e in self.geom.elset(b.param("ELSET").strip())}
         for e, (typ, conn) in self.geom.elements.items():
@@ -23173,12 +23174,10 @@ class _Mesh:
                 axis, slaves, faces = self._ccx_tied_faces(blocks)
             if any(n in axis for n in conn if conn.count(n) > 1):
                 continue
-            if flat[typ] and any(n in slaves for n in conn if conn.count(n) > 1):
-                self.report.warn(f"Element {e} ({typ.upper()}) names a node twice that lies on the slave side of a cyclic sector: ccx "
-                                 f"solves another element there (probed: a disc more than 20 % off), and no form of it that is right "
-                                 f"is known. Mesh that corner with triangles.", once=True)
-                self._reduces("plane elements that name a node twice on the slave side of a cyclic sector")
-                continue
+            if flat[typ] and slaves:                    # (a cyclic tie in the deck)
+                loose.append(e)
+                if any(n in slaves for n in conn if conn.count(n) > 1):
+                    continue
             if not flat[typ]:
                 if led is None:                         # (without the nodes on faces ccx ties itself)
                     led = self._constrained_nodes(blocks) | set(self._embed_rows) | set(self._rf_ties) | {
@@ -23214,12 +23213,21 @@ class _Mesh:
                     n = new
                 own.append(n)
             self._collapsed[e] = own
+        if loose:
+            self.report.warn(f"{len(loose)} plane or axisymmetric element(s) of a cyclic sector name a node off its axis twice (e.g. element "
+                             f"{loose[0]}, {self.geom.elements[loose[0]][0].upper()}): ccx's results can be wrong there (probed on "
+                             f"discs: 2 % to 3.4 times off, right in some arrangements), and no form of them that is right on every sector is known. Mesh those "
+                             f"corners with triangles.", once=True)
+            self._reduces("plane elements of a cyclic sector that name a node off the axis twice")
         if kinds:
             self.report.note(f"{len(self._collapsed)} element(s) that name a node more than once ({', '.join(kinds)}, e.g. element "
                              f"{next(iter(self._collapsed))}; a side collapsed to a point): each repeat is a new node at the same "
                              f"place, tied to it by *EQUATION. ccx solves another element otherwise, without a message (probed: "
                              f"plane elements round a node 70-83 % off, solids whose repeated node is constrained 10-41 %). "
-                             f"Exact (probed; a cracked plate of Abaqus 2026).", once=True)
+                             + ("Exact (probed; a cracked plate of Abaqus 2026)." if not loose else
+                                "Exact for solids; the plane elements are not (see the warning)." if any(
+                                    not flat[self.geom.elements[e][0]] for e in todo) else
+                                "Not enough in this cyclic sector (see the warning)."), once=True)
 
     def _ccx_tied_faces(self, blocks: List[Block]) -> Tuple[set, set, Dict[int, bool]]:
         """(The nodes on the axis of a cyclic sector, those on its slave side, those on the surfaces whose element faces ccx makes other
@@ -23228,7 +23236,9 @@ class _Mesh:
         own turned copy, so it stays on the axis, and there an element that names it twice is right as it is
         (probed: a quarter disc with C3D8 wedges, CPE4 or CPE8 at the axis, the closed form); with a new
         node there ccx leaves out the node's cyclic constraint with a warning only (4-83 % off).  One elsewhere on a side
-        needs its new node, beside the face (_tied_face_places), but on the slave side of plane elements neither form is right."""
+        needs its new node, beside the face (_tied_face_places; probed on random discs of C3D8 and C3D20 with every element
+        collapsed at any corner: exact).  Of plane elements neither form is right on every sector, wherever the
+        node lies off the axis (review 3: a disc of CPE4, the rim 0.0058 for 0.0052): warned, reduced physics."""
         axis: set = set()
         slaves: set = set()
         names: Dict[str, bool] = {}

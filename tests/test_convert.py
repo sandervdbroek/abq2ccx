@@ -42271,11 +42271,15 @@ def test_collapsed_elements_on_faces_ccx_constrains():
     # plane elements likewise; on the slave side neither form is right: warned
     flat = re.sub(r"(?m)^(\d+, \d+, \d+, \d+, \d+), \d+, \d+, \d+, \d+$", r"\1", deck).replace("C3D8", "CPE4").replace(
         "S3", "S1").replace("S5", "S3").replace("11, 3\n21, 3\n", "20, 2\n")
-    body, conv, _ = convert_str(flat.format("UP, LOW"))
-    assert "\n1, 1, 10, 11, 1\n" in body and "\n3, 10, 20, 21, 10\n" not in body and not conv.reduced_physics
+    body, conv, rep = convert_str(flat.format("UP, LOW"))
+    assert "\n1, 1, 10, 11, 1\n" in body and "\n3, 10, 20, 21, 10\n" not in body
+    flag = "plane elements of a cyclic sector that name a node off the axis twice"
+    assert conv.reduced_physics == [flag] and "Exact" not in rep.text()     # (the master side: review 3)
     body, conv, rep = convert_str(flat.format("LOW, UP"))
-    assert "\n3, 10, 20, 21, 10\n" in body and "names a node twice that lies on the slave side" in " ".join(rep.text().split())
-    assert conv.reduced_physics == ["plane elements that name a node twice on the slave side of a cyclic sector"]
+    assert "\n3, 10, 20, 21, 10\n" in body and "name a node off its axis twice" in " ".join(rep.text().split())
+    assert conv.reduced_physics == [flag]
+    axis = flat.replace("3, 10, 20, 21, 10\n4, 10, 21, 11, 11\n", "3, 10, 20, 21, 11\n")     # (at the axis only)
+    assert not convert_str(axis.format("UP, LOW"))[1].reduced_physics
     # a *KINEMATIC coupling on such faces: their nodes (ccx stopped on the new ones, dependent twice)
     wedge = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n50, 0., 0., -1.\n"
              "*Element, type=C3D8, elset=E\n1, 1, 2, 3, 3, 5, 6, 7, 7\n*Solid Section, elset=E, material=M\n*Material, name=M\n"
