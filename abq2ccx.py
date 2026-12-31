@@ -61794,8 +61794,8 @@ class _PostPasses:
         if not moved:
             return deck
         sets = self._mesh_sets.read(deck)
-        helper = {n: self._emitted_top_node(deck) + 1 + i
-                  for i, n in enumerate(sorted({n for n, _ in moved}))}
+        top = self._emitted_top_node(deck)      # (once: it reads every *NODE card)
+        helper = {n: top + 1 + i for i, n in enumerate(sorted({n for n, _ in moved}))}
         for c in deck.cards:
             if c.keyword != "BOUNDARY":
                 continue

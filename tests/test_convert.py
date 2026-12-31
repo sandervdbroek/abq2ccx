@@ -42200,6 +42200,23 @@ def test_conditions_on_equation_dofs_passed_on_twice():
     assert "\n3, 1, 1, 0.001\n" in _step(body, 3)
 
 
+def test_helper_nodes_are_numbered_from_one_reading():
+    # the highest node number is read once, not for each helper node (22 s for 60,000 nodes)
+    import validate_with_ccx as V
+    calls, read = [], A.Converter._emitted_top_node
+    A.Converter._emitted_top_node = lambda self, deck: calls.append(1) or read(self, deck)
+    try:
+        def count(nodes):
+            calls.clear()
+            body, conv, _ = convert_str(V.settle_deck([[(n - 1, 2, 1.0), (n, 2, -1.0)] for n in nodes], [
+                [f"{n}, 1, 1, 0.001" for n in nodes]] * 2, ", ".join(map(str, nodes))))
+            assert len(conv._fixed_helper) == len(nodes)
+            return len(calls)
+        assert count((3, 6, 9, 12)) == count((12,))
+    finally:
+        A.Converter._emitted_top_node = read
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
