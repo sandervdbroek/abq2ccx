@@ -21218,8 +21218,7 @@ def test_run_reads_ccx_output_in_any_encoding():
     # neither (0x81 is no cp1252 character, a lone 0xE9 no UTF-8) must not stop --run.  The
     # stand-in ccx is a script, as bConverged's ccx.bat is on Windows, in a folder named like
     # Program Files (x86): spaces and parentheses, which cmd.exe parses unless quoted.
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         bindir = os.path.join(d, "Program Files (x86)")
@@ -21233,6 +21232,13 @@ def test_run_reads_ccx_output_in_any_encoding():
     finally:
         shutil.rmtree(d, ignore_errors=True)
     assert code == 0
+
+
+def _skip_where_cmd_misreads_paths(folder=None):
+    """Skip a test that runs a _fake_ccx in ``folder`` (default: the temporary folder's) where
+    Windows' cmd.exe would misread a path in its .bat, which it reads in the OEM code page."""
+    if os.name == "nt" and not (sys.executable + (folder or tempfile.gettempdir())).isascii():
+        raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
 
 
 def _fake_ccx(bindir, out, then="", child=False):
@@ -21262,8 +21268,7 @@ def test_ccx_runner_stops_at_its_output_and_time_limits_with_bounded_memory():
     # ccx 2.23 can print without end (cascade's "zero coefficient on the dependent side"): held
     # in memory, its output once filled 13 GB.  run_ccx_job streams it to a log, keeps part of
     # it, and stops ccx at the log's limit (stop_at_limit) or at the time limit
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     head = A._CCX_HEAD
     A._CCX_HEAD = 10000                         # (4 MB: the text kept whole, then judge lines)
@@ -21362,8 +21367,7 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
     # and *WARNING messages at the end, and stops ccx at --timeout
     from contextlib import redirect_stderr, redirect_stdout
     import json
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck = os.path.join(d, "hex.inp")
@@ -21410,8 +21414,7 @@ def test_run_fails_on_a_step_that_solves_nothing():
     # every free DOF at its initial value.  --run names the step and fails.  The stand-in ccx
     # prints ccx 2.23's output for a *STATIC step and then such a step, cut down.
     from contextlib import redirect_stderr
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     out = (" STEP            1\n\n Static analysis was selected\n\n Decascading the MPC's\n\n"
            " Determining the structure of the matrix:\n number of equations\n 13\n\n"
            " STEP            2\n\n Dynamic analysis was selected\n\n Newton-Raphson iterative "
@@ -22254,7 +22257,7 @@ def test_summary_to_a_pipe_or_device_is_written_directly():
     # is written directly, without the guard and the .part
     import threading
     if os.name == "nt" or not hasattr(os, "mkfifo"):
-        return
+        raise unittest.SkipTest("no named pipes here")
     d = tempfile.mkdtemp()
     got, res = [], []
     try:
@@ -22291,8 +22294,7 @@ def test_ccx_runner_ends_with_ccx_not_with_a_process_left_holding_its_output():
     # check G4-2).  Now it waits a few seconds and kills such a process where it can tell it
     import signal
     import time
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     pid_file, child = os.path.join(d, "pid"), os.path.join(d, "child.py")
     with open(child, "w", encoding="utf-8") as fh:
@@ -22332,8 +22334,7 @@ def test_run_runs_ccx_when_its_log_cannot_be_written():
     # not run ccx")
     import contextlib
     import json
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck, log = os.path.join(d, "hex.inp"), os.path.join(d, "hex_ccx.ccx.log")
@@ -22358,8 +22359,7 @@ def test_run_timeout_is_finite_and_waited_for_in_slices():
     # --timeout inf or 5e6 raised OverflowError (code check G4-4): --timeout takes a finite
     # number, and the runner waits for ccx in slices, any limit (or none) alike
     import subprocess
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     real = subprocess.Popen.wait
     waits, runs = [], []
@@ -22472,7 +22472,7 @@ def test_file_names_that_are_not_utf8_convert():
             with open(deck, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(HEX_MODEL + "*Step\n*Static\n*Monitor, node=1, dof=1\n*End Step\n")
         except (OSError, UnicodeError):
-            return                              # the file system refuses the name (macOS)
+            raise unittest.SkipTest("the file system refuses the name (macOS)")
         code, err = _main_code([deck, "--summary", summary])
         with open(os.path.join(d, "caf\udce9_ccx.inp"), encoding="utf-8") as fh:
             head = fh.read(3000)
@@ -22512,7 +22512,7 @@ def test_ccx_runner_caps_the_files_ccx_writes():
     # capped at 50 MB before the streaming runner (code check G4-9); run_ccx_job's fsize caps
     # each file ccx writes again (POSIX: RLIMIT_FSIZE)
     if os.name != "posix":
-        return
+        raise unittest.SkipTest("no file size limit but on POSIX")
     d = tempfile.mkdtemp()
     big = os.path.join(d, "job.frd")
     ccx = _fake_ccx(d, _CCX_START, f"with open({big!r}, 'wb') as fh:\n    for _ in range(64):\n"
@@ -22535,7 +22535,7 @@ def test_crash_log_shows_the_home_folder_as_a_tilde():
     import contextlib
     home = os.path.expanduser("~")
     if len(home) < 2 or not os.path.isabs(home):
-        return
+        raise unittest.SkipTest("no home folder")
     d = tempfile.mkdtemp()
     deck = os.path.join(d, "a.inp")
     with open(deck, "w", encoding="utf-8", newline="\n") as fh:
@@ -32628,8 +32628,7 @@ def test_a_log_abq2ccx_did_not_write_is_kept():
 
 def test_run_keeps_a_ccx_log_it_did_not_write():
     # --run overwrote a <job>.ccx.log of another program's
-    if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
-        return                                  # cmd.exe would read the .bat in the OEM code page
+    _skip_where_cmd_misreads_paths()
     d = tempfile.mkdtemp()
     try:
         deck, = _write_decks(d, hex=HEX + "*STEP\n*STATIC\n*END STEP\n")
@@ -34971,7 +34970,7 @@ def test_validate_jobs_print_the_checks_in_order():
     import time
     import validate_with_ccx as V
     if "fork" not in multiprocessing.get_all_start_methods():
-        return                      # (the fake checks reach a worker by fork only)
+        raise unittest.SkipTest("the fake checks reach a worker by fork only")
 
     def body():
         @V.check("t_slow", "the first to start, the last to end")
@@ -35093,7 +35092,7 @@ def test_validate_bugs_exits_1_where_a_worker_process_ends():
     import multiprocessing
     import validate_with_ccx as V
     if "fork" not in multiprocessing.get_all_start_methods():
-        return                      # (the fake checks reach a worker by fork only)
+        raise unittest.SkipTest("the fake checks reach a worker by fork only")
 
     def body():
         @V.check("t_dies", "ends its worker process", bug="explicit_dashpot")
@@ -42165,8 +42164,7 @@ def test_digest_warns_where_a_part_is_not_held():
 def _run_with_a_fake_ccx(d, out, then="", deck=None, quiet=False, timeout=None):
     """run_ccx on ``deck`` (text; default: the digest fixture's) as job.inp in the folder ``d``, with a
     stand-in ccx that writes ``out`` and runs ``then`` (_fake_ccx): (run, stderr)."""
-    if os.name == "nt" and not (sys.executable + d).isascii():
-        raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
+    _skip_where_cmd_misreads_paths(d)
     if deck is None:
         with open(DIGEST_JOB + ".inp", encoding="utf-8") as fh:
             deck = fh.read()
@@ -42243,6 +42241,58 @@ def test_run_says_where_ccx_stopped_and_digests_the_steps_before():
         shutil.rmtree(d, ignore_errors=True)
 
 
+@_keeps_ccx_caches
+def test_run_verdicts():
+    # what --run makes of each way a ccx run can end, with a stand-in ccx: the status, the exit code
+    # and what stderr and run["error"] say
+    head = b" CalculiX Version 2.23\n"
+    solved = head + b"".join(b" STEP            %d\n Determining the structure of the matrix:\n" % k for k in (1, 2, 3, 4)) \
+        + b" Job finished\n"
+    nan = _FIXTURE_RESULTS + ("s = open('job.dat').read()\nopen('job.dat', 'w').write(s.replace("
+                              "'-2.400000E+01', '          NaN'))\n")
+    matrices = ("open('job.sti', 'w').write('1 1 2.0\\n1 2 -1.0\\n')\nopen('job.mas', 'w').write('1 1 1.0\\n')\n"
+                "open('job.dof', 'w').write('1.1\\n2.1\\n')\n")
+    mesh = "*NODE\n1, 0., 0., 0.\n"
+    for name, out, then, deck, status, code, says in (
+            ("solved", solved, _FIXTURE_RESULTS, None, "solved", 0,
+             "abq2ccx: ccx solved job; results digest from job.frd and job.dat:\n  step 1 *STATIC, time 1: max |U| 0.1014"),
+            ("nan", solved, nan, None, "nonfinite", 1, "ccx finished, but its results hold NaN/Inf values (the solution "
+             "diverged): job.dat: forces (fx,fy,fz) for set RP and time 0.1000000E+01: 9 0.000000E+00 0.000000E+00 NaN"),
+            ("mesh only", head + b" Job finished\n", "", mesh, "accepted", 0,
+             "ccx accepted the deck, but it has no analysis step"),
+            ("matrices", _CCX_START, matrices, mesh, "matrices", 0, "ccx wrote the matrices of the matrix generation "
+             "step, job.sti, job.mas, job.dof (2 rows), and stopped there"),
+            ("unsolved", head + b" STEP            1\n Job finished\n", "", mesh, "unsolved", 1,
+             "ccx finished, but step 1 set up no system of equations: ccx solved nothing there"),
+            ("crash at the end", solved + b" free(): invalid pointer\n", _FIXTURE_RESULTS, None, "failed", 1,
+             "ccx did NOT finish cleanly: crash after 'Job finished' (free():)"),
+            ("no end", _CCX_START, "", mesh, "failed", 1, "ccx did NOT finish cleanly: no 'Job finished' (in step 1)")):
+        with tempfile.TemporaryDirectory() as d:
+            run, text = _run_with_a_fake_ccx(d, out, then, deck)
+        assert (run["status"], run["code"]) == (status, code) and says in text, (name, run, text)
+        assert ("error" in run) == bool(code) and (not code or says in run["error"]), (name, run)
+        assert (run["results"] is not None) == (name == "solved") and "stopped" not in run or name == "no end", (name, run)
+    # a rotation the deck holds that ccx left free: solved, but not the deck
+    with tempfile.TemporaryDirectory() as d:
+        _skip_where_cmd_misreads_paths(d)
+        with open(os.path.join(d, "job.inp"), "w", encoding="utf-8") as fh:
+            fh.write(mesh)
+        exe = _fake_ccx(d, solved, "if '-v' not in sys.argv:\n    open('job.12d', 'w').write('nothing\\n')")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            run = A.run_ccx(os.path.join(d, "job.inp"), exe, False, holds={1: ("B", ((6, (0.0, 0.0, 1.0)),))})
+        assert (run["status"], run["code"], run["free_rotations"]) == ("solved", 1, ["node 1 DOF 6"]), run
+        assert "job.12d lists no mean-rotation MPC for 1 rotation(s) the deck holds at step 1 (node 1 DOF 6)" in \
+            err.getvalue() and run["error"] == "ccx left rotations the deck holds free (run.free_rotations)"
+        # a ccx newer than the versions known: said once
+        exe = _fake_ccx(d, solved.replace(b"2.23", b"2.99"))
+        A._ccx_versions.pop(exe, None)
+        for times in (1, 0):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                run = A.run_ccx(os.path.join(d, "job.inp"), exe, True, target="2.24")
+            assert run["ccx_version"] == "2.99" and run["status"] == "solved"
+            assert err.getvalue().count("is ccx 2.99, newer than the versions") == times, err.getvalue()
+
+
 def test_ccx_messages_with_the_lines_they_go_on_in():
     # ccx names the card at fault, the element or the reason in indented lines after its *ERROR or
     # *WARNING line: read as one message (the texts of ccx 2.23 and 2.24)
@@ -42270,8 +42320,7 @@ def test_ccx_messages_with_the_lines_they_go_on_in():
     # --run's verdict names the card too
     d = tempfile.mkdtemp()
     try:
-        if os.name == "nt" and not (sys.executable + d).isascii():
-            raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
+        _skip_where_cmd_misreads_paths(d)
         exe = _fake_ccx(d, _CCX_START + b" *ERROR reading *CLOAD. Card image:\n        *CLOAD,AMPLITUDE=NOPE\n\n",
                         "sys.exit(201)")
         with open(os.path.join(d, "deck.inp"), "w", encoding="utf-8") as fh:
