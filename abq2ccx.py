@@ -27285,8 +27285,8 @@ class _Materials:
                 if any(len(s) > 1 for s in slopes or ()):
                     self.report.warn(f"Material {opts[0].param('NAME')}: the *PLASTIC, HARDENING=COMBINED table is "
                                      f"curved, and ccx takes the slope of the back stress at each increment's "
-                                     f"end" + self._curved_error(curves) + ". Check the result with smaller "
-                                     f"increments.", at=card)
+                                     "end" + self._curved_error(curves) + ". Check the result with smaller "
+                                     "increments.", at=card)
                 self._warn_hardening_stops(opts[0].param("NAME") or "?", card, blocks, linear)
                 continue
             self.report.warn(f"Material {opts[0].param('NAME')}: *PLASTIC, HARDENING={card.uparam('HARDENING')} "
