@@ -27,6 +27,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Material values from a user subroutine are reported.** `*EXPANSION, USER` ran without any
   thermal strain and without a message, and other material options that CalculiX does not read
   were passed on in silence. All are now named in the report.
+* **Hardening curves per strain rate no longer stop CalculiX.** Of several `*PLASTIC, RATE=` cards
+  the curve of the lowest rate is kept, with a warning.
 * **Plastic materials that creep are flagged.** CalculiX lets a material with both `*PLASTIC` and
   `*CREEP` creep above its yield stress only, where Abaqus lets it creep at any stress. The report
   now says so, with a remedy for the common case.
@@ -54,6 +56,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   card is commented out, warned, reduced physics. Parameters of material cards that ccx does not
   read are dropped with a message; `*ELASTIC, COMPRESSION FACTOR`, `*MOHR COULOMB, ECCENTRICITY`,
   `DEVIATORIC ECCENTRICITY` and `*CYCLIC HARDENING, RATE` are flagged.
+* `*PLASTIC` (and `*CYCLIC HARDENING`) given once per `RATE=`: the lowest rate's card is kept, the
+  others are commented out, reduced physics. New check `plastic_rate_curves`.
 * `*PLASTIC` with `*CREEP` in a `*VISCO`, `*DYNAMIC` or coupled step: warned, reduced physics (ccx's
   rate is A (q - yield stress)^n). The warning names the `*CHANGE PLASTIC` that gives the creep
   exactly where the material does not yield in the creeping step. New check

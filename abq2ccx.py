@@ -25155,7 +25155,9 @@ class _Materials:
           2.23 and 2.24: density 2, fluid 1: the weight of 1);
         * USER (*EXPANSION, *ELASTIC, *CONDUCTIVITY, *SPECIFIC HEAT, *CYCLIC HARDENING): the values come
           from an Abaqus subroutine (UEXPAN, ...), which ccx does not have (probed: *EXPANSION, USER gave
-          no thermal strain, exit 0).
+          no thermal strain, exit 0);
+        * RATE (*PLASTIC, *CYCLIC HARDENING), given once per strain rate: ccx has one curve and stopped on the
+          second *PLASTIC ('should be preceded by an *ELASTIC,TYPE=ISO card').  The lowest rate's stays.
         The other cards lose the parameters ccx does not read (_material_params)."""
         self._params_dropped = []
         out: List[Block] = []
@@ -25186,6 +25188,15 @@ class _Materials:
             return "FLUID"
         if b.keyword in self._USER_LOSS and b.has("USER"):
             return "USER"
+        if b.keyword in ("PLASTIC", "CYCLIC HARDENING"):
+            def rate(c: Block) -> float:
+                try:
+                    return pf(c.param("RATE") or "0")
+                except ValueError:
+                    return math.inf
+            same = [c for c in group if c.keyword == b.keyword and not c.has("USER")]
+            if len(same) > 1 and any(c.has("RATE") for c in same) and b is not min(same, key=rate):
+                return "RATE"
         return None
 
     # material cards whose values an Abaqus subroutine can give -> what the ccx material lacks
@@ -25246,6 +25257,11 @@ class _Materials:
             else:
                 reduces = False
                 msg += " No element of the deck has pore fluid, so this changes nothing."
+        elif why == "RATE":
+            msg = (f"{card} of material {mat}: ccx has one hardening curve per material and no strain rate in it; "
+                   f"it keeps the curve of the lowest rate given, so at higher rates the material is as in "
+                   f"slow loading.")
+            reduces = f"*{kw}, RATE"
         else:
             msg = (f"{card} of material {mat}: Abaqus takes the values from a user subroutine, which ccx does not "
                    f"have, so {self._USER_LOSS[kw]}. Give them as data lines.")

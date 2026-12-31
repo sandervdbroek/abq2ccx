@@ -42250,6 +42250,15 @@ def test_material_parameters_ccx_does_not_read_are_said():
         assert not any("," in ln for ln in lines if ln.startswith("*"))
 
 
+def test_plastic_curves_per_strain_rate():
+    # ccx stopped on the second *PLASTIC card: the lowest rate's curve stays
+    slow, fast, faster = ("*Plastic{}\n200., 0.\n300., 0.1\n", "*Plastic, rate=0.1\n220., 0.\n330., 0.1\n", "*Plastic, rate=10.\n240., 0.\n")
+    for cards in ((slow.format(""), fast, faster), (faster, slow.format(", rate=0."), fast), (fast, slow.format(", rate=1e-3"))):
+        lines, conv, text = _material_block(_ISO + "".join(cards))
+        assert lines[2:] == ["*PLASTIC", "200., 0.", "300., 0.1"] and "*PLASTIC, RATE" in conv.reduced_physics, cards
+        assert "keeps the curve of the lowest rate given" in text
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

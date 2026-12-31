@@ -27804,6 +27804,17 @@ def check_kinematic_hardening_linear(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("plastic_rate_curves", "*PLASTIC, RATE= once per strain rate: the lowest rate's curve, flagged")
+def check_plastic_rate_curves(ccx, env, tmp, shared):
+    material = "*ELASTIC\n2.E5, 0.3\n*PLASTIC\n200., 0.\n300., 0.1\n*PLASTIC, RATE=1.\n250., 0.\n350., 0.1\n"
+    got = shared["review_run"](material_cube(material, pulled((0.05,))), "plastic_rates", last_s33)
+    want = (200. + 1000. * 0.05) / (1. + 1000. / 2e5)
+    ok = bool(got) and abs(got / want - 1) < 1e-4
+    print(f"{'PASS' if ok else 'FAIL'}  plastic_rate_curves (a cube pulled 5 %, a curve at rate 0 and one at rate 1): S33 {got or 0:.6g}, "
+          f"by hand at rate 0 {want:.6g} (with both cards ccx stops)")
+    return 0 if ok else 1
+
+
 @check("pore_fluid_cards", "a material's *DENSITY and *EXPANSION beside those of its pore fluid: the solid's act")
 def check_pore_fluid_cards(ccx, env, tmp, shared):
     steps = ("*STEP\n*STATIC\n1., 1.\n*DLOAD\nALL, GRAV, 10., 0., 0., -1.\n*TEMPERATURE\nNALL, 100.\n*NODE PRINT, NSET=TOP\nU\n"
