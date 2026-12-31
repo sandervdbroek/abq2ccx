@@ -6694,7 +6694,10 @@ COUPLED_MASS_SCALE = 1e30
 # thermal_expansion_cubes, thermal_expansion_elastic_forms).
 # (emitted *ELASTIC type, expansion type) -> the type that works, with the same stiffness.
 ELASTIC_FOR_EXPANSION = {("ISO", "ORTHO"): "ENGINEERING CONSTANTS", ("ISO", "ANISO"): "ANISO",
-                         ("ENGINEERING CONSTANTS", "ANISO"): "ANISO", ("ORTHO", "ANISO"): "ANISO"}
+                         ("ENGINEERING CONSTANTS", "ANISO"): "ANISO", ("ORTHO", "ANISO"): "ANISO",
+                         # not an expansion: a material that hardens kinematically in a step
+                         # without NLGEOM (_plan_kinematic_hardening)
+                         ("ISO", "KINEMATIC"): "ENGINEERING CONSTANTS"}
 # Material cards that put ccx on its nonlinear material path, which combines any *ELASTIC
 # with any *EXPANSION correctly (verified for *PLASTIC and *CREEP) but accepts only an
 # isotropic or orthotropic *ELASTIC: such materials (and those with a kept *PLASTIC) are
@@ -25372,6 +25375,7 @@ class _Materials:
                              "— ccx has no field variables and reads every row as a point of one "
                              "hardening curve. Verify.", once=True)
             self._reduces("*PLASTIC field-variable dependence")
+        data = self._kinematic_data.get(id(b), data)
         return [emit_keyword("PLASTIC", params)] + (data if data is not None else list(b.data))
 
     def handle_rate_dependent(self, b: Block) -> List[str]:
@@ -27031,6 +27035,148 @@ class _Materials:
                 if g.keyword == "ELASTIC":
                     self._elastic_expansion[id(g)] = (kind, group[0].param("NAME") or "?")
 
+    # the steps in which ccx's linear plasticity routine runs, where they are without NLGEOM
+    _LINEAR_YIELD_PROCS = ("STATIC", "DYNAMIC", "VISCO", "COUPLED TEMPERATURE-DISPLACEMENT",
+                           "UNCOUPLED TEMPERATURE-DISPLACEMENT")
+    # a strain no analysis reaches: how far _straight_hardening carries a kinematic slope
+    _KINEMATIC_REACH = 10.0
+
+    def _plan_kinematic_hardening(self, blocks: List[Block]) -> None:
+        """Kinematic and combined hardening as ccx needs it: ``_kinematic_data`` (the *PLASTIC
+        table: _straight_hardening) and, in ``_elastic_expansion`` with
+        the kind KINEMATIC, the isotropic *ELASTIC cards written as ENGINEERING CONSTANTS.
+
+        In a step without NLGEOM ccx (2.23 and 2.24) moves the back stress of an isotropic
+        elastic material the wrong way (incplas_lin.f: stbl - c7 xitril, its NLGEOM twin
+        incplas.f has the plus), so from the second plastic increment on the material softens
+        as much as it should harden.  With an orthotropic elastic card of the same stiffness
+        ccx takes ortho_plas.f, which is right (probed on both versions against
+        the NLGEOM routine at strains of 1e-5 to 1e-4, a clamped strip pulled and bent forth
+        and back: C3D8, C3D8R, C3D8I, C3D20, C3D20R, C3D4, C3D10, C3D6, C3D15, S3, S4, S4R,
+        S6, S8R, B31, B32, T3D2, M3D4, plane and axisymmetric elements; temperature-dependent
+        tables, *EXPANSION, *DENSITY in *DYNAMIC and *FREQUENCY steps, *VISCO, *COUPLED
+        TEMPERATURE-DISPLACEMENT, *ORIENTATION; units from Pa to TPa).
+
+        Not everywhere: ortho_plas.f takes the back stress of an increment from the slope at
+        its end, so a curved table (*PLASTIC, HARDENING=COMBINED) needs small increments; an
+        initial stress stops it (it subtracts the first component from the other two); it
+        reads the creep of the material otherwise (CETOL, temperature rows); under NLGEOM it
+        measures the strain otherwise than incplas.f and needs more increments.  There the
+        cards stay, warned, reduced physics."""
+        self._kinematic_data = {}
+        linear = [s for s in self.steps if s.proc in self._LINEAR_YIELD_PROCS and not s.explicit
+                  and not s.ccx_nlgeom and not s.perturbation]
+        nonlinear = [s for s in self.steps if s.explicit or s.ccx_nlgeom]
+        state = sorted({b.uparam("TYPE") for b in blocks if b.keyword == "INITIAL CONDITIONS"} &
+                       {"STRESS", "HARDENING", "PLASTIC STRAIN", "SOLUTION"})
+        restart = any(b.keyword == "RESTART" and b.has("READ") for b in blocks)
+        for mat, opts in self._material_options(blocks).items():
+            cards = [c for c in opts[1:] if c.keyword == "PLASTIC"]
+            if len(cards) != 1 or not self._plastic_kept(cards[0]) or \
+                    cards[0].uparam("HARDENING") not in ("KINEMATIC", "COMBINED"):
+                continue
+            card = cards[0]
+            combined = card.uparam("HARDENING") == "COMBINED"
+            curves = self._hardening_curves(card)
+            if curves is not None and not combined:
+                curves = self._straight_hardening(card, curves)
+            slopes = None if curves is None else [
+                {round((s1 - s0) / (e1 - e0), 9) for (e0, s0), (e1, s1) in zip(c, c[1:]) if e1 > e0}
+                for c in curves.values()]
+            if not linear or mat not in self._used_materials or \
+                    slopes is not None and not any(any(s) for s in slopes):
+                continue                            # no step it is wrong in, or no back stress
+            elastic = [c for c in opts[1:] if c.keyword == "ELASTIC"]
+            if elastic and (elastic[-1].param("TYPE") or "ISOTROPIC").strip().upper() not in ("ISOTROPIC", "ISO"):
+                continue                            # ccx takes ortho_plas.f already
+            why = None
+            if any(c.keyword == "CREEP" for c in opts):
+                why = "the material creeps"
+            elif len(elastic) != 1:
+                why = "it needs one *ELASTIC card"
+            elif state:
+                why = f"the deck has *INITIAL CONDITIONS, TYPE={state[0]}"
+            elif restart:
+                why = "the deck continues a *RESTART"
+            elif self._expansion_card(opts)[0] is not None:
+                why = "its *EXPANSION is not isotropic"
+            elif nonlinear:
+                why = (f"step {nonlinear[0].no} runs with NLGEOM, where that form needs more increments "
+                       f"and may stop; NLGEOM on every *STEP card gives the right hardening")
+            elif slopes is None:
+                why = "its hardening table does not read"
+            elif any(len(s) > 1 for s in slopes) and not all(map(self._small_increments, linear)):
+                why = ("the table is curved, for which that form needs small increments: with a largest "
+                       "increment of at most 1/20 of each step's period the converter writes it")
+            if why is None:
+                self._elastic_expansion[id(elastic[0])] = ("KINEMATIC", opts[0].param("NAME") or "?")
+                continue
+            self.report.warn(f"Material {opts[0].param('NAME')}: *PLASTIC, HARDENING={card.uparam('HARDENING')} "
+                             f"softens in ccx {self.ccx_target} where it should harden, once it yields in more "
+                             f"than one increment of a step without NLGEOM (step {linear[0].no}): ccx moves "
+                             f"the back stress the wrong way there (probed: 161 for 249 at 5 % strain). An "
+                             f"elastic card of another form avoids that, but not here: {why}.", at=card)
+            self._reduces(f"*PLASTIC, HARDENING={card.uparam('HARDENING')} without NLGEOM (ccx softens)")
+
+    @staticmethod
+    def _small_increments(step: Step) -> bool:
+        """Whether no increment of ``step`` passes 1/20 of its period, by its procedure card."""
+        rec = (merged_data_records(step.proc_card) or [[]])[0] if step.proc_card is not None else []
+        k = 0 if step.proc_card is not None and step.proc_card.has("DIRECT") else 3
+        try:
+            return 0.0 < pf(rec[k]) <= 0.0501 * pf(rec[1])
+        except (IndexError, ValueError):
+            return False
+
+    def _hardening_curves(self, b: Block) -> Optional["OrderedDict[float, List[Tuple[float, float]]]"]:
+        """The rows of hardening table ``b`` (*PLASTIC, *CYCLIC HARDENING) as temperature ->
+        [(plastic strain, stress)], or None where they do not read as such a table: strains
+        that increase from 0, temperatures that increase."""
+        if b.uparam("DATATYPE").startswith("STAB"):         # (a strain range stands third)
+            return None
+        rows = material_rows(self._collapsed_card(b, 2), 2)
+        curves: "OrderedDict[float, List[Tuple[float, float]]]" = OrderedDict()
+        try:
+            for r in rows or ():
+                curves.setdefault(pf(r[2]) if r[2] else 0.0, []).append(
+                    (pf(r[1]) if r[1] else 0.0, pf(r[0])))
+        except ValueError:
+            return None
+        temps = list(curves)
+        if not curves or temps != sorted(temps) or not all(
+                c[0][0] == 0.0 and all(p[0] < q[0] for p, q in zip(c, c[1:])) and
+                all(math.isfinite(x) for p in c for x in p) for c in curves.values()):
+            return None
+        return curves
+
+    def _set_hardening(self, card: Block,
+                       curves: "OrderedDict[float, List[Tuple[float, float]]]") -> None:
+        """Record ``curves`` as the data handle_plastic writes for ``card``."""
+        self._kinematic_data[id(card)] = [
+            ", ".join([short_real(s, 12), short_real(e, 12)] + ([short_real(t, 12)] if len(curves) > 1 or t else []))
+            for t, c in curves.items() for e, s in c]
+
+    def _straight_hardening(self, card: Block, curves: "OrderedDict[float, List[Tuple[float, float]]]"
+                            ) -> "OrderedDict[float, List[Tuple[float, float]]]":
+        """The curves of a *PLASTIC, HARDENING=KINEMATIC, whose modulus Abaqus keeps beyond the
+        second point (Abaqus 2017, "Models for metals subjected to cyclic loading": C =
+        (sigma - sigma0) / eps, constant), while ccx holds the last stress: the second point
+        moved out along the line.  Other tables stay."""
+        if not all(len(c) == 2 and c[1][1] >= c[0][1] for c in curves.values()) or \
+                all(c[1][1] == c[0][1] or c[1][0] >= self._KINEMATIC_REACH for c in curves.values()):
+            return curves
+        far = max([self._KINEMATIC_REACH] + [c[1][0] for c in curves.values()])
+        curves = OrderedDict((t, [c[0], (far, c[0][1] + (c[1][1] - c[0][1]) / c[1][0] * far)])
+                             for t, c in curves.items())
+        self._set_hardening(card, curves)
+        mat = self._card_material.get(id(card)) or "?"
+        if not self._copied_away(mat):
+            self.report.note(f"Material {mat}: *PLASTIC, HARDENING=KINEMATIC: the second point of its "
+                             f"table moved out along the line to a plastic strain of {far:g}: Abaqus' linear "
+                             f"kinematic model keeps its slope beyond the point given, ccx holds the last "
+                             f"stress.", once=True)
+        return curves
+
     @staticmethod
     def _plastic_kept(b: Block) -> bool:
         """Whether handle_plastic emits this *PLASTIC card rather than commenting it out."""
@@ -27080,7 +27226,8 @@ class _Materials:
         deck's own form right (probed, a heated cube under point loads: ISO beside ORTHO and
         ORTHO beside ANISO give the rewritten form's displacements; 2.23 44, -134, 13 for 0.17,
         -0.17, 0.21 and 1e15): the rewrite stays (exact on both), the warning where it cannot be
-        made is for a 2.23 target only."""
+        made is for a 2.23 target only.  The kind KINEMATIC is no expansion but a hardening both
+        versions need the form for (_plan_kinematic_hardening)."""
         kind, mat = self._elastic_expansion.get(id(b), ("", ""))
         target = ELASTIC_FOR_EXPANSION.get((cc, kind))
         if target is None:
@@ -27106,6 +27253,12 @@ class _Materials:
                     raise ValueError("invalid constants")
                 rows.append((v, rest[0] if rest else ""))
         except (ValueError, ZeroDivisionError):
+            if kind == "KINEMATIC":
+                self.report.warn(f"Material {mat}: its *ELASTIC data could not be read or is invalid, so "
+                                 f"it was emitted unchanged; ccx softens its kinematic hardening in "
+                                 f"steps without NLGEOM.", once=True)
+                self._reduces("*PLASTIC, kinematic hardening without NLGEOM (ccx softens)")
+                return out
             if self._copied_away(mat) or self.ccx_at_least("2.24"):   # (2.24 reads it right)
                 return out
             self.report.warn(f"Material {mat}: its *ELASTIC data could not be read or is invalid, "
@@ -27155,6 +27308,14 @@ class _Materials:
                else "an orthotropic *ELASTIC with an anisotropic expansion unless an *ORIENTATION "
                     "applies")
         if self._copied_away(mat):
+            return lines
+        if kind == "KINEMATIC":
+            self.report.note(f"Material {mat}: isotropic *ELASTIC written as TYPE={target} with the same "
+                             f"stiffness: in steps without NLGEOM ccx moves the back stress of kinematic "
+                             f"hardening the wrong way for an isotropic elastic card, and the right way "
+                             f"for this one."
+                             + (f" {added} temperature row(s) added between the given ones, so that the "
+                                f"interpolated stiffness stays the deck's." if added else ""), once=True)
             return lines
         self.report.note(f"Material {mat}: {what} *ELASTIC written as TYPE={target} with the same "
                          f"stiffness because of its *EXPANSION, TYPE={kind}: in linear steps of a "
@@ -62120,6 +62281,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._expansion_as_ortho: Dict[int, str] = {}
         # id(*ELASTIC) -> (TYPE of its material's ORTHO/ANISO *EXPANSION, material name)
         self._elastic_expansion: Dict[int, Tuple[str, str]] = {}
+        # id(*PLASTIC card) -> the data lines ccx's kinematic hardening needs (_plan_kinematic_hardening)
+        self._kinematic_data: Dict[int, List[str]] = {}
         # masses go out divided by it, specific heats and GRAV / CENTRIF magnitudes
         # multiplied by it (_plan_coupled_inertia; 1 / FACTOR: _plan_explicit_mass_scaling);
         # None: as in the deck
@@ -63316,6 +63479,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_deformation_plasticity(blocks)
         self._plan_expansion_as_ortho(blocks)
         self._plan_elastic_expansion(blocks)
+        self._plan_kinematic_hardening(blocks)      # after it: adds to its *ELASTIC cards
         self._check_nlgeom_expansion(blocks)
         self._check_223(lambda: self._warn_223_dynamic_start(blocks))
         self._check_223(lambda: self._warn_223_explicit_mass())

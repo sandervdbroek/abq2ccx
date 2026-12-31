@@ -13,7 +13,23 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Kinematic hardening hardens.** In steps without `NLGEOM`, CalculiX moves the yield surface of
+  a `*PLASTIC, HARDENING=KINEMATIC` or `COMBINED` material the wrong way: at 5 % strain a cube
+  carried 161 instead of 249, without a message. The converter now writes the elastic constants
+  in another form of the same stiffness, for which CalculiX is right, and warns where that form
+  does not help.
+
 ### Details
+
+* `*PLASTIC, HARDENING=KINEMATIC` and `COMBINED` in steps without `NLGEOM`: the material's
+  isotropic `*ELASTIC` is written as `TYPE=ENGINEERING CONSTANTS`, so that ccx takes its
+  orthotropic plasticity routine; its isotropic one updates the back stress with the wrong sign
+  (2.23 and 2.24). Checked on 27 element types against ccx's `NLGEOM` routine at small strains.
+  Warned and flagged instead: with creep, with `NLGEOM` in some of the steps only, initial
+  stresses or plastic strains, a restart, an orthotropic `*EXPANSION`, and curved `COMBINED`
+  tables with increments above 1/20 of the step. A `KINEMATIC` table keeps its slope beyond its
+  second point, as in Abaqus (ccx holds the last stress). New check
+  `kinematic_hardening_linear`.
 
 ## 1.9.0 (December 2026)
 

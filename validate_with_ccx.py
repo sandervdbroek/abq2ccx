@@ -27743,6 +27743,67 @@ def check_abaqus_printed_values(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+def material_cube(material, steps, typ="C3D8", model=""):
+    """A free unit cube (one ``typ`` brick, elements ALL, its upper face the nodes TOP) of a material M with the
+    cards ``material``, held on three faces so that its stress is uniaxial, along z; ``model``: more model data."""
+    return ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n"
+            f"7, 1., 1., 1.\n8, 0., 1., 1.\n*ELEMENT, TYPE={typ}, ELSET=ALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            "*NSET, NSET=BOT\n1, 2, 3, 4\n*NSET, NSET=TOP\n5, 6, 7, 8\n*NSET, NSET=X0\n1, 4, 5, 8\n*NSET, NSET=Y0\n1, 2, 5, 6\n"
+            f"*SOLID SECTION, ELSET=ALL, MATERIAL=M\n*MATERIAL, NAME=M\n{material}{model}*BOUNDARY\nBOT, 3, 3\nX0, 1, 1\n"
+            f"Y0, 2, 2\n{steps}")
+
+
+def pulled(us, inc=0.1, nl="", proc="*STATIC"):
+    """Steps that move the nodes TOP of material_cube to each of ``us`` in turn, along z."""
+    return "".join(f"*STEP, INC=1000{nl}\n{proc}\n{inc}, 1., 1.E-6, {inc}\n*BOUNDARY\nTOP, 3, 3, {u}\n"
+                   "*EL PRINT, ELSET=ALL, FREQUENCY=1000\nS\n*NODE PRINT, NSET=TOP, FREQUENCY=1000\nU\n*END STEP\n" for u in us)
+
+
+def last_s33(dat):
+    """S33 of the last row of a .dat file's stresses."""
+    return (dat_el_stress(dat, 1) or [None] * 3)[2]
+
+
+KINEMATIC_STRIP = ("*NODE, NSET=NALL\n1, 0., 0., 0.\n2, .5, 0., 0.\n3, 1., 0., 0.\n4, 0., .4, 0.\n5, .5, .4, 0.\n6, 1., .4, 0.\n"
+                   "*ELEMENT, TYPE=S4R, ELSET=ALL\n1, 1, 2, 5, 4\n2, 2, 3, 6, 5\n*NSET, NSET=TIP\n3, 6\n"
+                   "*SHELL SECTION, ELSET=ALL, MATERIAL=M\n0.1\n*MATERIAL, NAME=M\n*ELASTIC\n2.E5, 0.3\n"
+                   "*PLASTIC, HARDENING=KINEMATIC\n2., 0.\n3., 1.E-4\n*BOUNDARY\n1, 1, 6\n4, 1, 6\n")
+
+
+@check("kinematic_hardening_linear", "kinematic hardening in steps without NLGEOM, where ccx moves the back stress the wrong way")
+def check_kinematic_hardening_linear(ccx, env, tmp, shared):
+    review_run = shared["review_run"]
+    failures = 0
+    # +1 %, then -1 %: the tangent Et = E C / (E + C), 200 + 0.009 Et, and back over the elastic range 400.  The
+    # table ends at a plastic strain of 0.001: Abaqus keeps its slope
+    et = 2e5 * 1000. / 201000.
+    top = 200. + 0.009 * et
+    want = top - 400. - (0.02 - 400. / 2e5) * et
+    card = "*ELASTIC\n2.E5, 0.3\n*PLASTIC, HARDENING=KINEMATIC\n200., 0.\n201., 0.001\n"
+    for typ in ("C3D8", "C3D8R"):
+        got = review_run(material_cube(card, pulled((0.01, -0.01)), typ), f"kinematic_cube_{typ}", last_s33)
+        ok = bool(got) and abs(got / want - 1) < 1e-4
+        print(f"{'PASS' if ok else 'FAIL'}  kinematic_hardening_linear (a {typ} pulled 1 %, then pushed 1 %, HARDENING="
+              f"KINEMATIC): S33 {got or 0:.6g}, by hand {want:.6g} (with an isotropic *ELASTIC card ccx gives -195.0)")
+        failures += 0 if ok else 1
+    # a clamped shell strip pulled and bent forth and back at strains near 1e-4, against the same under NLGEOM, whose
+    # routine is right
+    def steps(nl):
+        return "".join(f"*STEP, INC=1000{nl}\n*STATIC\n0.05, 1., 1.E-6, 0.05\n*BOUNDARY\nTIP, 1, 1, {a * 5e-5}\nTIP, 3, 3, "
+                       f"{a * 2e-4}\n*NODE PRINT, NSET=TIP, TOTALS=ONLY, FREQUENCY=1000\nRF\n*END STEP\n" for a in (1, -1))
+    rf = [review_run(KINEMATIC_STRIP + steps(nl), f"kinematic_strip{k}", lambda p: dat_totals(p) or None)
+          for k, nl in (("", ""), ("_nl", ", NLGEOM"))]
+    ok = all(rf)
+    if ok:                                  # (peak, end): the end of the first and of the second step
+        a, b = ((max(x[0] for x in r), r[-1][0]) for r in rf)
+        ok = max(abs(x - y) for x, y in zip(a, b)) < 0.005 * b[0] and b[0] > 0.01
+        print(f"{'PASS' if ok else 'FAIL'}  kinematic_hardening_linear (a clamped S4R strip pulled and bent forth and back): "
+              f"the pull's reactions {a[0]:.5g}, {a[1]:.5g}, under NLGEOM {b[0]:.5g}, {b[1]:.5g}")
+    else:
+        print(f"FAIL  kinematic_hardening_linear (strip): {rf}")
+    return failures + (not ok)
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

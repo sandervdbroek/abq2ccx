@@ -42107,6 +42107,56 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def _material_cube(material, steps, model=""):
+    """A brick (elements E) of a material M with the cards ``material``, clamped, its upper face the nodes TOP."""
+    return ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n"
+            "8, 0., 1., 1.\n*Element, type=C3D8R, elset=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*Nset, nset=TOP\n5, 6, 7, 8\n"
+            f"*Solid Section, elset=E, material=M\n*Material, name=M\n{material}{model}*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n4, 1, 3\n"
+            + steps)
+
+
+def _pull(card="*Static\n0.05, 1., 1e-6, 0.05", nl=""):
+    return f"*Step{nl}\n{card}\n*Boundary\nTOP, 3, 3, 0.01\n*End Step\n"
+
+
+_ISO = "*Elastic\n2e5, 0.3\n"
+_KIN = "*Plastic, hardening=KINEMATIC\n200., 0.\n300., 0.1\n"
+
+
+def test_kinematic_hardening_without_nlgeom():
+    # ccx's linear routine moves the back stress the wrong way for an isotropic *ELASTIC card, not for this form
+    eng = "*ELASTIC, TYPE=ENGINEERING CONSTANTS\n200000, 200000, 200000, 0.3, 0.3, 0.3, 76923.0769231, 76923.0769231\n76923.0769231\n"
+    flag = "*PLASTIC, HARDENING=KINEMATIC without NLGEOM (ccx softens)"
+    nl, creep = ", nlgeom=YES", "*Creep, law=TIME\n1e-20, 3., 0.\n"
+
+    def run(material, steps, model=""):
+        body, conv, rep = convert_str(_material_cube(material, steps, model))
+        return eng in body, flag in conv.reduced_physics, " ".join(rep.text().split()), body
+    for card in ("*Static\n0.1, 1.", "*Static", "*Dynamic\n0.1, 1.", "*Visco\n0.1, 1."):
+        assert run(_ISO + _KIN + "*Density\n1.\n", _pull(card))[:2] == (True, False), card
+    # Abaqus keeps the slope beyond the second point, under NLGEOM too; a flat table has none
+    for step in (_pull(), _pull(nl=nl)):
+        assert "*PLASTIC, HARDENING=KINEMATIC\n200., 0.\n10200., 10.\n" in run(_ISO + _KIN, step)[3]
+    for steps, material in ((_pull(nl=nl), _KIN), (_pull(), _KIN.replace("300.", "200.")), (_pull(), _KIN.replace("KINEMATIC", "ISOTROPIC")),
+                            ("*Step\n*Frequency\n2\n*End Step\n", _KIN), (_pull("*Dynamic, explicit\n, 1."), _KIN)):
+        assert run(_ISO + material + "*Density\n1.\n", steps)[:2] == (False, False), (steps, material)
+    # where that form is not right, or not known to be: warned and flagged
+    for steps, material, model, why in (
+            (_pull() + _pull(nl=nl), _KIN, "", "step 2 runs with NLGEOM"), (_pull("*Visco, cetol=1e-3\n0.1, 1."), _KIN + creep, "", "the material creeps"),
+            (_pull(), _KIN, "*Initial Conditions, type=STRESS\nE, 1., 0., 0., 0., 0., 0.\n", "TYPE=STRESS"),
+            (_pull(), _KIN + "*Expansion, type=ORTHO\n1e-5, 2e-5, 3e-5\n", "", "*EXPANSION is not isotropic")):
+        got = run(_ISO + material, steps, model)
+        assert got[:2] == (False, True) and why in got[2], (why, got[2])
+    # a curved table needs small increments
+    curved = "*Plastic, hardening=COMBINED\n200., 0.\n250., 0.01\n270., 0.05\n"
+    assert run(_ISO + curved, _pull())[0]
+    got = run(_ISO + curved, _pull("*Static\n0.05, 1."))
+    assert not got[0] and "the table is curved" in got[2]
+    # the interpolated stiffness stays the deck's where Poisson's ratio changes with the temperature
+    hot = run("*Elastic\n2e5, 0.3, 0.\n1e5, 0.4, 100.\n" + _KIN, _pull())[3]
+    assert hot.count(", 0.35, ") >= 1 and "TYPE=ENGINEERING CONSTANTS" in hot
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

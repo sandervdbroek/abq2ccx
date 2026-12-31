@@ -701,7 +701,10 @@ TRANSLATED = {
         "DEPENDENT, TYPE=JOHNSON COOK` card ccx needs to switch it on (C = 0 if the deck has "
         "none); `HARDENING=USER` and `DATATYPE=PARAMETERS` commented (ccx would silently skip "
         "them; reduced physics: ccx 2.23 has no user hardening, and its tabulated hardening cannot "
-        "reproduce Chaboche back-stresses); `DEPENDENCIES` as on `*ELASTIC`. Johnson-Cook "
+        "reproduce Chaboche back-stresses); `HARDENING=KINEMATIC` and `COMBINED` in steps without "
+        "`NLGEOM`: the isotropic `*ELASTIC` written as `ENGINEERING CONSTANTS`, without which ccx "
+        "softens, or warned, reduced physics ([compatibility](compatibility.md#kinematic-hardening)); a "
+        "`KINEMATIC` table's slope carried on beyond its second point, as in Abaqus; `DEPENDENCIES` as on `*ELASTIC`. Johnson-Cook "
         "materials whose names agree in their first 9 characters (CAE's `Material-1`, "
         "`Material-2`) are renamed `M<k>_<name>` but the first, on every card that names them: "
         "ccx finds such a material by those 9 characters.",
