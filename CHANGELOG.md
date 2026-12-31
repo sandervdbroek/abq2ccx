@@ -34,7 +34,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   ccx leaves the bricks' own nodes at rest. A free element with a velocity of 2 moved by 0 in
   0.01 s (trusses and membranes by 0.038 or -0.0127), now by 0.02, on ccx 2.23 and 2.24. New
   check `initial_velocity_expanded`. Only where the `*DYNAMIC` step is the first: after another
-  one ccx has dropped the velocities, on bricks too.
+  one ccx has dropped the velocities, on bricks too, which is now warned of, with reduced physics.
 - Initial temperatures, the deck's own and the zeros written for temperature-dependent data too,
   are given again as `*TEMPERATURE` in the first of
   several steps where the model has such elements. ccx otherwise takes its "undefined" marker,

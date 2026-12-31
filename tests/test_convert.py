@@ -42314,6 +42314,18 @@ def test_initial_stress_ccx_counts_twice_or_ignores_warned():
     assert flags("*Elastic, type=ENGINEERING CONSTANTS\n1e6, 1e6, 1e6, 0., 0., 0., 5e5, 5e5\n5e5\n" + pl) == []
 
 
+def test_initial_velocities_dropped_by_an_earlier_step_warned():
+    # ccx has dropped them after any other first step, on bricks too
+    def flags(*steps, line="ALLN, 1, 2."):
+        text = _velocity_deck("S4", "*Shell Section, elset=E, material=M\n0.1\n", step="", line=line)
+        rep = convert_str(text[:text.index("*Step\n")] + "".join(f"*Step\n{s}*End Step\n" for s in steps))[2]
+        return [r for r in rep.reduced if r.startswith("initial velocities of a *DYNAMIC step after")]
+    dyn, stat = "*Dynamic\n0.001, 0.01\n", "*Static\n1., 1.\n"
+    for first in (stat, "*Visco\n0.1, 1.\n", "*Frequency\n2\n", "*Buckle\n1\n"):
+        assert len(flags(first, dyn)) == 1
+    assert flags(dyn) == flags(dyn, stat, dyn) == flags(stat) == flags(stat, dyn, line="ALLN, 1, 0.") == []
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

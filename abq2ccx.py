@@ -37241,6 +37241,29 @@ class _Constraints:
                 self._reduces("initial velocities of a *MODAL DYNAMIC step (ccx starts it at rest)")
                 return
 
+    def _warn_velocity_after_first_step(self, blocks: List[Block]) -> None:
+        """Initial velocities in a deck whose first *DYNAMIC step follows another step: ccx has
+        dropped them by then, on bricks too (probed on 2.23 and 2.24 after *STATIC, with NLGEOM
+        and as a perturbation, *VISCO, *FREQUENCY and *BUCKLE; a transient heat transfer step
+        keeps them), so the *DYNAMIC step starts without them.  Warned, reduced physics."""
+        procs = [st.proc for st in self.steps if st.proc]
+        if "DYNAMIC" not in procs or procs[0] not in ("STATIC", "VISCO", "FREQUENCY", "BUCKLE"):
+            return
+        for b in blocks:
+            if b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "VELOCITY":
+                try:
+                    moving = any(pf(r[2]) != 0.0 for r in merged_data_records(b) if len(r) > 2 and r[2])
+                except ValueError:
+                    moving = True
+                if moving:
+                    self.report.warn(f"*INITIAL CONDITIONS, TYPE=VELOCITY with a *{procs[0]} step before the "
+                                     f"first *DYNAMIC step: ccx drops the initial velocities in the first "
+                                     f"step, so the *DYNAMIC step starts without them (probed on 2.23 and "
+                                     f"2.24). If they are meant for it, make it the first step, or give the "
+                                     f"motion by a *BOUNDARY or a load.", once=True, at=b)
+                    self._reduces(f"initial velocities of a *DYNAMIC step after a *{procs[0]} step (ccx drops them)")
+                    return
+
     def _warn_massless_frequency(self, blocks: List[Block]) -> None:
         """ccx 2.23 extracts eigenvalues with ARPACK on 5 x the requested number of Lanczos
         vectors (frequencys.f; at most the number of equations), which cannot exceed the
@@ -63658,6 +63681,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_member_mass_tets(blocks)     # after _plan_rot_nodes: the *MPC BEAM bodies
         self._warn_massless_frequency(blocks)   # after it: its massless tetrahedra
         self._warn_modal_initial_velocity(blocks)
+        self._warn_velocity_after_first_step(blocks)
         self._warn_two_d_mass(blocks)           # after the mesh planners: the final element types
         self._plan_surface_heat(blocks)
         self._plan_load_cases(blocks)
