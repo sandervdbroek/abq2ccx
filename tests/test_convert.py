@@ -42274,6 +42274,17 @@ def test_set_named_all_of_a_part_keeps_its_own_elements():
     assert "*ELSET, ELSET=I1_ALL\n1, 2\n" in whole and "ALL_ELEMENTS" not in whole
 
 
+def test_assembly_node_set_from_an_element_set():
+    part = "*ELSET, ELSET=ONE\n2\n"
+    for card in ("*NSET, NSET=X, ELSET=I1.ONE\n", "*NSET, NSET=X, ELSET=ONE, INSTANCE=I1\n",
+                 "*ELSET, ELSET=AONE, INSTANCE=I1\n2\n*NSET, NSET=X, ELSET=AONE\n"):
+        body, conv, rep = convert_str(_cubes_part(part, card, "*BOUNDARY\nX, 1, 2\n"))
+        assert conv.geom.nset("X") == list(range(11, 19)) and "*NSET, NSET=X" in body and not rep.reduced, card
+    two = _cubes_part(part, "*NSET, NSET=X, ELSET=ONE, INSTANCE=I2\n").replace(
+        "*END INSTANCE\n", "*END INSTANCE\n*INSTANCE, NAME=I2, PART=P\n5., 0., 0.\n*END INSTANCE\n")
+    assert convert_str(two)[1].geom.nset("X") == list(range(29, 37))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

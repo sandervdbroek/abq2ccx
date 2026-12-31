@@ -38,7 +38,7 @@ the row or the [version notes](#version-notes) say otherwise.
 | Abaqus reads a blank data field as zero unless the field has a default (no `*DLOAD` or `*DSLOAD` field has one); ccx 2.23 reads a blank `*DLOAD` field as zero too, so a dropped one moves the fields after it one place up | keeps every `*DLOAD` and `*DSLOAD` field in its place, a blank number written `0.` | Abaqus "Input syntax rules", Keywords manual (`*DLOAD`, `*DSLOAD`); sources `splitline.f`, `dloads.f`; probed (`EALL, GRAV, 9810., , , -1.` without its blanks pulls a column along −x; a `CENTRIF` line without its blank axis point has an axis of length zero: NaN) |
 | A keyword line ending in a comma continues its parameters on the next line | splices them; never merges a data line | Abaqus input syntax |
 | Coupled temperature–displacement elements have the base element's name in ccx (`C3D8T` ≡ `C3D8`); the step supplies the temperature DOF | strips the `T` | ccx element sections |
-| `NSET=` on `*NODE`, `ELSET=` on `*ELEMENT`, `GENERATE` on sets are accepted; an `*NSET` built from an `ELSET` is not | uses the first; expands the second | ccx manual |
+| `NSET=` on `*NODE`, `ELSET=` on `*ELEMENT`, `GENERATE` on sets are accepted; an `*NSET` built from an `ELSET` is not | uses the first; expands the second, at assembly level too (`ELSET=Instance.set`, or with `INSTANCE=`) | ccx manual; `validate_with_ccx.py assembly_nset_from_elset` |
 
 ## Elements and sections
 

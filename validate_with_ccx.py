@@ -28071,6 +28071,24 @@ def check_part_set_all(ccx, env, tmp, shared):
     return int(not err < 1e-6)
 
 
+@check("assembly_nset_from_elset", "*NSET, ELSET= at assembly level (Instance.set, or INSTANCE=) holds the element set's nodes: "
+       "as supports they give the result of the nodes listed")
+def check_assembly_nset_from_elset(ccx, env, tmp, shared):
+    step = "*BOUNDARY\nLOWER, 1, 3\nI1.LOW, 3, 3\n*CLOAD\nI1.15, 3, 25.\nI1.16, 1, 5.\n"
+    part = "*ELSET, ELSET=ONE\n1\n*EQUATION\n2\nLOW, 1, 1., 5, 1, -1.\n*EQUATION\n2\nLOW, 2, 1., 5, 2, -1.\n"
+    listed = "*NSET, NSET=LOWER, INSTANCE=I1\n1, 2, 3, 4, 5, 6, 7, 8\n"
+    ref = shared["review_run"](two_cubes_deck(part=part, assembly=listed, step=step), "asm_nset_ref", dat_node_blocks)
+    failures = 0
+    for name, card in (("qualified", "*NSET, NSET=LOWER, ELSET=I1.ONE\n"),
+                       ("instance", "*NSET, NSET=LOWER, ELSET=ONE, INSTANCE=I1\n")):
+        got = shared["review_run"](two_cubes_deck(part=part, assembly=card, step=step), f"asm_nset_{name}", dat_node_blocks)
+        err, size = shared["same"]((got, ref)) if got and ref else (math.inf, 0.0)
+        print(f"{'OK  ' if err < 1e-6 * size else 'FAIL'}  asm_nset_{name}: largest difference {err:.1e} of {size:.4f} "
+              f"from the nodes listed")
+        failures += not err < 1e-6 * size
+    return failures
+
+
 def bugs_table(checks, observed):
     """The lines of --bugs: for each defect the ``checks`` name, whether the measurements in
     ``observed`` show it."""

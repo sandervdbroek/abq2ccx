@@ -28,6 +28,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   blank data line for every exterior face, lost its faces and with them every load on it.
 * **A part's element set named `ALL`.** Where it holds only some of the part's elements, the
   converter gave it all of them, and with them its section and loads. It now keeps its own.
+* **Node sets made from an element set in the assembly.** `*NSET, ELSET=` at assembly level was
+  dropped, and CalculiX stopped where a card used the set. It now holds the elements' nodes.
 
 ### Details
 
@@ -48,6 +50,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   only), and a blank data line takes the exterior faces of the instance. Check: `part_surfaces`.
 * The set of all elements of an instance, `<instance>_ALL`, is named `<instance>_ALL_ELEMENTS`
   where the part has a set `ALL` with fewer elements: the two were merged. Check: `part_set_all`.
+* An assembly-level `*NSET, ELSET=` (`Instance.set`, a set of the assembly, or a set of the
+  instance with `INSTANCE=`) is expanded to the nodes. Check: `assembly_nset_from_elset`.
 
 ## 1.9.0 (December 2026)
 

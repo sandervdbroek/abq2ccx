@@ -66713,6 +66713,16 @@ def _emit_assembly_blocks(assembly_blocks: List[Block], maps, namer,
                 lost.setdefault(inst.strip(), []).append(f"*{kw} {name}")
                 lost_at.setdefault(inst.strip(), b)
                 continue
+            if kw == "NSET" and b.param("ELSET"):
+                # the nodes of an element set (no data lines): of the instance's one with
+                # INSTANCE=, or named Instance.set; _register_set lists them
+                src = b.param("ELSET").strip()
+                if inst:
+                    src = (sets or {}).get(inst.upper(), {}).get(src.upper()) or namer(inst.upper(), src)
+                else:
+                    src = str(resolve(src, "elem")[1])
+                out.append(mkblock(kw, [(kw, name.upper()), ("ELSET", src)]).placed(b))
+                continue
             gen = b.has("GENERATE")
             listed = kw == "NSET" and b.has("UNSORTED") and not b.has("ELSET")
             order = [("UNSORTED", None)] if listed else []
