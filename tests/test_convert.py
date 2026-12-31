@@ -8769,7 +8769,9 @@ def test_base_motion_after_changes_of_supports_ccx_has_no_equation_for():
     for typ, card, dofs in (("SPRINGA", "*Spring", ""), ("SPRING2", "*Spring", "1, 1"), ("DASHPOTA", "*Dashpot", "")):
         model = solid + ends.format(typ, card, dofs)
         cases += [(model, held + same, same + held, True), (model, held + same, "9, 2, 3\n" + same, True), (model, held + same, held + same, False),
-                  (model, "9, 1, 6\n" + same, held + same, False)]
+                  (model, "9, 1, 6\n" + same, held + same, False),
+                  # (its DOFs in another order: a dashpot's columns are zeros)
+                  (model, held + same, "9, 3, 3\n9, 2, 2\n9, 1, 1\n" + same, typ != "DASHPOTA")]
     for typ, column in (("CPS4", False), ("CPS4R", False), ("CAX4", False), ("CPE4", True)):
         cases += [(plane.format(typ), "1, 1, 3\n4, 1, 3\n", "1, 1, 2\n4, 1, 2\n", column), (plane.format(typ), "1, 1, 6\n4, 1, 2\n", "1, 1, 3\n4, 1, 2\n", column)]
     # (plane strain: ccx holds DOF 3 itself; a later support there is none, whichever stands with it)

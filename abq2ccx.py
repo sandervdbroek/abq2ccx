@@ -10408,6 +10408,7 @@ class BaseMotionEnds:
         self.tied: set = set()
         self.level: set = set()                         # the nodes of plane elements alone
         self.thick: set = set()                         # ... of solids or plane elements alone
+        self.damped: set = set()                        # ... of dashpots alone: columns of zeros, no stiffness or mass
         self.body: Dict[int, int] = {}                  # a rigid body's rotation node -> its reference node
         self.first = self.order                         # the model's SPCs
         self.flat: Optional[bool] = None                # whether all elements with a face are plane or axisymmetric
@@ -10701,7 +10702,7 @@ class BaseMotionEnds:
         for p, q in zip(*([k for k in keys if k not in rows or rows[k][1]] for keys in (order, stored))):
             (a, m), (b, n) = (rows.get(k, (k, self.FAR)) for k in (p, q))
             sites = [self.sits.get(k, frozenset()) if k[1] == 0 else self._where(k) for k in (p, q)]
-            if ahead or a != b or sites[0] != sites[1]:
+            if ahead or a != b or (sites[0] != sites[1] and not {p[0], q[0]} <= self.damped):
                 off |= sites[0] | sites[1]
             ahead += m - n
         return off
@@ -10727,7 +10728,7 @@ class BaseMotionEnds:
             n not in self.idle and (key in self.tied or (n, 0) in self.tied))
 
     def _read_columns(self) -> None:
-        """``beside``, ``level``, ``thick``, ``flat``, ``tied`` and ``body``, for the first step that asks."""
+        """``beside``, ``level``, ``thick``, ``damped``, ``flat``, ``tied`` and ``body``, for the first step that asks."""
         elements = self.conv.geom.elements
         at = self.conv._elements_at({n for own in (self.first, *self.own) for n, d in own if d})
         self.beside = {n: frozenset(m for e in es for m in elements[e][1]) for n, es in at.items()}
@@ -10735,6 +10736,7 @@ class BaseMotionEnds:
         self.level = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(plane) for e in es)}
         self.thick = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith(
             ("C3D", "DC3D") + plane + EDGELESS_TYPES) for e in es)}
+        self.damped = {n for n, es in at.items() if all(ccx_type(elements[e][0]).startswith("DASHPOT") for e in es)}
         self.flat = all(ccx_type(t).startswith(plane + EDGELESS_TYPES) for t, _ in elements.values())
         self.tied = {(n, d) for _, terms in self.conv._emitted_equations(self.deck) for n, d, _ in terms}
         for c in self.deck.cards:
