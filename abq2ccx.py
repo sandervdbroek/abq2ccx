@@ -819,6 +819,12 @@ def beam_n1_slot(b: "Block") -> Optional[int]:
     return geo if geo is not None and geo <= len(b.data) <= geo + after else None
 
 
+def general_section_moduli(b: "Block") -> List[List[str]]:
+    """The lines of E, G, thermal expansion coefficient and temperature of a *BEAM GENERAL SECTION
+    with a library profile (one line of geometry), after its n1 line (beam_n1_line)."""
+    return [r for r in merged_data_records(b)[1 + (beam_n1_line(b) is not None):] if r]
+
+
 def beam_section_n1(b: "Block") -> Tuple[float, float, float]:
     """The approximate n1 direction of a *BEAM SECTION / *BEAM GENERAL SECTION card: its n1
     line (beam_n1_line) read by position, a blank or left-out field 0 (``0., 1.`` is (0, 1,
@@ -3598,7 +3604,11 @@ def temperature_dependent(block: Block) -> bool:
     """Whether a *ELASTIC / *DENSITY / *HYPERELASTIC / *HYPERFOAM / *EXPANSION / *PLASTIC card
     tabulates its values at more than one temperature; True when its rows do not read.  A
     *PLASTIC row is the yield stress, the plastic strain, then the temperature (not for the
-    Johnson-Cook or user hardening, which have no temperature rows)."""
+    Johnson-Cook or user hardening, which have no temperature rows).  So does a *BEAM GENERAL
+    SECTION with several lines of E, G whose profile gets a material of its own
+    (Converter._general_as_beam_section)."""
+    if block.keyword == "BEAM GENERAL SECTION":
+        return block.uparam("SECTION") in GENERAL_EXPANDED and len(general_section_moduli(block)) > 1
     typ = (block.param("TYPE") or "ISOTROPIC").strip().upper()
     if block.keyword == "PLASTIC":
         if (block.param("HARDENING") or "ISOTROPIC").replace(" ", "").upper() not in \
@@ -12323,7 +12333,7 @@ class _Mesh:
         # (ccx manual 7.3 and Fig. 82; the wall order probed on 2.23), so they pass through.
         data = list(b.data)
         at = beam_n1_line(b)
-        if at is not None and not data[at].strip():
+        if at is not None and not trimmed_fields(data[at].split(",")):
             # a blank n1 line, the default: ccx 2.23 skips a blank line and takes the next one
             # (the integration points) for n1 (probed; it reads blank fields as 0)
             data[at] = "0., 0., -1."
@@ -12432,7 +12442,7 @@ class _Mesh:
             if b.has(k):
                 return f"{k} is not converted"
         n1_at = beam_n1_line(b)
-        eg = [r for r in merged_data_records(b)[1 + (n1_at is not None):] if r]
+        eg = general_section_moduli(b)
         if not eg:
             return "it needs a line of E, G (and alpha) after its geometry and n1 lines"
         try:
@@ -12473,7 +12483,8 @@ class _Mesh:
             out += ["*CONDUCTIVITY", "1e-30", "*SPECIFIC HEAT", "0."]
         keep = OrderedDict([("ELSET", b.param("ELSET")), ("MATERIAL", name), ("SECTION", sec)])
         self._note_dropped_params(b, ("ELSET", "SECTION", "DENSITY", "ZERO"))
-        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None and b.data[n1_at].strip() else [])
+        data = [b.data[0]] + ([b.data[n1_at]] if n1_at is not None and
+                              trimmed_fields(b.data[n1_at].split(",")) else [])
         self.report.note("*BEAM GENERAL SECTION with a RECT, CIRC, PIPE or BOX profile -> ccx's "
                          "*BEAM SECTION of the same profile with a material made from its E and G "
                          "(nu = E / 2G - 1; 0 in a 2-D model, where Abaqus does not use G).",
@@ -53209,7 +53220,8 @@ class _Loads:
         # (the first step's too: its base state has the initial temperatures)
         self._sp_temps = {s for s in static
                           if any(b.keyword == "TEMPERATURE" for b in self.steps.steps[s - 1].cards)}
-        self._sp_temp_dep = any((b.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM") or
+        self._sp_temp_dep = any((b.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM",
+                                               "BEAM GENERAL SECTION") or
                                  thermal_expansion(b)) and temperature_dependent(b) for b in model)
         acts = self.steps.acting(skip=self.steps.lc2, blocks=blocks)
         deck = model + [b for step in self.steps for b in step.cards]
@@ -58420,8 +58432,8 @@ class _PostPasses:
         return deck.edited()
 
     def _table_temperatures(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
-        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC tabulates its
-        values over temperature, with no temperatures at all: Abaqus' temperature is then 0
+        """A model whose *ELASTIC, *DENSITY, *HYPERELASTIC, *HYPERFOAM or *PLASTIC, or whose *BEAM
+        GENERAL SECTION (written with a material of its own), tabulates its values over temperature, with no temperatures at all: Abaqus' temperature is then 0
         everywhere and the properties are read there; ccx 2.23 without any temperature takes the
         table's first row (PR #35 review: a cube, E 1000 at -100 and 3000 at 100, deflected
         0.03255 where E 2000 gives 0.01628; task 197: yield 10 at -100 and 30 at 100, ccx 2.23
@@ -58438,7 +58450,7 @@ class _PostPasses:
                 or any(c.keyword == "TEMPERATURE" for c in deck.cards) or not deck.steps:
             return deck
         dep = next((b for b in model_data(blocks) if b.keyword in
-                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC")
+                    ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM", "PLASTIC", "BEAM GENERAL SECTION")
                     and temperature_dependent(b)), None)
         if dep is None:
             return deck
@@ -65237,9 +65249,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._overclosed = bool(lines) and any(b.keyword == "FREQUENCY" for b in blocks) and \
             self._contact_overclosed(blocks, lines)
         self._sheet_contact_thickness(blocks, lines)
-        self._tdep_material = any(b.keyword in ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM")
+        self._tdep_material = any(b.keyword in ("ELASTIC", "DENSITY", "HYPERELASTIC", "HYPERFOAM",
+                                                "BEAM GENERAL SECTION")
                                   and temperature_dependent(b) for b in blocks)
-        self._expansion = any(thermal_expansion(b) for b in blocks)
+        # (a general section's thermal strain: of one with a table, whose heated state counts)
+        self._expansion = any(thermal_expansion(b) or b.keyword == "BEAM GENERAL SECTION" and
+                              temperature_dependent(b) and
+                              any(len(r) > 2 and r[2].strip(" 0.+-") for r in general_section_moduli(b))
+                              for b in blocks)
         model = model_data(blocks)
         self._model_stressed = any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") not in
                                   ("TEMPERATURE", "FIELD") for b in blocks) or \

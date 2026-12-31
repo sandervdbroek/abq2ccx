@@ -38,7 +38,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`*BEAM GENERAL SECTION`: the blank n1 line and several E, G lines.** The blank line keeps its place. A
   `RECT`, `CIRC`, `PIPE` or `BOX` profile gets a material with one line per temperature (one with n1 written
   out was refused before); a section written as `U1` takes the moduli at 0, the temperature of a deck that
-  sets none, and is refused as before in one that does. A line of more than three values in the n1 line's
+  sets none, and is refused as before in one that does. The other sections' tables count like an
+  `*ELASTIC` card's: read at 0 in a deck without temperatures, at the heated state in a `*FREQUENCY` step
+  after it. A direction line of commas only is a blank line, also on `*BEAM SECTION` (ccx stopped on it). A line of more than three values in the n1 line's
   place is warned (a forgotten blank line). A cantilever's tip: 0.630 / 0.0396, before 0.079 / 1.260. New
   check `beam_general_blank_n1`.
 * **`*NCOPY`, `*NMAP`: a blank data line holds its place** (`*NCOPY, SHIFT` without a translation before its

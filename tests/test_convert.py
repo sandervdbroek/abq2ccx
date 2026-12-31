@@ -42243,6 +42243,35 @@ def test_analytic_amplitudes_jump_at_their_start_time():
         assert len(times) == len(set(times)), definition
 
 
+def test_general_section_table_is_read_at_the_models_temperature():
+    # the material made of a general section's lines counts as a table over temperature, as an
+    # *ELASTIC card's: read at 0 without temperatures, at the base state's in a *FREQUENCY step
+    def deck(lines, model="", steps="*Step\n*Static\n*Cload\n2, 2, 1.\n*End Step\n", n1=""):
+        return ("*Node, nset=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n*Element, type=B31, elset=B\n1, 1, 2\n"
+                f"*Beam General Section, elset=B, section=RECT, density=1.\n0.4, 0.1\n{n1}\n{lines}*Boundary\n1, 1, 6\n"
+                f"{model}{steps}")
+    one, two = "1.e6, 5.e5, 0., -100.\n", "5.e5, 2.5e5, 0., 100.\n"
+    body, _, report = convert_str(deck(one + two))
+    assert "*INITIAL CONDITIONS, TYPE=TEMPERATURE\nABQ2CCX_TABLE_T, 0." in body
+    assert "the *BEAM GENERAL SECTION data depend on temperature" in " ".join(report.text().split())
+    assert "*INITIAL CONDITIONS" not in convert_str(deck(one))[0]
+    heated = "*Step\n*Static\n*Temperature\nALL, 100.\n*End Step\n*Step, perturbation\n*Frequency\n1\n*End Step\n"
+    start = "*Initial Conditions, type=TEMPERATURE\nALL, 0.\n"
+    assert "PERTURBATION" in "".join(ln for ln in _live(convert_str(deck(one + two, start, heated))[0]) if ln.startswith("*STEP"))
+
+    def section(body):
+        lines = _live(body)
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("*BEAM SECTION"))
+        return list(itertools.takewhile(lambda x: not x.startswith("*"), lines[at + 1:]))
+    # a line of blank fields is a blank line: ccx stops on "," as a direction
+    for n1 in (",", " , , ", ""):
+        body, conv, _ = convert_str(deck(one, n1=n1))
+        assert section(body) == ["0.4, 0.1"] and conv.reduced_physics == [], n1
+    beam = deck(one).replace("Beam General Section", "Beam Section").replace("density=1.", "material=M")
+    beam = beam.replace("0.4, 0.1\n\n" + one, "0.4, 0.1\n,\n5, 5\n*Material, name=M\n*Elastic\n1.e6, 0.\n")
+    assert section(convert_str(beam)[0])[1] == "0., 0., -1."
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

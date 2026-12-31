@@ -12556,7 +12556,8 @@ def check_beam_general_blank_n1(ccx, env, tmp, shared):
     # --- a general section's blank n1 line before several lines of E, G ---------------------------
     # The blank line is the default n1, (0, 0, -1), not the first line of E and G.  A cantilever
     # along x at 60 degrees, between the lines' 20 and 100: E = 7.5e5, and the strain alpha(60) 60 -
-    # alpha(20) 20 (ZERO = 0).  SECTION=GENERAL (U1) in a deck without temperatures: the first line.
+    # alpha(20) 20 (ZERO = 0).  In a deck without temperatures the moduli at 0: between a RECT's lines
+    # at -100 and 100 (ccx alone takes the first), before the first line of SECTION=GENERAL (U1).
     failures = 0
     nodes = "*Node, nset=ALL\n" + "".join(f"{i + 1}, {float(i)}, 0., 0.\n" for i in range(5))
     beams = "*Element, type=B31, elset=B\n" + "".join(f"{i}, {i}, {i + 1}\n" for i in range(1, 5))
@@ -12566,10 +12567,14 @@ def check_beam_general_blank_n1(ccx, env, tmp, shared):
             ("RECT", "RECT\n0.4, 0.1", "", warm, "*Temperature\nALL, 60.\n", 7.5e5, 4 * (1.5e-5 * 60 - 1e-5 * 20)),
             ("RECT, n1 given", "RECT\n0.4, 0.1", "0., 0., -1.", warm, "*Temperature\nALL, 60.\n", 7.5e5,
              4 * (1.5e-5 * 60 - 1e-5 * 20)),
+            ("RECT, no temperatures", "RECT\n0.4, 0.1", "", "", "", 7.5e5, 0.0),
+            ("RECT, `,` as n1, no temperatures", "RECT\n0.4, 0.1", ",", "", "", 7.5e5, 0.0),
             ("GENERAL", "GENERAL\n0.04, 3.33333333e-5, 0., 5.33333333e-4, 5.66666667e-4", "", "", "", 1e6, 0.0)):
         src, inp = os.path.join(tmp, "gen_n1_src.inp"), os.path.join(tmp, "gen_n1.inp")
         with open(src, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(f"{nodes}{beams}*Beam General Section, elset=B, section={sec}\n{n1}\n{moduli}{before}"
+            table = moduli if before or sec.startswith("GENERAL") else \
+                "1.e6, 5.e5, 0., -100.\n5.e5, 2.5e5, 0., 100.\n"
+            fh.write(f"{nodes}{beams}*Beam General Section, elset=B, section={sec}\n{n1}\n{table}{before}"
                      f"*Boundary\n1, 1, 6\n*Step\n*Static\n{heat}*Cload\n5, 2, 1.\n5, 3, 1.\n"
                      "*Node Print, nset=ALL\nU\n*End Step\n")
         convert(src, inp)
