@@ -42107,6 +42107,28 @@ def test_drilling_rotation_held_where_shells_of_two_sections_meet():
     assert held("0.") and not held("0.5")
 
 
+def test_contact_pair_without_interaction_gets_the_default():
+    # optional in Abaqus/Explicit (hard contact without friction); ccx stops on such a pair
+    # (validate_with_ccx contact_pair_no_interaction).  In a step too: ccx takes the card in model data only
+    deck = STACKED_CUBES.format(si="", pair="", proc="*Dynamic, explicit", el="C3D8").replace(
+        "0.05, 1.\n", ", 1.\n").replace("*Elastic", "*Density\n1e-3\n*Elastic")
+    named = "*Contact Pair, interaction=SI\nUBOT, LTOP\n"
+    bare = deck.replace(named, "*Contact Pair\nUBOT, LTOP\n")
+    in_step = deck.replace(named, "").replace("*End Step", "*Contact Pair\nUBOT, LTOP\n*End Step")
+    for text in (bare, in_step):
+        body, _, rep = convert_str(text)
+        card = "*SURFACE INTERACTION, NAME=ABQ2CCX_HARD\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n"
+        assert body.count(card) == 1 and body.index(card) < min(body.index("*STEP"), body.index("*CONTACT PAIR"))
+        assert "*CONTACT PAIR, INTERACTION=ABQ2CCX_HARD, TYPE=" in body and "without INTERACTION" in rep.text()
+    body, _, rep = convert_str(deck)
+    assert "ABQ2CCX_HARD" not in body and "of that name" not in rep.text()
+    # a taken name; a name the deck does not define: both programs stop, warned
+    body, _, _ = convert_str(bare.replace("name=SI", "name=abq2ccx_hard"))
+    assert "*CONTACT PAIR, INTERACTION=ABQ2CCX_HARD2" in body
+    body, _, rep = convert_str(deck.replace("interaction=SI", "interaction=NOPE"))
+    assert "INTERACTION=NOPE" in body and "no *SURFACE INTERACTION of that name" in " ".join(rep.text().split())
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

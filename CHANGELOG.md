@@ -13,7 +13,15 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Contact pairs without an interaction run.** Abaqus/Explicit allows a contact pair that names no
+  interaction and then uses hard contact without friction. CalculiX stopped on it; the converter
+  now adds that interaction.
+
 ### Details
+
+* **`*CONTACT PAIR` without `INTERACTION`.** A `*SURFACE INTERACTION` with hard contact is written
+  before the first step and named on the pair (a note says so); a name the deck does not define,
+  on which both programs stop, is warned of. New check `contact_pair_no_interaction`.
 
 ## 1.9.0 (December 2026)
 

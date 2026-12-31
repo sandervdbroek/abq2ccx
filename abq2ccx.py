@@ -16156,6 +16156,42 @@ class _Mesh:
                          "node-to-surface pairs on a mild closure, 13 % above them (10 % below "
                          "surface-to-surface ones) on a deep one")
 
+    def _plan_pair_interactions(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` where each *CONTACT PAIR (TIED ones become ties) without INTERACTION names
+        one: Abaqus/Explicit then uses its default, hard contact without friction; ccx stops
+        ('nonexistent surface interaction', probed on 2.23 and 2.24).  Its card is written before
+        the pair and before the first step (ccx takes it as model data only);
+        handle_surface_interaction gives it the HARD law.  A name no *SURFACE INTERACTION has
+        stops both programs: warned."""
+        known = {b.uparam("NAME") for b in blocks if b.keyword == "SURFACE INTERACTION"}
+        out: List[Block] = []
+        default, at = "", len(blocks)
+        for i, b in enumerate(blocks):
+            if b.keyword == "STEP":
+                at = min(at, i)
+            if b.keyword == "CONTACT PAIR" and not b.has("TIED") and any(x.strip() for x in b.data):
+                name = b.uparam("INTERACTION")
+                if name and name not in known:
+                    self.report.warn(f"*CONTACT PAIR, INTERACTION={b.param('INTERACTION')}: the deck has no "
+                                     f"*SURFACE INTERACTION of that name; ccx stops on the pair, as "
+                                     f"Abaqus does. Define it or correct the name.", at=b)
+                elif not name and b.uparam("OP") != "DELETE":
+                    if not default:
+                        default, k = "ABQ2CCX_HARD", 1
+                        while default in known:
+                            k += 1
+                            default = f"ABQ2CCX_HARD{k}"
+                        at = min(at, i)
+                        self.report.note(f"*CONTACT PAIR without INTERACTION: given the interaction {default}, "
+                                         f"hard contact without friction, Abaqus/Explicit's default (ccx stops "
+                                         f"on a pair without one).", at=b)
+                    b = Block(b.keyword, OrderedDict([("INTERACTION", default)] + [
+                        (k, v) for k, v in b.params.items() if k != "INTERACTION"]), b.data).placed(b)
+            out.append(b)
+        if default:
+            out.insert(at, Block("SURFACE INTERACTION", OrderedDict([("NAME", default)]), []))
+        return out
+
     def _plan_self_contact(self, blocks: List[Block]) -> List[Block]:
         """Each *CONTACT PAIR card without its self-contact lines: one surface, or the same
         surface twice (Abaqus: "contact between a single surface and itself"), which
@@ -63214,7 +63250,8 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         blocks = self._modal_ssd_motion(blocks)       # before anything reads BC values
         blocks = self._blank_periods(blocks)          # before the step model reads the periods
         blocks = self._plan_user_materials(blocks)    # before anything reads material names
-        blocks = self._plan_self_contact(blocks)      # before anything reads contact pairs
+        blocks = self._plan_pair_interactions(blocks)     # before anything reads contact pairs
+        blocks = self._plan_self_contact(blocks)      # likewise
         blocks = self._order_gap_conductance(blocks)  # before anything reads interaction cards
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)

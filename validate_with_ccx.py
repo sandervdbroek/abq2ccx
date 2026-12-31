@@ -27191,6 +27191,36 @@ def check_abaqus_clearance(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+def two_pressed_cubes_deck(cards="", pair="", step="*STATIC\n0.25, 1.", el="C3D8", push=-0.03,
+                           material="*ELASTIC\n1E6, 0.", extra="", out="RF", drive=""):
+    """Two unit cubes stacked along z, the upper one pressed down by ``push``; ``cards``: their interaction's."""
+    nodes = "".join(f"{1 + 4 * k + j}, {x}., {y}., {z}.\n" for k, z in enumerate((0, 1, 1, 2))
+                    for j, (x, y) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))))
+    return (f"*NODE, NSET=ALL\n{nodes}*ELEMENT, TYPE={el}, ELSET=LOW\n1, 1, 2, 3, 4, 5, 6, 7, 8\n"
+            f"*ELEMENT, TYPE={el}, ELSET=UP\n2, 9, 10, 11, 12, 13, 14, 15, 16\n*NSET, NSET=BOT\n1, 2, 3, 4\n"
+            "*NSET, NSET=TOP\n13, 14, 15, 16\n*NSET, NSET=FACE\n9, 10, 11, 12\n"
+            f"*MATERIAL, NAME=M\n{material}\n*SOLID SECTION, ELSET=LOW, MATERIAL=M\n"
+            "*SOLID SECTION, ELSET=UP, MATERIAL=M\n*SURFACE, NAME=LTOP\nLOW, S2\n*SURFACE, NAME=UBOT\nUP, S1\n"
+            f"{cards}*CONTACT PAIR{pair}\nUBOT, LTOP\n*BOUNDARY\nBOT, 1, 3\nTOP, 1, 2\nFACE, 1, 2\n{extra}"
+            f"*STEP, NLGEOM, INC=1000\n{step}\n*BOUNDARY{drive}\nTOP, 3, 3, {push}\n"
+            f"*NODE PRINT, NSET=BOT, TOTALS=ONLY\n{out}\n*END STEP\n")
+
+
+@check("contact_pair_no_interaction", "an Abaqus/Explicit *CONTACT PAIR without INTERACTION, on which ccx stops: hard "
+       "contact without friction, against the same pair with that interaction written out")
+def check_contact_pair_no_interaction(ccx, env, tmp, shared):
+    explicit = dict(step="*DYNAMIC, EXPLICIT\n, 0.001", material="*ELASTIC\n1E6, 0.\n*DENSITY\n1E-3", push=-10.,
+                    drive=", TYPE=VELOCITY")
+    twin = "*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n"
+    runs = [shared["review_run"](two_pressed_cubes_deck(*how, **explicit), f"nointer_{i}",
+                                 lambda dat: max((t for t in dat_totals(dat)), key=lambda t: abs(t[2])))
+            for i, how in enumerate((("", ""), (twin, ", INTERACTION=I")))]
+    ok = all(runs) and abs(runs[0][2]) > 100.0 and runs[0] == runs[1]
+    print(f"{'PASS' if ok else 'FAIL'}  contact_pair_no_interaction (two cubes pressed together, explicit): largest base "
+          f"force {runs[0] and runs[0][2]}, with the interaction written out {runs[1] and runs[1][2]}")
+    return 0 if ok else 1
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

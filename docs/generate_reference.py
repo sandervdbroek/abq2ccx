@@ -663,7 +663,8 @@ TRANSLATED = {
         "shell faces, a `*FILM PROPERTY` table, `AVG` cavity radiation, `...NU` labels.",
     "*CONTACT / *CONTACT INCLUSIONS / *CONTACT EXCLUSIONS / *CONTACT PROPERTY ASSIGNMENT": "Abaqus general contact: commented out (reduced physics); with `--approximate` "
         "written as node-to-surface `*CONTACT PAIR` cards between the model's bodies.",
-    "*CONTACT PAIR": "missing `TYPE` → `NODE TO SURFACE` (the Abaqus/Standard default; the note "
+    "*CONTACT PAIR": "missing `INTERACTION` (Abaqus/Explicit) → a hard, frictionless one is added; "
+        "an undefined name is warned of; missing `TYPE` → `NODE TO SURFACE` (the Abaqus/Standard default; the note "
         "suggests `SURFACE TO SURFACE` if ccx struggles to converge); `TIED` → as a `*TIE` line, its tolerance the pair's `ADJUST` (on solids the converter's "
         "equations, see `*TIE`; on a rigid "
         "master: its slave nodes join the rigid body; on membranes their nodes, see `*TIE`); "
