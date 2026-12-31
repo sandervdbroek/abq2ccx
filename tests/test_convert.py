@@ -8610,7 +8610,7 @@ def test_base_motion_after_op_new_that_reorders_the_supports():
         assert [d for d in (1, 2) if BASE_ZERO.format(d, "DISPLACEMENT") in _step(body, 5)] == ends and not reduced, ends
 
 
-BASE_LATE = "a *FREQUENCY step right before that later step cures both"
+BASE_LATE = "a *FREQUENCY step right before step {} cures both"
 
 
 def test_base_motion_after_modes_stored_again_with_op_new():
@@ -8637,7 +8637,7 @@ def test_base_motion_after_modes_stored_again_with_op_new():
                 body, reduced, text = _base_run(start + freq.format(new) + step.format(release) + last, ver)
                 assert "ABQ2CCX_ZERO" not in body and BASE_FLAG in reduced, (d, name)
                 assert f"*{name} step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in DOF {d} as " \
-                    "given" in text and BASE_LATE in text and "step 5 after a *BASE MOTION" not in text, text
+                    "given" in text and BASE_LATE.format(5) in text and "step 5 after a *BASE MOTION" not in text, text
                 # that way out, and no base motion that needs the order: the step itself ends the type
                 for given in (value, release):
                     for after in (freq.format("") + last, ""):
@@ -8655,9 +8655,10 @@ def test_base_motion_after_modes_stored_again_with_op_new():
             # not where a later step gives the support again: without the type the base motion after that step has wrong columns.
             # A *FREQUENCY step right before the base motion is the way out the warning names
             body, reduced, text = _base_run(start + freq.format(release) + again + static.format(new) + last, ver)
-            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE in text, d
+            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE.format(6) in text, d
             assert f"*FREQUENCY step 3 after a *BASE MOTION step: ccx does not take its boundary conditions in DOF {d} as given" in \
-                text and "those of the model with the released supports still held" in text and "step 6 after a" not in text, text
+                text and "Without it this step's modes, and the steps after it up to one that ends the base motion, static ones too, " \
+                "are those of the model with the released supports still held" in text and "step 6 after a" not in text, text
             body, reduced, _ = _base_run(start + freq.format(release) + again + static.format(new) + freq.format("") + last, ver)
             assert ends in _step(body, 3) and BASE_FLAG not in reduced, d
             # after two accelerations it ends both: what kept the type would stand in front in its matrices, where no later step
@@ -8669,7 +8670,7 @@ def test_base_motion_after_modes_stored_again_with_op_new():
             # nor where base motions and OP=NEW take turns behind it: the first static step would not end the type of the second one
             turns = (base.format("1.", max(d, 2), "ACCELERATION") + static.format(release)) * 2
             body, reduced, text = _base_run(start + freq.format(release) + turns + last, ver)
-            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE in text, d
+            assert "ABQ2CCX_ZERO" not in _step(body, 3) and BASE_FLAG in reduced and BASE_LATE.format(8) in text, d
 
 
 def test_base_motion_after_two_accelerations_in_plane_strain():
@@ -8689,7 +8690,7 @@ def test_base_motion_after_two_accelerations_in_plane_strain():
             for line in ("4, 1, 1, 0.01\n", ""):
                 held = kept or not line                 # (a released support is in the matrices' order: any element)
                 body, reduced, text = _base_run(start + static.format(line) + last, ver)
-                assert ("ABQ2CCX_ZERO" in body, BASE_FLAG in reduced, BASE_LATE in text) == (not held, held, held), (typ, line)
+                assert ("ABQ2CCX_ZERO" in body, BASE_FLAG in reduced, BASE_LATE.format(5) in text) == (not held, held, held), (typ, line)
                 assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
                     "DOF 1 as given" in text and "step 5 after a *BASE MOTION" not in text, (typ, line)
                 for deck in (static.format(line) + freq.format("") + last, static.format(line)):
@@ -8709,8 +8710,9 @@ def test_base_motion_after_two_accelerations_in_plane_strain():
 
 def test_base_motion_with_an_mpc_card_between_the_supports():
     # ccx's own SPCs of an *MPC stand where the card does.  Between the supports, those of step 1 counted, a base motion of 0
-    # that ends an acceleration would put the ones before the card behind them: the static step with a new value keeps
-    # ccx's cards and is flagged, as in the test above.  With the card before or behind all supports it is no such case
+    # that ends an acceleration would put the ones before the card behind them.  The LINK's own SPC sits in direction 1: a later
+    # base motion there would then take the wrong column, so the static step with a new value keeps ccx's cards and is flagged,
+    # as in the test above.  One in direction 3, whose SPCs keep their places, or the card before or behind all supports: cured
     freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
     model = MODAL.split("*Boundary\n")[0] + "*Node\n9, 5., 1.2, 1.1\n"
     card, first, others = "*MPC\nLINK, 7, 9\n", "1, 2, 2\n2, 2, 2\n9, 2, 2\n", "1, 1, 1\n4, 3, 3\n9, 1, 1\n1, 3, 3\n2, 3, 3\n9, 3, 3\n"
@@ -8721,14 +8723,59 @@ def test_base_motion_with_an_mpc_card_between_the_supports():
                                      ("*Boundary\n" + first + card + "*Boundary\n" + others, "", True),
                                      ("*Boundary\n" + first + card, "*Boundary\n" + others, True)):
             start = model + head + bent.format(later) + freq.format("") + base.format("1.", 2, "ACCELERATION")
-            for line in ("1, 2, 2\n", "1, 2, 2, 0.01\n"):
+            for line, last in (("1, 2, 2\n", 1), ("1, 2, 2\n", 3), ("1, 2, 2, 0.01\n", 1), ("1, 2, 2, 0.01\n", 3)):
                 new = "*Boundary, op=NEW\n" + first.replace("1, 2, 2\n", line) + others
-                body, reduced, text = _base_run(start + static.format(new) + base.format("1.", 3, "DISPLACEMENT"), ver)
-                value, held = "0.01" in line, between and "0.01" in line
-                assert "*MPC\n" in body and (BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == (value and not held), head
-                assert (BASE_FLAG in reduced, BASE_LATE in text) == (held, held), (head, line)
+                body, reduced, text = _base_run(start + static.format(new) + base.format("1.", last, "DISPLACEMENT"), ver)
+                value, held = "0.01" in line, between and "0.01" in line and last == 1
+                assert "*MPC\n" in body and (BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == (value and not held), (head, last)
+                assert (BASE_FLAG in reduced, BASE_LATE.format(5) in text) == (held, held), (head, line, last)
                 assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
                     "DOF 2 as given" in text and "step 5 after a *BASE MOTION" not in text, (head, line)
+        # the warning names the later step that the base motion of 0 would harm, not one before it in another direction
+        start = model + "*Boundary\n" + first + card + "*Boundary\n" + others + bent.format("") + freq.format("") + base.format("1.", 2, "ACCELERATION")
+        text = _base_run(start + static.format("*Boundary, op=NEW\n1, 2, 2, 0.01\n" + first.replace("1, 2, 2\n", "") + others) +
+                         base.format("1.", 3, "DISPLACEMENT") + base.format("1.", 1, "DISPLACEMENT"), ver)[2]
+        assert BASE_LATE.format(6) in text and BASE_LATE.format(5) not in text, text
+
+
+def test_base_motion_in_place_only_behind_whole_blocks_of_supports():
+    # ccx reads the columns of the supports' matrices one behind the other: two supports in direction 1 or 2 that change places
+    # leave one in direction 3 behind both of them where it was, but not one between them, as their columns differ in length
+    look = object.__new__(A.BaseMotionEnds)
+    look.motions, look.sits, look.turning, look.idle = [{3: None}], {(5, 0): {1}, (6, 0): {3}}, {}, set()
+    look.places = {(n, d): frozenset({d}) for n in range(9) for d in (1, 2, 3)}
+    a, b, x, link, other, unknown = (1, 1), (2, 2), (3, 3), (5, 0), (6, 0), (7, 0)
+    for order, stored, right in (([a, b, x], [b, a, x], True), ([a, x, b], [b, x, a], False), ([link, a, b, x], [a, b, link, x], True),
+                                 ([other, a, x], [a, other, x], False), ([unknown, a, x], [a, unknown, x], False),
+                                 ([a, b, x], [a, x, b], False), ([a, x], [b, x], False), ([a, x], [a, x, b], False), ([x, a, b], [x, b, a], True)):
+        assert look._in_place(0, order, stored) == right, (order, stored)
+
+
+def test_base_motions_in_many_steps_take_no_time_per_pair_of_steps():
+    # the supports' order after each step is compared with that at each later base motion (probed: 200 steps with 2,025 held nodes
+    # took 100 s): each order is worked out once.  What is kept for that is dropped where it grows large, and no card depends on it
+    freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
+    new = "*Boundary, op=NEW\n" + MODAL.split("*Step")[0].split("*Boundary\n")[1]
+    static = "*Step\n*Static\n" + new.replace("4, 3, 3\n", "4, 3, 3, 0.01\n") + "*Cload\n3, 2, 1.\n*End Step\n"
+    turn = base.format("1.", 3, "ACCELERATION") + static + base.format("1.", 2, "DISPLACEMENT")
+    ends, run, kept, found = A.BaseMotionEnds, A.BaseMotionEnds.run, A.BaseMotionEnds.KEPT, []
+
+    def counted(self):
+        deck = run(self)
+        found.append(len(self.found))
+        return deck
+
+    deck = MODAL.split("*Step")[0] + freq.format("") + base.format("1.", 1, "ACCELERATION") + freq.format(new)
+    ends.run = counted
+    try:
+        few, more, many = (_base_run(deck + turn * n)[0] for n in (8, 16, 32))
+        ends.KEPT = 0
+        assert _base_run(deck + turn * 8)[0] == few
+    finally:
+        ends.run, ends.KEPT = run, kept
+    # (one entry for each step's own cards)
+    assert found[2] - found[1] == 2 * (found[1] - found[0]) and found[2] < 200 and found[3] == 0, found
+    assert all(BASE_ENDS in body and body.count("*STATIC\n") == n for body, n in ((few, 8), (more, 16), (many, 32)))
 
 
 def test_base_motion_on_the_total_time_goes_on_in_membranes():

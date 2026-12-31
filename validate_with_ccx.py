@@ -2446,6 +2446,14 @@ def ssd_load_case_checks(ccx, env, tmp):
                   "moves one by 0.01 and a base motion in DOF 2", bar + "19, 1, 1\n" + freq + end, swing, freq + held + out +
                   static.format(held.replace("19, 1, 1\n", moved) + out) +
                   swing.format("*BASE MOTION, DOF=2, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n"), ("acceleration",), 1, []))
+    first, rest = "1, 1, 1\n2, 1, 1\n3, 1, 1\n4, 1, 1\n99, 1, 1\n", "1, 2, 3\n2, 2, 3\n3, 2, 3\n4, 2, 3\n99, 2, 3\n"
+    new = "*BOUNDARY, OP=NEW\n" + first.replace("4, 1, 1\n", "4, 1, 1, 0.01\n") + rest
+    cases.append(("link_between_supports_", "a bar of C3D8 with an *MPC LINK card between two *BOUNDARY cards, bent in an NLGEOM step",
+                  "a static step with OP=NEW that moves a support by 0.01 and a base motion in DOF 2", bar[:bar.index("*BOUNDARY")].replace(
+                      "99, 4., 0.5, 0.5\n", "99, 4.2, 1.1, 3.\n") + "*BOUNDARY\n" + first + "*MPC\nLINK, 19, 99\n*BOUNDARY\n" + rest +
+                  static.format("*CLOAD\n10, 2, 1.\n" + end).replace("*STEP\n", "*STEP, NLGEOM\n") + freq + end, swing,
+                  static.format(new + "*CLOAD\n10, 2, 2.\n" + out) +
+                  swing.format("*BASE MOTION, DOF=2, AMPLITUDE=ONE, TYPE=DISPLACEMENT\n"), ("acceleration",), 1, []))
     held = SSD_BODY[SSD_BODY.index("*BOUNDARY"):].replace("*BOUNDARY\n", "*BOUNDARY, OP=NEW\n")
     cases.append(("body_two_directions_", "a bar of C3D8 with a rigid body at its end, a *STEADY STATE DYNAMICS step with a "
                   "displacement in DOF 3", "a *FREQUENCY step with OP=NEW", SSD_BODY + freq + end,

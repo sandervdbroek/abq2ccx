@@ -9,6 +9,37 @@ gives more correct answers, what changed in using the converter), followed by th
 entries. The GitHub release notes use the same section. A version with many changes has a
 "Changes by area" part between the two: one plain-language paragraph per change, grouped.
 
+## Unreleased
+
+### Overview
+
+* **Base motions in models with rigid links.** With an `*MPC` card between two `*BOUNDARY` cards, a
+  static or `*BUCKLE` step after a `*BASE MOTION` could keep a wrong result, marked as reduced
+  physics, although it could be put right. It now is, wherever no later base motion would suffer.
+* **Faster conversion of long decks with base motions.** With many steps and many held nodes the
+  conversion took minutes; it now takes seconds.
+
+### Details
+
+* **`*BASE MOTION`, then new or released supports, with an `*MPC` card between the supports.** The
+  static or `*BUCKLE` step ends the acceleration now also where that changes the order of supports
+  only in directions in which no base motion follows before the next `*FREQUENCY` step. Before, any
+  change of order kept CalculiX's old values, with a warning and the reduced-physics flag (a cube
+  with a rigid link: 0.00797 for 0.01027; a bar's buckling factor: 459 for 10.7).
+  `validate_with_ccx.py` has a new check, `ssd_after_base_link_between_supports_acceleration`.
+* **Conversion time after a `*BASE MOTION`.** The order of the supports is compared between every
+  two steps up to the next `*FREQUENCY` step; each order is now worked out once. A deck with 200 steps
+  and 2,025 held nodes: 5 s instead of 112 s. The converted decks are the same.
+* **The warning on a step that keeps CalculiX's old supports after a `*BASE MOTION`** names the later
+  step before which a `*FREQUENCY` step helps. For a `*FREQUENCY` step that releases a support it also
+  says that static steps after it can still hold that support, not only the steps that use its modes.
+* **Still not warned about.** CalculiX can move the model wrongly in a `*BASE MOTION` step, without a
+  message, where an `OP=NEW` since the last `*FREQUENCY` step added, released or reordered supports
+  (with trusses, shells, beams, plane strain or quadratic plane elements, repeating them can be enough),
+  and in plane stress and axisymmetric models with springs after any `OP=NEW`, or where a static step
+  follows a `*FREQUENCY` step that is the first step. The base motion step right behind its
+  `*FREQUENCY` step is right.
+
 ## 1.9.0 (December 2026)
 
 ### Overview
