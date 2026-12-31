@@ -20083,7 +20083,9 @@ def check_review1_elements(ccx, env, tmp, shared):
         if ok:
             flagged = any(r.startswith("element " + twin) for r in conv.reduced_physics)
             with open(os.path.join(tmp, f"{tag}_approximate.inp"), encoding="utf-8") as fh:
-                written = f"*ELEMENT, TYPE={twin}\n" in fh.read()
+                body = fh.read()
+            # (a CPS4 is written as CPE4 with the plane-stress stiffness: abaqus_plane_stress)
+            written = any(f"*ELEMENT, TYPE={x}\n" in body for x in (twin, twin.replace("CPS", "CPE")))
             err = abs(app[0] / ref - 1)
             ok = flagged and written and err < 0.04 and app[0] > 0
             print(f"{'PASS' if ok else 'FAIL'}  {tag} ({what}): {app[0]:.5g} written as "
@@ -27598,6 +27600,204 @@ def check_abaqus_mass_scaling_steps(ccx, env, tmp, shared):
     print(f"{'PASS' if ok else 'FAIL'}  abaqus_mass_scaling_steps (distorted bars under loads and gravity, factors 4 and 9 in "
           f"one section): as with a section each within {', '.join(f'{x:.0e} ({t})' for t, x in worst.items())}")
     return failures + (not ok)
+
+
+def plane_stress_strip(typ, t, steps):
+    """A cantilever 10 x 2 of 5 x 2 slightly skewed plane-stress elements ``typ`` (triangles: two in each), ``t``
+    thick, E 1000, nu 0.3, held along x = 0 (node sets L; the far edge R; ALL)."""
+    quad, tri = typ[3] in "68", typ[3] in "36"
+    nid = {}
+
+    def at(x, y):
+        return nid.setdefault((round(x + 0.05 * y * x * (10 - x) / 10, 9), round(y, 9)), len(nid) + 1)
+    rows = []
+    for i in range(5):
+        for j in range(2):
+            c = [(2 * i, j), (2 * i + 2, j), (2 * i + 2, j + 1), (2 * i, j + 1)]
+            for p in ([c[:3], [c[0], c[2], c[3]]] if tri else [c]):
+                mid = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(p, p[1:] + p[:1])] if quad else []
+                rows.append(", ".join(str(at(*map(float, q))) for q in p + mid))
+    ends = [", ".join(str(n) for (x, _y), n in nid.items() if x == e) for e in (0.0, 10.0)]
+    return "\n".join(["*NODE, NSET=ALL"] + [f"{n}, {x!r}, {y!r}" for (x, y), n in nid.items()] +
+                     [f"*ELEMENT, TYPE={typ}, ELSET=E"] + [f"{i}, {c}" for i, c in enumerate(rows, 1)] +
+                     ["*NSET, NSET=L", ends[0], "*NSET, NSET=R", ends[1], "*SOLID SECTION, ELSET=E, MATERIAL=M", repr(t),
+                      "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*DENSITY", "1.", "*EXPANSION", "1.E-3",
+                      "*BOUNDARY", "L, 1, 2", *steps]) + "\n"
+
+
+@check("abaqus_plane_stress", "CPS3, CPS4, CPS6, CPS8 and CPS8R of an elastic material are plane stress: Abaqus 2026's displacements of a "
+       "cantilever of 96 CPS3 (a corpus model), and results that do not depend on the thickness (static, heated, frequencies, "
+       "buckling)")
+def check_abaqus_plane_stress(ccx, env, tmp, shared):
+    # ccx's CPS is a real plate one thickness deep, with a continuous thickness strain on CPS3 / CPS4: 2.0 % off here.
+    # 1e-6: the digits of the two outputs
+    review_run = shared["review_run"]
+    deck = ("*NODE\n1, 0., 0.\n5, 0., 20.\n61, 60., 0.\n65, 60., 20.\n*NGEN, NSET=L\n1, 5\n*NGEN, NSET=R\n61, 65\n"
+            "*NFILL, NSET=ALL\nL, R, 12, 5\n*ELEMENT, TYPE=CPS3\n1, 1, 6, 7\n2, 1, 7, 2\n*ELGEN, ELSET=E\n1, 4, 1, 2, 12, 5, 8\n"
+            "2, 4, 1, 2, 12, 5, 8\n*SOLID SECTION, ELSET=E, MATERIAL=M\n5.\n*MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n"
+            "*BOUNDARY\nR, ENCASTRE\n*STEP\n*STATIC\n*CLOAD\n3, 2, -1000.\n*NODE PRINT, NSET=ALL\nU\n*END STEP\n")
+    want = {1: (0.0220245002, -0.0959007907), 3: (-0.000215682794, -0.0965570185), 25: (-0.0197499849, -0.0512644209),
+            48: (-2.08478362e-06, -0.00918707099)}
+    got = review_run(deck, "plane_stress_cps3", dat_displacements)
+    err = max(abs(got[n][k] - u[k]) for n, u in want.items() for k in (0, 1)) / 0.0965570185 if got else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  abaqus_plane_stress (96 CPS3, 60 x 20 x 5, a load at the end): 4 nodes {err:.1e} of the "
+          f"largest displacement from Abaqus 2026's (tip {got[3][1] if got else math.nan:.7g}, Abaqus -0.09655702; ccx's own CPS3 "
+          f"2.0e-02 off)")
+    failures = 0 if ok else 1
+
+    # the thickness 2.5 and 0.025, the loads with it: the same displacements, frequencies and buckling factors
+    def disp(dat):
+        return [x for _n, u in sorted(dat_displacements(dat).items()) for x in u[:2]]
+
+    def eigen(dat):
+        return dat_eigen_table(dat, "E I G E N V A L U E   O U T P U T")
+
+    def factors(dat):
+        return dat_eigen_table(dat, "B U C K L I N G   F A C T O R   O U T P U T")
+    out = ["*NODE PRINT, NSET=R", "U", "*END STEP"]
+    cases = [("static", lambda t: ["*STEP", "*STATIC", "*CLOAD", f"R, 2, {t:g}"] + out, disp),
+             ("heated", lambda t: ["*STEP", "*STATIC", "*BOUNDARY", "R, 1, 1", "*TEMPERATURE", "ALL, 10."] + out, disp),
+             ("frequencies", lambda t: ["*STEP", "*FREQUENCY", "3", "*END STEP"], eigen),
+             ("buckling", lambda t: ["*STEP", "*BUCKLE", "1", "*CLOAD", f"R, 1, {-t:g}", "*END STEP"], factors)]
+    for typ in ("CPS3", "CPS4", "CPS6", "CPS8", "CPS8R"):
+        off = {}
+        for name, steps, read in cases:
+            two = [review_run(plane_stress_strip(typ, t, steps(t)), f"plane_stress_{typ}_{name}_{k}", read)
+                   for k, t in enumerate((2.5, 0.025))]
+            off[name] = max(abs(a - b) for a, b in zip(*two)) / max(map(abs, two[1])) if all(two) else math.inf
+        ok = max(off.values()) < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  abaqus_plane_stress ({typ}, 2.5 and 0.025 thick): "
+              f"{', '.join(f'{k} {v:.0e}' for k, v in off.items())} apart")
+        failures += not ok
+    return failures
+
+
+def tip_ring_deck(typ, quarter=0.5, split=False):
+    """Eight elements ``typ`` (CPE4 to CPS8R, or C3D8 / C3D20 / C3D20R: a layer 0.8 deep, u3 = 0, u1 and u2 as at z = 0), each with one side
+    collapsed to the node 1 in the middle, 0.8 thick, an ellipse 1.3 x 1; the midside nodes of the spokes ``quarter``
+    of them from node 1.  Held at nodes 10, 11 and 30, loaded at 1, 12 and 14.  ``split``: each repeat of a node as one of its own
+    there, tied to it."""
+    solid, quad = typ.startswith("C3D"), typ.rstrip("R").endswith(("8", "20")) and typ != "C3D8"
+
+    def rim(k):
+        return 1.3 * math.cos(math.pi * k / 4), math.sin(math.pi * k / 4)
+    xy = {1: (0.0, 0.0), **{10 + k: rim(k) for k in range(8)}}
+    if quad:
+        xy.update({30 + k: tuple((a + b) / 2 for a, b in zip(rim(k), rim(k + 1))) for k in range(8)})
+        xy.update({50 + k: tuple(quarter * a for a in rim(k)) for k in range(8)})
+    layers = {0: 0.0, 200: 0.8, **({100: 0.4} if quad else {})} if solid else {0: 0.0}
+    nodes = [f"{n + s}, {x:.12g}, {y:.12g}, {z}" for s, z in layers.items() for n, (x, y) in xy.items() if s != 100 or n < 30]
+    rows, own = [], []
+    for k in range(8):
+        c = [1, 1, 10 + k, 10 + (k + 1) % 8]
+        m = [1, 50 + k, 30 + k, 50 + (k + 1) % 8] if quad else []
+        full = c + [n + 200 for n in c] + m + [n + 200 for n in m] + ([n + 100 for n in c] if quad else []) if solid else c + m
+        for i, n in enumerate(full):
+            if split and n in full[:i]:
+                own.append((1000 + len(own), n))
+                nodes.append(f"{own[-1][0]}, 0., 0., {layers[n - 1]}")
+                full[i] = own[-1][0]
+        rows.append(f"{k + 1}, " + ", ".join(map(str, full[:15])) + (",\n" + ", ".join(map(str, full[15:])) if len(full) > 15 else ""))
+    held = [f"{n}, 1, 2" for n in (10, 11) + ((30,) if quad else ())]
+    loads = ["14, 1, 3.", "14, 2, 1.", "12, 2, 2.", "1, 1, 1.5"]
+    ties = [f"*EQUATION\n2\n{n + s}, {d}, 1., {n}, {d}, -1." for s in layers if s for n in xy if s != 100 or n < 30 for d in (1, 2)] + \
+        [f"*EQUATION\n2\n{a}, {d}, 1., {b}, {d}, -1." for a, b in own for d in ((1, 2, 3) if solid else (1, 2))]
+    return "\n".join(["*NODE, NSET=ALL", *nodes, f"*ELEMENT, TYPE={typ}, ELSET=E", *rows, "*SOLID SECTION, ELSET=E, MATERIAL=M"] +
+                     ([] if solid else ["0.8"]) + ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*NSET, NSET=RIM", "12, 13, 14, 15, 16, 17"] + ties + ["*BOUNDARY"] +
+                     held + (["ALL, 3, 3"] if solid else []) + ["*STEP", "*STATIC", "*CLOAD", *loads, "*NODE PRINT, NSET=RIM", "U", "*END STEP", ""])
+
+
+@check("collapsed_elements", "plane quadrilaterals with a side collapsed to a point (crack-tip elements), which ccx runs as other "
+       "elements: CPE4, CPE8 and CPE8R rings round a node against the same bricks, CPS8 and CPS8R rings against an own solution, "
+       "with midside nodes at the middle and at the quarter points; solids whose repeated node is constrained")
+def check_collapsed_elements(ccx, env, tmp, shared):
+    # each repeat of a node gets a node of its own there, tied to it.  ccx's own: 70 to 83 % off.  1e-6: ccx's digits
+    review_run = shared["review_run"]
+    failures = 0
+    own = {("CPS8", 0.5): (0.00576491549, 0.0538687044), ("CPS8", 0.25): (0.00569599745, 0.0410670494),
+           ("CPS8R", 0.5): (0.00577189773, 0.0538912967), ("CPS8R", 0.25): (0.00570406574, 0.0411157101)}     # (u1, u2 of node 14)
+    for typ, brick, q in (("CPE4", "C3D8", 0.5), ("CPE8", "C3D20", 0.5), ("CPE8", "C3D20", 0.25), ("CPE8R", "C3D20R", 0.5),
+                          ("CPE8R", "C3D20R", 0.25), *((t, None, q) for t, q in own)):
+        got = review_run(tip_ring_deck(typ, q), f"tip_{typ}_{q}", dat_displacements)
+        ref = review_run(tip_ring_deck(brick, q, split=True), f"tip_{typ}_{q}_ref", dat_displacements) if brick else {14: own[typ, q]}
+        err = max(abs(a - b) for n in ref for a, b in zip(got[n][:2], ref[n])) / max(abs(a) for u in ref.values() for a in u[:2]) \
+            if got and ref else math.inf
+        ok = err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (8 {typ} round a node, spoke nodes at {q:g}): {err:.1e} of the "
+              f"largest displacement from {'the same ' + brick if brick else 'an own solution of the same elements'}")
+        failures += not ok
+    # solids: right as they are on a free node, not where the node they name twice follows another (here the brick's
+    # u1 and u2 follow the lower face's: the deck as it is 0.6 off)
+    for typ in ("C3D8", "C3D20R"):
+        runs = [review_run(tip_ring_deck(typ, split=s), f"tip_{typ}_split{s:d}", dat_displacements) for s in (False, True)]
+        err = max(abs(a - b) for n in runs[1] for a, b in zip(runs[0][n], runs[1][n])) / max(abs(a) for u in runs[1].values() for a in u) \
+            if all(runs) else math.inf
+        ok = err < 1e-6
+        print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (8 {typ} round a node that follows another): {err:.1e} of the largest "
+              f"displacement from the same with a node of its own at each corner")
+        failures += not ok
+    # a cyclic quarter disc whose element 9 names the slave side's node 9 twice, at its first two corners: that node
+    # has to stay on the side, the new one beside it (the other way round 2.6 off, silently)
+    xy = {1: (0, 0), 2: (1, 0), 4: (2, 0), 8: (0, 1), 9: (0, 2)}
+    xy.update((n, (r * math.cos(math.radians(a)), r * math.sin(math.radians(a)))) for n, r, a in ((3, 1, 30), (5, 2, 30), (6, 1, 60), (7, 2, 60)))
+    rows = ((1, 1, 2, 3), (2, 2, 4, 5), (5, 5, 3, 2), (1, 1, 3, 6), (3, 3, 5, 7), (7, 7, 6, 3), (1, 1, 6, 8), (6, 6, 7, 9), (9, 9, 8, 6))
+    text = "\n".join(["*NODE, NSET=ALL", *(f"{n + s}, {x:.12g}, {y:.12g}, {s // 100}" for s in (0, 100) for n, (x, y) in xy.items()),
+                      "*ELEMENT, TYPE=C3D8, ELSET=E", *(f"{i}, " + ", ".join(str(n + s) for s in (0, 100) for n in c) for i, c in enumerate(rows, 1)),
+                      "*SOLID SECTION, ELSET=E, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SURFACE, NAME=LOW", "1, S4", "2, S4",
+                      "*SURFACE, NAME=UP", "7, S6", "9, S4", "*SURFACE, NAME=OUT", "2, S5", "5, S5", "8, S5", "*TIE, NAME=T, CYCLIC SYMMETRY", "UP, LOW",
+                      "*CYCLIC SYMMETRY MODEL, N=4", "0., 0., 0., 0., 0., 1.", "*BOUNDARY", *(f"{n}, 3" for n in range(2, 8)), "4, 2", "*STEP", "*STATIC",
+                      "*DSLOAD", "OUT, P, 5.", "*NODE PRINT, NSET=ALL", "U", "*END STEP", ""])
+    got = review_run(text, "cyclic_repeat_on_slave_side", dat_displacements)
+    err = max(math.dist(got[n + s][:2], (-0.0035 * x, -0.0035 * y)) for s in (0, 100) for n, (x, y) in xy.items()) / 0.007 if got else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (a cyclic quarter disc of C3D8 wedges, one with its repeated node on the slave side, "
+          f"pressure 5): {err:.1e} of the rim's 0.007 from the closed form")
+    failures += not ok
+    return failures
+
+
+@check("plane_stress_base_motion", "a CPS4 or CPS3 strip shaken by a *BASE MOTION after a step with *BOUNDARY, OP=NEW, against the same "
+       "without the OP=NEW; and a cyclic quarter disc with C3D8 or CPE4 wedges at its axis against the closed form")
+def check_plane_stress_base_motion(ccx, env, tmp, shared):
+    # ccx holds the thickness of CPE elements by SPCs of its own, which come ahead of supports given again: the strip
+    # then stays at rest.  So the elements stay CPS there
+    review_run = shared["review_run"]
+    failures = 0
+    for typ in ("CPS4", "CPS3"):
+        tops = []
+        for again in ("", ", OP=NEW"):
+            steps = ["*STEP", "*FREQUENCY", "5", "*END STEP", "*STEP", "*STATIC", f"*BOUNDARY{again}", "L, 1, 2", "*END STEP", "*STEP",
+                     "*STEADY STATE DYNAMICS", "0.07, 0.09, 2", "*BASE MOTION, DOF=2, AMPLITUDE=AM", "*NODE PRINT, NSET=R", "U", "*END STEP"]
+            text = plane_stress_strip(typ, 0.5, steps).replace("*BOUNDARY\nL", "*AMPLITUDE, NAME=AM\n0., 1., 100., 1.\n*BOUNDARY\nL", 1)
+            got = review_run(text, f"plane_stress_base_{typ}{len(again)}", lambda dat: [
+                x for t in dat_tables(dat, "displacements") for row in t for x in row[1:3]])
+            tops.append(max(map(abs, got)) if got else math.nan)
+        ok = tops[0] > 1.0 and abs(tops[1] / tops[0] - 1) < 0.02
+        print(f"{'PASS' if ok else 'FAIL'}  plane_stress_base_motion ({typ} strip, base motion of 1 near its first frequency): largest "
+              f"displacement {tops[1]:.4g} after an OP=NEW, {tops[0]:.4g} without")
+        failures += not ok
+    ring = [(o + i + s, r * math.cos(math.radians(30 * i)), r * math.sin(math.radians(30 * i)), z)
+            for s, z in ((0, 0), (100, 1)) for o, r in ((10, 1), (20, 2)) for i in range(4)] + [(1, 0, 0, 0), (101, 0, 0, 1)]
+    for typ, want in (("C3D8", 0.007), ("CPE4", 0.0052)):       # p r (1 - nu) / E; plane strain p r (1 + nu)(1 - 2 nu) / E
+        solid = typ == "C3D8"
+        rows = [(i + 1, [1, 10 + i, 11 + i, 1]) for i in range(3)] + [(i + 11, [10 + i, 20 + i, 21 + i, 11 + i]) for i in range(3)]
+        side = 2 if solid else 0
+        text = "\n".join(["*NODE", *(f"{n}, {x:.12g}, {y:.12g}, {z}" for n, x, y, z in ring if solid or n < 100),
+                          f"*ELEMENT, TYPE={typ}, ELSET=E", *(f"{e}, " + ", ".join(map(str, c + ([n + 100 for n in c] if solid else [])))
+                                                              for e, c in rows), "*SOLID SECTION, ELSET=E, MATERIAL=M"] + ([] if solid else ["1."]) +
+                         ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SURFACE, NAME=S0", f"1, S{1 + side}", f"11, S{1 + side}",
+                          "*SURFACE, NAME=S9", f"3, S{3 + side}", f"13, S{3 + side}", "*SURFACE, NAME=OUT", *(f"{e}, S{2 + side}" for e in (11, 12, 13)),
+                          "*TIE, NAME=CY, CYCLIC SYMMETRY", "S9, S0", "*CYCLIC SYMMETRY MODEL, N=4", "0., 0., 0., 0., 0., 1.", "*NSET, NSET=RIM", "20, 21, 22, 23",
+                          "*BOUNDARY", "20, 2", *([f"{n}, 3" for n in (10, 11, 12, 20, 21, 22)] if solid else []), "*STEP", "*STATIC", "*DSLOAD",
+                          "OUT, P, 5.", "*NODE PRINT, NSET=RIM", "U", "*END STEP", ""])
+        got = review_run(text, f"cyclic_wedges_{typ}", dat_displacements)
+        err = max(abs(math.hypot(*u[:2]) / want - 1) for u in got.values()) if got else math.inf
+        ok = err < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  plane_stress_cyclic (cyclic quarter disc, {typ} wedges at the axis, pressure 5): the rim moves "
+              f"{want:g} inwards, {err:.0e} off")
+        failures += not ok
+    return failures
 
 
 @check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "

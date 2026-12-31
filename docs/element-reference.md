@@ -229,14 +229,14 @@ ccx 2.23 expands every membrane element into a solid on nodes of its own and lea
 
 | Abaqus type | Nodes | CalculiX |
 | --- | --- | --- |
-| `CPS3` | 3 | direct |
-| `CPS4` | 4 | direct |
+| `CPS3` | 3 | → `CPE3` with the plane-stress stiffness (exact) for linear elastic materials at small strain; otherwise direct ([plane stress](compatibility.md#plane-stress)) |
+| `CPS4` | 4 | → `CPE4` with the plane-stress stiffness (exact) for linear elastic materials at small strain; otherwise direct ([plane stress](compatibility.md#plane-stress)) |
 | `CPS4I` | 4 | → `C3D8I` slab (exact for small-strain linear elasticity in static steps); otherwise → `CPS4`, reduced physics |
 | `CPS4R` | 4 | direct — in ccx 2.23 one `C3D8R` brick whose hourglass stiffness alone bends it: reduced physics where its elements are over 3 depths wide (1.5 if plastic); `--approximate` → `CPS4` |
-| `CPS6` | 6 | direct |
+| `CPS6` | 6 | → `CPE6` with the plane-stress stiffness (exact) for linear elastic materials at small strain; otherwise direct ([plane stress](compatibility.md#plane-stress)) |
 | `CPS6M` | 6 | → `CPS6` (substituted: reduced physics) |
-| `CPS8` | 8 | direct |
-| `CPS8R` | 8 | direct |
+| `CPS8` | 8 | → `CPE8` with the plane-stress stiffness (exact) for linear elastic materials at small strain; otherwise direct ([plane stress](compatibility.md#plane-stress)) |
+| `CPS8R` | 8 | → `CPE8R` with the plane-stress stiffness (exact) for linear elastic materials at small strain; otherwise direct ([plane stress](compatibility.md#plane-stress)) |
 
 ccx has no incompatible-mode plane element. `CPS4I` and `CPE4I` (the latter on parallelograms: Abaqus adds a fifth, volumetric mode that acts only on distorted elements) become one-element-thick `C3D8I` slabs: the 2-D nodes are the bottom face (ids, BCs and loads kept), new top nodes one section thickness above follow their in-plane DOFs by `*EQUATION`, and DOF 3 of every slab node is held (node set `ABQ2CCX_SLAB`, repeated after `*BOUNDARY, OP=NEW`), so the slab deforms in plane strain and the C3D8I's modes are those of Abaqus' four-mode element. `CPS4I` gets the plane-stress stiffness as an `ORTHO` material with no coupling to the thickness direction, so S33 = 0. Probed on 2.23 against a 2-D implementation of the incompatible-mode element (rectangular and skewed meshes): equal to 1e-7; `validate_with_ccx.py cps4i_slab` checks pure bending against beam theory. Outside small-strain linear elasticity in static steps (`NLGEOM`, other materials, contact, couplings, `*FREQUENCY` / `*BUCKLE`, whose mass and geometric stiffness are not compared ...) the element runs as `CPS4`/`CPE4`, which locks in bending, and counts as reduced physics. `CPS4R`, `CPE4R` and `CAX4R` are one `C3D8R` brick each, whose hourglass stiffness grows with the square of the element's size over the brick's depth (the plane thickness; a plane-strain one 1 in the deck's length unit; 0.035 r axisymmetric): beyond 3 they bend stiffer than `CPS4` (`one_point_cps4r`, `one_point_cpe4r`).
 

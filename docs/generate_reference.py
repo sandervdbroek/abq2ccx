@@ -968,6 +968,9 @@ def _element_status(t):
         return f"→ `{A.ccx_element_type(t, A.Report())}` (exact)"
     if t in A.ELEMENT_TYPE_MAP:
         return f"→ `{A.ccx_element_type(t, A.Report())}` (substituted: reduced physics)"
+    if t in A.Converter.EXACT_PLANE_STRESS:
+        return (f"→ `CPE{t[3:]}` with the plane-stress stiffness (exact) for linear elastic materials at small strain; "
+                "otherwise direct ([plane stress](compatibility.md#plane-stress))")
     if t in A.CCX_ELEMENTS:
         return "direct"
     if t.endswith("H") and t[:-1] in A.CCX_ELEMENTS:
