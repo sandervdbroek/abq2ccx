@@ -42152,6 +42152,55 @@ def test_node_based_slave_reactions_are_warned():
     assert not warned(held.replace("type=NODE\nSN, 1.", "type=ELEMENT\nUP, S1"))
 
 
+def _gap_deck(typ, card, p2=(3, 4, 2), step="*Step, nlgeom", more=""):
+    return (f"*Node\n1, 0., 0., 0.\n2, {p2[0]}, {p2[1]}, {p2[2]}\n3, 9., 0., 0.\n4, 9., 0., 2.\n"
+            f"*Element, type={typ}, elset=G\n1, 1, 2\n{more}*Gap, elset=G\n{card}\n"
+            "*Element, type=SPRING1, elset=S\n11, 2\n12, 4\n*Spring, elset=S\n1\n100.\n*Boundary\n1, 1, 3\n3, 1, 3\n"
+            f"2, 2, 3\n4, 2, 3\n{step}\n*Static\n0.25, 1.\n*Cload\n2, 1, -60.\n*End Step\n")
+
+
+def _gap_cards(body):
+    lines = body.splitlines()
+    return [(x.split("ELSET=")[1], [float(v) for v in lines[i + 1].split(",")]) for i, x in enumerate(lines)
+            if x.startswith("*GAP,")]
+
+
+def test_gap_direction_from_the_node_positions():
+    # ccx takes blank direction cosines as a zero vector: a gap that never closes (validate_with_ccx
+    # gap_directions).  Abaqus 2017 "Gap contact elements": GAPUNI from node 1 to node 2; GAPSPHER at most d
+    # (d > 0) or at least -d apart; GAPCYL the same square to its axis
+    r = math.sqrt(29.)
+    for typ, card, want in (("GAPUNI", "0.1", [0.1, 3 / r, 4 / r, 2 / r]),
+                            ("GAPUNI", "0.1, 0., 0., 2.", [0.1, 0., 0., 1.]),
+                            ("GAPSPHER", "6.", [6. - r, -3 / r, -4 / r, -2 / r]),
+                            ("GAPSPHER", "-5.", [r - 5., 3 / r, 4 / r, 2 / r]),
+                            ("GAPCYL", "5.1, 0., 0., 1.", [0.1, -0.6, -0.8, 0.]),
+                            ("GAPCYL", "-4.9, 0., 0., 3.", [0.1, 0.6, 0.8, 0.])):
+        (name, got), = _gap_cards(convert_str(_gap_deck(typ, card))[0])
+        assert name == "G" and all(math.isclose(a, b, abs_tol=1e-8) for a, b in zip(got, want)), (typ, card, got)
+    # a unit direction as given, its line untouched
+    assert "\n0.1, 1., 0., 0., 2.\n" in convert_str(_gap_deck("GAPUNI", "0.1, 1., 0., 0., 2."))[0]
+    # one card per direction
+    body, _, _ = convert_str(_gap_deck("GAPUNI", "0.1", more="2, 3, 4\n"))
+    assert [(n, [round(x, 6) for x in v[2:]]) for n, v in _gap_cards(body)] == [
+        ("G_GAP1", [round(4 / r, 6), round(2 / r, 6)]), ("G_GAP2", [0., 1.])]
+    # coincident nodes give none: warned
+    body, conv, rep = convert_str(_gap_deck("GAPSPHER", "0.1", (0, 0, 0)))
+    assert _gap_cards(body)[0][1][1:] == [0., 0., 0.] and "have no direction" in rep.text()
+    assert "*GAP without a direction (the gap never closes in ccx)" in conv.reduced_physics
+
+
+def test_gap_closed_at_the_start_in_a_linear_step():
+    # with a direction it could not open in a step ccx solves in one go: left without one, warned
+    flag = "*GAP closed at the start in a step ccx solves linearly (it does not hold)"
+    body, conv, _ = convert_str(_gap_deck("GAPUNI", "0.", step="*Step"))
+    linear = not conv._solver_steps[0]
+    assert (_gap_cards(body)[0][1][1:] == [0., 0., 0.]) == linear and (flag in conv.reduced_physics) == linear
+    body, conv, _ = convert_str(_gap_deck("GAPUNI", "0."))
+    assert any(_gap_cards(body)[0][1][1:]) and flag not in conv.reduced_physics
+    assert flag not in convert_str(_gap_deck("GAPUNI", "0.1", step="*Step"))[1].reduced_physics
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

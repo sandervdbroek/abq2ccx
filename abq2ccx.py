@@ -29424,6 +29424,104 @@ class _Materials:
                     f"variable {var} starts away from its ZERO ({zero:g}), so the strain moves with them")
         return None
 
+    def _plan_gap_directions(self, blocks: List[Block]) -> None:
+        """*GAP cards in the one form ccx has, its GAPUNI's: a clearance and a direction n of length 1, the gap
+        open while clearance + n.(u2 - u1) > 0.  ccx reads blank cosines as a zero vector, a gap that never
+        closes, without a message (probed on 2.23 and 2.24), and multiplies the motion by n's length.
+        Abaqus 2017, "Gap contact elements", with e the unit vector from node 1 to node 2, L their distance:
+        * GAPUNI: n as given, else e;
+        * GAPSPHER: the nodes at most d apart (d > 0: clearance d - L, n = -e), or at least -d (d < 0:
+          clearance L + d, n = e);
+        * GAPCYL: the same in the plane square to its axis (the card's cosines).
+        The last two turn n with the nodes; here it stays (they are reduced physics as GAPUNIs anyway).  The
+        elements of a card that differ get an element set and a card each ({elset}_GAP<k>).  Coincident nodes
+        give no direction: left without one, warned, reduced physics.  So are gaps closed at the start in a
+        deck with a general *STATIC / *VISCO step that ccx solves linearly (_solver_steps): with a direction
+        such a gap could not open there (probed: glued at 6e-11 for 0.3), without one it cannot hold."""
+        edits = BlockEdits()
+        stuck = [str(st.no) for st, why in zip(self.steps, self._solver_steps)
+                 if st.proc in ("STATIC", "VISCO") and not st.perturbation and not why]
+        for b in blocks:
+            if b.keyword != "GAP" or not b.data:
+                continue
+            elset = (b.param("ELSET") or "").strip()
+            els = [e for e in self._existing(elset) if self.geom.elements[e][0].upper().startswith("GAP")]
+            fields = trimmed_fields(b.data[0].split(","))
+            try:
+                d, *given = fields_at(fields, 4)
+            except ValueError:
+                continue
+            size = vnorm(tuple(given))
+            forms: "OrderedDict[Tuple[str, ...], List[int]]" = OrderedDict()
+            lost: List[int] = []
+            shut: List[int] = []
+            kinds = set()
+            for e in els:
+                typ, conn = self.geom.elements[e]
+                typ = typ.upper()
+                unit = vunit(tuple(given)) if size > 0.0 else (0.0, 0.0, 0.0)
+                if typ not in ("GAPUNI", "GAPCYL", "GAPSPHER") or len(conn) != 2 or \
+                        any(n not in self.geom.nodes for n in conn):
+                    forms = OrderedDict()
+                    break
+                clear, n = d, unit
+                if typ != "GAPUNI" or not size:
+                    v = vsub(self.geom.nodes[conn[1]], self.geom.nodes[conn[0]])
+                    # (by the nodes' own coordinates: _model_span keeps its first value, too early here)
+                    round_off = 1e-9 * max(abs(x) for n1 in conn for x in self.geom.nodes[n1])
+                    if typ == "GAPCYL":
+                        v = vsub(v, vscale(unit, vdot(v, unit)))
+                    dist = vnorm(v)
+                    if dist <= round_off or (typ == "GAPCYL" and not size):
+                        lost.append(e)
+                        n = (0.0, 0.0, 0.0)
+                    else:
+                        n = vunit(v)
+                        if typ != "GAPUNI":
+                            clear, n = (d - dist, vscale(n, -1.0)) if d > 0.0 else (dist + d, n)
+                        if stuck and clear <= round_off:
+                            shut.append(e)
+                            n = (0.0, 0.0, 0.0)
+                        else:
+                            kinds.add(typ)
+                forms.setdefault((short_real(clear, 12), *(_fmt_component(x) for x in n)), []).append(e)
+            if not forms or not (kinds or lost or shut) and abs(size - 1.0) < 1e-5:
+                continue                                # (as given)
+            if lost:
+                with self.report.about(b):
+                    self.report.warn(f"*GAP, ELSET={elset}: gap element(s) {', '.join(map(str, lost[:8]))}"
+                                     f"{' ...' if len(lost) > 8 else ''} have no direction: it follows from the node "
+                                     f"positions, but the nodes coincide (a GAPCYL's in the plane square to its "
+                                     f"axis, or its axis is blank). ccx has no such gap, so it never closes. "
+                                     f"Use a GAPUNI with direction cosines.", once=True)
+                self._reduces("*GAP without a direction (the gap never closes in ccx)")
+            if shut:
+                with self.report.about(b):
+                    self.report.warn(f"*GAP, ELSET={elset}: gap element(s) {', '.join(map(str, shut[:8]))}"
+                                     f"{' ...' if len(shut) > 8 else ''} are closed at the start and have no direction "
+                                     f"cosines (ccx: a gap that never closes). None written, as ccx solves step(s) "
+                                     f"{', '.join(stuck[:5])}{' ...' if len(stuck) > 5 else ''} (no NLGEOM) linearly, "
+                                     f"where such a gap could then not open: the nodes pass through each other in ccx. "
+                                     f"NLGEOM on the step(s) cures it.", once=True)
+                self._reduces("*GAP closed at the start in a step ccx solves linearly (it does not hold)")
+            if kinds:
+                text = "the direction from node 1 to node 2 written on the card (ccx takes a blank one as none, and " \
+                       "the gap never closes)" if kinds == {"GAPUNI"} else \
+                       "the clearance and direction the node positions give written on the card (ccx has the " \
+                       "GAPUNI's fixed direction only)"
+                self.report.note(f"*GAP, ELSET={elset}: {text}"
+                                 + (f"; {len(forms)} element sets {elset}_GAP<k>, one per direction"
+                                    if len(forms) > 1 else "") + ".", at=b)
+            out: List[Block] = []
+            for k, (form, members) in enumerate(forms.items(), 1):
+                name = elset
+                if len(forms) > 1:
+                    name = self._fresh_name(f"{elset}_GAP{k}")
+                    self.geom.elsets[name] = members
+                out.append(Block("GAP", OrderedDict(b.params, ELSET=name), [", ".join(form)]).placed(b))
+            edits.instead[id(b)] = out
+        edits.apply(blocks)
+
     def _plan_heatless_materials(self, blocks: List[Block]) -> None:
         """In a thermal step (CCX_THERMAL_PROCS) ccx 2.23 gives every element temperature DOFs,
         an expanded beam's or shell's nodes too, and stops on a singular matrix (exit 255, no
@@ -63370,6 +63468,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._read_steps(blocks)                # after the last planner that rewrites a step card
         self._plan_mass_scaling_factors(blocks)     # before every planner reading material names
         self._plan_solver_facts(blocks)         # after the step model and _plan_rigid
+        self._plan_gap_directions(blocks)       # after it: the steps ccx solves linearly
         self._plan_moved_starts(blocks)         # after it: the steps ccx solves linearly
         self._plan_s8r_strips(blocks)           # after it: its steps; before the final-type readers
         self._reset_emission()                  # (handle_step advances the step cursor)

@@ -27255,6 +27255,33 @@ def check_node_slave_reactions(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("gap_directions", "gap elements whose direction follows from the node positions (GAPUNI without cosines, GAPSPHER, "
+       "GAPCYL): a node on springs stops where Abaqus' clearance is used up")
+def check_gap_directions(ccx, env, tmp, shared):
+    # node 2 at (3, 4, 2) or (3, 4, 0), three springs of 100, loads F: 0.1 of clearance along (0.6, 0.8, 0) in or out
+    def deck(typ, card, z, f):
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", f"2, 3., 4., {z}", "*NSET, NSET=N2", "2", f"*ELEMENT, TYPE={typ}, ELSET=G", "1, 1, 2",
+            "*GAP, ELSET=G", card] + [f"*ELEMENT, TYPE=SPRING1, ELSET=S{d}\n1{d}, 2\n*SPRING, ELSET=S{d}\n{d}\n100."
+                                      for d in (1, 2, 3)] + [
+            "*BOUNDARY", "1, 1, 3", "*STEP, NLGEOM", "*STATIC", "0.25, 1.", "*CLOAD"] + [
+            f"2, {d + 1}, {x}" for d, x in enumerate(f)] + ["*NODE PRINT, NSET=N2", "U", "*END STEP", ""])
+    out, into = (30.0, 40.0, 5.0), (-30.0, -40.0, 5.0)
+    bad, worst = [], 0.0
+    runs = [("GAPUNI", "0.1", 0.0, into), ("GAPUNI", "0.1, 6., 8., 0.", 0.0, into), ("GAPSPHER", "5.1", 0.0, out),
+            ("GAPSPHER", "-4.9", 0.0, into), ("GAPCYL", "5.1, 0., 0., 1.", 2.0, out), ("GAPCYL", "-4.9, 0., 0., 2.", 2.0, into)]
+    for i, (typ, card, z, f) in enumerate(runs):
+        want = (math.copysign(0.06, f[0]), math.copysign(0.08, f[1]), 0.05)
+        got = shared["review_run"](deck(typ, card, z, f), f"gapdir_{i}", dat_displacements)
+        err = max(abs(a - b) for a, b in zip(got[2], want)) if got else math.inf
+        worst = max(worst, err)
+        if not err < 1e-6:
+            bad.append(f"{typ} {card}: {got and got[2]} for {want}")
+    print(f"{'FAIL' if bad else 'PASS'}  gap_directions ({len(runs)} gaps of 0.1 along (0.6, 0.8, 0)): largest deviation of the "
+          f"stopped node {worst:.1e} (0.5 of travel without the gap)" + (f"; {'; '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

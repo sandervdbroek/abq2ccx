@@ -690,6 +690,8 @@ TRANSLATED = {
                   "it, are written `TYPE=SURFACE TO SURFACE` with all pairs of the deck, or the card is left out, "
                   "warned ([compatibility](compatibility.md#clearance)); `CPSET` and a `TABULAR` list with one value "
                   "become `VALUE`",
+    "*GAP": "blank direction cosines written from the node positions (ccx: a gap that never closes); `GAPSPHER` / "
+            "`GAPCYL` get the clearance and direction their nodes give; one card and element set per direction.",
     "*GAP CONDUCTANCE": "a table against clearance becomes the closed-gap value for every pressure "
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card.",

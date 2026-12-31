@@ -19,6 +19,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Reactions that CalculiX prints as zero are warned of.** Where a contact surface given as a set
   of nodes on plane, shell, membrane, beam or truss elements is held by supports, CalculiX leaves
   the contact force out of the reactions there. The solution is right.
+* **Gap elements close where they should.** A gap element without direction cosines, for which
+  Abaqus takes the direction from its two nodes, never closed in CalculiX, without a message. The
+  converter now writes the direction. `GAPSPHER` and `GAPCYL` elements close at the right distance too.
 
 ### Details
 
@@ -29,6 +32,12 @@ entries. The GitHub release notes use the same section. A version with many chan
   the contact force out (0 for 3179 on an `S4` patch; right on `C3D8` and with an element-based
   slave). Warned where the deck asks for `RF` and a held DOF can carry the force; no reduced
   physics, as the solution is right. New check `node_slave_reactions`.
+* **`*GAP` directions.** Blank cosines are written from the node positions (`GAPUNI`), and `GAPSPHER`
+  and `GAPCYL` get the clearance and direction of Abaqus' definitions (inside for a positive
+  distance, outside for a negative one), one card and element set per direction; cosines of
+  another length than 1 are scaled. Six forms stop at the exact 0.1 instead of moving 0.5. Coincident
+  nodes give no direction (warned, reduced physics); so are gaps closed at the start in a step that
+  ccx solves linearly, where they could not open again. New check `gap_directions`.
 
 ## 1.9.0 (December 2026)
 
