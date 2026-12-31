@@ -11450,6 +11450,28 @@ def check_beam_u1_moved_support(ccx, env, tmp, shared):
     return failures + (0 if ok else 1)
 
 
+@check("beam_u1_released", "general-section beams released by *BOUNDARY, OP=NEW")
+def check_beam_u1_released(ccx, env, tmp, shared):
+    # the converter's knot beam for a shell or beam node whose rotational BC an OP=NEW takes away
+    # stopped ccx beside U1; both steps against beam theory: a cantilever propped at mid-length
+    # (and, in the second deck, its tip's rotation held), then free
+    failures = 0
+    tail = "*STEP\n*STATIC\n*CLOAD\n11, 2, 100.\nPRINT\n*STEP\n*STATIC\n*BOUNDARY, OP=NEW\n1, 1, 6\nPRINT\n"
+    ei, f = 2.1e10, 100.
+    free = f * 1000. ** 3 / (3 * ei)
+    for k, (what, bc, first) in enumerate((
+            ("propped at mid-length", "*BOUNDARY\n6, 2, 2\n", 7. * f * 500. ** 3 / (12. * ei)),
+            ("propped, its tip held from turning", "*BOUNDARY\n6, 2, 2\n11, 4, 6\n", 2. * f * 500. ** 3 / (15. * ei)))):
+        body, blocks = u1_displacements(ccx, env, tmp, f"u1_released_{k}", u1_cantilever_deck(tail, bc))
+        got = [b[11][1] for b in blocks] if blocks else []
+        ok = "TYPE=U1\n" in body and len(got) == 2 and all(abs(g / r - 1) < 1e-4 for g, r in zip(got, (first, free)))
+        print(f"{'PASS' if ok else 'FAIL'}  beam_u1_released ({what}, then released): tip "
+              + (", ".join(f"{g:.6g}" for g in got) or "none, ccx stopped")
+              + f" (beam theory {first:.6g}, {free:.6g})")
+        failures += 0 if ok else 1
+    return failures
+
+
 @check("coupling_shell_plate",
        "rigid coupling on shell nodes vs the same plate as solids under *Rigid Body")
 def check_coupling_shell_plate(ccx, env, tmp, shared):

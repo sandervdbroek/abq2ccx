@@ -5137,6 +5137,21 @@ def test_u1_refused_where_a_static_step_moves_its_nodes():
         assert "TYPE=U1\n" in body, (what, rep.text())
 
 
+def test_u1_node_released_by_op_new_gets_no_knot():
+    # a beam node whose rotational BC an OP=NEW takes away gets a knot beam (ccx keeps the old
+    # mean-rotation MPC); a U1 node has rotations of its own, and ccx stops on a B31 beside U1
+    deck = (U1_SPACE + "*Boundary\n1, 1, 6\n2, 2, 2\n*Step\n*Static\n*Cload\n3, 2, 100.\n*End Step\n"
+            "*Step\n*Static\n*Boundary, op=NEW\n1, 1, 6\n*End Step\n")
+    body, conv, rep = convert_str(deck)
+    assert "TYPE=U1\n" in body and "TYPE=B31" not in body and not conv.summary().knot_beams
+    assert "*BOUNDARY, OP=NEW" in body and not conv.reduced_physics
+    # an ordinary beam still gets it
+    rect = "*Beam Section, elset=B, material=M, section=RECT\n30., 30.\n0., 0., -1.\n*Material, name=M\n*Elastic\n2.1e5, 0.3\n"
+    head, rest = deck.split("*Beam General")
+    body, conv, _ = convert_str(head + rect + "*Boundary" + rest.split("*Boundary", 1)[1])
+    assert conv.summary().knot_beams == [1] or set(conv.summary().knot_beams) == {1}
+
+
 def test_u1_n1_projected_per_element_direction():
     # a frame in space: n1 (0, 0, 1) is normal to both members; a skew n1 is projected on
     # each element's normal plane, one card per direction

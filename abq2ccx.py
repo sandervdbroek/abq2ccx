@@ -53429,6 +53429,7 @@ class _Loads:
           step only gets a warning: the massless knot beams stop ccx's explicit solver."""
         if not self._rot_nodes:
             return
+        own = self._u1_nodes()      # (rotations of their own, which OP=NEW releases: no knots)
         planar = self._boundary_dofs([mkblock("BOUNDARY", data=self._planar_bc[1:])]) \
             if self._planar_bc else set()
         state = set(planar)                        # (node, DOF) pairs in effect
@@ -53480,8 +53481,10 @@ class _Loads:
                         "after it)")
                     dropped.append(k + 1)
                 else:
-                    removing.append(k + 1)
-                    knots |= (built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])
+                    broken = ((built & self._shell_nodes) | ((built - self._shell_nodes) & later[k])) - own
+                    if broken or not own:
+                        removing.append(k + 1)
+                    knots |= broken
             state = given[k] if new[k] else state | given[k]
             if procs[k] != "DYNAMIC":               # a *DYNAMIC step makes knots instead
                 built |= rotations(state)

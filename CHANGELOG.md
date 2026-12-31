@@ -17,6 +17,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   (`*BEAM GENERAL SECTION`) or with an I profile got grossly wrong displacements, without a
   message, where a static step prescribed a displacement or rotation other than zero, such as a
   support that settles. The converter no longer writes such beams that way.
+* **General-section beams with a support released in a later step** (`*BOUNDARY, OP=NEW`) stopped
+  CalculiX. They run now.
 
 ### Details
 
@@ -28,6 +30,11 @@ entries. The GitHub release notes use the same section. A version with many chan
   step, and motions that reach a beam node through a connector or a pre-tension cut. Motions `U1`
   has right (a rigid shift, a first node pulled along the axis, a `*BASE MOTION`) stay
   (`validate_with_ccx.py beam_u1_moved_support`).
+* **`U1` beams and `*BOUNDARY, OP=NEW`.** Where a later step released a DOF, the converter put a
+  knot beam on the `U1` nodes whose rotations were held, as on other beams; ccx stops on a `B31`
+  beside `U1` ("first thickness in node 1 of element 1 is zero"). `U1` nodes have rotations of
+  their own, which `OP=NEW` releases, and get no knot now
+  (`validate_with_ccx.py beam_u1_released`).
 
 ## 1.9.0 (December 2026)
 
