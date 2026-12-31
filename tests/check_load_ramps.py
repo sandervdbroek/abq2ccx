@@ -21,19 +21,21 @@ Each deck takes a mode from its seed, or the one --mode names, a comma-separated
     amp     loads on step-time and total-time amplitudes
     bc      prescribed displacements in between
     many    several names for one node set, element or face, and gravity both ways
-    new     OP=NEW and OP=MOD (not with amp: whether a load removed goes off along a ramp where
-            another one on an amplitude takes its place is not documented)
+    new     OP=NEW and OP=MOD (not with amp and several names for a face: how a load goes off where another
+            one on an amplitude takes its place has no form in ccx)
     freq    *FREQUENCY steps in between (not with many: a load that comes to another one then ramps
             both from 0; known, and the converter says so)
     buckle  *BUCKLE steps with a load of their own in between
     ssd     *FREQUENCY and *STEADY STATE DYNAMICS steps, the latter with a load of its own
+    mix     *BUCKLE and *FREQUENCY steps in between, by chance
     part    loads on sets of several cubes, which overlap (not with amp: ccx takes one amplitude per face)
     shell   separate S4 plates in place of the cubes
     turned  cubes turned by 45 degrees about x, where ccx's *FREQUENCY step divides by zero in the load
-            stiffness of a pressure: they get none before such a step
+            stiffness of a pressure: they get none before such a step, unless a *BUCKLE step, which empties
+            ccx's table, comes first; the pressures are then taken off right after it
     heat    the heat transfer decks (alone)
 A deck whose results differ counts as a failure unless the converter flagged it (reduced
-physics): those are listed.  Standard library only; it needs ccx ($CCX or an install that
+physics) or warned of the ramp: those are listed.  Standard library only; it needs ccx ($CCX or an install that
 abq2ccx --run finds), and does nothing without one.  60 decks take about 20 seconds; --time stops it.
 Exits 1 after a failure.  Decks that failed are kept in --keep DIR."""
 
@@ -53,7 +55,9 @@ CUBES, YOUNG = 5, 1e6
 MODES = ("", "amp", "bc", "amp,bc", "many", "new", "amp,many", "new,many", "amp,bc,many",
          "bc,new,many", "freq", "buckle", "heat", "ssd", "part", "part,new", "part,buckle", "shell", "shell,part",
          "shell,part,new", "shell,part,buckle", "shell,part,freq", "shell,ssd", "turned", "turned,freq", "turned,part,freq",
-         "new,buckle", "new,ssd", "part,new,buckle", "part,new,freq", "shell,part,new,buckle", "shell,part,new,ssd")
+         "new,buckle", "new,ssd", "part,new,buckle", "part,new,freq", "shell,part,new,buckle", "shell,part,new,ssd",
+         "amp,new", "amp,buckle", "amp,ssd", "amp,new,buckle", "amp,new,ssd", "amp,new,freq", "shell,amp,new,buckle",
+         "new,mix", "amp,new,mix", "turned,new,mix", "turned,amp,new,mix")
 # name: (points, on total time)
 AMPLITUDES = {"AS1": ([(0, 0), (0.5, 1), (1, 0.7)], False), "AS2": ([(0, 1), (1, 0.4), (2, 2)], False),
               "AT1": ([(0, 0), (4, 4)], True), "AT2": ([(0, 0.5), (1.5, 2), (2.5, -1)], True)}
@@ -189,21 +193,24 @@ def mechanical(rng, mode, uz):
     loads, held, want = {}, {}, {}
     total, end, number = 0.0, [0.0] * CUBES, 0
     pick = lambda: rng.choice([None, None] + list(AMPLITUDES)) if "amp" in mode else None
-    steps = rng.randint(3, 4)
-    kind = next((x for x in ("freq", "buckle", "ssd") if x in mode), "")
+    steps = rng.randint(3, 5 if "amp" in mode or "mix" in mode else 4)     # (loads carried over several steps)
+    kind = next((x for x in ("freq", "buckle", "ssd", "mix") if x in mode), "")
     before = {step for step in range(1, steps) if kind and rng.random() < 0.5}     # (an eigenvalue step comes first)
     if kind and "turned" in mode:
         before = before or {steps - 1}
+    kinds = {x: rng.choice(["freq", "buckle"]) if kind == "mix" else kind for x in sorted(before)}
     for step in range(steps):
         number += 1
         period = rng.choice([1.0, 0.5, 2.0])
         eigen = step in before
-        # (no pressure on turned cubes until the last *FREQUENCY step: ccx divides by zero there)
-        dry = range(CUBES) if "turned" in mode and any(x > step for x in before) else ()
+        # (no pressure on turned cubes with a *FREQUENCY step still to come: ccx divides by zero there)
+        ahead = [kinds[x] for x in sorted(before) if x > step]
+        dry = range(CUBES) if "turned" in mode and ahead and ahead[0] == "freq" else ()
+        clear = dry and any(k[2] in ("P", "P2") for k in loads)
         if eigen:
             own = ["*DLOAD", rng.choice([f"{rng.randint(1, CUBES)}, {'P' if 'shell' in mode else 'P2'}, 1.",
                                          f"EL{rng.randrange(CUBES)}, GRAV, 1., 0., 0., 1."])]
-            out += ["*STEP"] + (["*BUCKLE", "1"] + own if kind == "buckle" else ["*FREQUENCY", "1"]) + ["*END STEP"]
+            out += ["*STEP"] + (["*BUCKLE", "1"] + own if kinds[step] == "buckle" else ["*FREQUENCY", "1"]) + ["*END STEP"]
             if kind == "ssd":
                 number += 1
                 out += ["*STEP", "*STEADY STATE DYNAMICS", "1., 2., 2"] + own + ["*END STEP"]
@@ -220,11 +227,12 @@ def mechanical(rng, mode, uz):
                 cards.append(["*BOUNDARY" + (f", AMPLITUDE={a}" if a else ""), f"TOP{c}, 3, 3, {v}"])
                 held[c] = Load(c, v, a, end[c])
         for kw in ("CLOAD", "DLOAD", "DSLOAD"):
-            if rng.random() < 0.35:
+            forced = clear and kw != "CLOAD"
+            if rng.random() < 0.35 and not forced:
                 continue
             op = rng.choice(["", "", ", OP=MOD", ", OP=NEW"]) if "new" in mode else ""
-            if eigen and kw == "CLOAD":         # (one taken off right after such a step goes at once: known)
-                op = ""
+            # (a *CLOAD taken off right after an eigenvalue step or from a total-time amplitude goes at once: known)
+            op = ", OP=NEW" if forced else "" if kw == "CLOAD" and (eigen or "amp" in mode) else op
             if op == ", OP=NEW":
                 removed.update((k, loads.pop(k)) for k in list(loads) if k[0] == kw)
                 cards.append([f"*{kw}{op}"])
@@ -314,7 +322,7 @@ def run(ccx, env, text, tmp):
     src, inp = os.path.join(tmp, "random.inp"), os.path.join(tmp, "job.inp")
     with open(src, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    _, conv = V.convert(src, inp)
+    rep, conv = V.convert(src, inp)
     d, status, _ = V.run_ccx(ccx, env, inp, 120)
     got, dat = {}, os.path.join(d, "job.dat")
     step = increment = 0
@@ -334,7 +342,10 @@ def run(ccx, env, text, tmp):
     shutil.rmtree(d, ignore_errors=True)
     # (what a *BUCKLE step leaves out does not bear on the steps after it)
     # (nor does its factor, which can come out as NaN under a load that does not buckle the model)
-    return got, [x for x in conv.reduced_physics if "load stiffness" not in x], status in ("solved", "nonfinite")
+    red = [x for x in conv.reduced_physics if "load stiffness" not in x]
+    said = " ".join(rep.text().split())
+    red += [x for x in ("Abaqus ramps down over the step. In ccx", "ccx starts the ramps of") if x in said]
+    return got, red, status in ("solved", "nonfinite")
 
 
 def main():
@@ -385,7 +396,7 @@ def main():
                 os.makedirs(args.keep, exist_ok=True)
                 with open(os.path.join(args.keep, f"ramps_{seed}.inp"), "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(text)
-    print(f"{n} decks: {n - silent - flagged} right in every increment, {flagged} differ and are flagged, "
+    print(f"{n} decks: {n - silent - flagged} right in every increment, {flagged} differ and are flagged or warned of, "
           f"{silent} differ without a word ({monotonic() - began:.0f} s)")
     return 1 if silent else 0
 

@@ -42379,6 +42379,58 @@ def test_ramp_amplitude_avoids_the_decks_names():
     assert body.count("NAME=ABQ2CCX_RAMP\n") == 1 and _amplitude_of(body, "E1, P6, 4.", 3) == "0., 0.25, 1., 1."
 
 
+BUCKLE_P5 = "*Step\n*Buckle\n1\n*Dload\n2, P5, 1.\n*End Step\n"
+
+
+def test_ramps_of_loads_on_total_time_start_from_their_value_once():
+    # a TIME=TOTAL TIME load carried over several steps: its value at the end is the size times the amplitude there,
+    # not times that of every step on the way (PR 100's review 3: 6 for 3)
+    tt = BAR3 + "*Amplitude, name=TT, time=TOTAL TIME\n0., 0., 10., 10.\n"
+    before = ("*Dload, amplitude=TT\nE1, P6, 1.\n", "*Dload\n3, P4, 2.\n", "*Dload\n3, P4, 4.\n", BUCKLE_P5)
+    body = convert_str(tt + _load_steps(*before, "*Dload, op=NEW\n3, P4, 4.\n"))[0]
+    assert _amplitude_of(body, "E1, P6, 3.", 5) == "0., 1., 1., 0."
+    body = convert_str(tt + _load_steps(*(x.replace("2, P5", "1, P3") for x in before), "*Dload\nE1, P6, 5.\n"))[0]
+    assert _amplitude_of(body, "E1, P6, 5.", 5) == "0., 0.6, 1., 1."
+    # one taken off without an eigenvalue step before: ccx leaves it on its amplitude, at 0
+    body = convert_str(tt + _load_steps(*before[:3], "*Dload, op=NEW\n3, P4, 4.\n"))[0]
+    assert _amplitude_of(body, "E1, P6, 3.", 4) == "0., 1., 1., 0."
+
+
+def test_a_load_taken_off_and_given_again_later_ramps_down():
+    # the later step's zero line took the place of the ramp down
+    body, _, rep = convert_str(BAR3 + _load_steps("*Dload\nE1, P6, 4.\n3, P4, 8.\n", BUCKLE_P5, "*Dload, op=NEW\n2, P5, 2.\n",
+                                                  "*Dload\nE1, P6, 2.\n2, P5, 4.\n"))
+    three = body.split("*STEP")[3]
+    assert _amplitude_of(body, "E1, P6, 4.", 3) == _amplitude_of(body, "3, P4, 8.", 3) == "0., 1., 1., 0."
+    assert "E1, P6, 0." not in three and "takes off" not in rep.text().replace("one that the step takes off", "")
+
+
+def test_no_ramp_down_on_a_face_ccx_divides_by_zero_on():
+    # a load taken off stays in ccx's table at 0, where a face at 45 degrees about x stops a later *FREQUENCY step
+    bars = ("*Node\n" + "".join(f"{10 * b + k}, {3 * b + x}, {y - z}, {y + z}\n" for b in (0, 1) for k, (x, y, z) in enumerate(
+        [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 1)) +
+        "*Element, type=C3D8, elset=ALL\n1, 1, 2, 3, 4, 5, 6, 7, 8\n2, 11, 12, 13, 14, 15, 16, 17, 18\n*Solid section, elset=ALL, material=M\n"
+        "*Material, name=M\n*Elastic\n1000., 0.\n{}*Density\n1.\n*Boundary\n1, 1, 3\n2, 1, 3\n3, 1, 3\n11, 1, 3\n12, 1, 3\n13, 1, 3\n")
+    buckle = "*Step\n*Buckle\n1\n*Dload\n2, BX, 1.\n*End Step\n"
+    freq = "*Step\n*Frequency\n2\n*End Step\n"
+    steps = ("*Dload\n1, P2, 4.\n", buckle, "*Dload, op=NEW\n2, BX, 2.\n")
+    body, conv, rep = convert_str(bars.format("") + _load_steps(*steps, freq))
+    assert "1, P2," not in body.split("*STEP")[3] and "Step 3 takes off 1 distributed load(s)" in " ".join(rep.text().split())
+    assert not any("taken off" in x for x in conv.reduced_physics)          # (elastic: the end is right)
+    # no *FREQUENCY step, or a *BUCKLE step that empties the table before it: the ramp
+    for more in ((), (buckle, "*Dload\n2, BX, 3.\n", freq)):
+        body, _, rep = convert_str(bars.format("") + _load_steps(*steps, *more))
+        assert _amplitude_of(body, "1, P2, 4.", 3) == "0., 1., 1., 0." and "takes off 1" not in " ".join(rep.text().split())
+
+
+def test_a_load_replaced_on_an_amplitude_is_warned_of():
+    # one amplitude per face: the old load goes at once where another set's load on an amplitude takes its face
+    deck = BAR3 + _load_steps("*Dload\nE1, P6, 4.\n", BUCKLE_P5, "*Dload, op=NEW, amplitude=A\nALL, P6, 2.\n")
+    assert "another load of this step on an amplitude takes its place" in " ".join(convert_str(deck)[2].text().split())
+    # not where the load itself goes on along an amplitude
+    assert "takes its place" not in " ".join(convert_str(deck.replace("ALL, P6, 2.", "E1, P6, 2."))[2].text().split())
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

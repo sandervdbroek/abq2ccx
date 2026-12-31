@@ -46,7 +46,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `*CLOAD`s only. The same goes for a pressure on a
   face at 45 degrees about x that a `*FREQUENCY` step precedes, where a zero line would stop ccx.
   What is left is warned, and flagged where the end results depend on the way there: a load whose old value the
-  converter cannot work out, films and radiation conditions after such steps, cavity radiation. Decks whose loads
+  converter cannot work out, a load whose place another one on an amplitude takes, a pressure taken off a face at
+  45 degrees about x with a `*FREQUENCY` step to come, films and radiation conditions after such steps, cavity radiation. Decks whose loads
   keep their places, or whose later steps are linear, are written as before. Check `later_load_ramps`.
 * **`*FILM` / `*RADIATE` between two load cards** — `loadaddt.f` sorts its entry in without moving the marks
   (`idefload`) of the faces the step has loaded, so a second `*DLOAD` / `*DFLUX` line on a face replaced the
@@ -68,8 +69,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   card, which takes the earlier steps' loads off. The missing Stefan-Boltzmann constant is
   warned of and flagged.
 * **`tests/check_load_ramps.py`** compares random load histories with a hand model of Abaqus' load
-  rules in every increment, not only at the end of a step (docs/testing.md). Of 320 decks 1.9.0
-  gives 226 wrong without a word, this version none.
+  rules in every increment, not only at the end of a step (docs/testing.md). Of 344 decks 1.9.0
+  gives 221 wrong without a word, this version none.
 
 ## 1.9.0 (December 2026)
 

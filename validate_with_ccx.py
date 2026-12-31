@@ -27893,7 +27893,11 @@ def check_later_load_ramps(ccx, env, tmp, shared):
              [7.5e-6, 5e-6, 2.5e-6, 0.0]),
             ("gravity after a *STEADY STATE DYNAMICS step", quarter(step.format(", NLGEOM", "E2, GRAV, 4., 0., 0., 1.")) +
              "*STEP\n*FREQUENCY\n3\n*END STEP\n*STEP\n*STEADY STATE DYNAMICS\n1., 2., 2\n*DLOAD\nE2, P2, 1.\n*END STEP\n" +
-             quarter(step.format(", NLGEOM", "E1, GRAV, 2., 0., 0., 1.")), [0.25e-6, 0.5e-6, 0.75e-6, 1e-6])):
+             quarter(step.format(", NLGEOM", "E1, GRAV, 2., 0., 0., 1.")), [0.25e-6, 0.5e-6, 0.75e-6, 1e-6]),
+            ("a load on total time over two steps, taken off after a *BUCKLE step", "*AMPLITUDE, NAME=TT, TIME=TOTAL TIME\n"
+             "0., 0., 10., 20.\n" + quarter(step.format(", NLGEOM", "E1, P2, 1.")).replace("*DLOAD", "*DLOAD, AMPLITUDE=TT") +
+             quarter(step.format(", NLGEOM", "E2, P2, 2.")) + "*STEP\n*BUCKLE\n2\n*DLOAD\nE2, P2, 1.\n*END STEP\n" +
+             quarter(step.format(", NLGEOM", "E2, P2, 2.")).replace("*DLOAD", "*DLOAD, OP=NEW"), [-3e-6, -2e-6, -1e-6, 0.0])):
         got = review_run(unit + deck, "later_load_ramps_eigen", tops(5))
         failures += same(tag, "uz in each increment", got and got[-4:], ref, 1e-9)
     # three plates of one shell set, the middle one loaded first (half of the pressure's zero lines was missing), and a
