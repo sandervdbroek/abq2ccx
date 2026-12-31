@@ -42129,6 +42129,29 @@ def test_contact_pair_without_interaction_gets_the_default():
     assert "INTERACTION=NOPE" in body and "no *SURFACE INTERACTION of that name" in " ".join(rep.text().split())
 
 
+def test_node_based_slave_reactions_are_warned():
+    # ccx's RF at held nodes of a node-based slave surface leaves the contact force out on the elements it
+    # expands, not on solids (validate_with_ccx node_slave_reactions)
+    deck = ("*Node\n1,0.,0.\n2,1.,0.\n3,1.,1.\n4,0.,1.\n11,0.2,1.\n12,0.8,1.\n13,0.8,2.\n14,0.2,2.\n"
+            "*Element, type=CPS4, elset=LOW\n1,1,2,3,4\n*Element, type=CPS4, elset=UP\n2,11,12,13,14\n"
+            "*Solid Section, elset=LOW, material=M\n1.\n*Solid Section, elset=UP, material=M\n1.\n"
+            "*Material, name=M\n*Elastic\n1e4, 0.3\n*Nset, nset=SN\n11, 12\n*Surface, name=MS\nLOW, S3\n"
+            "*Surface, name=SS, type=NODE\nSN, 1.\n*Surface Interaction, name=I\n*Contact Pair, interaction=I\n"
+            "SS, MS\n*Boundary\n1, 1, 2\n2, 1, 2\nSN, 1, 1\n*Step\n*Static\n*Boundary\n{held}, 2, 2, -0.01\n"
+            "*Node Print, nset=SN\nRF\n*End Step\n")
+    said = "of a node-based contact slave surface: ccx's RF leaves out the contact force"
+
+    def warned(text):
+        _, conv, rep = convert_str(text)
+        assert not conv.reduced_physics
+        return said in " ".join(rep.text().split())
+    held = deck.format(held="SN")
+    assert warned(held)
+    assert not warned(deck.format(held="13"))           # held along the face alone: no contact force there
+    assert warned(deck.format(held="13").replace("name=I\n*Contact", "name=I\n*Friction\n0.3,\n*Contact"))
+    assert not warned(held.replace("type=NODE\nSN, 1.", "type=ELEMENT\nUP, S1"))
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

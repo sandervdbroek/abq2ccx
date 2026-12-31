@@ -55502,6 +55502,72 @@ class _Output:
                              f"the totals of sets holding them miss it. The solution is not affected.",
                              once=True)
 
+    def _warn_node_slave_reactions(self, blocks: List[Block]) -> None:
+        """Warn, where the deck asks for RF, of held nodes of a node-based contact slave surface on
+        elements ccx expands (plane, axisymmetric, shell, membrane, beam, truss): ccx's RF there leaves
+        the contact force out.  Probed on 2.23 and 2.24, a held patch pressed into a block: RF 0 for
+        3179 (S4, S4R, M3D4), 3077 (S8R), 1579 (B31, T3D2), 1535 (CPS4, CPE4), the block's
+        reaction right; right as well on C3D8, on a quadratic membrane written as solids (_qmem) and
+        with an element-based slave.  Not where the held DOFs are square to every master face and the
+        pair has no friction: no contact force acts along them."""
+        pairs = [(b, r) for b in blocks if b.keyword == "CONTACT PAIR" and not b.has("TIED")
+                 for r in map(trimmed_fields, merged_data_records(b)) if len(r) > 1]
+        pairs = [(b, r) for b, r in pairs if self._is_node_surface(r[0]) != self._is_node_surface(r[1])]
+        if not pairs:
+            return
+        expanded, solid = set(), set()
+        for e, (t, conn) in self.geom.elements.items():
+            c = ccx_type(t)
+            if c.startswith("C3D"):
+                solid.update(conn)
+            elif (c in SHELL_TYPES or c in BEAM_TYPES or c.startswith(("M3D", "CPS", "CPE", "CAX"))) and \
+                    e not in self._qmem:
+                expanded.update(conn)
+        fixed: Dict[int, set] = {}
+        for b in blocks:
+            if b.keyword == "BOUNDARY" and id(b) not in self.steps.lc2:
+                for ns, ds, _m in self._bc_records(b):
+                    for n in ns:
+                        fixed.setdefault(n, set()).update({1, 2, 3} & set(ds))
+        rubs, si = set(), ""
+        for b in blocks:
+            if b.keyword == "SURFACE INTERACTION":
+                si = b.uparam("NAME")
+            elif b.keyword == "FRICTION":
+                rubs.add(si)
+        hit: List[int] = []
+        for b, r in pairs:
+            slave, master = r[:2] if self._is_node_surface(r[0]) else (r[1], r[0])
+            along = {1, 2, 3} if b.uparam("INTERACTION") in rubs else self._surface_normal_dofs(master)
+            hit += [n for n in self._contact_nodes(slave) if n in expanded and n not in solid and
+                    fixed.get(n, set()) & ({1, 2, 3} if n in self._transformed else along)]
+        if hit:
+            hit = sorted(set(hit))
+            with self.report.about(pairs[0][0]):
+                self.report.warn(f"RF at held node(s) {', '.join(map(str, hit[:8]))}{' ...' if len(hit) > 8 else ''} "
+                                 f"of a node-based contact slave surface: ccx's RF leaves out the contact force "
+                                 f"on such nodes of plane, axisymmetric, shell, membrane, beam and truss elements "
+                                 f"(probed: 0 for 3179). The solution and the contact force are not affected. Read "
+                                 f"the force at the supports of the other body, or make the slave an "
+                                 f"element-based surface.", once=True)
+
+    def _surface_normal_dofs(self, name: str) -> set:
+        """The global directions (1-3) along which some face of element surface ``name`` has a normal
+        component; all where a face cannot be measured."""
+        out: set = set()
+        for token, face in (self.surfaces.get(name.strip().upper()) or ("", ()))[1]:
+            for e in self._resolve_elements(token):
+                q = self._face_points(e, face) if e in self.geom.elements else []
+                if len(q) == 2:
+                    v = vsub(q[1], q[0])
+                    n = (v[1], -v[0], 0.0)
+                elif len(q) > 2:
+                    n = vcross(vsub(q[1], q[0]), vsub(q[-1], q[0]))
+                else:
+                    return {1, 2, 3}
+                out |= {d + 1 for d in range(3) if abs(n[d]) > 1e-6 * vnorm(n)}
+        return out or {1, 2, 3}
+
     def _deck_constraint_terms(self, blocks: List[Block]) -> List[Tuple[str, set, set]]:
         """(what, its (node, DOF) terms, those where ccx's RF leaves out what it carries) of each
         constraint of the deck whose force ccx's RF at a held node leaves out (a *TIE's and an
@@ -56456,6 +56522,7 @@ class _Output:
                 for r in merged_data_records(b) if r and r[0].strip()
                 for n in self._resolve_nodes(r[0].strip())}
         self._warn_partial_reactions(blocks, held)
+        self._warn_node_slave_reactions(blocks)
         if not (self._rf_ties or self._embed_rows or self._rf_lost):
             return
         ties, carried = self._rf_tie_map()

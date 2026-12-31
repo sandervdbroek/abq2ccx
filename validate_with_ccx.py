@@ -27221,6 +27221,40 @@ def check_contact_pair_no_interaction(ccx, env, tmp, shared):
     return 0 if ok else 1
 
 
+@check("node_slave_reactions", "RF at the held nodes of a node-based contact slave surface: ccx prints 0 on an S4 patch "
+       "pressed into a block (warned), the block's reaction on a C3D8 one and with an element-based slave")
+def check_node_slave_reactions(ccx, env, tmp, shared):
+    def deck(typ, nodal):
+        z = (1.0, 1.5) if typ == "C3D8" else (1.0,) if nodal else (1.1,)        # (the shell's face touches)
+        plate = [f"{9 + 4 * k + j}, {x}, {y}, {h}" for k, h in enumerate(z)
+                 for j, (x, y) in enumerate(((0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)))]
+        return "\n".join([
+            "*NODE", "1, 0., 0., 0.", "2, 1., 0., 0.", "3, 1., 1., 0.", "4, 0., 1., 0.", "5, 0., 0., 1.", "6, 1., 0., 1.",
+            "7, 1., 1., 1.", "8, 0., 1., 1."] + plate + [
+            "*ELEMENT, TYPE=C3D8, ELSET=LOW", "1, 1, 2, 3, 4, 5, 6, 7, 8", f"*ELEMENT, TYPE={typ}, ELSET=UP",
+            "2, " + ", ".join(str(9 + i) for i in range(4 * len(z))), "*SOLID SECTION, ELSET=LOW, MATERIAL=M",
+            "*SHELL SECTION, ELSET=UP, MATERIAL=M\n0.2" if typ == "S4" else "*SOLID SECTION, ELSET=UP, MATERIAL=M",
+            "*MATERIAL, NAME=M", "*ELASTIC", "1E5, 0.3", "*NSET, NSET=BOT", "1, 2, 3, 4", "*NSET, NSET=SN", "9, 10, 11, 12",
+            "*SURFACE, NAME=MS", "LOW, S2", "*SURFACE, NAME=SS" + (", TYPE=NODE\nSN, 1." if nodal else
+                                                                  "\nUP, SNEG" if typ == "S4" else "\nUP, S1"),
+            "*SURFACE INTERACTION, NAME=I", "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR", "1E6,",
+            "*CONTACT PAIR, INTERACTION=I, TYPE=NODE TO SURFACE", "SS, MS", "*BOUNDARY", "BOT, 1, 3", "SN, 1, 2",
+            "*STEP, NLGEOM", "*STATIC", "*BOUNDARY", "SN, 3, 3, -0.01", "*NODE PRINT, NSET=BOT, TOTALS=ONLY", "RF",
+            "*NODE PRINT, NSET=SN, TOTALS=ONLY", "RF", "*END STEP", ""])
+    got = {k: shared["review_run"](deck(*k), f"nodeslave_{k[0]}_{k[1]}", lambda dat: [t[2] for t in dat_totals(dat)[-2:]])
+           for k in (("S4", True), ("S4", False), ("C3D8", True))}
+    src = os.path.join(tmp, "nodeslave_w_src.inp")
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(deck("S4", True))
+    warned = "node-based contact slave" in " ".join(convert(src, os.path.join(tmp, "nodeslave_w.inp"))[0].text().split())
+    ok = warned and all(got.values()) and all(v[0] > 100.0 for v in got.values()) and \
+        abs(got["S4", True][1]) < 1e-6 and all(abs(sum(got[k])) < 1e-4 * got[k][0] for k in (("S4", False), ("C3D8", True)))
+    print(f"{'PASS' if ok else 'FAIL'}  node_slave_reactions (block's reaction, RF at the held slave): " + "; ".join(
+        f"{t} {'node' if n else 'element'}-based {v and [float(format(x, '.5g')) for x in v]}" for (t, n), v in got.items())
+        + f"; the first {'' if warned else 'NOT '}warned")
+    return 0 if ok else 1
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):

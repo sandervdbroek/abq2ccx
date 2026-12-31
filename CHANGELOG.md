@@ -16,12 +16,19 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **Contact pairs without an interaction run.** Abaqus/Explicit allows a contact pair that names no
   interaction and then uses hard contact without friction. CalculiX stopped on it; the converter
   now adds that interaction.
+* **Reactions that CalculiX prints as zero are warned of.** Where a contact surface given as a set
+  of nodes on plane, shell, membrane, beam or truss elements is held by supports, CalculiX leaves
+  the contact force out of the reactions there. The solution is right.
 
 ### Details
 
 * **`*CONTACT PAIR` without `INTERACTION`.** A `*SURFACE INTERACTION` with hard contact is written
   before the first step and named on the pair (a note says so); a name the deck does not define,
   on which both programs stop, is warned of. New check `contact_pair_no_interaction`.
+* **RF at held nodes of a node-based slave surface.** On elements that ccx expands, its `RF` leaves
+  the contact force out (0 for 3179 on an `S4` patch; right on `C3D8` and with an element-based
+  slave). Warned where the deck asks for `RF` and a held DOF can carry the force; no reduced
+  physics, as the solution is right. New check `node_slave_reactions`.
 
 ## 1.9.0 (December 2026)
 
