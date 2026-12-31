@@ -67959,7 +67959,8 @@ def displacement_normalized(mode: Dict[int, Vec]) -> Dict[int, Vec]:
 
 
 def _deck_steps(path: str) -> Optional[dict]:
-    """What the results digest reads from a ccx deck: per step its procedure and the DOFs
+    """What the results digest reads from a ccx deck: per step its procedure, whether it has
+    PERTURBATION, and the DOFs
     1-3 that the *BOUNDARY cards in effect hold (bc_steps; not at a ROT NODE, whose DOFs are
     rotations: a *RIGID BODY's, or one the converter's comment names for a rigid constraint
     written as linear equations, _linear_rigid_lines), at each node (``held``) and per target node set or node
@@ -67980,6 +67981,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     axi = False                                      # an element of an axisymmetric model
     beam_sections: List[Tuple[str, str]] = []
     procedures: List[Optional[str]] = []             # per *STEP
+    perturbed: List[bool] = []
     bc_cards: List[Block] = []                       # *STEP, *END STEP, *BOUNDARY: bc_steps
     given: Dict[int, List[Tuple[Tuple[str, int, int], bool]]] = {}   # a *BOUNDARY's lines
     rot: set = set()
@@ -68013,6 +68015,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                     beam_sections.append((ename, (params.get("SECTION") or "").strip().upper()))
                 elif kw == "STEP":              # one before *END STEP replaces the open one
                     procedures[len(procedures) - in_step:] = [None]
+                    perturbed[len(procedures) - 1:] = ["PERTURBATION" in params]
                     in_step = 1
                 elif kw == "END STEP":
                     in_step = 0
@@ -68079,7 +68082,7 @@ def _deck_steps(path: str) -> Optional[dict]:
     rows = {e: B32R_PRINT_ROWS[sec] for name, sec in beam_sections if sec in B32R_PRINT_ROWS
             for e in members(name, elsets) if e in b32r}
     steps = []
-    for proc, active in zip(procedures, bc_steps(bc_cards, lambda b: given[id(b)])):
+    for proc, pert, active in zip(procedures, perturbed, bc_steps(bc_cards, lambda b: given[id(b)])):
         held: Dict[int, set] = {}
         targets: "OrderedDict[str, Dict[int, set]]" = OrderedDict()
         for tgt, d1, d2 in active:
@@ -68088,7 +68091,7 @@ def _deck_steps(path: str) -> Optional[dict]:
                 if n not in rot:
                     targets.setdefault(tgt, {}).setdefault(n, set()).update(dofs)
                     held.setdefault(n, set()).update(dofs)
-        steps.append({"procedure": proc, "held": held, "targets": targets})
+        steps.append({"procedure": proc, "perturbation": pert, "held": held, "targets": targets})
     return {"steps": steps, "max_node": max_node, "members": members,
             "transformed": {n for s in transforms for n in members(s)}, "rows": rows, "axi": axi,
             "size": math.dist(low, high) if max_node and low[0] <= high[0] else 0.0,
@@ -68292,6 +68295,27 @@ def buckle_factor_warning(factors: Sequence[float]) -> Optional[str]:
             f"the last number on the *BUCKLE data line." + (f" And {why}" if why else ""))
 
 
+def unstable_preload_warning(eigenvalues: Sequence[float], info: Optional[dict]) -> Optional[str]:
+    """The digest's warning on the ``eigenvalues`` (rad^2/time^2) of a *FREQUENCY step (``info``:
+    its _deck_steps entry), or None.  ccx gives a mode with a negative one the frequency 0, like a
+    rigid-body mode's.  Without PERTURBATION no preload enters, so a negative one is round-off.
+    With it, a preload above a buckling load makes one; a rigid-body mode's round-off differs in
+    size: 6e4 times below the next mode at least on the free models probed (a column 13 %
+    above its buckling load: 200 times).  A model with no support at all may list its six
+    rigid-body modes alone, which tell nothing."""
+    low = min(eigenvalues, default=0.0)
+    if low >= 0 or not info or not info["perturbation"] or not info["held"] and len(eigenvalues) <= 6:
+        return None
+    if min((x for x in eigenvalues if x > -low), default=0.0) > -1e4 * low:
+        return None
+    modes = [str(k) for k, x in enumerate(eigenvalues, 1) if x < 1e-4 * low]
+    return (f"mode{'s' if len(modes) > 1 else ''} {', '.join(modes)}, shown with the frequency 0, "
+            f"ha{'ve' if len(modes) > 1 else 's'} a negative eigenvalue ({low:.4g} rad^2/time^2): the "
+            f"load of the steps before is above a buckling load, so the model is unstable and does not "
+            f"vibrate in {'these modes' if len(modes) > 1 else 'this mode'}. Only if the model can "
+            f"still move freely can it be the round-off of a rigid-body mode.")
+
+
 # The steps without inertia, where a part that nothing holds has no equilibrium position (in a
 # *DYNAMIC or *MODAL DYNAMIC step it flies off, as it should)
 _QUASI_STATIC_PROCS = ("STATIC", "VISCO", "COUPLED TEMPERATURE-DISPLACEMENT",
@@ -68334,7 +68358,8 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
     """A digest of each step of a solved ccx job (its path without the extension), from what
     ``job.frd`` and ``job.dat`` hold, to compare with the Abaqus results:
 
-    * a *FREQUENCY step: ``frequencies`` (cycles/time); a *BUCKLE step:
+    * a *FREQUENCY step: ``frequencies`` (cycles/time), and a ``warning`` where one is 0 for a
+      negative eigenvalue (unstable_preload_warning); a *BUCKLE step:
       ``buckling_factors``, and a ``warning`` where they may not be the lowest
       (buckle_factor_warning); both from the .dat's tables;
     * any other step, at its last increment: ``time`` (the total time, as ccx writes it); a
@@ -68393,6 +68418,9 @@ def ccx_results_digest(job: str, instances: Sequence[dict] = (),
         if proc == "FREQUENCY" or (not proc and eigen):
             if eigen:
                 entry["frequencies"] = [r[3] for r in eigen if len(r) == 5]
+                warning = unstable_preload_warning([r[1] for r in eigen if len(r) == 5], info)
+                if warning:
+                    entry["warning"] = warning
         elif proc == "BUCKLE" or (not proc and buckle):
             if buckle:
                 entry["buckling_factors"] = [r[1] for r in buckle if len(r) == 2]

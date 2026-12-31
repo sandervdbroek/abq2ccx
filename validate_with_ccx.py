@@ -27792,6 +27792,39 @@ def check_unheld_model(ccx, env, tmp, shared):
     return failures
 
 
+@check("unstable_preload", "the --run digest says that a frequency of 0 after a preload above the buckling load is a negative "
+       "eigenvalue; not below that load, nor for the rigid-body modes of a body set free")
+def check_unstable_preload(ccx, env, tmp, shared):
+    # a clamped column of 20 C3D8 (E 1000, 10 x 1 x 1), whose axial load buckles it at 2.7
+    nodes = [(4 * i + k + 1, i * 0.5, y, z) for i in range(21) for k, (y, z) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))]
+    mesh = ("*NODE, NSET=ALL\n" + "".join(f"{n}, {x}, {y}, {z}\n" for n, x, y, z in nodes) + "*ELEMENT, TYPE=C3D8, ELSET=E\n"
+            + "".join(f"{i + 1}, " + ", ".join(str(4 * i + k) for k in (1, 5, 6, 2, 4, 8, 7, 3)) + "\n" for i in range(20))
+            + "*NSET, NSET=ROOT\n1, 2, 3, 4\n*NSET, NSET=END\n81, 82, 83, 84\n*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+              "*MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n1.\n")
+    failures = 0
+    for tag, load, free, unstable in (("a column under half its buckling load", 1.35, False, False),
+                                      ("a column under 2.5 times its buckling load", 7.0, False, True),
+                                      ("a column set free after an unloaded step", 0.0, True, False)):
+        bc = "*BOUNDARY\nROOT, 1, 3\n"
+        deck = (mesh + ("" if free else bc) + "*STEP, NLGEOM\n*STATIC\n1., 1.\n" + (bc if free else "")
+                + f"*CLOAD\nEND, 1, {-load / 4}\n*END STEP\n*STEP, PERTURBATION\n*FREQUENCY\n8\n"
+                + ("*BOUNDARY, OP=NEW\n" if free else "") + "*END STEP\n")
+        src, inp = os.path.join(tmp, "unstable_src.inp"), os.path.join(tmp, "unstable.inp")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(deck)
+        rep, conv = convert(src, inp)
+        d, status, _out = run_ccx(ccx, env, inp)
+        dg = A.ccx_results_digest(os.path.join(d, "job"), rep.instances, conv.model_labels) if status == "solved" else []
+        shutil.rmtree(d, ignore_errors=True)
+        f = dg[-1].get("frequencies", []) if dg else []
+        said = dg[-1].get("warning", "") if dg else ""
+        ok = len(f) >= 8 and said.startswith("modes 1, 2, shown with the frequency 0") == unstable == bool(said)
+        print(f"{'PASS' if ok else 'FAIL'}  unstable_preload ({tag}): {status}, frequencies "
+              f"{', '.join(f'{x:.3g}' for x in f[:4])}, ...; {'negative eigenvalues said' if said else 'no warning'}")
+        failures += not ok
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

@@ -16,6 +16,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`--run` warns of a model that is not held.** CalculiX solves a model without supports, or
   with a part that can still move or turn, as if nothing were wrong, and `--run` called it
   solved. The digest now says that the displacements of such a step mean nothing.
+* **`--run` tells an unstable model from a rigid-body mode.** Where the load before a
+  `*FREQUENCY` step is above the buckling load, the digest showed frequencies of 0 and nothing
+  more. It now says that the model is unstable.
 
 ### Details
 
@@ -26,6 +29,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   on strips 1e6 times as long as thick, models in micrometres), over 1e11 times on those without a
   hold. Parts carried by a prescribed motion and dynamic steps are left alone. The exit code
   stays 0.
+* **Negative eigenvalues.** ccx writes the frequency 0 for a mode with a negative eigenvalue, as for
+  a rigid-body mode (a column 13 % above its buckling load: eigenvalue -0.047, frequency 0). The
+  digest warns in a `*FREQUENCY` step about a preload, and names the modes. The round-off of
+  rigid-body modes, 6e4 times below the next mode at least on the free models tried, is left alone.
 
 ## 1.9.0 (December 2026)
 

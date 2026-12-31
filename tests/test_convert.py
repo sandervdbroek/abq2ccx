@@ -42161,6 +42161,35 @@ def test_digest_warns_where_a_part_is_not_held():
             assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
 
 
+def test_digest_warns_of_negative_eigenvalues_under_a_preload():
+    # ccx gives a mode with a negative eigenvalue the frequency 0, like a rigid-body mode's
+    held = {"perturbation": True, "held": {1: {1, 2, 3}}}
+    warn = A.unstable_preload_warning
+    text = warn([-0.0469, -0.0469, 9.87, 9.87], held)          # a column 13 % above its buckling load
+    assert text.startswith("modes 1, 2, shown with the frequency 0, have a negative eigenvalue (-0.0469 rad^2/time^2)")
+    assert "above a buckling load" in text and warn([-3e8, 2.5e9], held).startswith("mode 1, shown")
+    # beside one, a rigid-body mode's round-off is not counted
+    assert warn([-1.2e8, -1.2e8, -7e-4, 5e6, 4.4e9], held).startswith("modes 1, 2, ")
+    # a stable one; the round-off of free models (probed), with and without a flexible mode in the
+    # list; no preload; no deck
+    for values, info in (([2.7e7, 4e9], held), ([-0.14, -0.018, 0.0041, 0.024, 8.4e3], held), ([], held),
+                         ([-1e-3, -5e-4, 5e-4], {"perturbation": True, "held": {}}),
+                         ([-0.0469, 9.87], {"perturbation": False, "held": {1: {1}}}), ([-0.0469, 9.87], None)):
+        assert warn(values, info) is None, values
+    with tempfile.TemporaryDirectory() as tmp:
+        for ext in (".inp", ".frd", ".dat"):
+            shutil.copy(DIGEST_JOB + ext, os.path.join(tmp, "job" + ext))
+        with open(os.path.join(tmp, "job.dat"), encoding="utf-8") as fh:
+            dat = fh.read()
+        with open(os.path.join(tmp, "job.dat"), "w", encoding="utf-8") as fh:
+            fh.write(dat.replace("1   0.6168503E+04   0.7853982E+02   0.1250000E+02   0.0000000E+00",
+                                 "1  -0.6168503E+04   0.0000000E+00   0.0000000E+00   0.7853982E+02"))
+        d = A.ccx_results_digest(os.path.join(tmp, "job"))
+    assert d[1]["frequencies"] == [0.0, 30.25] and d[1]["warning"].startswith("mode 1, shown with the frequency 0")
+    lines = A.format_results_digest(d[1:2])
+    assert lines[0].endswith("2 frequencies (cycles/time) 0, 30.25") and lines[1].startswith("    WARNING: mode 1")
+
+
 if __name__ == "__main__":
     import inspect
     import traceback
