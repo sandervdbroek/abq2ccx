@@ -27740,6 +27740,49 @@ def check_collapsed_elements(ccx, env, tmp, shared):
     return failures
 
 
+@check("plane_stress_base_motion", "a CPS4 or CPS3 strip shaken by a *BASE MOTION after a step with *BOUNDARY, OP=NEW, against the same "
+       "without the OP=NEW; and a cyclic quarter disc with C3D8 or CPE4 wedges at its axis against the closed form")
+def check_plane_stress_base_motion(ccx, env, tmp, shared):
+    # ccx holds the thickness of CPE elements by SPCs of its own, which come ahead of supports given again: the strip
+    # then stays at rest.  So the elements stay CPS there
+    review_run = shared["review_run"]
+    failures = 0
+    for typ in ("CPS4", "CPS3"):
+        tops = []
+        for again in ("", ", OP=NEW"):
+            steps = ["*STEP", "*FREQUENCY", "5", "*END STEP", "*STEP", "*STATIC", f"*BOUNDARY{again}", "L, 1, 2", "*END STEP", "*STEP",
+                     "*STEADY STATE DYNAMICS", "0.07, 0.09, 2", "*BASE MOTION, DOF=2, AMPLITUDE=AM", "*NODE PRINT, NSET=R", "U", "*END STEP"]
+            text = plane_stress_strip(typ, 0.5, steps).replace("*BOUNDARY\nL", "*AMPLITUDE, NAME=AM\n0., 1., 100., 1.\n*BOUNDARY\nL", 1)
+            got = review_run(text, f"plane_stress_base_{typ}{len(again)}", lambda dat: [
+                x for t in dat_tables(dat, "displacements") for row in t for x in row[1:3]])
+            tops.append(max(map(abs, got)) if got else math.nan)
+        ok = tops[0] > 1.0 and abs(tops[1] / tops[0] - 1) < 0.02
+        print(f"{'PASS' if ok else 'FAIL'}  plane_stress_base_motion ({typ} strip, base motion of 1 near its first frequency): largest "
+              f"displacement {tops[1]:.4g} after an OP=NEW, {tops[0]:.4g} without")
+        failures += not ok
+    ring = [(o + i + s, r * math.cos(math.radians(30 * i)), r * math.sin(math.radians(30 * i)), z)
+            for s, z in ((0, 0), (100, 1)) for o, r in ((10, 1), (20, 2)) for i in range(4)] + [(1, 0, 0, 0), (101, 0, 0, 1)]
+    for typ, want in (("C3D8", 0.007), ("CPE4", 0.0052)):       # p r (1 - nu) / E; plane strain p r (1 + nu)(1 - 2 nu) / E
+        solid = typ == "C3D8"
+        rows = [(i + 1, [1, 10 + i, 11 + i, 1]) for i in range(3)] + [(i + 11, [10 + i, 20 + i, 21 + i, 11 + i]) for i in range(3)]
+        side = 2 if solid else 0
+        text = "\n".join(["*NODE", *(f"{n}, {x:.12g}, {y:.12g}, {z}" for n, x, y, z in ring if solid or n < 100),
+                          f"*ELEMENT, TYPE={typ}, ELSET=E", *(f"{e}, " + ", ".join(map(str, c + ([n + 100 for n in c] if solid else [])))
+                                                              for e, c in rows), "*SOLID SECTION, ELSET=E, MATERIAL=M"] + ([] if solid else ["1."]) +
+                         ["*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SURFACE, NAME=S0", f"1, S{1 + side}", f"11, S{1 + side}",
+                          "*SURFACE, NAME=S9", f"3, S{3 + side}", f"13, S{3 + side}", "*SURFACE, NAME=OUT", *(f"{e}, S{2 + side}" for e in (11, 12, 13)),
+                          "*TIE, NAME=CY, CYCLIC SYMMETRY", "S9, S0", "*CYCLIC SYMMETRY MODEL, N=4", "0., 0., 0., 0., 0., 1.", "*NSET, NSET=RIM", "20, 21, 22, 23",
+                          "*BOUNDARY", "20, 2", *([f"{n}, 3" for n in (10, 11, 12, 20, 21, 22)] if solid else []), "*STEP", "*STATIC", "*DSLOAD",
+                          "OUT, P, 5.", "*NODE PRINT, NSET=RIM", "U", "*END STEP", ""])
+        got = review_run(text, f"cyclic_wedges_{typ}", dat_displacements)
+        err = max(abs(math.hypot(*u[:2]) / want - 1) for u in got.values()) if got else math.inf
+        ok = err < 1e-5
+        print(f"{'PASS' if ok else 'FAIL'}  plane_stress_cyclic (cyclic quarter disc, {typ} wedges at the axis, pressure 5): the rim moves "
+              f"{want:g} inwards, {err:.0e} off")
+        failures += not ok
+    return failures
+
+
 @check("abaqus_hydro_level", "a hydrostatic pressure whose zero level cuts element faces, at Abaqus' integration points: "
        "reference case hydro_zero_level (Abaqus 2026: 0.11383545 and 0.030502117) on springs, walls of six element types")
 def check_abaqus_hydro_level(ccx, env, tmp, shared):

@@ -42225,6 +42225,70 @@ def test_elements_that_name_a_node_twice():
     assert "2 quadrilateral shell(s) or membrane(s) collapsed to a triangle (a node given twice, e.g. element 1" in rep.text()
 
 
+def test_plane_stress_kept_for_base_motions_and_modal_boundaries():
+    # ccx holds the thickness of CPE elements by SPCs of its own, which a *BOUNDARY of a step can put ahead of the
+    # deck's: the modal steps then move the wrong ones (a strip on a *BASE MOTION stayed at rest, silently; review 1)
+    base = _plane_stress_deck(mat="*Elastic\n1000., 0.3\n*Density\n1.\n")
+    head = base[:base.index("*Step")] + "*Amplitude, name=AM\n0., 1., 100., 1.\n"
+    freq = "*Step\n*Frequency\n4\n*End Step\n"
+    ssd = "*Step\n*Steady State Dynamics\n1., 5., 3\n{}*End Step\n"
+    load, new = "*Dload\nA, P3, 1.\n", "*Boundary, op=NEW\n1, 1, 2\n4, 1, 2\n7, 1, 2\n10, 1, 2\n"
+    move = "*Base Motion, dof=1, amplitude=AM\n"
+    static = "*Step\n*Static\n*Boundary\n6, 2, 2, 0.01\n*End Step\n"
+    for steps, kept in ((freq + ssd.format(load), False), (freq + ssd.format(new + move), True), (freq + ssd.format(move), True),
+                        (freq + ssd.format(new + load), True), (freq + static + ssd.format(load), True),
+                        (static + freq + ssd.format(load), True), (freq + static, False)):
+        body, _, rep = convert_str(head + steps)
+        assert ("*ELEMENT, TYPE=CPS4\n" in body, "TYPE=CPE4" in body) == (kept, not kept), steps
+        assert ("left as ccx runs them" in rep.text()) == kept
+
+
+def test_plane_stress_strain_output_warned():
+    # E33 is 0 in the exact form: said where the deck asks for strains (review 1), not for CAE's preselected output
+    for card, said in (("*El Print, elset=A\nS, E\n", True), ("*Output, field\n*Element Output\nLE, S\n", True),
+                       ("*El Print, elset=A\nS\n", False), ("*Output, field, variable=PRESELECT\n", False)):
+        for step, exact in (("Static", True), ("NLGEOM", False)):
+            _, conv, rep = convert_str(_plane_stress_deck(step=step).replace("*End Step", card + "*End Step"))
+            assert ("ccx gives E33 as 0 there" in " ".join(rep.text().split())) == (said and exact), (card, step)
+            assert not conv.reduced_physics
+
+
+def test_collapsed_elements_on_faces_ccx_constrains():
+    # a quarter disc of wedges, cyclic: the axis' nodes stay as they are (the closed form; with new nodes ccx drops their
+    # cyclic constraint, 24-27 % off, silently; review 1), a repeated node elsewhere on the side does not
+    ring = "".join(f"{o + i + s}, {r * math.cos(math.radians(45 * i)):.9f}, {r * math.sin(math.radians(45 * i)):.9f}, {z}.\n"
+                   for s, z in ((0, 0), (100, 1)) for o, r in ((10, 1), (20, 2)) for i in range(3))
+    outer = "3, 10, 20, 21, 10, 110, 120, 121, 110\n4, 10, 21, 11, 11, 110, 121, 111, 111\n5, 11, 21, 22, 12, 111, 121, 122, 112\n"
+    deck = ("*Node\n1, 0., 0., 0.\n101, 0., 0., 1.\n" + ring + "*Element, type=C3D8, elset=E\n1, 1, 10, 11, 1, 101, 110, 111, 101\n"
+            "2, 1, 11, 12, 1, 101, 111, 112, 101\n" + outer + "*Solid Section, elset=E, material=M\n*Material, name=M\n"
+            "*Elastic\n1000., 0.3\n*Surface, name=LOW\n1, S3\n3, S3\n*Surface, name=UP\n2, S5\n5, S5\n"
+            "*Tie, name=T, cyclic symmetry\n{}\n*Cyclic Symmetry Model, n=8\n0., 0., 0., 0., 0., 1.\n*Boundary\n11, 3\n21, 3\n"
+            "*Step\n*Static\n*Cload\n21, 1, 1.\n*End Step\n").replace("n=8", "n=4")
+    body = convert_str(deck.format("UP, LOW"))[0]
+    assert "\n1, 1, 10, 11, 1, 101, 110, 111, 101\n" in body and "\n3, 10, 20, 21, 10, 110, 120, 121, 110\n" in body
+    body = convert_str(deck.format("LOW, UP"))[0]
+    assert "\n1, 1, 10, 11, 1, 101, 110, 111, 101\n" in body and "\n3, 10, 20, 21, 10, 110" not in body
+    # plane elements likewise; on the slave side neither form is right: warned
+    flat = re.sub(r"(?m)^(\d+, \d+, \d+, \d+, \d+), \d+, \d+, \d+, \d+$", r"\1", deck).replace("C3D8", "CPE4").replace(
+        "S3", "S1").replace("S5", "S3").replace("11, 3\n21, 3\n", "20, 2\n")
+    body, conv, _ = convert_str(flat.format("UP, LOW"))
+    assert "\n1, 1, 10, 11, 1\n" in body and "\n3, 10, 20, 21, 10\n" not in body and not conv.reduced_physics
+    body, conv, rep = convert_str(flat.format("LOW, UP"))
+    assert "\n3, 10, 20, 21, 10\n" in body and "names a node twice that lies on the slave side" in " ".join(rep.text().split())
+    assert conv.reduced_physics == ["plane elements that name a node twice on the slave side of a cyclic sector"]
+    # a *KINEMATIC coupling on such faces: their nodes (ccx stopped on the new ones, dependent twice)
+    wedge = ("*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n50, 0., 0., -1.\n"
+             "*Element, type=C3D8, elset=E\n1, 1, 2, 3, 3, 5, 6, 7, 7\n*Solid Section, elset=E, material=M\n*Material, name=M\n"
+             "*Elastic\n1000., 0.3\n*Surface, name=S\nE, S1\n{}*Boundary\n50, 1, 6\n*Step\n*Static\n*Cload\n7, 1, 1.\n*End Step\n")
+    body = convert_str(wedge.format("*Coupling, constraint name=C, ref node=50, surface=S\n*Kinematic\n"))[0]
+    assert _card_at(body, "*SURFACE, NAME=S_NODES, TYPE=NODE") == ["1", "2", "3"] and "SURFACE=S_NODES" in body
+    assert "\n1, 1, 2, 3, 51, 5, 6, 7, 7\n" in body.replace("7, 52\n", "7, 7\n")
+    # contact on the face: ccx's own form of the element, which stands on constraints ccx makes there
+    pair = ("*Equation\n2\n3, 1, 1., 2, 1, -1.\n*Surface, name=B, type=NODE\n50,\n*Surface Interaction, name=I\n1.,\n"
+            "*Contact Pair, interaction=I\nB, S\n")
+    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in convert_str(wedge.format(pair))[0]
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

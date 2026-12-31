@@ -14012,7 +14012,7 @@ class _Mesh:
             return t.upper().startswith(PLANAR_SOLID_PREFIXES) if shells else \
                 ccx_type(t).startswith(PLANE_ELEM_PREFIXES)
         mine = [e for e in eids if e in self._qmem or self.geom.elements[e][0].upper().startswith("M3D")
-                or plane(e) or (shells and ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS)]
+                or plane(e) or (shells and (ccx_type(self.geom.elements[e][0]) in SHEET_SHELLS or e in self._collapsed))]
         if not mine:
             return None, []
         planar = [e for e in mine if plane(e)]
@@ -14041,6 +14041,10 @@ class _Mesh:
                              f"surface {name} of their edges' nodes, which Abaqus couples (ccx 2.23 "
                              f"couples other nodes of the solids it expands them to, for every face "
                              f"label; probed).", once=True)
+        elif any(e in self._collapsed for e in mine):
+            self.report.note(f"{what} surface {surf} on solids that name a node more than once -> node surface {name} "
+                             f"of their nodes, which Abaqus couples (ccx would couple the new nodes of these "
+                             f"faces too, which already follow the deck's, and stop).", once=True)
         elif any(not self.geom.elements[e][0].upper().startswith("M3D") and e not in self._qmem for e in mine):
             self.report.note(f"{what} surface {surf} on shells -> node surface {name} of their "
                              f"nodes, which Abaqus couples (ccx 2.23 crashes coupling the faces of "
@@ -23151,6 +23155,9 @@ class _Mesh:
         kinds: "OrderedDict[str, List[int]]" = OrderedDict()
         flat: Dict[str, Optional[bool]] = {}            # type -> plane / axisymmetric, a solid (False), neither
         led: Optional[set] = None                       # the constrained nodes, once needed
+        axis: Optional[set] = None
+        slaves: set = set()
+        faces: set = set()
         rigid = {e for b in blocks if b.keyword == "RIGID BODY" and b.param("ELSET")
                  for e in self.geom.elset(b.param("ELSET").strip())}
         for e, (typ, conn) in self.geom.elements.items():
@@ -23161,11 +23168,22 @@ class _Mesh:
                 flat[typ] = None if typ.upper().startswith(("COH", "GK")) else True if re.fullmatch(r"(CPS|CPE|CAX)[48]R?", ct) else False if ct.startswith("C3D") else None
             if flat[typ] is None or len(set(conn[:4] if flat[typ] else conn)) < (3 if flat[typ] else 4):
                 continue
+            if axis is None:
+                axis, slaves, faces = self._ccx_tied_faces(blocks)
+            if any(n in axis for n in conn if conn.count(n) > 1):
+                continue
+            if flat[typ] and any(n in slaves for n in conn if conn.count(n) > 1):
+                self.report.warn(f"Element {e} ({typ.upper()}) names a node twice that lies on the slave side of a cyclic sector: ccx "
+                                 f"solves another element there (probed: a disc more than 20 % off), and no form of it that is right "
+                                 f"is known. Mesh that corner with triangles.", once=True)
+                self._reduces("plane elements that name a node twice on the slave side of a cyclic sector")
+                continue
             if not flat[typ]:
-                if led is None:
+                if led is None:                         # (without the nodes on faces ccx ties itself)
                     led = self._constrained_nodes(blocks) | set(self._embed_rows) | set(self._rf_ties) | {
                         n for b in blocks if b.keyword == "TRANSFORM" and b.param("NSET")
                         for n in self.geom.nset(b.param("NSET").strip())}
+                    led -= faces
                 if not any(n in led for n in conn if conn.count(n) > 1):
                     continue
             kinds.setdefault(typ.upper(), []).append(e)
@@ -23188,6 +23206,33 @@ class _Mesh:
                              f"place, tied to it by *EQUATION. ccx solves another element otherwise, without a message (probed: "
                              f"plane elements round a node 70-83 % off, solids whose repeated node is constrained 10-41 %). "
                              f"Exact (probed; a cracked plate of Abaqus 2026).", once=True)
+
+    def _ccx_tied_faces(self, blocks: List[Block]) -> Tuple[set, set, set]:
+        """(The nodes on the axis of a cyclic sector, those on its slave side, those on the surfaces whose element faces ccx makes other
+        constraints or contact for by itself: a *TIE with MULTISTAGE or TIED NSET, a contact pair, a solid
+        *PRE-TENSION SECTION, *SHELL TO SOLID COUPLING.)  A node on both faces of a *TIE, CYCLIC SYMMETRY follows its
+        own turned copy, so it stays on the axis, and there an element that names it twice is right as it is
+        (probed: a quarter disc with C3D8 wedges, CPE4 or CPE8 at the axis, the closed form); with a new
+        node there ccx leaves out the node's cyclic constraint with a warning only (4-83 % off).  One elsewhere on a side
+        needs its new node (probed: exact), but on the slave side of plane elements neither form is right."""
+        axis: set = set()
+        slaves: set = set()
+        names: set = set()
+        for b in blocks:
+            pairs = [[x for x in rec[:2] if x] for rec in merged_data_records(b)] if b.keyword in (
+                "TIE", "CONTACT PAIR", "SHELL TO SOLID COUPLING") else []
+            if b.keyword == "TIE" and b.has("CYCLIC SYMMETRY"):
+                for p in pairs:
+                    if len(p) == 2:
+                        one, two = (set(self._surface_member_nodes(x)) for x in p)
+                        axis |= one & two
+                        slaves |= one
+            elif b.keyword == "SHELL TO SOLID COUPLING" or (b.keyword == "CONTACT PAIR" and not b.has("TIED")) or \
+                    b.keyword == "TIE" and (b.has("MULTISTAGE") or b.has("TIED NSET")):
+                names.update(x for p in pairs for x in p)
+            elif b.keyword == "PRE-TENSION SECTION" and (b.param("SURFACE") or "").strip():
+                names.add(b.param("SURFACE").strip())
+        return axis, slaves, {n for x in names for n in self._surface_member_nodes(x)}
 
     def _collapsed_cards(self) -> List[str]:
         """The new nodes of _plan_collapsed_elements tied to the deck's nodes at their places."""
@@ -63567,7 +63612,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._note_loaded_supports(blocks, deck)    # (the loads and BCs as written)
         self._warn_steps_after_buckle(deck)     # (the steps as written; _doubled_buckles)
         self._warn_lost_iterations(deck)        # (likewise; before _prefixed_material_names)
-        deck = self._exact_plane_stress(deck)       # after every pass that reads element types or sections
+        deck = self._exact_plane_stress(blocks, deck)     # after every pass that reads element types or sections
         deck = self._prefixed_material_names(deck)  # after every pass that writes material cards
         deck = self._mohr_coulomb_last(deck)    # (likewise; it moves a material's cards)
         deck = self._mechanical_run_type(blocks, deck)  # last: it adds a procedure card ahead of a step's own
@@ -64952,12 +64997,14 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
     EXACT_PLANE_STRESS = ("CPS3", "CPS4", "CPS6", "CPS8", "CPS8R")
     # deck elements written as one of these types that are another element to Abaqus (reduced physics, said there)
     _OTHER_PLANE_STRESS = ("CPS6M", "CPS4I", "GK")
+    _STRAIN_OUTPUT = frozenset(("E", "EE", "LE", "NE", "E33", "EE33", "LE33", "NE33", "EP", "LEP", "NEP"))
+    _MODAL_STEPS = ("MODAL DYNAMIC", "STEADY STATE DYNAMICS", "COMPLEX FREQUENCY")
     # the steps ccx solves for small strains of an elastic material (*DYNAMIC: without EXPLICIT)
     _SMALL_STRAIN_STEPS = ("STATIC", "FREQUENCY", "BUCKLE", "MODAL DYNAMIC", "STEADY STATE DYNAMICS", "DYNAMIC", "VISCO",
                            "COMPLEX FREQUENCY", "HEAT TRANSFER", "COUPLED TEMPERATURE-DISPLACEMENT",
                            "UNCOUPLED TEMPERATURE-DISPLACEMENT", "NO ANALYSIS")
 
-    def _exact_plane_stress(self, deck: EmittedDeck) -> EmittedDeck:
+    def _exact_plane_stress(self, blocks: List[Block], deck: EmittedDeck) -> EmittedDeck:
         """CPS3 / CPS4 / CPS6 / CPS8 / CPS8R of a linear elastic material at small strain written as
         CPE elements whose material has the plane-stress stiffness as *ELASTIC, TYPE=ORTHO, with no
         coupling to the thickness direction: D1111 = D1111 - D1133^2 / D3333 and so on, D1133 = D2233 =
@@ -65109,6 +65156,12 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
             + "). ccx runs a CPS element as a real plate one section thickness deep, up to a few percent off Abaqus' "
               "plane stress; so written the two agree to 0.0001 % (measured on Abaqus 2026). S33 is 0; E33 is written "
               "as 0 (Abaqus prints the thickness strain).", once=True)
+        asked = next((b for b in blocks if b.keyword in ("EL PRINT", "EL FILE", "ELEMENT OUTPUT") and
+                      {x.strip().upper() for ln in b.data for x in ln.split(",")} & self._STRAIN_OUTPUT), None)
+        if asked is not None:
+            self.report.warn("Strains are printed or written for plane-stress elements: ccx gives E33 as 0 there (Abaqus the "
+                             "thickness strain: without thermal strains -nu / (1 - nu) (E11 + E22) of an isotropic "
+                             "material). The strains in the plane and all stresses are right.", once=True, at=asked)
         # (the mesh cards' lines keep their places: only keyword lines there were rewritten)
         return EmittedDeck(deck.render(), deck.opaque_upto if not split and turned[0].line >= deck.opaque_upto and all(
             m[0].line >= deck.opaque_upto for m in materials.values()) else 0)
@@ -65128,14 +65181,24 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
 
     def _plane_stress_obstacle(self, deck: EmittedDeck) -> Optional[str]:
         """Why no CPS element of ``deck`` is written in the exact form of _exact_plane_stress: a card that
-        makes ccx solve for finite strain, or another step than those of small strain; or None."""
+        makes ccx solve for finite strain, or another step than those of small strain; a base motion, or, in a
+        deck with modal steps, a *BOUNDARY in a step or a value other than 0; or None.  ccx holds the thickness of CPE elements by SPCs of
+        its own, which a *BOUNDARY of a step can put ahead of the deck's: the modal steps then move the wrong ones (probed: a
+        CPE4 strip stays at rest under a *BASE MOTION; linear CPS elements have no columns there, and the passes
+        for base motions, BaseMotionEnds, count on that)."""
         for st in deck.steps:
             if st.head.has("NLGEOM") and st.head.uparam("NLGEOM") != "NO":
                 return "a step runs NLGEOM"
             if st.proc is not None and (st.proc.keyword not in self._SMALL_STRAIN_STEPS or st.proc.has("EXPLICIT")
                                         or st.proc.has("RIKS")):
                 return f"the deck has a *{st.proc.keyword}{', EXPLICIT' if st.proc.has('EXPLICIT') else ''} step"
+        if any(st.proc is not None and st.proc.keyword in self._MODAL_STEPS for st in deck.steps) and any(
+                c.keyword == "BOUNDARY" and (c.step > 0 or any(len(rec) > 3 and rec[3] and rec[3].strip("+-0.") != ""
+                                                               for rec in c.records())) for c in deck.cards):
+            return "a deck with modal steps gives boundary conditions in its steps, or values that are not 0"
         for c in deck.cards:
+            if c.keyword == "BASE MOTION":
+                return "the deck has a *BASE MOTION"
             if c.keyword in self._CCX_NONLINEAR_MATERIAL_CARDS:
                 return f"the deck has a *{c.keyword}"
             if c.keyword == "MPC":

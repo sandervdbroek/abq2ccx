@@ -26,14 +26,16 @@ entries. The GitHub release notes use the same section. A version with many chan
   elements with the plane-stress stiffness as `*ELASTIC, TYPE=ORTHO` and an `*EXPANSION` in the
   plane only (a copy of the material, `<name>_PLANE_STRESS`, where other elements use it too). 37 of
   38 linear models run in Abaqus 2026: 0.0001 % off at most, before up to 3.3 % (the other has
-  `CPS6M`). E33 is written as 0. Decks with `NLGEOM`, explicit steps, inelastic materials or an
-  `*MPC` card, `CPS4R`, `CPS6M` and `CPS4I` outside the slab form keep the elements they had; a note says so
-  and how far off that can be. Check: `abaqus_plane_stress`.
+  `CPS6M`). E33 is written as 0, warned where the deck asks for strains. Decks with `NLGEOM`, explicit steps, inelastic materials or an
+  `*MPC` card, a `*BASE MOTION`, or modal steps with a `*BOUNDARY` in a step, `CPS4R`, `CPS6M` and `CPS4I` outside the slab form keep the elements they had; a note says so
+  and how far off that can be. Checks: `abaqus_plane_stress`,
+  `plane_stress_base_motion`.
 * **Elements that name a node twice** — CalculiX counts the terms between the two places once
   where a constraint eliminates the node's DOF: always in plane and axisymmetric elements, in solids
   where the node is tied, coupled, in an `*EQUATION` or a rigid body or has a `*TRANSFORM`. Each repeat is now a
   node of its own there, tied by `*EQUATION`. A cracked plate of collapsed `CPS8`: 3e-7 of the
-  largest displacement from Abaqus 2026 (before 0.2). Collapsed 8-node shells and membranes, on
+  largest displacement from Abaqus 2026 (before 0.2). Repeated nodes on the axis of a cyclic sector or on
+  contact and pre-tension faces stay as they were. Collapsed 8-node shells and membranes, on
   which CalculiX stops, are warned. Check: `collapsed_elements`.
 
 ## 1.9.0 (December 2026)
