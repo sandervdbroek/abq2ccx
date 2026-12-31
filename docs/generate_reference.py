@@ -701,7 +701,8 @@ TRANSLATED = {
         "(ccx reads it against pressure; it conducts across closed gaps only), and is left out "
         "beside a `PRESSURE` card; `USER` is commented out (reduced physics).",
     "*FRICTION":"only `mu` emitted (ccx would read Abaqus' slip-rate / mu_k field as its stick "
-        "slope); tables / exponential decay / anisotropy warned; `ROUGH` and `mu<=0` dropped.",
+        "slope); tables / exponential decay / anisotropy / `TAUMAX` warned where they "
+        "change the friction (not where every coefficient is the same, or no contact pressure reaches `TAUMAX`); `ROUGH` and `mu<=0` dropped.",
     "*FIELD": "ccx has no field variables: commented out without loss where nothing reads the field "
         "(no material data depend on it; field-dependent ones are written as copies at each "
         "element's values), else commented out as unsupported.",

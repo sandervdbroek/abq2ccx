@@ -42265,6 +42265,28 @@ def test_tabular_overclosure_with_temperatures_continues_on_its_last_slopes():
     assert "PRESSURE-OVERCLOSURE=LINEAR\n10000" in cubes(head + line, ", type=SURFACE TO SURFACE")[0]
 
 
+def test_friction_data_that_lose_nothing_are_not_flagged():
+    # one coefficient in every row and direction, and a TAUMAX no contact pressure reaches: the card ccx gets
+    # is the plain one (validate_with_ccx friction_constant_forms), so nothing is reduced
+    def run(card):
+        body, conv, rep = cubes(card)
+        return re.findall(r"\n\*FRICTION\n(.*)\n", body), conv.reduced_physics, [
+            m for lv, m in rep.entries if lv == "WARNING"]
+    plain = run("*Friction\n0.3,\n")
+    assert len(plain[0]) == 1 and plain[1] == []
+    for card in ("*Friction\n0.3, , 0.\n0.3, , 100.\n", "*Friction, slip tolerance=0.005\n0.3, , , 0.\n",
+                 "*Friction\n0.3, 0.1, 5., 20.\n", "*Friction, taumax=1.e20\n0.3,\n",
+                 "*Friction, exponential decay\n0.3, 0.3, 2.\n", "*Friction, exponential decay\n0.3, 0.1\n",
+                 "*Friction, exponential decay, test data\n0.3\n0.3, 1.\n0.3\n",
+                 "*Friction, anisotropic behavior\n0.3, 0.3\n",
+                 "*Friction, dependencies=1\n0.3, , , , 0.\n0.3, , , , 1.\n"):
+        assert run(card) == plain, card
+    for card in ("*Friction\n0.3, , 0.\n0.2, , 100.\n", "*Friction, taumax=1.e3\n0.3,\n", "*Friction, taumax=1.e6\n0.3,\n",
+                 "*Friction, exponential decay\n0.3, 0.2, 1.\n", "*Friction, anisotropic behavior\n0.3, 0.1\n",
+                 "*Friction, anisotropic behavior=SURFACE PROPERTY\n0.3\n"):
+        assert run(card)[1], card
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

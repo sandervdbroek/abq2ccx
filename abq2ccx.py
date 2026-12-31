@@ -1717,7 +1717,7 @@ KEYWORD_ALIASES = {"AMP": "AMPLITUDE"}
 # parameter names, so parse_keyword_line maps ``REFNODE=`` / ``POSITIONTOLERANCE=`` to these.
 MULTIWORD_PARAMS = (
     "ABSOLUTE EXTERIOR TOLERANCE", "ALL EXTERIOR", "ALL NODES",
-    "ANALYTICAL SURFACE", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
+    "ANALYTICAL SURFACE", "ANISOTROPIC BEHAVIOR", "CHANGE NUMBER", "COMPLEX STIFFNESS", "CONSTANT RESULTANT",
     "CONSTRAINT NAME", "CONTACT ELEMENTS", "CONVERSION CRITERION", "CYCLIC SYMMETRY",
     "DAMPING PROJECTION", "DIRECT USER CONTROL", "DISTORTION CONTROL", "DRILL STIFFNESS",
     "ELEMENT BY ELEMENT", "ELEMENT CONVERSION", "ELEMENT DELETION",
@@ -1736,7 +1736,7 @@ MULTIWORD_PARAMS = (
     "SHIFT NODES", "SHOCK SMOOTHING", "SMALL SLIDING", "SOLID INFINITE FORMULATION",
     "SPH FORMULATION", "SPH SMOOTHING LENGTH", "SPH TENSILE INSTABILITY CONTROL",
     "STACK DIRECTION", "STEADY STATE", "STRUCTURAL DAMPING", "SUBSPACE PROJECTION",
-    "TEST DATA INPUT",
+    "TEST DATA", "TEST DATA INPUT",
     "THERMAL NETWORK", "TIE NSET", "TIED NSET", "TIME DELAY", "TIME INTERVAL", "TIME POINTS",
     "TIME RESET", "TOTAL FORCE", "TOTAL TIME AT START", "TWO STEP", "VAN DER WAALS",
     "VISCOUS DAMPING",
@@ -18342,6 +18342,14 @@ class _Mesh:
         each interaction's model-data *SURFACE BEHAVIOR, *GAP CONDUCTANCE and friction cards
         (``_si_cards``; ``_card_si`` the interaction of each) and the contact pairs on it
         that are no ties (``_si_pairs``: "N2F" or "F2F", the slave surface)."""
+        self._stiffest = 0.0                    # (_idle_taumax) the largest constant of the elastic cards
+        for blk in blocks:
+            if blk.keyword in ("ELASTIC", "HYPERELASTIC", "HYPERFOAM"):
+                for x in (x.strip() for rec in merged_data_records(blk) for x in rec):
+                    try:
+                        self._stiffest = max(self._stiffest, abs(pf(x)) if x else 0.0)
+                    except ValueError:
+                        self._stiffest = math.inf
         self._si_missing_behavior = set()
         self._si_cards, self._card_si, self._si_pairs = {}, {}, {}
         cur_si, model = None, True
@@ -29160,8 +29168,16 @@ class _Materials:
                                       "friction, with the data lines as its constants; ccx has no "
                                       "user friction, so this interaction is FRICTIONLESS in ccx.",
                                    reduces="*FRICTION, USER (frictionless in ccx)")
+        const = self._constant_friction(b)
+        same = {"EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR", "TEST DATA"} if const is not None else set()
+        idle = [k for k in b.params if k in same or k == "TAUMAX" and self._idle_taumax(b)]
+        if idle:
+            self.report.note(f"*FRICTION parameter(s) {', '.join(idle)} dropped without loss: "
+                             + ("TAUMAX lies above the friction stress any contact pressure up to ten times the stiffest "
+                                "material's modulus gives" if idle == ["TAUMAX"] else
+                                "the coefficients are the same in every state and direction") + ".", once=True)
         for k in b.params:
-            if k not in ("DEPENDENCIES",):
+            if k not in ("DEPENDENCIES",) and k not in idle:
                 level = self.report.warn if k in ("EXPONENTIAL DECAY", "ANISOTROPIC BEHAVIOR",
                                                   "TAUMAX") else self.report.note
                 why = ("ccx's *FRICTION takes only mu and a stick slope" if k not in (
@@ -29174,7 +29190,9 @@ class _Materials:
                 level(f"*FRICTION parameter {k} dropped ({why}).", once=True)
                 if level == self.report.warn:
                     self._reduces(f"*FRICTION, {k}")
-        if b.has("DEPENDENCIES"):            # rows: mu, slip rate, pressure, T, fields...
+        if const is not None:
+            data = [f"{const!r},"]
+        elif b.has("DEPENDENCIES"):          # rows: mu, slip rate, pressure, T, fields...
             data = self._collapse_dependencies(b, 3) or list(b.data)
         else:
             data = list(b.data)
@@ -29199,6 +29217,43 @@ class _Materials:
                              f"be read as ccx's stick slope.", once=True)
             self._reduces("*FRICTION table reduced to one coefficient")
         return ["*FRICTION", f"{short_real(mu, 12)},"]
+
+    @staticmethod
+    def _constant_friction(b: Block) -> Optional[float]:
+        """The coefficient of *FRICTION ``b`` where it is the same at every slip rate, pressure,
+        temperature and field value and in both directions: one row (which holds at all), or rows that
+        agree; None where it varies or does not read.  By the 2017 keyword page: ANISOTROPIC BEHAVIOR=LEGACY
+        mu1, mu2 in each row, EXPONENTIAL DECAY mu_s, mu_k, d_c (0: mu_s at every rate), with TEST DATA
+        mu_1 / mu_2, rate / mu_inf."""
+        kind = b.uparam("ANISOTROPIC BEHAVIOR")
+        if b.has("ANISOTROPIC BEHAVIOR") and kind not in ("", "LEGACY"):
+            return None                                 # (SURFACE PROPERTY: scale factors elsewhere)
+        try:
+            if b.has("DEPENDENCIES") and int(float(b.param("DEPENDENCIES") or 0)) > 0:
+                rows = material_rows(b, 4 if b.has("ANISOTROPIC BEHAVIOR") else 3)
+            else:
+                rows = merged_data_records(b)
+            rows = [r for r in rows or [] if any(x.strip() for x in r)]
+            if b.has("EXPONENTIAL DECAY") and not b.has("TEST DATA"):
+                if len(rows) != 1:
+                    return None
+                mu, kinetic, decay = fields_at(rows[0], 3)
+                mus = {mu} if decay == 0.0 else {mu, kinetic}
+            else:
+                mus = {x for r in rows for x in fields_at(r, 2 if b.has("ANISOTROPIC BEHAVIOR") else 1)}
+        except ValueError:
+            return None
+        return mus.pop() if len(mus) == 1 else None
+
+    def _idle_taumax(self, b: Block) -> bool:
+        """Whether no contact pressure up to ten times the stiffest elastic constant of the deck gives a
+        friction stress of *FRICTION ``b``'s TAUMAX."""
+        try:
+            top = pf(b.param("TAUMAX") or "")
+            mu = max(fields_at(r, 1)[0] for r in merged_data_records(b) if r)
+        except ValueError:
+            return False
+        return self._stiffest > 0.0 and top >= 10.0 * mu * self._stiffest
 
     def handle_contact_damping(self, b: Block) -> List[str]:
         """``*CONTACT DAMPING``: ccx reads the data value as a damping coefficient (pressure per
@@ -62723,6 +62778,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         # from ccx 2.24's stable increment (_group_control): that card is marked NEEDS_224_MARK
         self._out_freq_223: Dict[int, int] = {}
         self._si_missing_behavior: set = set()        # (_plan_surface_behavior)
+        self._stiffest = 0.0                           # likewise
         self._si_cards: Dict[str, List[Block]] = {}     # interaction -> its *SURFACE BEHAVIOR /
         self._card_si: Dict[int, str] = {}             # *GAP CONDUCTANCE cards; card -> it
         self._si_pairs: Dict[str, List[Tuple[str, str]]] = {}   # -> (N2F / F2F, slave)

@@ -31,6 +31,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   across the contact, without a message. The card is commented out and named as lost.
 * **Contact laws given as a table for several temperatures** went flat past their last point,
   where Abaqus continues them: the surfaces sank into each other. They now continue.
+* **Friction data that lose nothing are no longer reported as a loss**, such as a table with the
+  same coefficient in every row or a shear stress limit that no contact pressure reaches.
 
 ### Details
 
@@ -44,9 +46,9 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`*GAP` directions.** Blank cosines are written from the node positions (`GAPUNI`), and `GAPSPHER`
   and `GAPCYL` get the clearance and direction of Abaqus' definitions (inside for a positive
   distance, outside for a negative one), one card and element set per direction; cosines of
-  another length than 1 are scaled. Six forms stop at the exact 0.1 instead of moving 0.5. Coincident
-  nodes give no direction (warned, reduced physics); so are gaps closed at the start in a step that
-  ccx solves linearly, where they could not open again. New check `gap_directions`.
+  another length than 1 are scaled. Six forms stop at the exact 0.1 (five moved 0.5). Coincident
+  nodes give no direction. Gaps closed at the start in a step that ccx solves linearly, where they
+  could not open again, are left without one. Both are warned, reduced physics. New check `gap_directions`.
 * **`*FRICTION`, `*SURFACE BEHAVIOR` and `*CONTACT DAMPING` after `*GAP`.** ccx stopped on them
   ("should be preceded by a *SURFACE INTERACTION card"). Commented out; reduced physics, unless the
   card asks for the hard, frictionless contact ccx's gaps have. New check `gap_options`.
@@ -61,6 +63,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   its last slope that a curve without temperatures got before: two cubes pressed past the last
   point 319.7, was 64.0. Between two temperatures ccx mixes the curves, exactly here. New check
   `contact_tabular_temperature`.
+* **`*FRICTION` without a false flag.** One coefficient in every row, both directions (`ANISOTROPIC
+  BEHAVIOR`) or static and kinetic (`EXPONENTIAL DECAY`), and a `TAUMAX` above ten times the friction
+  stress at a contact pressure of the stiffest material's modulus: a note, no reduced physics, so
+  `--strict` passes. The card ccx gets is the plain one. New check `friction_constant_forms`.
 
 ## 1.9.0 (December 2026)
 

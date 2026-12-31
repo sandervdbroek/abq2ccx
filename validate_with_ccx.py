@@ -27345,6 +27345,31 @@ def check_contact_tabular_temperature(ccx, env, tmp, shared):
     return 1 if bad else 0
 
 
+@check("friction_constant_forms", "*FRICTION forms that name one coefficient (equal rows, equal directions, static = kinetic, a "
+       "TAUMAX out of reach): a cube slides at mu times the contact force, as with the plain card, and nothing is flagged")
+def check_friction_constant_forms(ccx, env, tmp, shared):
+    forms = ["*FRICTION\n0.3,", "*FRICTION\n0.3, , 0.\n0.3, , 100.", "*FRICTION, SLIP TOLERANCE=0.005\n0.3, , , 0.",
+             "*FRICTION, TAUMAX=1.E20\n0.3,", "*FRICTION, EXPONENTIAL DECAY\n0.3, 0.3, 2.",
+             "*FRICTION, ANISOTROPIC BEHAVIOR\n0.3, 0.3"]
+    ratios, flags = [], []
+    for i, form in enumerate(forms):
+        deck = two_pressed_cubes_deck(f"*SURFACE INTERACTION, NAME=I\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.E7\n{form}\n",
+                                      ", INTERACTION=I, TYPE=SURFACE TO SURFACE", push=-0.002)
+        deck = deck.replace("TOP, 1, 2\nFACE, 1, 2\n", "TOP, 2, 2\nFACE, 2, 2\n").replace(
+            "TOP, 3, 3, -0.002\n", "TOP, 1, 1, 0.\nTOP, 3, 3, -0.002\n")
+        deck += "*STEP, NLGEOM, INC=1000\n*STATIC\n0.1, 1.\n*BOUNDARY\nTOP, 1, 1, 0.01\n*NODE PRINT, NSET=BOT, TOTALS=ONLY\nRF\n*END STEP\n"
+        src = os.path.join(tmp, f"fricform_{i}_flag.inp")
+        with open(src, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(deck)
+        flags += convert(src, src[:-4] + "_ccx.inp")[1].reduced_physics
+        got = shared["review_run"](deck, f"fricform_{i}", lambda dat: dat_totals(dat)[-1])
+        ratios.append(abs(got[0] / got[2]) if got and got[2] else math.nan)
+    ok = not flags and all(r == ratios[0] for r in ratios) and abs(ratios[0] / 0.3 - 1) < 0.02
+    print(f"{'PASS' if ok else 'FAIL'}  friction_constant_forms: shear / normal force {ratios[0]:.5f} for 0.3 with the plain card, "
+          f"{', '.join(format(r, '.5f') for r in ratios[1:])} with the others; flagged: {', '.join(flags) or 'nothing'}")
+    return 0 if ok else 1
+
+
 @check("abaqus_elgen_direction", "*ELGEN keeps the node that gives a beam's n1 direction, but with ALL NODES: the cantilever of "
        "reference case elgen_orientation_node against Abaqus 2026's 0.00843, and against the elements written out")
 def check_abaqus_elgen_direction(ccx, env, tmp, shared):
