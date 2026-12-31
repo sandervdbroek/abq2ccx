@@ -13,7 +13,18 @@ entries. The GitHub release notes use the same section. A version with many chan
 
 ### Overview
 
+* **Base motions in models with rigid links.** With an `*MPC` card between two `*BOUNDARY` cards, a
+  static or `*BUCKLE` step after a `*BASE MOTION` could keep a wrong result, marked as reduced
+  physics, although it could be put right. It now is, wherever no later base motion would suffer.
+
 ### Details
+
+* **`*BASE MOTION`, then new or released supports, with an `*MPC` card between the supports.** The
+  static or `*BUCKLE` step ends the acceleration now also where that changes the order of supports
+  only in directions in which no base motion follows before the next `*FREQUENCY` step. Before, any
+  change of order kept CalculiX's old values, with a warning and the reduced-physics flag (a cube
+  with a rigid link: 0.00797 for 0.01027; a bar's buckling factor: 459 for 10.7).
+  `validate_with_ccx.py` has a new check, `ssd_after_base_link_between_supports_acceleration`.
 
 ## 1.9.0 (December 2026)
 

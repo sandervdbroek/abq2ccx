@@ -10317,9 +10317,9 @@ class BaseMotionEnds:
       would spoil a later base motion through the SPCs' order (_meets): a displacement of 0.  It sets every
       value to 0 before these cards.  Not where it would itself take the SPCs from where a later base motion
       finds them (_spoils: OP=NEW puts them behind ccx's own, which plane strain and quadratic elements have
-      behind the deck's and an *MPC card has where it stands, or leaves out a released one that the modes were
-      computed with): that step then gets the warning.  A *FREQUENCY step with OP=NEW before it takes the card
-      instead where that helps (_too_late);
+      behind the deck's and an *MPC card has where it stands (in its own directions: _in_place), or leaves out a
+      released one that the modes were computed with): that step then gets the warning.  A *FREQUENCY step with
+      OP=NEW before it takes the card instead where that helps (_too_late);
     * a steady-state step right before an OP=NEW that would remove ccx's own SPCs: an acceleration of 0,
       whose type protects them, next to the step's own base motion too (_shield).  A later step that gives a
       support in its direction another value or none, or a base motion before the next *FREQUENCY step, then
@@ -10477,13 +10477,17 @@ class BaseMotionEnds:
         if turned:
             self.slack.add(2)
         self.bodies: List[Tuple[set, set]] = []
+        self.sits: Dict[tuple, set] = {}                # an *MPC card's key in ``order`` -> its SPCs' directions
         ref, oriented, spread, tied = "", False, set(), set()
         order: Dict[tuple, Optional[float]] = {}
         for c in cards:
             if c.step <= 0:                             # (couplings' own stand in front)
                 order.update({(c.line, 0): None} if c.keyword in ("MPC", "RIGID BODY") else self._values([c]))
             if c.keyword == "MPC":
+                slack, count, self.slack = self.slack, len(self.bodies), set()
                 self._read_mpc(c)
+                self.sits[c.line, 0] = self.slack.union(*(dirs for dirs, _ in self.bodies[count:]))
+                self.slack |= slack
             elif c.keyword == "RIGID BODY":
                 rot = c.uparam("ROT NODE")
                 tied |= {c.uparam("REF NODE"), rot}
@@ -10666,13 +10670,32 @@ class BaseMotionEnds:
                   for d in self.motions[i]}
         return {d: at for d, at in places.items() if at[0] != at[1]}
 
-    def _meets(self, i: int, stuck: Iterable[tuple], end: Optional[int] = None) -> Tuple[set, ...]:
+    def _in_place(self, i: int, order: Iterable[tuple], stored: Iterable[tuple]) -> bool:
+        """Whether step ``i``'s base motions surely find the SPCs of ``order`` where ``stored`` has them: the same
+        ones, and other places only for those that sit in none of its directions, *MPC cards' own too (``sits``;
+        ccx's own others can sit in any), and that change places among themselves: what comes between two of
+        them would be moved, as their columns have different lengths."""
+        dirs, apart = set(self.motions[i]), set()       # (apart: those that one order has so far and not the other)
+        for p, q in itertools.zip_longest(order, stored):
+            if p is None or q is None:
+                return False
+            if (p != q or apart) and not (dirs.isdisjoint(self._sites(p)) and dirs.isdisjoint(self._sites(q))):
+                return False
+            apart ^= {p} ^ {q}
+        return not apart
+
+    def _sites(self, key: tuple) -> Iterable[int]:
+        """The directions an SPC of ``order`` may sit in: all where that is not known (_where: none)."""
+        return self.sits.get(key, self.ALL) if key[1] == 0 else self._where(key) or self.ALL
+
+    def _meets(self, i: int, stuck: Iterable[tuple], end: Optional[int] = None, by_place: bool = False) -> Tuple[set, ...]:
         """The steps with a base motion from ``i`` on, up to the next *FREQUENCY step after it, for SPCs ``stuck``
         with the acceleration type in step ``i`` that lose it in step ``end``: those where the SPCs may be where
-        the matrices have them, by direction; those where they surely are, in the same order; those that miss
-        them otherwise than without an earlier base motion; and those that find them without one before step ``i``,
-        if one OP=NEW at most meets the type of a motion behind it, in a general step that can end it (_general ends
-        none where a still later motion would be misplaced all the same)."""
+        the matrices have them, by direction; those where they surely are, in the same order
+        (``by_place``: or _in_place); those that miss them otherwise than without an earlier base motion; and those
+        that find them without one before step ``i``, if one OP=NEW at most meets the type of a motion behind it, in
+        a general step that can end it (_general ends none where a still later motion would be misplaced all the
+        same)."""
         may, sure, miss, clean = set(), set(), set(), set()
         quick, ends = set(), []
         (order, stored), (plain, before) = (self.order, self.stored), self.plain
@@ -10695,7 +10718,7 @@ class BaseMotionEnds:
                     miss.add(k)
                 elif not at and set(order) == set(stored):
                     may.add(k)
-                if order == stored:
+                if order == stored or (by_place and self._in_place(k, order, stored)):
                     sure.add(k)
                 if plain == before:
                     clean.add(k)
@@ -10707,13 +10730,13 @@ class BaseMotionEnds:
         """The SPCs that keep the acceleration type where it ends in the directions ``dirs``."""
         return {k for k, at in self.stuck.items() if at - dirs}
 
-    def _spoils(self, i: int, dirs: set, released: bool = False) -> bool:
+    def _spoils(self, i: int, dirs: set, released: bool = False, by_place: bool = False) -> bool:
         """Whether ending the acceleration type in the directions ``dirs`` in step ``i`` would take a later base
         motion's SPCs from where the matrices of its *FREQUENCY step have them: OP=NEW then puts them behind
         ccx's own, or in the order the deck gives them in.  ``released``: a *FREQUENCY step, which releases one, ends the
         type in all directions: its matrices then have the order of the deck without an earlier base motion, and a
-        later one that is right there stays right."""
-        _, sure, _, clean = self._meets(i, self._left(dirs))
+        later one that is right there stays right.  ``by_place``: _meets."""
+        _, sure, _, clean = self._meets(i, self._left(dirs), by_place=by_place)
         return bool(dirs) and bool(self._meets(i, self.stuck)[0] - sure - (clean if released else set()))
 
     def _shield(self, i: int) -> set:
@@ -10816,8 +10839,12 @@ class BaseMotionEnds:
         got = self._ends(i, want)
         every = self._ends(i, set().union(*self.stuck.values())) if self.stuck and (new or got) else set()
         if got and self._spoils(i, got):
-            got = every if every and not self._spoils(i, every, kw == "FREQUENCY") else set()
-            self.spoiling |= set() if got else {i}
+            if every and not self._spoils(i, every, kw == "FREQUENCY"):
+                got = every
+            elif kw == "FREQUENCY" or not self.sits or self._spoils(i, got, by_place=True):
+                # (``got`` stays where the SPCs that change places with an *MPC card's are in no later motion's direction)
+                got = set()
+                self.spoiling.add(i)
         elif new and every - got and not self._spoils(i, every) and (self._too_late(i) if kw == "FREQUENCY" else self._meets(
                 i, self._left(got))[2] and not self._meets(i, self._left(every))[2]):
             # (what ``got`` leaves of the type stays in front; a *FREQUENCY step's matrices then have the order of the

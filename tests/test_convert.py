@@ -8709,8 +8709,9 @@ def test_base_motion_after_two_accelerations_in_plane_strain():
 
 def test_base_motion_with_an_mpc_card_between_the_supports():
     # ccx's own SPCs of an *MPC stand where the card does.  Between the supports, those of step 1 counted, a base motion of 0
-    # that ends an acceleration would put the ones before the card behind them: the static step with a new value keeps
-    # ccx's cards and is flagged, as in the test above.  With the card before or behind all supports it is no such case
+    # that ends an acceleration would put the ones before the card behind them.  The LINK's own SPC sits in direction 1: a later
+    # base motion there would then take the wrong column, so the static step with a new value keeps ccx's cards and is flagged,
+    # as in the test above.  One in direction 3, whose SPCs keep their places, or the card before or behind all supports: cured
     freq, base = BASE_STEPS["freq"], BASE_STEPS["base"]
     model = MODAL.split("*Boundary\n")[0] + "*Node\n9, 5., 1.2, 1.1\n"
     card, first, others = "*MPC\nLINK, 7, 9\n", "1, 2, 2\n2, 2, 2\n9, 2, 2\n", "1, 1, 1\n4, 3, 3\n9, 1, 1\n1, 3, 3\n2, 3, 3\n9, 3, 3\n"
@@ -8721,14 +8722,27 @@ def test_base_motion_with_an_mpc_card_between_the_supports():
                                      ("*Boundary\n" + first + card + "*Boundary\n" + others, "", True),
                                      ("*Boundary\n" + first + card, "*Boundary\n" + others, True)):
             start = model + head + bent.format(later) + freq.format("") + base.format("1.", 2, "ACCELERATION")
-            for line in ("1, 2, 2\n", "1, 2, 2, 0.01\n"):
+            for line, last in (("1, 2, 2\n", 1), ("1, 2, 2\n", 3), ("1, 2, 2, 0.01\n", 1), ("1, 2, 2, 0.01\n", 3)):
                 new = "*Boundary, op=NEW\n" + first.replace("1, 2, 2\n", line) + others
-                body, reduced, text = _base_run(start + static.format(new) + base.format("1.", 3, "DISPLACEMENT"), ver)
-                value, held = "0.01" in line, between and "0.01" in line
-                assert "*MPC\n" in body and (BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == (value and not held), head
-                assert (BASE_FLAG in reduced, BASE_LATE in text) == (held, held), (head, line)
+                body, reduced, text = _base_run(start + static.format(new) + base.format("1.", last, "DISPLACEMENT"), ver)
+                value, held = "0.01" in line, between and "0.01" in line and last == 1
+                assert "*MPC\n" in body and (BASE_ZERO.format(2, "DISPLACEMENT") in _step(body, 4)) == (value and not held), (head, last)
+                assert (BASE_FLAG in reduced, BASE_LATE in text) == (held, held), (head, line, last)
                 assert not held or "*STATIC step 4 after a *BASE MOTION step: ccx does not take its boundary conditions in " \
                     "DOF 2 as given" in text and "step 5 after a *BASE MOTION" not in text, (head, line)
+
+
+def test_base_motion_in_place_only_behind_whole_blocks_of_supports():
+    # ccx reads the columns of the supports' matrices one behind the other: two supports in direction 1 or 2 that change places
+    # leave one in direction 3 behind both of them where it was, but not one between them, as their columns differ in length
+    look = object.__new__(A.BaseMotionEnds)
+    look.motions, look.sits, look.turning, look.idle = [{3: None}], {(5, 0): {1}, (6, 0): {3}}, {}, set()
+    look.places = {(n, d): frozenset({d}) for n in range(9) for d in (1, 2, 3)}
+    a, b, x, link, other, unknown = (1, 1), (2, 2), (3, 3), (5, 0), (6, 0), (7, 0)
+    for order, stored, right in (([a, b, x], [b, a, x], True), ([a, x, b], [b, x, a], False), ([link, a, b, x], [a, b, link, x], True),
+                                 ([other, a, x], [a, other, x], False), ([unknown, a, x], [a, unknown, x], False),
+                                 ([a, b, x], [a, x, b], False), ([a, x], [b, x], False), ([a, x], [a, x, b], False), ([x, a, b], [x, b, a], True)):
+        assert look._in_place(0, order, stored) == right, (order, stored)
 
 
 def test_base_motion_on_the_total_time_goes_on_in_membranes():
