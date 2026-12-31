@@ -67409,11 +67409,20 @@ _CCX_KEEP_RE = re.compile(r"^\s*STEP\s+\d+\s*$|Determining the structure of the 
                           + "|".join(map(re.escape, CCX_ABORT_SIGNS)))
 
 
+# A message of ccx goes on in the lines after its *ERROR or *WARNING line that are indented by 7
+# or more ("        the default solver is used"; the card at fault, 8 blanks before it); its other
+# output starts in column 2
+_CCX_MESSAGE_GOES_ON = re.compile(r" {7,}\S")
+_CCX_MESSAGE_LINES = 9          # lines and characters of a message kept
+_CCX_MESSAGE_LENGTH = 400
+
+
 class _CcxStream:
     """What a run keeps of one of ccx's output streams, read line by line: the text whole up
     to _CCX_HEAD characters, then only the judge lines (_CCX_KEEP_RE, at most _CCX_KEPT) and
     the last _CCX_TAIL lines, one line where the first are left out saying how many; and
-    ccx's distinct *ERROR and *WARNING lines with their counts."""
+    ccx's distinct *ERROR and *WARNING messages, each with the lines it goes on in, with their
+    counts (two that differ only in the numbers of those lines count as one)."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -67427,6 +67436,9 @@ class _CcxStream:
         self.logged = 0             # lines written to the log
         self.messages: Counter = Counter()
         self.counts = {"*ERROR": 0, "*WARNING": 0}
+        self.open: Optional[Tuple[str, List[str]]] = None       # the message being read
+        self.known: Dict[tuple, Tuple[str, str]] = {}           # its text without numbers -> its key
+        self.varied: set = set()    # the keys whose later messages had other numbers
         self.error: Optional[BaseException] = None
         self.idle: Optional[float] = None   # since when the reader waits on an empty pipe
 
@@ -67445,13 +67457,31 @@ class _CcxStream:
                 self.n_head = self.n
         elif keep and len(self.kept) < _CCX_KEPT:
             self.kept.append((self.n, short))
-        for kind in ("*ERROR", "*WARNING"):
-            if kind in text:
-                self.counts[kind] += 1
-                key = (kind, " ".join(text.split())[:200])
-                if key in self.messages or len(self.messages) < 100:
-                    self.messages[key] += 1
-                break
+        kind = next((k for k in ("*ERROR", "*WARNING") if k in text), None)
+        if self.open and not kind and len(self.open[1]) < _CCX_MESSAGE_LINES and \
+                _CCX_MESSAGE_GOES_ON.match(text):
+            self.open[1].append(short)
+            return
+        self.end_message()
+        if kind:
+            self.counts[kind] += 1
+            self.open = (kind, [short])
+
+    def end_message(self) -> None:
+        """Count the message read last, whose lines have ended."""
+        if not self.open:
+            return
+        (kind, lines), self.open = self.open, None
+        first, *rest = [" ".join(ln.split())[:200] for ln in lines]
+        text = " ".join([first] + rest)
+        if len(text) > _CCX_MESSAGE_LENGTH:
+            text = text[:_CCX_MESSAGE_LENGTH - 3] + "..."
+        same = (kind, first, re.sub(r"[-+]?[\d.]+(?:[EeDd][-+]?\d+)?", "#", " ".join(rest)))
+        if same in self.known or len(self.known) < 100:
+            key = self.known.setdefault(same, (kind, text))
+            self.messages[key] += 1
+            if key[1] != text:
+                self.varied.add(key)
 
     def text(self) -> str:
         head = "".join(self.head)
@@ -67695,9 +67725,11 @@ class CcxRun:
     * ``log``        - the file holding both streams as they came, up to ``log_limit``
                        bytes (``log_cut``: it reached them), then each stream's last lines;
                        None when it could not be opened (``log_error``: why);
-    * ``messages``   - ccx's distinct *ERROR and *WARNING lines, ``(kind, line)`` (blanks
-                       squeezed, 200 characters; the first 100 of each stream) with how
-                       often each came, in order; ``counts`` all of them by kind."""
+    * ``messages``   - ccx's distinct *ERROR and *WARNING messages, ``(kind, text)``, the text
+                       with the lines the message goes on in (blanks squeezed, 400 characters;
+                       the first 100 of each stream) with how often each came, in order;
+                       ``counts`` all of them by kind; ``varied`` those that came with other
+                       numbers later."""
 
     def __init__(self, returncode: int, stopped: Optional[str], timeout: Optional[float],
                  seconds: float, streams: Sequence[_CcxStream], log: _CcxLog) -> None:
@@ -67708,7 +67740,10 @@ class CcxRun:
         self.log, self.log_cut, self.log_limit = log.path, log.full, log.limit
         self.log_error = log.error
         self.messages: Counter = Counter()
+        self.varied: set = set()
         for s in streams:
+            s.end_message()
+            self.varied |= s.varied
             self.messages.update(s.messages)
         self.counts = {k: sum(s.counts[k] for s in streams) for k in ("*ERROR", "*WARNING")}
 
@@ -68652,17 +68687,18 @@ def _warn_ccx_version(exe: str, version: Optional[str], target: Optional[str] = 
 
 
 def _ccx_messages_text(r: CcxRun, show: int = 10) -> List[str]:
-    """ccx's own *ERROR and *WARNING lines of a run, for the end of --run's report: the
+    """ccx's own *ERROR and *WARNING messages of a run, for the end of --run's report: the
     distinct ones of each kind (``show`` at most) with how often each came."""
     if not r.messages:
         return []
-    counts = " and ".join(f"{n} {k} line{'s' if n != 1 else ''}" for k, n in r.counts.items() if n)
+    counts = " and ".join(f"{n} {k} message{'s' if n != 1 else ''}" for k, n in r.counts.items() if n)
     lines = [f"abq2ccx: ccx printed {counts}" + (f" (all its output: {r.log})" if r.log else "") + ":"]
     for kind in ("*ERROR", "*WARNING"):
         seen = [(m, n) for (k, m), n in r.messages.items() if k == kind]
-        lines += [f"  {m}" + (f"  ({n} times)" if n > 1 else "") for m, n in seen[:show]]
+        lines += [f"  {m}" + (f"  ({n} times{', with other numbers' if (kind, m) in r.varied else ''})"
+                              if n > 1 else "") for m, n in seen[:show]]
         if len(seen) > show:
-            lines.append(f"  ... and {len(seen) - show} more distinct {kind} lines")
+            lines.append(f"  ... and {len(seen) - show} more distinct {kind} messages")
     return lines
 
 
@@ -68679,7 +68715,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
     if no ccx ran); ``log`` the file ccx's output streams to, <job>.ccx.log (run_ccx_job:
     shown as it comes unless ``quiet``; stopped after ``timeout`` seconds); ``results`` a
     solved run's ccx_results_digest (``instances``, ``model``, ``loaded``), also printed unless
-    ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING lines end the report unless
+    ``quiet`` or not ``digest``.  ccx's own *ERROR and *WARNING messages end the report unless
     ``quiet``.  Warns once per executable when its version is not one the converter targets,
     and when it is not ``target``.
     ``holds`` (Converter.rotation_holds): the rotations its job's .12d must show mean-rotation
@@ -68779,7 +68815,7 @@ def run_ccx(out_path: str, override: Optional[str], quiet: bool, digest: bool = 
         sys.stderr.write(f"abq2ccx: ccx finished, but its results hold NaN/Inf values (the "
                          f"solution diverged): {ccx_nonfinite_result(job)}\n")
     elif status == "failed":
-        errs = [ln.strip() for ln in out.splitlines() if "*ERROR" in ln][:3]
+        errs = [m for k, m in r.messages if k == "*ERROR"][:3]
         aborts = [s.strip() for s in CCX_ABORT_SIGNS if s in out]
         # ccx 2.24 stops a diverging step of fixed increments (DIRECT) with exit code 201 and
         # no *ERROR, its last line " Divergence due to exceedance of CETOL" (or DELTMX)

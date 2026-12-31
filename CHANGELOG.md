@@ -19,6 +19,8 @@ entries. The GitHub release notes use the same section. A version with many chan
 * **`--run` tells an unstable model from a rigid-body mode.** Where the load before a
   `*FREQUENCY` step is above the buckling load, the digest showed frequencies of 0 and nothing
   more. It now says that the model is unstable.
+* **CalculiX's messages in full.** `--run` repeated only the first line of each `*ERROR` and
+  `*WARNING`, so the card at fault was missing. It now gives the whole message.
 
 ### Details
 
@@ -33,6 +35,10 @@ entries. The GitHub release notes use the same section. A version with many chan
   a rigid-body mode (a column 13 % above its buckling load: eigenvalue -0.047, frequency 0). The
   digest warns in a `*FREQUENCY` step about a preload, and names the modes. The round-off of
   rigid-body modes, 6e4 times below the next mode at least on the free models tried, is left alone.
+* **ccx's messages.** The reason `--run` gives for a failure, and its list of ccx's messages, take in
+  the indented lines that follow an `*ERROR` or `*WARNING` line: `*ERROR reading *CLOAD. Card image:
+  *CLOAD,AMPLITUDE=NOPE`. Messages that differ only in the numbers of those lines are listed once,
+  with their count.
 
 ## 1.9.0 (December 2026)
 

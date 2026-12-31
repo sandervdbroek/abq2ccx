@@ -95,7 +95,7 @@ with a link into [compatibility](compatibility.md), where the evidence for them 
 
 Run the deck with `ccx <output>` (no `.inp` extension). `--run` streams ccx's output
 to stderr as it comes and to `<output>.ccx.log` (its first 100 MB, then its last lines), and
-ends with ccx's own `*ERROR` and `*WARNING` lines.
+ends with ccx's own `*ERROR` and `*WARNING` messages.
 A `<output>.ccx.log` that is no ccx log is kept too, and ccx then runs without one; ccx's own
 result files (`.dat`, `.frd`, `.sta`, `.cvg`, ...) are ccx's and every run overwrites them.
 An `*IMPERFECTION, FILE=job` reads modes from another job's results: give that job's deck,

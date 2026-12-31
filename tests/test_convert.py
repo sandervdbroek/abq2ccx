@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import tracemalloc
+import unittest
 import weakref
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21358,7 +21359,7 @@ def test_ccx_runner_keeps_what_the_solve_judge_reads():
 
 def test_run_streams_ccx_output_to_its_log_with_a_timeout():
     # --run streams ccx's output to <job>.ccx.log and to the terminal, lists ccx's own *ERROR
-    # and *WARNING lines at the end, and stops ccx at --timeout
+    # and *WARNING messages at the end, and stops ccx at --timeout
     from contextlib import redirect_stderr, redirect_stdout
     import json
     if os.name == "nt" and not (sys.executable + tempfile.gettempdir()).isascii():
@@ -21379,7 +21380,7 @@ def test_run_streams_ccx_output_to_its_log_with_a_timeout():
             assert fh.read() == head + out
         text = err.getvalue()
         assert code == 5 and f"its output also goes to {log}\n" + out.decode() in text, text
-        assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR line and 2 *WARNING lines (all its "
+        assert text.endswith(f"abq2ccx: ccx printed 1 *ERROR message and 2 *WARNING messages (all its "
                              f"output: {log}):\n  *ERROR in e_c3d: nonpositive jacobian determinant\n"
                              f"  *WARNING in gen3dnor: a node normal  (2 times)\n"), text
         ccx = _fake_ccx(d, _CCX_START, "import time\ntime.sleep(120)")
@@ -25684,8 +25685,8 @@ def test_script_runner_shows_every_failure_and_runs_the_rest():
 
     def test_d():
         pass
-    scope = {"__name__": "__main__", "sys": sys, "test_a": test_a, "test_b": test_b, "test_c": test_c,
-             "test_d": test_d}
+    scope = {"__name__": "__main__", "sys": sys, "unittest": unittest, "test_a": test_a, "test_b": test_b,
+             "test_c": test_c, "test_d": test_d}
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         try:
@@ -42161,6 +42162,46 @@ def test_digest_warns_where_a_part_is_not_held():
             assert ("is not held" in got[0].get("warning", "")) == want, (modulus, want, got[0])
 
 
+def test_ccx_messages_with_the_lines_they_go_on_in():
+    # ccx names the card at fault, the element or the reason in indented lines after its *ERROR or
+    # *WARNING line: read as one message (the texts of ccx 2.23 and 2.24)
+    out = (" *ERROR reading *CLOAD. Card image:\n        *CLOAD,AMPLITUDE=NOPE\n\n"
+           " *WARNING reading *STATIC:\n          the minimum increment    0.0     \n          is changed\n"
+           "          to    1.0E-006\n Static analysis was selected\n"
+           " *ERROR in calinput: no material was assigned\n        to element           2\n"
+           " *ERROR in calinput: no material was assigned\n        to element           3\n"
+           " *WARNING in cascade: zero coefficient\n dependent node: 5\n"
+           " *WARNING in long: x\n" + "        more and more\n" * 60 + " *ERROR in the last line")
+    s = A._CcxStream("stdout")
+    for ln in out.splitlines(keepends=True):
+        s.add(ln)
+    r = A.CcxRun(1, None, None, 0.0, (s, A._CcxStream("stderr")), A._CcxLog(None, 1, None))
+    keys = [m for _, m in r.messages]
+    assert keys[:4] == ["*ERROR reading *CLOAD. Card image: *CLOAD,AMPLITUDE=NOPE",
+                        "*WARNING reading *STATIC: the minimum increment 0.0 is changed to 1.0E-006",
+                        "*ERROR in calinput: no material was assigned to element 2",
+                        "*WARNING in cascade: zero coefficient"], keys
+    assert keys[4] == "*WARNING in long: x" + " more and more" * 8 and keys[5:] == ["*ERROR in the last line"]
+    assert r.counts == {"*ERROR": 4, "*WARNING": 3} and s.text() == out
+    text = A._ccx_messages_text(r)
+    assert text[0] == "abq2ccx: ccx printed 4 *ERROR messages and 3 *WARNING messages:"
+    assert text[2] == "  *ERROR in calinput: no material was assigned to element 2  (2 times, with other numbers)"
+    # --run's verdict names the card too
+    d = tempfile.mkdtemp()
+    try:
+        if os.name == "nt" and not (sys.executable + d).isascii():
+            raise unittest.SkipTest("cmd.exe would read the .bat in the OEM code page")
+        exe = _fake_ccx(d, _CCX_START + b" *ERROR reading *CLOAD. Card image:\n        *CLOAD,AMPLITUDE=NOPE\n\n",
+                        "sys.exit(201)")
+        with open(os.path.join(d, "deck.inp"), "w", encoding="utf-8") as fh:
+            fh.write("*NODE\n1, 0., 0., 0.\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            A.run_ccx(os.path.join(d, "deck.inp"), exe, True, digest=False)
+        assert "ccx did NOT finish cleanly: *ERROR reading *CLOAD. Card image: *CLOAD,AMPLITUDE=NOPE" in err.getvalue()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_digest_warns_of_negative_eigenvalues_under_a_preload():
     # ccx gives a mode with a negative eigenvalue the frequency 0, like a rigid-body mode's
     held = {"perturbation": True, "held": {1: {1, 2, 3}}}
@@ -42194,7 +42235,7 @@ if __name__ == "__main__":
     import inspect
     import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = []
+    failed, skipped = [], []
     for fn in tests:
         try:
             need = [n for n, p in inspect.signature(fn).parameters.items()
@@ -42204,12 +42245,16 @@ if __name__ == "__main__":
                                      "this file as a script)")
             fn()
             print(f"PASS  {fn.__name__}")
+        except unittest.SkipTest as exc:
+            skipped.append(fn.__name__)
+            print(f"SKIP  {fn.__name__}: {exc}")
         except (Exception, SystemExit) as exc:       # any failure: the next test still runs
             failed.append(fn.__name__)
             encoding = sys.stdout.encoding or "utf-8"       # (a cp1252 console or redirect)
             text = f"FAIL  {fn.__name__} ({type(exc).__name__})\n{traceback.format_exc()}"
             print(text.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
-    print(f"\n{len(tests) - len(failed)}/{len(tests)} passed")
+    print(f"\n{len(tests) - len(failed) - len(skipped)}/{len(tests)} passed"
+          + (f", {len(skipped)} skipped" if skipped else ""))
     if failed:
         print(f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
