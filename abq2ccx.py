@@ -51570,10 +51570,12 @@ class _Loads:
             else:
                 self.report.note(f"*DYNAMIC parameter {k} dropped (Abaqus-only).", once=True)
         if app.startswith("MODERATE") and not b.has("APPLICATION") and "ALPHA" not in b.params:
-            keep["ALPHA"] = "-0.3333"
-            self.report.note("*DYNAMIC without APPLICATION in a model with contact -> ALPHA=-0.3333: Abaqus' default "
-                             "is APPLICATION=MODERATE DISSIPATION there, whose numerical damping this is ccx's "
-                             "nearest to.", once=True)
+            # (not written: ccx then stopped on a sliding shell strip beside contact that it runs without; probed)
+            self.report.warn("*DYNAMIC without APPLICATION in a model with contact: Abaqus' default is "
+                             "APPLICATION=MODERATE DISSIPATION there, with more numerical damping than ccx's default "
+                             "ALPHA=-0.05, which stays, as ccx can stop on contact with more (probed). So vibrations die "
+                             "out later than in Abaqus (after ten periods 1.49 times the static displacement, Abaqus "
+                             "1.08). For Abaqus' damping write that APPLICATION on the card (-> ALPHA=-0.3333: 1.07).", once=True)
         data = list(b.data)
         if cap:
             rec = (merged_data_records(b)[0] + [""] * 4)[:4]

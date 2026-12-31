@@ -42218,7 +42218,8 @@ def test_implicit_dynamic_gets_abaqus_maximum_increment():
                              "11, 11, 12, 13, 14, 15, 16, 17, 18\n*Solid Section, elset=UP, material=STEEL\n*Surface, name=A1\nEALL, S2\n"
                              "*Surface, name=B1\nUP, S1\n*Surface Interaction, name=I\n*Surface Behavior\n*Contact Pair, interaction=I\nB1, A1\n")
     s, text = step("*Dynamic", model=contact)
-    assert s == "*STEP, INC=120\n*DYNAMIC, ALPHA=-0.3333\n0.001, 2., , 0.2\n" and "in a model with contact" in text
+    # (ccx's own damping stays: it can stop on contact with more; said)
+    assert s == "*STEP, INC=120\n*DYNAMIC\n0.001, 2., , 0.2\n" and "with more numerical damping than ccx's default" in text
     assert "ALPHA=-0.1\n0.001, 2., , 0.2\n" in step("*Dynamic, alpha=-0.1", model=contact)[0]
 
 

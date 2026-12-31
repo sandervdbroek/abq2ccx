@@ -41,7 +41,7 @@ entries. The GitHub release notes use the same section. A version with many chan
   force, equations and grounded springs leave a rigid body motion of the whole model.
 - **Maximum increment of implicit `*DYNAMIC` steps.** Written where the deck gives none: the period
   / 100, or / 10 with `APPLICATION=MODERATE DISSIPATION` or, without `APPLICATION`, in a model with
-  contact (which then gets `ALPHA=-0.3333` too). A vibration of ten periods ends at 1.93 times the
+  contact (whose stronger numerical damping in Abaqus is warned of). A vibration of ten periods ends at 1.93 times the
   static displacement (Abaqus 2026: 1.93; before: 1.50). `INC` grows with it. Check:
   `abaqus_dynamic_increments`.
 - **Nonlinear springs and gap elements without `NLGEOM`.** The unused material of the next entry
