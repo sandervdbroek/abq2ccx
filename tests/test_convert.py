@@ -42283,10 +42283,28 @@ def test_collapsed_elements_on_faces_ccx_constrains():
     body = convert_str(wedge.format("*Coupling, constraint name=C, ref node=50, surface=S\n*Kinematic\n"))[0]
     assert _card_at(body, "*SURFACE, NAME=S_NODES, TYPE=NODE") == ["1", "2", "3"] and "SURFACE=S_NODES" in body
     assert "\n1, 1, 2, 3, 51, 5, 6, 7, 7\n" in body.replace("7, 52\n", "7, 7\n")
-    # contact on the face: ccx's own form of the element, which stands on constraints ccx makes there
+    # contact on the face: split too (review 2: ccx stopped on the deck's form, the split one is 1.7e-7 off)
     pair = ("*Equation\n2\n3, 1, 1., 2, 1, -1.\n*Surface, name=B, type=NODE\n50,\n*Surface Interaction, name=I\n1.,\n"
             "*Contact Pair, interaction=I\nB, S\n")
-    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in convert_str(wedge.format(pair))[0]
+    assert "\n1, 1, 2, 3, 51, 5, 6, 7, 52\n" in convert_str(wedge.format(pair))[0]
+    # a tie ccx makes itself (TIED NSET) on such a face: as in the deck, warned, reduced physics
+    tied = ("*Surface, name=B, type=NODE\n50,\n*Nset, nset=TN\n3,\n*Tie, name=T, tied nset=TN\nS, M\n*Element, type=C3D8, elset=G\n"
+            "2, 61, 62, 63, 64, 65, 66, 67, 68\n*Node\n61, -1., -1., -1.\n62, 2., -1., -1.\n63, 2., 2., -1.\n64, -1., 2., -1.\n65, -1., -1., 0.\n"
+            "66, 2., -1., 0.\n67, 2., 2., 0.\n68, -1., 2., 0.\n*Solid Section, elset=G, material=M\n*Surface, name=M\n2, S2\n")
+    body, conv, rep = convert_str(wedge.format(tied))
+    assert "\n1, 1, 2, 3, 3, 5, 6, 7, 7\n" in body and "names node 3 twice" in " ".join(rep.text().split())
+    assert conv.reduced_physics == ["solids that name a tied node twice (TIED NSET, MULTISTAGE)"]
+    # the deck's own node keeps the place on the slave face of a cyclic tie, the new one stands beside it (ccx gives a
+    # node that follows another no cyclic constraint: 2.6 off for 2.5e-8, silently; review 2)
+    for quad, face, want in (("9, 9, 8, 6", 4, "110, 9, 8, 6"), ("9, 8, 6, 9", 3, "9, 8, 6, 110"), ("6, 9, 9, 8", 5, "6, 110, 9, 8")):
+        low = [int(x) for x in quad.split(", ")]
+        cyc = ("*Node\n6, .5, .866, 0.\n8, 0., 1., 0.\n9, 0., 2., 0.\n106, .5, .866, 1.\n108, 0., 1., 1.\n109, 0., 2., 1.\n1, .866, -.5, 0.\n"
+               "2, 1., 0., 0.\n3, 2., 0., 0.\n101, .866, -.5, 1.\n102, 1., 0., 1.\n103, 2., 0., 1.\n*Element, type=C3D8, elset=E\n"
+               f"9, {quad}, {', '.join(str(n + 100) for n in low)}\n1, 1, 3, 2, 2, 101, 103, 102, 102\n*Solid Section, elset=E, material=M\n"
+               f"*Material, name=M\n*Elastic\n1000., 0.3\n*Surface, name=UP\n9, S{face}\n*Surface, name=LOW\n1, S4\n*Tie, name=T, cyclic symmetry\n"
+               "UP, LOW\n*Cyclic Symmetry Model, n=4\n0., 0., 0., 0., 0., 1.\n*Boundary\n6, 1, 3\n*Step\n*Static\n*Cload\n106, 1, 1.\n*End Step\n")
+        line = next(ln for ln in _card_at(convert_str(cyc)[0], "*ELEMENT, TYPE=C3D8") if ln.startswith("9, "))
+        assert line.startswith("9, " + want + ", "), (quad, line)
 
 
 if __name__ == "__main__":

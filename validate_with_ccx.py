@@ -27737,6 +27737,23 @@ def check_collapsed_elements(ccx, env, tmp, shared):
         print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (8 {typ} round a node that follows another): {err:.1e} of the largest "
               f"displacement from the same with a node of its own at each corner")
         failures += not ok
+    # a cyclic quarter disc whose element 9 names the slave side's node 9 twice, at its first two corners: that node
+    # has to stay on the side, the new one beside it (the other way round 2.6 off, silently)
+    xy = {1: (0, 0), 2: (1, 0), 4: (2, 0), 8: (0, 1), 9: (0, 2)}
+    xy.update((n, (r * math.cos(math.radians(a)), r * math.sin(math.radians(a)))) for n, r, a in ((3, 1, 30), (5, 2, 30), (6, 1, 60), (7, 2, 60)))
+    rows = ((1, 1, 2, 3), (2, 2, 4, 5), (5, 5, 3, 2), (1, 1, 3, 6), (3, 3, 5, 7), (7, 7, 6, 3), (1, 1, 6, 8), (6, 6, 7, 9), (9, 9, 8, 6))
+    text = "\n".join(["*NODE, NSET=ALL", *(f"{n + s}, {x:.12g}, {y:.12g}, {s // 100}" for s in (0, 100) for n, (x, y) in xy.items()),
+                      "*ELEMENT, TYPE=C3D8, ELSET=E", *(f"{i}, " + ", ".join(str(n + s) for s in (0, 100) for n in c) for i, c in enumerate(rows, 1)),
+                      "*SOLID SECTION, ELSET=E, MATERIAL=M", "*MATERIAL, NAME=M", "*ELASTIC", "1000., 0.3", "*SURFACE, NAME=LOW", "1, S4", "2, S4",
+                      "*SURFACE, NAME=UP", "7, S6", "9, S4", "*SURFACE, NAME=OUT", "2, S5", "5, S5", "8, S5", "*TIE, NAME=T, CYCLIC SYMMETRY", "UP, LOW",
+                      "*CYCLIC SYMMETRY MODEL, N=4", "0., 0., 0., 0., 0., 1.", "*BOUNDARY", *(f"{n}, 3" for n in range(2, 8)), "4, 2", "*STEP", "*STATIC",
+                      "*DSLOAD", "OUT, P, 5.", "*NODE PRINT, NSET=ALL", "U", "*END STEP", ""])
+    got = review_run(text, "cyclic_repeat_on_slave_side", dat_displacements)
+    err = max(math.dist(got[n + s][:2], (-0.0035 * x, -0.0035 * y)) for s in (0, 100) for n, (x, y) in xy.items()) / 0.007 if got else math.inf
+    ok = err < 1e-6
+    print(f"{'PASS' if ok else 'FAIL'}  collapsed_elements (a cyclic quarter disc of C3D8 wedges, one with its repeated node on the slave side, "
+          f"pressure 5): {err:.1e} of the rim's 0.007 from the closed form")
+    failures += not ok
     return failures
 
 

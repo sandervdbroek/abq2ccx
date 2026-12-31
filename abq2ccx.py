@@ -23146,8 +23146,9 @@ class _Mesh:
         * a solid where the repeated node follows others by an equation, a coupling, a rigid body or a tie
           (_constrained_nodes) or has a *TRANSFORM, whose BCs ccx makes equations: 10-41 % off on C3D8 and C3D20R; right on a free node.
 
-        So every further place of the node gets a node of its own there, tied to it by *EQUATION, in the
-        element as written: Abaqus' own element (1e-7 from an own solution of the collapsed 8-node
+        So every place of the node but one gets a node of its own there, tied to it by *EQUATION, in the
+        element as written, the deck's node staying at a place on a face that ccx itself ties
+        (_tied_face_places): Abaqus' own element (1e-7 from an own solution of the collapsed 8-node
         quadrilateral, also with midside nodes at the quarter points, and that is 3e-9 from Abaqus 2026's of
         a cracked plate), which the 6-node triangle of its other nodes is not (4 % off there).  Loads and
         surfaces name the same sides as before; the new node takes the node's temperatures and *TRANSFORM
@@ -23157,7 +23158,7 @@ class _Mesh:
         led: Optional[set] = None                       # the constrained nodes, once needed
         axis: Optional[set] = None
         slaves: set = set()
-        faces: set = set()
+        faces: Dict[int, bool] = {}
         rigid = {e for b in blocks if b.keyword == "RIGID BODY" and b.param("ELSET")
                  for e in self.geom.elset(b.param("ELSET").strip())}
         for e, (typ, conn) in self.geom.elements.items():
@@ -23183,15 +23184,28 @@ class _Mesh:
                     led = self._constrained_nodes(blocks) | set(self._embed_rows) | set(self._rf_ties) | {
                         n for b in blocks if b.keyword == "TRANSFORM" and b.param("NSET")
                         for n in self.geom.nset(b.param("NSET").strip())}
-                    led -= faces
-                if not any(n in led for n in conn if conn.count(n) > 1):
+                twice = [n for n in set(conn) if conn.count(n) > 1 and n in led]
+                if not twice:
+                    continue
+                if any(n in faces for n in twice):
+                    sure = any(faces.get(n) for n in twice)
+                    self.report.warn(f"Element {e} ({typ.upper()}) names node {next(n for n in twice if n in faces)} twice, which is constrained "
+                                     f"and lies on a face of a *TIE with TIED NSET, a *PRE-TENSION SECTION or a *SHELL TO SOLID COUPLING: "
+                                     f"left as it is, and ccx {'solves' if sure else 'can solve'} another element there (probed on "
+                                     f"constrained nodes: 10-83 % off). Mesh that corner with wedges.", once=True)
+                    if sure:
+                        self._reduces("solids that name a tied node twice (TIED NSET, MULTISTAGE)")
                     continue
             kinds.setdefault(typ.upper(), []).append(e)
-        for e in [e for es in kinds.values() for e in es]:
+        todo = [e for es in kinds.values() for e in es]
+        places = self._tied_face_places(blocks, set(todo))
+        for e in todo:
             typ, conn = self.geom.elements[e]
             own: List[int] = []
-            for n in conn:
-                if n in own:
+            stays = {n: max((p for p, x in enumerate(conn) if x == n), key=lambda p: (places.get((e, p), 0), -p))
+                     for n in set(conn)}                # (the first of its places, or one on a face a card ties)
+            for p, n in enumerate(conn):
+                if p != stays[n]:
                     new = self.geom.top_node() + 1
                     self.geom.add_node(new, self.geom.nodes[n])
                     self._tied_nodes.append((n, n, new, 0.0))
@@ -23207,32 +23221,68 @@ class _Mesh:
                              f"plane elements round a node 70-83 % off, solids whose repeated node is constrained 10-41 %). "
                              f"Exact (probed; a cracked plate of Abaqus 2026).", once=True)
 
-    def _ccx_tied_faces(self, blocks: List[Block]) -> Tuple[set, set, set]:
+    def _ccx_tied_faces(self, blocks: List[Block]) -> Tuple[set, set, Dict[int, bool]]:
         """(The nodes on the axis of a cyclic sector, those on its slave side, those on the surfaces whose element faces ccx makes other
-        constraints or contact for by itself: a *TIE with MULTISTAGE or TIED NSET, a contact pair, a solid
-        *PRE-TENSION SECTION, *SHELL TO SOLID COUPLING.)  A node on both faces of a *TIE, CYCLIC SYMMETRY follows its
+        constraints for by itself: a *TIE with MULTISTAGE or TIED NSET, a solid
+        *PRE-TENSION SECTION, *SHELL TO SOLID COUPLING; True for a slave node of such a *TIE.)  A node on both faces of a *TIE, CYCLIC SYMMETRY follows its
         own turned copy, so it stays on the axis, and there an element that names it twice is right as it is
         (probed: a quarter disc with C3D8 wedges, CPE4 or CPE8 at the axis, the closed form); with a new
         node there ccx leaves out the node's cyclic constraint with a warning only (4-83 % off).  One elsewhere on a side
-        needs its new node (probed: exact), but on the slave side of plane elements neither form is right."""
+        needs its new node, beside the face (_tied_face_places), but on the slave side of plane elements neither form is right."""
         axis: set = set()
         slaves: set = set()
-        names: set = set()
+        names: Dict[str, bool] = {}
         for b in blocks:
             pairs = [[x for x in rec[:2] if x] for rec in merged_data_records(b)] if b.keyword in (
-                "TIE", "CONTACT PAIR", "SHELL TO SOLID COUPLING") else []
+                "TIE", "SHELL TO SOLID COUPLING") else []
             if b.keyword == "TIE" and b.has("CYCLIC SYMMETRY"):
                 for p in pairs:
                     if len(p) == 2:
                         one, two = (set(self._surface_member_nodes(x)) for x in p)
                         axis |= one & two
                         slaves |= one
-            elif b.keyword == "SHELL TO SOLID COUPLING" or (b.keyword == "CONTACT PAIR" and not b.has("TIED")) or \
-                    b.keyword == "TIE" and (b.has("MULTISTAGE") or b.has("TIED NSET")):
-                names.update(x for p in pairs for x in p)
+            elif b.keyword == "SHELL TO SOLID COUPLING" or b.keyword == "TIE" and (b.has("MULTISTAGE") or b.has("TIED NSET")):
+                for p in pairs:
+                    for k, x in enumerate(p):
+                        names[x] = names.get(x, False) or (k == 0 and b.keyword == "TIE")
             elif b.keyword == "PRE-TENSION SECTION" and (b.param("SURFACE") or "").strip():
-                names.add(b.param("SURFACE").strip())
-        return axis, slaves, {n for x in names for n in self._surface_member_nodes(x)}
+                names.setdefault(b.param("SURFACE").strip(), False)
+        found: Dict[int, bool] = {}
+        for x, tied in names.items():
+            for n in self._surface_member_nodes(x):
+                found[n] = found.get(n, False) or tied
+        return axis, slaves, found
+
+    def _tied_face_places(self, blocks: List[Block], among: set) -> Dict[Tuple[int, int], int]:
+        """(element of ``among``, place in it from 0) -> how much a face there needs the deck's own node: 3 on the
+        slave face of a cyclic tie, 2 of another tie or a contact pair, 1 on any other face of an element *SURFACE.
+        ccx gives a node that already follows another no cyclic constraint, with a warning only: with the new node
+        of _plan_collapsed_elements on the face a cyclic disc was 2.6 off, with the deck's own 2.5e-8."""
+        rank: Dict[str, int] = {}
+        for b in blocks:
+            if b.keyword in ("TIE", "CONTACT PAIR"):
+                for rec in merged_data_records(b):
+                    if rec and rec[0]:
+                        k = rec[0].upper()
+                        rank[k] = max(rank.get(k, 0), 3 if b.has("CYCLIC SYMMETRY") else 2)
+        out: Dict[Tuple[int, int], int] = {}
+        for name, (kind, members) in self.surfaces.items() if among else ():
+            if kind.startswith("NODE"):
+                continue
+            for token, face in members:
+                m = re.fullmatch(r"S([1-6])", (face or "").upper())
+                for e in among.intersection(self._resolve_elements(token)) if m else ():
+                    typ, conn = self.geom.elements[e]
+                    k, n = int(m.group(1)), len(conn)
+                    if ccx_type(typ).startswith("C3D"):
+                        fam = {4: "TET", 10: "TET", 6: "WEDGE", 15: "WEDGE", 8: "HEX", 20: "HEX"}.get(n)
+                        at = FACE_NODES[fam].get(k, ()) if fam else ()
+                    else:
+                        at = (k, k % 4 + 1, 4 + k)
+                    for p in at:
+                        if p <= n:
+                            out[e, p - 1] = max(out.get((e, p - 1), 0), rank.get(name.upper(), 1))
+        return out
 
     def _collapsed_cards(self) -> List[str]:
         """The new nodes of _plan_collapsed_elements tied to the deck's nodes at their places."""
