@@ -27834,6 +27834,48 @@ def check_truss_initial_stress(ccx, env, tmp, shared):
     return failures + (not ok)
 
 
+@check("rotating_velocity", "*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY: free bodies turn and fly as a rigid body does "
+       "(a brick, a rigid body given it at its reference node, a shell, a plane element, a circular beam)")
+def check_rotating_velocity(ccx, env, tmp, shared):
+    # after 0.1 s of w = 3 about an axis through a principal direction of the body and V: u = (R - 1) (x - c) + v_c t,
+    # v_c = V + w x (c - a). 3e-6: the .dat's 7 digits and the stretching (rho w^2 r^2 / E); the beam 1e-3: its
+    # sections start without the spin about themselves, (0.1 / 2)^2 of its inertia
+    def exact(x, c, a, b, v, t=0.1, w=3.0):
+        e = _unit(tuple(q - p for p, q in zip(a, b)))
+        r = tuple(p - q for p, q in zip(x, c))
+        vc = tuple(p + w * q for p, q in zip(v, _cross(e, tuple(p - q for p, q in zip(c, a)))))
+        return tuple(p - q + s * t for p, q, s in zip(_rotate(r, e, w * t), r, vc))
+    flat = {1: (0., 0., 0.), 2: (1., 0., 0.), 3: (1., 1., 0.), 4: (0., 1., 0.)}
+    cube = {**flat, **{n + 4: (x, y, 1.) for n, (x, y, _) in flat.items()}}
+    solid = "*SOLID SECTION, ELSET=E, MATERIAL=M\n"
+    brick = "*ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n" + solid
+    o, z = (0., 0., 0.), (0., 0., 1.)
+    failures = 0
+    for name, nodes, body, target, c, b, v, tol in (
+            ("a brick", cube, brick, "N", (.5, .5, .5), (1., 2., 2.), (.5, 0., -1.), 3e-6),
+            ("a rigid body", {**cube, 9: (.5, .5, .5)}, brick + "*RIGID BODY, REF NODE=9, ELSET=E\n", "9", (.5, .5, .5),
+             (1., 2., 2.), (.5, 0., -1.), 3e-6),
+            ("a shell", flat, "*ELEMENT, TYPE=S4, ELSET=E\n1, 1, 2, 3, 4\n*SHELL SECTION, ELSET=E, MATERIAL=M\n0.1\n", "N",
+             (.5, .5, 0.), z, (.5, 0., -1.), 3e-6),
+            ("a plane element", flat, "*ELEMENT, TYPE=CPE4, ELSET=E\n1, 1, 2, 3, 4\n" + solid + "1.\n", "N", (.5, .5, 0.), z,
+             (.5, -1., 0.), 3e-6),
+            ("a beam", {1: o, 2: (1., 0., 0.), 3: (2., 0., 0.)}, "*ELEMENT, TYPE=B31, ELSET=E\n1, 1, 2\n2, 2, 3\n"
+             "*BEAM SECTION, ELSET=E, MATERIAL=M, SECTION=CIRC\n0.05\n0., 0., 1.\n", "N", (1., 0., 0.), (0., 1., 1.),
+             (.5, 0., -1.), 1e-3)):
+        dim = 2 if name == "a plane element" else 3
+        u = shared["review_run"](
+            "*NODE, NSET=N\n" + "".join(f"{n}, {', '.join(map(str, p[:dim]))}\n" for n, p in nodes.items()) + body +
+            "*MATERIAL, NAME=M\n*ELASTIC\n1.E7, 0.3\n*DENSITY\n1.\n*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY\n"
+            f"{target}, 3., {v[0]}, {v[1]}, {v[2]}\n{', '.join(map(str, o + b))}\n*STEP, NLGEOM, INC=1000\n*DYNAMIC, DIRECT, ALPHA=0.\n"
+            "0.001, 0.1\n*NODE PRINT, NSET=N, FREQUENCY=100\nU\n*END STEP\n", "rotating_" + name.split()[-1], dat_displacements)
+        err = max(abs(p - q) for n, x in nodes.items() for p, q in zip(u[n], exact(x, c, o, b, v))) if u else math.inf
+        ok = err < tol
+        print(f"{'PASS' if ok else 'FAIL'}  rotating_velocity ({name}, turned by 0.3 in 0.1 s): within {err:.1e} of the rigid "
+              f"motion (the velocity was left out)")
+        failures += not ok
+    return failures
+
+
 @check("other_decks", "other decks: confirm they are accepted and solve")
 def check_other_decks(ccx, env, tmp, shared):
     # --- other decks: confirm they are accepted and solve ----------------------

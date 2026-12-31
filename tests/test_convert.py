@@ -42194,6 +42194,62 @@ def test_stressed_trusses_held_sideways_in_a_frequency_step_warned():
     assert not flagged() and not flagged("2, 2, 2\n", nlgeom="") and not flagged("2, 2, 2\n", freq="")
 
 
+def _rotating_deck(data, cards="", how="", typ="S4", step="*Dynamic\n0.001, 0.01\n"):
+    sec = "*Shell Section, elset=E, material=M\n0.1\n" if typ == "S4" else "*Solid Section, elset=E, material=M\n"
+    return ("*Node, nset=ALLN\n1, 1., 0., 0.\n2, 2., 0., 0.\n3, 2., 1., 0.\n4, 1., 1., 0.\n*Node\n9, 0., 0., 0.\n10, 0., 0., 5.\n"
+            f"*Element, type={typ}, elset=E\n1, 1, 2, 3, 4\n{sec}*Material, name=M\n*Elastic\n1e6, 0.3\n*Density\n1.\n{cards}"
+            f"*Initial Conditions, type=ROTATING VELOCITY{how}\n{data}\n*Step\n{step}*Node Print, nset=ALLN\nU\n*End Step\n")
+
+
+def test_rotating_velocity_becomes_nodal_velocities():
+    # V + w x (x - a) at each node, w about the axis from a to b
+    def velocities(*args, **kw):
+        body, _, rep = convert_str(_rotating_deck(*args, **kw))
+        got = {}
+        card = re.findall(r"\*INITIAL CONDITIONS, TYPE=VELOCITY\n((?:\d.*\n)+)", body)
+        for ln in "".join(card).splitlines():
+            n, d, v = ln.split(", ")
+            got.setdefault(int(n), {})[int(d)] = float(v)
+        return got, body, rep
+    want = {1: {1: 0.5, 2: 3., 3: -1.}, 2: {1: 0.5, 2: 6., 3: -1.}, 3: {1: -2.5, 2: 6., 3: -1.}, 4: {1: -2.5, 2: 3., 3: -1.}}
+    line = "ALLN, 3., 0.5, 0., -1."
+    got, body, rep = velocities(line + "\n0., 0., 0., 0., 0., 2.")
+    assert got == want and "ROTATING" not in body.split("*HEADING")[-1].split("*NODE")[-1] and not rep.reduced
+    assert "TYPE=TEMPERATURE" in body                               # (shells: ccx needs initial temperatures)
+    assert velocities(line + "\n9, 10", how=", definition=NODES")[0] == want
+    # the reference node of a rigid body turns too: DOFs 1-3 of its ROT NODE
+    got, body, _ = velocities("9, 3.\n0., 0., 0., 0., 0., 1.", "*Rigid Body, ref node=9, elset=E\n")
+    rot = int(re.search(r"ROT NODE=(\d+)", body).group(1))
+    assert got[9] == {1: 0., 2: 0., 3: 0.} and got[rot] == {1: 0., 2: 0., 3: 3.}
+    # a ring that turns about its axis moves out of the plane ccx's element has
+    got, _, rep = velocities("ALLN, 3.\n0., 0., 0., 0., 1., 0.", typ="CAX4")
+    assert "out of the plane" in str(rep.reduced) and all(set(g) == {1, 2} for g in got.values())
+    # not readable: the card is commented out, with the reason
+    for data, why in (("ALLN, 3.\n0., 0., 0., 0., 0., 0.", "are one"), ("NOSUCH, 3.\n0., 0., 0., 0., 0., 1.", "names no node"),
+                      ("ALLN, 3.", "not pairs of lines"), ("ALLN, X\n0., 0., 0., 0., 0., 1.", "cannot be read")):
+        got, body, rep = velocities(data)
+        assert not got and "** *INITIAL CONDITIONS, TYPE=ROTATING VELOCITY" in body and why in rep.text()
+        assert "*INITIAL CONDITIONS" in rep.reduced
+
+
+def test_initial_velocity_of_one_end_reaches_the_new_midside_node():
+    # a node the converter puts between two gets their mean velocity; an end no card gives one has 0
+    def lines(ics):
+        body, _, _ = convert_str(
+            "*Node\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 2., 0., 0.\n*Element, type=B31, elset=E\n1, 1, 2\n2, 2, 3\n"
+            "*Beam Section, elset=E, material=M, section=CIRC\n0.05\n0., 0., 1.\n*Material, name=M\n*Elastic\n1e6, 0.3\n"
+            f"*Density\n1.\n{ics}*Step\n*Dynamic\n0.001, 0.01\n*End Step\n")
+        got = {}
+        for part in body.split("*INITIAL CONDITIONS, TYPE=VELOCITY\n")[1:]:
+            for ln in part.split("*")[0].splitlines():
+                n, d, v = ln.split(", ")
+                got[int(n), int(d)] = float(v)
+        return got
+    ic = "*Initial Conditions, type=VELOCITY\n"
+    assert lines(ic + "3, 2, 1.\n") == {(3, 2): 1., (5, 2): 0.5}
+    assert lines(ic + "2, 2, 1.\n" + ic + "3, 2, 3.\n") == {(2, 2): 1., (3, 2): 3., (4, 2): 0.5, (5, 2): 2.}
+
+
 if __name__ == "__main__":
     import inspect
     import traceback

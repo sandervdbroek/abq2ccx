@@ -20,6 +20,8 @@ entries. The GitHub release notes use the same section. A version with many chan
   `TOP, 3, 1`; CalculiX held nothing and said nothing.
 * **Prestressed cables convert.** An initial stress in truss elements was left out, and
   CalculiX then stopped; it is now written along the truss.
+* **A rotating initial velocity converts.** `*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY`, which
+  CalculiX does not have, was left out; each node now gets its velocity.
 
 ### Details
 
@@ -38,6 +40,15 @@ entries. The GitHub release notes use the same section. A version with many chan
   stress was left out and ccx stopped ("too many cutbacks"). A `*FREQUENCY` step after an
   `NLGEOM` step warns, with reduced physics, where such a truss is held sideways: ccx finds its
   sideways frequencies too high. New check `truss_initial_stress`.
+- `*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY` (axis by coordinates or nodes) is written as
+  `TYPE=VELOCITY`, V + w x r at each node, with the angular velocity at the reference node of a
+  rigid body or coupling. Free bodies turned by 0.3 rad follow the rigid motion within 1e-6 (a
+  beam within 4e-4: ccx takes no spin of its sections about themselves). A part out of the plane
+  of plane or axisymmetric elements is left out, with a warning and reduced physics. New check
+  `rotating_velocity`.
+- A node the converter puts between two (the midside node of a beam written as `B32R`) gets
+  half the initial velocity of an end where the card names only that end, as the linear element
+  has it; it started at rest.
 
 ## 1.9.0 (December 2026)
 

@@ -6990,12 +6990,15 @@ def step_load_audit(blocks: Sequence[Block], user_loads: bool, abaqus: bool = Fa
                 apply(b, state)
             elif kw == "INITIAL CONDITIONS":
                 typ = b.uparam("TYPE")
-                # the values: node, DOF, velocity | node set, angular velocity, axis ... |
+                # the values: node, DOF, velocity | node set, angular velocity, vx, vy, vz |
                 # element, stress components
-                lo, hi = {"VELOCITY": (2, 3), "ROTATING VELOCITY": (1, 2)}.get(typ, (1, None))
+                lo, hi = {"VELOCITY": (2, 3), "ROTATING VELOCITY": (1, 5)}.get(typ, (1, None))
                 typ = "VELOCITY" if typ == "ROTATING VELOCITY" else typ
                 if typ in initial:
-                    nums = [x for r in merged_data_records(b) for x in r[lo:hi] if x.strip()]
+                    rows = merged_data_records(b)
+                    if b.uparam("TYPE") == "ROTATING VELOCITY":     # (each second line: the axis)
+                        rows = rows[::2]
+                    nums = [x for r in rows for x in r[lo:hi] if x.strip()]
                     try:
                         moving = any(pf(x) != 0.0 for x in nums)
                     except ValueError:
@@ -9103,6 +9106,8 @@ class EmitState:
         # *DYNAMIC, and the steps where ccx segfaults
         self.eigen_since = False
         self.yield_segv: set = set()
+        # (TYPE, node, DOF) -> the initial velocity or displacement given so far (_midside_records)
+        self.ic_dofs: Dict[Tuple[str, int, int], float] = {}
         # what a *DLOAD line's key loads (_dl_faces), for the whole conversion
         self.dl_memo: Dict[tuple, frozenset] = {}
         # distributed loads emitted as consistent nodal forces (see _flush_nodal_loads):
@@ -19008,7 +19013,8 @@ class _Mesh:
         (by id or through a set), the new node gets the linear interpolation, which is what the
         Abaqus element sees between its nodes.  ``layout`` is ``"boundary"`` (node, first
         DOF[, last DOF[, magnitude]] or a named type), ``"dof"`` (node, DOF, value) or
-        ``"field"`` (node, values..., a shorter line's missing ones 0).  Appended after the
+        ``"field"`` (node, values..., a shorter line's missing ones 0).  A "dof" card that gives a
+        DOF at one end only: the other end has its earlier card's value (EmitState.ic_dofs), or 0.  Appended after the
         card's own lines, they override what a set gave the new node; a value the card already
         gives it is not repeated.  A *BOUNDARY on nodes whose *TRANSFORM axes differ (a
         cylindrical or spherical system along a curved edge) is interpolated in global
@@ -19067,6 +19073,15 @@ class _Mesh:
                             if law is not None:
                                 rx[d] = v
                                 via_held.add(d)
+            elif layout == "dof" and (a in recs or c in recs) and (only is None or m in only):
+                # an initial velocity the card gives at one end: the other end's is that of an
+                # earlier card, or 0
+                ra, rc = dict(recs.get(a, {})), dict(recs.get(c, {}))
+                for x, rx, ry in ((a, ra, recs.get(c, {})), (c, rc, recs.get(a, {}))):
+                    for d in set(ry) - set(rx):
+                        before = self.emit.ic_dofs.get((b.uparam("TYPE"), x, d))
+                        if before is not None or ry[d]:
+                            rx[d] = before or 0.0
             elif a not in recs or c not in recs or (only is not None and m not in only):
                 continue
             else:
@@ -31801,6 +31816,93 @@ class _Axes:
         pre.append(", ".join(fmt_num(x) for x in (a[0], a[1], a[2], bvec[0], bvec[1], bvec[2])))
         pre.append(f"3, {fmt_num(total)}")
         return name
+
+    def _rotating_velocities(self, blocks: List[Block]) -> List[Block]:
+        """``blocks`` with every *INITIAL CONDITIONS, TYPE=ROTATING VELOCITY card, which ccx does
+        not have, written as TYPE=VELOCITY: V + w x (x - a) at each node, in global axes.  A
+        record is two lines (Keywords *INITIAL CONDITIONS): node or set, angular velocity w about
+        the axis from a to b, Vx, Vy, Vz | the points a and b, or their node numbers with
+        DEFINITION=NODES.  A reference node of a rigid body or coupling gets the angular velocity
+        too, on DOFs 4-6 (_ic_rotation_lines moves it to the body's ROT NODE); at a shell or
+        beam node ccx takes none, and the spin of the section itself starts at rest there.  A
+        velocity out of the plane of a node of plane or axisymmetric elements, which have no such
+        DOF, is left out with a warning (a ring turning about its axis).  A card that cannot be
+        read stays, for handle_initial_conditions to comment out."""
+        if not any(b.keyword == "INITIAL CONDITIONS" and b.uparam("TYPE") == "ROTATING VELOCITY" for b in blocks):
+            return blocks
+        refs: set = set()
+        for b in blocks:
+            if b.keyword in ("RIGID BODY", "COUPLING") and b.param("REF NODE"):
+                refs.update(self._resolve_nodes((b.param("REF NODE") or "").strip()))
+        flat: set = set()                           # nodes of plane elements only
+        solid: set = set()
+        for typ, conn in self.geom.elements.values():
+            (flat if typ.startswith((*PLANE_ELEM_PREFIXES, "CGAX", "SAX", "MAX", "RAX", "R2D")) or
+             typ in PLANAR_LINE_TYPES else solid).update(conn)
+        flat -= solid
+        out: List[Block] = []
+        for b in blocks:
+            typ = b.uparam("TYPE") if b.keyword == "INITIAL CONDITIONS" else ""
+            if typ != "ROTATING VELOCITY":
+                out.append(b)
+                continue
+            data: List[str] = []
+            lost = 0
+            why = ""
+            rows = [r for r in merged_data_records(b) if any(r)]
+            how = b.uparam("DEFINITION") or "COORDINATES"
+            if how not in ("COORDINATES", "NODES") or not rows or len(rows) % 2:
+                why = "its data are not pairs of lines (node or set, angular velocity, velocity | axis)"
+            for head, axis in zip(rows[::2], rows[1::2]) if not why else ():
+                nodes = [n for n in self._resolve_nodes(head[0]) if n in self.geom.nodes]
+                try:
+                    w, *v = (pf(x) if x else 0.0 for x in (head[1:5] + [""] * 4)[:4])
+                    if how == "NODES":
+                        p, q = (self.geom.nodes[int(x)] for x in axis[:2])
+                    else:
+                        c = [pf(x) if x else 0.0 for x in (axis + [""] * 6)[:6]]
+                        p, q = tuple(c[:3]), tuple(c[3:])
+                except (KeyError, ValueError):
+                    why = f"its record '{', '.join(head)}' / '{', '.join(axis)}' cannot be read"
+                    break
+                span = vsub(q, p)
+                if not nodes or (w and not vdot(span, span)):
+                    why = f"'{head[0]}' names no node of the model" if not nodes else \
+                        f"the two points of its axis ('{', '.join(axis)}') are one"
+                    break
+                spin = vscale(vunit(span), w) if w else (0.0, 0.0, 0.0)
+                top = max(map(abs, (*v, w)))
+                for n in nodes:
+                    vel = vadd(tuple(v), vcross(spin, vsub(self.geom.nodes[n], p)))
+                    size = max(top, *map(abs, vel))
+                    if n in flat and abs(vel[2]) > 1e-9 * size:
+                        lost += 1
+                    for d, x in enumerate(vel + (tuple(spin) if n in refs else ()), 1):
+                        x = 0.0 if abs(x) <= 1e-12 * size else x
+                        if d == 3 and n in flat:
+                            continue
+                        data.append(f"{n}, {d}, {short_real(x, 12)}")
+            if why:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY: {why}, so the card was not "
+                                 f"turned into the nodes' velocities.", once=True, at=b)
+                out.append(b)
+                continue
+            if lost:
+                self.report.warn(f"*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY gives {lost} node(s) of plane "
+                                 f"or axisymmetric elements a velocity out of their plane, which ccx's (and "
+                                 f"most of Abaqus') plane elements have no degree of freedom for: that part "
+                                 f"is left out. Give a ring that turns about its axis the *DLOAD CENTRIF of "
+                                 f"its spin instead.", once=True, at=b)
+                self._reduces("*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY out of the plane of the elements")
+            self.report.note("*INITIAL CONDITIONS, TYPE=ROTATING VELOCITY written as TYPE=VELOCITY, V + w x r "
+                             "at each node (ccx has no rotating velocity); a rigid body's or coupling's "
+                             "reference node gets the angular velocity too. The nodes of shells and beams "
+                             "move exactly so; only the turning of their sections about themselves starts "
+                             "at rest (ccx takes no such value), a share of (thickness / size of the "
+                             "turning part) squared of the spin.", once=True, at=b)
+            if data:
+                out.append(Block(b.keyword, OrderedDict([("TYPE", "VELOCITY")]), data).placed(b))
+        return out
 
     def _plan_ic_axes(self, blocks: List[Block]) -> None:
         """In a deck with initial stresses or plastic strains, which Abaqus reads in an element's
@@ -51685,6 +51787,13 @@ class _Loads:
                     self._check_node_target(f"INITIAL CONDITIONS, TYPE={typ}", rec[0].strip())
         midside = (self._midside_temperatures(b, None) if typ == "TEMPERATURE" else
                    self._midside_records(b, layout)) + self._qmem_records(b, layout) if layout else []
+        for rec in merged_data_records(b) if layout == "dof" else ():
+            if len(rec) > 1 and _INT_TOKEN(rec[1]):
+                try:
+                    v0 = pf(rec[2]) if len(rec) > 2 and rec[2] else 0.0
+                except ValueError:
+                    continue
+                self.emit.ic_dofs.update(((typ, n, int(rec[1])), v0) for n in self._resolve_nodes(rec[0]))
         if typ == "TEMPERATURE":
             fill = self._temperature_ic_fill(b.params)
             if fill:
@@ -63340,6 +63449,7 @@ class Converter(_Mesh, _Rigid, _Materials, _Axes, _Dofs, _Constraints, _Loads, _
         self._plan_deck_facts(blocks)
         self.build_geometry(blocks, imperfect=True)
         self._check_element_nodes()             # before any planner reads an element's nodes
+        blocks = self._rotating_velocities(blocks)  # before any planner reads the velocities
         self._deck_ids = (frozenset(self.geom.nodes), frozenset(self.geom.elements))
         blocks = self._split_coupling_refs(blocks)
         self._plan_embedded(blocks)             # before anything reads node coordinates
